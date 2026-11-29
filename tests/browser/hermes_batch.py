@@ -24,7 +24,7 @@ def exercise(page, base_url, pane, result):
     page.on("request", lambda r: choices.append(r.post_data_json)
             if r.method == "POST" and r.url.endswith("/prompt/choose") else None)
     # Exercise the second card source via the normal shared status endpoint.
-    status_route = "**/api/panes/status"
+    status_route = "**/api/panes/status*"  # include the selected pane's sender query
     notice = {"kind": "notice", "title": "等待审批", "read_only": True,
               "revision": "notice", "options": [{"label": "核对当前请求"}]}
     page.route(status_route, lambda route: route.fulfill(json={
@@ -124,6 +124,11 @@ def exercise(page, base_url, pane, result):
     # A still-open iframe used to cover the visible answer buttons after inspection.
     card.get_by_role("button", name="实时作答").click()
     expect(page.locator("#interaction-inline #chat-reply-panel iframe")).to_be_visible()
+    # Reproduce the first capture at the old iframe size: it proves a wait, but
+    # the complete question and hook only agree on the subsequent physical frame.
+    page.route("**/prompt?inspect=true&fresh=true", lambda route: route.fulfill(json={
+        "pane":pane, "screen":[], "prompt":{"kind":"notice", "read_only":True, "revision":"resizing",
+        "title":"交互通知", "options":[]}}), times=1)
     inspect.click()
     expect(page.locator("#chat-reply-panel")).to_be_hidden()
     option.click()

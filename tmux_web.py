@@ -43,7 +43,7 @@ import time
 import threading
 from collections import OrderedDict, defaultdict, deque
 from weakref import WeakValueDictionary
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
 from pathlib import Path
 from html import escape
@@ -53,7 +53,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, RedirectResponse,
                                Response, StreamingResponse)
-from pydantic import BaseModel, Field, StrictInt, ValidationError, field_validator
+from pydantic import BaseModel, Field, StrictInt, ValidationError, field_validator, model_validator
 import file_browser
 import mcp_file_grants
 from home_store import HomeStore
@@ -63,6 +63,7 @@ import agent_catalog
 import agent_models
 import agent_skills
 import agent_prompts
+import terminal_selection
 import needs_you_inbox
 import relay
 import transcript_reader
@@ -211,6 +212,7 @@ CONSOLE_BUNDLE_SOURCES = (
     ("assets", "uploads.js"),
     ("assets", "composer-files.js"),
     ("assets", "path-links.js"),
+    ("assets", "terminal-selection.js"),
     ("assets", "prompt-card.js"),
     ("assets", "harness-interactions.js"),
     ("assets", "native-form.js"),
@@ -545,9 +547,9 @@ class TmuxBackend:
         return transcript_reader.reverse_lines(path, chunk_size, max_line)
 
     @staticmethod
-    def _run(*args: str, input_bytes: bytes | None = None) -> str:
+    def _run(*args: str, input_bytes: bytes | None = None, timeout: float | None = None) -> str:
         completed = subprocess.run(
-            ["tmux", *args], input=input_bytes, capture_output=True, check=False
+            ["tmux", *args], input=input_bytes, capture_output=True, check=False, timeout=timeout
         )
         if completed.returncode != 0:
             detail = completed.stderr.decode(errors="replace").strip()
@@ -769,7 +771,10 @@ class TmuxBackend:
         return self._run("capture-pane", "-p", "-J", "-e", "-t", pane_id, *extra)
 
     def cursor_frame(self, pane_id: str) -> str:
-        return self._run(*cursor_frame_args(pane_id))
+        return self._run(*cursor_frame_args(pane_id, foreground=True), timeout=2)
+
+    def position_key(self, menu, key):
+        return not self._run(*terminal_selection.guarded_key_args(menu, key), timeout=2).strip()
 
     def pane_pid(self, pane_id: str) -> str:
         return self._run("display-message", "-p", "-t", pane_id, "#{pane_pid}").strip()
@@ -1386,6 +1391,70 @@ class KeyRequest(BaseModel):
 class TailNavigationRequest(KeyRequest):
     snapshot: str = Field(min_length=64, max_length=64)
 
+
+class RecentMenuSamples:
+    """Share brief read-only observations between Chat viewers and the pane sweep."""
+    def __init__(self):
+        self.entries = OrderedDict()
+        self.lock = threading.Lock()
+
+    def read(self, key, capture):
+        with self.lock:
+            now = time.monotonic()
+            entry = self.entries.get(key)
+            if entry and (not entry[1].done() or now < entry[0]):
+                future = entry[1]
+                leader = False
+            else:
+                future = Future()
+                self.entries[key] = (0, future)
+                leader = True
+            self.entries.move_to_end(key)
+            if len(self.entries) > 128:
+                self.entries.popitem(last=False)
+        if not leader:
+            return future.result()
+        try:
+            value = capture()
+        except BaseException as exc:
+            with self.lock:
+                if self.entries.get(key, (None, None))[1] is future:
+                    del self.entries[key]
+                future.set_exception(exc)
+            raise
+        with self.lock:
+            if self.entries.get(key, (None, None))[1] is future:
+                self.entries[key] = (time.monotonic()+.75, future)
+            future.set_result(value)
+        return value
+
+    def invalidate(self, pane):
+        with self.lock:
+            for key in [key for key in self.entries if key[0] == pane]:
+                del self.entries[key]
+
+
+class TerminalPosition(BaseModel):
+    model_config = {"extra": "forbid"}
+    snapshot: str = Field(pattern=r"^[a-f0-9]{64}$")
+    state: str = Field(pattern=r"^[a-f0-9]{64}$")
+    request_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    target: StrictInt | None = Field(default=None, ge=0, lt=20)
+    checked: list[bool] | None = Field(default=None, min_length=2, max_length=20)
+
+    @field_validator("checked", mode="before")
+    @classmethod
+    def checkbox_states(cls, value):
+        if value is not None and (not isinstance(value, list) or any(type(item) is not bool for item in value)):
+            raise ValueError("invalid checkboxes")
+        return value
+
+
+    @model_validator(mode="after")
+    def one_selection(self):
+        if (self.target is None) == (self.checked is None):
+            raise ValueError("请选择一个定位目标或一组勾选项")
+        return self
 
 class PaneContentQuery(BaseModel):
     pane: str = Field(min_length=1, max_length=200)
@@ -2384,6 +2453,9 @@ def create_app(
                     pane, local_process_table() if pane.get("host_id") in (None, "localhost") else None)
                 or transcript_reader.provider_for_command(pane.get("command")) or "")
 
+    def screen_provider(pane):
+        return terminal_selection.provider_hint(pane, pane_provider(pane))
+
     def pane_transport(pane_ref: str, *, prefer_agent: bool = False):
         pane_ref = resolve_pane_ref(pane_ref)
         try:
@@ -2508,18 +2580,55 @@ def create_app(
     # for the log line: the total alone never says which phase is slow.
     pane_state_phases: dict = {}
 
-    def cursor_notice(transport, actual, pane, text):
+    menu_samples = RecentMenuSamples()
+    position_secret = hashlib.sha256(("terminal-position:" + secret).encode()).digest()
+
+    def owner_menu(transport, actual, pane, owner_ref, allow_navigation):
         capture = getattr(transport, "cursor_frame", None)
-        if not agent_prompts.possible_cursor_menu(text):
+        pid = pane.get("pane_pid")
+        if not capture or not pid:
+            return None
+        provider = screen_provider(pane)
+        if not provider:
+            return None
+        if hasattr(transport, "inspect_position"):
+            # The owning host can bind the ticket to the actual foreground group.
+            evidence = transport.inspect_position(actual, pid, provider)
+        elif hasattr(transport, "position_key") or hasattr(transport, "position_menu"):
+            evidence = terminal_selection.sample(lambda: capture(actual), actual, pid, provider,
+                                                 owner=isinstance(transport, TmuxBackend))
+        else:
+            notice = agent_prompts.cursor_menu_notice(capture(actual), actual, pid)
+            if not notice:
+                return None
+            return {"question": notice["hint"], "choices": notice["choices"], "selected": notice["selected"]}
+        notice = terminal_selection.from_evidence(evidence, True)
+        if not notice:
+            return None
+        nav = notice.get("navigation")
+        if nav and allow_navigation:
+            evidence["navigation"]["snapshot"] = terminal_selection.ticket(position_secret, owner_ref, nav["state"])
+        else:
+            evidence.pop("navigation", None)
+        return evidence
+
+    def cursor_notice(transport, actual, pane, text, owner_ref):
+        if not terminal_selection.possible(text):
             return None
         try:
+            # Preserve SGR: in some TUIs only the selected row's color changes.
+            visible = text[-32768:].rsplit("\n", 40)[-40:]
+            signature = hashlib.blake2s("\n".join(visible).encode(), digest_size=16).hexdigest()
             if isinstance(transport, federation.FedTransport):
-                if not (pane.get("capabilities") or {}).get("cursor_menu"):
+                caps = pane.get("capabilities") or {}
+                if not caps.get("cursor_menu"):
                     return None
-                return agent_prompts.cursor_notice_from_evidence(transport.client.cursor_menu(actual))
-            if not capture or not pane.get("pane_pid"):
-                return None
-            return agent_prompts.cursor_menu_notice(capture(actual), actual, pane["pane_pid"])
+                writable = caps.get("position") is True
+                evidence = transport.client.cursor_menu(actual, signature if writable else "")
+                return terminal_selection.from_evidence(evidence, writable)
+            key = (owner_ref, pane.get("pane_pid"), pane.get("command"), signature)
+            return menu_samples.read(key, lambda: terminal_selection.from_evidence(
+                owner_menu(transport, actual, pane, owner_ref, True), True))
         except (TmuxError, RuntimeError, OSError, ValueError, subprocess.SubprocessError, federation.FederationError):
             LOGGER.debug("cursor snapshot unavailable for %s", actual, exc_info=True)
             return None
@@ -2713,8 +2822,8 @@ def create_app(
             agent_source = _agent_waiting_source(agent_entry)
             gated_prompt = native_interaction(dict(pane, provider=provider), text,
                                               agent_entry.get("notices") or [])
-            if not gated_prompt and provider:
-                gated_prompt = cursor_notice(transport, actual_pane_id, pane, text)
+            if not gated_prompt and terminal_selection.provider_hint(pane, provider):
+                gated_prompt = cursor_notice(transport, actual_pane_id, pane, text, pane["id"])
             owner = pane.get("pane_pid") or pane.get("turn_owner")
             report = script_report(pane.get("script_signal"), owner)
             if report and not gated_prompt:
@@ -3552,6 +3661,7 @@ def create_app(
                     "command": pane.get("command"), "path": pane.get("path"),
                     "active": pane.get("active"), "provider": pane_provider(pane),
                     "capabilities": {"cursor_menu": bool(pane.get("pane_pid")),
+                        "position": bool(can_read_form and pane.get("pane_pid")),
                         "native_form": native_form_access(pane_provider(pane), host_id == "localhost", pane.get("pane_pid"))
                         if can_read_form else "view"},
                 })
@@ -3630,25 +3740,27 @@ def create_app(
     fed_cursor_slots = asyncio.Semaphore(8)
 
     @app.get("/api/fed/panes/{pane_id}/cursor-menu")
-    async def fed_cursor_menu(request: Request, pane_id: str):
-        actual = fed_pane_or_403(require_fed(request, "view"), pane_id)
+    async def fed_cursor_menu(request: Request, pane_id: str, observed: str = Query(default="", max_length=32)):
+        grants = require_fed(request, "view")
+        actual = fed_pane_or_403(grants, pane_id)
+        allow_navigation = "input" in grants["scopes"] and fed_policy.allows("input")
         def read():
             transport, target = pane_transport(actual, prefer_agent=True)
             if isinstance(transport, federation.FedTransport):
                 raise HTTPException(403, "这个窗格不属于此节点")
             pane = pane_or_404(actual, prefer_agent=True)
-            capture = getattr(transport, "cursor_frame", None)
-            if capture and pane.get("pane_pid") and pane_provider(pane):
-                notice = agent_prompts.cursor_menu_notice(capture(target), target, pane["pane_pid"])
-                if notice:
-                    return {"question": notice["hint"], "choices": notice["choices"], "selected": notice["selected"]}
-            return None
+            return owner_menu(transport, target, pane, actual, allow_navigation)
         try:
             async with fed_cursor_slots:
-                menu = await asyncio.to_thread(read)
+                if allow_navigation and re.fullmatch(r"[a-f0-9]{32}", observed):
+                    # Scope and pane grants have already been checked for this GET. The digest
+                    # coalesces observations only. A write always rereads the physical terminal.
+                    menu = await asyncio.to_thread(menu_samples.read, (actual, "fed/input", observed), read)
+                else:
+                    menu = await asyncio.to_thread(read)
         except (TmuxError, RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
             raise HTTPException(503, "暂时无法读取选项") from exc
-        return {"pane": actual, "menu": menu}
+        return JSONResponse({"pane": actual, "menu": menu}, headers={"Cache-Control":"private, no-store"})
 
     @app.post("/api/fed/panes/{pane_id}/input")
     async def fed_input(request: Request, pane_id: str, payload: InputRequest):
@@ -6976,13 +7088,99 @@ def create_app(
             notice = codex_native_notice(ANSI_RE.sub("", raw))
             if notice:
                 result[notice["source"]] = notice
-        if inspect_cursor and "codex_screen_notice" not in result:
-            tail = raw[-32768:]
-            if agent_prompts.possible_cursor_menu(tail) and pane_provider(pane):
-                notice = cursor_notice(transport, actual, pane, tail)
-                if notice:
-                    result["cursor_menu_notice"] = notice
+        if inspect_cursor and "codex_verified_approval" not in result:
+            notice = cursor_notice(transport, actual, pane, raw[-32768:], pane_id)
+            if notice:
+                result["cursor_menu_notice"] = notice
         return result
+
+    position_slots = asyncio.Semaphore(4)
+    active_positions = set()
+
+    async def run_position(pane_id, payload, *, child=False):
+        # A disconnected viewer must not cancel the worker or release its admission slot early.
+        task = asyncio.create_task(position_menu(pane_id, payload, child=child))
+        active_positions.add(task)
+
+        def finished(done):
+            active_positions.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
+    async def position_menu(pane_id, payload, *, child=False):
+        pane_id = resolve_pane_ref(pane_id)
+        lock = prompt_actions.setdefault(pane_id, asyncio.Lock())
+        if lock.locked():
+            raise HTTPException(409, "这个窗格正在处理另一个选择")
+        if position_slots.locked():
+            raise HTTPException(429, "正在定位的窗格较多，请稍后再试")
+        async with lock, position_slots:
+            menu_samples.invalidate(pane_id)
+            try:
+                transport, actual = pane_transport(pane_id, prefer_agent=True)
+                if isinstance(transport, federation.FedTransport):
+                    if child:
+                        raise HTTPException(403, "这个窗格不属于此节点")
+                    reply = await asyncio.to_thread(transport.client.position_menu, actual,
+                                                    payload.model_dump(exclude_none=True))
+                    if not isinstance(reply, dict) or reply.get("pane") != actual:
+                        raise HTTPException(502, "子节点返回了其他窗格的状态")
+                    notice = terminal_selection.from_evidence(reply.get("menu"), True)
+                    if not notice or not notice.get("navigation"):
+                        raise HTTPException(502, "无法核对子节点的定位结果")
+                    return {"pane":pane_id, "notice":notice}
+                if not terminal_selection.accepts(position_secret, pane_id, payload.state, payload.snapshot):
+                    raise HTTPException(409, "这张菜单已过期，请按当前画面重新选择")
+                pane = await asyncio.to_thread(pane_or_404, pane_id, prefer_agent=True)
+                pid, provider = pane.get("pane_pid"), await asyncio.to_thread(screen_provider, pane)
+                if not pid or not provider:
+                    raise HTTPException(409, "请在实时终端操作当前菜单")
+                operation = terminal_selection.digest([payload.snapshot, payload.target, payload.checked, payload.request_id])
+                if hasattr(transport, "position_menu"):
+                    evidence = await asyncio.to_thread(transport.position_menu, actual, pid, provider,
+                                                       payload.state, payload.target, payload.checked, operation)
+                elif hasattr(transport, "position_key"):
+                    def read():
+                        return terminal_selection.inspect(transport.cursor_frame(actual), actual, pid, provider, owner=True)
+
+                    menu, _ = await asyncio.to_thread(terminal_selection.locked_reconcile, actual+"/"+str(pid),
+                                                      read, transport.position_key, payload.state, payload.target,
+                                                      payload.checked, operation=operation)
+                    evidence = menu.evidence()
+                else:
+                    raise HTTPException(409, "请在实时终端操作当前菜单")
+                verified = terminal_selection.from_evidence(evidence, True)
+                if not verified or not verified.get("navigation"):
+                    raise HTTPException(503, "无法核对定位结果")
+                state = verified["navigation"]["state"]
+                evidence["navigation"]["snapshot"] = terminal_selection.ticket(position_secret, pane_id, state)
+                if child:
+                    return {"pane": pane_id, "menu": evidence}
+                return {"pane": pane_id, "notice": terminal_selection.from_evidence(evidence, True)}
+            except (terminal_selection.Changed, federation.FederationConflict) as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except federation.FederationAccessError as exc:
+                raise HTTPException(403, "目标节点没有开放这个窗格的输入权限") from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            except (TmuxError, RuntimeError, OSError, subprocess.SubprocessError, federation.FederationError) as exc:
+                LOGGER.warning("terminal navigation interrupted for %s", pane_id, exc_info=True)
+                raise HTTPException(503, "无法核对终端状态，请查看实时终端") from exc
+            finally:
+                menu_samples.invalidate(pane_id)
+
+    @app.post("/api/panes/{pane_id}/position")
+    async def owner_position(request: Request, pane_id: str, payload: TerminalPosition):
+        require_auth(request)
+        return JSONResponse(await run_position(pane_id, payload), headers={"Cache-Control":"private, no-store"})
+
+    @app.post("/api/fed/panes/{pane_id}/position")
+    async def fed_position(request: Request, pane_id: str, payload: TerminalPosition):
+        actual = fed_pane_or_403(require_fed(request, "input"), pane_id)
+        return JSONResponse(await run_position(actual, payload, child=True), headers={"Cache-Control":"private, no-store"})
 
     tail_moves: OrderedDict[str, tuple[str, float]] = OrderedDict()
 
@@ -7047,7 +7245,7 @@ def create_app(
         if task is None:
             task = tail_reads[key] = asyncio.create_task(read())
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-        return await asyncio.shield(task)
+        return JSONResponse(await asyncio.shield(task), headers={"Cache-Control":"private, no-store"})
 
     @app.get("/api/panes/{pane_id}/files")
     async def list_pane_files(request: Request, pane_id: str, path: str = "", hidden: int = 0,

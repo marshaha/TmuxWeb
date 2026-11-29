@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.27.0
+
+- Select a destination or edit checkboxes in Chat for manually started terminal sessions. Kimi questions, approvals, model and trust menus, Codex questions, model, reasoning and command approval pickers, Hermes clarify questions and Claude Code model and question menus support verified positioning. Press Enter in the live terminal to confirm. Matched native forms keep their existing Chat submission flow.
+- Recognize documented arrow and Space menus next to an editor when the foreground process, caret and highlighted option agree. Read-only viewers can inspect checkmarks and descriptions. Synchronized panes, ambiguous repeated menus and processes without a verifiable foreground identity stay read-only. Chat viewers share a short-lived sample for the same terminal output. Every write rechecks the pane identity and the selected row on its owning host. Direct SSH and WS execute the complete move on the owning host. Federation enforces the child’s input grant and avoids retrying an uncertain write.
+- Restore verified Hermes choices when closing an embedded terminal temporarily clips the prompt on a phone. Add isolated tests with real terminal clients, loopback federation and seven browser widths.
+
 ## 0.26.0
 
 - Match Codex command and file approvals to the pane hook and the outstanding request. File cards show affected paths and the patch.

@@ -38,7 +38,8 @@
 
   function observeCodexScreen(pane, screen, notice = null, checked = false) {
     if (pane !== paneNow()) return;
-    const changed = checked !== hookChecked || observedScreen === null || screenNotice?.revision !== notice?.revision || screenNotice?.selected !== notice?.selected;
+    const changed = checked !== hookChecked || observedScreen === null || screenNotice?.revision !== notice?.revision || screenNotice?.selected !== notice?.selected ||
+      screenNotice?.navigation?.snapshot !== notice?.navigation?.snapshot;
     hookChecked = checked;
     screenNotice = notice;
     observedScreen = screen ?? null;
@@ -51,6 +52,14 @@
     if (changed) showStatus(sharedStatus());
   }
 
+  function acceptPosition(pane, notice) {
+    if (pane !== paneNow() || !notice?.navigation) return;
+    // State polling can run between a successful POST and the next live tail.
+    // Publish the owner's result to both readers so neither redraws the previous choice.
+    if (screenNotice?.navigation?.identity === notice.navigation.identity) screenNotice = notice;
+    if (current?.navigation?.identity === notice.navigation.identity) current = notice;
+  }
+
   function cancelTimeout() {
     clearTimeout(hideTimer);
     clearInterval(tickTimer);
@@ -61,6 +70,7 @@
     cancelTimeout();
     $().hidden = true;
     if (cursorMessage) cursorMessage.hidden = true;
+    window.TmuxTerminalSelection?.clear();
     current = null;
     onNavigation?.();
   }
@@ -89,16 +99,41 @@
     current = data;
     currentScreen = screen;
     if (cursorMessage) {
+      window.TmuxTerminalSelection?.sync(data, paneNow());
       cursorMessage.hidden = data.source !== 'cursor_menu_notice' || !Array.isArray(data.choices);
       if (!cursorMessage.hidden) {
         $().hidden = true;
         cursorMessage.querySelector('h3').textContent = data.hint;
+        const summary = cursorMessage.querySelector('pre');
+        summary.textContent = data.summary || '';
+        summary.hidden = !data.summary;
+        cursorMessage.querySelector('ol').hidden = !!data.navigation;
+        const passive = cursorMessage.querySelector('#cursor-chat-passive');
+        passive.textContent = data.navigation_note || '仅供查看。可在下方实时终端核对。';
+        passive.hidden = !!data.navigation;
+        if (data.navigation) {
+          onNavigation?.();
+          return;
+        }
         const items = data.choices.map((text, i) => {
           const row = document.createElement('li');
           row.textContent = text;
+          if (data.checked) {
+            const check = document.createElement('input');
+            check.type = 'checkbox';
+            check.disabled = true;
+            check.checked = data.checked[i];
+            check.setAttribute('aria-label', text);
+            row.prepend(check);
+          }
           if (i === data.selected) {
             row.setAttribute('aria-current', 'true');
             row.append(document.createTextNode('（当前）'));
+          }
+          if (data.descriptions?.[i]) {
+            const detail = document.createElement('small');
+            detail.textContent = data.descriptions[i];
+            row.append(detail);
           }
           return row;
         });
@@ -190,6 +225,7 @@
     if (codexCard(found) && observedScreen !== null && found.screen_revision && found.screen_revision !== observedScreen) found = null;
     if (found?.source === 'codex_screen_notice' && observedScreen !== null && found.revision !== 'screen-' + observedScreen) found = null;
     if (found?.source === 'cursor_menu_notice' && observedScreen !== null) found = screenNotice;
+    if (screenNotice?.navigation && found?.source === 'codex_screen_notice') found = screenNotice;
     if (found?.source === 'codex_screen_notice' && found.revision === screenNotice?.revision) found = screenNotice;
     found ||= screenNotice;
     if (document.getElementById('native-form')?.matches('[data-open][data-command]') &&
@@ -204,10 +240,19 @@
       suppressed = '';
       return;
     }
+    if (manual && current?.kind === 'notice' && !actionable(current) && actionable(found)) {
+      // The hook remained open after a terminal resize. Restore its verified choices.
+      render(found);
+      return;
+    }
     if (manual && current && (lastStatus === previous || current.revision === lastStatus)) return;
     if (codexCard(found) && found.revision === retiredCodex?.revision) return;
     if (current?.revision === lastStatus) {
-      if (found.source === 'cursor_menu_notice' && found.selected !== current.selected) render(found);
+      if (found.source === 'cursor_menu_notice') {
+        if (found.navigation) window.TmuxTerminalSelection?.sync(found, paneNow());
+        if (found.selected !== current.selected || !!found.navigation !== !!current.navigation) render(found);
+        else current = found;
+      }
       return;
     }
     if (suppressed === lastStatus && Date.now() < reshowAt) return;
@@ -228,7 +273,7 @@
     }, timeoutMs);
   }
 
-  async function inspect(getter = paneNow, previousRevision = '', attempt = 0) {
+  async function inspect(getter = paneNow, previousRevision = '', attempt = 0, afterTerminal = false) {
     paneNow = getter;
     const pane = paneNow();
     if (!pane || sending) return;
@@ -241,7 +286,7 @@
     const active = () => version === epoch && paneNow() === pane && reading === request;
     manual = true;
     try {
-      const fresh = previousRevision ? '&fresh=true' : '';
+      const fresh = previousRevision || afterTerminal ? '&fresh=true' : '';
       const response = await fetch(`/api/panes/${encodeURIComponent(pane)}/prompt?inspect=true${fresh}`,
         {credentials: 'same-origin', signal: request.signal});
       const data = await response.json();
@@ -256,6 +301,11 @@
       }
       render(data.prompt || {kind: 'screen', title: '暂无已确认的交互',
         hint: '可查看屏幕原文，或点「实时作答」操作终端。', options: []}, data.screen);
+      if (afterTerminal && !actionable(current) && attempt < 3) {
+        // An embedded terminal may briefly leave the pane at phone width while it detaches.
+        // Keep the passive result visible until a fresh hook and screen match.
+        followTimer = setTimeout(() => inspect(getter, '', attempt + 1, true), [200, 500, 900][attempt]);
+      }
       if (actionable(current)) focusedOption()?.focus();
     } catch (error) {
       if (active()) render({kind: 'screen', title: '读取交互失败', hint: error.message, options: []});
@@ -420,5 +470,5 @@
     return {timeoutMs, reshowCooldownMs};
   }
 
-  window.TmuxPrompt = {start, navigation, navigateLive, inspect, closeInspection, refresh, showStatus, observeCodexScreen, configure, setAutomatic};
+  window.TmuxPrompt = {start, navigation, navigateLive, inspect, closeInspection, refresh, showStatus, observeCodexScreen, acceptPosition, configure, setAutomatic};
 })();

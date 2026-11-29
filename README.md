@@ -382,7 +382,7 @@ Tailscale MagicDNS 名字 → 100.x → 局域网）。2960 子节点也一样�
 
 ### Chat 中的交互
 
-Chat 会显示 harness 原生事件或当前 Codex 会话的待答记录。已核实的交互默认在对话末尾显示，旁边可切换为浮窗。已接入 hook 的 Hermes 单选题支持鼠标和键盘，发送前重新核对请求和题目。只有终端画面时可查看原文，点「实时作答」操作终端。接入方式见 [Chat 里的 harness 交互](docs/chat-interactions.md)。
+Chat 会显示 harness 原生事件或当前 Codex 会话的待答记录。已核实的交互默认在对话末尾显示，旁边可切换为浮窗。已接入 hook 的 Hermes 单选题支持鼠标和键盘，发送前重新核对请求和题目。手动启动的 TUI 也能在完整菜单出现时从 Chat 定位选项、同步勾选，再用实时终端的 Enter 确认。接入方式见 [Chat 里的 harness 交互](docs/chat-interactions.md)。
 
 ### 中文加粗（CommonMark 的坑）
 

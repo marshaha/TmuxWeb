@@ -3,6 +3,9 @@ from __future__ import annotations
 import base64
 import copy
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+import io
+import zipfile
 import gzip
 import hashlib
 import hmac
@@ -17,6 +20,8 @@ import socket
 import subprocess
 import time
 
+import terminal_selection
+from terminal_selection import cursor_frame_args
 import agent_status
 import agent_catalog
 import tempfile
@@ -47,13 +52,31 @@ TRANSPORTS = ("ssh", "agent")
 SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 
-def cursor_frame_args(pane_id: str) -> tuple[str, ...]:
-    """Bracket the physical viewport capture with matching pane and cursor metadata."""
-    if not PANE_ID_RE.fullmatch(pane_id):
-        raise ValueError("invalid pane id")
-    metadata = ("display-message", "-p", "-t", pane_id,
-                "#{pane_id} #{pane_pid} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag} #{pane_in_mode}")
-    return (*metadata, ";", "capture-pane", "-p", "-e", "-t", pane_id, ";", *metadata)
+@lru_cache(maxsize=1)
+def position_worker_archive():
+    root = Path(__file__).resolve().parent
+    files = ["agent_prompts.py", "terminal_selection.py", "providers/screen_layout.py",
+             "providers/kimi_screen.py", "providers/codex_screen.py", "providers/claude_screen.py",
+             "providers/hermes_screen.py", "providers/runtime_identity.py"]
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+        bundle.writestr("providers/__init__.py", "")
+        bundle.write(root / "terminal_position_worker.py", "__main__.py")
+        for name in files:
+            bundle.write(root / name, name)
+    return archive.getvalue()
+
+
+# The payload argument contains only bounded pane identity, hashes and target indices.
+# The program on stdin is always assembled from the service's own release files.
+POSITION_BOOTSTRAP = """
+import os, runpy, sys, tempfile
+with tempfile.TemporaryDirectory(prefix="tmuxweb-position-") as directory:
+    path = os.path.join(directory, "worker.pyz")
+    with open(path, "wb") as stream:
+        stream.write(sys.stdin.buffer.read())
+    runpy.run_path(path, run_name="__main__")
+"""
 
 
 def prompt_region_lines(screen: str, lines: int = 3) -> list[str]:
@@ -1946,11 +1969,37 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         return json.loads(result.stdout) if result.returncode == 0 else []
 
     def cursor_frame(self, pane_id: str) -> str:
-        command = "${TMUX_BIN:-tmux} " + shlex.join(cursor_frame_args(pane_id))
-        result = self.run(command, timeout=self.capture_timeout or 15)
+        command = "${TMUX_BIN:-tmux} " + shlex.join(cursor_frame_args(pane_id, foreground=True))
+        result = self.run(command, timeout=self.capture_timeout or 5)
         if result.returncode:
             raise RuntimeError("remote cursor capture failed")
         return result.stdout.decode(errors="replace")
+
+    def inspect_position(self, pane, pid, provider):
+        return self._position_worker({"action": "inspect", "pane": pane, "pid": str(pid), "provider": provider})
+
+    def position_menu(self, pane, pid, provider, state, target, checked, operation):
+        return self._position_worker({"action": "position", "pane": pane, "pid": str(pid), "provider": provider,
+                                      "state": state, "target": target, "checked": checked, "operation": operation})
+
+    def _position_worker(self, payload):
+        result = self.run(shlex.join(["python3", "-I", "-c", POSITION_BOOTSTRAP, json.dumps(payload)]),
+                          input_bytes=position_worker_archive(), timeout=15)
+        if result.returncode:
+            raise RuntimeError("remote terminal-position worker unavailable")
+        try:
+            reply = json.loads(result.stdout)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("invalid terminal-position response from host") from exc
+        if not isinstance(reply, dict):
+            raise RuntimeError("invalid terminal-position response from host")
+        if reply.get("status") == "changed":
+            raise terminal_selection.Changed("远端选项已变化，请重新查看")
+        if reply.get("status") == "invalid":
+            raise ValueError("远端菜单不支持这组选择")
+        if reply.get("status") != "ok" or "menu" not in reply:
+            raise RuntimeError("remote terminal-position request could not be verified")
+        return reply["menu"]
 
     @staticmethod
     def _capture_ansi_command(pane_id: str, history: int = 5000, visible_only: bool = False) -> str:

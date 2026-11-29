@@ -141,8 +141,27 @@
   #cursor-chat h3{margin:0;font-family:inherit;font-size:1em;line-height:1.45;font-weight:600}
   #cursor-chat ol{padding-inline-start:1.75em;margin:.45em 0}
   #cursor-chat li{padding:.15em .3em;line-height:1.45}
+  #cursor-chat li small{display:block}
   #cursor-chat li[aria-current]{color:var(--accent);font-weight:600}
   #cursor-chat small{color:var(--muted)}
+  #terminal-position{max-inline-size:100%}
+  #terminal-position[hidden],#cursor-chat ol[hidden],#cursor-chat small[hidden]{display:none}
+  #terminal-position-summary{white-space:pre-wrap;overflow-wrap:anywhere;max-inline-size:100%;font:inherit;margin:.4em 0}
+  #terminal-position fieldset{min-inline-size:0;border:0;margin:0;padding:0}
+  #terminal-position legend{color:var(--muted);font-size:.875em;max-inline-size:100%;white-space:normal}
+  #terminal-position label{display:flex;align-items:center;gap:.6em;min-block-size:40px;cursor:pointer}
+  #terminal-position input{flex:none;accent-color:var(--accent)}
+  #terminal-position label[aria-current]{font-weight:600;color:var(--accent)}
+  #terminal-position .position-current{display:none;margin-inline-start:.4em;font-size:.78em;color:var(--muted);font-weight:normal}
+  #terminal-position [aria-current] .position-current{display:inline}
+  #terminal-position label small{display:block;font-weight:normal}
+  #terminal-position label span{min-inline-size:0;overflow-wrap:anywhere}
+  #terminal-position .position-actions{display:flex;flex-wrap:wrap;gap:6px}
+  #terminal-position button{max-inline-size:100%;min-block-size:38px;padding:5px 10px;border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--ink);font:inherit;white-space:normal;overflow-wrap:anywhere}
+  #terminal-position button[type=submit]:enabled{background:var(--accent);color:white}
+  #terminal-position button:disabled{opacity:.6}
+  #terminal-position [role=status]{margin:6px 0 0;color:var(--muted);font-size:.875em}
+  #terminal-position [role=status]:empty{display:none}
   #native-form[hidden]{display:none}
   #native-form .assistant-body{overflow-wrap:anywhere}
   #native-form label:has(input:checked){color:var(--accent);font-weight:600}
@@ -260,7 +279,11 @@
       <button class="cs-btn" id="cs-next" type="button" title="下一个（Enter）" aria-label="下一个">↓</button>
       <button class="cs-btn cs-close" id="cs-close" type="button" title="关闭（Esc）" aria-label="关闭搜索">×</button>
     </div><div class="scroll" id="scroll"><div class="empty" id="empty"><div><strong>选择一个 tmux 会话</strong>实时查看内容，并在下方继续输入</div></div><div class="earlier-bar" id="earlier-bar" hidden><button class="earlier-btn" id="load-earlier" type="button">加载更早的消息</button></div><div class="transcript" id="transcript"><div id="transcript-messages"></div><article class="chat-message assistant" id="native-form" hidden aria-labelledby="native-form-title"><div class="assistant-body"><h3 id="native-form-title"></h3><select id="native-request" aria-label="选择待处理请求" hidden></select><form hidden aria-labelledby="native-form-title"><div class="native-fields"></div><button type="submit">提交全部答案</button></form><p role="status"></p><button id="native-open-terminal" class="native-terminal" type="button" aria-controls="live-tail-surface live-keys-nav">展开实时终端</button></div></article></div><aside id="relay-receipts" aria-label="发出的中继消息" hidden></aside><div class="message-shell" id="message-shell" hidden><div class="agent-label"><span class="agent-mark" id="agent-mark">T</span><span id="agent-name">tmux</span></div><div class="terminal-frame"><pre class="capture-output" id="terminal"></pre></div></div><article class="chat-message assistant" id="cursor-chat" hidden aria-labelledby="cursor-chat-question">
-<div class="assistant-body"><h3 id="cursor-chat-question"></h3><ol aria-label="终端选项"></ol><small>根据终端画面识别 · 仅供查看</small></div>
+<div class="assistant-body"><h3 id="cursor-chat-question"></h3><pre id="terminal-position-summary" hidden></pre><ol aria-label="终端选项"></ol><small id="cursor-chat-passive">根据终端画面识别 · 仅供查看</small>
+<form id="terminal-position" hidden aria-labelledby="cursor-chat-question">
+<fieldset><legend>先选好，再同步到终端。最终确认在终端完成。</legend><div class="position-options"></div></fieldset>
+<div class="position-actions"><button type="submit" disabled>定位到此选项</button><button id="position-terminal" type="button" aria-controls="live-tail-surface live-keys-nav">打开实时终端</button></div><p role="status"></p>
+</form></div>
 </article><div id="chat-activity"><section id="live-tail" class="live-tail" aria-label="终端片段" hidden><div id="live-tail-head"><button id="live-tail-toggle" type="button" aria-expanded="true" aria-controls="live-tail-surface">实时终端</button></div><div id="live-tail-surface"><pre id="live-tail-text" aria-label="实时终端输出" aria-description="桌面键盘可操作终端，Shift 加 Escape 退出"></pre><button type="button" id="live-keyboard-toggle" aria-controls="live-keys-nav" aria-expanded="false" aria-label="终端按键" title="终端按键"><svg class="ico" aria-hidden="true"><use href="#i-keyboard"/></svg></button><fieldset id="live-keys-nav" aria-label="实时终端按键" hidden disabled>
 <button type="button" id="codex-followup-key" data-key="S-Left" aria-label="打开 Codex 待答题" hidden>Shift+←</button>
 <button type="button" data-key="Up" aria-label="向上">↑</button>

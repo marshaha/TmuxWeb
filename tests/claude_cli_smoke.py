@@ -10,12 +10,13 @@ import sys
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import claude_chat
 import chat_ipc
+from tests.fixtures.claude_model import Model
 
 
 def main(binary):
@@ -23,47 +24,9 @@ def main(binary):
     question = {"questions": [{"question": "Fixture colors?", "header": "Colors", "multiSelect": True,
                                "options": [{"label": c, "description": c} for c in ("Blue", "Green")]}]}
 
-    class Model(BaseHTTPRequestHandler):
-        def log_message(self, *_):
-            pass
-
-        def do_POST(self):
-            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if self.path.split("?")[0] != "/v1/messages":
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b'{"input_tokens":8}')
-                return
-            answered = [part for m in request.get("messages", []) if isinstance(m["content"], list)
-                        for part in m["content"] if part.get("tool_use_id") == "toolu_fixture"]
-            tool_results.extend(answered)
-            block = ({"type":"text","text":"fixture complete"} if answered else
-                     {"type":"tool_use","name":"AskUserQuestion","id":"toolu_fixture","input":question})
-            reason = "end_turn" if answered else "tool_use"
-            message = {"id":"msg_fixture","type":"message","role":"assistant","model":request.get("model"),
-                       "content":[block],"stop_reason":reason,"stop_sequence":None,
-                       "usage":{"input_tokens":8,"output_tokens":8}}
-            self.send_response(200)
-            if not request.get("stream"):
-                self.send_header("Content-Type","application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps(message).encode())
-                return
-            self.send_header("Content-Type","text/event-stream")
-            self.end_headers()
-            def event(name, **kw):
-                body = json.dumps(dict(type=name, **kw))
-                self.wfile.write(f"event: {name}\ndata: {body}\n\n".encode())
-            event("message_start", message=dict(message,content=[],stop_reason=None))
-            event("content_block_start", index=0, content_block=dict(block, **({"input":{}} if not answered else {"text":""})))
-            delta = ({"type":"text_delta","text":"fixture complete"} if answered else
-                     {"type":"input_json_delta","partial_json":json.dumps(question)})
-            event("content_block_delta",index=0,delta=delta)
-            event("content_block_stop",index=0)
-            event("message_delta",delta={"stop_reason":reason,"stop_sequence":None}, usage={"output_tokens":8})
-            event("message_stop")
-
     with tempfile.TemporaryDirectory(dir="/tmp",prefix="cchat-") as directory, ThreadingHTTPServer(("127.0.0.1",0),Model) as server:
+        server.question = question
+        server.tool_results = tool_results
         threading.Thread(target=server.serve_forever, daemon=True).start()
         tmux = ["tmux", "-S", directory+"/tmux.sock", "-f", "/dev/null"]
         env = {"HOME":directory, "PATH":os.defpath, "ANTHROPIC_BASE_URL":f"http://127.0.0.1:{server.server_port}",

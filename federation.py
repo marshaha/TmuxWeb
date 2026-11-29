@@ -53,6 +53,10 @@ class FederationError(Exception):
     """Anything the caller should surface as a 4xx/503 rather than a traceback."""
 
 
+class FederationConflict(FederationError):
+    """Owner rejected a stale interaction."""
+
+
 class FederationAccessError(FederationError):
     """The child rejected its credential or the requested scope."""
 
@@ -479,6 +483,7 @@ class FedClient:
         self.fallback_url = (fallback_url or "").rstrip("/")
         self.token = token or ""
         self.timeout = timeout
+        self._read_url = ""
 
     def _urls(self) -> list[str]:
         return [url for url in (self.base_url, self.fallback_url) if url]
@@ -492,7 +497,9 @@ class FedClient:
             request.add_header("User-Agent", USER_AGENT)
             try:
                 with urllib.request.urlopen(request, timeout=timeout or self.timeout) as response:
-                    return json.loads(response.read().decode("utf-8", "replace") or "{}")
+                    payload = json.loads(response.read().decode("utf-8", "replace") or "{}")
+                    self._read_url = base
+                    return payload
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "replace")[:200]
                 if "1010" in detail:
@@ -505,9 +512,9 @@ class FedClient:
         raise FederationError("; ".join(errors) or "node has no address")
 
     def _call(self, method: str, path: str, data: bytes | None = None,
-              headers: dict | None = None, timeout: float | None = None, raw: bool = False):
+              headers: dict | None = None, timeout: float | None = None, raw: bool = False, once: bool = False):
         errors = []
-        for base in self._urls():
+        for base in (self._urls()[:1] if once else self._urls()):
             request = urllib.request.Request(base + path, method=method, data=data)
             request.add_header("Authorization", f"Bearer {self.token}")
             request.add_header("User-Agent", USER_AGENT)
@@ -524,6 +531,8 @@ class FedClient:
                 if "1010" in detail:
                     detail += "（Cloudflare 把这类请求当成机器人封了：换成 tailnet/局域网地址直连，或让对面放行）"
                 errors.append(f"{base}: HTTP {exc.code} {detail}")
+                if once and exc.code == 409:
+                    raise FederationConflict("子节点的选项已变化，请重新选择") from exc
                 if exc.code in (401, 403):
                     raise FederationAccessError(errors[-1]) from exc
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
@@ -603,10 +612,23 @@ class FedClient:
         # 对端列 pane 时可能还在等它自己的 SSH 主机，给宽一点；调用方另有缓存
         return self._get("/api/fed/panes", timeout=timeout).get("panes") or []
 
-    def cursor_menu(self, pane_id: str) -> dict | None:
+    def cursor_menu(self, pane_id: str, observed: str = "") -> dict | None:
         quoted = urllib.parse.quote(pane_id, safe="")
-        data = self._get(f"/api/fed/panes/{quoted}/cursor-menu")
+        query = "?" + urllib.parse.urlencode({"observed": observed}) if observed else ""
+        data = self._get(f"/api/fed/panes/{quoted}/cursor-menu"+query)
         return data.get("menu") if isinstance(data, dict) and data.get("pane") == pane_id else None
+
+    def position_menu(self, pane_id: str, payload: dict):
+        path = "/api/fed/panes/" + urllib.parse.quote(pane_id, safe="") + "/position"
+        client = self
+        if self.fallback_url:
+            # Resolve failover on a harmless read. A lost response to a write must never replay keys.
+            self.ping()
+            if not self._read_url:
+                raise FederationError("could not determine the reachable child address")
+            client = FedClient(self._read_url, "", self.token, self.timeout)
+        return client._call("POST", path, json.dumps(payload).encode(), {"Content-Type": "application/json"},
+                            timeout=12, once=True)
 
     def capture(self, pane_id: str, history: int = 80, *, prefer_agent: bool = False, color: bool = False) -> str:
         quoted = urllib.parse.quote(pane_id, safe="")

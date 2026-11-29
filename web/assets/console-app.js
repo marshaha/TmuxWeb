@@ -430,7 +430,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
   const harnessForms = window.TmuxHarnessInteractions;
   function syncNativeForm(poll=false){
     const pane=state.mode==='chat' && state.panes.find(p=>p.id===state.selected);
-    const signal=pane && state.needsInput?.get(pane.id);
+    const observed=pane && state.needsInput?.get(pane.id);
+    const signal=observed?.source==='cursor_menu_notice' ? null : observed;
     const followup=tailLoop?.pane===pane?.id && tailLoop?.followup;
     if(pane && (followup || harnessForms.codex.notice(signal)))state.codexFormPane=pane.id;
     const context={pane,signal,followup,transcript:state.transcriptProvider,
@@ -2639,6 +2640,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     };
     async function tick(){
       let delay=1500;
+      const positionGeneration=window.TmuxTerminalSelection?.generation();
       loop.reading=true;
       try{
         const data=await api('/api/panes/'+encodeURIComponent(id)+'/tail?lines=12&color=1',{signal:loop.controller.signal});
@@ -2657,8 +2659,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
           syncProgress();
         }
         showApprovalHint(approval);
-        const notice=data.codex_verified_approval || data.codex_screen_notice || data.cursor_menu_notice;
-        window.TmuxPrompt?.observeCodexScreen(id, data.codex_screen_revision || '', notice, data.codex_hook_checked===true);
+        const notice=data.codex_verified_approval || (data.cursor_menu_notice?.navigation && data.cursor_menu_notice) ||
+          data.codex_screen_notice || data.cursor_menu_notice;
+        if(positionGeneration===window.TmuxTerminalSelection?.generation())
+          window.TmuxPrompt?.observeCodexScreen(id, data.codex_screen_revision || '', notice, data.codex_hook_checked===true);
         const noticeRevision=notice?.revision || '';
         if((loop.noticeRevision || '')!==noticeRevision)window.TmuxNeedsYouInbox?.noticeChanged();
         loop.noticeRevision=noticeRevision;
@@ -2684,7 +2688,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         $('codex-followup-key').hidden=true;
         window.TmuxPrompt?.showStatus(currentInteraction());
         showApprovalHint(false);
-        window.TmuxPrompt?.observeCodexScreen(id, '');
+        if(positionGeneration===window.TmuxTerminalSelection?.generation())window.TmuxPrompt?.observeCodexScreen(id, '');
         tailNav.disabled=true;
         loop.keys.length=0;
         pre.textContent='暂时无法读取终端，稍后重试';
@@ -2712,10 +2716,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
     syncLiveTail();
     if(tailLoop?.pane!==state.selected)return;
     expandTailKeys(true);
-    keyboardToggle.focus({preventScroll:true});
+    const focusTarget=desktopKeys.matches?tailText:keyboardToggle;
+    focusTarget.focus({preventScroll:true});
     keyboardToggle.scrollIntoView({block:'nearest',inline:'nearest'});
   }
   $('native-open-terminal').onclick=openInlineTerminal;
+  $('position-terminal').onclick=openInlineTerminal;
+  $('terminal-position').addEventListener('position-refresh',()=>tailLoop?.refresh());
   $('live-tail-toggle').onclick=()=>{
     const open=$('live-tail-toggle').getAttribute('aria-expanded')==='true';
     collapsedTailPane=open?state.selected:null;
@@ -3784,8 +3791,9 @@ try{localStorage.removeItem('tmux-files-mode');}catch{}syncVisualViewport();if(l
     currentInteraction, toast, undefined, openInlineTerminal);
   $('inspect-interaction').onclick=()=>{
     if($('inspect-interaction').hidden)return;
+    const afterTerminal=!$('chat-reply-panel').hidden;
     closeChatReply();
-    window.TmuxPrompt?.inspect(()=>state.mode==='chat'?state.selected:null);
+    window.TmuxPrompt?.inspect(()=>state.mode==='chat'?state.selected:null,'',0,afterTerminal);
   };
   setInterval(()=>{if(!document.hidden){syncNativeForm(true);refreshPaneStates();}},9000);
   // 子 agent 调用图：只在抽屉打开时轮询

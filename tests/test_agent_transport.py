@@ -731,6 +731,56 @@ class AgentTransportTests(unittest.TestCase, _UvicornServer):
         self.assertTrue(self._wait_online(self.host_id, False))
 
     # -- operations through the agent -----------------------------------------
+    @unittest.skipUnless(sys.platform.startswith("linux"), "foreground identity uses procfs")
+    def test_menu_worker_reads_and_positions_over_one_ws_request_each(self):
+        import os
+        import pty
+        from types import SimpleNamespace
+        from plugins.agent.agent import run_exec
+        from tests.test_terminal_selection import question
+        import terminal_selection
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # The worker reads the foreground group from the real pane owner.
+            # Give its synthetic screen a private controlling terminal as well.
+            master, slave = pty.openpty()
+            self.addCleanup(os.close, master)
+            self.addCleanup(os.close, slave)
+            proc = subprocess.Popen(["/bin/sh", "-c", 'exec <"$1"; echo ready; exec sleep 60',
+                                     "fixture", os.ttyname(slave)], start_new_session=True, stdout=subprocess.PIPE)
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.terminate)
+            self.addCleanup(proc.stdout.close)
+            self.assertEqual(proc.stdout.readline(), b"ready\n")
+            pid = str(proc.pid)
+            for selected in (0, 1):
+                (root / f"frame{selected}").write_text(question(selected).replace("%4 123 ", "%4 "+pid+" "))
+            wrapper = root / "tmux-fixture"
+            wrapper.write_text("#!/usr/bin/env python3\n"
+                "from pathlib import Path\nimport sys\n"
+                "root=Path(__file__).parent\n"
+                "if sys.argv[1]=='display-message':\n"
+                "    sys.stdout.write((root/('frame1' if (root/'moved').exists() else 'frame0')).read_text())\n"
+                "elif sys.argv[1]=='if-shell' and sys.argv[-2]=='send-keys -t %4 Down':\n"
+                "    (root/'moved').touch()\n"
+                "else: sys.exit(2)\n")
+            wrapper.chmod(0o700)
+
+            def execute(op):
+                command = "env HOME=" + shlex.quote(directory) + " " + op["command"]
+                return run_exec(dict(op, command=command), SimpleNamespace(path=str(wrapper)))
+
+            agent = self._connect_agent(exec_handler=execute)
+            runner = self._transport()
+            first = runner.inspect_position("%4", pid, "kimi")
+            result = runner.position_menu("%4", pid, "kimi", first["navigation"]["state"],
+                                          1, None, terminal_selection.digest("one browser click"))
+            self.assertEqual((first["selected"], result["selected"]), (0, 1))
+            self.assertEqual(len(agent.received), 2)
+            self.assertTrue(all(len(batch["ops"]) == 1 for batch in agent.received))
+            self.assertTrue((root/"moved").exists())
+
     def test_exec_round_trip_and_a_two_op_batch(self):
         agent = self._connect_agent()
         self.assertEqual(agent.welcome["host_id"], self.host_id)
