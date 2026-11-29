@@ -512,10 +512,9 @@ class HomeBoardTests(unittest.TestCase):
         self.assertIn("Date.now() - lastAt > 15000", page)
         self.assertIn("setInterval(() => { if (!document.hidden) load(); }, 120000);", page)
 
-    def test_the_console_opens_on_the_board_when_there_is_nothing_to_restore(self):
+    def test_the_console_stays_open_when_there_is_nothing_to_restore(self):
         page = self.console_surface()
-        self.assertIn("landOnBoard", page)
-        self.assertIn("location.replace('/home')", page)
+        self.assertNotIn("location.replace('/home')", page)
         # 访问记录搬进共用模块，控制台在 selectPane 里调它
         self.assertIn("TmuxRecents.touch(id)", page)
         self.assertIn("body: JSON.stringify({pane})", self.recent_script())

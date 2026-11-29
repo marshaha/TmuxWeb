@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.28.1
+
+- Open the Chat console on first visit and keep the Home sidebar’s Chat link usable without recent panes. Open the shared Settings dialog directly from the Home sidebar.
+
 ## 0.28.0
 
 - Preview conversation history and a new request in Chat’s model menu, then continue in another existing harness session. Structured local Claude Code and Kimi sessions can accept directly. Ordinary terminal sessions open with a draft for manual sending. Confirmed target transcript entries provide the cursor for incremental handoffs.

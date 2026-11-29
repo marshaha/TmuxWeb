@@ -3753,7 +3753,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
 // 会跨页面加载记住的偏好。以前这里会读 localStorage，于是你上次开着文件面板，之后每次
 // 进 chat（主页卡片、多窗口、直接链接）侧栏都先弹文件管理，看起来像是随机的。
 try{localStorage.removeItem('tmux-files-mode');}catch{}syncVisualViewport();if(localStorage.getItem('tmux-sidebar-collapsed')==='1'&&!isMobile())document.querySelector('.app').classList.add('sidebar-collapsed');
-  (function landOnBoard(){
+  (function restoreConsoleLocation(){
     const initialParams=new URLSearchParams(location.search);
     if(['new','1'].includes(initialParams.get('projects'))&&!initialParams.has('pane')){
       setProjectView(true);
@@ -3771,7 +3771,6 @@ try{localStorage.removeItem('tmux-files-mode');}catch{}syncVisualViewport();if(l
     if(initialMode==='terminal')setMode('terminal');
     const wanted=(initialParams.get('pane')||localStorage.getItem('tmux-last-pane')||'').trim();
     state.wantedPane=wanted||null;
-    if(!wanted&&!initialParams.has('inbox')&&!initialParams.has('settings'))location.replace('/home');
   })();
   // 「最近」块现在是三个页面共用的一份实现（assets/recents.js）
   if(window.TmuxRecents){

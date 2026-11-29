@@ -696,7 +696,7 @@ curl -X POST https://your-host/api/remote-hosts -H "Authorization: Bearer $TOKEN
 - **键盘弹出时终端只收缩、不跳变**：终端模式的顶栏在输入时不隐藏（旧行为会让终端多出 58px，看起来像整体变大），关闭键盘（失焦）时除了恢复可视高度还会重新 `fit` 一次，行列随即复原
 - **键盘弹出不再"重新渲染"**：以前 `visualViewport` 变化（键盘动画期间会连续触发）+ `ResizeObserver` 每帧都 `fit()` 一次并 `xterm.refresh(0, rows-1)` 全屏重绘，每次 `fit()` 还会无条件给 PTY 发 `resize` —— tmux 收到行列变化就整屏重画。现在改成：布局立刻跟随可视高度（`--visual-height`/`--visual-top`，所以是"抬高"而不是重画），`fit` 只在行列真的变了才做一次并通知 PTY，`ResizeObserver` 合并成 90ms 一次，滚到中间的读者位置不被打断。实测键盘弹出/收起各只发 1 条 `resize`（`rows 41→20`）
 - **登录保留深链**：未登录访问 `/?pane=...`、`/preview?pane=...` 会跳 `?next=`，登录后回到原地址（`next` 只接受站内路径，`//evil` 之类直接回 `/`）
-- **进入首页**：没有 `?pane=` 也没有「上次打开的 pane」时，`/` 自动跳到 `/home`（有上次 pane 时仍直接恢复到那个会话，刷新不会把你踢回首页）
+- **进入控制台**：打开 `/` 即进入 Chat。指定或记住的 pane 仍可恢复；首次访问也可直接使用控制台。`/home` 保留会话看板，侧栏可进入聊天或打开设置。
 - **最近访问**：主页在「收藏」下面列出**最近打开的 4 个 pane**（点一下就回控制台）。记录来自控制台的选中动作（`POST /api/home/recent`），标题/主机/session 取自 `/api/hosts` 快照，状态取自状态扫描，所以这一段自己不读 transcript、几乎瞬时
 - **busy/idle 怎么判**：按可信度从高到低取第一个有结论的来源（`/api/panes/status` 会带 `status_source` 告诉你是哪一个）：
   1. **agent 自己的会话文件**（`session`，最准）：每个 agent 在回合结束时都会写一条明确记录，只读文件末尾 64KB 的一条记录，不解析整份 transcript ——

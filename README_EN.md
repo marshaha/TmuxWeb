@@ -724,8 +724,7 @@ previous agent turn; capped at 6000 chars). Plus a status badge (busy / idle / o
   keeps their place. Measured: one `resize` (`rows 41→20`) per keyboard transition.
 - **Login keeps deep links** — an unauthenticated `/?pane=...` redirects to `?next=` and comes back after signing in (only same-origin
   paths are accepted; `//evil` falls back to `/`).
-- **Landing** — `/` redirects to `/home` when there is neither a `?pane=` nor a remembered pane; with a remembered pane the
-  console restores it, so refreshing the console does not eject you.
+- **Landing** — `/` opens the Chat console, including on a new installation. It restores the requested or remembered pane when available. The board is at `/home`; its sidebar opens Chat and Settings.
 - **Recent visits** — the board lists the four panes you opened last (one click back to the console). Visits are recorded by the
   console (`POST /api/home/recent`); titles/hosts come from the `/api/hosts` snapshot and status from the sweep, so the section
   never reads a transcript itself.
