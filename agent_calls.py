@@ -192,6 +192,15 @@ class AgentCallStore:
             self._connection.execute("CREATE INDEX IF NOT EXISTS calls_child ON calls (child, created)")
             self._connection.commit()
 
+    def claim_handoff(self, revision: str) -> bool:
+        """Claim a terminal delivery before the paste, including across workers and restarts."""
+        now = time.time()
+        with self._lock, self._connection:
+            self._connection.execute("CREATE TABLE IF NOT EXISTS handoff_deliveries (revision TEXT PRIMARY KEY, created REAL NOT NULL)")
+            self._connection.execute("DELETE FROM handoff_deliveries WHERE created < ?", (now-86400,))
+            return bool(self._connection.execute(
+                "INSERT OR IGNORE INTO handoff_deliveries VALUES (?,?)", (revision, now)).rowcount)
+
     def start(self, parent: str, child: str, question: str, source: str = "", timeout: float = 0, *, delegate=False) -> Call:
         call = Call(id=uuid.uuid4().hex[:12], parent=parent or "", child=child or "",
                     question=(question or "")[:MAX_TEXT], reply="", status="running",

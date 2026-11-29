@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.28.0
+
+- Preview conversation history and a new request in Chat’s model menu, then continue in another existing harness session. Structured local Claude Code and Kimi sessions can accept directly. Ordinary terminal sessions open with a draft for manual sending. Confirmed target transcript entries provide the cursor for incremental handoffs.
+
 ## 0.27.0
 
 - Select a destination or edit checkboxes in Chat for manually started terminal sessions. Kimi questions, approvals, model and trust menus, Codex questions, model, reasoning and command approval pickers, Hermes clarify questions and Claude Code model and question menus support verified positioning. Press Enter in the live terminal to confirm. Matched native forms keep their existing Chat submission flow.

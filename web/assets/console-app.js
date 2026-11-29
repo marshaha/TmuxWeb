@@ -3338,6 +3338,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(!pane||!text.trim()||attachmentsPending())return;
     // 条带在按 Enter 这一刻就收起来（以前等 POST 回来才清，那一秒图片还留着）
     // agent 正忙：排到服务端队列，等这一轮结束自动发（以前是直接塞进去，容易被吞）
+    if(typed.startsWith('[TmuxWeb handoff v1 ') && (state.waiting || prompt)){
+      setSendState(state.waiting?'请等目标空闲后再发送交接':'交接草稿请单独发送','bad');
+      return;
+    }
     if(!prompt&&state.waiting){
       try{
         const data=await enqueueMessage(text);
@@ -3707,6 +3711,23 @@ import {marked} from '/assets/marked.esm.js?v=1';
   }
   try{applyPauseButton(localStorage.getItem('tmux-pause-button')==='on');}catch{applyPauseButton(false);}
   window.addEventListener('tmuxweb:pause-button',event=>applyPauseButton(!!event.detail));$('fav-toggle').onclick=()=>{if(state.selected)toggleFavorite(state.selected);};
+  window.TmuxHandoff.setup({
+    api, selected:()=>state.selected,
+    targets:()=>state.panes.filter(p=>isAgentPane(p.id)).map(p=>({
+      id:p.id, label:[paneLabel(p),p.provider||p.command,p.custom_name||p.session||p.title,p.host_name||p.host_id].filter(Boolean).join(' · ')
+    })),
+    openTarget:(id,text)=>{
+      if(!state.panes.some(p=>p.id===id)) throw new Error('目标已关闭');
+      if(text && state.drafts.get(id)?.trim()) throw new Error('目标已有草稿，请先处理目标草稿');
+      selectPane(id);
+      if(text){
+        input.value=text;
+        state.drafts.set(id,text);
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+      }
+    },
+    closeMenu:()=>openModelMenu(false), toast
+  });
   $('model-toggle').onclick=()=>{const open=$('model-menu').hidden;openModelMenu(open);if(open)loadPaneModels(state.selected);};$('model-filter').oninput=event=>filterModels(event.target.value);document.addEventListener('click',event=>{if($('model-menu').hidden)return;const wrap=$('model-pick-wrap');if(!wrap.contains(event.target))openModelMenu(false);});document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('model-menu').hidden)openModelMenu(false);});$('route-switch').onclick=cycleRoute;paintRoute(currentRoute());window.addEventListener('tmux-route-change',()=>paintRoute(currentRoute()));$('pane-close').onclick=()=>openPaneCloseDialog();$('pane-close-cancel').onclick=()=>$('pane-close-dialog').close();$('pane-close-confirm').onclick=()=>closeSelectedPane();$('refresh').onclick=()=>{if(state.selected&&state.mode==='chat')refreshTranscript(state.selected,{force:true,refresh:true});loadPanes(true);};$('menu').onclick=openSidebar;$('sidebar-close').onclick=closeSidebar;$('drawer-backdrop').onclick=closeSidebar;$('chat-mode').onclick=()=>setMode('chat');$('terminal-mode-button').onclick=()=>setMode('terminal');$('fullscreen').onclick=toggleFullscreen;$('share-button').onclick=()=>{$('share-result').textContent='';$('share-slug').value=`share-${Date.now().toString(36)}`;$('share-allow-input').checked=true;$('share-allow-model').checked=false;$('share-allow-model').disabled=!(state.panes.find(p=>p.id===state.selected)?.provider||isAgentPane(state.selected));$('share-allow-terminal').checked=false;$('share-dialog').showModal();};$('share-cancel').onclick=()=>$('share-dialog').close();$('share-form').onsubmit=createShare;document.addEventListener('fullscreenchange',syncFullscreen);document.addEventListener('visibilitychange',()=>{clearTimeout(state.hiddenTimer);if(document.hidden&&state.mode==='terminal')state.hiddenTimer=setTimeout(()=>{if(document.hidden&&state.mode==='terminal')setMode('chat');},15000);});window.addEventListener('beforeunload',closeConnections);document.addEventListener('keydown',e=>{if(e.key==='Escape'){if($('sidebar').classList.contains('open'))closeSidebar();else if($('main').classList.contains('fullscreen-fallback'))toggleFullscreen();}});send.onclick=()=>{if(state.mode==='chat'&&state.selected&&agentWorking()&&!input.value.trim()){stopAgent();return;}sendInput();};input.addEventListener('focus',()=>setComposing(true));input.addEventListener('blur',()=>setTimeout(()=>setComposing(keyboardWanted()),120));input.oninput=()=>{syncSendButton();input.style.height='auto';input.style.height=Math.min(input.scrollHeight,82)+'px';if(state.selected)state.drafts.set(state.selected,input.value);refreshInputComplete(true);};input.onkeydown=e=>{
     // 补全弹窗打开时，方向键/Enter/Tab/Esc 归补全；Esc 只关弹窗，不停 agent。
     if(!completeOpen && completeMatch && e.key==='Escape'){e.preventDefault();completeSuppressed=true;closeInputComplete();return;}

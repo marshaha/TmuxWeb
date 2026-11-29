@@ -14,6 +14,8 @@ class Model(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"input_tokens":8}')
             return
+        if hasattr(self.server, "received_messages"):
+            self.server.received_messages.extend(request.get("messages", []))
         answered = [part for m in request.get("messages", []) if isinstance(m["content"], list)
                     for part in m["content"] if part.get("tool_use_id") == "toolu_fixture"]
         self.server.tool_results.extend(answered)

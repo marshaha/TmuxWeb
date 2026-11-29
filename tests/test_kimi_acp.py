@@ -67,7 +67,11 @@ class KimiForms(unittest.TestCase):
                         self.fail("timed out waiting for isolated ACP peer")
                     until(lambda:kimi_acp.query(pid,pane).get("session"))
                     text="hello\nworld"
-                    self.assertEqual(kimi_acp.query(pid,pane,{"prompt":text})["status"],"submitted")
+                    session=kimi_acp.query(pid,pane,{"binding":True})["session"]
+                    handoff={"session":session,"handoff":"b"*64,"text":text}
+                    self.assertEqual(kimi_acp.query(pid,pane,dict(handoff,session="old"))["status"],"stale")
+                    for _ in range(2):
+                        self.assertEqual(kimi_acp.query(pid,pane,handoff)["status"],"submitted")
                     form=until(lambda:kimi_acp.query(pid,pane).get("form"))
                     self.assertIn("echo fixture",form["questions"][0]["description"])
                     self.assertEqual(kimi_acp.query(pid,"%999")["status"],"closed")

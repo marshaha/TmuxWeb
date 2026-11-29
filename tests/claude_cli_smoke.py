@@ -15,6 +15,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import claude_chat
+import chat_handoff
+import transcript_reader
 import chat_ipc
 from tests.fixtures.claude_model import Model
 
@@ -25,6 +27,7 @@ def main(binary):
                                "options": [{"label": c, "description": c} for c in ("Blue", "Green")]}]}
 
     with tempfile.TemporaryDirectory(dir="/tmp",prefix="cchat-") as directory, ThreadingHTTPServer(("127.0.0.1",0),Model) as server:
+        server.received_messages = []
         server.question = question
         server.tool_results = tool_results
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -49,8 +52,19 @@ def main(binary):
                 return chat_ipc.query(pid,pane,action,provider="claude")
             try:
                 until(lambda: query({"binding": True}).get("session"))
-                assert query({"prompt":"Ask the fixture question"})["status"] == "submitted"
+                session = query({"binding":True})["session"]
+                rollout = json.dumps({"type":"response_item","payload":{"type":"message","role":"assistant",
+                    "content":[{"type":"output_text","text":"Fixture RTL passed compilation."}]}})
+                source = transcript_reader.parse_codex([rollout], 10, "codex-fixture")
+                plan = chat_handoff.prepare(b"fixture", "%99", pane, source,
+                    {"provider":"claude", "session_id":session}, "Ask the fixture question")
+                handoff = {"session":session, "handoff":plan["revision"], "text":plan["text"]}
+                assert query(dict(handoff, session="old"))["status"] == "stale"
+                assert query(handoff)["status"] == "submitted"
+                assert query(handoff)["status"] == "submitted"
                 form = until(lambda: query().get("form"))
+                seen = json.dumps(server.received_messages, ensure_ascii=False)
+                assert "Fixture RTL passed compilation." in seen and "Ask the fixture question" in seen
                 assert form["questions"][0]["title"] == "Fixture colors?"
                 def has_notice():
                     store = Path(directory)/".config/tmuxweb-agent/interactions.sqlite3"

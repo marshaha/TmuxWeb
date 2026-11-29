@@ -52,8 +52,29 @@ def is_owner_process(pane_pid, owner, provider="kimi"):
     return os.fsencode(script) in argv[:2] and foreground_owner(pane_pid,owner)
 
 
+def deliver_handoff(owner, action, submit):
+    # This runs synchronously on the harness owner's event loop.
+    receipt = action.get("handoff")
+    if not owner.session or action.get("session") != owner.session or not re.fullmatch(r"[0-9a-f]{64}", str(receipt)):
+        return {"status":"stale"}
+    seen = getattr(owner, "handoff_receipts", None)
+    if seen is None:
+        owner.handoff_receipts = seen = {}
+    if receipt in seen:
+        return {"status":"submitted"}
+    text = string(action.get("text"), 100000)
+    if not text.strip():
+        return {"status":"invalid"}
+    result = submit(text)
+    if result.get("status") == "submitted":
+        seen[receipt] = None
+        if len(seen) > 128:
+            del seen[next(iter(seen))]
+    return result
+
+
 def query(pid, pane, action=None, provider="kimi"):
-    sending = isinstance(action,dict) and "prompt" in action
+    sending = isinstance(action,dict) and ("prompt" in action or "handoff" in action)
     absent = {"status":"absent" if sending else "closed"}
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:

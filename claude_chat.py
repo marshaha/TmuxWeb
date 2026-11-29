@@ -109,7 +109,9 @@ class Owner:
             forms = [form for form, _ in self.requests.values()]
             return {"status": "open", "form": forms[0], "forms": forms} if forms else {"status": "closed"}
         if action == {"binding": True}:
-            return {"session": self.session}
+            return {"session": self.session, "handoff": 1}
+        if "handoff" in action:
+            return ipc.deliver_handoff(self, action, lambda text: self.handle({"prompt":text}, write))
         if "prompt" in action:
             text = ipc.string(action["prompt"], 100000)
             if self.busy:

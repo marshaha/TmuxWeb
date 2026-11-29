@@ -10,7 +10,7 @@ import sys
 import threading
 
 
-from chat_ipc import MAX_FORM, MAX_FRAME, available, encode, foreground_owner, listener_paths, peer, query, string
+from chat_ipc import deliver_handoff, MAX_FORM, MAX_FRAME, available, encode, foreground_owner, listener_paths, peer, query, string
 
 
 def present(method, params):
@@ -162,7 +162,10 @@ async def run(binary):
                 action = msg.get("action")
                 if action == {"binding":True}:
                     state_dir = os.environ.get("KIMI_CODE_HOME") or Path.home()/".kimi-code"
-                    result = {"session":owner.session,"home":str(Path(state_dir).resolve())}
+                    result = {"session":owner.session,"home":str(Path(state_dir).resolve()),"handoff":1}
+                elif isinstance(action, dict) and "handoff" in action:
+                    result = deliver_handoff(owner, action, lambda text: {
+                        "status":"submitted" if start_prompt(text) else "busy"})
                 elif isinstance(action,dict) and "prompt" in action:
                     text = string(action["prompt"],100000)
                     if text.strip() == "/model":

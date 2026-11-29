@@ -39,6 +39,8 @@ TOKEN_PREFIX = "fed_"
 # Cloudflare 的"浏览器完整性检查"会直接封掉 python 默认的 User-Agent（Error 1010），
 # 所以每个联邦请求都带一个说清自己是谁的 UA —— 实测它能过，python-urllib 不能。
 USER_AGENT = "TmuxWeb-Federation/1.0 (+https://github.com/marshaha/TmuxWeb)"
+from chat_handoff import PREFIX as HANDOFF_PREFIX
+
 PREFIX_RE = re.compile(r"^[a-z][a-z0-9]{1,15}$")
 SCOPES = ("view", "input", "files", "admin")
 DEFAULT_SCOPES = ("view",)
@@ -541,8 +543,10 @@ class FedClient:
 
     def input(self, pane_id: str, text: str, submit: bool = True) -> dict:
         body = json.dumps({"text": text, "submit": bool(submit)}).encode()
-        return self._call("POST", f"/api/fed/panes/{urllib.parse.quote(pane_id, safe='')}/input",
-                          body, {"Content-Type": "application/json"})
+        path = f"/api/fed/panes/{urllib.parse.quote(pane_id, safe='')}/input"
+        if text.startswith(HANDOFF_PREFIX):
+            return self._post_once(path, body, self.timeout)
+        return self._call("POST", path, body, {"Content-Type": "application/json"})
 
     def key(self, pane_id: str, key: str) -> dict:
         body = json.dumps({"key": key}).encode()
@@ -620,6 +624,9 @@ class FedClient:
 
     def position_menu(self, pane_id: str, payload: dict):
         path = "/api/fed/panes/" + urllib.parse.quote(pane_id, safe="") + "/position"
+        return self._post_once(path, json.dumps(payload).encode(), 12)
+
+    def _post_once(self, path, body, timeout):
         client = self
         if self.fallback_url:
             # Resolve failover on a harmless read. A lost response to a write must never replay keys.
@@ -627,8 +634,8 @@ class FedClient:
             if not self._read_url:
                 raise FederationError("could not determine the reachable child address")
             client = FedClient(self._read_url, "", self.token, self.timeout)
-        return client._call("POST", path, json.dumps(payload).encode(), {"Content-Type": "application/json"},
-                            timeout=12, once=True)
+        return client._call("POST", path, body, {"Content-Type": "application/json"},
+                            timeout=timeout, once=True)
 
     def capture(self, pane_id: str, history: int = 80, *, prefer_agent: bool = False, color: bool = False) -> str:
         quoted = urllib.parse.quote(pane_id, safe="")

@@ -34,6 +34,7 @@ import chat_ipc
 import claude_chat
 import kimi_acp
 import agent_calls
+import chat_handoff
 import event_log
 import approvals
 import providers
@@ -213,6 +214,7 @@ CONSOLE_BUNDLE_SOURCES = (
     ("assets", "composer-files.js"),
     ("assets", "path-links.js"),
     ("assets", "terminal-selection.js"),
+    ("assets", "chat-handoff.js"),
     ("assets", "prompt-card.js"),
     ("assets", "harness-interactions.js"),
     ("assets", "native-form.js"),
@@ -1348,6 +1350,14 @@ def retry_or_fail(manager: BackgroundResend | None, pane_id: str, text: str) -> 
         return "pasted_not_submitted", False
     manager.start(pane_id, fingerprint)
     return "retrying", True
+
+
+class HandoffRequest(BaseModel):
+    source: str = Field(min_length=1, max_length=160)
+    target: str = Field(min_length=1, max_length=160)
+    request: str = Field(min_length=1, max_length=4000)
+    revision: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
+    delivery: str = Field(default="preview", pattern=r"^(preview|direct|draft)$")
 
 
 class InputRequest(BaseModel):
@@ -6085,6 +6095,61 @@ def create_app(
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         return dict(await asyncio.shield(task))
 
+    @app.post("/api/chat/handoff")
+    async def handoff(request: Request, payload: HandoffRequest):
+        require_auth(request)
+        src, dst = (resolve_pane_ref(value) for value in (payload.source, payload.target))
+        if src == dst:
+            raise HTTPException(422, "请选择另一个目标会话")
+        def local_owner(ref, pane):
+            if split_pane_ref(ref)[0] != "localhost":
+                return None
+            providers = ("kimi","claude") if pane.get("provider") == "kimi" else ("claude","kimi")
+            for provider in providers:
+                pid = pane.get("pane_pid")
+                if chat_ipc.available(pid, provider):
+                    binding = chat_ipc.query(pid, ref, {"binding":True}, provider)
+                    if not binding.get("session"):
+                        raise ValueError("目标正在切换原生会话")
+                    return provider, binding
+            return None
+
+        async def snapshot(ref):
+            pane = await asyncio.to_thread(pane_or_404, ref)
+            owner = await asyncio.to_thread(local_owner, ref, pane)
+            try:
+                tx = await read_pane_transcript(ref, pane, 500, True)
+            except TmuxError:
+                # A new managed session already has an authoritative IPC identity,
+                # even before its first transcript file appears.
+                if not owner:
+                    raise
+                tx = {}
+            if owner and (tx.get("provider"), tx.get("session_id")) != (owner[0], owner[1]["session"]):
+                tx = {"provider":owner[0], "session_id":owner[1]["session"], "messages":[]}
+            return pane, tx, owner
+
+        try:
+            (_, original, _), (dest, incoming, owner) = await asyncio.gather(snapshot(src), snapshot(dst))
+            plan = chat_handoff.prepare(secret.encode(), src, dst, original, incoming, payload.request)
+            provider = incoming["provider"]
+            pid = dest.get("pane_pid")
+            direct = bool(owner and owner[1].get("handoff") == 1)
+            plan["direct"] = direct
+            if payload.delivery != "preview":
+                if direct != (payload.delivery == "direct") or payload.revision != plan["revision"]:
+                    raise HTTPException(409, "会话或对话记录已变化，请重新预览")
+                if direct:
+                    reply = await asyncio.to_thread(chat_ipc.query, pid, dst, {
+                        "handoff":plan["revision"], "session":plan["target_session"], "text":plan["text"]
+                    }, provider)
+                    if reply.get("status") != "submitted":
+                        raise HTTPException(409, "目标正忙、会话已切换或接收未确认，请检查目标 Chat")
+                    plan["submitted"] = True
+            return JSONResponse(plan, headers={"Cache-Control":"private, no-store"})
+        except (TmuxError, OSError, RuntimeError, ValueError, federation.FederationError) as exc:
+            raise HTTPException(422, "无法读取交接会话：" + str(exc)) from exc
+
     @app.get("/api/transcript/adapters")
     async def transcript_adapters(request: Request):
         """有哪些 transcript 适配器、各自怎么认进程、远端要不要反转行序。
@@ -6286,6 +6351,19 @@ def create_app(
     async def send_input(request: Request, pane_id: str, payload: InputRequest):
         require_auth(request)
         pane = await asyncio.to_thread(pane_or_404, pane_id)
+        handoff_draft = payload.text.startswith(chat_handoff.PREFIX)
+        if handoff_draft:
+            receipt = chat_handoff.unpack(secret.encode(), payload.text)
+            if receipt is None:
+                raise HTTPException(409, "交接草稿已编辑，请重新预览交接")
+            try:
+                current = await read_pane_transcript(pane_id, pane, 1, True)
+                if chat_handoff.identity(resolve_pane_ref(pane_id), current) != receipt[1]:
+                    raise ValueError("目标会话已切换")
+                if not await asyncio.to_thread(calls_store.claim_handoff, chat_handoff.digest(payload.text)):
+                    raise HTTPException(409, "这次交接已经发送或正在发送，请先查看目标 Chat")
+            except (ValueError, RuntimeError, OSError, federation.FederationError) as exc:
+                raise HTTPException(409, "无法核对交接目标，请重新预览") from exc
         event = journal("send", pane_id, "ui",
                         {"text": payload.text[:600], "submit": bool(payload.submit)})
         try:
@@ -6300,7 +6378,7 @@ def create_app(
                 # The paste landed but Enter never moved it: hand it to the
                 # background retry instead of failing it, and keep the 200 -
                 # the text did arrive, so a 503 would be a lie.
-                status, retrying = retry_or_fail(resend_manager, pane_id, payload.text)
+                status, retrying = retry_or_fail(None if handoff_draft else resend_manager, pane_id, payload.text)
                 if event:
                     events.finish(event.id, "retrying", {"status": status, "retrying": retrying})
                 return {"status": status, "pane": pane_id, "submit": payload.submit,
@@ -6308,7 +6386,11 @@ def create_app(
             if event:
                 events.finish(event.id, "ok", {"submitted": submitted})
             return {"status": "sent", "pane": pane_id, "submit": payload.submit, "submitted": submitted}
-        except (TmuxError, RuntimeError, OSError, ValueError) as exc:
+        except federation.FederationAccessError as exc:
+            if event:
+                events.finish(event.id, "error", error=str(exc))
+            raise HTTPException(403, "目标节点未开放此窗格的输入权限") from exc
+        except (TmuxError, RuntimeError, OSError, ValueError, federation.FederationError) as exc:
             if event:
                 events.finish(event.id, "error", error=str(exc))
             raise HTTPException(status_code=503, detail=str(exc)) from exc
