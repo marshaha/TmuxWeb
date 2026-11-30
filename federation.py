@@ -300,6 +300,11 @@ class FederationStore:
                 " fallback_url TEXT, token TEXT, enabled INTEGER, created_at REAL,"
                 " prefer TEXT DEFAULT 'direct', addresses TEXT)"
             )
+            self.connection.execute(
+                "CREATE TABLE IF NOT EXISTS host_relay_grants("
+                "id TEXT PRIMARY KEY, digest TEXT UNIQUE NOT NULL, caller_node TEXT NOT NULL, "
+                "caller_number INTEGER NOT NULL, target_node TEXT NOT NULL, target_number INTEGER NOT NULL, "
+                "expires_at REAL NOT NULL)")
             columns = {row[1] for row in self.connection.execute("PRAGMA table_info(fed_nodes)")}
             if "addresses" not in columns:              # 有序地址表：[{"url","kind"}]
                 self.connection.execute("ALTER TABLE fed_nodes ADD COLUMN addresses TEXT")
@@ -357,6 +362,30 @@ class FederationStore:
         if not include_token:
             node.pop("token", None)
         return node
+
+    def issue_relay(self, caller, target, ttl):
+        token = "twrelay_" + secrets.token_hex(32)
+        grant_id, expires = node_id(), time.time() + ttl
+        with self.lock, self.connection:
+            self.connection.execute("INSERT INTO host_relay_grants VALUES(?,?,?,?,?,?,?)",
+                                    (grant_id, hash_secret(token), *caller, *target, expires))
+        return {"id": grant_id, "token": token, "expires_at": expires}
+
+    def verify_relay(self, token):
+        if not re.fullmatch(r"twrelay_[0-9a-f]{64}", token):
+            return None
+        with self.lock:
+            row = self.connection.execute(
+                "SELECT g.id,g.caller_node,g.caller_number,g.target_node,g.target_number,"
+                "c.prefix AS caller_prefix,t.prefix AS target_prefix FROM host_relay_grants g "
+                "JOIN fed_nodes c ON c.id=g.caller_node AND c.enabled=1 "
+                "JOIN fed_nodes t ON t.id=g.target_node AND t.enabled=1 "
+                "WHERE g.digest=? AND g.expires_at>?", (hash_secret(token), time.time())).fetchone()
+        return dict(row) if row else None
+
+    def revoke_relay(self, grant_id):
+        with self.lock, self.connection:
+            return self.connection.execute("DELETE FROM host_relay_grants WHERE id=?", (grant_id,)).rowcount == 1
 
     def by_prefix(self, prefix: str) -> dict | None:
         with self.lock:

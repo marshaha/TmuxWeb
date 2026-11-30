@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.0
+
+- Let a child harness use a revocable, expiring host MCP credential to discover, message and query one permitted sibling agent. Honor the destination’s federation policy and report denied input.
+- Publish child-owned pane numbers in host relay discovery and resolve them without an open sidebar.
+
 ## 0.30.6
 
 - Tighten and align spacing between rows in the Project and Host sidebar views while preserving touch target heights.

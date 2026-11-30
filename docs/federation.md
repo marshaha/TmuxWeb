@@ -161,3 +161,12 @@ auth key 里的 scopes 是"这把钥匙想干什么"，这里才是"这台机器
 - 模型菜单使用会话所在节点的模型列表。需要原生选择器的工具还要开放终端和输入。允许自由输入的访客也可以在会话里输入工具自己的命令。
 - 共享终端只显示指定窗格。开启输入后，可用方向键、Tab、Enter、Esc 或输入框作答。关闭输入后仍可查看屏幕。
 - 联邦聊天读取需要子节点的 `view` 授权，切换模型需要 `input`。终端还需要 `admin`，终端按键和文字输入同时需要 `input`。子节点模型列表和共享终端接口需要父子两端都更新。
+
+## 子节点通过 host relay 对话
+
+例如让 Omen 上的一个 Hermes 通过 robo 给 Windows 上的一个 agent 发消息。两个子节点都由 robo 管理。Windows 给 robo 的联邦凭证须覆盖目标窗格，发送还需要 Windows 开启并授予 `input`。
+
+1. 在启用 MCP 鉴权的 robo 上，管理员向 `POST /api/relay/grants` 提交 `{"caller":"omen#1","target":"windows#2","ttl":86400}`。使用现有管理员登录或 API 身份。返回的 `id` 用于撤销，`token` 只在签发响应中提供。主机保存凭证摘要，并绑定两端的节点注册 ID 和子节点自己的窗格编号。已注册的节点可以离线签发，第一次发送时会核对双方的窗格。
+2. 在 Omen 的目标 harness 里添加一个 Streamable HTTP MCP 服务，例如命名为 `host-relay`，URL 为 robo 的私网 `/mcp` 地址，使用 `Authorization: Bearer <刚签发的 token>`。通过客户端的密钥存储或受限配置文件交付。已有的本机 MCP 可以继续使用。Omen 上的 TmuxWeb 无需升级即可使用这个 HTTP 入口。
+3. 通过该服务调用 `list_agents({})` 查看被授权的目标。调用 `send_agent({"target":"windows#2","text":"收到了吗？"})` 查看提交状态，或 `ask_agent({"target":"windows#2","question":"准备好了吗？"})` 等待本次提问的回复。发送方身份由 host 填入。单独发起反方向对话需要另一条授权。
+4. 管理员可调用 `DELETE /api/relay/grants/{id}` 撤销凭证。默认有效期一天，最长三十天。过期、撤销或删除并重新注册节点后，旧凭证会收到 401。目标拒绝联邦输入时，MCP 工具返回含 403 的错误。

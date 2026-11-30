@@ -1,0 +1,41 @@
+"""MCP surface for a bearer credential bound to a single child-to-child route."""
+
+from mcp_relay import tool_schemas
+
+
+FIELDS = {"list_agents": (), "send_agent": ("target", "text"),
+          "ask_agent": ("target", "question", "timeout")}
+
+
+def schemas(handle):
+    result = []
+    for tool in tool_schemas():
+        name = tool["name"]
+        if name not in FIELDS:
+            continue
+        schema = tool["inputSchema"]
+        schema["properties"] = {k: v for k, v in schema["properties"].items() if k in FIELDS[name]}
+        if "target" in schema["properties"]:
+            schema["properties"]["target"] = {"type": "string", "enum": [handle]}
+        tool["description"] = {"list_agents": "List the agent permitted by this route.",
+                               "send_agent": "Submit a message to the permitted agent.",
+                               "ask_agent": "Ask the permitted agent and wait for its marked reply."}[name]
+        result.append(tool)
+    return result
+
+
+def validate(name, args, handle):
+    if name not in FIELDS or not isinstance(args, dict) or args.keys() - set(FIELDS[name]):
+        raise ValueError("403: tool or arguments outside this relay grant")
+    if name == "list_agents":
+        return
+    if args.get("target") != handle:
+        raise ValueError("403: target outside this relay grant")
+    message = args.get("text" if name == "send_agent" else "question")
+    if not isinstance(message, str) or not message.strip() or len(message) > 20000:
+        raise ValueError("422: expected a nonempty message of at most 20000 characters")
+    if any(ord(char) < 32 and char not in "\n\t" or ord(char) == 127 for char in message):
+        raise ValueError("422: terminal controls are not supported")
+    timeout = args.get("timeout", 240)
+    if type(timeout) is not int or not 5 <= timeout <= 600:
+        raise ValueError("422: timeout must be between 5 and 600 seconds")

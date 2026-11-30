@@ -57,6 +57,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, Redirec
                                Response, StreamingResponse)
 from pydantic import BaseModel, Field, StrictInt, ValidationError, field_validator, model_validator
 import file_browser
+import host_relay
 import mcp_file_grants
 from home_store import HomeStore
 import mcp_relay
@@ -1582,6 +1583,12 @@ class FedTokenRequest(BaseModel):
     ttl: int = Field(default=86400, ge=0, le=60 * 60 * 24 * 30)
 
 
+class HostRelayGrantRequest(BaseModel):
+    caller: str = Field(min_length=3, max_length=32)
+    target: str = Field(min_length=3, max_length=32)
+    ttl: int = Field(default=86400, ge=60, le=30 * 86400)
+
+
 class FedNodeRequest(BaseModel):
     """父节点记住的一个子节点：名字 + auth key（key 可带 @地址）+ 可选备用地址。"""
     label: str = Field(default="", max_length=64)
@@ -2434,11 +2441,6 @@ def create_app(
         except KeyError:
             return None
 
-    def fed_prefix_of(host_id: str) -> str:
-        """`<node_id>` → `ddr`；不是联邦节点就是空串。"""
-        node = fed_node(host_id)
-        return str((node or {}).get("prefix") or "")
-
     def fed_transport(host_id: str):
         node = fed_node(host_id)
         if node is None:
@@ -2507,9 +2509,39 @@ def create_app(
     # this, so it never holds a stale runner across a host change.
     resend_manager.bind(pane_transport)
 
+    def relay_address(value):
+        match = FED_REF_RE.fullmatch(value.strip().lower())
+        if not match or int(match[2]) == 0:
+            raise HTTPException(422, "expected a child pane handle such as windows#2")
+        node = fed_nodes.by_prefix(match[1])
+        if not node or not node["enabled"]:
+            raise HTTPException(404, "child node unavailable")
+        return node["id"], int(match[2])
+
+    def numbered_relay_pane(node_id, number):
+        node = fed_node(node_id)
+        if not node or not node["enabled"]:
+            raise HTTPException(404, "child node unavailable")
+        try:
+            panes = federation.FedTransport(node).list_panes()
+        except federation.FederationAccessError as exc:
+            raise HTTPException(403, "child denied pane discovery") from exc
+        except federation.FederationError as exc:
+            raise HTTPException(503, "child pane directory unavailable") from exc
+        for pane in panes:
+            if str(pane.get("number")) == str(number):
+                return pane
+        raise HTTPException(404, "pane is no longer in the child directory")
+
+    def relay_ref(value):
+        # Called on a worker. Headless clients do not keep a sidebar snapshot warm.
+        if FED_REF_RE.fullmatch(value.strip().lower()):
+            return numbered_relay_pane(*relay_address(value))["id"]
+        return resolve_pane_ref(value)
+
     def relay_target(target: str):
         """Resolve a relay target to (transport, pane_id, pane, host_name)."""
-        target = resolve_pane_ref(target)
+        target = relay_ref(target)
         try:
             host_id, pane_id = split_pane_ref(target)
         except ValueError as exc:
@@ -2521,7 +2553,16 @@ def create_app(
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
         federated = fed_transport(host_id)
         if federated is not None:
-            pane = pane_or_404(target)
+            if not federated.node["enabled"]:
+                raise HTTPException(404, "child node unavailable")
+            try:
+                pane = federated.validate_pane(pane_id)
+            except federation.FederationAccessError as exc:
+                raise HTTPException(403, "child denied pane discovery") from exc
+            except federation.FederationError as exc:
+                raise HTTPException(503, "child pane directory unavailable") from exc
+            except RuntimeError as exc:
+                raise HTTPException(404, "child pane unavailable") from exc
             return federated, pane_id, pane, pane.get("prefix") or host_id
         try:
             host = remote_hosts.get_host(host_id, include_credential=True)
@@ -2893,14 +2934,16 @@ def create_app(
                       sweep_t0)
         # 编号在这里统一带上：relay / 主页 / MCP 拿到的 peer 都自带 #N
         try:
-            numbers = home.ensure_numbers([state["id"] for state in states if state.get("id")])
+            numbers = home.ensure_numbers([pane["id"] for _, _, transport, pane in jobs
+                                           if not isinstance(transport, federation.FedTransport)])
         except (sqlite3.Error, ValueError):
             numbers = {}
-        for state in states:
-            number = numbers.get(state.get("id"))
-            if number:
+        for state, (_, _, transport, pane) in zip(states, jobs):
+            child = isinstance(transport, federation.FedTransport)
+            number = pane.get("number") if child else numbers.get(state["id"])
+            if type(number) is int and 0 < number <= 99999:
                 state["number"] = number
-                state["handle"] = f"#{number}"
+                state["handle"] = f"{transport.prefix if child else ''}#{number}"
         return states
 
     # ``collect_pane_states`` inspects every pane on every host; the console polls
@@ -5504,16 +5547,11 @@ def create_app(
             peers = await asyncio.to_thread(pane_states_cached, 3.0, 30.0, True)
             if not arguments.get("include_non_agents", False):
                 peers = [peer for peer in peers if peer.get("provider")]
-            numbers = await asyncio.to_thread(
-                home.ensure_numbers, [peer["id"] for peer in peers if peer.get("id")])
             return {"agents": [
                 {
                     "target": peer["id"],
-                    "number": numbers.get(peer["id"]),
-                    # 联邦 pane 的编号要带前缀：ddr#12（两边各自的 #N 会撞号）
-                    "handle": (f"{fed_prefix_of(peer.get('host_id') or '')}#{numbers.get(peer['id'])}"
-                               if numbers.get(peer["id"]) and fed_prefix_of(peer.get("host_id") or "")
-                               else (f"#{numbers.get(peer['id'])}" if numbers.get(peer["id"]) else peer["id"])),
+                    "number": peer.get("number"),
+                    "handle": peer.get("handle") or peer["id"],
                     "host": peer.get("host_name") or peer.get("host_id"),
                     "session": (peer.get("target") or "").split(":")[0],
                     "window": peer.get("target"),
@@ -5539,7 +5577,7 @@ def create_app(
             except RelayTimeoutError as exc:
                 raise McpToolError(str(exc), exc.tail) from exc
             except HTTPException as exc:
-                raise McpToolError(str(exc.detail)) from exc
+                raise mcp_http_error(exc) from exc
             return {"target": target, "reply": result.get("reply", ""), "pane": result.get("pane"), "call": result.get("call")}
         if name == "request_file_review":
             try:
@@ -5563,7 +5601,7 @@ def create_app(
                     target=target, text=text[:20000], delegate=arguments.get("delegate") is True, submit=bool(arguments.get("submit", True)),
                     caller=str(arguments.get("caller") or "")), retry=False)
             except HTTPException as exc:
-                raise McpToolError(str(exc.detail)) from exc
+                raise mcp_http_error(exc) from exc
             return dict(result, sent=result["submitted"])
         if name == "read_agent":
             target = str(arguments.get("target") or "").strip()
@@ -5685,9 +5723,65 @@ def create_app(
                     "size": result.get("size", len(data)), "notified": sent}
         raise McpToolError("unknown tool: %s" % name)
 
+    @app.post("/api/relay/grants", status_code=201)
+    async def issue_host_relay_grant(request: Request, payload: HostRelayGrantRequest):
+        require_auth(request)
+        if not mcp_auth_required:
+            raise HTTPException(409, "enable MCP authentication before issuing child credentials")
+        caller = relay_address(payload.caller)
+        target = relay_address(payload.target)
+        if caller[0] == target[0]:
+            raise HTTPException(422, "select two different child nodes")
+        grant = fed_nodes.issue_relay(caller, target, payload.ttl)
+        return JSONResponse(grant, status_code=201, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/relay/grants/{grant_id}")
+    async def revoke_host_relay_grant(request: Request, grant_id: str):
+        require_auth(request)
+        if not fed_nodes.revoke_relay(grant_id):
+            raise HTTPException(404, "unknown relay grant")
+        return {"revoked": True}
+
+    async def scoped_relay_tool(grant, params):
+        if not isinstance(params, dict):
+            raise McpToolError("422: invalid tool request")
+        name, args = params.get("name"), params.get("arguments", {})
+        handle = f"{grant['target_prefix']}#{grant['target_number']}"
+        try:
+            if not isinstance(name, str):
+                raise ValueError("422: invalid tool name")
+            host_relay.validate(name, args, handle)
+            pane = await asyncio.to_thread(numbered_relay_pane, grant["target_node"], grant["target_number"])
+            provider = pane.get("provider") or transcript_reader.provider_for_command(pane.get("command"))
+            if not provider:
+                raise HTTPException(409, "the allowed pane is not running a recognized agent")
+            if name == "list_agents":
+                return {"agents": [{"handle": handle, "target": handle, "provider": provider}]}
+            caller = await asyncio.to_thread(numbered_relay_pane, grant["caller_node"], grant["caller_number"])
+            if name == "send_agent":
+                result = await perform_relay_message(RelayMessageRequest(
+                    caller=caller["id"], target=pane["id"], text=args["text"]), retry=False)
+                return {"target": handle, "submitted": result["submitted"], "call": result["call"]}
+            result = await perform_relay_ask(RelayAskRequest(
+                caller=caller["id"], target=pane["id"], question=args["question"],
+                source="host relay", timeout=args.get("timeout", 240)))
+            return {"target": handle, "reply": result["reply"], "call": result["call"]}
+        except RelayTimeoutError as exc:
+            # Only the reply carrying this call's marker may leave this scoped route.
+            raise McpToolError("504: timed out waiting for the target's reply") from exc
+        except HTTPException as exc:
+            raise mcp_http_error(exc) from exc
+        except ValueError as exc:
+            raise McpToolError(str(exc)) from exc
+
     def require_mcp_auth(request: Request) -> dict | None:
         # LAN-only deployments can skip the bearer header: TMUX_WEB_MCP_AUTH=off
         header = request.headers.get("authorization", "").split(None, 1)
+        if len(header) == 2 and header[0].lower() == "bearer" and header[1].startswith("twrelay_"):
+            grant = fed_nodes.verify_relay(header[1])
+            if not grant:
+                raise HTTPException(401, "invalid or expired host relay credential")
+            return dict(grant, kind="host_relay")
         if len(header) == 2 and header[0].lower() == "bearer" and header[1].startswith(mcp_file_grants.PREFIX):
             try:
                 return mcp_file_grants.lookup(header[1])
@@ -5701,6 +5795,7 @@ def create_app(
     async def mcp_endpoint(request: Request):
         """Streamable-HTTP MCP endpoint: agents point a URL here instead of spawning python3."""
         grant = require_mcp_auth(request)
+        child_relay = grant is not None and grant.get("kind") == "host_relay"
         try:
             if grant is None:
                 payload = await request.json()
@@ -5708,9 +5803,11 @@ def create_app(
                 body = bytearray()
                 limit = min(upload_limit, int(os.environ.get("TMUXWEB_SEND_FILE_MAX") or 64 * 1024 * 1024))
                 body_limit = 4 * ((limit + 2) // 3) + 16384
+                if child_relay:
+                    body_limit = 256 * 1024
                 async for chunk in request.stream():
                     if len(body) + len(chunk) > body_limit:
-                        raise HTTPException(413, "file request exceeds size limit")
+                        raise HTTPException(413, "request exceeds size limit")
                     body.extend(chunk)
                 payload = json.loads(body)
         except (ValueError, UnicodeDecodeError):
@@ -5740,6 +5837,8 @@ def create_app(
         if method == "ping":
             return reply({})
         if method == "tools/list":
+            if child_relay:
+                return reply({"tools": host_relay.schemas(f"{grant['target_prefix']}#{grant['target_number']}")})
             if grant is not None:
                 return reply({"tools": [mcp_file_grants.schema(grant)]})
             plugin_tools = plugin_manager["mgr"].tool_schemas() if plugin_manager.get("mgr") else []
@@ -5747,7 +5846,9 @@ def create_app(
         if method == "tools/call":
             params = payload.get("params") or {}
             try:
-                if grant is not None:
+                if child_relay:
+                    result = await scoped_relay_tool(grant, params)
+                elif grant is not None:
                     if not isinstance(params, dict) or params.get("name") != "send_file":
                         raise McpToolError("credential only permits send_file")
                     try:
@@ -9381,16 +9482,25 @@ def create_app(
         require_auth(request)
         return await update_relay_task(call_id, payload)
 
+    def relay_federation_error(exc):
+        if isinstance(exc, federation.FederationAccessError):
+            return HTTPException(403, "child denied relay access")
+        return HTTPException(503, "child relay unavailable")
+
     async def perform_relay_message(payload: RelayMessageRequest, *, retry=True):
         transport, actual, pane, host = await asyncio.to_thread(relay_target, payload.target)
         target = pane["id"]
-        parent = resolve_pane_ref(payload.caller) if payload.caller else ""
+        parent = await asyncio.to_thread(relay_ref, payload.caller) if payload.caller else ""
         if payload.delegate and (not parent or parent == target or not payload.submit or len(payload.text) > 20000):
             raise HTTPException(422, "委派需要发送方、不同的接收方和可提交的任务")
         call = calls_store.start(parent, target, payload.text, "message", timeout=320, delegate=payload.delegate)
         resend_manager.cancel(target, "superseded")
         try:
             sent = await asyncio.to_thread(transport.send, actual, payload.text, payload.submit)
+        except federation.FederationError as exc:
+            error = relay_federation_error(exc)
+            calls_store.finish(call.id, status="error", error=error.detail)
+            raise error from exc
         except (TmuxError, RuntimeError, OSError, ValueError) as exc:
             calls_store.finish(call.id, status="error", error=str(exc))
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -9416,8 +9526,7 @@ def create_app(
 
     async def perform_relay_ask(payload: RelayAskRequest) -> dict:
         """Ask a pane and wait for the answer: used by the HTTP route and the MCP endpoint."""
-        target = resolve_pane_ref(payload.target)
-        transport, pane_id, pane, host_name = await asyncio.to_thread(relay_target, target)
+        transport, pane_id, pane, host_name = await asyncio.to_thread(relay_target, payload.target)
         provider = pane.get("provider") or transcript_reader.provider_for_command(pane.get("command"))
         target = pane["id"]
         lock = relay_locks.setdefault(target, asyncio.Lock())
@@ -9427,7 +9536,7 @@ def create_app(
         parent = payload.caller or ""
         if parent:
             try:
-                parent = resolve_pane_ref(parent)
+                parent = await asyncio.to_thread(relay_ref, parent)
             except HTTPException:
                 pass  # Preserve a historical caller label even if its pane is gone.
         token = secrets.token_hex(12)
@@ -9456,6 +9565,10 @@ def create_app(
                                       "status": "timeout", "question": payload.question[:400],
                                       "elapsed": round(time.monotonic() - started, 2)})
                 raise RelayTimeoutError(str(exc), exc.tail) from exc
+            except federation.FederationError as exc:
+                error = relay_federation_error(exc)
+                calls_store.finish(call.id, status="error", error=error.detail)
+                raise error from exc
             except (relay.RelayError, TmuxError, RuntimeError, OSError, ValueError) as exc:
                 calls_store.finish(call.id, status="error", error=str(exc))
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
