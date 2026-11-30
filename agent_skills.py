@@ -165,6 +165,8 @@ def command_names(provider):
         home = Path.home()
         roots = [Path(os.environ.get("HERMES_HOME") or home / ".hermes") / "hermes-agent",
                  home / ".hermes/hermes-agent", home / "hermes-agent", home / "workspace/hermes-agent"]
+        for prefix in dict.fromkeys([Path(sys.base_prefix), Path("/usr/local"), Path("/usr")]):
+            roots.extend([prefix / "lib/hermes-agent", prefix / "share/hermes-agent"])
         binary = shutil.which("hermes")
         if binary:
             roots.extend(Path(binary).resolve().parents[:4])

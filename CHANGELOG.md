@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.33.1
+
+- Discover the installed Hermes command registry in system lib and share prefixes as well as user installations.
+
 ## 0.33.0
 
 - Search harness slash commands alongside installed skills. Discover Hermes CLI commands and aliases on the pane host and match underscore spellings to the canonical command. Page long suggestion lists.

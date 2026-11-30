@@ -35,3 +35,13 @@ class SkillCatalogTests(unittest.TestCase):
             (skills / "review.md").write_text("Review a change")
             self.assertEqual(catalog("hermes", ""), ["copy-edit"])
             self.assertEqual(catalog("kimi", ""), ["review"])
+
+    def test_system_hermes_registry_commands_and_aliases(self):
+        from agent_skills import command_names
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"HOME": tmp, "HERMES_HOME": tmp}), patch("sys.base_prefix", tmp):
+            folder = Path(tmp) / "lib/hermes-agent/hermes_cli"
+            folder.mkdir(parents=True)
+            (folder / "commands.py").write_text(
+                'COMMAND_REGISTRY = [CommandDef("reload-mcp", "Reload", "Tools", aliases=("reload_mcp",)), '
+                'CommandDef("topic", "Topic", "Gateway", gateway_only=True)]')
+            self.assertEqual(command_names("hermes"), ["reload-mcp", "reload_mcp"])
