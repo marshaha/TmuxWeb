@@ -1732,18 +1732,40 @@ import {marked} from '/assets/marked.esm.js?v=1';
     $('model-pick-wrap').hidden=!/^(codex|claude|hermes|kimi)(?:$|[- ])/i.test(name);
     $('model-current').textContent='选择模型';
   }
+  const modelReads=new Map();
+  function modelCacheKey(id){
+    const pane=state.panes.find(item=>item.id===id);
+    return JSON.stringify([id,pane?.pane_pid||'',pane?.provider||'',pane?.command||'',pane?.path||'']);
+  }
   async function loadPaneModels(id){
     if(!id)return;
-    const token=++state.modelsToken;
-    const host=$('model-groups');
-    host.textContent='正在读取模型…';
+    const token=++state.modelsToken, key=modelCacheKey(id), cache=window.TmuxPaneCache;
+    const cached=cache?.readModels(key), host=$('model-groups');
+    if(cached)applyModels(cached);
+    else host.textContent='正在读取模型…';
+    let pending=modelReads.get(key);
+    if(!pending){
+      pending=api('/api/panes/'+encodeURIComponent(id)+'/models').finally(()=>modelReads.delete(key));
+      modelReads.set(key,pending);
+    }
     try{
-      const data=await api('/api/panes/'+encodeURIComponent(id)+'/models');
+      const data=await pending;
       if(id!==state.selected||token!==state.modelsToken)return;
-      applyModels(data);
+      cache?.saveModels(key,data);
+      if(!cached || JSON.stringify(cached)!==JSON.stringify(data)){
+        const open=new Set(modelState.open);
+        applyModels(data);
+        if(cached){modelState.open=open;renderModelMenu();}
+      }
       filterModels($('model-filter').value);
     }catch(error){
-      if(id===state.selected&&token===state.modelsToken)host.textContent='读取失败：'+error.message;
+      if(id!==state.selected||token!==state.modelsToken)return;
+      if([401,403,404,422].includes(error.status)){
+        cache?.saveModels(key,null);
+        resetPaneModels(id);
+      }
+      if(!cached || [401,403,404,422].includes(error.status))host.textContent='读取失败：'+error.message;
+      else {const note=document.createElement('div');note.className='model-empty';note.textContent='暂时无法更新，显示缓存模型';host.append(note);}
     }
   }
   async function switchModel(model,provider){const id=state.selected;if(!id)return;
@@ -1752,6 +1774,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     try{const result=await api(`/api/panes/${encodeURIComponent(id)}/model`,{method:'POST',
         headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
       if(id!==state.selected)return;
+      window.TmuxPaneCache?.saveModels(modelCacheKey(id),null);
       if(result.command==='/model'){
         setTimeout(()=>{if(state.selected!==id||state.mode!=='chat')return;
           if($('inspect-interaction').hidden)$('chat-reply-panel').dispatchEvent(new Event('open-reply'));
@@ -3581,14 +3604,17 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(typeof prefix!=='string' || !Array.isArray(data?.skills))return null;
     const names=data.skills.slice(0,512).filter(name=>typeof name==='string' &&
       /^[\p{L}\p{N}_][\p{L}\p{N}_.-]{0,95}$/u.test(name));
-    return {provider:data.provider,skills:names};
+    const commands=Array.isArray(data.commands)?data.commands.filter(name=>typeof name==='string' &&
+      /^[a-z0-9][a-z0-9_-]{0,95}$/i.test(name)).slice(0,512):[];
+    return {provider:data.provider,skills:names,commands};
   }
   function showSkillCatalog(catalog,data){
     const prefix=skillPrefixes[data.provider];
     catalog.data=data;
     catalog.inline=data.provider==='codex';
     catalog.items=data.skills.map(name=>({kind:'skill',label:name,text:prefix+name+' ',sub:'Skill · '+prefix+name}));
-    catalog.hint=catalog.items.length?'':'未发现已安装的技能';
+    catalog.commands=data.commands.map(name=>({kind:'native',label:'/'+name,text:'/'+name+' ',sub:data.provider+' 命令'}));
+    catalog.hint=catalog.items.length || catalog.commands.length?'':'未发现已安装的技能';
   }
   async function readSkillSuggestions(pane,catalog){
     const url='/api/panes/'+encodeURIComponent(pane.id)+'/skills';
@@ -3619,14 +3645,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
         const data=installedSkills(result);
         if(!data)throw new Error('无效的技能目录');
         if(!oldData || oldData.provider!==data.provider || oldData.skills.length!==data.skills.length ||
-           oldData.skills.some((name,i)=>name!==data.skills[i]))showSkillCatalog(catalog,data);
-        catalog.hint=catalog.items.length?'':'未发现已安装的技能';
+           oldData.commands.join()!==data.commands.join() || oldData.skills.some((name,i)=>name!==data.skills[i]))showSkillCatalog(catalog,data);
+        catalog.hint=catalog.items.length || catalog.commands?.length?'':'未发现已安装的技能';
         window.TmuxPaneCache?.saveSkills(key,data);
         catalog.expires=Date.now()+15000;
       }).catch(error=>{
         if(state.completionSkills!==catalog)return;
         if([401,403,404].includes(error.status)){
-          catalog.items=[];catalog.data=null;
+          catalog.items=[];catalog.commands=[];catalog.data=null;
           window.TmuxPaneCache?.saveSkills(key,null);
         }
         catalog.hint=catalog.data?'暂时无法更新，显示已缓存技能':'技能目录暂时无法读取';
@@ -3638,9 +3664,12 @@ import {marked} from '/assets/marked.esm.js?v=1';
       });
     }
     const q=query.toLowerCase();
-    return {items:(atStart || catalog.inline)?catalog.items.filter(item=>
-      item.label.toLowerCase().includes(q) || item.text.trim().slice(1).toLowerCase().startsWith(q)).slice(0,40):[],
-      hint:catalog.hint};
+    const skills=(atStart || catalog.inline)?catalog.items.filter(item=>
+      item.label.toLowerCase().includes(q) || item.text.trim().slice(1).toLowerCase().startsWith(q)):[];
+    const normalized=q.replaceAll('_','-');
+    const commands=atStart?(catalog.commands||[]).filter(item=>
+      item.label.toLowerCase().replaceAll('_','-').includes(normalized)):[];
+    return {items:q?commands.concat(skills):skills.concat(commands),hint:catalog.hint};
   }
   function applyCompletion(text,cursor,match,replacement){
     // 把 [match.start, cursor) 的 token 换成 replacement，返回新文本与新光标。
@@ -3667,6 +3696,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     paintCompleteSelection();
     $('input-complete').children[completeIndex]?.scrollIntoView({block:'nearest'});
   }
+  let completionLimit=40;
   function renderInputComplete(keepSelection=false){
     const box=$('input-complete');if(!box){completeOpen=false;return;}
     if(!completeMatch||completeSuppressed){box.hidden=true;completeOpen=false;return;}
@@ -3676,6 +3706,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const items=completeMatch.kind==='pane'
       ?filterPaneCompletions(state.panes,completeMatch.query).map(p=>({kind:'pane',id:p.id,text:'@'+paneLabel(p).replace(/^#/, '')+' ',label:p.title||p.target||p.id,sub:`${paneLabel(p)}${p.command?' · '+p.command:''}`}))
       :skills.items.concat(filterCommandCompletions(completeMatch.query).map(c=>({kind:'command',label:c.label,text:c.text,sub:c.text})));
+    if(!keepSelection)completionLimit=40;
+    const remaining=items.length-completionLimit;
+    if(remaining>0)items.splice(completionLimit,remaining,{kind:"more",label:"显示更多",sub:String(remaining)+" 项",text:""});
     completeItems=items;completeIndex=previous?Math.max(0,items.findIndex(item=>item.text===previous.text)):0;
     if(!keepSelection)box.dataset.navigated='';
     if(!items.length && !skills.hint){box.hidden=true;completeOpen=false;return;}
@@ -3698,6 +3731,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   }
   function acceptInputComplete(item){
     const match=completeMatch;if(!match||!item)return;
+    if(item.kind==="more"){completionLimit+=40;renderInputComplete(true);return;}
     const done=applyCompletion(input.value,input.selectionStart,match,item.text);
     closeInputComplete();
     input.value=done.text;

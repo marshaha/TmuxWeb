@@ -98,6 +98,30 @@ def main():
                     expect(selected).to_contain_text("Skill · " + invocation)
                     field.press("Tab")
                     expect(field).to_have_value(invocation + " ")
+                    if number == 3:
+                        field.fill("/reload_mcp")
+                        expect(selected).to_contain_text("/reload-mcp")
+                        assert selected.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+                        field.press("Tab")
+                        expect(field).to_have_value("/reload-mcp ")
+                        models = []
+                        page.route("**/models", lambda r: models.append(r))
+                        toggle = page.locator("#model-toggle")
+                        toggle.click()
+                        expect(page.locator("#model-groups")).to_contain_text("正在读取模型")
+                        page.wait_for_timeout(100)
+                        first = {"provider":"hermes","current":"alpha","current_provider":"test",
+                                 "groups":[{"provider":"test","models":["alpha","beta"]}],"native_picker":True}
+                        models.pop().fulfill(json=first)
+                        expect(page.locator(".model-item[data-model=beta]")).to_be_visible()
+                        page.keyboard.press("Escape")
+                        toggle.click()
+                        expect(page.locator(".model-item[data-model=beta]")).to_be_visible()
+                        page.wait_for_timeout(100)
+                        models.pop().fulfill(json=dict(first,groups=[{"provider":"test","models":["gamma"]}]))
+                        expect(page.locator(".model-item[data-model=gamma]")).to_be_visible()
+                        assert page.locator(".model-item[data-model=gamma]").evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+                        page.keyboard.press("Escape")
                 # The Kimi catalog survives a page reload and is usable before the HTTP reply.
                 pending = []
                 page.route("**/skills", lambda route: pending.append(route))

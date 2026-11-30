@@ -4806,17 +4806,7 @@ def create_app(
         return current, pane
 
     async def shared_catalog(row):
-        pane_id = row["pane_id"]
-        transport, actual = pane_transport(pane_id)
-        if isinstance(transport, federation.FedTransport):
-            try:
-                catalog = await asyncio.to_thread(transport.client.models, actual)
-            except federation.FederationAccessError as exc:
-                raise HTTPException(403, "子节点未授予此操作所需的权限") from exc
-            except federation.FederationError as exc:
-                raise HTTPException(503, "无法读取子节点模型列表，请检查连接及子节点版本") from exc
-        else:
-            catalog = await model_catalog(pane_id)
+        catalog = await model_catalog(row["pane_id"])
         return {k: catalog[k] for k in ("current", "presets", "groups", "picker_only")}
 
     @app.get("/share/{slug}/api/models")
@@ -6895,10 +6885,9 @@ def create_app(
 
     def read_skills(transport, provider, cwd):
         if transport is tmux:
-            names = agent_skills.catalog(provider, cwd)
-        else:
-            names = remote_skill_names(transport, provider, cwd)
-        return {"provider": provider, "skills": names}
+            return agent_skills.suggestions(provider, cwd)
+        data = remote_skill_names(transport, provider, cwd)
+        return data if isinstance(data, dict) else {"provider": provider, "skills": data}
 
     async def skills_for(pane_ref):
         pane_ref = resolve_pane_ref(pane_ref)
@@ -6956,6 +6945,15 @@ def create_app(
         return await model_catalog(fed_pane_or_403(require_fed(request, "view"), pane_id))
 
     async def model_catalog(pane_id: str):
+        transport, actual = pane_transport(pane_id)
+        if isinstance(transport, federation.FedTransport):
+            try:
+                catalog = await asyncio.to_thread(transport.client.models, actual)
+            except federation.FederationAccessError as exc:
+                raise HTTPException(403, "无权读取目标窗格的模型目录") from exc
+            except federation.FederationError as exc:
+                raise HTTPException(503, "子节点模型目录暂时不可用") from exc
+            return dict(catalog, pane=pane_id)
         pane = await asyncio.to_thread(pane_or_404, pane_id)
         provider = pane_provider(pane)
         if not agent_models.supported(provider):

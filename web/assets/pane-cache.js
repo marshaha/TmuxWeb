@@ -14,6 +14,7 @@
 (function () {
   const HOSTS_KEY = 'tmuxweb.cache.hosts.v1';
   const SKILLS_KEY = 'tmuxweb.cache.skills.v1';
+  const MODELS_KEY = 'tmuxweb.cache.models.v1';
   const TX_PREFIX = 'tmuxweb.cache.tx.';
   const MAX_TX = 12;
   const PER_TX_CHARS = 400_000;
@@ -140,17 +141,17 @@
             sig: data.sig, age, cachedAt:data.at, panePid:data.panePid || ''};
   }
 
-  function skillEntries() {
-    const entries = readJSON(SKILLS_KEY);
+  function catalogEntries(storageKey) {
+    const entries = readJSON(storageKey);
     return Array.isArray(entries) ? entries.filter(e => e && Date.now() - e.at < 7 * 86400000) : [];
   }
 
-  function readSkills(key) {
-    return skillEntries().find(e => e.key === key)?.data || null;
+  function readSkills(key, storageKey=SKILLS_KEY) {
+    return catalogEntries(storageKey).find(e => e.key === key)?.data || null;
   }
 
-  function saveSkills(key, data) {
-    const saved = skillEntries();
+  function saveSkills(key, data, storageKey=SKILLS_KEY) {
+    const saved = catalogEntries(storageKey);
     const previous = saved.find(e => e.key === key);
     if (data && previous && Date.now() - previous.at < 86400000 &&
         JSON.stringify(previous.data) === JSON.stringify(data)) return;
@@ -161,15 +162,16 @@
       entries.pop();
       value = JSON.stringify(entries);
     }
-    try { localStorage.setItem(SKILLS_KEY, value); } catch { /* in-memory suggestions remain available */ }
+    try { localStorage.setItem(storageKey, value); } catch { /* in-memory suggestions remain available */ }
   }
 
   function clear() {
-    try { localStorage.removeItem(SKILLS_KEY); localStorage.removeItem(HOSTS_KEY); } catch (_error) {}
+    try { localStorage.removeItem(SKILLS_KEY); localStorage.removeItem(MODELS_KEY); localStorage.removeItem(HOSTS_KEY); } catch (_error) {}
     for (const key of txKeys()) {
       try { localStorage.removeItem(key); } catch (_error) {}
     }
   }
 
-  window.TmuxPaneCache = {saveHosts, readHosts, saveTranscript, readTranscript, forgetTranscript, saveSkills, readSkills, clear};
+  window.TmuxPaneCache = {saveHosts, readHosts, saveTranscript, readTranscript, forgetTranscript, saveSkills, readSkills,
+    readModels: key => readSkills(key, MODELS_KEY), saveModels: (key,data) => saveSkills(key,data,MODELS_KEY), clear};
 })();

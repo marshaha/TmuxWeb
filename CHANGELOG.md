@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.33.0
+
+- Search harness slash commands alongside installed skills. Discover Hermes CLI commands and aliases on the pane host and match underscore spellings to the canonical command. Page long suggestion lists.
+- Display cached model choices immediately while refreshing in the background. Read federated model catalogs on the owning node and isolate concurrent Hermes provider lookups by host.
+
 ## 0.32.0
 
 - Bind child relay routes to an administrator-enrolled device public key. Require a fresh signed MCP request for discovery and messaging, reject replay across workers and restarts, and ship a stdio signer. Reissue 0.31.0 bearer-only routes after device enrollment.

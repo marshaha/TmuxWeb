@@ -1,5 +1,7 @@
 """Read installed skill manifest metadata on the pane's host (stdlib only)."""
+import ast
 import itertools
+import shutil
 import json
 import os
 from pathlib import Path
@@ -120,5 +122,67 @@ def catalog(provider, cwd):
     return sorted(found, key=str.casefold)
 
 
+# Static entries are common CLI commands; a readable Hermes installation supersedes them.
+COMMON_COMMANDS = {
+    "hermes": "help model reload-mcp skills new clear history retry undo compress usage status",
+    "claude": "help model effort context compact clear status usage memory init mcp agents tasks plan diff review permissions resume skills",
+    "kimi": "help version changelog model editor theme feedback login logout export import task compact",
+    "codex": "model permissions status diff review compact new resume fork init mcp skills plan",
+}
+
+
+def hermes_commands(path):
+    # Parse the registry as data. Never import or launch the harness to complete a draft.
+    with path.open("rb") as stream:
+        raw = stream.read(512 * 1024 + 1)
+    if len(raw) > 512 * 1024:
+        return []
+    for stmt in ast.parse(raw).body:
+        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target] if isinstance(stmt, ast.AnnAssign) else []
+        if not any(isinstance(t, ast.Name) and t.id == "COMMAND_REGISTRY" for t in targets):
+            continue
+        if not isinstance(stmt.value, (ast.List, ast.Tuple)):
+            continue
+        names = []
+        for call in stmt.value.elts:
+            if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "CommandDef":
+                continue
+            kwargs = {kw.arg: kw.value for kw in call.keywords}
+            if getattr(kwargs.get("gateway_only"), "value", False):
+                continue
+            name = call.args[0] if call.args else kwargs.get("name")
+            aliases = getattr(kwargs.get("aliases"), "elts", [])
+            for item in [name, *aliases]:
+                text = getattr(item, "value", None)
+                if isinstance(text, str) and NAME.fullmatch(text):
+                    names.append(text)
+        return sorted(set(names))
+    return []
+
+
+def command_names(provider):
+    if provider == "hermes":
+        home = Path.home()
+        roots = [Path(os.environ.get("HERMES_HOME") or home / ".hermes") / "hermes-agent",
+                 home / ".hermes/hermes-agent", home / "hermes-agent", home / "workspace/hermes-agent"]
+        binary = shutil.which("hermes")
+        if binary:
+            roots.extend(Path(binary).resolve().parents[:4])
+        for root in dict.fromkeys(roots):
+            path = root / "hermes_cli/commands.py"
+            try:
+                if path.is_file():
+                    names = hermes_commands(path)
+                    if names:
+                        return names
+            except (OSError, ValueError, SyntaxError, RecursionError):
+                continue
+    return COMMON_COMMANDS.get(provider, "").split()
+
+
+def suggestions(provider, cwd):
+    return {"provider": provider, "skills": catalog(provider, cwd), "commands": command_names(provider)}
+
+
 if __name__ == "__main__":
-    print(json.dumps(catalog(*sys.argv[1:]), ensure_ascii=False))
+    print(json.dumps(suggestions(*sys.argv[1:]), ensure_ascii=False))

@@ -129,6 +129,7 @@ const wiringSrc = [
   grab('matchInputCompletion'),
   grab('filterPaneCompletions'),
   grab('filterCommandCompletions'),
+  'let completionLimit=40;',
   'const skillSuggestions=()=>({items:[],hint:\'\'});',
   grab('applyCompletion'),
   grab('inputCommands'),

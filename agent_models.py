@@ -478,13 +478,22 @@ REMOTE_MODELS_SCRIPT = REMOTE_MODELS_SCRIPT.replace(
 def hermes_groups(home=None, runner=None, route: str = "", ttl: int = MODELS_CACHE_TTL) -> list:
     """[{provider, models}] for every provider in config.yaml (current route first)."""
     import time
+    host = ((getattr(runner, "host", {}) or {}).get("id") or getattr(runner, "host_id", None)
+            or getattr(runner, "address", "") or id(runner)) if runner else str(home or "local")
+    cache_key = (host, "__all__", route)
+    with _catalog_locks[hash(cache_key) % len(_catalog_locks)]:
+        cached = _MODELS_CACHE.get(cache_key)
+        if cached and time.monotonic() - cached[0] < (ttl if cached[1] else min(ttl, 5)):
+            return cached[1]
+        groups = _load_hermes_groups(home, runner, route)
+        with _catalog_cache_lock:
+            if len(_MODELS_CACHE) >= 256 and cache_key not in _MODELS_CACHE:
+                _MODELS_CACHE.pop(next(iter(_MODELS_CACHE)), None)
+            _MODELS_CACHE[cache_key] = (time.monotonic(), groups)
+        return groups
 
-    cache_key = (getattr(runner, "host_id", None) or (getattr(runner, "address", "") if runner else "local"), "__all__", route)
-    cached = _MODELS_CACHE.get(cache_key)
-    now = time.time()
-    if cached and now - cached[0] < ttl:
-        return cached[1]
 
+def _load_hermes_groups(home, runner, route):
     groups = []
     if runner is not None:
         for line in _remote_group_lines(runner, route):
@@ -519,8 +528,6 @@ def hermes_groups(home=None, runner=None, route: str = "", ttl: int = MODELS_CAC
                 for name, models in pool.map(load, order):
                     if models:
                         groups.append({"provider": name, "models": models})
-    if groups:
-        _MODELS_CACHE[cache_key] = (now, groups)
     return groups
 
 
