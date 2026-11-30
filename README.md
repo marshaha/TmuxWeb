@@ -968,7 +968,7 @@ hermes mcp add tmuxweb --command /usr/bin/ssh --args <user>@<本机看得到的�
 MCP 调用都走一条 SSH 会话（Hermes 会复用连接，实测握手一次十几毫秒）。
 
 没有 MCP 支持的场景（脚本、shell）可以用 `relay_client.py`，或用 stdio 版 `mcp_relay.py`（`--selftest` 自检）。
-内网/Tailscale 部署可以彻底免掉 header：在 `.env` 设 `TMUX_WEB_MCP_AUTH=off`（默认 `on`），`/mcp` 不再校验 token，客户端只填 URL；此时任何能访问该端口的人都能操作 pane，启动日志会打一条警告，`/api/*` 与网页登录仍按原样校验。
+未登记子节点的独立内网/Tailscale 部署可以免掉 header：在 `.env` 设 `TMUX_WEB_MCP_AUTH=off`（默认 `on`），`/mcp` 不再校验 token，客户端只填 URL；此时任何能访问该端口的人都能操作 pane，启动日志会打一条警告，`/api/*` 与网页登录仍按原样校验。
 
 ## 测试
 

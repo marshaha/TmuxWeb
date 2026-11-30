@@ -1,10 +1,16 @@
+import io
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
 import federation
+import relay_device
 from tests.test_federation import FakeTmux, federation_app, memory_stores
 
 
@@ -47,15 +53,22 @@ class HostRelayTests(unittest.TestCase):
             number = federation.FedTransport(self.nodes.by_prefix(name)).list_panes()[0]["number"]
             self.handles[name] = f"{name}#{number}"
         self.route = {"caller": self.handles["omen"], "target": self.handles["windows"]}
+        self.device = Ed25519PrivateKey.generate()
+        self.public = self.device.public_key().public_bytes_raw().hex()
+        self.binding = f"/api/fed/nodes/{self.ids['omen']}/relay-device"
+        self.assertEqual(self.owner.post("/api/relay/grants", json=self.route).status_code, 409)
+        self.assertEqual(self.owner.put(self.binding, json={"public_key": self.public}).status_code, 200)
         grant = self.owner.post("/api/relay/grants", json=self.route)
         self.assertEqual(grant.status_code, 201, grant.text)
-        self.header = {"Authorization": "Bearer " + grant.json()["token"]}
+        self.token = grant.json()["token"]
+        self.header = {"Authorization": "Bearer " + self.token}
         self.grant_id = grant.json()["id"]
 
     def rpc(self, method, params=None, owner=False):
         client = self.owner if owner else self.hub
-        return client.post("/mcp", headers={} if owner else self.header, json={
-            "jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
+        data = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode()
+        headers = {"Content-Type": "application/json"} if owner else relay_device.signed_headers(self.device, self.token, data)
+        return client.post("/mcp", headers=headers, content=data)
 
     def tool(self, name, arguments=None, *, error=False, owner=False):
         response = self.rpc("tools/call", {"name": name, "arguments": arguments or {}}, owner)
@@ -111,3 +124,69 @@ class HostRelayTests(unittest.TestCase):
         self.owner.delete("/api/fed/nodes/" + self.ids["windows"])
         self.nodes.add("windows", "windows", "http://replacement.invalid", "", "unused")
         self.assertEqual(self.rpc("tools/list").status_code, 401)
+
+    def test_binding_blocks_copied_token_and_key_substitution(self):
+        visitor = Ed25519PrivateKey.generate()
+        foreign_public = visitor.public_key().public_bytes_raw().hex()
+        for method, params in [("tools/list", {}), ("tools/call", {"name": "list_agents"}),
+                               ("tools/call", {"name": "send_agent", "arguments": {
+                                   "target": self.route["target"], "text": "test"}})]:
+            data = json.dumps({"id": 1, "method": method, "params": params}).encode()
+            for headers in (self.header, relay_device.signed_headers(visitor, self.token, data)):
+                self.assertEqual(self.hub.post("/mcp", headers=headers, content=data).status_code, 401)
+        self.assertFalse(self.children["http://windows.invalid"][1].sent)
+        self.assertEqual(self.hub.put(self.binding, headers=self.header, json={"public_key": foreign_public}).status_code, 401)
+        sibling = f"/api/fed/nodes/{self.ids['windows']}/relay-device"
+        self.assertEqual(self.owner.put(sibling, json={"public_key": self.public}).status_code, 409)
+        # Idempotent binding retains active routes. Rotation revokes even if the old key returns.
+        self.owner.put(self.binding, json={"public_key": self.public})
+        self.assertEqual(self.rpc("ping").status_code, 200)
+        self.owner.put(self.binding, json={"public_key": foreign_public})
+        self.owner.put(self.binding, json={"public_key": self.public})
+        self.assertEqual(self.rpc("ping").status_code, 401)
+        self.assertEqual(self.owner.delete(self.binding).status_code, 200)
+        self.assertEqual(self.owner.post("/api/relay/grants", json=self.route).status_code, 409)
+
+    def test_proof_covers_body_time_route_and_single_use(self):
+        data = b'{"id":1,"method":"ping"}'
+        headers = relay_device.signed_headers(self.device, self.token, data)
+        self.assertEqual(self.hub.post("/mcp", headers=headers, content=data+b" ").status_code, 401)
+        another = self.owner.post("/api/relay/grants", json=self.route).json()["token"]
+        switched = dict(headers, Authorization="Bearer " + another)
+        self.assertEqual(self.hub.post("/mcp", headers=switched, content=data).status_code, 401)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = list(pool.map(lambda _: self.hub.post("/mcp", headers=headers, content=data).status_code, range(2)))
+        self.assertEqual(sorted(statuses), [200, 401])
+        with patch("relay_device.time.time", return_value=time.time()-120):
+            stale = relay_device.signed_headers(self.device, self.token, data)
+        self.assertEqual(self.hub.post("/mcp", headers=stale, content=data).status_code, 401)
+
+    def test_existing_bearer_only_grant_and_anonymous_mode(self):
+        self.owner.delete(self.binding)
+        # Model the row layout installed by 0.31.0.
+        legacy = "twrelay_" + "a"*64
+        with self.nodes.lock, self.nodes.connection:
+            self.nodes.connection.execute("INSERT INTO host_relay_grants VALUES(?,?,?,?,?,?,?)",
+                ("legacy", federation.hash_secret(legacy), self.ids["omen"], 1, self.ids["windows"], 2, time.time()+600))
+        self.assertIsNone(self.nodes.verify_relay(legacy))
+        self.owner.put(self.binding, json={"public_key": self.public})
+        self.assertIsNone(self.nodes.verify_relay(legacy))
+        with patch.dict("os.environ", {"TMUX_WEB_MCP_AUTH": "off"}):
+            hub = TestClient(federation_app(FakeTmux(), self.nodes, memory_stores()[1]))
+            self.assertEqual(hub.post("/mcp", json={"id":1, "method":"tools/list"}).status_code, 401)
+
+    def test_stdio_signer_to_hub(self):
+        class Wire:
+            def open(wire, req, timeout):
+                result = self.hub.post("/mcp", content=req.data, headers=dict(req.header_items()))
+                self.assertEqual(result.status_code, 202 if b"notifications/" in req.data else 200)
+                return io.BytesIO(result.content)
+        lines = [b'{"jsonrpc":"2.0","id":1,"method":"initialize"}',
+                 b'{"jsonrpc":"2.0","method":"notifications/initialized"}',
+                 b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_agents"}}']
+        sink = io.BytesIO()
+        relay_device.serve(io.BytesIO(b"\n".join(lines)), sink, Wire(), "https://host.invalid/mcp", self.device, self.token)
+        replies = [json.loads(line) for line in sink.getvalue().splitlines()]
+        self.assertEqual([r["id"] for r in replies], [1, 2])
+        listed = json.loads(replies[1]["result"]["content"][0]["text"])
+        self.assertEqual(listed["agents"][0]["target"], self.route["target"])

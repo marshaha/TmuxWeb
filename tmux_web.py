@@ -57,6 +57,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, Redirec
                                Response, StreamingResponse)
 from pydantic import BaseModel, Field, StrictInt, ValidationError, field_validator, model_validator
 import file_browser
+import relay_device
 import host_relay
 import mcp_file_grants
 from home_store import HomeStore
@@ -1581,6 +1582,10 @@ class FedTokenRequest(BaseModel):
     scopes: list[str] = Field(default_factory=lambda: ["view"])
     panes: object = "all"                 # "all" | ["%12"] | {"favorite": true}
     ttl: int = Field(default=86400, ge=0, le=60 * 60 * 24 * 30)
+
+
+class RelayDeviceBinding(BaseModel):
+    public_key: str = Field(pattern=r"^[0-9a-f]{64}$", min_length=64, max_length=64)
 
 
 class HostRelayGrantRequest(BaseModel):
@@ -5723,6 +5728,24 @@ def create_app(
                     "size": result.get("size", len(data)), "notified": sent}
         raise McpToolError("unknown tool: %s" % name)
 
+    @app.put("/api/fed/nodes/{node_id}/relay-device")
+    async def bind_relay_device(request: Request, node_id: str, payload: RelayDeviceBinding):
+        require_auth(request)
+        try:
+            fed_nodes.bind_relay_device(node_id, payload.public_key)
+        except KeyError as exc:
+            raise HTTPException(404, "unknown child node") from exc
+        except federation.FederationError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"node": node_id, "public_key": payload.public_key}
+
+    @app.delete("/api/fed/nodes/{node_id}/relay-device")
+    async def unbind_relay_device(request: Request, node_id: str):
+        require_auth(request)
+        if not fed_nodes.unbind_relay_device(node_id):
+            raise HTTPException(404, "no device binding")
+        return {"removed": True}
+
     @app.post("/api/relay/grants", status_code=201)
     async def issue_host_relay_grant(request: Request, payload: HostRelayGrantRequest):
         require_auth(request)
@@ -5732,7 +5755,10 @@ def create_app(
         target = relay_address(payload.target)
         if caller[0] == target[0]:
             raise HTTPException(422, "select two different child nodes")
-        grant = fed_nodes.issue_relay(caller, target, payload.ttl)
+        try:
+            grant = fed_nodes.issue_relay(caller, target, payload.ttl)
+        except federation.FederationError as exc:
+            raise HTTPException(409, str(exc)) from exc
         return JSONResponse(grant, status_code=201, headers={"Cache-Control": "no-store"})
 
     @app.delete("/api/relay/grants/{grant_id}")
@@ -5779,15 +5805,15 @@ def create_app(
         header = request.headers.get("authorization", "").split(None, 1)
         if len(header) == 2 and header[0].lower() == "bearer" and header[1].startswith("twrelay_"):
             grant = fed_nodes.verify_relay(header[1])
-            if not grant:
-                raise HTTPException(401, "invalid or expired host relay credential")
+            if not grant or request.method != "POST":
+                raise HTTPException(401, "invalid host relay credential or device proof")
             return dict(grant, kind="host_relay")
         if len(header) == 2 and header[0].lower() == "bearer" and header[1].startswith(mcp_file_grants.PREFIX):
             try:
                 return mcp_file_grants.lookup(header[1])
             except ValueError as exc:
                 raise HTTPException(401, "invalid file credential") from exc
-        if mcp_auth_required:
+        if mcp_auth_required or fed_nodes.has_nodes():
             require_auth(request)
         return None
 
@@ -5809,6 +5835,14 @@ def create_app(
                     if len(body) + len(chunk) > body_limit:
                         raise HTTPException(413, "request exceeds size limit")
                     body.extend(chunk)
+                if child_relay:
+                    token = request.headers["authorization"].split(None, 1)[1]
+                    try:
+                        nonce, expires = relay_device.verify_proof(grant["public_key"], token, body, request.headers)
+                    except ValueError as exc:
+                        raise HTTPException(401, "invalid host relay device proof") from exc
+                    if not await asyncio.to_thread(fed_nodes.claim_relay_nonce, grant, nonce, expires):
+                        raise HTTPException(401, "expired, revoked or reused host relay device proof")
                 payload = json.loads(body)
         except (ValueError, UnicodeDecodeError):
             return JSONResponse({"jsonrpc": "2.0", "id": None,

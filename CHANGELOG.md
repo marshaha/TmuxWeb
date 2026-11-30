@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.32.0
+
+- Bind child relay routes to an administrator-enrolled device public key. Require a fresh signed MCP request for discovery and messaging, reject replay across workers and restarts, and ship a stdio signer. Reissue 0.31.0 bearer-only routes after device enrollment.
+- Require MCP authentication on hosts with registered child nodes, including hosts previously configured for anonymous standalone use.
+
 ## 0.31.0
 
 - Let a child harness use a revocable, expiring host MCP credential to discover, message and query one permitted sibling agent. Honor the destination’s federation policy and report denied input.

@@ -993,7 +993,7 @@ registers every CLI found here as `ssh <hub> <wrapper>` — no listening port at
 `./scripts/reverse_tunnel.sh <target> --jump <user>@<hop>` (repeatable) covers hosts that are only reachable
 through a jump host; the systemd/launchd templates carry the same `-J` chain.
 
-For a LAN/Tailscale-only deployment set `TMUX_WEB_MCP_AUTH=off` in `.env` (default `on`): `/mcp` then needs no header and clients are configured with the URL alone. Anyone who can reach the port can drive panes in that mode — the startup log warns once — while `/api/*` and the web login keep their checks.
+For a standalone LAN/Tailscale deployment without registered child nodes, set `TMUX_WEB_MCP_AUTH=off` in `.env` (default `on`): `/mcp` then needs no header and clients are configured with the URL alone. Anyone who can reach the port can drive panes in that mode — the startup log warns once — while `/api/*` and the web login keep their checks.
 
 ## Tests
 

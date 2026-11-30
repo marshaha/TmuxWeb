@@ -305,6 +305,12 @@ class FederationStore:
                 "id TEXT PRIMARY KEY, digest TEXT UNIQUE NOT NULL, caller_node TEXT NOT NULL, "
                 "caller_number INTEGER NOT NULL, target_node TEXT NOT NULL, target_number INTEGER NOT NULL, "
                 "expires_at REAL NOT NULL)")
+            self.connection.execute("CREATE TABLE IF NOT EXISTS relay_devices("
+                                    "node TEXT PRIMARY KEY, public_key TEXT NOT NULL UNIQUE)")
+            self.connection.execute("CREATE TABLE IF NOT EXISTS relay_nonces("
+                                    "grant_id TEXT NOT NULL, nonce TEXT NOT NULL, expires_at INTEGER NOT NULL,"
+                                    "PRIMARY KEY(grant_id,nonce))")
+            self.connection.execute("CREATE INDEX IF NOT EXISTS relay_nonce_expiry ON relay_nonces(expires_at)")
             columns = {row[1] for row in self.connection.execute("PRAGMA table_info(fed_nodes)")}
             if "addresses" not in columns:              # 有序地址表：[{"url","kind"}]
                 self.connection.execute("ALTER TABLE fed_nodes ADD COLUMN addresses TEXT")
@@ -363,12 +369,40 @@ class FederationStore:
             node.pop("token", None)
         return node
 
+    def has_nodes(self):
+        with self.lock:
+            return self.connection.execute("SELECT 1 FROM fed_nodes LIMIT 1").fetchone() is not None
+
+    def bind_relay_device(self, node, public_key):
+        with self.lock, self.connection:
+            try:
+                changed = self.connection.execute(
+                    "INSERT INTO relay_devices(node,public_key) SELECT id,? FROM fed_nodes WHERE id=? "
+                    "ON CONFLICT(node) DO UPDATE SET public_key=excluded.public_key "
+                    "WHERE public_key<>excluded.public_key", (public_key, node)).rowcount
+            except sqlite3.IntegrityError as exc:
+                raise FederationError("device key already belongs to another node") from exc
+            if changed:
+                # Includes bearer-only grants issued before this node was first enrolled.
+                self.connection.execute("DELETE FROM host_relay_grants WHERE caller_node=?", (node,))
+            elif not self.connection.execute("SELECT 1 FROM fed_nodes WHERE id=?", (node,)).fetchone():
+                raise KeyError(node)
+
+    def unbind_relay_device(self, node):
+        with self.lock, self.connection:
+            removed = self.connection.execute("DELETE FROM relay_devices WHERE node=?", (node,)).rowcount
+            self.connection.execute("DELETE FROM host_relay_grants WHERE caller_node=?", (node,))
+            return bool(removed)
+
     def issue_relay(self, caller, target, ttl):
         token = "twrelay_" + secrets.token_hex(32)
         grant_id, expires = node_id(), time.time() + ttl
         with self.lock, self.connection:
-            self.connection.execute("INSERT INTO host_relay_grants VALUES(?,?,?,?,?,?,?)",
-                                    (grant_id, hash_secret(token), *caller, *target, expires))
+            inserted = self.connection.execute(
+                "INSERT INTO host_relay_grants SELECT ?,?,?,?,?,?,? FROM relay_devices WHERE node=?",
+                (grant_id, hash_secret(token), *caller, *target, expires, caller[0])).rowcount
+            if not inserted:
+                raise FederationError("bind the caller's device public key before issuing a route")
         return {"id": grant_id, "token": token, "expires_at": expires}
 
     def verify_relay(self, token):
@@ -377,11 +411,25 @@ class FederationStore:
         with self.lock:
             row = self.connection.execute(
                 "SELECT g.id,g.caller_node,g.caller_number,g.target_node,g.target_number,"
-                "c.prefix AS caller_prefix,t.prefix AS target_prefix FROM host_relay_grants g "
+                "c.prefix AS caller_prefix,t.prefix AS target_prefix,d.public_key FROM host_relay_grants g "
+                "JOIN relay_devices d ON d.node=g.caller_node "
                 "JOIN fed_nodes c ON c.id=g.caller_node AND c.enabled=1 "
                 "JOIN fed_nodes t ON t.id=g.target_node AND t.enabled=1 "
                 "WHERE g.digest=? AND g.expires_at>?", (hash_secret(token), time.time())).fetchone()
         return dict(row) if row else None
+
+    def claim_relay_nonce(self, grant, nonce, expires_at):
+        with self.lock, self.connection:
+            now = time.time()
+            self.connection.execute("DELETE FROM relay_nonces WHERE expires_at<?", (now,))
+            used = self.connection.execute(
+                "INSERT OR IGNORE INTO relay_nonces SELECT g.id,?,? FROM host_relay_grants g "
+                "JOIN relay_devices d ON d.node=g.caller_node "
+                "JOIN fed_nodes c ON c.id=g.caller_node AND c.enabled=1 "
+                "JOIN fed_nodes t ON t.id=g.target_node AND t.enabled=1 "
+                "WHERE g.id=? AND g.expires_at>? AND d.public_key=? AND ?>=?",
+                (nonce, expires_at, grant["id"], now, grant["public_key"], expires_at, now))
+            return used.rowcount == 1
 
     def revoke_relay(self, grant_id):
         with self.lock, self.connection:
@@ -502,6 +550,9 @@ class FederationStore:
     def remove(self, host_id: str) -> bool:
         with self.lock:
             cursor = self.connection.execute("DELETE FROM fed_nodes WHERE id=?", (host_id,))
+            self.connection.execute("DELETE FROM relay_devices WHERE node=?", (host_id,))
+            self.connection.execute("DELETE FROM host_relay_grants WHERE caller_node=? OR target_node=?",
+                                    (host_id, host_id))
             self.connection.commit()
         return cursor.rowcount > 0
 
