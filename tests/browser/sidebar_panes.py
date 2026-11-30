@@ -31,9 +31,10 @@ def main():
                     return r.fulfill(status=res.status_code, body=res.content,
                                      content_type=res.headers.get("content-type", "text/plain"))
                 if path == "/api/hosts":
-                    return r.fulfill(json={"hosts":[{"id":"localhost","name":"Local","panes":rows}]})
+                    return r.fulfill(json={"hosts":[{"id":"localhost","name":"Local","panes":rows},
+                        {"id":"peer","name":"Peer","panes":[]}]})
                 if path == "/api/pane-projects":
-                    return r.fulfill(json={"names":["sample"],"memberships":{"%4":["sample"]}})
+                    return r.fulfill(json={"names":["sample"],"memberships":{"%4":["sample"],"%5":["sample"]}})
                 if path == "/api/panes/%4/name":
                     rows[0]["custom_name"] = r.request.post_data_json["name"]
                     return r.fulfill(json={"custom_name":rows[0]["custom_name"]})
@@ -52,11 +53,25 @@ def main():
                 if page.locator("#menu").is_visible() and not page.locator("#sidebar").evaluate('e=>e.classList.contains("open")'):
                     page.locator("#menu").click()
 
+            def pitch(selector):
+                # Measure rendered borders so nested grids and collapsing margins both count.
+                items=page.locator(selector)
+                expect(items.nth(1)).to_be_visible()
+                return items.evaluate_all("""els=>{
+                    const [a,b]=els.slice(0,2).map(e=>e.getBoundingClientRect());
+                    return {gap:b.top-a.bottom, height:a.height};
+                }""")
+
             sidebar()
+            for tree in page.locator("#pane-list > details[open]").all():
+                tree.locator(":scope > summary").click()
+            hosts=pitch("#pane-list > .tree-host > summary")
             page.locator("#project-view").click()
             group = page.locator('[data-tree="project:sample"]')
+            projects=pitch("#pane-list > .project-group > summary")
             group.locator("summary").click()
-            scroll = group.locator(".member-scroll")
+            members=pitch('[data-tree="project:sample"] .project-pane > .pane')
+            scroll = group.locator(".member-scroll").first
             expect(scroll).to_be_visible()
             assert scroll.evaluate("""e=>{
                 e.scrollLeft=100;
@@ -70,6 +85,13 @@ def main():
                 if tree.get_attribute("open") is None:
                     tree.locator(":scope > summary").click()
             expect(page.locator("details.tree-window")).to_have_count(1)
+            window = page.locator('details.tree-window')
+            if window.get_attribute('open') is None:
+                window.locator(':scope > summary').click()
+            leaves=pitch('details.tree-window > .tree-children > .pane')
+            assert all(row["gap"] == 1 for row in (hosts,projects,members,leaves)), (hosts,projects,members,leaves)
+            assert hosts["height"] == projects["height"] == (44 if width==390 else 32), (hosts,projects)
+            assert members["height"] >= (44 if width==390 else 32)
             page.locator('.single-window [data-pane="%4"]').click()
             expect(page.locator("#selected-number")).to_have_text("#4")
             page.locator("#selected-title").dblclick()

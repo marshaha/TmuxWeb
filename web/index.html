@@ -206,13 +206,19 @@
   #project-create .ico,.project-manage .ico{width:15px;height:15px;pointer-events:none}
   .sidebar-collapsed #sidebar:not(.open) #project-actions{display:none}
   .sidebar-collapsed #sidebar:not(.open) .project-tools{display:none}
-  .project-group{margin:3px 0}.project-group summary{cursor:pointer;overflow-wrap:anywhere;padding:5px}.project-group summary button{margin:2px}
+  .project-group summary{cursor:pointer;overflow-wrap:anywhere;padding-inline:5px}
   .project-group summary{display:flex;align-items:center;gap:3px;flex-wrap:wrap}
   .project-group summary>span{flex:1 1 7em;min-width:0;overflow-wrap:anywhere}
   .project-group summary>span::before{content:'▸ ';color:var(--muted)}
   .project-group[open]>summary>span::before{content:'▾ '}
   .project-pane,.project-candidate{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px}
   .project-pane .pane{display:block;min-width:0;width:100%;height:auto;min-height:32px;padding:3px 6px}
+  #pane-list{--sidebar-row-gap:1px;--sidebar-row-height:32px}
+  #pane-list :where(.tree-group,.project-group,.pane){margin-block:0}
+  #pane-list > * + *,#pane-list .tree-children > * + *,#pane-list .project-pane + .project-pane{margin-block-start:var(--sidebar-row-gap)}
+  #pane-list :is(.tree-group,.project-group) > summary{min-height:var(--sidebar-row-height);padding-block:0}
+  #pane-list .pane{min-height:var(--sidebar-row-height);padding-block:3px}
+  @media(pointer:coarse){#pane-list{--sidebar-row-height:44px}}
   .imported-chat{display:flex;align-items:center;gap:8px;min-height:36px;max-width:100%;padding:4px 8px;color:var(--ink);text-decoration:none}
   .imported-chat .ico{flex:none}.imported-chat span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .imported-chat:hover,.imported-chat:focus-visible{background:var(--card-hover)}
@@ -222,7 +228,6 @@
   .single-window{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center}
   .single-window>.pane{min-width:0;width:100%}
   .single-window .tree-rename{opacity:.6}
-  @media(pointer:coarse){.project-pane .pane{min-height:44px}}
   .project-manage,#project-editor button{font:inherit;font-size:12px;background:var(--card);border:1px solid var(--line);color:var(--ink);border-radius:8px;max-width:100%;height:auto;padding:5px 8px;white-space:normal;overflow-wrap:anywhere;cursor:pointer}
   button.project-manage{color:var(--muted);background:transparent;border-color:transparent;width:32px;height:32px;padding:0}
   button.project-manage:is(:hover,:focus-visible),#project-create:is(:hover,:focus-visible){background:var(--card-hover);color:var(--ink)}

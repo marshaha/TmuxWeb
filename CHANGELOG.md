@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.30.6
+
+- Tighten and align spacing between rows in the Project and Host sidebar views while preserving touch target heights.
+
 ## 0.30.5
 
 - Show the running server’s TmuxWeb release number in Settings. List the node connector as WebSocket Transport and remove the bundled demo plugin.
