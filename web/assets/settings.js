@@ -130,7 +130,7 @@
     <h2>设置</h2>
 
     <section class="ts-block">
-      <a class="ts-row ts-link" href="/hosts?from=settings"><span>子节点和服务器管理</span><span class="ts-go" aria-hidden="true"></span></a>
+      <a class="ts-row ts-link" href="/hosts?from=settings"><span>服务器管理</span><span class="ts-go" aria-hidden="true"></span></a>
       <a class="ts-row ts-link" href="/shares"><span>分享管理</span><span class="ts-go" aria-hidden="true"></span></a>
     </section>
 

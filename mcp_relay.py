@@ -90,6 +90,13 @@ def resume_offset(value: int | None, total: int, conflicts: int) -> int:
     return value
 
 
+SHARE_TOOLS = {
+    "list_shared_chats": "List imported chat links and their IDs. Scope w allows messages, r allows reading, empty is browser only.",
+    "read_shared_chat": "Read the latest messages of one imported share by its ID.",
+    "send_shared_chat": "Send a chat message to a writable imported share by ID. Read the conversation to follow replies; do not automatically resend.",
+}
+
+
 PROJECT_TOOLS = {
     "list_projects": "List project names (including empty projects) and their pane memberships.",
     "create_project": "Create an empty project. Existing names are reused.",
@@ -556,6 +563,14 @@ class RelayTools:
         return value
 
     def dispatch(self, name: str, arguments: dict) -> Any:
+        if name == "list_shared_chats":
+            return request("/api/imported-chats")
+        if name in ("read_shared_chat", "send_shared_chat"):
+            chat_id = arguments.get("id", "")
+            if not isinstance(chat_id, str) or len(chat_id) != 24 or any(c not in "0123456789abcdef" for c in chat_id):
+                raise ValueError("invalid imported chat ID")
+            path = "/api/imported-chats/" + chat_id + "/messages"
+            return request(path, {"text": arguments.get("text")}) if name == "send_shared_chat" else request(path)
         if name in PROJECT_TOOLS:
             if name == "list_projects":
                 return project_listing(request("/api/pane-projects"))
@@ -604,7 +619,7 @@ class RelayTools:
         return handler(arguments or {})
 
 
-def tool_schemas(*, require_project_caller=False) -> list[dict]:
+def tool_schemas(*, require_project_caller=False, shared=True) -> list[dict]:
     """The tool catalogue, shared with the server-side /mcp endpoint."""
     target = {"type": "string", "description": "pane target from list_agents, e.g. \"%12\" or \"<host_id>~%3\""}
     projects = []
@@ -620,6 +635,13 @@ def tool_schemas(*, require_project_caller=False) -> list[dict]:
             required.append("target")
         projects.append({"name": name, "description": description, "inputSchema": {
             "type": "object", "properties": properties, "required": required, "additionalProperties": False}})
+    if shared:
+        for name, description in SHARE_TOOLS.items():
+            fields = {} if name == "list_shared_chats" else {"id": {"type": "string", "pattern": "^[a-f0-9]{24}$"}}
+            if name == "send_shared_chat":
+                fields["text"] = {"type": "string", "minLength": 1, "maxLength": 20000}
+            projects.append({"name": name, "description": description, "inputSchema": {
+                "type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}})
     return projects + [
         {
             "name": "list_agents",

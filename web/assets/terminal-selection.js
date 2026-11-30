@@ -1,4 +1,4 @@
-/* Screen navigation never confirms an answer. The terminal owner verifies every step. */
+/* Only a recognized Kimi cache menu offers confirmation. The terminal owner verifies every step. */
 (() => {
   const form = document.getElementById('terminal-position');
   if (!form) return;
@@ -26,14 +26,14 @@
   }
 
   function updateButton() {
-    if (view) apply.disabled = view.busy || view.expired || !hasDraft();
+    if (view) apply.disabled = view.busy || view.expired || view.submitted || (!view.data.navigation.confirm_cache && !hasDraft());
   }
 
   function sync(data, pane) {
     if (!data?.navigation || !pane) { clear(); return; }
     const nav = data.navigation;
     const same = view?.pane === pane && view.data.navigation.identity === nav.identity;
-    if (same && view.busy) return;
+    if (same && (view.busy || view.submitted)) return;
     if (!same) {
       clear();
       form.hidden = false;
@@ -69,7 +69,8 @@
         return label;
       });
       options.replaceChildren(...rows);
-      apply.textContent = nav.checked ? '同步勾选到终端' : '定位到此选项';
+      fields.querySelector('legend').textContent = nav.confirm_cache ? '选择处理方式，然后确认提交。' : '先选好，再同步到终端。最终确认在终端完成。';
+      apply.textContent = nav.confirm_cache ? '确认提交' : nav.checked ? '同步勾选到终端' : '定位到此选项';
     } else if (!view.expired && !changed(data, view.data)) {
       // A refreshed ticket for the same screen should preserve the draft and the DOM.
       view.data = data;
@@ -108,6 +109,7 @@
     const {pane, data} = saved;
     const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
     const payload = {snapshot: data.navigation.snapshot, state: data.navigation.state, request_id: requestId};
+    if (data.navigation.confirm_cache) payload.confirm_cache = true;
     if (data.navigation.checked) payload.checked = saved.inputs.map(input => input.checked);
     else payload.target = saved.inputs.findIndex(input => input.checked);
     generation++;
@@ -122,6 +124,11 @@
       const reply = await response.json();
       if (view !== saved) return;
       if (!response.ok) throw new Error(typeof reply.detail === 'string' ? reply.detail : '定位失败，请查看终端');
+      if (payload.confirm_cache && reply.pane === pane && reply.confirmed === true) {
+        saved.submitted = true;
+        status.textContent = '已向 Kimi 提交选择';
+        return;
+      }
       if (reply.pane !== pane || reply.notice?.navigation?.identity !== data.navigation.identity) {
         throw new Error('菜单已变化，请查看当前选项');
       }
@@ -137,7 +144,8 @@
     } finally {
       if (view === saved) {
         generation++;
-        saved.busy = fields.disabled = false;
+        saved.busy = false;
+        fields.disabled = !!saved.submitted;
         updateButton();
         form.dispatchEvent(new CustomEvent('position-refresh', {bubbles: true}));
       }

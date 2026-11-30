@@ -371,13 +371,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
 
   // 顶栏上这个名字：有收藏标签时显示标签，否则是 tmux 窗口名。双击改名时两处都写，
   // 保证改完标题立刻跟着变（收藏标签优先，不同步的话会出现"改了没反应"）。
+  function paneDisplayName(pane){
+    return pane.custom_name || window.TmuxRecents?.customLabel?.(pane.id) || pane.title || '';
+  }
   function paintChatTitle(){
     const id=state.selected;
     if(!id)return;
     const pane=state.panes.find(item=>item.id===id)||{};
-    const rc=window.TmuxRecents;
-    const custom=rc?(rc.customLabel?rc.customLabel(id):rc.nameFor(id)):'';
-    const shown=(pane.custom_name||custom||pane.title||pane.target||'');
+    const shown=paneDisplayName(pane)||pane.target||'';
     if(shown)$('selected-title').textContent=shown;
     document.title=pane.number?`${paneLabel(pane)} · ${shown} · Tmux Chat`:(shown?`${shown} · Tmux Chat`:'Tmux Chat');
   }
@@ -386,28 +387,31 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const id=state.selected;
     if(!id)return;
     const pane=state.panes.find(item=>item.id===id)||{};
-    const rc=window.TmuxRecents;
-    const custom=rc?(rc.customLabel?rc.customLabel(id):rc.nameFor(id)):'';
-    const current=pane.custom_name||custom||pane.title||pane.window_name||'';
+    const current=paneDisplayName(pane)||pane.window_name||'';
     const answer=await fileDialog({title:'改对话名字',
       message:'留空可恢复默认对话名',
       input:true,value:current,confirmLabel:'改名'});
     if(!answer.ok)return;
     const name=answer.value;
     try{
-      await api(`/api/panes/${encodeURIComponent(id)}/name`,{method:'POST',
+      const saved=await api(`/api/panes/${encodeURIComponent(id)}/name`,{method:'POST',
         headers:{'Content-Type':'application/json'},body:JSON.stringify({name})});
-      // 收藏标签也一起改，否则主页/侧栏还是旧名字
+      let pinError;
       try{
         await api(`/api/home/recent/pin/${encodeURIComponent(id)}`,{method:'PATCH',
-          headers:{'Content-Type':'application/json'},body:JSON.stringify({label:name})});
-      }catch{}
+          headers:{'Content-Type':'application/json'},body:JSON.stringify({label:saved.custom_name})});
+      }catch(error){if(error.status!==404)pinError=error;}
       if(window.TmuxRecents&&TmuxRecents.refresh)await TmuxRecents.refresh();
       const changed=state.panes.find(item=>item.id===id);
-      if(changed)changed.custom_name=name;
+      if(changed)changed.custom_name=saved.custom_name;
+      for(const host of state.hosts){
+        const listed=host.panes?.find(item=>item.id===id);
+        if(listed)listed.custom_name=saved.custom_name;
+      }
+      window.TmuxPaneCache?.saveHosts(state.hosts);
       paintChatTitle();
       renderHostList();
-      toast(name?`已改名为 ${name}`:'已恢复默认对话名');
+      toast(pinError?`对话已改名，收藏标签同步失败：${pinError.message}`:(name?`已改名为 ${saved.custom_name}`:'已恢复默认对话名'));
     }catch(error){toast(`改名失败：${error.message}`,4200);}
   }
 
@@ -466,21 +470,55 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const pane=state.panes.find(item=>item.id===id);
     return pane?.number?paneLabel(pane):id;
   }
-  function relayCard(call, message, status, incoming=false, plain=false){
-    const from=relayPaneLabel(call.parent||state.selected),to=relayPaneLabel(call.child);
-    let body=message.text||'';
+  // Recognize the complete wire record, including its per-request reply marker.
+  // Text alone never supplies a pane link. Route IDs come from this console's ledger.
+  function relayTurns(messages){
+    const turns=new Map(),requests=new Map();
+    for(const message of messages){
+      const raw=message.text;
+      if(typeof raw!=='string')continue;
+      if(message.role==='user' && raw.startsWith('[TMUXWEB_RELAY')){
+        const match=/^\[TMUXWEB_RELAY(?: · ([^\]\r\n]{1,120}))?\]\r?\n([\s\S]+)\r?\n\r?\n直接在本会话回一行：以下标记后紧跟完整答案（JSON 字符串，换行用 \\n）。\r?\nTMUXWEB_REPLY_([a-f0-9]{24}):\s*$/u.exec(raw);
+        if(!match)continue;
+        const call=message.relay_receipt;
+        const status=({ok:'已回复',timeout:'目标会话已接收 · 等待回复超时',error:'目标会话已接收 · 调用失败'})[call?.status]
+          || ({working:'目标会话处理中',blocked:'目标会话等待人工处理'})[call?.progress] || '目标会话已接收';
+        const ask={source:match[1]||'Relay',body:match[2],call,status};
+        turns.set(message,ask);
+        requests.set(match[3],requests.has(match[3])?null:ask);
+      }else if(message.role==='assistant' && raw.startsWith('TMUXWEB_REPLY_')){
+        const match=/^TMUXWEB_REPLY_([a-f0-9]{24}):\s*([\s\S]+)$/u.exec(raw);
+        const ask=match && requests.get(match[1]);
+        if(!ask)continue;
+        try{
+          const answer=JSON.parse(match[2]);
+          const body=typeof answer==='string'?answer:answer?.reply??answer?.answer??answer?.message??answer?.response??answer?.result??answer?.text;
+          if(typeof body!=='string'||!body)continue;
+          ask.status=ask.call?.status==='timeout'?'目标会话已回复 · 调用已超时':'目标会话已回复';
+          turns.set(message,{...ask,body,reply:true});
+        }catch{/* An incomplete streamed reply remains an ordinary assistant turn. */}
+      }
+    }
+    return turns;
+  }
+  function relayCard(call, message, status, incoming=false, plain=false, wire=null){
+    const source=call.parent?relayPaneLabel(call.parent):wire?.source==='mcp'?'MCP':'Relay';
+    const dest=relayPaneLabel(call.child);
+    const [from,to]=wire?.reply?[dest,source]:[source,dest];
+    let body=wire?.body??message.text??'';
     const prefix=body.match(/^\s*\[\s*([^\]\s]+)\s*→\s*([^\]\s]+)\s*\]\s*/u);
-    if(prefix && prefix[1]===from && prefix[2]===to)body=body.slice(prefix[0].length);
+    if(!wire && prefix && prefix[1]===from && prefix[2]===to)body=body.slice(prefix[0].length);
     const peer=incoming?call.parent:call.child;
     const target='/?pane='+encodeURIComponent(peer);
-    const href=(call.id && (incoming || call.source==='message'))
+    const href=(call.id && (incoming || call.source==='message' || call.relay_ask))
       ? target+'&amp;relay='+encodeURIComponent(call.id)+'&amp;side='+(incoming?'sent':'received') : target;
     const action=incoming?'返回发送方 Chat':'打开目标 Chat';
     const content=incoming
       ? `<div class="receipt-body">${plain?htmlEscape(body):userBubbleHtml({...message,text:body})}</div>`
       : `<p>${esc(body)}</p>`;
+    const link=peer?`<a data-relay-chat href="${href}" aria-label="${esc(relayPaneLabel(peer))} ${action}">${action}</a>`:'';
     return `<article class="relay-receipt" data-call-id="${esc(call.id||'')}"><div class="receipt-route"><span>${esc(from)}</span> → <span>${esc(to)}</span></div>
-      ${content}${call.task_stage?'<p>'+esc(({assigned:'已委派',working:'执行中',delivered:'已交付',failed:'执行失败'})[call.task_stage]||'任务')+' '+esc(call.task_result||'')+'</p>':''}<footer><span>${esc(status)}</span><a data-relay-chat href="${href}" aria-label="${esc(incoming?from:to)} ${action}">${action}</a></footer></article>`;
+      ${content}${call.task_stage?'<p>'+esc(({assigned:'已委派',working:'执行中',delivered:'已交付',failed:'执行失败'})[call.task_stage]||'任务')+' '+esc(call.task_result||'')+'</p>':''}<footer><span>${esc(status)}</span>${link}</footer></article>`;
   }
   let relayView=null;
   function relayLocation(params){
@@ -629,7 +667,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       else if(call.status==='ok'&&call.source!=='message')label='已回复';
       else if(recent&&live?.needs_input&&['submitted','working','blocked'].includes(call.progress))label='目标会话等待人工处理';
       else if(call.source==='message'&&call.progress==='submitted'&&recent&&live?.status==='busy')label='已提交 · 目标会话运行中';
-      if(call.received_at)label='目标会话已接收';
+      if(call.received_at && !(call.relay_ask && ['ok','timeout','error'].includes(call.status)))label='目标会话已接收';
       return relayCard(call,{text:call.question},label);
     }).join('');
     box.hidden=!html;
@@ -1168,7 +1206,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
 
   function parsePaneSearchTerms(query){return String(query||'').toLowerCase().split(/\s+/).filter(Boolean);}
   function paneSearchHaystack(pane,host,prompt){
-    const parts=[pane.title,pane.target,pane.command,pane.provider,pane.id,pane.path,
+    const parts=[pane.custom_name,pane.title,pane.target,pane.command,pane.provider,pane.id,pane.path,
       pane.session,pane.window,pane.window_name,host&&host.name,host&&host.id];
     if(pane.number!=null&&pane.number!==''){parts.push(String(pane.number),(pane.prefix?pane.prefix+'#':'#')+pane.number);}
     if(prompt){parts.push(prompt.title,prompt.hint);
@@ -1212,7 +1250,40 @@ import {marked} from '/assets/marked.esm.js?v=1';
       renderList();
     }catch(error){if(projectView)showError(error.message);}
   }
+  const projectStatusRows=new Map();
+  const projectPicker=$('project-picker');
+  const projectPickerList=$('project-picker-list');
+  const projectStatusLabels={pending:'等你',working:'运行中'};
+  function renderProjectPicker(){
+    const {project,status}=projectPicker.dataset;
+    const rows=projectStatusRows.get(project)?.[status]||[];
+    const html=rows.map(({pane,host})=>{
+      const title=paneDisplayName(pane)||pane.session||pane.id;
+      const details=[host.name||host.id,pane.number?paneLabel(pane):pane.id];
+      if(pane.session && pane.session!==title)details.push(pane.session);
+      return `<button type="button" data-choice="${esc(pane.id)}"><strong>${esc(title)}</strong><small>${esc(details.join(' · '))}</small></button>`;
+    }).join('')||'<p>当前没有'+projectStatusLabels[status]+'的会话</p>';
+    $('project-picker-title').textContent=(project||'未归入项目')+' · '+projectStatusLabels[status]+'（'+rows.length+'）';
+    if(projectPickerList.dataset.sig===html)return;
+    const focused=document.activeElement?.dataset.choice;
+    projectPickerList.innerHTML=html;
+    projectPickerList.dataset.sig=html;
+    if(focused){
+      const next=[...projectPickerList.children].find(el=>el.dataset.choice===focused);
+      (next||$('project-picker-close')).focus({preventScroll:true});
+    }
+  }
+  projectPickerList.onclick=event=>{
+    const choice=event.target.closest('[data-choice]');
+    if(!choice || !state.panes.some(p=>p.id===choice.dataset.choice))return;
+    projectPicker.close();
+    selectPane(choice.dataset.choice);
+  };
+  projectPicker.addEventListener('keydown',event=>{
+    if(event.key==='Escape')event.stopPropagation(); // Only dismiss the top dialog on mobile.
+  });
   function projectTree(hosts, searching){
+    projectStatusRows.clear();
     const groups=new Map((searching?[]:projectNames).map(name=>[name,[]]));
     for(const host of hosts){
       for(const pane of host.panes||[]){
@@ -1226,18 +1297,19 @@ import {marked} from '/assets/marked.esm.js?v=1';
     return [...groups].sort(([a],[b])=>Number(!a)-Number(!b)||a.localeCompare(b)).map(([name,rows])=>{
       const pending=rows.filter(({pane})=>state.needsInput?.has(pane.id));
       const working=rows.filter(({pane})=>!state.needsInput?.has(pane.id)&&state.paneState?.get(pane.id)==='busy');
-      const jump=(items,label)=>items.length?`<button type="button" class="project-jump" data-pane="${esc(items[0].pane.id)}">${items.length} ${label}</button>`:'';
+      projectStatusRows.set(name,{pending,working});
+      const jump=(items,status)=>items.length?`<button type="button" class="project-jump" data-project="${esc(name)}" data-project-status="${status}"${items.length>1?' aria-haspopup="dialog" aria-controls="project-picker"':''}>${items.length} ${projectStatusLabels[status]}</button>`:'';
       const members=rows.map(({pane,host})=>{
-        const title=window.TmuxRecents?.nameFor(pane.id)||pane.title||pane.target;
+        const title=paneDisplayName(pane)||pane.session||pane.target;
         const label=esc(paneLabel(pane));
         const action=name
           ? `<button type="button" class="project-manage" data-remove-member="${esc(pane.id)}" data-project="${esc(name)}" title="移出本组" aria-label="从 ${esc(name)} 移出 ${label}" ${removingProjectMembers.has(pane.id)?'disabled':''}><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg></button>`
           : `<button type="button" class="project-manage" data-edit-pane="${esc(pane.id)}" title="加入项目" aria-label="为 ${label} 选择项目"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`;
-        return `<div class="project-pane"><button type="button" class="pane${pane.id===state.selected?' selected':''}" data-pane="${esc(pane.id)}"><span class="pane-target">${esc(host.name||host.id)} · ${esc(paneLabel(pane))}</span><span class="pane-state ${esc(state.paneState?.get(pane.id)||'unknown')}"></span><div class="pane-title">${esc(title)}</div>${contentSnippet(pane.id)}</button>${action}</div>`;
+        return `<div class="project-pane"><button type="button" class="pane${pane.id===state.selected?' selected':''}" data-pane="${esc(pane.id)}"><span class="member-scroll"><span class="member-line"><span class="pane-state ${esc(state.paneState?.get(pane.id)||'unknown')}"></span><span class="pane-num">${esc(host.name||host.id)} · ${label}</span><span>${esc(title)}</span>${contentSnippet(pane.id)}</span></span></button>${action}</div>`;
       }).join('');
       const key='project:'+name;
       const manage=name?`<button type="button" class="project-manage" data-edit-group="${esc(name)}" title="管理成员" aria-label="管理 ${esc(name)} 的成员"><svg class="ico" aria-hidden="true"><use href="#i-members"/></svg></button>`:'';
-      return `<details class="project-group" data-tree="${esc(key)}"${searching||state.treeOpen.has(key)?' open':''}><summary><span>${esc(name||'未归入项目')} · ${rows.length}</span>${jump(pending,'等你')}${jump(working,'运行中')}${manage}</summary>${members}</details>`;
+      return `<details class="project-group" data-tree="${esc(key)}"${searching||state.treeOpen.has(key)?' open':''}><summary><span>${esc(name||'未归入项目')} · ${rows.length}</span>${jump(pending,'pending')}${jump(working,'working')}${manage}</summary>${members}</details>`;
     }).join('');
   }
   function setProjectView(on){
@@ -1437,16 +1509,37 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(projectEdit===edit){$('project-status').textContent=error.message;$('project-save').disabled=false;}
     }
   };
+  let importedChats=[];
+  async function loadImportedChats(){
+    try{
+      const result=await api('/api/imported-chats',{cache:'no-store'});
+      importedChats=result.chats||[];
+      renderList();
+    }catch(error){console.warn('读取导入的分享失败',error.message);}
+  }
   function renderList(){const terms=parsePaneSearchTerms(paneSearchQuery);const searching=terms.length>0;
     const view=searching?filterHostsForSearch(state.hosts,terms,state.needsInput,contentHits):{hosts:state.hosts,matched:0};
     syncProjectTools();
     if(projectEdit?.group&&projectEdit.ready&&!projectEdit.busy&&projectEdit.hosts!==state.hosts)renderGroupEditor(projectEdit);
-    const html=projectView?projectTree(view.hosts,searching):view.hosts.map(host=>{const sessions=new Map();for(const p of host.panes||[]){if(!sessions.has(p.session))sessions.set(p.session,new Map());const windows=sessions.get(p.session),windowKey=`${p.window}:${p.window_name||''}`;if(!windows.has(windowKey))windows.set(windowKey,[]);windows.get(windowKey).push(p);}const sessionHtml=[...sessions].map(([session,windows])=>{const windowHtml=[...windows].map(([windowKey,panes])=>{const first=panes[0],label=`${first.window}${first.window_name?': '+first.window_name:''}`,leaves=[...panes].sort((a,b)=>((state.needsInput&&state.needsInput.has(b.id)?1:0)-(state.needsInput&&state.needsInput.has(a.id)?1:0))).map(p=>`<button class="pane ${p.id===state.selected?'selected':''}${state.needsInput&&state.needsInput.has(p.id)?' needs-you':''}" data-pane="${esc(p.id)}"><div class="pane-row"><span class="dot ${p.active?'active':''}"></span><span class="pane-num">${paneLabel(p)}</span>${state.needsInput&&state.needsInput.has(p.id)?'<span class="pane-need">等你</span>':''}<span class="pane-target">pane ${esc(p.index)} · ${esc(p.command)}</span><span class="pane-star ${state.favorites.has(p.id)?'on':''}" data-star="${esc(p.id)}" role="button" tabindex="-1" title="${state.favorites.has(p.id)?'取消收藏':'收藏到主页'}"><svg class="ico"><use href="#i-${state.favorites.has(p.id)?'star-fill':'star'}"/></svg></span><span class="pane-state ${state.paneState.get(p.id)||'unknown'}"></span></div><div class="pane-title">${esc(p.title||'(无标题)')}</div><div class="pane-meta">${esc(p.path)}</div>${contentSnippet(p.id)}</button>`).join('');return treeDetails(`${host.id}/${session}/${windowKey}`,label,leaves,'window',`${panes.length}`,'',
-      `<button class="tree-tool tree-rename" type="button" data-rename-window="${esc(first.id)}" data-rename-value="${esc(first.window_name||'')}" title="改窗口名" aria-label="改窗口名"><svg class="ico"><use href="#i-pencil"/></svg></button>`,searching);}).join('');
+    const siblingCounts=new Map();
+    // A federation child may publish SSH hosts with identically named sessions.
+    const ownerSession=p=>p.id.split('~').length===3?p.id.split('~')[1]+'/'+p.session:p.session;
+    const windowId=(host,p)=>JSON.stringify([host,ownerSession(p),p.window]);
+    if(searching&&!projectView)for(const host of state.hosts)for(const pane of host.panes||[]){
+      const key=windowId(host.id,pane);
+      siblingCounts.set(key,(siblingCounts.get(key)||0)+1);
+    }
+    let html=projectView?projectTree(view.hosts,searching):view.hosts.map(host=>{const sessions=new Map();for(const p of host.panes||[]){const session=ownerSession(p);if(!sessions.has(session))sessions.set(session,new Map());const windows=sessions.get(session),windowKey=`${p.window}:${p.window_name||''}`;if(!windows.has(windowKey))windows.set(windowKey,[]);windows.get(windowKey).push(p);}const sessionHtml=[...sessions].map(([session,windows])=>{const windowHtml=[...windows].map(([windowKey,panes])=>{const first=panes[0],label=`${first.window}${first.window_name?': '+first.window_name:''}`;
+      const single=panes.length===1 && (!searching||siblingCounts.get(windowId(host.id,first))===1);
+      const leaves=[...panes].sort((a,b)=>((state.needsInput&&state.needsInput.has(b.id)?1:0)-(state.needsInput&&state.needsInput.has(a.id)?1:0))).map(p=>`<button class="pane ${p.id===state.selected?'selected':''}${state.needsInput&&state.needsInput.has(p.id)?' needs-you':''}" data-pane="${esc(p.id)}"><div class="pane-row"><span class="dot ${p.active?'active':''}"></span><span class="pane-num">${paneLabel(p)}</span>${state.needsInput&&state.needsInput.has(p.id)?'<span class="pane-need">等你</span>':''}<span class="pane-target">${single?esc(label):"pane "+esc(p.index)+" · "+esc(p.command)}</span><span class="pane-star ${state.favorites.has(p.id)?'on':''}" data-star="${esc(p.id)}" role="button" tabindex="-1" title="${state.favorites.has(p.id)?'取消收藏':'收藏到主页'}"><svg class="ico"><use href="#i-${state.favorites.has(p.id)?'star-fill':'star'}"/></svg></span><span class="pane-state ${state.paneState.get(p.id)||'unknown'}"></span></div><div class="pane-title">${esc(paneDisplayName(p)||p.window_name||'(无标题)')}</div><div class="pane-meta">${esc(p.path)}</div>${contentSnippet(p.id)}</button>`).join('');const rename=`<button class="tree-tool tree-rename" type="button" data-rename-window="${esc(first.id)}" data-rename-value="${esc(first.window_name||'')}" title="改窗口名" aria-label="改窗口名"><svg class="ico"><use href="#i-pencil"/></svg></button>`;
+      if(single)return `<div class="single-window">${leaves}${rename}</div>`;
+      return treeDetails(`${host.id}/${session}/${windowKey}`,label,leaves,'window',`${panes.length}`,'',rename,searching);}).join('');
+      const anchor=windows.values().next().value[0];
+      const addPane=`<button class="host-add" type="button" data-new-pane="${esc(anchor.id)}" data-session-host="${esc(host.id)}" data-parent-session="${esc(session)}" data-session-path="${esc(anchor.path||'')}" title="在此会话新建 pane" aria-label="新建 pane"><svg class="ico"><use href="#i-plus"/></svg></button>`;
       return treeDetails(`${host.id}/${session}`,session,windowHtml,'session',`${windows.size} windows`,'',
-      `<button class="tree-tool tree-rename" type="button" data-rename-session="${esc(session)}" data-rename-host="${esc(host.id)}" title="改会话名" aria-label="改会话名"><svg class="ico"><use href="#i-pencil"/></svg></button>`,searching);}).join('');const firstPath=(host.panes&&host.panes[0]&&host.panes[0].path)||'';
+      `<button class="tree-tool tree-rename" type="button" data-rename-session="${esc(session)}" data-rename-host="${esc(host.id)}" title="改会话名" aria-label="改会话名"><svg class="ico"><use href="#i-pencil"/></svg></button>`+addPane,searching);}).join('');const firstPath=(host.panes&&host.panes[0]&&host.panes[0].path)||'';
   return treeDetails(host.id,host.name||host.id,sessionHtml,'host',host.listing_state==='unavailable'?'待获取':String((host.panes||[]).length),
-    `<span class="host-icon"><svg class="ico"><use href="#i-server"/></svg></span><span class="host-status" title="${esc(host.error || (host.status==='offline'?'连接不可达':'连接可达'))}"></span>`,
+    `<span class="host-icon" role="img" aria-label="${host.kind==='fed'?'联邦子节点':'服务器'}" title="${host.kind==='fed'?'联邦子节点':'服务器'}"><svg class="ico" aria-hidden="true"><use href="#i-${host.kind==='fed'?'node':'server'}"/></svg></span><span class="host-status" title="${esc(host.error || (host.status==='offline'?'连接不可达':'连接可达'))}"></span>`,
     `<button class="host-add" type="button" data-new-session="${esc(host.id)}" data-session-path="${esc(firstPath)}"`
     + ` title="在该主机新建 tmux 会话" aria-label="新建 tmux 会话"><svg class="ico"><use href="#i-plus"/></svg></button>`
     + `<button class="host-refresh" type="button" data-refresh-host="${esc(host.id)}"`
@@ -1454,16 +1547,22 @@ import {marked} from '/assets/marked.esm.js?v=1';
     // status comes from the cheap ping; a failed pane listing keeps the last
     // list on the row, so mark it instead of pretending these are live panes
     (host.status==='offline'?'offline ':'')+(host.stale?'stale':''));}).join('');
+    const imports=projectView?[]:importedChats.filter(chat=>terms.every(term=>(chat.name+' '+chat.url).toLowerCase().includes(term)));
+    if(imports.length){
+      const links=imports.map(chat=>`<a class="imported-chat" href="${esc(chat.url)}" referrerpolicy="no-referrer" title="${esc(chat.name)}"><svg class="ico" aria-hidden="true"><use href="#i-link"/></svg><span>${esc(chat.name)}</span></a>`).join('');
+      html+=treeDetails('imported-chats','导入的分享',links,'imports',String(imports.length),'','',searching);
+    }
+    if(projectPicker.open)renderProjectPicker();
     const countEl=$('pane-search-count');
     if(countEl){
       countEl.hidden=!searching;
       if(searching){
         const progress=contentRun?.pending?' · 正在查正文…':'';
         const unread=contentRun?.unread?' · '+contentRun.unread+' 个会话未完整搜索':'';
-        countEl.textContent=`命中 ${view.matched} 个`+progress+unread;
+        countEl.textContent=`命中 ${view.matched+imports.length} 个`+progress+unread;
       }
     }
-    if(searching&&!view.matched){
+    if(searching&&!view.matched&&!imports.length){
       const label=contentRun?.pending?'正在搜索聊天记录…':contentRun?.unread?'已查内容没有匹配':'没有匹配的会话';
       if(list.dataset.sig!==label){list.dataset.sig=label;list.innerHTML='<div class="tree-empty">'+label+'</div>';}
       return;}
@@ -1484,6 +1583,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     $('session-kimi-mode').hidden=true;$('session-kimi-chat').value='terminal';
     select.innerHTML='<option value="">无（普通 shell）</option>';$('session-args-field').hidden=true;$('session-args').value='';
     try{const data=await api(`/api/hosts/${encodeURIComponent(hostId)}/agents`);
+      if(state.sessionHost!==hostId)return;
       select.dataset.structuredChat=(data.structured_chat || (data.kimi_chat ? ['kimi'] : [])).join(' ');
       for(const agent of data.agents||[]){const option=document.createElement('option');option.value=agent.name;
         option.textContent=agent.label||agent.name;option.dataset.path=agent.path||'';select.appendChild(option);}
@@ -1499,25 +1599,51 @@ import {marked} from '/assets/marked.esm.js?v=1';
     $('session-args-field').hidden=!select.value || managedChat && $('session-kimi-chat').value==='acp';
     if(!managedChat)$('session-kimi-chat').value='terminal';
     hint.textContent=path?`将运行：${option.textContent} · ${path}`:'';hint.hidden=!path;}
-  function openSessionDialog(hostId,path){const host=state.hosts.find(item=>item.id===hostId);
-    $('session-host-label').textContent=`主机：${host?host.name:hostId}`;$('session-name').value='';$('session-path').value=path||'';
+  function openSessionDialog(hostId,path,anchor='',session=''){
+    state.sessionHost=hostId;
+    $('session-dialog').dataset.anchor=anchor;
+    $('session-dialog-title').textContent=anchor?'新建 pane':'新建 tmux 会话';
+    $('session-name-label').textContent=anchor?'窗口名称（可选）':'会话名称';
+    $('session-name').required=!anchor;
+    $('session-name').placeholder=anchor?'默认使用工具名或 shell':'my-agent';
+    const host=state.hosts.find(item=>item.id===hostId);
+    $('session-host-label').textContent=`主机：${host?host.name:hostId}`+(anchor?' · '+session:'');$('session-name').value='';$('session-path').value=path||'';
     $('session-status').textContent='';$('session-create').disabled=false;loadSessionAgents(hostId);
     if(typeof $('session-dialog').showModal==='function')$('session-dialog').showModal();else $('session-dialog').setAttribute('open','');
     $('session-name').focus();}
-  async function submitSessionForm(){const hostId=state.sessionHost||'localhost';const name=$('session-name').value.trim();
+  let launchingPane=null;
+  async function submitSessionForm(){const hostId=state.sessionHost||'localhost';const anchor=$('session-dialog').dataset.anchor;
+    const name=$('session-name').value.trim()||(anchor?($('session-agent').value||'shell'):'');
     if(!name){$('session-status').textContent='请填写会话名称';return;}
+    const agent=$('session-agent').value;
     $('session-create').disabled=true;$('session-status').textContent='正在创建会话…';
-    try{const result=await api('/api/sessions',{method:'POST',headers:{'Content-Type':'application/json'},
+    try{const result=await api(anchor?`/api/panes/${encodeURIComponent(anchor)}/windows`:'/api/sessions',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({host:hostId,name,path:$('session-path').value.trim(),
-        agent:$('session-agent').value||'',agent_args:$('session-args-field').hidden?'':$('session-args').value.trim(),
+        agent,agent_args:$('session-args-field').hidden?'':$('session-args').value.trim(),
         structured_chat:!$('session-kimi-mode').hidden && $('session-kimi-chat').value==='acp'})});
       state.treeOpen.add(hostId);if(result.session&&result.session.session)state.treeOpen.add(`${hostId}/${result.session.session}`);
-      $('session-dialog').close();await loadPanes();
-      const fresh=(result.panes&&result.panes[0])||null;if(fresh)selectPane(fresh.id);
-      const bits=[`已创建会话 ${result.session.session}`];
+      $('session-dialog').close();
+      const fresh=result.panes?.[0];
+      const host=state.hosts.find(item=>item.id===hostId);
+      if(fresh && host){
+        const created=new Map(result.panes.map(pane=>[pane.id,pane]));
+        for(const id of created.keys()){
+          state.transcripts.delete(id);
+          window.TmuxPaneCache?.forgetTranscript?.(id);
+        }
+        applyHosts({hosts:state.hosts.map(item=>item!==host?item:{...host,
+          panes:[...(host.panes||[]).filter(pane=>!created.has(pane.id)),...created.values()]})});
+        launchingPane=agent?{id:fresh.id,agent,until:Date.now()+60000}:null;
+        selectPane(fresh.id);
+      }else if(!anchor){
+        await refreshHost(hostId);
+        const pane=state.panes.find(item=>item.host_id===hostId && item.session===result.session.session);
+        if(pane)selectPane(pane.id);
+      }
+      const bits=[anchor?`已在 ${result.session.session} 新建 pane`:`已创建会话 ${result.session.session}`];
       if(result.session.created_dir)bits.push('已新建目录');
       if(result.session.command)bits.push(result.session.command);
-      $('status-text').textContent=bits.join(' · ');
+      toast(bits.join(' · '));
     }catch(error){$('session-status').textContent=`创建失败：${error.message}`;}
     finally{$('session-create').disabled=false;}}
   function openPaneCloseDialog(){const id=state.selected;if(!id)return;
@@ -1839,13 +1965,18 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function humanElapsed(seconds){if(seconds<3)return '';if(seconds<60)return `${seconds}s`;
     if(seconds<3600)return `${Math.floor(seconds/60)}m${String(seconds%60).padStart(2,'0')}s`;
     return `${Math.floor(seconds/3600)}h${String(Math.floor((seconds%3600)/60)).padStart(2,'0')}m`;}
+  function waitingForKimiCache(){
+    if(!state.selected)return false;
+    if(tailLoop?.pane===state.selected && typeof tailLoop.cacheWait==='boolean')return tailLoop.cacheWait;
+    return currentInteraction()?.blocking_reason==='kimi_cache_expiry';
+  }
   function waitingForCommandApproval(){
     if(!state.selected)return false;
     if(tailLoop?.pane===state.selected && typeof tailLoop.commandApproval==='boolean')return tailLoop.commandApproval;
     return ['codex_screen_notice','codex_command_approval'].includes(state.needsInput?.get(state.selected)?.source);
   }
   function agentWorking(){
-    if(!state.selected || waitingForCommandApproval())return false;
+    if(!state.selected || waitingForCommandApproval() || waitingForKimiCache())return false;
     // plain shells have no turn to wait for; only agents get the progress line
     if(!state.transcriptProvider&&!state.waiting)return false;
     if(state.waiting)return true;
@@ -1880,7 +2011,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const loading=state.mode==='chat'&&!!state.selected&&loadingActive();
       box.hidden=!(state.mode==='chat'&&!!state.selected);
       box.classList.toggle('working',working||loading);
-      const label=loading?loadingLabel():waitingForCommandApproval()?'等待命令审批':working?'thinking':'idle';
+      const label=loading?loadingLabel():waitingForKimiCache()?'等待 Kimi 缓存选择':waitingForCommandApproval()?'等待命令审批':working?'thinking':'idle';
       if($('agent-progress-label').textContent!==label)$('agent-progress-label').textContent=label;
       $('agent-progress-elapsed').textContent=loading?loadingDetail():(working?humanElapsed(sinceSeconds(state.waitingSince)):'');
       box.title=loading?loadCard.label:'';
@@ -2088,6 +2219,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
   let paneSelection=0;
   function selectPane(id,{remember=true}={}){
     paneSelection++;
+    transcriptNotice.hidden=true;
+    delete transcriptNotice.dataset.pane;
     state.needsFullTranscript=false;
     if(relayView && id!==relayView.pane && (remember || id))leaveRelayView();
     if(remember){state.wantedPane=null;rememberPane(id);}
@@ -2253,9 +2386,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const pad=value=>String(value).padStart(2,'0'),now=new Date();
     return `${d.toDateString()===now.toDateString()?'':`${pad(d.getMonth()+1)}-${pad(d.getDate())} `}${pad(d.getHours())}:${pad(d.getMinutes())}`;
   };
-  function transcriptBubble(message, plain=false, receipt='', call=null){
+  function transcriptBubble(message, plain=false, receipt='', call=null, wire=null){
     if(call){
-      const label=call.received_at?'目标会话已接收':(call.status==='error'?'发送失败':'尚未确认接收');
+      const label=call.relay_ask && call.status==='ok'?'已回复':call.status==='timeout'?'等待超时':call.received_at?'目标会话已接收':(call.status==='error'?'发送失败':'尚未确认接收');
       return `<article class="chat-message user" data-id="${esc(message.id)}"><div class="chat-user-wrap incoming-relay">${relayCard(call,message,label)}</div></article>`;
     }
     if(message.role==='interaction'){
@@ -2263,6 +2396,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }
     const clock=clockTime(message.timestamp);
     const copy=`<div class="msg-actions">${clock?`<span class="msg-time">${esc(clock)}</span>`:''}${msgResendButton(message)}<button class="msg-copy" type="button" data-msg-copy="${esc(message.id)}" title="复制整条消息（含代码/表格源码）"><svg class="ico"><use href="#i-copy"/></svg><span class="btn-label">复制全部</span></button></div>`;
+    if(wire){
+      const route=wire.call||{child:state.selected};
+      const card=relayCard(route,message,wire.status,true,plain,wire);
+      return `<article class="chat-message ${wire.reply?'assistant':'user'}" data-id="${esc(message.id)}"><div class="chat-user-wrap incoming-relay">${card}${copy}</div></article>`;
+    }
     if(message.role==='user' && message.relay_receipt){
       const card=relayCard(message.relay_receipt,message,'已接收',true,plain);
       return `<article class="chat-message user" data-id="${esc(message.id)}"><div class="chat-user-wrap incoming-relay">${card}${copy}</div></article>`;
@@ -2341,6 +2479,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       budget=Math.max(0,budget+14-item.cost);
       next.set(id,item);ordered.push(item.node);
     }
+    const wireTurns=relayTurns(formal);
     const receipts=new Map();
     let nextRole='';
     for(let i=formal.length-1;i>=0;i--){
@@ -2361,10 +2500,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const message=formal[index],id=String(message.id);
       const receipt=receipts.get(id)||'';
       const senderCall=message===relayView?.sender?relayView.call:null;
-      const revision=[message.role,message.timestamp,message.text,receipt,senderCall?.received_at,senderCall?.status,message.relay_receipt?.id, message.relay_receipt?.task_stage, message.relay_receipt?.task_result, senderCall?.task_stage, senderCall?.task_result,
+      const wire=wireTurns.get(message);
+      const revision=[message.role,message.timestamp,message.text,receipt,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.received_at,senderCall?.status,message.relay_receipt?.id, message.relay_receipt?.task_stage, message.relay_receipt?.task_result, senderCall?.task_stage, senderCall?.task_result,
         message.relay_receipt && relayPaneLabel(message.relay_receipt.parent),
         message.relay_receipt && relayPaneLabel(message.relay_receipt.child)];
-      append(id,revision,()=>transcriptBubble(message,false,receipt,senderCall),()=>transcriptBubble(message,true,receipt,senderCall));
+      append(id,revision,()=>transcriptBubble(message,false,receipt,senderCall,wire),()=>transcriptBubble(message,true,receipt,senderCall,wire));
     }
     for(const [id,item] of before){
       if(next.get(id)===item)continue;
@@ -2378,6 +2518,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
       else {host.insertBefore(node,position);changed=true;}
     }
     for(const node of [...host.children])if(!next.has(node.dataset.id))node.remove();
+    if(ordered.length){
+      transcriptNotice.hidden=true;
+      if(messages.length){
+        delete transcriptNotice.dataset.pane;
+        if(launchingPane?.id===state.selected)launchingPane=null;
+      }
+    }
     state.renderedMessages=next;
     host.classList.add('active');$('message-shell').hidden=true;
     if(changed){enhancePathsLazy(host,true);if(PERF_MODE)watchVisibility(host);clientTrace(messages,'update');}
@@ -2462,6 +2609,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
   }
   async function refreshTranscript(id,{force=false,refresh=false}={}){if(state.selected!==id||state.mode!=='chat')return;
     const selection=paneSelection;
+    if(connectingSelection===selection)return;
+    if(transcriptNotice.dataset.pane===id && !state.livePaused){
+      return connectTranscript(id,false);
+    }
     const fullFirst=!!state.needsFullTranscript;state.needsFullTranscript=false;
     const limit=state.transcriptLimit;
     // 缓存只画了最后 40 条，全量补齐后内容会变长：读者原本就在最底部，补完也得还在底部
@@ -2661,6 +2812,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
         showApprovalHint(approval);
         const notice=data.codex_verified_approval || (data.cursor_menu_notice?.navigation && data.cursor_menu_notice) ||
           data.codex_screen_notice || data.cursor_menu_notice;
+        const cacheWait=notice?.blocking_reason==='kimi_cache_expiry';
+        if(loop.cacheWait!==cacheWait){loop.cacheWait=cacheWait;syncProgress();}
         if(positionGeneration===window.TmuxTerminalSelection?.generation())
           window.TmuxPrompt?.observeCodexScreen(id, data.codex_screen_revision || '', notice, data.codex_hook_checked===true);
         const noticeRevision=notice?.revision || '';
@@ -2680,7 +2833,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
         }
       }catch(error){
         if(tailLoop!==loop)return;
-        if(loop.commandApproval!==undefined){
+        if(loop.commandApproval!==undefined || loop.cacheWait!==undefined){
+          delete loop.cacheWait;
           delete loop.commandApproval;
           syncProgress();
         }
@@ -2754,28 +2908,46 @@ import {marked} from '/assets/marked.esm.js?v=1';
   // keep the old behaviour (their screen *is* the content).
   const AGENT_COMMAND=/^(claude|codex|kimi|python|hermes|gemini|opencode)/i;
   function isAgentPane(id){const pane=state.panes.find(item=>item.id===id);return !!(pane&&(pane.provider||AGENT_COMMAND.test(String(pane.command||''))));}
-  function showTranscriptNotice(id,text){
+  function launchingAgent(id){
+    return launchingPane?.id===id && Date.now()<launchingPane.until?launchingPane.agent:'';
+  }
+  let connectingSelection=null;
+  const transcriptNotice=$('transcript-notice');
+  $('empty-screen').onclick=()=>setMode('terminal');
+  function showTranscriptNotice(id,error=''){
     hideLoadCard();
+    const pane=state.panes.find(item=>item.id===id);
+    const label=pane?.provider || launchingAgent(id) || pane?.command || '会话';
+    const title=error?'暂时无法读取对话':label+' · 等待首条消息';
+    const detail=error || '在下方发送消息，对话记录会自动显示。';
+    const heading=$('transcript-notice-title'),description=$('transcript-notice-detail');
+    if(heading.textContent!==title)heading.textContent=title;
+    if(description.textContent!==detail)description.textContent=detail;
+    transcriptNotice.dataset.pane=id;
+    transcriptNotice.hidden=!error && $('transcript-messages').childElementCount>0;
     $('transcript').classList.add('active');
-    $('transcript-messages').innerHTML='<div class="transcript-empty"><b>暂时没有可解析的对话</b>'
-      +`<p>${esc(text)}</p><p class="transcript-empty-actions"><button type="button" id="empty-screen">用终端打开（xterm）</button></p></div>`;
-    const button=$('empty-screen');
-    if(button)button.onclick=()=>setMode('terminal');
     $('status-dot').className='status-dot';
-    $('status-text').textContent='等待消息';
+    $('status-text').textContent=error?'读取失败 · 将自动重试':'等待消息';
   }
   function retryTranscript(id,delay=4000){
     clearTimeout(state.transcriptTimer);
     state.transcriptTimer=setTimeout(()=>{
-      if(state.selected===id&&state.mode==='chat')connectTranscript(id,false);
+      if(state.selected===id&&state.mode==='chat'&&!state.livePaused&&!document.hidden)connectTranscript(id,false);
     },delay);
   }
 
   async function connectTranscript(id,allowFallback=false,cached=null){const view=relayView,selection=paneSelection;
     const senderParam=view?.side==='sent'?'&sent_relay='+encodeURIComponent(view.id):'';
     const validate=cached?'&sig='+encodeURIComponent(cached.sig)+'&cached_session='+encodeURIComponent(cached.session):'';
-    if(!cachedTranscript(id))showLoadCard(id);$('message-shell').hidden=true;$('transcript').classList.add('active');$('status-dot').className='status-dot live';$('status-text').textContent='读取 transcript…';
-    try{const d=await apiProgress(`/api/panes/${encodeURIComponent(id)}/transcript?limit=${state.transcriptLimit||TRANSCRIPT_PAGE}${senderParam}${validate}`,updateLoadCard);if(selection!==paneSelection||view!==relayView||state.selected!==id||state.mode!=='chat')return;
+    if(connectingSelection===selection)return;
+    connectingSelection=selection;
+    const retrying=transcriptNotice.dataset.pane===id;
+    if(!retrying){
+      if(!cachedTranscript(id))showLoadCard(id);
+      $('status-dot').className='status-dot live';$('status-text').textContent='正在读取对话…';
+    }
+    $('message-shell').hidden=true;$('transcript').classList.add('active');
+    try{const d=await apiProgress(`/api/panes/${encodeURIComponent(id)}/transcript?limit=${state.transcriptLimit||TRANSCRIPT_PAGE}${senderParam}${validate}`,info=>{if(!retrying && selection===paneSelection)updateLoadCard(info);});if(selection!==paneSelection||view!==relayView||state.selected!==id||state.mode!=='chat')return;
       syncQuestionNotice(id,d);
       state.waiting=!!d.waiting;state.waitingSince=d.waiting_since||null;
       if(cached && d.unchanged){
@@ -2799,7 +2971,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(!d.messages||!d.messages.length){
         state.transcriptSession=d.session_id;
         if(view?.side==='sent' && view.pending)readRelayHistory(view);
-        if(isAgentPane(id)){showError('');showTranscriptNotice(id,'这个 agent 会话还没有可读的消息，等它开始工作后会自动刷新。');retryTranscript(id);return;}
+        if(isAgentPane(id)||launchingAgent(id)||retrying){showError('');showTranscriptNotice(id,d.error||'');retryTranscript(id);return;}
         $('transcript').classList.remove('active');if(allowFallback){showError('');connect(id);}else showError('该会话还没有消息');return;}
       showError('');state.transcriptMtime=d.mtime;state.transcriptSig=d.signature||transcriptSignature(d);rememberTranscript(id,d);
       if(d.model){modelState.current=d.model;$('model-current').textContent=modelLabel();}
@@ -2820,9 +2992,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }catch(e){
       if(selection!==paneSelection||view!==relayView||state.selected!==id||state.mode!=='chat')return;
       if(cached){showError('更新失败，正在重试');retryTranscript(id,3000);return;}
-      if(isAgentPane(id)){showError('');showTranscriptNotice(id,`读取 transcript 失败：${e.message}。会自动重试。`);retryTranscript(id,5000);return;}
+      if(isAgentPane(id)||launchingAgent(id)||retrying){
+        const waiting=e.message==='this session has no messages yet' ||
+          (launchingAgent(id) && ['Codex transcript not found','could not determine Claude session id',
+            'Hermes session not found','could not determine Kimi session id','structured transcript is not supported for this pane'].includes(e.message));
+        showError('');showTranscriptNotice(id,waiting?'':e.message);retryTranscript(id,5000);return;
+      }
       $('transcript').classList.remove('active');if(allowFallback){showError('');connect(id);}else showError(e.message);
-    }finally{if(state.selected===id)syncLiveTail();}}
+    }finally{if(connectingSelection===selection)connectingSelection=null;if(state.selected===id)syncLiveTail();}}
   // A log pane changes several times a second. Rebuilding its DOM on every frame
   // (and re-fitting the font) is what used to lock up Chrome, so paint at most
   // every CAPTURE_PAINT_MS, keep only the tail, and only re-fit on width change.
@@ -3336,6 +3513,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const text=prompt?(typed.trim()?`${prompt}\n\n${typed}`:prompt):typed;
     const pane=state.selected;
     if(!pane||!text.trim()||attachmentsPending())return;
+    if(waitingForKimiCache()){
+      setSendState('草稿已保留，请先处理 Kimi 缓存选择','bad');
+      return;
+    }
     // 条带在按 Enter 这一刻就收起来（以前等 POST 回来才清，那一秒图片还留着）
     // agent 正忙：排到服务端队列，等这一轮结束自动发（以前是直接塞进去，容易被吞）
     if(typed.startsWith('[TmuxWeb handoff v1 ') && (state.waiting || prompt)){
@@ -3525,12 +3706,25 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(!isMobile())input.focus();
   }
   async function createShare(e){e.preventDefault();const result=$('share-result');result.textContent='创建中…';try{const d=await api('/api/shares',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pane_id:state.selected,slug:$('share-slug').value.trim(),password:$('share-password').value,expires_in:Number($('share-expiry').value),allow_input:$('share-allow-input').checked,allow_model_switch:$('share-allow-model').checked,allow_terminal:$('share-allow-terminal').checked})});const url=new URL(d.url,location.origin).href;try{await navigator.clipboard.writeText(url);result.textContent=`已创建并复制：${url}`;}catch{result.textContent=`已创建：${url}`;}}catch(error){result.textContent=error.message;}}
-  list.addEventListener('click',e=>{const add=e.target.closest('[data-new-session]');if(!add)return;
-    e.preventDefault();e.stopPropagation();state.sessionHost=add.dataset.newSession;
-    openSessionDialog(add.dataset.newSession,add.dataset.sessionPath||'');},true);
+  list.addEventListener('click',e=>{const add=e.target.closest('[data-new-session],[data-new-pane]');if(!add)return;
+    e.preventDefault();e.stopPropagation();
+    openSessionDialog(add.dataset.newSession||add.dataset.sessionHost,add.dataset.sessionPath||'',add.dataset.newPane,add.dataset.parentSession);},true);
   // 「最近」块里的星和树上的星是同一份收藏：谁改了都要通知另一边
   window.addEventListener('tmuxweb:favorites',()=>{loadFavorites();});
   list.addEventListener('toggle',e=>{const d=e.target.closest('details[data-tree]');if(!d)return;d.open?state.treeOpen.add(d.dataset.tree):state.treeOpen.delete(d.dataset.tree);saveTree();},true);list.onclick=e=>{
+    const statusButton=e.target.closest('[data-project-status]');
+    if(statusButton){
+      e.preventDefault();
+      const {project,projectStatus:status}=statusButton.dataset;
+      const rows=projectStatusRows.get(project)?.[status]||[];
+      if(rows.length===1)selectPane(rows[0].pane.id);
+      else if(rows.length){
+        Object.assign(projectPicker.dataset,{project,status});
+        renderProjectPicker();
+        projectPicker.showModal();
+      }
+      return;
+    }
     const remove=e.target.closest('[data-remove-member]');
     if(remove){e.preventDefault();e.stopPropagation();removeProjectMember(remove);return;}
     const manage=e.target.closest('[data-edit-pane],[data-edit-group]');
@@ -3806,6 +4000,8 @@ try{localStorage.removeItem('tmux-files-mode');}catch{}syncVisualViewport();if(l
     };
     attempt(20);
   })();
+  loadImportedChats();
+  window.addEventListener('pageshow',event=>{if(event.persisted)loadImportedChats();});
   paintCachedHosts();state.serverVersion=serverVersionBaseline();loadPanes();setInterval(()=>{if(!document.hidden){loadPanes();state.versionPollRound++;if(shouldCheckVersion(state.versionPollRound,VERSION_CHECK_EVERY_ROUNDS))checkServerVersion();}},20000);
   if(window.TmuxPrompt)TmuxPrompt.start(()=>state.mode==='chat'?state.selected:null,
     currentInteraction, toast, undefined, openInlineTerminal);

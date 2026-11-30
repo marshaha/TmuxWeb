@@ -59,6 +59,7 @@
     <symbol id="i-pin-fill" viewBox="0 0 24 24"><path d="M9.5 3.5h5M12 3.5v6.2M8.4 9.7h7.2l1.4 3.4H7l1.4-3.4Z" fill="currentColor" stroke="currentColor"/><path d="M12 13.1v7.4"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></symbol>
     <symbol id="i-file" viewBox="0 0 24 24"><path d="M7 3.8h6.4L19 9.4v10.8H7z"/><path d="M13.2 3.8v5.8H19"/></symbol>
+    <symbol id="i-node" viewBox="0 0 24 24"><path d="M12 8v5M5 16v-3h14v3"/><rect x="9" y="2" width="6" height="6" rx="1.5"/><rect x="2" y="16" width="6" height="6" rx="1.5"/><rect x="16" y="16" width="6" height="6" rx="1.5"/></symbol>
     <symbol id="i-link" viewBox="0 0 24 24"><path d="M10.2 13.8a3.6 3.6 0 0 0 5.1 0l2.4-2.4a3.6 3.6 0 0 0-5.1-5.1l-.9.9"/><path d="M13.8 10.2a3.6 3.6 0 0 0-5.1 0l-2.4 2.4a3.6 3.6 0 0 0 5.1 5.1l.9-.9"/></symbol>
     <symbol id="i-parent" viewBox="0 0 24 24"><path d="M9.5 14.5 4.5 9.5l5-5M4.5 9.5h9.7a5.3 5.3 0 0 1 0 10.6H8.2"/></symbol>
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3.8v11.4M12 15.2l4.2-4.2M12 15.2 7.8 11"/><path d="M4.5 19.6h15"/></symbol>
@@ -211,7 +212,17 @@
   .project-group summary>span::before{content:'▸ ';color:var(--muted)}
   .project-group[open]>summary>span::before{content:'▾ '}
   .project-pane,.project-candidate{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px}
-  .project-pane .pane{min-width:0;width:100%}
+  .project-pane .pane{display:block;min-width:0;width:100%;height:auto;min-height:32px;padding:3px 6px}
+  .imported-chat{display:flex;align-items:center;gap:8px;min-height:36px;max-width:100%;padding:4px 8px;color:var(--ink);text-decoration:none}
+  .imported-chat .ico{flex:none}.imported-chat span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .imported-chat:hover,.imported-chat:focus-visible{background:var(--card-hover)}
+  .member-scroll{display:block;max-width:100%;overflow-x:auto;scrollbar-width:thin}
+  .member-line{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;vertical-align:middle}
+  .member-line>*{flex:none}.member-line .pane-state{position:static;margin:0}
+  .single-window{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center}
+  .single-window>.pane{min-width:0;width:100%}
+  .single-window .tree-rename{opacity:.6}
+  @media(pointer:coarse){.project-pane .pane{min-height:44px}}
   .project-manage,#project-editor button{font:inherit;font-size:12px;background:var(--card);border:1px solid var(--line);color:var(--ink);border-radius:8px;max-width:100%;height:auto;padding:5px 8px;white-space:normal;overflow-wrap:anywhere;cursor:pointer}
   button.project-manage{color:var(--muted);background:transparent;border-color:transparent;width:32px;height:32px;padding:0}
   button.project-manage:is(:hover,:focus-visible),#project-create:is(:hover,:focus-visible){background:var(--card-hover);color:var(--ink)}
@@ -231,6 +242,16 @@
   #project-status{margin:0;overflow-wrap:anywhere}#project-status:empty{display:none}
   .project-actions{display:flex;flex-wrap:wrap;gap:6px}
   @media(max-width:760px){.project-tools button,.project-manage,#project-options label,#project-editor button{min-height:44px}#project-editor input:not([type=checkbox]){font-size:16px}}
+#project-picker{width:min(28rem,calc(100% - 2rem));max-height:80dvh;overflow:auto;overscroll-behavior:contain}
+#project-picker header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+#project-picker-title{min-width:0;margin:0;font-size:16px;overflow-wrap:anywhere}
+#project-picker-close{flex:none;width:44px;height:44px}
+#project-picker-list{display:grid;gap:4px}
+#project-picker-list button{min-width:0;width:100%;min-height:44px;height:auto;padding:8px 10px;display:grid;gap:2px;
+  text-align:start;white-space:normal;overflow-wrap:anywhere;font:inherit;color:var(--ink);background:var(--card);
+  border:1px solid var(--line);border-radius:9px;cursor:pointer}
+#project-picker-list button:is(:hover,:focus-visible){background:var(--card-hover)}
+#project-picker-list small{color:var(--muted)}
 #handoff-dialog{width:min(32rem,calc(100% - 2rem));max-height:85dvh;overflow:auto;overscroll-behavior:contain}
 #handoff-dialog::backdrop{overflow:hidden;overscroll-behavior:contain}
 #handoff-dialog select,#handoff-dialog textarea{width:100%;min-width:0;box-sizing:border-box;font:inherit}
@@ -240,7 +261,7 @@
 </style>
 <div class="app">
   <aside class="sidebar" id="sidebar">
-    <header class="brand"><div><div class="brand-name">Tmux Chat</div><div class="brand-sub">本机实时会话</div></div><div class="sidebar-toolbar"><div class="sidebar-tool-frame"><div class="brand-actions"><a class="icon-btn" href="/home" title="主页（收藏与看板）" aria-label="主页" style="text-decoration:none"><svg class="ico"><use href="#i-home"/></svg></a><a class="icon-btn" href="/grid" title="多窗口（几个会话并排）" aria-label="多窗口" style="text-decoration:none"><svg class="ico"><use href="#i-grid"/></svg></a><button class="icon-btn" id="files-toggle" title="文件（当前 pane 目录）" aria-label="文件"><svg class="ico"><use href="#i-folder"/></svg></button><a class="icon-btn" href="/hosts" title="远程主机" aria-label="远程主机" style="text-decoration:none"><svg class="ico"><use href="#i-server"/></svg></a><a class="icon-btn" href="/shares" title="管理分享" aria-label="管理分享" style="text-decoration:none"><svg class="ico"><use href="#i-share"/></svg></a><button class="icon-btn inbox-btn" id="inbox-button" title="等你回答（收件箱）" aria-label="等你回答收件箱"><svg class="ico"><use href="#i-bell"/></svg><span class="inbox-badge" id="inbox-badge" hidden></span></button><button class="icon-btn" id="refresh" title="刷新窗口" aria-label="刷新"><svg class="ico"><use href="#i-refresh"/></svg></button></div></div><button class="icon-btn" id="sidebar-close" title="折叠侧边栏" aria-label="折叠侧边栏"><svg class="ico"><use href="#i-chevron-left"/></svg></button></div></header>
+    <header class="brand"><div><div class="brand-name">Tmux Chat</div><div class="brand-sub">本机实时会话</div></div><div class="sidebar-toolbar"><div class="sidebar-tool-frame"><div class="brand-actions"><a class="icon-btn" href="/home" title="主页（收藏与看板）" aria-label="主页" style="text-decoration:none"><svg class="ico"><use href="#i-home"/></svg></a><a class="icon-btn" href="/grid" title="多窗口（几个会话并排）" aria-label="多窗口" style="text-decoration:none"><svg class="ico"><use href="#i-grid"/></svg></a><button class="icon-btn" id="files-toggle" title="文件（当前 pane 目录）" aria-label="文件"><svg class="ico"><use href="#i-folder"/></svg></button><a class="icon-btn" href="/hosts" title="服务器管理" aria-label="服务器管理" style="text-decoration:none"><svg class="ico"><use href="#i-server"/></svg></a><a class="icon-btn" href="/shares" title="管理分享" aria-label="管理分享" style="text-decoration:none"><svg class="ico"><use href="#i-share"/></svg></a><button class="icon-btn inbox-btn" id="inbox-button" title="等你回答（收件箱）" aria-label="等你回答收件箱"><svg class="ico"><use href="#i-bell"/></svg><span class="inbox-badge" id="inbox-badge" hidden></span></button><button class="icon-btn" id="refresh" title="刷新窗口" aria-label="刷新"><svg class="ico"><use href="#i-refresh"/></svg></button></div></div><button class="icon-btn" id="sidebar-close" title="折叠侧边栏" aria-label="折叠侧边栏"><svg class="ico"><use href="#i-chevron-left"/></svg></button></div></header>
     <div class="project-tools" role="group" aria-label="会话视图">
       <button type="button" id="host-view" title="主机视图" aria-pressed="true"><svg class="ico" aria-hidden="true"><use href="#i-server"/></svg><span>主机</span></button>
       <button type="button" id="project-view" title="项目视图" aria-pressed="false"><svg class="ico" aria-hidden="true"><use href="#i-folder"/></svg><span>项目</span></button>
@@ -284,7 +305,10 @@
       <button class="cs-btn" id="cs-prev" type="button" title="上一个（Shift+Enter）" aria-label="上一个">↑</button>
       <button class="cs-btn" id="cs-next" type="button" title="下一个（Enter）" aria-label="下一个">↓</button>
       <button class="cs-btn cs-close" id="cs-close" type="button" title="关闭（Esc）" aria-label="关闭搜索">×</button>
-    </div><div class="scroll" id="scroll"><div class="empty" id="empty"><div><strong>选择一个 tmux 会话</strong>实时查看内容，并在下方继续输入</div></div><div class="earlier-bar" id="earlier-bar" hidden><button class="earlier-btn" id="load-earlier" type="button">加载更早的消息</button></div><div class="transcript" id="transcript"><div id="transcript-messages"></div><article class="chat-message assistant" id="native-form" hidden aria-labelledby="native-form-title"><div class="assistant-body"><h3 id="native-form-title"></h3><select id="native-request" aria-label="选择待处理请求" hidden></select><form hidden aria-labelledby="native-form-title"><div class="native-fields"></div><button type="submit">提交全部答案</button></form><p role="status"></p><button id="native-open-terminal" class="native-terminal" type="button" aria-controls="live-tail-surface live-keys-nav">展开实时终端</button></div></article></div><aside id="relay-receipts" aria-label="发出的中继消息" hidden></aside><div class="message-shell" id="message-shell" hidden><div class="agent-label"><span class="agent-mark" id="agent-mark">T</span><span id="agent-name">tmux</span></div><div class="terminal-frame"><pre class="capture-output" id="terminal"></pre></div></div><article class="chat-message assistant" id="cursor-chat" hidden aria-labelledby="cursor-chat-question">
+    </div><div class="scroll" id="scroll"><div class="empty" id="empty"><div><strong>选择一个 tmux 会话</strong>实时查看内容，并在下方继续输入</div></div><div class="earlier-bar" id="earlier-bar" hidden><button class="earlier-btn" id="load-earlier" type="button">加载更早的消息</button></div><div class="transcript" id="transcript"><section id="transcript-notice" class="transcript-empty" hidden>
+      <b id="transcript-notice-title"></b><p id="transcript-notice-detail"></p>
+      <button type="button" id="empty-screen">打开终端</button>
+    </section><div id="transcript-messages"></div><article class="chat-message assistant" id="native-form" hidden aria-labelledby="native-form-title"><div class="assistant-body"><h3 id="native-form-title"></h3><select id="native-request" aria-label="选择待处理请求" hidden></select><form hidden aria-labelledby="native-form-title"><div class="native-fields"></div><button type="submit">提交全部答案</button></form><p role="status"></p><button id="native-open-terminal" class="native-terminal" type="button" aria-controls="live-tail-surface live-keys-nav">展开实时终端</button></div></article></div><aside id="relay-receipts" aria-label="发出的中继消息" hidden></aside><div class="message-shell" id="message-shell" hidden><div class="agent-label"><span class="agent-mark" id="agent-mark">T</span><span id="agent-name">tmux</span></div><div class="terminal-frame"><pre class="capture-output" id="terminal"></pre></div></div><article class="chat-message assistant" id="cursor-chat" hidden aria-labelledby="cursor-chat-question">
 <div class="assistant-body"><h3 id="cursor-chat-question"></h3><pre id="terminal-position-summary" hidden></pre><ol aria-label="终端选项"></ol><small id="cursor-chat-passive">根据终端画面识别 · 仅供查看</small>
 <form id="terminal-position" hidden aria-labelledby="cursor-chat-question">
 <fieldset><legend>先选好，再同步到终端。最终确认在终端完成。</legend><div class="position-options"></div></fieldset>
@@ -362,6 +386,10 @@
 </div>
 </div></div></div></section>
 
+    <dialog class="session-dialog" id="project-picker" aria-labelledby="project-picker-title" closedby="any">
+      <form method="dialog"><header><h2 id="project-picker-title"></h2><button id="project-picker-close" class="icon-btn" aria-label="关闭" autofocus><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button></header>
+      <div id="project-picker-list"></div></form>
+    </dialog>
     <dialog class="session-dialog" id="handoff-dialog" aria-labelledby="handoff-title">
       <form method="dialog"><h2 id="handoff-title">交接对话</h2>
         <label class="field">目标会话<select id="handoff-target" autofocus></select></label>
@@ -374,9 +402,9 @@
     <form id="session-form">
       <h2 id="session-dialog-title">新建 tmux 会话</h2>
       <p class="dialog-sub" id="session-host-label"></p>
-      <label class="field">会话名称
+      <label class="field"><span id="session-name-label">会话名称</span>
         <input id="session-name" required maxlength="64" spellcheck="false" autocomplete="off"
-               pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,63}" placeholder="my-agent">
+               pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}" placeholder="my-agent">
       </label>
       <label class="field">工作目录（可选，留空用默认；不存在会自动创建）
         <input id="session-path" maxlength="4096" spellcheck="false" autocomplete="off" placeholder="/home/you/project">

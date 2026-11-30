@@ -208,6 +208,20 @@ class AgentCallApiTests(unittest.TestCase):
         self.assertEqual(detail["reply"], "子 agent 的回答")
         self.assertEqual(detail["question"], "看一下磁盘")
 
+        wire = self.tmux.sent[-1][1]
+        turn = {"id":"incoming","role":"user","timestamp":detail["created"]+1,"text":wire}
+        transcript = {"provider":"codex","session_id":"session","mtime":1,"messages":[turn]}
+        with patch.object(self.tmux, "transcript", return_value=transcript):
+            turn["text"] = wire.replace("看一下磁盘", "改写的问题")
+            item = self.client.get("/api/panes/%254/transcript?refresh=1").json()["messages"][0]
+            self.assertNotIn("relay_receipt", item)
+            turn["text"] = wire
+            item = self.client.get("/api/panes/%254/transcript?refresh=1").json()["messages"][0]
+            self.assertEqual(item["relay_receipt"]["id"], call_id)
+            self.assertEqual(item["relay_receipt"]["parent"], "%99")
+            context = self.client.get(f"/api/panes/%254/relay-context/{call_id}?side=received").json()
+            self.assertEqual(context["anchor"]["id"], "incoming")
+
         tree = self.client.get("/api/agents/tree", params={"pane": "%99"}).json()
         self.assertEqual(tree["children"][0]["child"], "%4")
 

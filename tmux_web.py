@@ -43,6 +43,7 @@ from plugin_api import PluginError, PluginManager, PluginServices, install_route
 import time
 import threading
 from collections import OrderedDict, defaultdict, deque
+from typing import Literal
 from weakref import WeakValueDictionary
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
@@ -59,6 +60,9 @@ import file_browser
 import mcp_file_grants
 from home_store import HomeStore
 import mcp_relay
+import shared_chats
+from html import escape as html_escape
+from cryptography.fernet import Fernet, InvalidToken
 import agent_status
 import agent_catalog
 import agent_models
@@ -71,7 +75,7 @@ import transcript_reader
 import tunnel as tunnel_mod
 import transfer_tickets
 from remote_hosts import (AUTH_TYPES, FIELD_SEPARATOR, cursor_frame_args, prompt_region_lines, RemoteHostStore, RemoteTerminalSession, SSHRunner,
-                           UploadOffsetMismatch,
+                           UploadOffsetMismatch, HARNESS_TITLE_FORMAT, pane_name_args,
                           host_key_fingerprint, normalize_session_name, normalize_window_name,
                           pane_ref, scan_host_key, split_pane_ref,
                           validate_private_key_text, script_report)
@@ -559,7 +563,7 @@ class TmuxBackend:
         return completed.stdout.decode(errors="replace")
 
     def create_session(self, name: str, path: str = "", command: list[str] | None = None,
-                       create_dir: bool = True, keep_open: bool = True) -> dict:
+                       create_dir: bool = True, keep_open: bool = True, *, in_session: str = "") -> dict:
         try:
             name = normalize_session_name(name)
         except ValueError as exc:
@@ -581,18 +585,20 @@ class TmuxBackend:
                     raise TmuxError("cannot create directory %s: %s" % (directory, exc)) from exc
                 made_directory = True
             directory = str(resolved)
-        args = ["new-session", "-d", "-s", name]
+        args = (["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={in_session}:", "-n", name]
+                if in_session else ["new-session", "-d", "-s", name])
         if directory:
             args += ["-c", directory]
         if command:
             args += [agent_catalog.with_keep_open(command) if keep_open else agent_catalog.render(command)]
         try:
-            self._run(*args)
+            output = self._run(*args)
         except TmuxError as exc:
             if "duplicate session" in str(exc):
                 raise TmuxError("session already exists: %s" % name) from exc
             raise
-        return {"session": name, "path": directory, "created_dir": made_directory,
+        return {"session": in_session or name, **({"pane_id": output.strip()} if in_session else {}),
+                "path": directory, "created_dir": made_directory,
                 "command": agent_catalog.render(command) if command else ""}
 
     def rename_session(self, session: str, name: str) -> dict:
@@ -639,10 +645,7 @@ class TmuxBackend:
         clean = (name or "").strip()
         if len(clean) > MAX_PANE_NAME:
             raise TmuxError(f"名字太长（最多 {MAX_PANE_NAME} 字）")
-        if clean:
-            self._run("set-option", "-p", "-t", pane_id, PANE_NAME_OPTION, clean)
-        else:
-            self._run("set-option", "-pu", "-t", pane_id, PANE_NAME_OPTION)
+        self._run(*pane_name_args(pane_id, clean))
         return {"pane": pane_id, "name": clean}
 
     def kill_pane(self, pane_id: str) -> dict:
@@ -682,7 +685,7 @@ class TmuxBackend:
         format_string = FIELD_SEPARATOR.join([
             "#{pane_id}", "#{session_name}:#{window_index}.#{pane_index}",
             "#{session_name}", "#{window_index}", "#{window_name}", "#{pane_index}",
-            "#{pane_current_command}", "#{pane_title}", "#{pane_current_path}",
+            "#{pane_current_command}", HARNESS_TITLE_FORMAT, "#{pane_current_path}",
             "#{pane_active}", "#{pane_width}", "#{pane_height}", "#{window_activity}",
             "#{pane_pid}", "#{@tmuxweb_status}", "#{@tmuxweb_name}",
         ])
@@ -1360,6 +1363,15 @@ class HandoffRequest(BaseModel):
     delivery: str = Field(default="preview", pattern=r"^(preview|direct|draft)$")
 
 
+class ImportChatRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=2048)
+    name: str = Field(default="", max_length=80)
+
+
+class RelayChatMessage(BaseModel):
+    text: str = Field(min_length=1, max_length=20000)
+
+
 class InputRequest(BaseModel):
     text: str = Field(min_length=1, max_length=100_000)
     submit: bool = True
@@ -1446,6 +1458,7 @@ class RecentMenuSamples:
 
 class TerminalPosition(BaseModel):
     model_config = {"extra": "forbid"}
+    confirm_cache: Literal[True] | None = None
     snapshot: str = Field(pattern=r"^[a-f0-9]{64}$")
     state: str = Field(pattern=r"^[a-f0-9]{64}$")
     request_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
@@ -2087,6 +2100,8 @@ def ensure_share_schema(connection) -> None:
     """Create the shares table and add columns that newer versions need."""
     with connection:
         connection.execute(SHARE_SCHEMA)
+        connection.execute(shared_chats.SCHEMA)
+        connection.execute(shared_chats.CHECK_SCHEMA)
         columns = {row[1] for row in connection.execute("PRAGMA table_info(shares)")}
         if "allow_input" not in columns:  # databases from before read-only shares
             connection.execute("ALTER TABLE shares ADD COLUMN allow_input INTEGER NOT NULL DEFAULT 1")
@@ -2238,6 +2253,9 @@ def create_app(
     share_lock = threading.Lock()
     login_limiter = LoginRateLimiter()
     ensure_share_schema(share_connection)
+    # Production reuses the persisted host credential key. Injected stores may only supply a session secret.
+    import_cipher = getattr(remote_hosts, "fernet", None) or Fernet(base64.urlsafe_b64encode(
+        hmac.digest(secret.encode(), b"tmuxweb-imported-chat-storage", "sha256")))
     home = HomeStore(home_db or os.environ.get("TMUX_WEB_HOME_DB") or str(BASE_DIR / "home.db"))
     # Needs-you inbox (borrow item 7): one row per lighting, own sqlite file
     # next to home.db — the mailbox.py store is agent-to-agent messaging and
@@ -3667,7 +3685,8 @@ def create_app(
                 found.append({
                     "id": pane_id, "number": None, "host": host_name,
                     "session": pane.get("session"), "window": pane.get("window_name") or "",
-                    "index": pane.get("index"), "title": pane.get("title"),
+                    "index": pane.get("index"), "title": pane.get("title"), "custom_name": pane.get("custom_name"),
+                    "window_index": pane.get("window"), "window_name": pane.get("window_name") or "",
                     "command": pane.get("command"), "path": pane.get("path"),
                     "active": pane.get("active"), "provider": pane_provider(pane),
                     "capabilities": {"cursor_menu": bool(pane.get("pane_pid")),
@@ -3936,6 +3955,23 @@ def create_app(
         except (TmuxError, RuntimeError, OSError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"renamed": renamed, "session": renamed.get("session", name)}
+
+    @app.post("/api/fed/panes/{pane_id}/windows", status_code=201)
+    async def fed_new_window(request: Request, pane_id: str, payload: SessionCreateRequest):
+        grants = require_fed(request, "admin")
+        actual = fed_pane_or_403(grants, pane_id)
+        host, _ = split_pane_ref(actual)
+        result = await create_session_impl(payload.model_copy(update={"host": host}), actual)
+        visible = [p for p in result["panes"] if federation.pane_allowed(grants, p["id"])]
+        session = dict(result["session"])
+        if not visible:
+            session.pop("pane_id", None)
+        return {**result, "session": session, "panes": visible}
+
+    @app.post("/api/fed/panes/{pane_id}/name")
+    async def fed_name_pane(request: Request, pane_id: str, payload: PaneNameRequest):
+        actual = fed_pane_or_403(require_fed(request, "admin"), pane_id)
+        return await name_pane_impl(actual, payload)
 
     @app.post("/api/fed/panes/{pane_id}/rename")
     async def fed_rename_window(request: Request, pane_id: str, payload: dict):
@@ -4371,7 +4407,7 @@ def create_app(
         )
         html = (WEB_DIR / "share.html").read_text().replace("__SHARE_SLUG__", json.dumps(slug)).replace(
             "__SHARE_TITLE__", str(row["title"]).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        ).replace("__SHARE_UNLOCKED__", "true" if unlocked else "false").replace(
+        ).replace("__SHARE_CHAT__", "true" if row["session_id"] else "false").replace("__SHARE_UNLOCKED__", "true" if unlocked else "false").replace(
             "__SHARE_ALLOW_INPUT__", "true" if row["allow_input"] else "false").replace(
             "__SHARE_MODEL__", "true" if unlocked and row["allow_model_switch"] else "false").replace(
             "__SHARE_TERMINAL__", "true" if unlocked and row["allow_terminal"] else "false")
@@ -4404,6 +4440,244 @@ def create_app(
                             path=f"/share/{slug}")
         return response
 
+    @app.post("/share/{slug}/api/relay-key")
+    async def share_relay_key(request: Request, slug: str):
+        row = get_share(slug)
+        require_share_access(request, row)
+        if not row["session_id"]:
+            raise HTTPException(409, "Relay 仅支持有聊天记录的会话")
+        scope = "w" if row["allow_input"] else "r"
+        return JSONResponse({"key": shared_chats.credential(secret, row, scope)}, headers={"Cache-Control":"no-store"})
+
+    def relay_share(request, slug, *, write=False):
+        row = get_share(slug)
+        token = request.headers.get("authorization", "").removeprefix("Bearer ")
+        if not shared_chats.KEY.fullmatch(token) or not hmac.compare_digest(
+                token, shared_chats.credential(secret, row, token[0])):
+            raise HTTPException(401, "Relay 凭证无效")
+        if not row["session_id"] or write and (token[0] != "w" or not row["allow_input"]):
+            raise HTTPException(403, "此分享未开放该操作")
+        return row
+
+    @app.get("/share/{slug}/api/relay")
+    async def read_shared_chat(request: Request, slug: str):
+        row = relay_share(request, slug)
+        data = await read_share_transcript(row, 20)
+        relay_share(request, slug)
+        messages = [{"role": m["role"], "text": str(m.get("text") or "")[:2000]}
+                    for m in (data.get("messages") or [])[-20:] if m.get("role") in ("user", "assistant")]
+        return JSONResponse({"messages": messages}, headers={"Cache-Control":"no-store"})
+
+    @app.post("/share/{slug}/api/relay")
+    async def send_shared_chat(request: Request, slug: str, payload: RelayChatMessage):
+        row = relay_share(request, slug, write=True)
+        if not payload.text.strip() or any((ord(c) < 32 and c not in "\t\n") or ord(c) == 127 for c in payload.text):
+            raise HTTPException(422, "请输入聊天文字")
+        lock = relay_locks.setdefault(row["pane_id"], asyncio.Lock())
+        if lock.locked():
+            raise HTTPException(409, "另一条消息正在提交")
+        async with lock:
+            pane = await asyncio.to_thread(validate_shared_session, row)
+            provider = await asyncio.to_thread(pane_provider, pane)
+            if not provider or provider != row["provider"]:
+                raise HTTPException(409, "分享的聊天工具已改变")
+            relay_share(request, slug, write=True)
+            transport, actual = pane_transport(row["pane_id"])
+            try:
+                submitted = await asyncio.to_thread(transport.send, actual, payload.text, True, pane=pane)
+            except (TmuxError, RuntimeError, OSError, federation.FederationError) as exc:
+                raise HTTPException(502, "分享端未确认发送，请先读取对话再决定是否重试") from exc
+        return {"status": "unconfirmed" if submitted is False else "submitted"}
+
+    def imported_listing():
+        with share_lock:
+            rows = share_connection.execute(
+                "SELECT id, name, url, substr(credential, 1, 1) AS scope FROM imported_chats ORDER BY name, url").fetchall()
+        return {"chats": [dict(r) for r in rows]}
+
+    @app.get("/api/imported-chats")
+    async def list_imported_chats(request: Request):
+        require_auth(request)
+        return imported_listing()
+
+    @app.post("/api/imported-chats")
+    async def import_shared_chat(request: Request, payload: ImportChatRequest):
+        require_auth(request)
+        try:
+            url, key = shared_chats.import_link(payload.url.strip())
+        except ValueError as exc:
+            raise HTTPException(422, "无效分享链接：" + str(exc)) from exc
+        name = payload.name.strip() or url.split("/")[-1]
+        state = secrets.token_hex(24)
+        now = time.time()
+        draft = import_cipher.encrypt(json.dumps(["import-v2", state, url, name, key]).encode()).decode()
+        with share_lock, share_connection:
+            share_connection.execute("DELETE FROM share_import_checks WHERE expires<=?", (now,))
+            share_connection.execute("INSERT INTO share_import_checks(state,url,expires) VALUES (?,?,?)",
+                                     (state, url, now+shared_chats.IMPORT_TTL))
+        return JSONResponse({"verify": url+"/import", "state": state, "draft": draft,
+                             "relay_proof": shared_chats.import_proof(key, state) if key else ""},
+                            status_code=202, headers={"Cache-Control":"no-store"})
+
+    def import_page(markup, status=200):
+        return HTMLResponse((WEB_DIR / "share-import.html").read_text().replace("<!--CONTENT-->", markup),
+                            status_code=status, headers={"Cache-Control":"no-store","Referrer-Policy":"strict-origin",
+                            "X-Frame-Options":"DENY"})
+
+    def import_fields(**values):
+        return "".join(f'<input type="hidden" name="{k}" value="{html_escape(v, quote=True)}">' for k,v in values.items())
+
+    def send_import_confirmation(origin, state, slug):
+        return import_page('<form method="post" data-forward action="'+html_escape(origin, quote=True)+
+                           '/api/imported-chats/confirm">'+import_fields(state=state, slug=slug)+
+                           '<button>返回并完成导入</button></form>')
+
+    async def import_form_values(request):
+        # These form posts consist of a short nonce, a sealed challenge or a share password.
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data)+len(chunk)>8192:
+                raise HTTPException(413, "导入请求过大")
+            data.extend(chunk)
+        return dict(urllib.parse.parse_qsl(data.decode("utf-8", errors="replace")))
+
+    @app.post("/share/{slug}/import")
+    async def owner_import(request: Request, slug: str):
+        row = get_share(slug)
+        fields = await import_form_values(request)
+        try:
+            origin = shared_chats.web_origin(request.headers.get("origin",""))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        state = fields.get("state","")
+        if not re.fullmatch(r"[a-f0-9]{48}", state):
+            raise HTTPException(422, "无效导入请求")
+        relay_proof = fields.get("relay_proof", "")
+        if relay_proof:
+            if not shared_chats.KEY.fullmatch(relay_proof) or not row["session_id"]:
+                raise HTTPException(403, "分享的 Relay 凭证无效，请重新复制")
+            key = shared_chats.credential(secret, row, relay_proof[0])
+            if not hmac.compare_digest(relay_proof, shared_chats.import_proof(key, state)):
+                raise HTTPException(403, "分享的 Relay 凭证无效，请重新复制")
+        if relay_proof or not row["password_hash"]:
+            return send_import_confirmation(origin, state, slug)
+        # Bind the return origin to this initial browser submission, never to a URL supplied at login.
+        proof = import_cipher.encrypt(json.dumps(["share-login-v2",row["id"],origin,state]).encode()).decode()
+        return import_password_page(slug, origin, state, proof)
+
+    def import_password_page(slug, origin, state, proof, error=""):
+        return import_page('<h1>输入分享密码</h1><p>验证后导入到 '+html_escape(origin)+'</p>'
+            + ('<p role="alert">'+html_escape(error)+'</p>' if error else '')
+            + '<form method="post" action="/share/'+slug+'/import/login">'+import_fields(proof=proof)
+            + '<label for="password">分享密码</label><input id="password" name="password" type="password" required '
+              'maxlength="256" autocomplete="current-password" autofocus><div><button>验证并导入</button>'
+            + '<a href="'+html_escape(origin, quote=True)+'/hosts#cancelShare='+state+'">取消</a></div></form>',
+            401 if error else 200)
+
+    @app.post("/share/{slug}/import/login")
+    async def owner_import_login(request: Request, slug: str):
+        row = get_share(slug)
+        fields = await import_form_values(request)
+        proof = fields.get("proof","")
+        try:
+            tag, share_id, origin, state = json.loads(import_cipher.decrypt(proof.encode(),ttl=shared_chats.IMPORT_TTL))
+            if tag!="share-login-v2" or row["id"]!=share_id:
+                raise ValueError
+        except (InvalidToken, ValueError, TypeError) as exc:
+            raise HTTPException(409, "导入请求已失效") from exc
+        rate = login_key(request, f"share:{slug}")
+        login_limiter.check(rate)
+        if row["password_hash"] and not await asyncio.to_thread(verify_share_password,fields.get("password",""),row["password_hash"]):
+            login_limiter.fail(rate)
+            return import_password_page(slug, origin, state, proof, "分享密码错误")
+        login_limiter.success(rate)
+        current = get_share(slug)
+        if current["id"] != row["id"] or current["password_hash"] != row["password_hash"]:
+            raise HTTPException(409, "分享已更改，请重新导入")
+        response = send_import_confirmation(origin, state, slug)
+        response.set_cookie(share_cookie_name(slug), share_access_token(current), httponly=True, samesite="strict",
+                            secure=secure_cookie(request), max_age=max(1,int(current["expires_at"]-time.time())),
+                            path=f"/share/{slug}")
+        return response
+
+    @app.post("/api/imported-chats/confirm")
+    async def confirm_share_import(request: Request):
+        fields = await import_form_values(request)
+        state = fields.get("state", "")
+        share_url = request.headers.get("origin", "") + "/share/" + fields.get("slug", "")
+        # Cross-site form POST from the owner. No admin session is consumed on this leg.
+        with share_lock, share_connection:
+            matched = share_connection.execute("UPDATE share_import_checks SET confirmed=1 WHERE state=? AND url=? "
+                "AND expires>? AND confirmed=0", (state, share_url, time.time())).rowcount
+        if not matched:
+            raise HTTPException(409, "导入来源不符或请求已过期")
+        return import_page('<a data-continue href="/hosts#verifiedShare='+state+'">完成导入</a>')
+
+    @app.post("/api/imported-chats/finish")
+    async def finish_share_import(request: Request, payload: dict):
+        require_auth(request)
+        try:
+            draft = payload.get("draft","")
+            if not isinstance(draft,str) or len(draft)>8192:
+                raise ValueError
+            tag,state,url,name,key = json.loads(import_cipher.decrypt(draft.encode(),ttl=shared_chats.IMPORT_TTL))
+            if tag!="import-v2":
+                raise ValueError
+        except (InvalidToken, ValueError, TypeError) as exc:
+            raise HTTPException(409, "请重新验证分享") from exc
+        with share_lock, share_connection:
+            if not share_connection.execute("DELETE FROM share_import_checks WHERE state=? AND confirmed=1 AND expires>?",
+                                            (state,time.time())).rowcount:
+                raise HTTPException(409, "分享尚未验证或导入请求已失效")
+            share_connection.execute(
+                "INSERT INTO imported_chats(id,url,name,credential) VALUES(?,?,?,?) "
+                "ON CONFLICT(url) DO UPDATE SET name=excluded.name,"
+                "credential=CASE WHEN excluded.credential='' THEN imported_chats.credential ELSE excluded.credential END",
+                (secrets.token_hex(12), url, name, shared_chats.seal(import_cipher, url, key)))
+        return imported_listing()
+
+    @app.delete("/api/imported-chats/{chat_id}")
+    async def remove_imported_chat(request: Request, chat_id: str):
+        require_auth(request)
+        with share_lock, share_connection:
+            share_connection.execute("DELETE FROM imported_chats WHERE id=?", (chat_id,))
+        return {"removed": True}
+
+    imported_slots = asyncio.Semaphore(6)
+
+    async def imported_exchange(chat_id, text=None):
+        if not isinstance(chat_id, str) or not re.fullmatch(r"[a-f0-9]{24}", chat_id):
+            raise HTTPException(422, "无效的分享编号")
+        if text is not None and (not isinstance(text, str) or not text.strip() or len(text)>20000):
+            raise HTTPException(422, "消息长度应为 1 至 20000 字")
+        if imported_slots.locked():
+            raise HTTPException(429, "分享 Relay 正忙")
+        async with imported_slots:
+            with share_lock:
+                row = share_connection.execute("SELECT * FROM imported_chats WHERE id=?", (chat_id,)).fetchone()
+            if row is None:
+                raise HTTPException(404, "分享未导入或已移除")
+            trusted = {n.get(k, "").rstrip("/") for n in fed_nodes.listing() for k in ("base_url","fallback_url") if n.get(k)}
+            try:
+                record = shared_chats.unseal(import_cipher, row)
+                return await asyncio.to_thread(shared_chats.request_chat, record, text, trusted_origins=trusted)
+            except PermissionError as exc:
+                raise HTTPException(403, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            except (OSError, shared_chats.http.client.HTTPException) as exc:
+                raise HTTPException(502, "分享连接中断；发送结果未知时请先读取对话") from exc
+
+    @app.get("/api/imported-chats/{chat_id}/messages")
+    async def read_imported_messages(request: Request, chat_id: str):
+        require_auth(request)
+        return await imported_exchange(chat_id)
+
+    @app.post("/api/imported-chats/{chat_id}/messages")
+    async def send_imported_message(request: Request, chat_id: str, payload: RelayChatMessage):
+        require_auth(request)
+        return await imported_exchange(chat_id, payload.text)
+
     @app.get("/share/{slug}/api/meta")
     async def share_meta(request: Request, slug: str):
         """What a native client needs before opening a share."""
@@ -4424,6 +4698,9 @@ def create_app(
     async def share_transcript(request: Request, slug: str, limit: int = 300, sig: str = ""):
         row = get_share(slug)
         require_share_access(request, row)
+        return await read_share_transcript(row, limit, sig)
+
+    async def read_share_transcript(row, limit, sig=""):
         pane = await asyncio.to_thread(pane_or_404, row["pane_id"])
         transport, actual_pane_id = pane_transport(row["pane_id"])
         grants = share_flags(row)
@@ -4945,6 +5222,8 @@ def create_app(
         row = await asyncio.shield(host_probe(target, target))
         # Another host may have finished while this one was waiting.
         latest = hosts_snapshot["value"] or payload
+        if any(h["id"] == host_id and h is not target for h in latest["hosts"]):
+            return latest  # A create or another refresh superseded this probe.
         fresh = {"hosts": [row if h["id"] == host_id else h for h in latest["hosts"]]}
         hosts_snapshot["value"] = fresh
         return fresh
@@ -5115,6 +5394,15 @@ def create_app(
                 raise McpToolError(str(exc)) from exc
             else:
                 return result if isinstance(result, dict) else {"result": result}
+        if name in mcp_relay.SHARE_TOOLS:
+            if name == "list_shared_chats":
+                return imported_listing()
+            if name == "send_shared_chat" and not isinstance(arguments.get("text"), str):
+                raise McpToolError("text is required")
+            try:
+                return await imported_exchange(arguments.get("id"), arguments.get("text") if name == "send_shared_chat" else None)
+            except HTTPException as exc:
+                raise McpToolError(str(exc.detail)) from exc
         if name == "run_command":
             command = str(arguments.get("command") or "").strip()
             if not command:
@@ -5454,7 +5742,7 @@ def create_app(
             if grant is not None:
                 return reply({"tools": [mcp_file_grants.schema(grant)]})
             plugin_tools = plugin_manager["mgr"].tool_schemas() if plugin_manager.get("mgr") else []
-            return reply({"tools": mcp_relay.tool_schemas(require_project_caller=True) + plugin_tools})
+            return reply({"tools": mcp_relay.tool_schemas(require_project_caller=True, shared=authenticated(request)) + plugin_tools})
         if method == "tools/call":
             params = payload.get("params") or {}
             try:
@@ -5471,6 +5759,8 @@ def create_app(
                     except (ValueError, RuntimeError, OSError, HTTPException) as exc:
                         raise McpToolError(str(exc)) from exc
                 else:
+                    if params.get("name") in mcp_relay.SHARE_TOOLS and not authenticated(request):
+                        raise McpToolError("authenticated relay required")
                     result = await perform_mcp_tool(str(params.get("name") or ""), params.get("arguments") or {})
             except McpToolError as exc:
                 detail: dict = {"error": str(exc)}
@@ -5515,7 +5805,7 @@ def create_app(
         return {"host": host_id, "agents": agents, "kimi_chat": local_chat,
                 "structured_chat": ["claude", "kimi"] if local_chat else []}
 
-    async def create_session_impl(payload: SessionCreateRequest) -> dict:
+    async def create_session_impl(payload: SessionCreateRequest, window_anchor: str = "") -> dict:
         """Create a detached tmux session on the local host or a remote one.
 
         ``agent`` is optional: when given (and installed on that host) the session
@@ -5534,6 +5824,21 @@ def create_app(
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail="remote host not found") from exc
             transport, host_id = runner_for(host), payload.host
+        in_session = ""
+        if window_anchor:
+            if isinstance(transport, federation.FedTransport):
+                try:
+                    child = await asyncio.to_thread(transport.new_window, window_anchor, payload.model_dump(exclude={"host"}))
+                except federation.FederationAccessError as exc:
+                    raise HTTPException(403, str(exc)) from exc
+                except federation.FederationError as exc:
+                    raise HTTPException(503, str(exc)) from exc
+                fresh = [dict(p, id=f"{host_id}~{p['id']}", pane_id=p["id"], host_id=host_id,
+                              prefix=transport.prefix) for p in child["panes"]]
+                publish_created(host_id, fresh)
+                return {"session": child["session"], "host": host_id, "panes": fresh}
+            pane = await asyncio.to_thread(pane_or_404, window_anchor)
+            in_session = pane["session"]
         command = None
         managed = payload.structured_chat or payload.kimi_chat
         if managed and (payload.agent not in ("claude", "kimi") or payload.kimi_chat and payload.agent != "kimi"
@@ -5562,7 +5867,7 @@ def create_app(
         try:
             created = await asyncio.to_thread(
                 transport.create_session, payload.name, payload.path, command,
-                payload.create_dir, payload.keep_open)
+                payload.create_dir, payload.keep_open, **({"in_session": in_session} if window_anchor else {}))
             panes = await asyncio.to_thread(transport.list_panes)
         except (TmuxError, RuntimeError, OSError, ValueError) as exc:
             message = str(exc)
@@ -5578,7 +5883,8 @@ def create_app(
         session = created["session"]
         fresh = []
         for pane in panes:
-            if pane.get("session") != session:
+            if pane.get("session") != session or (window_anchor and
+                    (pane.get("pane_id") or pane["id"]) != created["pane_id"]):
                 continue
             metadata = pane_metadata(pane)
             if host_id != "localhost":
@@ -5593,7 +5899,30 @@ def create_app(
                 if number:
                     pane["number"] = number
                     pane["handle"] = f"#{number}"
+            publish_created(host_id, fresh)
         return {"session": created, "host": host_id, "panes": fresh}
+
+    def publish_created(host_id, fresh):
+        # Publish the confirmed panes without waiting for a second remote listing.
+        snapshot = hosts_snapshot["value"]
+        if snapshot:
+            rows = []
+            for host in snapshot["hosts"]:
+                if host["id"] == host_id:
+                    panes = {p["id"]: p for p in host.get("panes", [])}
+                    panes.update((p["id"], p) for p in fresh)
+                    host = {**host, "panes": list(panes.values())}
+                rows.append(host)
+            hosts_snapshot["value"] = {"hosts": rows}
+
+    @app.post("/api/panes/{pane_id}/windows", status_code=201)
+    async def new_window(request: Request, pane_id: str, payload: SessionCreateRequest):
+        require_auth(request)
+        try:
+            host, _ = split_pane_ref(pane_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return await create_session_impl(payload.model_copy(update={"host": host}), pane_id)
 
     @app.post("/api/sessions", status_code=201)
     async def create_session(request: Request, payload: SessionCreateRequest):
@@ -6297,7 +6626,7 @@ def create_app(
             data.pop("relay_sender", None)
             if sent_relay and re.fullmatch(r"[0-9a-f]{12}", sent_relay):
                 call = await asyncio.to_thread(calls_store.get, sent_relay)
-                if call and call.source == "message" and call.parent == pane["id"]:
+                if call and (call.source == "message" or call.wire_hash) and call.parent == pane["id"]:
                     slot = agent_calls.context_start(call, "sent", data)
                     if slot is not None:
                         data["relay_sender"] = {"call": call.as_dict(full=True), "index": slot}
@@ -6320,6 +6649,9 @@ def create_app(
         程序不断改写，所以要给"对话叫什么"单独一份存储 —— tmux 的 pane option。
         """
         require_auth(request)
+        return await name_pane_impl(pane_id, payload)
+
+    async def name_pane_impl(pane_id, payload):
         transport, actual = pane_transport(pane_id)
         setter = getattr(transport, "set_pane_name", None)
         if setter is None:
@@ -6334,6 +6666,14 @@ def create_app(
         except (TmuxError, RuntimeError, OSError, ValueError, federation.FederationError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         name = (named.get("name") if isinstance(named, dict) else "") or clean
+        host, _ = split_pane_ref(pane_id)
+        snapshot = hosts_snapshot["value"] or {}
+        for row in snapshot.get("hosts", []):
+            if row["id"] == host:
+                changed = [dict(p, custom_name=name) for p in row.get("panes", []) if p["id"] == pane_id]
+                if changed:
+                    publish_created(host, changed)
+                break
         return {"pane": actual, "name": name, "custom_name": name}
 
     @app.post("/api/panes/{pane_id}/rename")
@@ -7210,6 +7550,10 @@ def create_app(
                                                     payload.model_dump(exclude_none=True))
                     if not isinstance(reply, dict) or reply.get("pane") != actual:
                         raise HTTPException(502, "子节点返回了其他窗格的状态")
+                    if payload.confirm_cache:
+                        if reply.get("confirmed") is not True:
+                            raise HTTPException(502, "未收到子节点确认，请查看实时终端")
+                        return {"pane": pane_id, "confirmed": True}
                     notice = terminal_selection.from_evidence(reply.get("menu"), True)
                     if not notice or not notice.get("navigation"):
                         raise HTTPException(502, "无法核对子节点的定位结果")
@@ -7221,19 +7565,27 @@ def create_app(
                 if not pid or not provider:
                     raise HTTPException(409, "请在实时终端操作当前菜单")
                 operation = terminal_selection.digest([payload.snapshot, payload.target, payload.checked, payload.request_id])
+                confirm = payload.confirm_cache is True
+                if confirm:
+                    operation = terminal_selection.digest(["confirm-cache", pane_id, payload.state])
                 if hasattr(transport, "position_menu"):
                     evidence = await asyncio.to_thread(transport.position_menu, actual, pid, provider,
-                                                       payload.state, payload.target, payload.checked, operation)
+                                                       payload.state, payload.target, payload.checked, operation,
+                                                       **({"confirm_cache": True} if confirm else {}))
+                    if confirm and (not isinstance(evidence, dict) or evidence.get("confirmed") is not True):
+                        raise HTTPException(503, "未收到主机确认，请查看实时终端")
                 elif hasattr(transport, "position_key"):
                     def read():
                         return terminal_selection.inspect(transport.cursor_frame(actual), actual, pid, provider, owner=True)
 
                     menu, _ = await asyncio.to_thread(terminal_selection.locked_reconcile, actual+"/"+str(pid),
                                                       read, transport.position_key, payload.state, payload.target,
-                                                      payload.checked, operation=operation)
+                                                      payload.checked, operation=operation, confirm_cache=confirm)
                     evidence = menu.evidence()
                 else:
                     raise HTTPException(409, "请在实时终端操作当前菜单")
+                if confirm:
+                    return {"pane": pane_id, "confirmed": True}
                 verified = terminal_selection.from_evidence(evidence, True)
                 if not verified or not verified.get("navigation"):
                     raise HTTPException(503, "无法核对定位结果")
@@ -9077,8 +9429,10 @@ def create_app(
                 parent = resolve_pane_ref(parent)
             except HTTPException:
                 pass  # Preserve a historical caller label even if its pane is gone.
-        call = calls_store.start(parent, target,
-                                 payload.question, payload.source, timeout=payload.timeout)
+        token = secrets.token_hex(12)
+        envelope = relay.build_prompt(payload.question.strip(), token, payload.source)
+        call = calls_store.start(parent, target, payload.question, payload.source, timeout=payload.timeout,
+                                 wire_hash=agent_calls.wire_hash(envelope))
         def waiting():
             with pane_state_lock:
                 return (time.time() - pane_state_cache["at"] < 30 and any(
@@ -9088,7 +9442,7 @@ def create_app(
             try:
                 result = await asyncio.to_thread(
                     relay.ask, transport, pane_id, payload.question,
-                    source=payload.source, provider=provider,
+                    source=payload.source, provider=provider, token=token,
                     timeout=payload.timeout, force=payload.force,
                     progress=lambda stage: calls_store.progress(call.id, stage), waiting=waiting,
                 )
@@ -9183,7 +9537,7 @@ def create_app(
         call = await asyncio.to_thread(calls_store.get, call_id)
         if side not in ("sent", "received") or offset < 0 or not 1 <= size <= 499:
             raise HTTPException(422, "无效的消息定位参数")
-        if not call or call.source != "message" or pane_id != (call.parent if side == "sent" else call.child):
+        if not call or (call.source != "message" and not call.wire_hash) or pane_id != (call.parent if side == "sent" else call.child):
             raise HTTPException(404, "此会话没有这条中继消息")
         pane = await asyncio.to_thread(pane_or_404, pane_id)
         start = None
@@ -9194,9 +9548,8 @@ def create_app(
                 raise HTTPException(502, "暂时无法读取会话记录，请重试") from exc
             messages = data.get("messages") or []
             if side == "received" and not call.received_at:
-                question = call.question.strip().replace("\r\n", "\n")
                 candidates = [m for m in messages if m.get("role") == "user" and
-                              (m.get("text") or "").strip().replace("\r\n", "\n") == question]
+                              agent_calls.matches_call(call, m.get("text") or "")]
                 if 0 < len(candidates) <= 500:
                     await asyncio.to_thread(calls_store.match_receipts, pane_id, dict(data, messages=candidates))
                     call = await asyncio.to_thread(calls_store.get, call_id)
@@ -9227,6 +9580,7 @@ def create_app(
         if side == "received":
             original = messages[start - 1]
             result["anchor"] = dict(original, relay_receipt={"id": call.id, "parent": call.parent, "child": call.child,
+                **({"relay_ask":True, "source":call.source, "status":call.status, "progress":call.progress} if call.wire_hash else {}),
                 **({"task_stage": call.task_stage, "task_result": call.task_result[:280]} if call.task_stage else {})})
         result["more"] = begin + len(page) < len(messages)
         return result

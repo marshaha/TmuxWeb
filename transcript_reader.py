@@ -21,6 +21,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+HARNESS_TITLE_FORMAT = "#{?#{&&:#{!=:#{@tmuxweb_name},},#{==:#{pane_title},#{@tmuxweb_name}}},#{@tmuxweb_original_title},#{pane_title}}"
+
 PROVIDERS = ("claude", "codex", "hermes", "kimi")
 CLAUDE_SKIP_PREFIXES = ("<task-notification>", "<local-command-")
 CODEX_SKIP_PREFIXES = (
@@ -313,7 +315,7 @@ def _pane_env(pane):
         raise TranscriptError("invalid pane id")
     completed = subprocess.run(
         ["tmux", "display-message", "-p", "-t", pane,
-         "#{pane_current_command}\t#{pane_current_path}\t#{pane_title}\t#{pane_pid}"],
+         "#{pane_current_command}\t#{pane_current_path}\t" + HARNESS_TITLE_FORMAT + "\t#{pane_pid}"],
         capture_output=True, check=False,
     )
     if completed.returncode != 0:

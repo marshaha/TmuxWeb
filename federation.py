@@ -649,6 +649,14 @@ class FedClient:
         return self._call("POST", "/api/fed/sessions/rename", body,
                           {"Content-Type": "application/json"}, timeout=30)
 
+    def new_window(self, pane_id, payload):
+        quoted = urllib.parse.quote(pane_id, safe="")
+        return self._post_once(f"/api/fed/panes/{quoted}/windows", json.dumps(payload).encode(), 60)
+
+    def set_pane_name(self, pane_id, name):
+        quoted = urllib.parse.quote(pane_id, safe="")
+        return self._post_once(f"/api/fed/panes/{quoted}/name", json.dumps({"name": name}).encode(), 30)
+
     def rename_window(self, pane_id: str, name: str) -> dict:
         body = json.dumps({"name": name}).encode()
         quoted = urllib.parse.quote(pane_id, safe="")
@@ -716,6 +724,8 @@ class FedTransport:
         found = []
         for pane in self.client.panes():
             entry = dict(pane)
+            if pane.get("window_index") is not None:
+                entry["window"] = pane["window_index"]
             # Older children publish pane metadata without a capabilities object.
             entry["capabilities"] = {"share": True, **(entry.get("capabilities") or {})}
             entry["host_id"] = self.host_id
@@ -811,6 +821,18 @@ class FedTransport:
 
     def rename_session(self, session: str, name: str) -> dict:
         return self.client.rename_session(session, name)
+
+    def new_window(self, pane_id, payload):
+        result = self.client.new_window(self.raw_pane(pane_id), payload)
+        self._panes_cache = None
+        self._panes_shared.pop(self.host_id, None)
+        return result
+
+    def set_pane_name(self, pane_id, name):
+        result = self.client.set_pane_name(self.raw_pane(pane_id), name)
+        self._panes_cache = None
+        self._panes_shared.pop(self.host_id, None)
+        return result
 
     def rename_window(self, pane_id: str, name: str) -> dict:
         return self.client.rename_window(self.raw_pane(pane_id), name)

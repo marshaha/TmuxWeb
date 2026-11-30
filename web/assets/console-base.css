@@ -239,14 +239,13 @@ color:var(--muted);font-size:11px;cursor:pointer;line-height:1}
     .brand{position:relative;flex-direction:column;align-items:stretch;gap:9px;padding:15px 14px 10px}
     .brand>div:first-child{min-width:0;overflow:hidden}
     .brand .sidebar-toolbar{--toolbar-edge:var(--sidebar)}
-    .transcript-empty{margin:28px auto;max-width:520px;padding:22px 24px;border:1px dashed var(--line);border-radius:16px;
+    .transcript-empty{overflow-wrap:anywhere;margin:28px auto;max-width:520px;padding:22px 24px;border:1px dashed var(--line);border-radius:16px;
       background:var(--card-hover);color:var(--muted);font-size:13px;line-height:1.6}
     .transcript-empty b{display:block;margin-bottom:6px;color:var(--ink);font-size:14px;font-weight:600}
     .transcript-empty p{margin:0}
-    .transcript-empty-actions{margin-top:12px}
-    .transcript-empty-actions button{height:32px;padding:0 14px;border:1px solid var(--line);border-radius:9px;
+    .transcript-empty button{margin-top:10px;min-height:32px;max-width:100%;padding:0 14px;border:1px solid var(--line);border-radius:9px;
       background:var(--card);color:var(--ink);font:13px inherit;cursor:pointer}
-    .transcript-empty-actions button:hover{border-color:#d8c4b8;color:var(--accent)}
+    .transcript-empty button:hover{border-color:#d8c4b8;color:var(--accent)}
     .sidebar{position:relative}
     .side-resizer{position:absolute;top:0;right:0;width:6px;height:100%;cursor:col-resize;z-index:6;touch-action:none}
     .side-resizer::after{content:"";position:absolute;top:0;right:0;width:2px;height:100%;background:transparent;transition:background .12s}

@@ -1778,13 +1778,13 @@ class TmuxWebTests(unittest.TestCase):
         self.assertIn('data-new-session="', page)
         self.assertIn('<symbol id="i-plus"', page)
         self.assertIn("async function submitSessionForm(", page)
-        self.assertIn("api('/api/sessions'", page)
+        self.assertIn("'/api/sessions'", page)
         # 关闭窗格：顶栏入口 + 二次确认 + 打 DELETE
         self.assertIn('id="pane-close"', page)
         self.assertIn('id="pane-close-dialog"', page)
         self.assertIn("关闭这个窗格？", page)
         self.assertIn("`/api/panes/${encodeURIComponent(id)}`,{method:'DELETE'}", page)
-        self.assertIn("e.stopPropagation();state.sessionHost=add.dataset.newSession", page)
+        self.assertIn("openSessionDialog(add.dataset.newSession||add.dataset.sessionHost", page)
 
         # per-message copy + per-block controls (code / mermaid / table)
         self.assertIn('data-msg-copy=', page)
@@ -3273,7 +3273,7 @@ class TmuxWebTests(unittest.TestCase):
 
         listing = self.client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).json()
         self.assertEqual({tool["name"] for tool in listing["result"]["tools"]},
-                         {"list_projects", "create_project", "join_project", "leave_project", "remove_project_member",
+                         {"list_shared_chats", "read_shared_chat", "send_shared_chat", "list_projects", "create_project", "join_project", "leave_project", "remove_project_member",
                           "list_agents", "ask_agent", "send_agent", "request_file_review", "relay_tasks", "run_command",
                           "create_session", "kill_session", "send_file", "read_agent",
                           "publish_home_card", "list_home", "remove_home_card",
@@ -3338,6 +3338,7 @@ class TmuxWebTests(unittest.TestCase):
 
     def test_creates_a_local_session(self):
         self.login()
+        self.client.get("/api/hosts").raise_for_status()  # Prime the sidebar snapshot.
         with tempfile.TemporaryDirectory() as directory:
             response = self.client.post("/api/sessions",
                                         json={"host": "localhost", "name": "agent-test", "path": directory})
@@ -3347,6 +3348,8 @@ class TmuxWebTests(unittest.TestCase):
         self.assertEqual(body["host"], "localhost")
         self.assertEqual([pane["id"] for pane in body["panes"]], ["%12"])
         self.assertEqual(self.tmux.created, [("agent-test", directory)])
+        local = next(host for host in self.client.get("/api/hosts").json()["hosts"] if host["id"] == "localhost")
+        self.assertEqual(sum(p["id"] == "%12" for p in local["panes"]), 1)
 
     def test_creates_a_missing_directory_before_starting_the_session(self):
         self.login()
@@ -4531,7 +4534,7 @@ class TmuxWebTests(unittest.TestCase):
         listing = self.client.post("/mcp", json={
             "jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()
         names = [tool["name"] for tool in listing["result"]["tools"]]
-        self.assertEqual(len(names), 21)
+        self.assertEqual(len(names), 24)
         for name in names:
             call = self.client.post("/mcp", json={
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",

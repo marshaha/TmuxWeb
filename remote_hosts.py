@@ -111,6 +111,29 @@ def prompt_region_lines(screen: str, lines: int = 3) -> list[str]:
     return rows[start:]
 
 
+# Keep the harness title available for transcript discovery when the visible tmux
+# pane title is the user's alias. A subsequent title set by the TUI wins here.
+HARNESS_TITLE_FORMAT = transcript_reader.HARNESS_TITLE_FORMAT
+
+
+def pane_name_args(pane_id, name):
+    if not PANE_ID_RE.fullmatch(pane_id):
+        raise ValueError("invalid pane id")
+    if any(not c.isprintable() for c in name) or len(name) > 80:
+        raise ValueError("名字须为最多 80 个可打印字符")
+    target = ["-t", pane_id]
+    if name:
+        # Keep the latest program-supplied title even on the second rename.
+        value = name[:-1] + r"\;" if name.endswith(";") else name
+        return ["set-option", "-pF", *target, "@tmuxweb_original_title", HARNESS_TITLE_FORMAT,
+                ";", "set-option", "-p", *target, "@tmuxweb_name", value,
+                ";", "select-pane", *target, "-T", "#{@tmuxweb_name}"]
+    return ["if-shell", "-F", *target, "#{&&:#{!=:#{@tmuxweb_name},},#{==:#{pane_title},#{@tmuxweb_name}}}",
+            f"select-pane -t {pane_id} -T '#{{@tmuxweb_original_title}}'",
+            ";", "set-option", "-pu", *target, "@tmuxweb_name",
+            ";", "set-option", "-pu", *target, "@tmuxweb_original_title"]
+
+
 def normalize_session_name(name: str) -> str:
     cleaned = str(name or "").strip()
     if not SESSION_NAME_RE.fullmatch(cleaned):
@@ -695,7 +718,7 @@ PYTHON
   exit $?
 fi
 error "no Hermes transcript source on this host (no session jsonl, no sqlite3, no python3)" 24
-"""
+""".replace("#{pane_title}", HARNESS_TITLE_FORMAT)
 
 
 # Follow-up script for a pane whose transcript file is already known: it only
@@ -728,7 +751,7 @@ if [ "$encoding" = gzip ]; then
 else
   tail -c +"$start" -- "$file" 2>/dev/null
 fi
-"""
+""".replace("#{pane_title}", HARNESS_TITLE_FORMAT)
 
 # Parsed remote transcripts are cached per (host, pane, limit) so a 1s UI poll
 # only costs a tiny stat when nothing changed.
@@ -1763,7 +1786,7 @@ class SSHRunner:
         return completed.stdout.decode(errors="replace")
 
     def create_session(self, name: str, path: str = "", command: list[str] | None = None,
-                       create_dir: bool = True, keep_open: bool = True) -> dict:
+                       create_dir: bool = True, keep_open: bool = True, *, in_session: str = "") -> dict:
         """Start a detached tmux session on the remote host.
 
         A missing directory is created when ``create_dir`` is set (the default):
@@ -1783,12 +1806,14 @@ class SSHRunner:
                 pieces.append(
                     f"if [ -d {quoted} ]; then echo TMUXWEB_DIR_EXISTED; "
                     f"else mkdir -p {quoted} 2>/dev/null && echo TMUXWEB_DIR_CREATED || "
-                    f"{{ echo 'cannot create directory: {directory}' >&2; exit 4; }}; fi")
-            pieces.append(f"[ -d {quoted} ] || {{ echo 'no such directory: {directory}' >&2; exit 3; }}")
+                    f"{{ printf '%s\n' {shlex.quote('cannot create directory: ' + directory)} >&2; exit 4; }}; fi")
+            pieces.append(f"[ -d {quoted} ] || {{ printf '%s\n' {shlex.quote('no such directory: ' + directory)} >&2; exit 3; }}")
             target = f" -c {quoted}"
         else:
             target = ""
-        session = f"{tmux} new-session -d -s {shlex.quote(name)}{target}"
+        args = (["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={in_session}:", "-n", name]
+                if in_session else ["new-session", "-d", "-s", name])
+        session = f"{tmux} {shlex.join(args)}{target}"
         if command:
             shell_text = (agent_catalog.with_keep_open(command) if keep_open
                           else agent_catalog.render(command))
@@ -1801,8 +1826,11 @@ class SSHRunner:
                 raise RuntimeError("session already exists: %s" % name)
             raise RuntimeError(detail or "tmux new-session failed")
         stdout = completed.stdout.decode(errors="replace")
-        return {"session": name, "path": directory,
-                "created_dir": "TMUXWEB_DIR_CREATED" in stdout,
+        new_id = next((line for line in reversed(stdout.splitlines()) if PANE_ID_RE.fullmatch(line)), "")
+        if in_session and not new_id:
+            raise RuntimeError("tmux did not return the new pane id")
+        return {"session": in_session or name, **({"pane_id": new_id} if in_session else {}),
+                "path": directory, "created_dir": "TMUXWEB_DIR_CREATED" in stdout,
                 "command": shlex.join(command) if command else ""}
 
     def kill_pane(self, pane_id: str) -> dict:
@@ -1883,7 +1911,7 @@ class SSHRunner:
         fmt = FIELD_SEPARATOR.join([
             "#{pane_id}", "#{session_name}:#{window_index}.#{pane_index}", "#{session_name}",
             "#{window_index}", "#{window_name}", "#{pane_index}", "#{pane_current_command}",
-            "#{pane_title}", "#{pane_current_path}", "#{pane_active}", "#{pane_width}", "#{pane_height}",
+            HARNESS_TITLE_FORMAT, "#{pane_current_path}", "#{pane_active}", "#{pane_width}", "#{pane_height}",
             "#{window_activity}", "#{pane_pid}", "#{@tmuxweb_status}", "#{@tmuxweb_name}",
         ])
         # 一次 SSH 同时取 pane 列表和进程表：进程表用来认出「被 shell 包着启动」的
@@ -1912,12 +1940,8 @@ class SSHRunner:
         clean = (name or "").strip()
         if len(clean) > 80:
             raise ValueError("名字太长（最多 80 字）")
-        if clean:
-            command = "${TMUX_BIN:-tmux} set-option -p -t %s @tmuxweb_name %s" % (
-                shlex.quote(pane_id), shlex.quote(clean))
-        else:
-            command = "${TMUX_BIN:-tmux} set-option -pu -t %s @tmuxweb_name" % shlex.quote(pane_id)
-        completed = self.run(command, timeout=8, resolve_tmux=False)
+        command = "${TMUX_BIN:-tmux} " + shlex.join(pane_name_args(pane_id, clean))
+        completed = self.run(command, timeout=8)
         if completed.returncode != 0:
             detail = completed.stderr.decode(errors="replace").strip()
             raise RuntimeError(detail or "tmux set-option failed")
@@ -1978,9 +2002,9 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
     def inspect_position(self, pane, pid, provider):
         return self._position_worker({"action": "inspect", "pane": pane, "pid": str(pid), "provider": provider})
 
-    def position_menu(self, pane, pid, provider, state, target, checked, operation):
+    def position_menu(self, pane, pid, provider, state, target, checked, operation, *, confirm_cache=False):
         return self._position_worker({"action": "position", "pane": pane, "pid": str(pid), "provider": provider,
-                                      "state": state, "target": target, "checked": checked, "operation": operation})
+                                      "state": state, "target": target, "checked": checked, "operation": operation, "confirm_cache": confirm_cache})
 
     def _position_worker(self, payload):
         result = self.run(shlex.join(["python3", "-I", "-c", POSITION_BOOTSTRAP, json.dumps(payload)]),

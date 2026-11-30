@@ -435,7 +435,7 @@ class HomeBoardTests(unittest.TestCase):
         self.assertIn('<use href="#i-chat"/>', head)
         self.assertNotIn('title="控制台" aria-label="控制台"', head)
         self.assertIn('title="多窗口" aria-label="多窗口"', head)
-        self.assertIn('title="远程主机" aria-label="远程主机"', head)
+        self.assertIn('title="服务器管理" aria-label="服务器管理"', head)
         self.assertIn('title="管理分享" aria-label="管理分享"', head)
         # 预览面板里的「在控制台打开」保留（那是选中某个 pane 后的入口）
         self.assertIn('id="pd-console"', page)

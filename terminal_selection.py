@@ -1,4 +1,4 @@
-"""Translate explicit Chat selection into verified, non-submitting terminal navigation."""
+"""Translate explicit Chat selection into verified terminal navigation and Kimi cache choices."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -87,6 +87,7 @@ class Menu:
     summary: str
     caret_bound: bool
     unavailable: str
+    blocking_reason: str = ""
 
     @property
     def guardable(self):
@@ -102,9 +103,13 @@ class Menu:
     def evidence(self, snapshot=None):
         result = {"question": self.question, "choices": self.labels, "selected": self.selected,
                   "checked": self.checked, "descriptions": self.descriptions, "summary": self.summary}
+        if self.blocking_reason:
+            result["blocking_reason"] = self.blocking_reason
         if self.guardable:
             result["navigation"] = {"identity": self.identity, "snapshot": snapshot or self.snapshot,
                                     "state": self.snapshot, "checked": self.checked, "locked": self.locked}
+            if self.blocking_reason == "kimi_cache_expiry":
+                result["navigation"]["confirm_cache"] = True
         else:
             result["position_unavailable"] = self.unavailable
         return result
@@ -121,6 +126,8 @@ def from_evidence(evidence, allow_navigation):
     if (not isinstance(summary, str) or len(summary) > 2000 or BIDI_FORMAT.search(summary)
             or re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", summary)):
         return notice
+    if evidence.get("blocking_reason") == "kimi_cache_expiry":
+        notice["blocking_reason"] = "kimi_cache_expiry"
     if summary:
         notice["summary"] = summary
     descriptions = evidence.get("descriptions")
@@ -165,6 +172,8 @@ def from_evidence(evidence, allow_navigation):
         return notice
     notice.update(revision="position-" + nav["identity"],
                   navigation={k: nav[k] for k in ("identity", "snapshot", "state", "checked", "locked")})
+    if nav.get("confirm_cache") is True and notice.get("blocking_reason") == "kimi_cache_expiry":
+        notice["navigation"]["confirm_cache"] = True
     return notice
 
 
@@ -221,7 +230,7 @@ def inspect(frame, pane_id, pid, provider, *, owner=False):
     elif any(re.search(pattern, row) for idx, pattern in probes for row in plain[:idx]):
         unavailable = "overlapping_menu"
     return Menu(lines[0], parsed.title, labels, parsed.selected, parsed.checked, parsed.locked, identity,
-                parsed.guard_row, parsed.pattern, guards, [value[:400] for value in parsed.descriptions], parsed.summary, parsed.caret_bound, unavailable)
+                parsed.guard_row, parsed.pattern, guards, [value[:400] for value in parsed.descriptions], parsed.summary, parsed.caret_bound, unavailable, parsed.blocking_reason)
 
 
 def sample(capture, pane_id, pid, provider, *, owner):
@@ -282,7 +291,7 @@ def guarded_key_args(menu, key):
     """tmux evaluates these metadata/visible-row predicates in the same command queue as send-keys."""
     if not menu.guardable:
         raise Changed("当前画面仅供查看，请在终端选择")
-    if key not in ("Up", "Down", "Space"):
+    if key not in ("Up", "Down", "Space") and not (key == "Enter" and menu.blocking_reason == "kimi_cache_expiry"):
         raise ValueError("unsupported navigation key")
     fields = ("pane_id", "pane_pid", "pane_width", "pane_height", "cursor_x", "cursor_y", "cursor_flag",
               "pane_in_mode", "pane_current_command", "pid")
@@ -300,11 +309,13 @@ def guarded_key_args(menu, key):
     return ("if-shell", "-F", "-t", values[0], guard, f"send-keys -t {values[0]} {key}", "display-message -p refused")
 
 
-def reconcile(read, send, snapshot, target, checked, validate=None, budget=6.0):
+def reconcile(read, send, snapshot, target, checked, validate=None, budget=6.0, *, confirm_cache=False):
     deadline = time.monotonic() + budget
     menu = read()
     if not menu or not menu.guardable or not (validate(menu.snapshot, snapshot) if validate else menu.snapshot == snapshot):
         raise Changed("选项已变化，请按当前画面重新选择")
+    if confirm_cache and (menu.blocking_reason != "kimi_cache_expiry" or target is None):
+        raise Changed("只有当前 Kimi 缓存提示可以在 Chat 确认")
     if (target is None) == (checked is None):
         raise ValueError("请选择一个定位目标或一组勾选项")
     if target is not None:
@@ -360,6 +371,12 @@ def reconcile(read, send, snapshot, target, checked, validate=None, budget=6.0):
             if now >= until:
                 raise Changed("未能核对终端选择，已停止定位")
             time.sleep(.035)
+    if confirm_cache:
+        current = read()
+        if not current or current.snapshot != menu.snapshot or not current.guardable or current.blocking_reason != "kimi_cache_expiry":
+            raise Changed("缓存提示已变化，请重新查看")
+        if not send(current, "Enter"):
+            raise Changed("终端已变化，未提交选择")
     return menu, steps
 
 
@@ -388,7 +405,7 @@ def _claim_operation(fd, operation):
         raise OSError("terminal navigation receipt incomplete")
 
 
-def locked_reconcile(pane_ref, read, send, snapshot, target, checked, validate=None, *, operation=None):
+def locked_reconcile(pane_ref, read, send, snapshot, target, checked, validate=None, *, operation=None, confirm_cache=False):
     # OS releases the lock even on worker exit. Bounded stripes also cover multiple ASGI workers.
     # SSH, WS and the local service can have separate /tmp namespaces. The pane
     # owner's state directory is shared and test harnesses supply a private HOME.
@@ -412,8 +429,10 @@ def locked_reconcile(pane_ref, read, send, snapshot, target, checked, validate=N
                 # cannot replay an uncertain write if a second connection sees the old screen.
                 _claim_operation(fd, operation)
                 first_write = False
+            if confirm_cache and key == "Enter":
+                _claim_operation(fd, digest(["cache-enter", menu.identity]))
             return send(menu, key)
 
-        return reconcile(read, send_once, snapshot, target, checked, validate)
+        return reconcile(read, send_once, snapshot, target, checked, validate, confirm_cache=confirm_cache)
     finally:
         os.close(fd)

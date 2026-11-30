@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.30.4
+
+- Confirm Kimi cache-expiry choices directly in Chat after rechecking the live menu. Show MCP relay questions and matching replies with route and receipt cards.
+
+## 0.30.3
+
+- Use one import button for shared chats. Check the link at its owner and request the share password when required before adding the chat to the sidebar.
+
+## 0.30.2
+
+- Give server and child-node details the full card width on phones. Keep SSH fingerprints in an expandable disclosure and let users unlock password-protected shared chats at the owner before importing them.
+
+## 0.30.1
+
+- Rename the host management page to 服务器管理 and group servers, federation nodes and imported chats into independently collapsible sections with item counts.
+
+## 0.30.0
+
+- Distinguish connected servers, federation nodes and imported share links in the sidebar. Import a share for browser access, or use its scoped HTTPS Relay link to read and send chat messages over MCP.
+
+## 0.29.0
+
+- Show project members in horizontally scrollable single rows and open single-pane windows directly. Create a detached window and pane inside an existing session from its sidebar button. Chat aliases are shared by the sidebar and the tmux pane title.
+
+## 0.28.4
+
+- Choose a session before opening Chat from a project’s running or waiting count when multiple sessions match. A single match still opens directly.
+
+## 0.28.3
+
+- Recognize Kimi Code's idle-session cache expiry dialog in Chat and the Needs You inbox. Show its four choices, the idle duration and context size when visible, and preserve new drafts while Kimi waits for a decision.
+
+## 0.28.2
+
+- Open newly created panes directly from the creation result, even with a warm sidebar cache. Chat keeps the first outgoing message visible while waiting for a harness transcript, and updates the startup notice in place during retries.
+
 ## 0.28.1
 
 - Open the Chat console on first visit and keep the Home sidebar’s Chat link usable without recent panes. Open the shared Settings dialog directly from the Home sidebar.

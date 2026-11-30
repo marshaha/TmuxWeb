@@ -18,3 +18,4 @@ class Layout:
     descriptions: list[str]
     summary: str = ""
     caret_bound: bool = False
+    blocking_reason: str = ""

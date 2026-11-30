@@ -18,6 +18,7 @@ two agents decide to consult each other.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import sqlite3
@@ -49,15 +50,29 @@ def message_time(value):
     return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
+def wire_hash(text):
+    return hashlib.sha256(text.strip().replace("\r\n", "\n").encode()).hexdigest()
+
+
+def matches_call(call, text):
+    if call.wire_hash:
+        return wire_hash(text) == call.wire_hash
+    return text.strip().replace("\r\n", "\n") == call.question.strip().replace("\r\n", "\n")
+
+
 def receipt_updates(rows, turns):
     """A call and a recorded user turn must each have exactly one candidate."""
     by_text = defaultdict(list)
     for row in rows:
-        by_text[row["question"].strip().replace("\r\n", "\n")].append(row)
+        key = ("ask", row["wire_hash"]) if row["wire_hash"] else ("message", row["question"].strip().replace("\r\n", "\n"))
+        by_text[key].append(row)
     candidates = defaultdict(list)
     for mid, (text, ts) in turns.items():
         matches = []
-        for row in by_text.get(text, ()):
+        rows_for_turn = by_text.get(("message", text), [])
+        if text.startswith("[TMUXWEB_RELAY"):
+            rows_for_turn = rows_for_turn + by_text.get(("ask", wire_hash(text)), [])
+        for row in rows_for_turn:
             # Some harnesses record only whole seconds.
             earliest = int(row["created"]) if ts.is_integer() else row["created"]
             if earliest <= ts <= row["created"] + RECEIPT_WINDOW:
@@ -87,6 +102,7 @@ class Call:
     received_at: float = 0
     receipt_session: str = ""
     receipt_message: str = ""
+    wire_hash: str = ""
 
     task_stage: str = ""
     task_result: str = ""
@@ -108,6 +124,8 @@ class Call:
             data["reply"] = self.reply
         else:
             data["reply_preview"] = self.reply[:280]
+        if self.wire_hash:
+            data["relay_ask"] = True
         if self.task_stage:
             data["task_stage"] = self.task_stage
             data["task_result"] = self.task_result if full else self.task_result[:280]
@@ -128,11 +146,10 @@ def context_start(call, side, transcript):
         return next((i for i, ts in enumerate(times) if ts is not None and ts > call.created), len(messages))
     if not call.received_at or transcript.get("session_id") != call.receipt_session:
         return None
-    question = call.question.strip().replace("\r\n", "\n")
     for i, m in enumerate(messages):
         if (m.get("role") == "user" and str(m.get("id")) == call.receipt_message
                 and message_time(m.get("timestamp")) == call.received_at
-                and (m.get("text") or "").strip().replace("\r\n", "\n") == question):
+                and matches_call(call, m.get("text") or "")):
             return i + 1
     return None
 
@@ -170,6 +187,8 @@ class AgentCallStore:
                 self._connection.execute("ALTER TABLE calls ADD COLUMN received_at REAL NOT NULL DEFAULT 0")
                 self._connection.execute("ALTER TABLE calls ADD COLUMN receipt_session TEXT")
                 self._connection.execute("ALTER TABLE calls ADD COLUMN receipt_message TEXT")
+            if "wire_hash" not in columns:
+                self._connection.execute("ALTER TABLE calls ADD COLUMN wire_hash TEXT NOT NULL DEFAULT ''")
             if "task_stage" not in columns:
                 self._connection.execute("ALTER TABLE calls ADD COLUMN task_stage TEXT NOT NULL DEFAULT ''")
                 self._connection.execute("ALTER TABLE calls ADD COLUMN task_result TEXT NOT NULL DEFAULT ''")
@@ -201,18 +220,19 @@ class AgentCallStore:
             return bool(self._connection.execute(
                 "INSERT OR IGNORE INTO handoff_deliveries VALUES (?,?)", (revision, now)).rowcount)
 
-    def start(self, parent: str, child: str, question: str, source: str = "", timeout: float = 0, *, delegate=False) -> Call:
+    def start(self, parent: str, child: str, question: str, source: str = "", timeout: float = 0, *, delegate=False, wire_hash="") -> Call:
         call = Call(id=uuid.uuid4().hex[:12], parent=parent or "", child=child or "",
                     question=(question or "")[:MAX_TEXT], reply="", status="running",
                     source=source or "", created=time.time(), finished=0.0, error="")
+        call.wire_hash = wire_hash
         call.task_stage = "assigned" if delegate else ""
         call.deadline = call.created + timeout if timeout else 0
         with self._lock:
             self._connection.execute(
-                "INSERT INTO calls (id,parent,child,question,reply,status,source,created,finished,error,deadline,task_stage)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO calls (id,parent,child,question,reply,status,source,created,finished,error,deadline,task_stage,wire_hash)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (call.id, call.parent, call.child, call.question, "", "running",
-                 call.source, call.created, 0.0, "", call.deadline, call.task_stage))
+                 call.source, call.created, 0.0, "", call.deadline, call.task_stage, wire_hash))
             self._connection.commit()
         return call
 
@@ -242,7 +262,7 @@ class AgentCallStore:
             return {}
         with self._lock:
             if not self._connection.execute(
-                    "SELECT 1 FROM calls WHERE child=? AND source='message' AND parent!='' LIMIT 1",
+                    "SELECT 1 FROM calls WHERE child=? AND ((source='message' AND parent!='') OR wire_hash!='') LIMIT 1",
                     (child,)).fetchone():
                 return {}
         turns = {}
@@ -256,7 +276,7 @@ class AgentCallStore:
         if not turns:
             return {}
         slots = ",".join("?" for _ in turns)
-        lookup = ("SELECT receipt_message, question, received_at, parent, child, id, task_stage, substr(task_result,1,280) AS task_result FROM calls "
+        lookup = ("SELECT receipt_message, question, wire_hash, source, status, progress, deadline, received_at, parent, child, id, task_stage, substr(task_result,1,280) AS task_result FROM calls "
                   f"WHERE child=? AND receipt_session=? AND received_at>0 AND receipt_message IN ({slots})")
         keys = (child, session, *turns)
 
@@ -265,8 +285,15 @@ class AgentCallStore:
             for row in self._connection.execute(lookup, keys):
                 mid = row["receipt_message"]
                 # Some legacy adapters generate IDs from a row's position in the page.
-                if turns[mid] == (row["question"].strip().replace("\r\n", "\n"), row["received_at"]):
+                text, ts = turns[mid]
+                same = wire_hash(text) == row["wire_hash"] if row["wire_hash"] else text == row["question"].strip().replace("\r\n", "\n")
+                if ts == row["received_at"] and same:
                     result[mid] = {"parent": row["parent"], "child": row["child"], "id": row["id"]}
+                    if row["wire_hash"]:
+                        status = row["status"]
+                        if status == "running" and 0 < row["deadline"] < time.time()-15:
+                            status = "timeout"
+                        result[mid].update(relay_ask=True, source=row["source"], status=status, progress=row["progress"])
                     if row["task_stage"]:
                         result[mid].update(task_stage=row["task_stage"], task_result=row["task_result"])
             return result
@@ -280,8 +307,8 @@ class AgentCallStore:
                 return existing
             times = [ts for _, ts in fresh.values()]
             rows = self._connection.execute(
-                "SELECT id, question, created FROM calls WHERE child=? AND source='message' AND parent!='' "
-                "AND progress='submitted' AND received_at=0 AND created BETWEEN ? AND ? LIMIT 513",
+                "SELECT id, question, created, wire_hash FROM calls WHERE child=? AND "
+                "((source='message' AND parent!='' AND progress='submitted') OR wire_hash!='') AND received_at=0 AND created BETWEEN ? AND ? LIMIT 513",
                 (child, min(times)-RECEIPT_WINDOW, max(times)+1)).fetchall()
             if not rows or len(rows) > 512:
                 return existing
@@ -447,5 +474,5 @@ class AgentCallStore:
         return Call(id=row["id"], parent=row["parent"], child=row["child"],
                     question=row["question"], reply=row["reply"], status=("timeout" if row["status"] == "running" and 0 < row["deadline"] < time.time()-15 else row["status"]),
                     source=row["source"], created=row["created"], finished=row["finished"],
-                    error=row["error"], progress=row["progress"], deadline=row["deadline"], received_at=row["received_at"],
+                    wire_hash=row["wire_hash"], error=row["error"], progress=row["progress"], deadline=row["deadline"], received_at=row["received_at"],
                     receipt_session=row["receipt_session"] or "", receipt_message=row["receipt_message"] or "", task_stage=row["task_stage"], task_result=row["task_result"])

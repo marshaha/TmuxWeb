@@ -85,7 +85,7 @@
         // 显示成 "undefined · undefined · /path"（历史 bug）。
         target: pane.target || '', command: pane.command || '',
         provider: pane.provider || '', pane_pid: pane.pane_pid || '',
-        path: pane.path, title: pane.title || '',
+        path: pane.path, title: pane.title || '', custom_name: pane.custom_name || '',
       })),
     }));
     return writeJSON(HOSTS_KEY, {at: Date.now(), hosts: compact});
@@ -124,6 +124,10 @@
     }
     prune(MAX_TX - 1, TX_PREFIX + id);
     return writeJSON(TX_PREFIX + id, JSON.parse(payload));
+  }
+
+  function forgetTranscript(id) {
+    try { localStorage.removeItem(TX_PREFIX + id); } catch { /* Storage may be disabled. */ }
   }
 
   function readTranscript(id, maxAge) {
@@ -167,5 +171,5 @@
     }
   }
 
-  window.TmuxPaneCache = {saveHosts, readHosts, saveTranscript, readTranscript, saveSkills, readSkills, clear};
+  window.TmuxPaneCache = {saveHosts, readHosts, saveTranscript, readTranscript, forgetTranscript, saveSkills, readSkills, clear};
 })();

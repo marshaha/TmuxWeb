@@ -140,7 +140,7 @@ def inspect(transport, pane_id: str, provider: str | None = None, lines: int = 6
 
 
 def ask(transport, pane_id: str, question: str, *, source: str = "", provider: str | None = None,
-        timeout: int = 180, poll_interval: float = 0.8, force: bool = False, progress=None, waiting=None) -> dict:
+        timeout: int = 180, poll_interval: float = 0.8, force: bool = False, progress=None, waiting=None, token: str | None = None) -> dict:
     question = (question or "").strip()
     if not question:
         raise RelayError("question must not be empty")
@@ -148,7 +148,7 @@ def ask(transport, pane_id: str, question: str, *, source: str = "", provider: s
     state = inspect(transport, pane_id, provider)
     if state["status"] == "busy" and not force:
         raise RelayBusy(f"{pane_id} is busy; pass force=true only after inspecting it")
-    token = secrets.token_hex(12)
+    token = token or secrets.token_hex(12)
     started = time.monotonic()
     prompt = build_prompt(question, token, source)
     # The instruction lines contain the marker; never mistake them for a reply.

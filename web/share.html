@@ -17,7 +17,7 @@
     @media(max-width:760px){input,textarea,select{font-size:16px!important}}
       .app{grid-template-rows:auto minmax(0,1fr) auto}.top{min-height:58px;flex-wrap:wrap;gap:6px;padding-block:7px}.title{flex:1}.tools,.terminal-keys{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
     .tools button,.tools select,.terminal-keys button{max-width:100%;min-width:0;min-height:32px;border:1px solid var(--line);border-radius:7px;background:var(--card);color:var(--ink);padding:3px 8px;font:inherit;overflow-wrap:anywhere}
-    .tools select{max-width:min(190px,85vw)}.tools button[aria-pressed=true]{border-color:var(--accent)}[hidden]{display:none!important}
+    .tools{max-width:100%;min-width:0}.tools select{max-width:min(190px,85vw)}.tools button[aria-pressed=true]{border-color:var(--accent)}[hidden]{display:none!important}
     .terminal-pane{margin:0;padding:12px;white-space:pre;overflow:auto;width:100%;height:100%;color:var(--ink);background:var(--card);font:13px/1.45 ui-monospace,monospace}
     .terminal-keys{margin:5px auto;max-width:900px;flex-wrap:nowrap;overflow-x:auto;overscroll-behavior-x:contain}.terminal-keys button{flex:none;white-space:nowrap}.composer{min-width:0}.share-note{flex-basis:100%;overflow-wrap:anywhere;font-size:12px;color:var(--muted)}
   </style>
@@ -26,7 +26,7 @@
 </head>
 <body>
 <div class="app">
-  <header class="top"><div class="title">__SHARE_TITLE__</div><span class="badge">共享会话</span><div class="tools"><button id="terminal-mode" type="button" aria-pressed="false" hidden>终端</button><button id="choose-model" type="button" hidden>切换模型</button><select id="model-options" aria-label="选择模型" hidden></select></div><div id="share-note" class="share-note" role="status" hidden></div></header>
+  <header class="top"><div class="title">__SHARE_TITLE__</div><span class="badge">共享会话</span><div class="tools"><button id="finish-import" type="button" hidden></button><button id="copy-relay" type="button" hidden>复制 Relay 导入链接</button><button id="terminal-mode" type="button" aria-pressed="false" hidden>终端</button><button id="choose-model" type="button" hidden>切换模型</button><select id="model-options" aria-label="选择模型" hidden></select></div><div id="share-note" class="share-note" role="status" hidden></div></header>
   <main class="scroll" id="scroll"><div class="messages" id="messages"></div><pre class="terminal-pane" id="terminal-screen" tabindex="0" aria-label="共享终端" aria-description="Shift 加 Escape 返回终端切换按钮" hidden></pre></main>
   <section class="composer" id="composer"><div class="terminal-keys" id="terminal-keys" aria-label="终端按键" hidden></div><div class="card"><textarea id="input" placeholder="继续提问…"></textarea><button class="send" id="send">↑</button></div></section>
 </div>
@@ -38,6 +38,32 @@ import {marked} from '/share-assets/marked.esm.js';
   const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   marked.use({renderer:{html(token){return esc(String(token&&(token.text!=null?token.text:token.raw)||''));}}});
   const markdown=text=>marked.parse(String(text==null?'':text),{gfm:true,breaks:false,async:false});
+  const importParams=new URLSearchParams(location.hash.slice(1));
+  const importer=importParams.get('importTo'),nonce=importParams.get('state');
+  if(initiallyUnlocked && importer && /^[a-f0-9]{32}$/.test(nonce||'')){
+    try{
+      const destination=new URL(importer);
+      if(['http:','https:'].includes(destination.protocol) && destination.origin===importer){
+        const finish=$('finish-import');
+        finish.hidden=false;
+        finish.textContent='完成导入到 '+destination.host;
+        finish.onclick=()=>location.replace(destination.origin+'/hosts#verifiedShare='+nonce);
+      }
+    }catch{/* Unrecognized import request; the ordinary share still works. */}
+  }
+  const copyRelay=$('copy-relay');
+  copyRelay.hidden=!(initiallyUnlocked && __SHARE_CHAT__ && location.protocol==='https:');
+  copyRelay.onclick=async()=>{
+    try{
+      const response=await fetch('/share/'+slug+'/api/relay-key',{method:'POST',cache:'no-store'});
+      if(!response.ok)throw new Error('无法取得 Relay 凭证（'+response.status+'）');
+      const {key}=await response.json();
+      const url=location.origin+'/share/'+slug+'#relay='+key;
+      if(!navigator.clipboard?.writeText){prompt('复制导入链接（含此分享的访问凭证）',url);return;}
+      try{await navigator.clipboard.writeText(url);note('已复制，可在自己的服务器管理页导入');}
+      catch{prompt('复制导入链接（含此分享的访问凭证）',url);}
+    }catch(error){note(error.message);}
+  };
   const allowModel=__SHARE_MODEL__,allowTerminal=__SHARE_TERMINAL__;
   const screen=$('terminal-screen'),modeButton=$('terminal-mode'),modelButton=$('choose-model'),modelOptions=$('model-options');
   let terminalMode=false,generation=0,keys=Promise.resolve(),lastMessages=[],signature='';
@@ -182,8 +208,24 @@ import {marked} from '/share-assets/marked.esm.js';
     }catch(e){item.status='发送失败';note(e.message);if(!input.value)input.value=text;}
     finally{send.disabled=false;if(!terminal)render(lastMessages);}
   }
-  $('login-form').onsubmit=async e=>{e.preventDefault();const body=new URLSearchParams({password:$('password').value});const r=await fetch(`/share/${encodeURIComponent(slug)}/login`,{method:'POST',body,redirect:'manual'});if(r.status===401){$('login-error').textContent='密码错误';return;}location.reload();};send.onclick=sendMessage;input.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&matchMedia('(min-width:761px)').matches){e.preventDefault();sendMessage();}};if(!allowInput){const composer=$('composer');if(composer)composer.innerHTML='<div class="card readonly">此分享未开放文字输入。</div>';const badge=document.querySelector('.badge');if(badge){badge.textContent=allowModel?'可切换模型':'只读';if(!allowModel)badge.classList.add('readonly');}input.disabled=true;send.disabled=true;}
-if(!initiallyUnlocked)$('login').hidden=false;else refresh();
+  $('login-form').onsubmit=async event=>{
+    event.preventDefault();
+    const button=$('login-form').querySelector('button');
+    button.disabled=true;
+    try{
+      const body=new URLSearchParams({password:$('password').value});
+      const r=await fetch('/share/'+slug+'/login',{method:'POST',body,redirect:'manual'});
+      if(r.type==='opaqueredirect'||r.ok){location.reload();return;}
+      $('login-error').textContent=r.status===401?'分享密码错误':r.status===429?'尝试过多，请稍后重试':'无法解锁分享（'+r.status+'）';
+    }catch{$('login-error').textContent='无法连接分享服务器';}
+    finally{button.disabled=false;}
+  };
+  send.onclick=sendMessage;input.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&matchMedia('(min-width:761px)').matches){e.preventDefault();sendMessage();}};if(!allowInput){const composer=$('composer');if(composer)composer.innerHTML='<div class="card readonly">此分享未开放文字输入。</div>';const badge=document.querySelector('.badge');if(badge){badge.textContent=allowModel?'可切换模型':'只读';if(!allowModel)badge.classList.add('readonly');}input.disabled=true;send.disabled=true;}
+if(!initiallyUnlocked){
+  $('login').hidden=false;
+  // A cross-site navigation omits the Strict share cookie. A same-origin request can see it.
+  fetch('/share/'+slug+'/api/meta',{cache:'no-store'}).then(r=>{if(r.ok)location.reload();}).catch(()=>{});
+}else refresh();
 })();
 </script>
 </body>

@@ -213,7 +213,7 @@ class SettingsPageWiringTests(unittest.TestCase):
 
     def test_the_panel_offers_server_and_share_management(self):
         script = self.client.get("/assets/settings.js").text
-        self.assertIn('<a class="ts-row ts-link" href="/hosts?from=settings"><span>子节点和服务器管理</span>', script)
+        self.assertIn('<a class="ts-row ts-link" href="/hosts?from=settings"><span>服务器管理</span>', script)
         self.assertIn('<a class="ts-row ts-link" href="/shares"><span>分享管理</span>', script)
         self.assertIn(".ts-row.ts-link{text-decoration:none}", script)
         # both target pages exist
@@ -268,7 +268,7 @@ class SettingsPageWiringTests(unittest.TestCase):
             self.assertIn(marker, script, marker)
         # 添加子节点搬到 /hosts（和服务器管理合并），设置里不该再有它
         self.assertNotIn('id="ts-node-toggle"', script)
-        self.assertIn("子节点和服务器管理", script)
+        self.assertIn("服务器管理", script)
         # 政策：勾选既是"本机允许"也是"签给这把 key 的权限"，不再有第二个权限下拉
         self.assertIn("/api/fed/policy", script)
         self.assertNotIn('id="ts-child-scopes"', script, "权限下拉是重复的，已经去掉")
@@ -283,7 +283,7 @@ class SettingsPageWiringTests(unittest.TestCase):
         # 从设置进来的，返回链接要回设置（回到控制台再自动把设置打开）
         self.assertIn("from==='settings'", page)
         self.assertIn('/?settings=1', page)
-        self.assertIn("子节点和服务器管理", page)
+        self.assertIn("服务器管理", page)
         for marker in ('id="child-name"', 'id="child-key"', 'id="child-prefer"',
                        'id="child-add"', 'id="child-list"', "/api/fed/nodes"):
             self.assertIn(marker, page, marker)

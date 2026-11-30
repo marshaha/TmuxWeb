@@ -1,0 +1,11 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>导入分享 · TmuxWeb</title>
+<style>
+:root{color-scheme:light dark}*{box-sizing:border-box}body{margin:0;min-height:100svh;display:grid;place-items:center;font:16px/1.5 system-ui,sans-serif}
+main{width:min(26rem,100%);padding:24px;overflow-wrap:anywhere}h1{font-size:1.4rem}p,label{font-size:.9rem}label,input{display:block}
+input{width:100%;font:inherit;padding:8px;margin:4px 0 14px}button,a{font:inherit;min-height:42px;padding:6px 12px}form div{display:flex;align-items:center;gap:8px}p[role=alert]{color:light-dark(#9e3321,#ffab9c)}
+</style></head><body><main><!--CONTENT--></main><script>
+const forward=document.querySelector('[data-forward]'),next=document.querySelector('[data-continue]');
+if(forward)forward.submit();
+if(next)location.replace(next.href);
+</script></body></html>

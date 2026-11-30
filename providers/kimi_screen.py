@@ -17,6 +17,69 @@ def _style(row):
     return tuple(SGR.findall(prefix))
 
 
+CACHE_HINT = "↑↓ navigate · Enter select · Esc cancel"
+CACHE_COST = "Cache expired — the next message re-sends the entire history at full price."
+CACHE_TITLE_PREFIX = "This session has been idle for "
+CACHE_TITLE = re.compile(r"This session has been idle for ([0-9]+[mhd](?: [0-9]+[mh])?) and is ~([0-9]+(?:\.[0-9]+)?[kM]?) tokens\.")
+CACHE_CHOICES = [
+    ("Compact and continue", "one-time compact cost · cheapest way to keep this topic", "压缩后继续，保留当前话题。"),
+    ("Start a new session", "zero context cost · best for a new task", "新开会话，不沿用当前上下文。"),
+    ("Continue as-is", "full history kept · highest cost per turn", "继续使用完整历史，本次会重新计费。"),
+    ("Don't ask me again", "", "关闭今后的缓存过期提醒。"),
+]
+
+
+def _visible_prefix(text, expected, minimum):
+    # Kimi truncates physical dock lines to the available width.
+    if text == expected:
+        return True
+    prefix = text.removesuffix("...").removesuffix("…")
+    return prefix != text and len(prefix) >= minimum and expected.startswith(prefix)
+
+
+def _cache_hint(rows, plain, top, end, status):
+    body = [line.strip() for line in plain[top+1:end]]
+    if len(body) != 9 or body[2] or body[-1]:
+        return None
+    if not 1 <= len(status) <= 2:
+        return None
+    if len(status) == 2 and not status[-1].startswith("context: "):
+        return None
+    if not re.match(r"(?:Always Ask|Ask When Needed|Never Ask)\b|context: ", status[0]):
+        return None
+    title = CACHE_TITLE.fullmatch(body[0])
+    if not title and not (body[0].startswith(CACHE_TITLE_PREFIX) and body[0].endswith(("...", "…"))
+                          and re.fullmatch(r"[0-9]+[mhd]?[0-9mhd .a-z~kM…]*", body[0][len(CACHE_TITLE_PREFIX):])):
+        return None
+    if not (_visible_prefix(body[1], CACHE_HINT, 20) and _visible_prefix(body[3], CACHE_COST, 17)):
+        return None
+    selected = []
+    labels, descriptions = [], []
+    for i, (label, explanation, description) in enumerate(CACHE_CHOICES):
+        row = top+5+i
+        match = re.fullmatch(r" +(❯ )?" + re.escape(label) + r"(.*)", plain[row])
+        if not match:
+            return None
+        suffix = match[2].strip()
+        if not _visible_prefix(suffix, explanation, 0):
+            return None
+        if match[1]:
+            if not SGR.search(rows[row]) or not SGR.search(rows[top+1]):
+                return None
+            selected.append(i)
+        labels.append(label)
+        descriptions.append(description)
+    if len(selected) != 1:
+        return None
+    index = selected[0]
+    row = top+5+index
+    facts = f"已空闲 {title[1]}，上下文约 {title[2]} tokens。" if title else ""
+    return Layout("Kimi 缓存已过期，如何继续？", labels, index, None, [], [top, body[0]], row,
+                  "^ +❯ ", [top+1, top+2, top+4, row], descriptions,
+                  facts + "Kimi 正在等你选择。若刚发送了消息，请先处理此提示。",
+                  blocking_reason="kimi_cache_expiry")
+
+
 def parse(rows, plain):
     # The active dock is the last ruled region, immediately above the status bar.
     rules = [i for i, row in enumerate(plain) if RULE.fullmatch(row)]
@@ -24,6 +87,8 @@ def parse(rows, plain):
         return None
     top, end = rules[-2:]
     status = [s.strip() for s in plain[end + 1:] if s.strip()]
+    if end > top+1 and plain[top+1].strip().startswith(CACHE_TITLE_PREFIX):
+        return _cache_hint(rows, plain, top, end, status)
     if len(status) > 2 or (status and not re.fullmatch(r"context: .*", status[-1])):
         return None
     body = plain[top+1:end]
@@ -53,7 +118,8 @@ def parse(rows, plain):
 
 
 def possible(text):
-    return (("Run this command?" in text and "↑/↓ select" in text and "choose · ↵ confirm" in text)
+    return (("Compact and continue" in text and "Continue as-is" in text and "Cache expired" in text)
+            or ("Run this command?" in text and "↑/↓ select" in text and "choose · ↵ confirm" in text)
             or ("─" in text and "↑↓ select" in text and (" / ↵ choose" in text or " / ↵ toggle" in text)))
 
 
