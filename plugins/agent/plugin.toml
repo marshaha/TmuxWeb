@@ -1,7 +1,8 @@
 name = "agent"
+display_name = "WebSocket Transport"
 version = "1.0.0"
 api = 1
 entry = "plugin.py"
-description = "Agent transport: run remote commands over a WebSocket agent program instead of SSH, with SSH fallback"
+description = "通过 WebSocket 连接节点并执行远程命令，可回退到 SSH。"
 default_enabled = true
 permissions = []

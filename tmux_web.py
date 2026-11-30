@@ -3441,6 +3441,7 @@ def create_app(
     async def settings_info(request: Request):
         require_auth(request)
         return {
+            "release": RELEASE_VERSION,
             "password_source": "file" if password_store.encoded() else "env",
             "hosts": len(remote_hosts.list_hosts()),
             "api_token": bool(api_token),

@@ -20,6 +20,9 @@ PASSWORD = "unit-test-admin-password"
 PLUGINS_DIR = Path(__file__).resolve().parent.parent / "plugins"
 
 
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "plugins"
+
+
 def make_app(**kwargs):
     options = dict(password=PASSWORD, session_secret="test-secret", terminal_factory=FakeTerminalFactory(),
                    share_db=":memory:", home_db=":memory:", remote_store=FakeRemoteStore(),
@@ -51,9 +54,10 @@ class PluginLoadingTests(unittest.TestCase):
         self.assertIn("relay", by_name)
         self.assertTrue(by_name["relay"]["enabled"])
         self.assertTrue(by_name["relay"]["first_party"])
-        self.assertIn("example", by_name)                  # shipped, but not enabled
-        self.assertFalse(by_name["example"]["enabled"])
-        self.assertEqual(by_name["example"]["error"], "")
+        self.assertNotIn("example", by_name)
+        self.assertEqual(by_name["agent"]["display_name"], "WebSocket Transport")
+        self.assertEqual(client.post("/api/plugins/example/enable").status_code, 404)
+        self.assertEqual(by_name["relay"]["permissions"], [])
 
     def test_the_relay_endpoints_come_from_the_plugin(self):
         client = make_app()
@@ -64,10 +68,10 @@ class PluginLoadingTests(unittest.TestCase):
         off.post("/login", data={"password": PASSWORD}, follow_redirects=False)
         self.assertEqual(off.get("/api/relay/log").status_code, 404)
         self.assertEqual(sorted(off.get("/api/plugins").json()["plugins"][i]["enabled"]
-                                for i in range(len(off.get("/api/plugins").json()["plugins"]))), [False, False, False])
+                                for i in range(len(off.get("/api/plugins").json()["plugins"]))), [False, False])
 
     def test_a_plugin_can_be_turned_on_explicitly(self):
-        client = make_app(plugins="example")
+        client = make_app(plugins="example", plugins_dir=str(FIXTURES))
         client.post("/login", data={"password": PASSWORD}, follow_redirects=False)
         payload = client.get("/api/example/ping").json()
         self.assertEqual(payload["plugin"], "example")
@@ -75,7 +79,7 @@ class PluginLoadingTests(unittest.TestCase):
         self.assertEqual(client.get("/api/relay/log").status_code, 404)   # only what was asked for
 
     def test_the_plugin_endpoint_requires_a_login(self):
-        client = make_app(plugins="example")
+        client = make_app(plugins="example", plugins_dir=str(FIXTURES))
         self.assertEqual(client.get("/api/example/ping").status_code, 401)
         self.assertEqual(client.get("/api/plugins").status_code, 401)
 
@@ -121,6 +125,15 @@ class PluginLoadingTests(unittest.TestCase):
         self.assertFalse(rows["nameless"]["enabled"])
         self.assertIn("plugin.toml", rows["nameless"]["error"])
 
+    def test_removed_demo_leaves_no_plugin_entry_after_upgrade(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "example" / "__pycache__").mkdir(parents=True)
+            (Path(root) / "example" / "config.json").write_text("{}")
+            client = make_app(plugins_dir=root, plugins="example")
+            client.post("/login", data={"password": PASSWORD})
+            self.assertEqual(client.get("/api/plugins").json()["plugins"], [])
+            self.assertEqual(client.get("/api/example/ping").status_code, 404)
+
     def test_a_manifest_naming_another_directory_is_rejected(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -163,7 +176,7 @@ class PluginLoadingTests(unittest.TestCase):
         self.assertEqual(client.get("/api/relay/log").status_code, 200)
 
     def test_a_plugin_can_be_enabled_for_the_first_time_at_runtime(self):
-        client = make_app()
+        client = make_app(plugins_dir=str(FIXTURES))
         client.post("/login", data={"password": PASSWORD}, follow_redirects=False)
         self.assertEqual(client.get("/api/example/ping").status_code, 404)
         self.assertTrue(client.post("/api/plugins/example/enable").json()["plugin"]["enabled"])
@@ -199,7 +212,7 @@ class PluginLoadingTests(unittest.TestCase):
         return make_app()
 
     def test_a_plugin_can_register_an_mcp_tool_a_button_and_assets(self):
-        client = make_app()          # example is off by default: nothing of it may leak
+        client = make_app(plugins_dir=str(FIXTURES))
         client.post("/login", data={"password": PASSWORD}, follow_redirects=False)
         tools = lambda: [row["name"] for row in                                     # noqa: E731
                          client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
@@ -224,7 +237,7 @@ class PluginLoadingTests(unittest.TestCase):
         self.assertEqual(client.get("/plugin-assets/example/index.html").status_code, 404)
 
     def test_plugin_assets_cannot_escape_their_folder(self):
-        client = make_app(plugins="example")
+        client = make_app(plugins="example", plugins_dir=str(FIXTURES))
         client.post("/login", data={"password": PASSWORD}, follow_redirects=False)
         self.assertEqual(client.get("/plugin-assets/example/../plugin.py").status_code, 404)
         self.assertEqual(client.get("/plugin-assets/nope/index.html").status_code, 404)
@@ -270,11 +283,10 @@ class PluginLoadingTests(unittest.TestCase):
         self.assertNotIn("greedy_tool", names)
 
     def test_declared_permissions_are_reported(self):
-        client = make_app()
+        client = make_app(plugins_dir=str(FIXTURES))
         client.post("/login", data={"password": PASSWORD}, follow_redirects=False)
         rows = {row["name"]: row for row in client.get("/api/plugins").json()["plugins"]}
         self.assertEqual(sorted(rows["example"]["permissions"]), ["assets", "mcp", "ui"])
-        self.assertEqual(rows["relay"]["permissions"], [])
 
     def test_assets_need_the_assets_permission(self):
         folder = tempfile.TemporaryDirectory()

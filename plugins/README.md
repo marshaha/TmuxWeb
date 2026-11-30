@@ -9,7 +9,7 @@ plugins/
   relay/          # 跨服务器 agent 通信（默认启用，第一方）
     plugin.toml
     plugin.py
-  example/        # 模板 / 复制起点（默认不启用）
+  agent/          # WebSocket Transport 节点连接（默认启用，第一方）
 ```
 
 ## 写一个插件
@@ -18,6 +18,7 @@ plugins/
 
    ```toml
    name = "my-thing"          # 必须和目录名一致
+   display_name = "My Plugin"   # 可选，设置中显示的名字
    version = "1.0.0"
    api = 1                     # 编写时对应的插件 API 版本
    entry = "plugin.py"
@@ -88,7 +89,7 @@ plugins/
 
 | 调用 | 效果 |
 |---|---|
-| `ctx.add_sidebar_button("示例", "/plugin-assets/example/index.html", icon="plug")` | 控制台/主页/多窗口侧栏多一个图标按钮（开关插件即时增删） |
+| `ctx.add_sidebar_button("示例", "/plugin-assets/my-thing/index.html", icon="plug")` | 控制台/主页/多窗口侧栏多一个图标按钮（开关插件即时增删） |
 | `ctx.add_mcp_tool("名字", "说明", {"type":"object",...}, handler)` | 出现在 `/mcp` 的 `tools/list`，可被 agent 调用；`handler(dict)` 可以返回 dict 或 awaitable |
 | `ctx.static_url` | 本插件 `static/` 的地址（`/plugin-assets/<名字>`，需登录；拒绝 `..` 越界） |
 

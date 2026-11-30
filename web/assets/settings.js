@@ -20,7 +20,9 @@
     box-shadow:0 24px 80px #0003;font:14px/1.5 system-ui,-apple-system,"Segoe UI","PingFang SC",sans-serif}
   .ts-dialog::backdrop{background:rgba(32,31,28,.28)}
   .ts-form{padding:0 0 4px}
-  .ts-form h2{margin:0;padding:18px 20px 8px;font:500 18px/1.3 Georgia,serif}
+  .ts-heading{display:flex;align-items:baseline;justify-content:space-between;gap:6px 12px;flex-wrap:wrap;padding:18px 20px 8px}
+  .ts-heading small{color:var(--muted,#73716b);font-size:12px;overflow-wrap:anywhere}
+  .ts-form h2{margin:0;font:500 18px/1.3 Georgia,serif}
   .ts-block{padding:0 20px}
   .ts-row{display:flex;width:100%;align-items:center;justify-content:space-between;padding:10px 0 8px;
     border:0;border-bottom:1px solid var(--line,#dddcd5);background:none;color:inherit;font:600 13px/1.4 inherit;cursor:pointer}
@@ -127,7 +129,7 @@
 
   const MARKUP = `
   <form class="ts-form" id="ts-form">
-    <h2>设置</h2>
+    <div class="ts-heading"><h2>设置</h2><small id="ts-version"></small></div>
 
     <section class="ts-block">
       <a class="ts-row ts-link" href="/hosts?from=settings"><span>服务器管理</span><span class="ts-go" aria-hidden="true"></span></a>
@@ -868,13 +870,13 @@
     box.innerHTML = list.map(row => `
       <div class="ts-plugin${row.enabled ? '' : ' off'}" data-plugin="${esc(row.name)}">
         <div class="ts-plugin-main">
-          <span class="ts-plugin-name">${esc(row.name)}</span><span class="ts-plugin-ver">${esc(row.version)}</span>
+          <span class="ts-plugin-name">${esc(row.display_name || row.name)}</span><span class="ts-plugin-ver">${esc(row.version)}</span>
           ${row.description ? `<p class="ts-hint">${esc(row.description)}</p>` : ''}
           ${row.error ? `<p class="ts-state bad">${esc(row.error)}</p>` : ''}
         </div>
         <button class="ts-switch" type="button" role="switch" data-toggle="${esc(row.name)}"
           aria-checked="${row.enabled ? 'true' : 'false'}"
-          title="${row.enabled ? '停用' : '启用'}" aria-label="${row.enabled ? '停用' : '启用'} ${esc(row.name)}"
+          title="${row.enabled ? '停用' : '启用'}" aria-label="${row.enabled ? '停用' : '启用'} ${esc(row.display_name || row.name)}"
           ${row.error && !row.loaded ? 'disabled' : ''}></button>
       </div>`).join('');
   }
@@ -1152,6 +1154,7 @@
     dialog.focus({ preventScroll: true });
     try {
       const info = await api('/api/settings');
+      $('ts-version').textContent = info.release ? 'TmuxWeb v' + info.release : '';
       $('ts-pw-source').textContent = info.password_source === 'file'
         ? '已自定义（哈希保存在 passwords.json，可用这里再次修改）'
         : '环境变量 TMUX_WEB_PASSWORD（改一次后即保存到 passwords.json）';

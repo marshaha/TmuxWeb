@@ -167,6 +167,7 @@ class PluginSpec:
     default_enabled: bool = False
     permissions: tuple[str, ...] = ()
     error: str = ""
+    display_name: str = ""
 
     @property
     def path(self) -> Path:
@@ -190,6 +191,7 @@ def read_manifest(directory: Path) -> PluginSpec:
     spec.api = int(data.get("api") or API_VERSION)
     spec.entry = str(data.get("entry") or "plugin.py")
     spec.description = str(data.get("description") or "")
+    spec.display_name = str(data.get("display_name") or spec.name)
     spec.default_enabled = bool(data.get("default_enabled", False))
     declared = data.get("permissions") or []
     spec.permissions = tuple(str(item) for item in declared) if isinstance(declared, list) else ()
@@ -303,6 +305,9 @@ class PluginManager:
             return found
         for child in sorted(self.directory.iterdir()):
             if not child.is_dir() or child.name.startswith((".", "_")):
+                continue
+            # Older installs can retain the demo directory with bytecode or settings only.
+            if child.name == "example" and not (child / "plugin.toml").exists() and not (child / "plugin.py").exists():
                 continue
             found.append(read_manifest(child))
         self.specs = found
@@ -505,6 +510,7 @@ class PluginManager:
         spec = next(item for item in self.specs if item.name == name)
         return {
             "name": spec.name,
+            "display_name": spec.display_name or spec.name,
             "version": spec.version,
             "description": spec.description,
             "api": spec.api,

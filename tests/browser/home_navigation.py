@@ -19,7 +19,7 @@ def main():
             base = "http://tmuxweb.test"
             def route(req):
                 url = urlsplit(req.request.url)
-                if url.path in ("/","/home","/api/settings") or url.path.startswith("/assets/"):
+                if url.path in ("/","/home","/api/settings","/api/plugins") or url.path.startswith("/assets/"):
                     response = client.get(url.path,params=url.query)
                     return req.fulfill(status=response.status_code,body=response.content,
                                        content_type=response.headers.get("content-type","text/plain"))
@@ -41,6 +41,16 @@ def main():
             settings = sidebar.get_by_role("button",name="设置",exact=True)
             settings.click()
             expect(page.locator("#ts-dialog")).to_be_visible()
+            version=page.locator("#ts-version")
+            expect(version).to_have_text("TmuxWeb v"+client.get("/api/version").json()["release"])
+            expect(page.get_by_role("dialog",name="设置",exact=True)).to_be_visible()
+            assert version.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth")
+            page.locator('[aria-controls="ts-plugin-panel"]').click()
+            plugin=page.locator('#ts-plugins [data-plugin="agent"]')
+            expect(plugin.locator(".ts-plugin-name")).to_have_text("WebSocket Transport")
+            expect(plugin.get_by_role("switch")).to_have_accessible_name("停用 WebSocket Transport")
+            expect(page.locator('#ts-plugins [data-plugin="example"]')).to_have_count(0)
+            assert plugin.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth")
             expect(page).to_have_url(base+"/home")
             page.locator("#ts-close").click()
             expect(page.locator("#ts-dialog")).not_to_be_visible()

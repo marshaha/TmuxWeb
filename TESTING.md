@@ -93,7 +93,7 @@
 - 侧栏小按钮：任何页面（主页/控制台/多窗口）侧边栏左下角「设置」的齿轮必须是 12×12，不能出现巨大图标或灰色残块。
 - 窄窗口里的「复制」：把某一列拖到最窄（170px），窗口里对话消息下的「复制」胶囊里文字完整、不溢出边框。
 - 插件权限：manifest 不写 `permissions = ["mcp"]` 的插件调用 `ctx.add_mcp_tool` 必须加载失败并在 `/api/plugins` 报错；没写 `assets` 的插件 `/plugin-assets/<它>/...` 返回 403。
-- 插件扩展点：启用 example 后 `/api/plugins` 的 `buttons` 里出现条目、侧栏出现插头图标、`/mcp` 的 `tools/list` 里有 `example_status`、`/plugin-assets/example/index.html` 返回 200；关掉后三者一起消失；`/plugin-assets/example/../plugin.py` 必须 404。
+- 插件扩展点：在隔离测试中将插件目录指向 `tests/fixtures/plugins`。启用 example 后 `/api/plugins` 的 `buttons` 里出现条目、侧栏出现插头图标、`/mcp` 的 `tools/list` 里有 `example_status`、`/plugin-assets/example/index.html` 返回 200；关掉后三者一起消失；`/plugin-assets/example/../plugin.py` 必须 404。
 - 主题跟账号走：在 A 浏览器选 Claude Code → 清空 B 浏览器的 cookie/localStorage 登录 → 应直接是深色、不再闪米白；`/api/prefs` 未登录 401、未知键 400、空值 400。
 - 任何测试里 `create_app(...)` 都要带 `home_db=":memory:"`：不带就会读部署的 `home.db`，线上收藏的 pane 会插进断言里当第 0 条（`test_home_offline` 就是这样红的）。
 - 客户端打包壳：`python -m unittest tests.test_client_packaging`（CI 工作流里 `if:` 不得出现 secrets、macOS 两个 entitlements 必须有 `network.client`、web 清单与首页 meta 是产品名和品牌色）。
@@ -109,7 +109,7 @@
 - 主题：设置 → 主题 展开后 6 个色板，点 ChatGPT/Claude/GitHub/Claude Code/夜间 每个页面立刻换色并记住；深色主题下不应出现扎眼的白色块（控制台的输入框、主页的搜索框/状态标签、多窗口的选中项都要跟着变暗）。
 - 插件那一行默认**收起**，右侧显示「1 / 2 已启用」，点开才列出插件。
 - 插件管理界面：设置面板里「插件」一节列出所有插件（名称/版本/描述/错误），开关可点；关掉 relay 后 `/api/relay/log` 立刻 404 而控制台照常；再打开恢复 200；刷新页面/重启服务后选择保持。
-- 插件：`GET /api/plugins` 需要登录；默认只有 `relay` 启用、`example` 停用；`TMUX_WEB_PLUGINS=none` 时 `/api/relay/log` 应 404 且服务照常启动；`TMUX_WEB_PLUGINS=example` 时 `/api/example/ping` 可用；放一个 `raise` 的插件进去，服务必须仍能启动、`error` 字段里能看到原因。
+- 插件：`GET /api/plugins` 需要登录；默认启用 `relay` 和 `agent`（设置中显示 WebSocket Transport），列表中没有 `example`；`TMUX_WEB_PLUGINS=none` 时 `/api/relay/log` 应 404 且服务照常启动；默认安装中 `/api/example/ping` 返回 404；放一个 `raise` 的插件进去，服务必须仍能启动、`error` 字段里能看到原因。
 - 侧边栏顶部：标题在上一行、图标在下面一行；桌面上把侧栏拖窄（≤240px），图标应**换到第二行**（左对齐、间距一致），7/6 个图标全部可见且**没有横向滚动**；手机（触屏）上图标 40px、一行、可横滑，右边缘能看到「底色渐隐」提示。
 - 暂停：终端视图点 ⏸ 后画面必须**保持原样**（不黑屏、不闪白），DOM/文字在几秒内不再变化；状态点亮灰、文字"已暂停实时刷新（点 ▶ 继续）"；点 ▶ 后恢复实时（终端重绘、聊天继续轮询），**恢复过程不能出现黑屏空档**（可用每 80ms 采样 `.xterm-rows` 文字长度，长度不应跌到接近 0）。聊天模式暂停时消息也不能消失。
 - 发送状态（输入框下方那一行）：发送中/重发中为灰色，**发送失败必须是红色**（不是绿色），成功后显示绿色「已发送 ✓」并在约 1.4 秒后自动清空；点「重发」成功后这一行也必须跟着变成「已发送 ✓」，不能残留上一次的「发送失败」。

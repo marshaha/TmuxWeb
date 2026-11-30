@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.30.5
+
+- Show the running server’s TmuxWeb release number in Settings. List the node connector as WebSocket Transport and remove the bundled demo plugin.
+
 ## 0.30.4
 
 - Confirm Kimi cache-expiry choices directly in Chat after rechecking the live menu. Show MCP relay questions and matching replies with route and receipt cards.
