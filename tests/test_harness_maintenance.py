@@ -3,6 +3,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import threading
 import tempfile
 import time
 import unittest
@@ -71,6 +72,64 @@ class HostMaintenanceTests(unittest.TestCase):
             headers = {"Authorization":"Bearer "+token["token"]}
             self.assertEqual(client.post("/api/fed/harnesses",json=payload,headers=headers).status_code,403)
             self.assertEqual(client.post("/api/fed/panes/%2599/restart-resume",headers=headers).status_code,403)
+
+    def test_batch_refuses_overlap_and_continues_after_a_missing_pane(self):
+        client, _, grants = make_client()
+        entered, release = threading.Event(), threading.Event()
+        def resume(*args, **kwargs):
+            entered.set()
+            if not release.wait(6):
+                raise AssertionError("batch stalled")
+            return {"status":"resumed"}
+        path = "/api/hosts/localhost/harnesses"
+        targets = {"panes":[{"pane":pid,"provider":"codex"} for pid in ("%4","%4","%999")]}
+        with client, patch.object(pane_restart, "restart_and_resume", side_effect=resume) as restart, \
+                patch.object(maintenance, "perform", return_value={"items":[]}):
+            self.assertEqual(client.post(path+"/restart-batch",json=targets).status_code, 401)
+            client.post("/login",data={"password":"unit-test-admin-password"})
+            bad = {"panes":[{"pane":"other~%4","provider":"codex"}]}
+            self.assertEqual(client.post(path+"/restart-batch",json=bad).status_code,422)
+            self.assertEqual(client.post(path+"/restart-batch",json=targets).json()["total"],2)
+            self.assertTrue(entered.wait(4))
+            try:
+                self.assertEqual(client.post(path+"/restart-batch",json=targets).status_code,409)
+                self.assertEqual(client.post(path,json={"name":"codex","version":"1.0.0"}).status_code,409)
+            finally:
+                release.set()
+            for _ in range(80):
+                batch = client.get(path).json()["batch"]
+                if not batch["running"]:
+                    break
+                time.sleep(.025)
+            self.assertEqual([r["status"] for r in batch["results"]],["resumed","skipped"])
+            self.assertEqual(batch["done"],2)
+            restart.assert_called_once()
+            view = grants.issue("viewer",["view"],"all",600)
+            headers = {"Authorization":"Bearer "+view["token"]}
+            self.assertEqual(client.get("/api/fed/harnesses",headers=headers).json()["batch"],{})
+            self.assertEqual(client.post("/api/fed/harnesses/restart-batch",json=targets,headers=headers).status_code,403)
+
+    def test_progress_is_visible_before_the_updater_exits_and_is_scoped_to_its_job(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,HOME=tmp):
+            maintenance.progress_file().parent.mkdir(parents=True)
+            done = Path(tmp)/"finish"
+            command = ["sh","-c",'echo "Downloading 40%"; while [ ! -f "$HOME/finish" ]; do sleep .05; done; echo verified']
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(1) as pool:
+                task = pool.submit(maintenance.run_upgrade,command,"example")
+                try:
+                    for _ in range(100):
+                        item = maintenance.read_progress("example")
+                        if "40%" in item.get("output",""):
+                            break
+                        time.sleep(.02)
+                    self.assertEqual(item["phase"],"install")
+                    self.assertIn("40%",item["output"])
+                    self.assertEqual(maintenance.read_progress("previous"),{})
+                    self.assertFalse(task.done())
+                finally:
+                    done.touch()
+                self.assertIn("verified",task.result(timeout=5))
 
     @unittest.skipUnless(shutil.which("tmux"), "requires tmux")
     def test_guarded_respawn_preserves_directory_pane_and_session(self):

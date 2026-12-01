@@ -18,16 +18,29 @@ def main():
                                     service_workers="block")
             base = "http://tmuxweb.test"
             writes = []
+            job = {}
+            batch = {}
+            inventory = [{"name":"codex","installed":True,"version":"1.2.3","upgrade":True},
+                         {"name":"hermes","installed":True,"version":"2.0.0","upgrade":False}]
             def route(req):
                 url = urlsplit(req.request.url)
                 if url.path == "/api/hosts":
                     return req.fulfill(json={"hosts":[{"id":"test-node","name":"Test node",
-                        "panes":[{"id":"test-node~%99","provider":"codex","session":"test","title":"A"*100}]}]})
+                        "panes":[{"id":"test-node~%99","provider":"codex","session":"test","title":"A"*100},
+                                 {"id":"test-node~%100","provider":"codex","session":"other"},
+                                 {"id":"test-node~%101","provider":"hermes","session":"hermes"}]}]})
                 if url.path == "/api/hosts/test-node/harnesses":
                     if req.request.method == "POST":
                         writes.append(req.request.post_data_json)
-                        return req.fulfill(json={"running":True})
-                    return req.fulfill(json={"items":[{"name":"codex","installed":True,"version":"1.2.3","upgrade":True}]})
+                        job.update(running=True,name="codex",phase="install",output="Downloading 27%")
+                        return req.fulfill(json=job)
+                    return req.fulfill(json={"items":inventory,"job":job,"batch":batch})
+                if url.path.endswith("/restart-batch"):
+                    targets = req.request.post_data_json["panes"]
+                    writes.append([t["pane"] for t in targets])
+                    batch.update(total=len(targets),done=len(targets),results=[
+                        {"pane":t["pane"],"status":"skipped","detail":"忙碌"} for t in targets])
+                    return req.fulfill(json=batch)
                 if url.path.endswith("/restart-resume"):
                     writes.append(url.path)
                     return req.fulfill(json={"session_id":"original-session"})
@@ -55,15 +68,43 @@ def main():
             page.once("dialog",lambda dialog:dialog.dismiss())
             button.click()
             assert not writes
+            picker = panel.get_by_label("codex 对话")
+            picker.select_option("test-node~%100")
+            picker.evaluate("e=>window.originalPicker=e")
             page.once("dialog",lambda dialog:dialog.accept())
             button.click()
-            restart = panel.get_by_role("button",name="重启续聊")
+            expect(panel.locator("#harness-log")).to_have_text("Downloading 27%")
+            refresh = panel.get_by_role("button",name="刷新版本")
+            refresh.focus()
+            job["output"] = "Downloading 73%"
+            expect(panel.locator("#harness-log")).to_have_text("Downloading 73%",timeout=10000)
+            expect(refresh).to_be_focused()
+            assert picker.evaluate("e=>e===window.originalPicker && e.value==='test-node~%100'")
+            job.update(running=False,phase="verify",previous="1.2.3",current="1.2.4")
+            panel.get_by_role("button",name="刷新版本").click()
+            expect(picker).to_be_enabled()
+            picker.select_option("test-node~%99")
+            restart = panel.locator('.harness-row:has(select[aria-label="codex 对话"])').get_by_role("button",name="重启续聊",exact=True)
             expect(restart).to_be_enabled()
             page.once("dialog",lambda dialog:dialog.accept())
             restart.click()
             expect(page.locator("#harness-status")).to_contain_text("original-session")
             expect(panel.get_by_role("link",name="打开原对话")).to_have_attribute("href","/?pane=test-node~%2599")
             assert writes == [{"name":"codex","version":"1.2.3"}, "/api/panes/test-node~%2599/restart-resume"]
+            picker.select_option("*")
+            page.once("dialog",lambda dialog:dialog.accept())
+            restart.click()
+            expect(panel.locator("#harness-batch")).to_contain_text("已处理 2/2")
+            expect(panel.locator("#harness-progress")).to_have_attribute("value","2")
+            everyone = panel.get_by_role("button",name="全部重启续聊",exact=False)
+            page.once("dialog",lambda dialog:dialog.dismiss())
+            everyone.click()
+            assert len(writes)==3
+            page.once("dialog",lambda dialog:dialog.accept())
+            everyone.click()
+            expect(panel.locator("#harness-batch")).to_contain_text("已处理 3/3")
+            expect(panel.locator("#harness-results")).to_contain_text("忙碌")
+            assert writes[-2:]==[["%99","%100"],["%99","%100","%101"]]
             for control in panel.locator("summary,select,button").all():
                 assert control.evaluate("e=>e.getBoundingClientRect().right<=innerWidth && (e.tagName==='SELECT'||e.scrollWidth<=e.clientWidth+1)")
             panel.locator("summary").click()

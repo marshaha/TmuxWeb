@@ -5,6 +5,9 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
+import tempfile
 import shutil
 import sqlite3
 import time
@@ -113,7 +116,78 @@ def hermes_finished(session):
         return False
 
 
-def perform(name="", expected=""):
+def progress_file():
+    return Path.home()/".local/state/tmuxweb/harness/progress.json"
+
+
+def read_progress(ticket):
+    try:
+        item = json.loads(progress_file().read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+    return item if item.get("ticket") == ticket else {}
+
+
+def run_upgrade(command, ticket):
+    """Keep a small output tail on the owning host, including SSH/WS hosts."""
+    path = progress_file()
+    tail = b""
+    def publish(phase):
+        text = tail.decode(errors="replace")
+        text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text).replace("\r", "\n")
+        lines = [line[:512] for line in text.splitlines() if line.strip()]
+        item = {"ticket":ticket, "phase":phase, "output":"\n".join(lines[-12:])[-3072:]}
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
+            json.dump(item, f)
+        os.replace(f.name, path)
+        return item["output"]
+
+    publish("install")
+    env = dict(os.environ, CI="1", NO_COLOR="1", GIT_TERMINAL_PROMPT="0")
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, cwd=Path.home(), env=env, start_new_session=True) as proc:
+        deadline = time.monotonic()+180
+        last_write = 0
+        dirty = False
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline-time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, 180)
+                    if not selector.select(min(1, remaining) if dirty else remaining):
+                        if dirty:
+                            publish("install")
+                            dirty = False
+                            last_write = time.monotonic()
+                        continue
+                    chunk = os.read(proc.stdout.fileno(), 8192)
+                    if not chunk:
+                        break
+                    tail = (tail + chunk)[-8192:]
+                    dirty = True
+                    if time.monotonic()-last_write >= 1:
+                        publish("install")
+                        dirty = False
+                        last_write = time.monotonic()
+            code = proc.wait(timeout=max(.01, deadline-time.monotonic()))
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            publish("failed")
+            raise
+    final = publish("failed" if code else "verify")
+    if code:
+        raise ValueError(f"升级命令退出码 {code}：" + final[-240:])
+    return final
+
+
+def perform(name="", expected="", ticket=""):
+    if name == "read-progress":
+        return read_progress(expected)
     if not name:
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             return {"items": list(pool.map(inspect, NAMES))}
@@ -132,13 +206,11 @@ def perform(name="", expected=""):
         cmd = updater(name, path)
         if not cmd:
             raise ValueError("无法确认此安装的升级方式")
-        result = output(cmd, 180)
-        if result.returncode:
-            raise ValueError(f"升级命令退出码 {result.returncode}：" + result.stdout.strip()[-240:])
+        tail = run_upgrade(cmd, ticket)
         current = inspect(name)
         if not current.get("version"):
             raise ValueError("升级命令已结束，但无法验证安装版本")
-        return {"previous": expected, "current": current["version"]}
+        return {"previous": expected, "current": current["version"], **({"output": tail} if ticket else {})}
 
 
 if __name__ == "__main__":

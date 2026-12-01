@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.37.0
+
+- Restart and resume the selected host’s conversations in one batch, or choose all conversations for one CLI. Home keeps the controls in place while reporting upgrade output and individual restart outcomes.
+
 ## 0.36.0
 
 - Inspect and upgrade installed harness CLIs by host from Home. Restart an idle CLI pane in place and verify the resumed conversation, including on administratively authorized federated nodes.

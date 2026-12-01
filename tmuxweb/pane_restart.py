@@ -32,6 +32,10 @@ class RestartResumeError(RuntimeError):
     """A 409-class refusal: unsafe to respawn, or the resume did not verify."""
 
 
+class ResumeUnverified(RestartResumeError):
+    """The pane was restarted but the resumed conversation could not be verified."""
+
+
 def _valid_session_id(session_id) -> bool:
     return isinstance(session_id, str) and SESSION_ID_RE.match(session_id) is not None
 
@@ -123,7 +127,7 @@ def default_idle_check(transport, pane_id, pane, provider, data):
     return state or "unknown"
 
 
-def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None,
+def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None, expected_pid="",
                        verify_timeout=VERIFY_TIMEOUT_SECONDS,
                        verify_poll=VERIFY_POLL_SECONDS, sleep=time.sleep):
     """The full flow. Raises RestartResumeError on any refusal or failed
@@ -137,6 +141,8 @@ def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None,
     old_pid = str((info or {}).get("pane_pid") or "")
     hint = str((info or {}).get("session_id") or "")
     argv = list((info or {}).get("argv") or [])
+    if expected_pid and old_pid != expected_pid:
+        raise RestartResumeError("窗格进程已变化")
     if not old_pid:
         raise RestartResumeError(
             "could not read the pane process; refusing to respawn blind")
@@ -199,7 +205,7 @@ def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None,
     ok, detail = verify_resumed(_info, _session, session_id, old_pid,
                                 timeout=verify_timeout, poll=verify_poll, sleep=sleep)
     if not ok:
-        raise RestartResumeError(
+        raise ResumeUnverified(
             "restarted, but the resume did not verify: %s" % detail)
     return {"status": "resumed", "pane": pane_id, "provider": provider,
             "session_id": session_id, "command": command, "verified": True,

@@ -1385,6 +1385,16 @@ def retry_or_fail(manager: BackgroundResend | None, pane_id: str, text: str) -> 
     return "retrying", True
 
 
+class BatchPane(BaseModel):
+    pane: str = Field(pattern=r"^%[0-9]+$", max_length=24)
+    provider: str = Field(max_length=24)
+    pid: str = Field(default="", pattern=r"^[0-9]*$", max_length=24)
+
+
+class HarnessBatch(BaseModel):
+    panes: list[BatchPane] = Field(min_length=1, max_length=1024)
+
+
 class HarnessUpgrade(BaseModel):
     name: str = Field(max_length=32)
     version: str = Field(max_length=80)
@@ -5977,6 +5987,9 @@ def create_app(
     harness_cache = {}
     harness_probes = {}
     harness_jobs = {}
+    harness_batches = {}
+    harness_log_reads = {}
+    restart_slots = asyncio.Semaphore(3)
     harness_slots = asyncio.Semaphore(4)
 
     async def harness_worker(transport, *args):
@@ -5985,7 +5998,7 @@ def create_app(
         command = shlex.join(["python3", "-I", "-", *args])
         source = Path(harness_maintenance.__file__).read_bytes()
         reply = await asyncio.to_thread(transport.run, command, input_bytes=source,
-                                        resolve_tmux=False, timeout=200 if args else 35)
+                                        resolve_tmux=False, timeout=6 if args[:1] == ("read-progress",) else 200 if args else 35)
         if reply.returncode:
             raise RuntimeError("远端版本管理需要 Python 3")
         result = json.loads(reply.stdout)
@@ -5997,6 +6010,17 @@ def create_app(
         transport, key = host_transport(host)
         if isinstance(transport, federation.FedTransport):
             return await asyncio.to_thread(transport.client.harness_versions, refresh)
+        job = harness_jobs.get(key, {})
+        if job.get("running") and job.get("phase") != "queued":
+            last = harness_log_reads.get(key, 0)
+            if time.monotonic()-last >= 3:
+                harness_log_reads[key] = time.monotonic()
+                try:
+                    snapshot = await harness_worker(transport, "read-progress", job["ticket"])
+                    if job["running"] and snapshot.get("ticket") == job["ticket"]:
+                        job.update(output=snapshot["output"], phase=snapshot["phase"])
+                except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
+                    pass  # A missed log sample must not change the upgrade result.
         previous = harness_cache.get(key)
         async def probe():
             try:
@@ -6013,7 +6037,7 @@ def create_app(
             if key not in harness_probes:
                 harness_probes[key] = asyncio.create_task(probe())
             result = await asyncio.shield(harness_probes[key])
-        return dict(result, job=harness_jobs.get(key, {}))
+        return dict(result, job=dict(harness_jobs.get(key, {})), batch=harness_batches.get(key, {}))
 
     async def harness_upgrade(host, payload):
         if payload.name not in harness_maintenance.NAMES or not harness_maintenance.VERSION.fullmatch(payload.version):
@@ -6021,16 +6045,25 @@ def create_app(
         transport, key = host_transport(host)
         if isinstance(transport, federation.FedTransport):
             return await asyncio.to_thread(transport.client.harness_upgrade, payload.model_dump())
-        if harness_jobs.get(key, {}).get("running"):
-            raise HTTPException(409, "主机上已有升级任务")
-        job = {"name": payload.name, "running": True}
+        if (harness_jobs.get(key, {}).get("running") or harness_batches.get(key, {}).get("running")
+                or any(split_pane_ref(ref)[0] == key for ref in restarting_panes)):
+            raise HTTPException(409, "主机上已有维护任务")
+        job = {"name": payload.name, "running": True, "ticket": secrets.token_hex(12),
+               "started": time.time(), "phase": "queued"}
         harness_jobs[key] = job
         async def upgrade():
             try:
                 async with harness_slots:
-                    job.update(await harness_worker(transport, payload.name, payload.version))
+                    job["phase"] = "check"
+                    job.update(await harness_worker(transport, payload.name, payload.version, job["ticket"]))
             except Exception as exc:
                 job["error"] = str(exc)[:350]
+                try:
+                    snapshot = await harness_worker(transport, "read-progress", job["ticket"])
+                    if snapshot.get("ticket") == job["ticket"]:
+                        job["output"] = snapshot.get("output", "")
+                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+                    pass  # Preserve the original upgrade failure.
             finally:
                 job["running"] = False
                 harness_cache.pop(key, None)
@@ -6051,7 +6084,7 @@ def create_app(
         grants = full_fed_grant(request, "view")
         result = await harness_versions("localhost", refresh)
         admin = "admin" in grants["scopes"] and fed_policy.allows("admin")
-        return dict(result, can_manage=admin, job=result["job"] if admin else {})
+        return dict(result, can_manage=admin, job=result["job"] if admin else {}, batch=result["batch"] if admin else {})
 
     @app.post("/api/fed/harnesses")
     async def fed_harness_upgrade(request: Request, payload: HarnessUpgrade):
@@ -6077,6 +6110,58 @@ def create_app(
             raise HTTPException(403, "子节点未授予全主机管理权限") from exc
         except federation.FederationError as exc:
             raise HTTPException(503, str(exc)[:200]) from exc
+
+    async def start_restart_batch(host, payload):
+        transport, key = host_transport(host)
+        targets = {item.pane:item for item in payload.panes}
+        if any(item.provider not in pane_restart.SUPPORTED_PROVIDERS for item in targets.values()):
+            raise HTTPException(422, "此工具不支持重启续聊")
+        if isinstance(transport, federation.FedTransport):
+            try:
+                return await asyncio.to_thread(transport.client.harness_restart_batch, payload.model_dump())
+            except federation.FederationAccessError as exc:
+                raise HTTPException(403, "子节点未授予全主机管理权限") from exc
+            except federation.FederationConflict as exc:
+                raise HTTPException(409, "子节点已有维护任务") from exc
+            except federation.FederationError as exc:
+                raise HTTPException(503, str(exc)[:200]) from exc
+        if (harness_jobs.get(key, {}).get("running") or harness_batches.get(key, {}).get("running")
+                or any(split_pane_ref(ref)[0] == key for ref in restarting_panes)):
+            raise HTTPException(409, "主机上已有维护任务")
+        batch = {"running":True, "total":len(targets), "done":0, "results":[], "active":""}
+        harness_batches[key] = batch
+        async def run_batch():
+            try:
+                for item in targets.values():
+                    ref = item.pane if key == "localhost" else f"{key}~{item.pane}"
+                    batch["active"] = item.pane
+                    try:
+                        async with restart_slots:
+                            await restart_one(ref, expected=item)
+                        result = {"status":"resumed"}
+                    except HTTPException as exc:
+                        status = "skipped" if exc.status_code in (404, 409, 422) else "failed"
+                        result = {"status":status, "detail":str(exc.detail)[:240]}
+                    except Exception as exc:
+                        LOGGER.exception("Batch restart failed for %s", ref)
+                        result = {"status":"failed", "detail":str(exc)[:240]}
+                    batch["results"].append(dict(result, pane=item.pane))
+                    batch["done"] += 1
+            finally:
+                batch.update(running=False, active="")
+                harness_tasks.discard(asyncio.current_task())
+        harness_tasks.add(asyncio.create_task(run_batch()))
+        return batch
+
+    @app.post("/api/hosts/{host}/harnesses/restart-batch")
+    async def host_restart_batch(request: Request, host: str, payload: HarnessBatch):
+        require_auth(request)
+        return await start_restart_batch(host, payload)
+
+    @app.post("/api/fed/harnesses/restart-batch")
+    async def fed_restart_batch(request: Request, payload: HarnessBatch):
+        full_fed_grant(request, "admin")
+        return await start_restart_batch("localhost", payload)
 
     AGENT_CACHE: dict[str, tuple[float, list]] = {}
     AGENT_CACHE_TTL = 300.0
@@ -7697,18 +7782,27 @@ def create_app(
         actual = fed_pane_or_403(require_fed(request, "admin"), pane_id)
         return await restart_one(actual)
 
-    async def restart_one(pane_id):
+    async def restart_one(pane_id, expected=None):
+        try:
+            key = split_pane_ref(pane_id)[0]
+        except ValueError as exc:
+            raise HTTPException(404, "无效的窗格") from exc
+        if harness_jobs.get(key, {}).get("running") or (expected is None and harness_batches.get(key, {}).get("running")):
+            raise HTTPException(409, "主机上已有维护任务")
         if pane_id in restarting_panes:
             raise HTTPException(409, "正在重启这个窗格")
         restarting_panes.add(pane_id)
         try:
-            return await do_restart(pane_id)
+            return await do_restart(pane_id, expected)
         finally:
             restarting_panes.discard(pane_id)
 
-    async def do_restart(pane_id):
+    async def do_restart(pane_id, expected):
         pane = await asyncio.to_thread(pane_or_404, pane_id)
         provider = pane_provider(pane)
+        if expected and (expected.provider != provider or
+                         (expected.pid and str(pane.get("pane_pid") or "") != expected.pid)):
+            raise HTTPException(409, "窗格进程已变化")
         if provider not in pane_restart.SUPPORTED_PROVIDERS:
             raise HTTPException(
                 status_code=422,
@@ -7729,7 +7823,10 @@ def create_app(
                 detail="this pane cannot be restarted from here")
         try:
             result = await asyncio.to_thread(
-                pane_restart.restart_and_resume, transport, actual, pane, provider)
+                pane_restart.restart_and_resume, transport, actual, pane, provider,
+                **({"expected_pid":expected.pid} if expected and expected.pid else {}))
+        except pane_restart.ResumeUnverified as exc:
+            raise HTTPException(502, str(exc)) from exc
         except pane_restart.RestartResumeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:

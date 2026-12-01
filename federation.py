@@ -718,6 +718,9 @@ class FedClient:
     def harness_versions(self, refresh=False):
         return self._get("/api/fed/harnesses?refresh=" + str(int(refresh)), timeout=45)
 
+    def harness_restart_batch(self, payload):
+        return self._post_once("/api/fed/harnesses/restart-batch", json.dumps(payload).encode(), 20)
+
     def harness_upgrade(self, payload):
         return self._post_once("/api/fed/harnesses", json.dumps(payload).encode(), 20)
 
