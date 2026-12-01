@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.35.1
+
+- Report a foreground shell at its prompt as idle even if a finished command left progress hints in the scrollback.
+
 ## 0.35.0
 
 - Render matched structured relay replies as readable fields with the original JSON available. Return complete object and array answers over the relay while preserving legacy text replies.

@@ -2511,6 +2511,15 @@ class TmuxWebTests(unittest.TestCase):
             # The minted cookie authenticates without the token header.
             self.assertEqual(client.get("/api/panes").status_code, 200)
 
+    def test_returned_shell_prompt_clears_historical_busy_hint_in_project_status(self):
+        self.login()
+        self.tmux.panes[0].update(command="zsh", session="shell", target="shell:0.0",
+                                  title="shell", provider=None, activity=time.time())
+        self.tmux.output = "Waiting for job (Ctrl+C to cancel)\njob stopped\n$ \n"
+        self.client.get("/api/relay/peers")
+        row = next(p for p in self.client.get("/api/panes/status").json()["panes"] if p["id"] == "%4")
+        self.assertEqual((row["status"], row["status_source"]), ("idle", "screen"))
+
     def test_relay_peers_reports_status_for_every_host(self):
         self.login()
         host_key = "10.0.0.8 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDoNcEyBJB6EHylGUOrjANaF/n45q3A0l+Kg3QGMCbo2"

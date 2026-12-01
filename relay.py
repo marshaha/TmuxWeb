@@ -57,6 +57,16 @@ def strip_ansi(text: str) -> str:
     return ANSI_RE.sub("", text or "")
 
 
+def at_shell_prompt(command: str | None, text: str | None) -> bool:
+    """A foreground shell back at its prompt supersedes progress in its scrollback."""
+    if not text or (command or "").rsplit("/", 1)[-1].lstrip("-") not in {
+        "sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "csh", "tcsh"
+    }:
+        return False
+    last = strip_ansi(text).rstrip().rsplit("\n", 1)[-1].strip()
+    return bool(BARE_PROMPT_RE.fullmatch(last) or SHELL_PROMPT_RE.fullmatch(last))
+
+
 def classify(text: str) -> str:
     """Best-effort agent state from the visible tail: idle, busy or unknown.
 
@@ -139,7 +149,9 @@ def extract_reply(text: str, token: str, ignore: set[str] | None = None) -> str 
 
 def inspect(transport, pane_id: str, provider: str | None = None, lines: int = 60, pane: dict | None = None) -> dict:
     text = transport.capture(pane_id, lines, pane=pane)
-    return {"pane": pane_id, "provider": provider, "status": classify(text), "tail": strip_ansi(text)}
+    idle_shell = not provider and at_shell_prompt((pane or {}).get("command"), text)
+    return {"pane": pane_id, "provider": provider, "status": "idle" if idle_shell else classify(text),
+            "tail": strip_ansi(text)}
 
 
 def ask(transport, pane_id: str, question: str, *, source: str = "", provider: str | None = None,

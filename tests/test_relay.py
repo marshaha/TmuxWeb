@@ -39,6 +39,13 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(relay.classify("回答中\n⠋ Thinking…"), "busy")
         self.assertEqual(relay.classify("running\n(esc to interrupt)"), "busy")
 
+    def test_shell_prompt_requires_both_a_shell_and_a_final_prompt(self):
+        old = "Waiting for job (Ctrl+C to cancel)\n"
+        for prompt in ("$ ", "user@host:~/project$", "\x1b[32m❯\x1b[0m "):
+            self.assertTrue(relay.at_shell_prompt("/bin/zsh", old + prompt + "\n\n"))
+        self.assertFalse(relay.at_shell_prompt("python", old + "$ "))
+        self.assertFalse(relay.at_shell_prompt("zsh", "$ cmd\n" + old))
+
     def test_a_kimi_status_bar_is_not_a_running_turn(self):
         """`K3.1 Pro thinking: high` is a model setting, not progress."""
         screen = ("  ● 已合入并部署\n"

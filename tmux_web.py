@@ -2890,6 +2890,8 @@ def create_app(
                 surface = pane.get("turn_status")
             if surface in (agent_status.BUSY, agent_status.IDLE):
                 status, source = surface, "session"
+            elif not provider and relay.at_shell_prompt(pane.get("command"), text):
+                status, source = "idle", "screen"
             elif age is not None and age <= busy_window:
                 status, source = "busy", "activity"
             elif text is not None:
