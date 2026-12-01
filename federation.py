@@ -305,6 +305,11 @@ class FederationStore:
                 "id TEXT PRIMARY KEY, digest TEXT UNIQUE NOT NULL, caller_node TEXT NOT NULL, "
                 "caller_number INTEGER NOT NULL, target_node TEXT NOT NULL, target_number INTEGER NOT NULL, "
                 "expires_at REAL NOT NULL)")
+            # Serialize migrations across processes sharing the database.
+            self.connection.execute("BEGIN IMMEDIATE")
+            grant_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(host_relay_grants)")}
+            if "local_target" not in grant_columns:
+                self.connection.execute("ALTER TABLE host_relay_grants ADD COLUMN local_target TEXT")
             self.connection.execute("CREATE TABLE IF NOT EXISTS relay_devices("
                                     "node TEXT PRIMARY KEY, public_key TEXT NOT NULL UNIQUE)")
             self.connection.execute("CREATE TABLE IF NOT EXISTS relay_nonces("
@@ -394,13 +399,14 @@ class FederationStore:
             self.connection.execute("DELETE FROM host_relay_grants WHERE caller_node=?", (node,))
             return bool(removed)
 
-    def issue_relay(self, caller, target, ttl):
+    def issue_relay(self, caller, target, ttl, local_target=None):
         token = "twrelay_" + secrets.token_hex(32)
         grant_id, expires = node_id(), time.time() + ttl
         with self.lock, self.connection:
             inserted = self.connection.execute(
-                "INSERT INTO host_relay_grants SELECT ?,?,?,?,?,?,? FROM relay_devices WHERE node=?",
-                (grant_id, hash_secret(token), *caller, *target, expires, caller[0])).rowcount
+                "INSERT INTO host_relay_grants(id,digest,caller_node,caller_number,target_node,target_number,"
+                "expires_at,local_target) SELECT ?,?,?,?,?,?,?,? FROM relay_devices WHERE node=?",
+                (grant_id, hash_secret(token), *caller, *target, expires, local_target, caller[0])).rowcount
             if not inserted:
                 raise FederationError("bind the caller's device public key before issuing a route")
         return {"id": grant_id, "token": token, "expires_at": expires}
@@ -411,11 +417,13 @@ class FederationStore:
         with self.lock:
             row = self.connection.execute(
                 "SELECT g.id,g.caller_node,g.caller_number,g.target_node,g.target_number,"
-                "c.prefix AS caller_prefix,t.prefix AS target_prefix,d.public_key FROM host_relay_grants g "
+                "c.prefix AS caller_prefix,COALESCE(t.prefix,'') AS target_prefix,g.local_target,d.public_key "
+                "FROM host_relay_grants g "
                 "JOIN relay_devices d ON d.node=g.caller_node "
                 "JOIN fed_nodes c ON c.id=g.caller_node AND c.enabled=1 "
-                "JOIN fed_nodes t ON t.id=g.target_node AND t.enabled=1 "
-                "WHERE g.digest=? AND g.expires_at>?", (hash_secret(token), time.time())).fetchone()
+                "LEFT JOIN fed_nodes t ON t.id=g.target_node AND t.enabled=1 "
+                "WHERE (t.id IS NOT NULL OR (g.target_node='localhost' AND g.local_target IS NOT NULL)) "
+                "AND g.digest=? AND g.expires_at>?", (hash_secret(token), time.time())).fetchone()
         return dict(row) if row else None
 
     def claim_relay_nonce(self, grant, nonce, expires_at):
@@ -426,8 +434,9 @@ class FederationStore:
                 "INSERT OR IGNORE INTO relay_nonces SELECT g.id,?,? FROM host_relay_grants g "
                 "JOIN relay_devices d ON d.node=g.caller_node "
                 "JOIN fed_nodes c ON c.id=g.caller_node AND c.enabled=1 "
-                "JOIN fed_nodes t ON t.id=g.target_node AND t.enabled=1 "
-                "WHERE g.id=? AND g.expires_at>? AND d.public_key=? AND ?>=?",
+                "LEFT JOIN fed_nodes t ON t.id=g.target_node AND t.enabled=1 "
+                "WHERE (t.id IS NOT NULL OR (g.target_node='localhost' AND g.local_target IS NOT NULL)) "
+                "AND g.id=? AND g.expires_at>? AND d.public_key=? AND ?>=?",
                 (nonce, expires_at, grant["id"], now, grant["public_key"], expires_at, now))
             return used.rowcount == 1
 

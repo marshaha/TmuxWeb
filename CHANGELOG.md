@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.34.0
+
+- Support signed child relay routes to numbered panes on the host, with independent credentials and a check on the target pane identity.
+
 ## 0.33.1
 
 - Discover the installed Hermes command registry in system lib and share prefixes as well as user installations.

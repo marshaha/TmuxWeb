@@ -186,3 +186,5 @@ auth key 里的 scopes 是"这把钥匙想干什么"，这里才是"这台机器
 
 5. `list_agents({})` 列出获准的目标，`send_agent({"target":"windows#2","text":"收到了吗？"})` 返回提交状态，`ask_agent({"target":"windows#2","question":"准备好了吗？"})` 等待本次回复。目标仍可拒绝输入。反方向发起对话需要绑定另一台设备并签发反向路线。
 6. 用 `DELETE /api/relay/grants/{id}` 撤销单条路线，或用 `DELETE /api/fed/nodes/{id}/relay-device` 解除设备绑定。撤销对后续请求立即生效。
+
+从 0.34.0 起，管理员也可以把路线的目标设为 host 本机的编号，例如 `{"caller":"omen#1","target":"#125","ttl":86400}`。用单独的 stdio MCP 配置和 token 文件保存第二条路线，两条路线共用来源设备的签名密钥。每条路线只显示其授权目标。目标 pane 被替换后需要重新签发授权。

@@ -100,6 +100,33 @@ class HostRelayTests(unittest.TestCase):
         self.assertTrue(result["submitted"])
         self.assertEqual(windows.sent[-1], ("%4", "headless", True))
 
+    def test_local_target_with_independent_grant(self):
+        local = self.hub_tmux.panes[0]
+        local["pane_pid"] = "9999999"
+        number = self.owner.get("/api/panes").json()["panes"][0]["number"]
+        target = f"#{number}"
+        route = dict(self.route, target=target)
+        sibling_token = self.token
+        response = self.owner.post("/api/relay/grants", json=route)
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertIn("403", self.tool("send_agent", {"target": target, "text": "x"}, error=True)["error"])
+        self.token = response.json()["token"]
+        self.assertEqual(self.tool("list_agents")["agents"], [
+            {"target": target, "handle": target, "provider": "codex"}])
+        self.assertIn("403", self.tool("send_agent", {"target": self.route["target"], "text": "x"}, error=True)["error"])
+        self.assertTrue(self.tool("send_agent", {"target": target, "text": "hello"})["submitted"])
+        self.hub_tmux.auto_reply = "here"
+        self.assertEqual(self.tool("ask_agent", {"target": target, "question": "ready?", "timeout": 5})["reply"], "here")
+        sent = list(self.hub_tmux.sent)
+        local["pane_pid"] = "9999998"
+        self.assertIn("409", self.tool("send_agent", {"target": target, "text": "x"}, error=True)["error"])
+        self.assertEqual(self.hub_tmux.sent, sent)
+        self.owner.delete("/api/relay/grants/" + response.json()["id"])
+        self.assertEqual(self.rpc("tools/list").status_code, 401)
+        self.token = sibling_token
+        self.assertEqual(self.tool("list_agents")["agents"][0]["target"], self.route["target"])
+        self.assertEqual(self.owner.post("/api/relay/grants", json=dict(route, target="#999999")).status_code, 404)
+
     def test_grant_boundaries_and_revocation(self):
         target = self.route["target"]
         for name, args in [
@@ -166,7 +193,7 @@ class HostRelayTests(unittest.TestCase):
         # Model the row layout installed by 0.31.0.
         legacy = "twrelay_" + "a"*64
         with self.nodes.lock, self.nodes.connection:
-            self.nodes.connection.execute("INSERT INTO host_relay_grants VALUES(?,?,?,?,?,?,?)",
+            self.nodes.connection.execute("INSERT INTO host_relay_grants(id,digest,caller_node,caller_number,target_node,target_number,expires_at) VALUES(?,?,?,?,?,?,?)",
                 ("legacy", federation.hash_secret(legacy), self.ids["omen"], 1, self.ids["windows"], 2, time.time()+600))
         self.assertIsNone(self.nodes.verify_relay(legacy))
         self.owner.put(self.binding, json={"public_key": self.public})

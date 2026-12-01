@@ -1590,7 +1590,7 @@ class RelayDeviceBinding(BaseModel):
 
 class HostRelayGrantRequest(BaseModel):
     caller: str = Field(min_length=3, max_length=32)
-    target: str = Field(min_length=3, max_length=32)
+    target: str = Field(min_length=2, max_length=32)
     ttl: int = Field(default=86400, ge=60, le=30 * 86400)
 
 
@@ -2522,6 +2522,18 @@ def create_app(
         if not node or not node["enabled"]:
             raise HTTPException(404, "child node unavailable")
         return node["id"], int(match[2])
+
+    def local_relay_target(number):
+        pane_id = home.pane_for_number(number)
+        if not pane_id or not re.fullmatch(r"%[0-9]+", pane_id):
+            raise HTTPException(404, "no local pane with this number")
+        try:
+            pane = pane_metadata(tmux.validate_pane(pane_id))
+        except TmuxError as exc:
+            raise HTTPException(404, "local relay pane unavailable") from exc
+        if not pane.get("provider") or not pane.get("pane_pid"):
+            raise HTTPException(409, "local relay target requires a running agent and pane PID")
+        return pane, f"{pane_id}:{pane['pane_pid']}"
 
     def numbered_relay_pane(node_id, number):
         node = fed_node(node_id)
@@ -5742,11 +5754,17 @@ def create_app(
         if not mcp_auth_required:
             raise HTTPException(409, "enable MCP authentication before issuing child credentials")
         caller = relay_address(payload.caller)
-        target = relay_address(payload.target)
+        local = re.fullmatch(r"#([1-9][0-9]{0,4})", payload.target.strip())
+        local_target = None
+        if local:
+            target = ("localhost", int(local[1]))
+            _, local_target = await asyncio.to_thread(local_relay_target, target[1])
+        else:
+            target = relay_address(payload.target)
         if caller[0] == target[0]:
             raise HTTPException(422, "select two different child nodes")
         try:
-            grant = fed_nodes.issue_relay(caller, target, payload.ttl)
+            grant = fed_nodes.issue_relay(caller, target, payload.ttl, local_target)
         except federation.FederationError as exc:
             raise HTTPException(409, str(exc)) from exc
         return JSONResponse(grant, status_code=201, headers={"Cache-Control": "no-store"})
@@ -5767,13 +5785,19 @@ def create_app(
             if not isinstance(name, str):
                 raise ValueError("422: invalid tool name")
             host_relay.validate(name, args, handle)
-            pane = await asyncio.to_thread(numbered_relay_pane, grant["target_node"], grant["target_number"])
+            if name != "list_agents":
+                caller = await asyncio.to_thread(numbered_relay_pane, grant["caller_node"], grant["caller_number"])
+            if grant["target_node"] == "localhost":
+                pane, identity = await asyncio.to_thread(local_relay_target, grant["target_number"])
+                if identity != grant["local_target"]:
+                    raise HTTPException(409, "local pane was replaced; issue a new route")
+            else:
+                pane = await asyncio.to_thread(numbered_relay_pane, grant["target_node"], grant["target_number"])
             provider = pane.get("provider") or transcript_reader.provider_for_command(pane.get("command"))
             if not provider:
                 raise HTTPException(409, "the allowed pane is not running a recognized agent")
             if name == "list_agents":
                 return {"agents": [{"handle": handle, "target": handle, "provider": provider}]}
-            caller = await asyncio.to_thread(numbered_relay_pane, grant["caller_node"], grant["caller_number"])
             if name == "send_agent":
                 result = await perform_relay_message(RelayMessageRequest(
                     caller=caller["id"], target=pane["id"], text=args["text"]), retry=False)
