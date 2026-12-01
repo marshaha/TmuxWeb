@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.37.2
+
+- Verify native Kimi restart and resume against its welcome box and transcript, including conversations ending in a failed user turn and Kimi processes that overwrite their launch arguments.
+
 ## 0.37.1
 
 - Scope batch restart and resume to one harness on one host. Home names the harness in the confirmation and progress.

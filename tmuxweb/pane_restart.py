@@ -64,8 +64,8 @@ def verify_resumed(get_info, get_session_id, session_id, old_pid,
     ``get_info`` returns {"pane_pid", "session_id"} for the live process tree;
     ``get_session_id`` returns the transcript's session id, or None when the
     transcript is not readable yet (a session with no messages has nothing to
-    read). Verified means the pane's root process changed, the live argv
-    carries --resume <session_id>, and the freshly read transcript agrees. Returns (verified, detail).
+    read). Verified means the pane's root process changed, the live CLI
+    reports the requested session, and the freshly read transcript agrees. Returns (verified, detail).
     """
     deadline = time.monotonic() + max(0.0, float(timeout))
     last_detail = "no verification attempt completed"
@@ -87,7 +87,7 @@ def verify_resumed(get_info, get_session_id, session_id, old_pid,
             if transcript_id is None:
                 last_detail = "transcript not yet readable"
             elif transcript_id == session_id:
-                return True, "verified by pid + resume flag + transcript"
+                return True, "verified by pid + live session id + transcript"
             elif transcript_id:
                 return False, ("the transcript now shows session %s, not %s"
                            % (transcript_id, session_id))
@@ -95,12 +95,55 @@ def verify_resumed(get_info, get_session_id, session_id, old_pid,
             last_detail = ("could not read the new pane process"
                            if not new_pid else "the pane process has not been replaced yet")
         elif not hint_ok:
-            last_detail = ("the new process shows no resume flag yet"
+            last_detail = ("the new process has not reported its session ID yet"
                            if not hint else
                            "the new process resumed session %s, not %s" % (hint, session_id))
         if time.monotonic() >= deadline:
             return False, last_detail
         sleep(max(0.0, float(poll)))
+
+
+def kimi_welcome(screen, cwd):
+    """Read the most recent native Kimi welcome box, including an empty/new session."""
+    lines = screen.splitlines()
+    for index in range(len(lines) - 1, -1, -1):
+        if not re.fullmatch(r" ?│ +▐█▛█▛█▌ +Welcome to Kimi Code! *│ *", lines[index]):
+            continue
+        rows = []
+        for line in lines[index + 1:index + 12]:
+            match = re.fullmatch(r"\s*│(.*)│\s*", line)
+            if not match:
+                break
+            rows.append(match[1].strip())
+        for n, row in enumerate(rows[:-3]):
+            if row.startswith("Directory:"):
+                session = re.fullmatch(r"Session:\s*(session_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", rows[n+1])
+                if (row.removeprefix("Directory:").strip() == cwd and session
+                        and rows[n+2].startswith("Model:") and rows[n+3].startswith("Version:")):
+                    return session[1], "\n".join(lines[max(index + 1 + len(rows), len(lines) - 120):])
+                break
+        return "", ""
+    return None, ""
+
+
+def kimi_replies_on_screen(messages, screen):
+    """Two distinct recent assistant replies in order, after the native welcome box."""
+    screen = "".join(screen.split())
+    seen = set()
+    offset = 0
+    for message in messages:
+        if message.get("role") != "assistant" or not isinstance(message.get("text"), str):
+            continue
+        tail = "".join(message["text"].split())[-128:]
+        if len(tail) < 48 or tail in seen:
+            continue
+        index = screen.find(tail, offset)
+        if index >= 0:
+            seen.add(tail)
+            offset = index + len(tail)
+            if len(seen) == 2:
+                return True
+    return False
 
 
 def default_idle_check(transport, pane_id, pane, provider, data):
@@ -154,12 +197,14 @@ def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None, e
     data = None
     transcript_id = ""
     try:
-        data = transport.transcript(pane_id, 1, refresh=True, pane=pane)
+        data = transport.transcript(pane_id, 16 if provider == "kimi" and not hint else 1,
+                                    refresh=True, pane=pane)
         transcript_id = str((data or {}).get("session_id") or "")
     except Exception:  # noqa: BLE001 - the argv hint below may still name the session
         data = None
     if info.get("provider") != provider or (hint and transcript_id and hint != transcript_id):
         raise RestartResumeError("进程和聊天记录的身份不一致")
+    native_kimi = False
     if not hint and transcript_id:
         siblings = transport.list_panes()
         if any(str(other.get("pane_id") or other.get("id")) != pane_id
@@ -173,8 +218,20 @@ def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None, e
         last = messages[-1] if messages else {}
         text = last.get("text") or last.get("content") or ""
         tail = "".join(text.split())[-80:] if isinstance(text, str) else ""
-        if (last.get("role") != "assistant" or len(tail) < 32
-                or tail not in "".join(transport.capture(pane_id, 120, pane=pane).split())):
+        original_reply = last.get("role") == "assistant" and len(tail) >= 32
+        if provider == "kimi":
+            screen = transport.capture(pane_id, 5000, pane=pane)
+            native_id, history = kimi_welcome(screen, pane.get("path"))
+            if native_id is not None:
+                native_kimi = True
+                same_reply = original_reply and tail in "".join(history.split())
+                if native_id != transcript_id or not (same_reply or kimi_replies_on_screen(messages, history)):
+                    raise RestartResumeError("Kimi 欢迎框与近期对话记录无法相互核对，已保留当前进程")
+            else:
+                recent = "\n".join(screen.splitlines()[-120:])
+                if not original_reply or tail not in "".join(recent.split()):
+                    raise RestartResumeError("未找到可核对的 Kimi 会话 ID，已保留当前进程")
+        elif not original_reply or tail not in "".join(transport.capture(pane_id, 120, pane=pane).split()):
             raise RestartResumeError("当前窗格无法核对原对话，已保留运行中的 CLI")
     session_id = hint or transcript_id
     if not session_id:
@@ -193,7 +250,17 @@ def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None, e
 
     def _info():
         current = transport.restart_info(pane_id, pane=pane)
-        return current if current.get("argv") and current.get("provider") == provider else {}
+        if not current.get("argv") or current.get("provider") != provider:
+            return {}
+        # Native Kimi replaces its argv with "kimi-code" after startup. tmux
+        # resets the pane grid on respawn. Its newly drawn welcome box reports
+        # the ID Kimi actually opened, independently of our launch arguments.
+        if provider == "kimi" and str(current.get("pane_pid") or "") != old_pid and (native_kimi or not current.get("session_id")):
+            if current.get("session_id") and current["session_id"] != session_id:
+                return current
+            native_id, _ = kimi_welcome(transport.capture(pane_id, 5000, pane=pane), pane.get("path"))
+            return dict(current, session_id=native_id)
+        return current
 
     def _session():
         try:

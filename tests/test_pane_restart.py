@@ -87,6 +87,66 @@ class FakeTransport:
         return {"pane": pane_id, "command": " ".join(argv)}
 
 
+class NativeKimiTests(unittest.TestCase):
+    session = "session_27535699-1374-4692-9518-4580761a0118"
+    other = "session_17535699-1374-4692-9518-4580761a0118"
+    pane = {"id":"%0", "host_id":"localhost", "path":"/workspace/project", "command":"kimi-code"}
+    replies = ["First isolated answer with enough identifiable text for a screen comparison.",
+               "Second answer confirming the result of this independent test of restart and resume."]
+
+    def welcome(self, session, cwd="/workspace/project"):
+        return (" │  ▐█▛█▛█▌  Welcome to Kimi Code!  │\n │  ▐█████▌  Send /help for help information.  │\n"
+                f" │  Directory: {cwd}  │\n │  Session:  {session}  │\n │  Model: local  │\n"
+                " │  Version: 2.8.1  │\n ╰────────╯\n")
+
+    def transport(self, before=None, after=None):
+        # The final failed prompt has no assistant answer. Kimi also rewrites
+        # the process title on resume, so neither argv contains a session ID.
+        messages = [{"role":"assistant","text":text} for text in self.replies] + [{"role":"user","text":"go"}]
+        tx = FakeTransport({"session_id":self.session, "messages":messages},
+                           info={"pane_pid":"100","provider":"kimi","argv":["kimi-code"],"session_id":""})
+        tx.list_panes = lambda: [self.pane]
+        history = self.welcome(self.session) + "tool output\n"*180 + "\n".join(self.replies)
+        tx.capture = lambda *args, **kw: (after if after is not None else self.welcome(self.session)) if tx.respawned else (
+            before if before is not None else history)
+        return tx
+
+    def run_flow(self, tx):
+        return pane_restart.restart_and_resume(tx,"%0",self.pane,"kimi",idle_check=lambda *args: tx.status,
+                                              verify_timeout=0)
+
+    def test_failed_last_user_turn_and_rewritten_argv_resume_the_original_session(self):
+        tx = self.transport()
+        self.assertTrue(self.run_flow(tx)["verified"])
+        self.assertEqual(tx.respawned, [["kimi","--session",self.session]])
+
+    def test_busy_stale_quoted_and_ambiguous_screen_evidence_do_not_restart(self):
+        tx = self.transport()
+        tx.status = "busy"
+        with self.assertRaises(RestartResumeError):
+            self.run_flow(tx)
+        self.assertFalse(tx.respawned)
+        for before in (self.welcome(self.other), self.welcome(self.session, "/elsewhere"),
+                       self.welcome(self.session) + self.welcome(""), "quoted session: "+self.session):
+            with self.subTest(before=before):
+                tx = self.transport(before+"\n".join(self.replies))
+                with self.assertRaises(RestartResumeError):
+                    self.run_flow(tx)
+                self.assertFalse(tx.respawned)
+        for replies in ([self.replies[0]]*2, list(reversed(self.replies))):
+            tx = self.transport(self.welcome(self.session)+"\n".join(replies))
+            with self.assertRaises(RestartResumeError):
+                self.run_flow(tx)
+            self.assertFalse(tx.respawned)
+
+    def test_missing_or_wrong_new_welcome_cannot_verify(self):
+        for frame in ("", self.welcome(self.other)):
+            tx = self.transport(after=frame)
+            with self.assertRaises(pane_restart.ResumeUnverified):
+                self.run_flow(tx)
+            self.assertEqual(len(tx.respawned), 1)
+
+
 class OrchestrationTests(unittest.TestCase):
     def setUp(self):
         self.pane = {"id": "%0", "host_id": "localhost", "path": "/tmp",
