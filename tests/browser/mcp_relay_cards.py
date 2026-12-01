@@ -21,10 +21,19 @@ def main():
             question = "检查 <RTL> " + "x"*120
             wire = relay.build_prompt(question, token, "mcp")
             call = {"id":"ba"*6, "parent":"%99", "child":base["id"], "source":"mcp", "relay_ask":True}
+            raw = (r'{"status":"completed","windows_paths":{"out":"C:\\Temp\\run.nv12","log":"C:\\Temp\\run.log"},'
+                   '"linux_paths":{"out":"/work/run.nv12"},"sha256":{"out":"' + "a"*64 + '"},'
+                   '"y_mean_f1_f10":[72.790,72.789,72.787,72.788,72.785,72.787,72.786,72.793,72.792,72.793],'
+                   '"cfa_kernel_errors":0,"frames":"10 frames","rc":"-1073741819 (known post-quit crash)",'
+                   '"conclusion":"criterion passed","unknown_field":"<img src=x>","counter":9007199254740993}')
+            structured = relay.marker("ab"*12) + " " + raw
             turns = [
                 {"id":"q","role":"user","text":wire,"relay_receipt":call},
                 {"id":"r","role":"assistant","text":relay.marker(token)+' "已完成"'},
                 {"id":"old","role":"user","text":relay.build_prompt("早期的问题","ab"*12,"mcp")},
+                {"id":"structured","role":"assistant","text":structured},
+                {"id":"partial","role":"assistant","text":structured[:-1]},
+                {"id":"example","role":"user","text":structured},
                 {"id":"quoted","role":"user","text":"参考这个示例\n"+wire},
             ]
             progress_question = ("请回报刚才那项任务的进展/结果：新 EXE sha256、f1..f10 的 Y 均值、DEVICE 两行、"
@@ -53,7 +62,7 @@ def main():
                 page.route_web_socket("**/*",lambda ws:None)
                 page.goto("http://tmuxweb.test/?pane=%254")
                 cards=page.locator("#transcript-messages .relay-receipt")
-                expect(cards).to_have_count(3)
+                expect(cards).to_have_count(4)
                 expect(cards.nth(0).locator(".receipt-route")).to_have_text("#99 → #4")
                 expect(cards.nth(0)).to_contain_text("目标会话已回复")
                 expect(cards.nth(0).locator("a")).to_have_attribute("href","/?pane=%2599&relay="+call["id"]+"&side=sent")
@@ -61,10 +70,27 @@ def main():
                 expect(cards.nth(1)).to_contain_text("已完成")
                 expect(cards.nth(2).locator(".receipt-route")).to_have_text("MCP → #4")
                 expect(cards.nth(2).locator("a")).to_have_count(0)
+                result=cards.nth(3)
+                expect(result.locator(".relay-summary")).to_contain_text("-1073741819")
+                for text in ("completed","criterion passed",r"C:\Temp\run.nv12","a"*64,
+                             "72.790, 72.789","9007199254740993","<img src=x>"):
+                    expect(result.locator("dd").filter(has_text=text).first).to_be_visible()
+                expect(result.locator("img")).to_have_count(0)
+                result.locator("summary").click()
+                expect(result.locator(".relay-json")).to_have_text(raw)
+                assert result.evaluate("el=>el.scrollWidth<=el.clientWidth+1 && el.getBoundingClientRect().right<=innerWidth+1")
                 assert cards.nth(0).evaluate("el=>el.scrollWidth<=el.clientWidth+1 && el.getBoundingClientRect().right<=innerWidth+1")
                 if width==390:
                     displayed=[dict(turns[0], id=str(i), text=relay.build_prompt(
                         "测试节点预算",f"{i:024x}","mcp")) for i in range(500)]
+                    page.reload()
+                    expect(cards).to_have_count(500, timeout=15000)
+                    assert page.locator("*").count()<=12000
+                    displayed=[]
+                    for j in range(250):
+                        tag=f"{j:024x}"
+                        displayed.extend([dict(turns[0],id=f"q{j}",text=relay.build_prompt("result?",tag,"mcp")),
+                                          dict(turns[3],id=f"r{j}",text=relay.marker(tag)+" "+raw)])
                     page.reload()
                     expect(cards).to_have_count(500, timeout=15000)
                     assert page.locator("*").count()<=12000

@@ -78,6 +78,12 @@ class ReplyExtractionTests(unittest.TestCase):
         text = relay.marker(self.TOKEN) + " " + json.dumps("line one\nline two") + "\n"
         self.assertEqual(relay.extract_reply(text, self.TOKEN), "line one\nline two")
 
+    def test_structured_reply_preserves_json_and_legacy_string_wrapper(self):
+        for raw in ('{"status":"completed","samples":[72.790],"rc":0}', '[false,0,null]'):
+            self.assertEqual(relay.extract_reply(relay.marker(self.TOKEN) + " " + raw, self.TOKEN), raw)
+            self.assertIsNone(relay.extract_reply(relay.marker(self.TOKEN) + " " + raw[:-1], self.TOKEN))
+        self.assertEqual(relay.extract_reply(relay.marker(self.TOKEN) + ' {"reply":"old","extra":1}', self.TOKEN), "old")
+
     def test_newest_valid_reply_wins(self):
         text = "\n".join([
             relay.marker(self.TOKEN) + ' "first"',

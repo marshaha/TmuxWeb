@@ -119,8 +119,8 @@ def extract_reply(text: str, token: str, ignore: set[str] | None = None) -> str 
             continue
         value = None
         try:
-            parsed, _ = decoder.raw_decode(candidate)
-        except json.JSONDecodeError:
+            parsed, end = decoder.raw_decode(candidate)
+        except (ValueError, RecursionError):
             continue
         if isinstance(parsed, str):
             value = parsed
@@ -129,6 +129,9 @@ def extract_reply(text: str, token: str, ignore: set[str] | None = None) -> str 
                 if isinstance(parsed.get(key), str):
                     value = parsed[key]
                     break
+        if value is None and isinstance(parsed, (dict, list)) and not candidate[end:].strip():
+            # Keep the MCP reply string contract and the exact numeric precision.
+            value = candidate[:end]
         if value:
             found = value
     return found

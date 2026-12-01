@@ -194,6 +194,15 @@
   .incoming-relay{min-width:0}
   .incoming-relay .relay-receipt{box-sizing:border-box;max-width:100%;min-width:0;overflow-wrap:anywhere;text-align:start}
   .incoming-relay .receipt-body{margin:5px 0 8px;white-space:pre-wrap;line-height:1.5}
+  .relay-fields{display:grid;grid-template-columns:fit-content(35%) minmax(0,1fr);gap:4px 10px;margin:7px 0;text-align:start;line-height:1.45;overflow-wrap:anywhere}
+  .relay-fields dt{color:var(--muted);font-size:.92em}
+  .relay-fields dd{min-inline-size:0;margin:0;white-space:pre-wrap}
+  .relay-fields dd>.relay-fields{margin:0}
+  .relay-summary{padding-block-end:5px;border-bottom:1px solid var(--line)}
+  .relay-raw{margin:6px 0;color:var(--muted)}
+  .relay-raw summary{cursor:pointer}
+  .relay-json{margin:5px 0;max-inline-size:100%;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.92em;color:var(--ink)}
+  @media(max-width:600px){.relay-fields:not(.relay-summary){grid-template-columns:minmax(0,1fr);gap:1px}.relay-fields:not(.relay-summary)>dd+dt{margin-top:4px}}
   .relay-receipt footer{display:flex;align-items:baseline;flex-wrap:wrap;gap:3px 12px;color:var(--muted);font-size:12px}
   .relay-receipt footer a{margin-inline-start:auto;color:inherit;text-decoration:underline;text-underline-offset:2px}
   .project-tools{display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding:5px 10px}

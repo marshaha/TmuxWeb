@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.35.0
+
+- Render matched structured relay replies as readable fields with the original JSON available. Return complete object and array answers over the relay while preserving legacy text replies.
+
 ## 0.34.1
 
 - Fit outgoing relay receipts to their content inside the chat column on desktop and mobile.

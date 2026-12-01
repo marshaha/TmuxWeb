@@ -470,6 +470,46 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const pane=state.panes.find(item=>item.id===id);
     return pane?.number?paneLabel(pane):id;
   }
+  const replyTextKeys=['reply','answer','message','response','result','text'];
+  function structuredReplyHtml(raw){
+    const original='<pre class="relay-json">'+htmlEscape(raw)+'</pre>';
+    if(raw.length>49152)return original;
+    // JSON numbers carry display precision (e.g. 72.790, or a 64-bit counter).
+    // Keep their original lexemes in the display tree. Quoted strings stay intact.
+    const tokens=/"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+    const data=JSON.parse(raw.replace(tokens,token=>token.startsWith('"')?token:JSON.stringify(token)));
+    let remaining=64;
+    function fields(value,depth){
+      if(value===null || typeof value!=='object')return esc(value);
+      const entries=Object.entries(value);
+      if(entries.length>remaining || depth>4)return null;
+      remaining-=entries.length;
+      if(!entries.length)return Array.isArray(value)?'[]':'{}';
+      if(Array.isArray(value) && value.every(v=>v===null || typeof v!=='object')){
+        return value.map(v=>esc(v)).join(', ');
+      }
+      const rows=[];
+      for(const [key,item] of entries){
+        const cell=fields(item,depth+1);
+        if(cell===null)return null;
+        rows.push('<dt>'+esc(key)+'</dt><dd>'+cell+'</dd>');
+      }
+      return '<dl class="relay-fields">'+rows.join('')+'</dl>';
+    }
+    let summary='';
+    if(!Array.isArray(data)){
+      const rows=[];
+      for(const [key,label] of [['status','状态'],['conclusion','结论'],['rc','返回码']]){
+        if(!Object.hasOwn(data,key) || typeof data[key]==='object')continue;
+        rows.push('<dt>'+label+'</dt><dd>'+esc(data[key])+'</dd>');
+        delete data[key];
+      }
+      if(rows.length)summary='<dl class="relay-fields relay-summary">'+rows.join('')+'</dl>';
+    }
+    const content=Object.keys(data).length || !summary?fields(data,0):'';
+    if(content===null)return original;
+    return summary+content+'<details class="relay-raw"><summary>原始 JSON</summary>'+original+'</details>';
+  }
   // Recognize the complete wire record, including its per-request reply marker.
   // Text alone never supplies a pane link. Route IDs come from this console's ledger.
   function relayTurns(messages){
@@ -492,10 +532,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
         if(!ask)continue;
         try{
           const answer=JSON.parse(match[2]);
-          const body=typeof answer==='string'?answer:answer?.reply??answer?.answer??answer?.message??answer?.response??answer?.result??answer?.text;
+          const object=answer!==null && typeof answer==='object';
+          const keys=object?Object.keys(answer):[];
+          const textWrapper=keys.length===1 && replyTextKeys.includes(keys[0]) && typeof answer[keys[0]]==='string';
+          const structured=object && !textWrapper;
+          const body=structured?match[2]:textWrapper?answer[keys[0]]:answer;
           if(typeof body!=='string'||!body)continue;
           ask.status=ask.call?.status==='timeout'?'目标会话已回复 · 调用已超时':'目标会话已回复';
-          turns.set(message,{...ask,body,reply:true});
+          turns.set(message,{...ask,body,reply:true,structured});
         }catch{/* An incomplete streamed reply remains an ordinary assistant turn. */}
       }
     }
@@ -513,7 +557,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const href=(call.id && (incoming || call.source==='message' || call.relay_ask))
       ? target+'&amp;relay='+encodeURIComponent(call.id)+'&amp;side='+(incoming?'sent':'received') : target;
     const action=incoming?'返回发送方 Chat':'打开目标 Chat';
-    const content=incoming
+    const content=wire?.structured
+      ? (plain?'<pre class="relay-json">'+htmlEscape(body)+'</pre>':structuredReplyHtml(body))
+      : incoming
       ? `<div class="receipt-body">${plain?htmlEscape(body):userBubbleHtml({...message,text:body})}</div>`
       : `<p>${esc(body)}</p>`;
     const link=peer?`<a data-relay-chat href="${href}" aria-label="${esc(relayPaneLabel(peer))} ${action}">${action}</a>`:'';
