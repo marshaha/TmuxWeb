@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import agent_calls
+from tmuxweb import agent_calls
 import tmux_web
 from fastapi.testclient import TestClient
 

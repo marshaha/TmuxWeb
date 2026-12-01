@@ -13,7 +13,7 @@ sys.path.insert(0, str(HERE))
 
 from fastapi.testclient import TestClient
 
-from auth_store import PasswordStore, hash_password, verify_password
+from tmuxweb.auth_store import PasswordStore, hash_password, verify_password
 from test_tmux_web import FakeRemoteStore, FakeSSHRunner, FakeTerminalFactory, FakeTmux
 from tmux_web import create_app
 

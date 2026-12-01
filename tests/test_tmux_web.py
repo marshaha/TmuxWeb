@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 import tmux_web
-import agent_catalog
+from tmuxweb import agent_catalog
 from tmux_web import ANSI_RE, TmuxBackend, TmuxError, create_app, ensure_share_schema
 import relay
 from tests.fake_terminal import FakeTerminalFactory
@@ -2739,7 +2739,7 @@ class TmuxWebTests(unittest.TestCase):
 
     def test_an_idle_pane_with_a_stable_menu_is_not_a_native_wait(self):
         self.tmux.output = self.NEEDS_MENU
-        with mock.patch("agent_status.status_for_pane", return_value="idle"):
+        with mock.patch("tmuxweb.agent_status.status_for_pane", return_value="idle"):
             states = self._wait_for_panes(self._fresh_status_client(), bool)
         self.assertEqual(states[0]["status"], "idle")
         self.assertIsNone(states[0]["prompt"])
@@ -2754,8 +2754,8 @@ class TmuxWebTests(unittest.TestCase):
         def fake_time():
             return now[0]
 
-        with mock.patch("agent_status.status_for_pane", return_value="busy"), \
-                mock.patch("agent_status.decision_point_for_pane", return_value=False), \
+        with mock.patch("tmuxweb.agent_status.status_for_pane", return_value="busy"), \
+                mock.patch("tmuxweb.agent_status.decision_point_for_pane", return_value=False), \
                 mock.patch("time.time", side_effect=fake_time):
             self._wait_for_panes(client, lambda rows: len(rows) == 1)
             now[0] += 61
@@ -2768,8 +2768,8 @@ class TmuxWebTests(unittest.TestCase):
 
     def test_an_outstanding_tool_call_does_not_confirm_a_menu(self):
         self.tmux.output = self.NEEDS_MENU
-        with mock.patch("agent_status.status_for_pane", return_value="busy"), \
-                mock.patch("agent_status.decision_point_for_pane", return_value=True):
+        with mock.patch("tmuxweb.agent_status.status_for_pane", return_value="busy"), \
+                mock.patch("tmuxweb.agent_status.decision_point_for_pane", return_value=True):
             states = self._wait_for_panes(self._fresh_status_client(), bool)
         self.assertEqual(states[0]["status"], "busy")
         self.assertIsNone(states[0]["prompt"])
@@ -2783,8 +2783,8 @@ class TmuxWebTests(unittest.TestCase):
         def fake_time():
             return now[0]
 
-        with mock.patch("agent_status.status_for_pane", return_value="unknown"), \
-                mock.patch("agent_status.decision_point_for_pane", return_value=False), \
+        with mock.patch("tmuxweb.agent_status.status_for_pane", return_value="unknown"), \
+                mock.patch("tmuxweb.agent_status.decision_point_for_pane", return_value=False), \
                 mock.patch("time.time", side_effect=fake_time):
             self._wait_for_panes(client, lambda rows: len(rows) == 1)
             now[0] += 61
@@ -4408,7 +4408,7 @@ class TmuxWebTests(unittest.TestCase):
     def test_mcp_create_session_starts_an_installed_agent(self):
         """已安装的 agent 按探测到的绝对路径启动，参数原样传过去。"""
         self.login()
-        with mock.patch("agent_catalog.probe_local",
+        with mock.patch("tmuxweb.agent_catalog.probe_local",
                         return_value=[{"name": "hermes", "path": "/usr/local/bin/hermes"}]):
             payload, is_error = self.mcp_call(
                 "create_session", {"name": "mcp-hermes", "agent": "hermes",
@@ -4485,7 +4485,7 @@ class TmuxWebTests(unittest.TestCase):
 
     def test_scoped_mcp_file_grant(self):
         import hashlib
-        import mcp_file_grants as grants
+        from tmuxweb import mcp_file_grants as grants
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as tmp, patch.object(grants, "directory", return_value=Path(tmp)/"grants"):
             cwd = Path(tmp)/"target"

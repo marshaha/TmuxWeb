@@ -22,8 +22,8 @@ import time
 
 import terminal_selection
 from terminal_selection import cursor_frame_args
-import agent_status
-import agent_catalog
+from tmuxweb import agent_status
+from tmuxweb import agent_catalog
 import tempfile
 import shlex
 import logging
@@ -2092,7 +2092,7 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         return max(stamps) if stamps else 0.0
 
     def codex_catalog(self, pane_id):
-        import agent_models
+        from tmuxweb import agent_models
         state = transcript_state(self.host.get("id"), pane_id) or {}
         if state.get("provider") != "codex":
             return []

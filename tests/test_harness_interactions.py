@@ -8,7 +8,7 @@ import tempfile
 import time
 import unittest
 
-import agent_models
+from tmuxweb import agent_models
 from plugins.agent.agent import native_waits
 from plugins.agent.hooks.observe import observation, record
 import transcript_reader

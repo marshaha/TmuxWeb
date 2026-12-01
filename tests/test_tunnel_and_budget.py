@@ -10,7 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import tunnel
+from tmuxweb import tunnel
 import tmux_web
 from fastapi.testclient import TestClient
 

@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import claude_chat
-import chat_handoff
+from tmuxweb import chat_handoff
 import transcript_reader
 import chat_ipc
 from tests.fixtures.claude_model import Model

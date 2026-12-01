@@ -1,6 +1,7 @@
 import json
 import time
 import unittest
+from tmuxweb.home_store import HomeStore
 from unittest import mock
 
 import remote_hosts
@@ -268,7 +269,7 @@ class HomeBoardTests(unittest.TestCase):
 
     def test_a_pin_survives_the_recent_cap_and_a_missing_host(self):
         """固定的项不该被最近 30 条挤掉，主机掉线时也还能看见它当初的标题。"""
-        store = __import__("home_store").HomeStore(":memory:")
+        store = HomeStore(":memory:")
         for index in range(40):
             store.touch_recent(f"%{index}")
         store.pin("%0", "oracle · claude")
@@ -323,13 +324,13 @@ class HomeBoardTests(unittest.TestCase):
         board = self.client.get("/api/home").json()
         self.assertEqual([f["title"] for f in board["favorites"] if f["pane"] == "%6"], ["本地 HERMES"])
         # 收藏本身也绝不会凭空长出一条钉子
-        store = __import__("home_store").HomeStore(":memory:")
+        store = HomeStore(":memory:")
         store.add_favorite("%7", title="x")
         self.assertEqual(store.pins(), [])
         store.close()
 
     def test_starring_a_pinned_pane_adopts_the_pin_label(self):
-        store = __import__("home_store").HomeStore(":memory:")
+        store = HomeStore(":memory:")
         store.pin("%8", "板子 A")
         self.assertEqual(store.add_favorite("%8")["title"], "板子 A")
         store.add_favorite("%9", title="板子 B")
@@ -343,7 +344,7 @@ class HomeBoardTests(unittest.TestCase):
 
     def test_old_diverged_rows_are_merged_on_open(self):
         """老数据：#6 钉住时 label 是空的、收藏处叫 DDR分析 —— 打开库时合并成一个名字。"""
-        import home_store as hs
+        from tmuxweb import home_store as hs
         import tempfile
         from pathlib import Path as _Path
         with tempfile.TemporaryDirectory() as tmp:
@@ -388,7 +389,7 @@ class HomeBoardTests(unittest.TestCase):
         self.assertIn("const shownTitle=p.custom_name||customName||p.title||p.target;", page)
 
     def test_renaming_a_pin_needs_it_to_be_pinned(self):
-        store = __import__("home_store").HomeStore(":memory:")
+        store = HomeStore(":memory:")
         with self.assertRaises(KeyError):
             store.rename_pin("%7", "x")
         store.pin("%7", "a")

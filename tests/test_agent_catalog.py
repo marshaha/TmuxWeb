@@ -4,7 +4,7 @@ import shlex
 import unittest
 from unittest import mock
 
-import agent_catalog
+from tmuxweb import agent_catalog
 
 
 class ParseProbeTests(unittest.TestCase):
@@ -65,15 +65,15 @@ class LocalProbeTests(unittest.TestCase):
         def which(binary):
             return "/opt/bin/%s" % binary if binary == "codex" else None
 
-        with mock.patch("agent_catalog.shutil.which", side_effect=which):
-            with mock.patch("agent_catalog.EXTRA_DIRS", ()):
+        with mock.patch("tmuxweb.agent_catalog.shutil.which", side_effect=which):
+            with mock.patch("tmuxweb.agent_catalog.EXTRA_DIRS", ()):
                 found = agent_catalog.probe_local()
         self.assertEqual([item["name"] for item in found], ["codex"])
         self.assertEqual(found[0]["path"], "/opt/bin/codex")
 
     def test_extra_directories_are_checked_when_path_is_thin(self):
-        with mock.patch("agent_catalog.shutil.which", return_value=None):
-            with mock.patch("agent_catalog.EXTRA_DIRS", ("/definitely/not/here",)):
+        with mock.patch("tmuxweb.agent_catalog.shutil.which", return_value=None):
+            with mock.patch("tmuxweb.agent_catalog.EXTRA_DIRS", ("/definitely/not/here",)):
                 self.assertEqual(agent_catalog.probe_local(), [])
 
 

@@ -7,7 +7,7 @@ import time
 import unittest
 from pathlib import Path
 
-import agent_status
+from tmuxweb import agent_status
 
 
 def write_session(directory: Path, name: str, records, age_seconds: int = 0) -> Path:

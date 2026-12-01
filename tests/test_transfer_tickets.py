@@ -2,7 +2,7 @@
 import time
 import unittest
 
-import transfer_tickets as tickets
+from tmuxweb import transfer_tickets as tickets
 
 SECRET = b"unit-test-transfer-secret"
 

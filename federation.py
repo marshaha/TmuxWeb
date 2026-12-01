@@ -39,7 +39,7 @@ TOKEN_PREFIX = "fed_"
 # Cloudflare 的"浏览器完整性检查"会直接封掉 python 默认的 User-Agent（Error 1010），
 # 所以每个联邦请求都带一个说清自己是谁的 UA —— 实测它能过，python-urllib 不能。
 USER_AGENT = "TmuxWeb-Federation/1.0 (+https://github.com/marshaha/TmuxWeb)"
-from chat_handoff import PREFIX as HANDOFF_PREFIX
+from tmuxweb.chat_handoff import PREFIX as HANDOFF_PREFIX
 
 PREFIX_RE = re.compile(r"^[a-z][a-z0-9]{1,15}$")
 SCOPES = ("view", "input", "files", "admin")

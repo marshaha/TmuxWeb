@@ -44,7 +44,7 @@ import threading
 import time
 from pathlib import Path
 
-import needs_input
+from tmuxweb import needs_input
 
 # A lighting is recorded once per distinct menu per pane; see sync_lighting.
 MAX_TITLE = 200

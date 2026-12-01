@@ -9,7 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
-from needs_you_inbox import (
+from tmuxweb.needs_you_inbox import (
     MAX_ITEMS, OPEN_TTL_HOURS, RETENTION_DAYS, NeedsYouInbox, menu_summary, sync_lighting,
     _now,
 )

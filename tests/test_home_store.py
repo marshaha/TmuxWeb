@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from home_store import HomeStore
+from tmuxweb.home_store import HomeStore
 
 
 class HomeStoreTests(unittest.TestCase):

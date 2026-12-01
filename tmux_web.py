@@ -27,18 +27,18 @@ import subprocess
 import termios
 import sqlite3
 
-from auth_store import PasswordStore
+from tmuxweb.auth_store import PasswordStore
 import federation
-import git_tools
+from tmuxweb import git_tools
 import chat_ipc
 import claude_chat
 import kimi_acp
-import agent_calls
-import chat_handoff
-import event_log
-import approvals
+from tmuxweb import agent_calls
+from tmuxweb import chat_handoff
+from tmuxweb import event_log
+from tmuxweb import approvals
 import providers
-import message_queue
+from tmuxweb import message_queue
 from plugin_api import PluginError, PluginManager, PluginServices, install_routes
 import time
 import threading
@@ -58,24 +58,24 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, Redirec
 from pydantic import BaseModel, Field, StrictInt, ValidationError, field_validator, model_validator
 import file_browser
 import relay_device
-import host_relay
-import mcp_file_grants
-from home_store import HomeStore
+from tmuxweb import host_relay
+from tmuxweb import mcp_file_grants
+from tmuxweb.home_store import HomeStore
 import mcp_relay
-import shared_chats
+from tmuxweb import shared_chats
 from html import escape as html_escape
 from cryptography.fernet import Fernet, InvalidToken
-import agent_status
-import agent_catalog
-import agent_models
+from tmuxweb import agent_status
+from tmuxweb import agent_catalog
+from tmuxweb import agent_models
 import agent_skills
 import agent_prompts
 import terminal_selection
-import needs_you_inbox
+from tmuxweb import needs_you_inbox
 import relay
 import transcript_reader
-import tunnel as tunnel_mod
-import transfer_tickets
+from tmuxweb import tunnel as tunnel_mod
+from tmuxweb import transfer_tickets
 from remote_hosts import (AUTH_TYPES, FIELD_SEPARATOR, cursor_frame_args, prompt_region_lines, RemoteHostStore, RemoteTerminalSession, SSHRunner,
                            UploadOffsetMismatch, HARNESS_TITLE_FORMAT, pane_name_args,
                           host_key_fingerprint, normalize_session_name, normalize_window_name,

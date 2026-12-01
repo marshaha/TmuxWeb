@@ -2,7 +2,7 @@
 
 import unittest
 
-import agent_models
+from tmuxweb import agent_models
 
 
 class SwitchCommandTests(unittest.TestCase):

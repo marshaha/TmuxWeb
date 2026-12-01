@@ -10,7 +10,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from needs_you_inbox import NeedsYouInbox
+from tmuxweb.needs_you_inbox import NeedsYouInbox
 from tmux_web import create_app
 
 _PASSWORD = "unit-test-" + "admin-password"

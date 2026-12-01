@@ -21,8 +21,8 @@ import unittest
 from pathlib import Path
 
 import agent_prompts as prompts
-import needs_input
-from needs_input import NeedsInputGate
+from tmuxweb import needs_input
+from tmuxweb.needs_input import NeedsInputGate
 
 # claude 的权限确认（test_agent_prompts.CLAUDE_PROCEED 的同款结构）
 MENU = """
@@ -241,7 +241,7 @@ class DecisionPointCompositionTests(unittest.TestCase):
         self.directory.cleanup()
 
     def _claude_tail(self, records):
-        import agent_status
+        from tmuxweb import agent_status
         import json as _json
         path = self.root / "claude.jsonl"
         path.write_text("\n".join(_json.dumps(record) for record in records) + "\n")

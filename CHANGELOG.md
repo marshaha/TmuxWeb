@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.35.3
+
+- Group backend modules under tmuxweb/ and command-line utilities under scripts/. Keep the existing launchers and data paths. Shorten both READMEs and move the full guides into docs/.
+
 ## 0.35.2
 
 - Indent member rows beneath their project headings in the sidebar.

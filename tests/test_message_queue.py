@@ -11,7 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import message_queue
+from tmuxweb import message_queue
 import tmux_web
 from fastapi.testclient import TestClient
 

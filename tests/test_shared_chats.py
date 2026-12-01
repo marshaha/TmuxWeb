@@ -10,7 +10,7 @@ from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from tests.test_federation import federation_app, memory_stores
 from tests.test_tmux_web import FakeTmux
-import shared_chats
+from tmuxweb import shared_chats
 
 
 class ImportedChatTests(unittest.TestCase):

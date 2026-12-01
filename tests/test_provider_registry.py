@@ -26,10 +26,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-import agent_catalog
-import agent_models
-import agent_status
-import needs_input
+from tmuxweb import agent_catalog
+from tmuxweb import agent_models
+from tmuxweb import agent_status
+from tmuxweb import needs_input
 import providers
 import transcript_reader
 from generate_agent_provider_facts import COPIED_FUNCTIONS, render_block

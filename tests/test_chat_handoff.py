@@ -4,7 +4,7 @@ from urllib.error import URLError
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-import chat_handoff
+from tmuxweb import chat_handoff
 import chat_ipc
 import federation
 from tests.test_federation import federation_app, memory_stores

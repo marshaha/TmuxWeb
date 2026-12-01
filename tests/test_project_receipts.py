@@ -9,9 +9,9 @@ import time
 import unittest
 
 from scripts.report_status import osc_state
-from agent_calls import AgentCallStore
-from home_store import HomeStore
-from needs_you_inbox import NeedsYouInbox
+from tmuxweb.agent_calls import AgentCallStore
+from tmuxweb.home_store import HomeStore
+from tmuxweb.needs_you_inbox import NeedsYouInbox
 from remote_hosts import parse_tmux_panes, script_report, FIELD_SEPARATOR
 
 
