@@ -50,7 +50,7 @@ def version(path):
                     return found[1]
         except OSError:
             pass
-    proc = output([path, "--version"], 7)
+    proc = output([path, "--version"], 15 if Path(path).name == "kimi" else 7)
     match = VERSION.search(proc.stdout) if proc.returncode == 0 else None
     return match[1] if match else ""
 
@@ -92,12 +92,18 @@ def inspect(name):
     path = executable(name)
     if not path:
         return {"name": name, "installed": False}
+    item = {"name": name, "installed": True, "version": "", "upgrade": False}
     try:
-        installed = version(path)
-        return {"name": name, "installed": True, "version": installed,
-                "upgrade": bool(installed and updater(name, path))}
-    except (OSError, subprocess.TimeoutExpired):
-        return {"name": name, "installed": True, "version": "", "upgrade": False}
+        item["version"] = version(path)
+        if item["version"]:
+            item["upgrade"] = bool(updater(name, path))
+        else:
+            item["probe_error"] = "未能读取版本号"
+    except subprocess.TimeoutExpired:
+        item["probe_error"] = "升级方式检测超时" if item["version"] else "版本检测超时"
+    except OSError:
+        item["probe_error"] = "升级方式检测失败" if item["version"] else "版本检测失败"
+    return item
 
 
 def hermes_finished(session):

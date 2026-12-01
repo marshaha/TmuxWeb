@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.37.1
+
+- Scope batch restart and resume to one harness on one host. Home names the harness in the confirmation and progress.
+- Allow more time to detect Kimi on a cold start and show a retry action when version or updater detection fails.
+
 ## 0.37.0
 
 - Restart and resume the selected host’s conversations in one batch, or choose all conversations for one CLI. Home keeps the controls in place while reporting upgrade output and individual restart outcomes.

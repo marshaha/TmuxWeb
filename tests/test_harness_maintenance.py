@@ -42,6 +42,36 @@ class HostMaintenanceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     maintenance.perform("claude", "2.1.0")
 
+    def test_native_kimi_upgrade_rechecks_version_and_uses_unattended_command(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, PATH="/usr/bin:/bin"):
+            binary = Path(tmp)/".kimi-code/bin/kimi"
+            binary.parent.mkdir(parents=True)
+            binary.write_text('#!/bin/sh\ncase "$*" in\n'
+                              '  --version) cat "$HOME/version";;\n'
+                              '  "upgrade --yes") echo 2.8.1 > "$HOME/version";;\n'
+                              '  *) exit 2;;\nesac\n')
+            binary.chmod(0o700)
+            (Path(tmp)/"version").write_text("2.7.2")
+            self.assertTrue(maintenance.inspect("kimi")["upgrade"])
+            self.assertEqual(maintenance.perform("kimi", "2.7.2"), {"previous":"2.7.2","current":"2.8.1"})
+            with self.assertRaisesRegex(ValueError, "版本发生变化"):
+                maintenance.perform("kimi", "2.7.2")
+
+    def test_kimi_probe_failure_can_recover_and_keeps_the_verified_version(self):
+        with patch.object(maintenance, "executable", return_value="/fixture/kimi"), \
+                patch.object(maintenance, "output", side_effect=[subprocess.TimeoutExpired("kimi", 15),
+                    subprocess.CompletedProcess([], 0, "kimi 2.8.1"), subprocess.CompletedProcess([], 0, "2.8.1")]), \
+                patch.object(maintenance, "updater", side_effect=[OSError(), ["kimi", "upgrade", "--yes"]]) as updater:
+            first = maintenance.inspect("kimi")
+            self.assertFalse(first["upgrade"])
+            self.assertIn("超时", first["probe_error"])
+            updater.assert_not_called()
+            second = maintenance.inspect("kimi")
+            self.assertEqual(second["version"], "2.8.1")
+            self.assertIn("升级方式", second["probe_error"])
+            self.assertFalse(second["upgrade"])
+            self.assertTrue(maintenance.inspect("kimi")["upgrade"])
+
     def test_host_jobs_and_federation_authorization(self):
         client, _, grants = make_client()
         calls = []
@@ -89,7 +119,15 @@ class HostMaintenanceTests(unittest.TestCase):
             client.post("/login",data={"password":"unit-test-admin-password"})
             bad = {"panes":[{"pane":"other~%4","provider":"codex"}]}
             self.assertEqual(client.post(path+"/restart-batch",json=bad).status_code,422)
-            self.assertEqual(client.post(path+"/restart-batch",json=targets).json()["total"],2)
+            mixed = {"panes":[{"pane":"%4","provider":"codex"},{"pane":"%4","provider":"kimi"}]}
+            self.assertEqual(client.post(path+"/restart-batch", json=mixed).status_code, 422)
+            client.post("/api/fed/policy", json={"admin":True})
+            grant = grants.issue("admin", ["view","admin"], "all", 600)
+            self.assertEqual(client.post("/api/fed/harnesses/restart-batch", json=mixed,
+                                         headers={"Authorization":"Bearer "+grant["token"]}).status_code, 422)
+            restart.assert_not_called()
+            response = client.post(path+"/restart-batch",json=targets).json()
+            self.assertEqual((response["provider"], response["total"]), ("codex",2))
             self.assertTrue(entered.wait(4))
             try:
                 self.assertEqual(client.post(path+"/restart-batch",json=targets).status_code,409)

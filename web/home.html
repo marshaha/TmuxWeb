@@ -233,6 +233,7 @@
   #harness-panel summary{cursor:pointer;font-weight:600;font-size:14px}
   .harness-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px 9px;padding-block:6px;min-width:0}
   .harness-row select{max-width:100%;min-width:0;width:auto;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:7px;padding:5px}
+  #harness-panel [hidden]{display:none}
   .harness-row button{flex:none;white-space:nowrap}
   #harness-panel pre{box-sizing:border-box;max-width:100%;max-height:8em;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:6px 8px;margin:4px 0;background:var(--card);border:1px solid var(--line);border-radius:6px;font-size:12px}
   #harness-progress{max-width:100%;height:.6em}
@@ -307,8 +308,7 @@
   <details id="harness-panel">
     <summary>服务器 CLI 版本</summary>
     <div class="harness-row"><select id="harness-host" aria-label="选择服务器"></select>
-      <button class="chip-btn" id="harness-refresh" type="button">刷新版本</button>
-      <button class="chip-btn" id="harness-all" type="button" disabled>全部重启续聊</button></div>
+      <button class="chip-btn" id="harness-refresh" type="button">刷新版本</button></div>
     <div id="harness-status" role="status"></div>
     <div id="harness-job" role="status"></div><pre id="harness-log" hidden></pre>
     <div id="harness-batch" role="status"></div>

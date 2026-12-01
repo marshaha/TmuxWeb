@@ -6026,12 +6026,13 @@ def create_app(
             try:
                 async with harness_slots:
                     result = await harness_worker(transport)
-                harness_cache[key] = (time.monotonic(), result)
+                ttl = 15 if any(item.get("probe_error") for item in result["items"]) else 300
+                harness_cache[key] = (time.monotonic() + ttl, result)
                 return result
             finally:
                 harness_probes.pop(key, None)
         job = harness_jobs.get(key, {})
-        if previous and ((not refresh and time.monotonic()-previous[0] < 300) or job.get("running")):
+        if previous and ((not refresh and time.monotonic() < previous[0]) or job.get("running")):
             result = previous[1]
         else:
             if key not in harness_probes:
@@ -6113,8 +6114,12 @@ def create_app(
 
     async def start_restart_batch(host, payload):
         transport, key = host_transport(host)
+        providers = {item.provider for item in payload.panes}
+        if len(providers) != 1:
+            raise HTTPException(422, "一次只能重启同一种 CLI 的会话")
+        provider = providers.pop()
         targets = {item.pane:item for item in payload.panes}
-        if any(item.provider not in pane_restart.SUPPORTED_PROVIDERS for item in targets.values()):
+        if provider not in pane_restart.SUPPORTED_PROVIDERS:
             raise HTTPException(422, "此工具不支持重启续聊")
         if isinstance(transport, federation.FedTransport):
             try:
@@ -6128,7 +6133,7 @@ def create_app(
         if (harness_jobs.get(key, {}).get("running") or harness_batches.get(key, {}).get("running")
                 or any(split_pane_ref(ref)[0] == key for ref in restarting_panes)):
             raise HTTPException(409, "主机上已有维护任务")
-        batch = {"running":True, "total":len(targets), "done":0, "results":[], "active":""}
+        batch = {"provider":provider, "running":True, "total":len(targets), "done":0, "results":[], "active":""}
         harness_batches[key] = batch
         async def run_batch():
             try:

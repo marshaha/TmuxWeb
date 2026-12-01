@@ -2,12 +2,13 @@
 window.mountHarnessMaintenance = function (api) {
   const byId = id => document.getElementById(id);
   const panel = byId('harness-panel'), hostSelect = byId('harness-host'), rows = byId('harness-rows');
-  const notice = byId('harness-status'), refresh = byId('harness-refresh'), all = byId('harness-all');
+  const notice = byId('harness-status'), refresh = byId('harness-refresh');
   const jobStatus = byId('harness-job'), log = byId('harness-log'), batchStatus = byId('harness-batch');
   const progress = byId('harness-progress'), results = byId('harness-results');
   const resumable = new Set(['codex', 'claude', 'hermes', 'kimi']);
   const controls = new Map(), pending = new Set();
-  let hosts = [], visible = '', data = null, generation = 0, timer = 0, available = [];
+  let hosts = [], visible = '', data = null, generation = 0, timer = 0;
+  let detecting = false;
   const post = body => ({method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
   const host = () => hosts.find(h => h.id === hostSelect.value);
   const url = id => '/api/hosts/'+encodeURIComponent(id)+'/harnesses';
@@ -28,9 +29,10 @@ window.mountHarnessMaintenance = function (api) {
   function button(title) {
     const node = element('button', title);
     node.className = 'chip-btn';
+    node.type = 'button';
     return node;
   }
-  async function action(run) {
+  async function action(run, subject) {
     const id = visible;
     if (pending.has(id)) return;
     pending.add(id);
@@ -48,37 +50,40 @@ window.mountHarnessMaintenance = function (api) {
         }
       }
     } catch (error) {
-      if (id === visible) text(notice, error.message);
+      if (id === visible) text(notice, subject+' · '+error.message);
     } finally {
       pending.delete(id);
       if (id === visible) await load();
     }
   }
-  function batch(panes) {
+  function batch(name, panes) {
     const current = host();
-    if (!panes.length || !confirm('在 '+(current.name||current.id)+' 重启 '+panes.length+
-      ' 个会话并接回原对话？忙碌或无法核对身份的窗格将跳过。')) return;
+    if (!panes.length || !confirm('在 '+(current.name||current.id)+' 重启 '+panes.length+' 个 '+name+
+      ' 会话并接回原对话？终端滚动记录会清空。忙碌或无法核对身份的窗格将跳过。')) return;
     const targets = panes.map(p => ({pane:p.id.split('~').pop(),provider:p.provider,pid:String(p.pane_pid||'')}));
-    action(() => api(url(current.id)+'/restart-batch',post({panes:targets})));
+    action(() => api(url(current.id)+'/restart-batch',post({panes:targets})), name);
   }
   function makeRow(item) {
     const row = element('div'), version = element('span'), upgrade = button('升级');
-    const select = element('select'), restart = button('重启续聊');
+    const select = element('select'), restart = button('重启续聊'), restartAll = button('全部重启续聊');
     row.className = 'harness-row';
+    row.setAttribute('role','group');
+    row.setAttribute('aria-label',item.name+' 会话管理');
     select.setAttribute('aria-label',item.name+' 对话');
-    row.append(element('strong',item.name),version,upgrade,select,restart);
+    row.append(element('strong',item.name),version,upgrade,select,restart,restartAll);
     rows.append(row);
-    const control = {row,version,upgrade,select,restart,panes:[],item};
+    const control = {row,version,upgrade,select,restart,restartAll,panes:[],item};
+    restartAll.onclick = () => batch(item.name, control.panes);
     upgrade.onclick = () => {
       const current = host(), cli = control.item;
+      if (cli.probe_error) return load(true);
       if (confirm('在 '+(current.name||current.id)+' 升级 '+cli.name+' '+cli.version+'？'))
-        action(() => api(url(current.id),post({name:cli.name,version:cli.version})));
+        action(() => api(url(current.id),post({name:cli.name,version:cli.version})), cli.name);
     };
     restart.onclick = () => {
-      if (select.value === '*') return batch(control.panes);
       const pane = control.panes.find(p => p.id === select.value);
       if (!pane || !confirm('重启 '+label(pane)+' 并接回原对话？终端滚动记录会清空。')) return;
-      action(async () => ({...await api('/api/panes/'+encodeURIComponent(pane.id)+'/restart-resume',post({})),target:pane.id}));
+      action(async () => ({...await api('/api/panes/'+encodeURIComponent(pane.id)+'/restart-resume',post({})),target:pane.id}), item.name+' · '+label(pane));
     };
     return control;
   }
@@ -88,8 +93,7 @@ window.mountHarnessMaintenance = function (api) {
     const locked = pending.has(visible) || data.can_manage === false || job.running || task.running;
     const installed = data.items.filter(item => item.installed);
     const panes = (host().panes || []).filter(p => resumable.has(p.provider) &&
-      (p.id.startsWith(visible+'~') || visible === 'localhost') && /^%\d+$/.test(p.id.split('~').pop()) && p.id.split('~').length <= 2);
-    available = panes;
+      (visible === 'localhost' ? /^%\d+$/.test(p.id) : p.id.startsWith(visible+'~') && /^%\d+$/.test(p.id.slice(visible.length+1))));
     for (const [name, control] of controls) {
       if (!installed.some(item => item.name === name)) {control.row.remove(); controls.delete(name);}
     }
@@ -98,21 +102,19 @@ window.mountHarnessMaintenance = function (api) {
       const c = controls.get(item.name);
       c.item = item;
       c.panes = panes.filter(p => p.provider === item.name);
-      text(c.version,item.version || '版本未知');
-      text(c.upgrade,item.upgrade ? '升级' : '手动升级');
-      c.upgrade.disabled = Boolean(locked || !item.upgrade);
+      text(c.version,[item.version,item.probe_error].filter(Boolean).join(' · ') || '版本未知');
+      text(c.upgrade,item.probe_error ? '重新检测' : item.upgrade ? '升级' : '手动升级');
+      c.upgrade.disabled = Boolean(item.probe_error ? detecting || job.running : locked || !item.upgrade);
       const entries = c.panes.map(p => [p.id,label(p)]);
-      if (entries.length > 1) entries.push(['*','全部 '+item.name+' 会话（'+entries.length+'）']);
+      text(c.restartAll,'全部重启续聊（'+entries.length+'）');
       options(c.select,entries);
-      c.restart.hidden = c.select.hidden = !entries.length;
-      c.restart.disabled = c.select.disabled = Boolean(locked);
+      c.restartAll.hidden = c.restart.hidden = c.select.hidden = !entries.length;
+      c.restartAll.disabled = c.restart.disabled = c.select.disabled = Boolean(locked);
     }
-    all.disabled = Boolean(locked || !available.length);
-    text(all,'全部重启续聊'+(available.length?'（'+available.length+'）':''));
     const seconds = Math.max(0, Math.floor(Date.now()/1000-(job.started || Date.now()/1000)));
     const phase = {queued:'等待执行',check:'检查安装',install:'运行升级命令',verify:'核对新版本',failed:'升级失败'};
     text(jobStatus,job.running ? job.name+' · '+(phase[job.phase]||'正在升级')+' · '+seconds+' 秒' :
-      job.error || (job.current ? job.name+'：'+job.previous+' → '+job.current :
+      (job.error ? job.name+' · '+job.error : '') || (job.current ? job.name+'：'+job.previous+' → '+job.current :
         data.can_manage === false ? '此节点授权仅可查看版本' : installed.length ? '' : '未发现已安装的 CLI'));
     text(log, job.output || '');
     log.hidden = !job.output;
@@ -121,7 +123,7 @@ window.mountHarnessMaintenance = function (api) {
     if (task.total) {progress.max = task.total; progress.value = done;}
     const counts = status => outcomes.filter(r => r.status === status).length;
     const paneNames = new Map(panes.map(p => [p.id.split('~').pop(),label(p)]));
-    text(batchStatus,task.total ? '已处理 '+done+'/'+task.total+' · 已续聊 '+counts('resumed')+
+    text(batchStatus,task.total ? (task.provider ? task.provider+' · ' : '')+'已处理 '+done+'/'+task.total+' · 已续聊 '+counts('resumed')+
       ' · 跳过 '+counts('skipped')+' · 失败 '+counts('failed')+
       (task.active?' · 正在处理 '+(paneNames.get(task.active)||task.active):'') : '');
     text(results,outcomes.filter(r => r.status !== 'resumed').map(r =>
@@ -132,26 +134,29 @@ window.mountHarnessMaintenance = function (api) {
     const seq = ++generation, current = host();
     clearTimeout(timer);
     if (!panel.open || document.hidden || !current) return;
+    detecting = force;
     if (visible !== current.id) {
-      visible = current.id; data = null; available = []; controls.clear(); rows.replaceChildren();
+      visible = current.id; data = null; controls.clear(); rows.replaceChildren();
       text(notice,'正在读取版本…'); text(jobStatus,''); text(batchStatus,'');
-      log.hidden = results.hidden = progress.hidden = true; all.disabled = true;
+      log.hidden = results.hidden = progress.hidden = true;
     }
+    if (force) {text(notice,'正在重新检测版本…'); render();}
     try {
       const next = await api(url(current.id)+(force?'?refresh=1':''));
       if (seq !== generation || !panel.open) return;
-      if (!data || notice.dataset.readError) {text(notice,''); delete notice.dataset.readError;}
+      detecting = false;
+      if (force || !data || notice.dataset.readError) {text(notice,''); delete notice.dataset.readError;}
       data = next;
       render();
     } catch (error) {
       if (seq !== generation || !panel.open) return;
+      detecting = false;
       notice.dataset.readError = '1'; text(notice,error.message);
       if (data) render();
     }
     if (data?.job?.running || data?.batch?.running)
       timer = setTimeout(load,3500);
   }
-  all.onclick = () => batch(available);
   hostSelect.onchange = () => load();
   refresh.onclick = () => load(true);
   panel.ontoggle = () => load();

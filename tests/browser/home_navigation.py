@@ -22,6 +22,7 @@ def main():
             batch = {}
             inventory = [{"name":"codex","installed":True,"version":"1.2.3","upgrade":True},
                          {"name":"hermes","installed":True,"version":"2.0.0","upgrade":False}]
+            inventory.append({"name":"kimi","installed":True,"version":"","upgrade":False,"probe_error":"版本检测超时"})
             def route(req):
                 url = urlsplit(req.request.url)
                 if url.path == "/api/hosts":
@@ -34,11 +35,14 @@ def main():
                         writes.append(req.request.post_data_json)
                         job.update(running=True,name="codex",phase="install",output="Downloading 27%")
                         return req.fulfill(json=job)
+                    if url.query == "refresh=1":
+                        inventory[-1] = {"name":"kimi","installed":True,"version":"2.8.1","upgrade":True}
                     return req.fulfill(json={"items":inventory,"job":job,"batch":batch})
                 if url.path.endswith("/restart-batch"):
                     targets = req.request.post_data_json["panes"]
                     writes.append([t["pane"] for t in targets])
-                    batch.update(total=len(targets),done=len(targets),results=[
+                    assert len({t["provider"] for t in targets}) == 1
+                    batch.update(provider=targets[0]["provider"],total=len(targets),done=len(targets),results=[
                         {"pane":t["pane"],"status":"skipped","detail":"忙碌"} for t in targets])
                     return req.fulfill(json=batch)
                 if url.path.endswith("/restart-resume"):
@@ -63,7 +67,14 @@ def main():
             panel = page.locator("#harness-panel")
             panel.locator("summary").click()
             page.locator("#harness-host").select_option("test-node")
-            button = panel.get_by_role("button",name="升级",exact=True)
+            kimi = panel.get_by_role("group", name="kimi 会话管理")
+            expect(kimi).to_contain_text("版本检测超时")
+            kimi.get_by_role("button",name="重新检测").click()
+            expect(kimi.get_by_role("button",name="升级")).to_be_enabled()
+            expect(kimi).to_contain_text("2.8.1")
+            expect(kimi.get_by_role("button",name="全部重启续聊")).to_have_count(0)
+            codex = panel.get_by_role("group",name="codex 会话管理")
+            button = codex.get_by_role("button",name="升级",exact=True)
             expect(button).to_be_enabled()
             page.once("dialog",lambda dialog:dialog.dismiss())
             button.click()
@@ -91,20 +102,24 @@ def main():
             expect(page.locator("#harness-status")).to_contain_text("original-session")
             expect(panel.get_by_role("link",name="打开原对话")).to_have_attribute("href","/?pane=test-node~%2599")
             assert writes == [{"name":"codex","version":"1.2.3"}, "/api/panes/test-node~%2599/restart-resume"]
-            picker.select_option("*")
-            page.once("dialog",lambda dialog:dialog.accept())
-            restart.click()
+            dialogs = []
+            def accept(dialog):
+                dialogs.append(dialog.message)
+                dialog.accept()
+            page.once("dialog",accept)
+            codex.get_by_role("button", name="全部重启续聊（2）").click()
+            assert "Test node" in dialogs[-1] and "2 个 codex" in dialogs[-1]
             expect(panel.locator("#harness-batch")).to_contain_text("已处理 2/2")
             expect(panel.locator("#harness-progress")).to_have_attribute("value","2")
-            everyone = panel.get_by_role("button",name="全部重启续聊",exact=False)
+            everyone = panel.get_by_role("group",name="hermes 会话管理").get_by_role("button",name="全部重启续聊（1）")
             page.once("dialog",lambda dialog:dialog.dismiss())
             everyone.click()
             assert len(writes)==3
             page.once("dialog",lambda dialog:dialog.accept())
             everyone.click()
-            expect(panel.locator("#harness-batch")).to_contain_text("已处理 3/3")
+            expect(panel.locator("#harness-batch")).to_contain_text("hermes · 已处理 1/1")
             expect(panel.locator("#harness-results")).to_contain_text("忙碌")
-            assert writes[-2:]==[["%99","%100"],["%99","%100","%101"]]
+            assert writes[-2:]==[["%99","%100"],["%101"]]
             for control in panel.locator("summary,select,button").all():
                 assert control.evaluate("e=>e.getBoundingClientRect().right<=innerWidth && (e.tagName==='SELECT'||e.scrollWidth<=e.clientWidth+1)")
             panel.locator("summary").click()
