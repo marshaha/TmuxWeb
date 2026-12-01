@@ -56,7 +56,7 @@ def main():
                         return r.fulfill(json={"panes":[], "outbound":[outbound, dict(outbound, id="ef"*6, question="进度？")]
                                                if "sender=omen" in r.request.url else []})
                     if path.endswith("/transcript"):
-                        return r.fulfill(json={"provider":"codex","session_id":"demo","mtime":len(displayed),"messages":displayed,"signature":str(len(displayed))})
+                        return r.fulfill(json={"provider":"codex","session_id":"demo","mtime":len(displayed),"messages":displayed,"signature":f"{len(displayed)}:{displayed[-1]['id']}"})
                     return r.fulfill(json={"panes":[],"messages":[],"items":[],"prefs":{}})
                 page.route("**/*",route)
                 page.route_web_socket("**/*",lambda ws:None)
