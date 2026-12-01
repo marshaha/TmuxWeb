@@ -125,7 +125,8 @@ class HostRelayTests(unittest.TestCase):
         self.assertEqual(self.rpc("tools/list").status_code, 401)
         self.token = sibling_token
         self.assertEqual(self.tool("list_agents")["agents"][0]["target"], self.route["target"])
-        self.assertEqual(self.owner.post("/api/relay/grants", json=dict(route, target="#999999")).status_code, 404)
+        self.assertEqual(self.owner.post("/api/relay/grants", json=dict(route, target="#99999")).status_code, 404)
+        self.assertEqual(self.owner.post("/api/relay/grants", json=dict(route, target="#999999")).status_code, 422)
 
     def test_grant_boundaries_and_revocation(self):
         target = self.route["target"]
