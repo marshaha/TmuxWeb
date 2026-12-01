@@ -14,7 +14,7 @@ everything TmuxWeb knows about a harness:
 | `gated` | the provider opts into `needs_input` only with a real decision signal (hermes: `False`) |
 | `hook_template` / `hook_waiting` / `hook_clearing` | hook config file + which event names mean waiting/clearing |
 | `model_presets` / `model_switch_template` / `provider_label` | the `/model` picker |
-| `resume_template` | restart/resume flags — **interface only** (PR #23 plugs in here later; no restart feature in this PR) |
+| `resume_template` | flags used to resume one known session after a CLI restart |
 | `transcript_source` | how the transcript is read — see below |
 
 The server imports the registry directly (`agent_status.py`,

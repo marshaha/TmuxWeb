@@ -54,8 +54,7 @@ class ProviderSpec:
     native_form: object = field(default=None, repr=False)
 
     def resume_argv(self, session_id: str) -> list:
-        """Restart/resume flags for a session id (interface only; the
-        restart feature itself lives in PR #23, not here)."""
+        """Restart/resume flags for a specific conversation."""
         return [part.replace("{session_id}", session_id)
                 for part in self.resume_template]
 

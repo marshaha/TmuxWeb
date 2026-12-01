@@ -343,6 +343,48 @@ hermes_agent_pid() {  # $1=pane_pid
   done
   return 1
 }
+# The agent's own argv, for restart-and-resume: the pane root is often a shell,
+# so walk the tree like session_hint, but only the executable (or the script an
+# interpreter runs) names the agent — a shell whose -c string merely mentions
+# one is not the agent, its child is.
+agent_args() {
+  root=${1:-0}
+  [ -n "$root" ] || return 1
+  kids=$(pgrep -P "$root" 2>/dev/null)
+  grand=$(for child in $kids; do pgrep -P "$child" 2>/dev/null; done)
+  great=$(for child in $grand; do pgrep -P "$child" 2>/dev/null; done)
+  for pid in $root $kids $grand $great; do
+    [ -n "$pid" ] || continue
+    args=$(ps -o args= -p "$pid" 2>/dev/null) || continue
+    [ -n "$args" ] || continue
+    first=${args%% *}
+    base=$(basename "$first" 2>/dev/null)
+    case "$base" in
+      claude|claude.*|claude-*|codex|codex.*|codex-*|kimi|kimi.*|kimi-*|hermes|hermes.*|hermes-*)
+        printf '%s' "$args"; return 0 ;;
+    esac
+    case "$base" in
+      node|nodejs|python|python3|bash|sh|zsh|dash)
+        script=""
+        for word in $args; do
+          [ "$word" = "$first" ] && continue
+          case "$word" in
+            -c|--command|-e) break ;;  # the next word is a command string, not a script
+            -*) continue ;;
+            *) script=$word; break ;;
+          esac
+        done
+        [ -n "$script" ] || continue
+        sbase=$(basename "$script" 2>/dev/null)
+        case "$sbase" in
+          claude|claude.*|claude-*|codex|codex.*|codex-*|kimi|kimi.*|kimi-*|hermes|hermes.*|hermes-*)
+            printf '%s' "$args"; return 0 ;;
+        esac
+        ;;
+    esac
+  done
+  return 1
+}
 args_match() {  # $1=args $2=agent 名
   case "$1" in
     *"/$2 "*|*"/$2"|*"/$2-"*|"$2 "*|"$2"|"$2-"*) return 0 ;;
@@ -386,6 +428,17 @@ title=${rest%%"$sep"*}
 command=${rest##*"$sep"}
 provider=$(detect_provider "$(${TMUX_BIN:-tmux} display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)" "$command") || provider=""
 [ -n "$provider" ] || error "unsupported pane command: $command" 22
+
+# Restart-and-resume only needs the live argv, not the transcript: answer it
+# here so the caller pays one round trip instead of a full discovery.
+if [ "${TMUXWEB_RESTART_INFO:-0}" = 1 ]; then
+  pane_pid=$(${TMUX_BIN:-tmux} display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)
+  hint=$(session_hint "$pane_pid") || hint=""
+  args=$(agent_args "$pane_pid") || args=""
+  printf 'TMUXWEB_PROVIDER%s%s\nTMUXWEB_SESSION%s%s\nTMUXWEB_ARGV%s%s\nTMUXWEB_PANE_PID%s%s\n' \
+    "$sep" "$provider" "$sep" "$hint" "$sep" "$args" "$sep" "$pane_pid"
+  exit 0
+fi
 
 if [ "$provider" = claude ]; then
   proj=$HOME/.claude/projects/$(printf '%s' "$cwd" | sed 's/[^A-Za-z0-9]/-/g')
@@ -821,6 +874,28 @@ def store_cache_entry(key: tuple, entry: dict) -> None:
             oldest = sorted(TRANSCRIPT_CACHE.items(), key=lambda item: item[1].get("at", 0))
             for old_key, _value in oldest[:len(TRANSCRIPT_CACHE) - TRANSCRIPT_CACHE_SIZE]:
                 TRANSCRIPT_CACHE.pop(old_key, None)
+
+
+def _parse_info_output(text: str) -> dict:
+    """``TMUXWEB_*<::>value`` lines from a helper that prints no payload
+    (restart info): the same header shape as parse_transcript_response,
+    without requiring a TMUXWEB_PAYLOAD marker."""
+    info = {}
+    for line in (text or "").splitlines():
+        if "<::>" not in line:
+            continue
+        key, value = line.split("<::>", 1)
+        info[key.strip()] = value.strip()
+    return info
+
+
+def _split_argv(text: str) -> list[str]:
+    """Best-effort argv split for a ``ps -o args=`` line: quoted arguments
+    survive shlex; a malformed line falls back to plain whitespace."""
+    try:
+        return shlex.split(text or "")
+    except ValueError:
+        return (text or "").split()
 
 
 def parse_transcript_response(stdout: bytes) -> tuple[dict, str]:
@@ -2762,6 +2837,51 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
                 states.update(part_states)
                 decisions.update(part_decisions)
         return states, decisions
+
+    def restart_info(self, pane_id: str, pane: dict | None = None) -> dict:
+        """The live agent argv + session hint for a pane, in one round trip.
+
+        The transcript script's restart-info mode answers without locating a
+        session file: the pane's own process tree already knows both.
+        """
+        if not PANE_ID_RE.fullmatch(pane_id):
+            raise ValueError("invalid pane id")
+        command = ("TMUXWEB_RESTART_INFO=1 sh -c " + shlex.quote(REMOTE_TRANSCRIPT_SCRIPT)
+                   + " sh " + shlex.quote(pane_id) + " 1")
+        completed = self.run(command, timeout=self.probe_timeout)
+        if completed.returncode != 0:
+            detail = completed.stderr.decode(errors="replace").strip()
+            raise RuntimeError(detail or "remote restart info failed")
+        info = _parse_info_output(completed.stdout.decode(errors="replace"))
+        if info.get("TMUXWEB_ERROR"):
+            raise RuntimeError(info["TMUXWEB_ERROR"])
+        provider = info.get("TMUXWEB_PROVIDER") or ""
+        argv = _split_argv(info.get("TMUXWEB_ARGV") or "")
+        return {"provider": provider, "session_id": transcript_reader.explicit_resume_id(provider, argv),
+                "argv": argv, "pane_pid": info.get("TMUXWEB_PANE_PID") or ""}
+
+    def hermes_finished(self, session):
+        from tmuxweb import harness_maintenance
+        source = Path(harness_maintenance.__file__).read_bytes()
+        cmd = shlex.join(["python3", "-I", "-", "hermes-finished", session])
+        reply = self.run(cmd, input_bytes=source, timeout=self.probe_timeout, resolve_tmux=False)
+        return reply.returncode == 0 and reply.stdout.strip() == b"true"
+
+    def restart_status(self, pane_id):
+        if not PANE_ID_RE.fullmatch(pane_id):
+            raise ValueError("invalid pane")
+        args = shlex.join(["sh", "-c", REMOTE_TRANSCRIPT_SCRIPT, "sh", pane_id, "1"])
+        reply = self.run("TMUXWEB_STRICT_TURN=1 TMUXWEB_STATUS_ONLY=1 " + args, timeout=self.probe_timeout)
+        return _parse_info_output(reply.stdout.decode(errors="replace")).get("TMUXWEB_STATUS") if not reply.returncode else None
+
+    def restart_resume(self, pane_id, argv, pane=None, term_wait=None):
+        from tmuxweb import pane_restart
+        args = pane_restart.guarded_respawn(pane_id, pane["pane_pid"], argv, self.probe_agents())
+        completed = self.run('${TMUX_BIN:-tmux} ' + shlex.join(args), timeout=self.probe_timeout)
+        if completed.returncode:
+            raise RuntimeError("远端 tmux 无法重启窗格")
+        if completed.stdout.strip():
+            raise pane_restart.RestartResumeError("窗格进程已变化，请刷新")
 
     def send_key(self, pane_id: str, key: str, pane: dict | None = None) -> None:
         self.send_keys(pane_id, [key], pane=pane)

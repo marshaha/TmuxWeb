@@ -229,7 +229,13 @@
     /* iOS zooms the page when a field under 16px takes focus and never zooms back out */
     @media(max-width:760px){input,textarea,select{font-size:16px!important}}
   .create-project-link{color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:5px 8px;font-size:12px;max-width:100%;overflow-wrap:anywhere;text-decoration:none}
-</style>
+  #harness-panel{margin-block:12px;padding:10px 14px;background:var(--card);border:1px solid var(--line);border-radius:12px}
+  #harness-panel summary{cursor:pointer;font-weight:600;font-size:14px}
+  .harness-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px 9px;padding-block:6px;min-width:0}
+  .harness-row select{max-width:100%;min-width:0;width:auto;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:7px;padding:5px}
+  .harness-row button{flex:none;white-space:nowrap}
+  #harness-status{overflow-wrap:anywhere;color:var(--muted);font-size:13px}
+  </style>
 <link rel="stylesheet" href="/assets/theme.css">
 <script src="/assets/theme.js"></script>
   <link rel="stylesheet" href="/assets/sidebar-toolbar.css?v=1">
@@ -296,6 +302,12 @@
 
 <main>
   <div class="stats" id="stats"></div>
+  <details id="harness-panel">
+    <summary>服务器 CLI 版本</summary>
+    <div class="harness-row"><select id="harness-host" aria-label="选择服务器"></select>
+      <button class="chip-btn" id="harness-refresh" type="button">刷新版本</button></div>
+    <div id="harness-status" role="status"></div><div id="harness-rows"></div>
+  </details>
   <div id="board">
     <h2>收藏 <span class="count" id="fav-count">0</span></h2>
     <div class="grid" id="favorites"></div>
@@ -358,8 +370,11 @@
 <script src="/assets/pane-preview.js"></script>
 <script src="/assets/home-card-detail.js"></script>
 <script src="/assets/shell.js"></script>
+<script src="/assets/harness-maintenance.js"></script>
 <script>
   const $=id=>document.getElementById(id);
+  const updateHarnessHosts = window.mountHarnessMaintenance(api);
+  updateHarnessHosts([]);
   const state={board:null,favorites:new Set(),query:'',timer:null,seq:0,hosts:[],states:new Map(),stale:false};
   // The board is painted from this snapshot on the way back from the console, so
   // navigation feels instant; the live answer replaces it a moment later.
@@ -776,7 +791,7 @@
   // the tree stays empty, exactly like /grid's fallback.
   const shell=window.TmuxShell?TmuxShell.mount({
     onPane:paneId=>{location=consoleUrl(paneId);},
-    onHosts:hosts=>{state.hosts=hosts||[];writeCache();},
+    onHosts:hosts=>{state.hosts=hosts||[];updateHarnessHosts(state.hosts);writeCache();},
     onStar:(paneId,on)=>{toast(on?'已收藏到主页':'已取消收藏');load();},
   }):null;
 
@@ -785,7 +800,7 @@
     // paint first, ask the server second
     state.board=cached.board;
     refreshPreviewEntries();
-    state.hosts=cached.hosts||[];
+    state.hosts=cached.hosts||[];updateHarnessHosts(state.hosts);
     state.favorites=new Set((cached.board.favorites||[]).map(item=>item.pane));
     state.stale=true;
     if(shell){shell.setHosts(state.hosts);shell.setFavorites([...state.favorites]);}

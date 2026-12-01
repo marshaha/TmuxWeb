@@ -124,13 +124,13 @@ class RegistryShapeTests(unittest.TestCase):
             agent_models.switch_command("gemini", "x")
 
     def test_resume_argv_is_interface_only(self):
-        """Flags only — no restart feature in this PR (PR #23 plugs in here)."""
+        """Each CLI gets its own explicit session selector."""
         self.assertEqual(providers.get("claude").resume_argv("sess-1"),
                          ["--resume", "sess-1"])
         self.assertEqual(providers.get("codex").resume_argv("thread-1"),
                          ["resume", "thread-1"])
         self.assertEqual(providers.get("kimi").resume_argv("sess-1"),
-                         ["--resume", "sess-1"])
+                         ["--session", "sess-1"])
         self.assertEqual(providers.get("hermes").resume_argv("sess-1"),
                          ["--resume", "sess-1"])
 

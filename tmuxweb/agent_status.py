@@ -251,7 +251,7 @@ status_of() {  # $1 = provider, $2 = session file -> busy|idle|unknown
               esac ;;
     esac
   fi
-  if [ "$_st" = busy ] && [ -n "$2" ] && [ -f "$2" ]; then
+  if [ "${TMUXWEB_STRICT_TURN:-0}" != 1 ] && [ "$_st" = busy ] && [ -n "$2" ] && [ -f "$2" ]; then
     _mt=$(stat -c %Y -- "$2" 2>/dev/null || stat -f %m -- "$2" 2>/dev/null || echo 0)
     if [ -n "$_mt" ] && [ "$_mt" -gt 0 ]; then
       _age=$(( $(date +%s) - _mt ))

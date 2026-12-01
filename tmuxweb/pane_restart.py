@@ -1,0 +1,206 @@
+"""Restart one agent pane in place and resume its session (重启并恢复).
+
+Context lives in the session file, not in the TUI process: after the harness
+binary is upgraded, the pane is respawned with the installed CLI and the
+provider's resume flag, so the conversation continues under the new binary.
+
+The flow is deliberately conservative: it refuses when the session cannot be
+named, when the agent may still be mid-turn, and when the new process cannot
+be shown to have resumed the same session. A failed verification is reported,
+never papered over: a respawn into a fresh session would silently lose the
+conversation this exists to preserve.
+"""
+
+from __future__ import annotations
+
+import os
+import shlex
+import providers
+import re
+import time
+
+from tmuxweb import agent_status, harness_maintenance
+
+SUPPORTED_PROVIDERS = ("claude", "codex", "kimi", "hermes")
+SESSION_ID_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]{7,63}$")
+
+VERIFY_TIMEOUT_SECONDS = float(os.environ.get("TMUXWEB_RESTART_VERIFY_SECONDS", "30"))
+VERIFY_POLL_SECONDS = 2.0
+
+
+class RestartResumeError(RuntimeError):
+    """A 409-class refusal: unsafe to respawn, or the resume did not verify."""
+
+
+def _valid_session_id(session_id) -> bool:
+    return isinstance(session_id, str) and SESSION_ID_RE.match(session_id) is not None
+
+
+def guarded_respawn(pane_id, pid, argv, catalog):
+    """Let tmux compare the pane and PID in the same queue as the respawn."""
+    if not re.fullmatch(r"%[0-9]+", pane_id) or not re.fullmatch(r"[1-9][0-9]*", str(pid)):
+        raise RestartResumeError("无法确认原窗格进程")
+    provider = argv[0]
+    binary = next((item["path"] for item in catalog if item["name"] == provider), None)
+    if not binary or not os.path.isabs(binary):
+        raise RestartResumeError("找不到升级后的可执行文件")
+    # One tmux command string. Only the trusted catalog supplies the executable.
+    launch = '"$@"; code=$?; printf "\\nCLI exited (%s)\\n" "$code"; exec "${SHELL:-/bin/sh}"'
+    command = shlex.join(["respawn-pane", "-k", "-t", pane_id, "-c", "#{pane_current_path}",
+                          "/bin/sh", "-c", launch, "tmuxweb-resume", binary, *argv[1:]])
+    return ("if-shell", "-F", "-t", pane_id, f"#{{==:#{{pane_pid}},{pid}}}",
+            command, "display-message -p changed")
+
+
+def verify_resumed(get_info, get_session_id, session_id, old_pid,
+                   timeout=VERIFY_TIMEOUT_SECONDS, poll=VERIFY_POLL_SECONDS,
+                   sleep=time.sleep):
+    """Poll until the new process is provably the resumed one.
+
+    ``get_info`` returns {"pane_pid", "session_id"} for the live process tree;
+    ``get_session_id`` returns the transcript's session id, or None when the
+    transcript is not readable yet (a session with no messages has nothing to
+    read). Verified means the pane's root process changed, the live argv
+    carries --resume <session_id>, and the freshly read transcript agrees. Returns (verified, detail).
+    """
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    last_detail = "no verification attempt completed"
+    while True:
+        try:
+            info = get_info() or {}
+        except Exception:  # noqa: BLE001 - a failed probe is "not yet", not fatal
+            info = {}
+        new_pid = str(info.get("pane_pid") or "")
+        hint = str(info.get("session_id") or "")
+        pid_ok = bool(old_pid) and bool(new_pid) and new_pid != str(old_pid)
+        hint_ok = bool(hint) and hint == session_id
+        if pid_ok and hint_ok:
+            try:
+                transcript_id = get_session_id()
+            except Exception:  # noqa: BLE001
+                transcript_id = None
+            transcript_id = str(transcript_id) if transcript_id else None
+            if transcript_id is None:
+                last_detail = "transcript not yet readable"
+            elif transcript_id == session_id:
+                return True, "verified by pid + resume flag + transcript"
+            elif transcript_id:
+                return False, ("the transcript now shows session %s, not %s"
+                           % (transcript_id, session_id))
+        if not pid_ok:
+            last_detail = ("could not read the new pane process"
+                           if not new_pid else "the pane process has not been replaced yet")
+        elif not hint_ok:
+            last_detail = ("the new process shows no resume flag yet"
+                           if not hint else
+                           "the new process resumed session %s, not %s" % (hint, session_id))
+        if time.monotonic() >= deadline:
+            return False, last_detail
+        sleep(max(0.0, float(poll)))
+
+
+def default_idle_check(transport, pane_id, pane, provider, data):
+    """'idle' | 'busy' | 'unknown'. Local panes read their own session file
+    (the transcript's own file when it is known, so the verdict is about the
+    session being resumed, not a sibling in the same directory); remote panes
+    ask the host (status_many); Hermes has no turn-boundary record, so it
+    requires an explicit end-of-turn record from the same session."""
+    if provider == "hermes":
+        finished = getattr(transport, "hermes_finished", harness_maintenance.hermes_finished)
+        return "idle" if finished((data or {}).get("session_id", "")) else "unknown"
+    if (pane or {}).get("host_id") in (None, "localhost"):
+        path = (data or {}).get("path") or ""
+        try:
+            if path:
+                return agent_status.classify_lines(provider, agent_status.tail_lines(path))
+            return "unknown"
+        except Exception:  # noqa: BLE001 - a failed probe is "unknown", not idle
+            return "unknown"
+    try:
+        state = transport.restart_status(pane_id)
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    return state or "unknown"
+
+
+def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None,
+                       verify_timeout=VERIFY_TIMEOUT_SECONDS,
+                       verify_poll=VERIFY_POLL_SECONDS, sleep=time.sleep):
+    """The full flow. Raises RestartResumeError on any refusal or failed
+    verification; transport errors (TmuxError/RuntimeError/OSError) pass
+    through for the endpoint to report as 503."""
+    provider = (provider or "").lower()
+    if provider not in SUPPORTED_PROVIDERS:
+        raise ValueError("restart-and-resume is not supported for provider %r" % provider)
+    check = idle_check or default_idle_check
+    info = transport.restart_info(pane_id, pane=pane)
+    old_pid = str((info or {}).get("pane_pid") or "")
+    hint = str((info or {}).get("session_id") or "")
+    argv = list((info or {}).get("argv") or [])
+    if not old_pid:
+        raise RestartResumeError(
+            "could not read the pane process; refusing to respawn blind")
+    if not argv:
+        raise RestartResumeError(
+            "could not read the agent command for this pane; refusing to respawn blind")
+    if any(arg in ("app-server", "mcp-server", "--acp", "acp", "gateway", "--print", "--headless") for arg in argv):
+        raise RestartResumeError("该进程由适配器或服务托管，无法按交互 CLI 方式重启")
+    data = None
+    transcript_id = ""
+    try:
+        data = transport.transcript(pane_id, 1, refresh=True, pane=pane)
+        transcript_id = str((data or {}).get("session_id") or "")
+    except Exception:  # noqa: BLE001 - the argv hint below may still name the session
+        data = None
+    if info.get("provider") != provider or (hint and transcript_id and hint != transcript_id):
+        raise RestartResumeError("进程和聊天记录的身份不一致")
+    if not hint and transcript_id:
+        siblings = transport.list_panes()
+        if any(str(other.get("pane_id") or other.get("id")) != pane_id
+               and other.get("path") == pane.get("path")
+               and (other.get("provider") == provider or other.get("command") == pane.get("command"))
+               for other in siblings):
+            raise RestartResumeError("多个窗格共用目录，无法确认对话归属")
+        # Directory-based transcript discovery can find an old conversation even
+        # when there is only one live pane. Corroborate its last reply on screen.
+        messages = (data or {}).get("messages") or []
+        last = messages[-1] if messages else {}
+        text = last.get("text") or last.get("content") or ""
+        tail = "".join(text.split())[-80:] if isinstance(text, str) else ""
+        if (last.get("role") != "assistant" or len(tail) < 32
+                or tail not in "".join(transport.capture(pane_id, 120, pane=pane).split())):
+            raise RestartResumeError("当前窗格无法核对原对话，已保留运行中的 CLI")
+    session_id = hint or transcript_id
+    if not session_id:
+        raise RestartResumeError(
+            "no session could be named for this pane, so there is nothing safe to resume into")
+    if not _valid_session_id(session_id):
+        raise RestartResumeError(
+            "the session id %r does not look resumable" % session_id)
+    state = check(transport, pane_id, pane, provider, data)
+    if state != "idle":
+        raise RestartResumeError(
+            "the agent is %s; restart-and-resume only runs while it is idle" % state)
+    command = [provider, *providers.get(provider).resume_argv(session_id)]
+    pane = dict(pane, pane_pid=old_pid)
+    transport.restart_resume(pane_id, command, pane=pane)
+
+    def _info():
+        current = transport.restart_info(pane_id, pane=pane)
+        return current if current.get("argv") and current.get("provider") == provider else {}
+
+    def _session():
+        try:
+            current = transport.transcript(pane_id, 1, refresh=True)
+        except Exception:  # noqa: BLE001 - unreadable is "not yet", handled by verify
+            return None
+        return (current or {}).get("session_id") or None
+
+    ok, detail = verify_resumed(_info, _session, session_id, old_pid,
+                                timeout=verify_timeout, poll=verify_poll, sleep=sleep)
+    if not ok:
+        raise RestartResumeError(
+            "restarted, but the resume did not verify: %s" % detail)
+    return {"status": "resumed", "pane": pane_id, "provider": provider,
+            "session_id": session_id, "command": command, "verified": True,
+            "detail": detail}

@@ -29,10 +29,8 @@ IDLE_MARKERS = ('"type":"prompt.completed"', '"type":"turn.ended"')
 BUSY_MARKERS = ('"type":"prompt.submitted"', '"type":"llm.request"', '"type":"llm.response"',
                 '"type":"step.start"', '"type":"step.end"', '"type":"tool.call"',
                 '"type":"agent.message.appended"')
-# Resume flags, interface only (PR #23 plugs in here later):
-# `kimi --resume <id|index|latest>` (-r alias); --resume is a working
-# hidden alias of --session, verified live on the server 2026-11-15.
-RESUME_TEMPLATE = ("--resume", "{session_id}")
+# Both the Python CLI and Kimi Code 2.x accept an explicit session id.
+RESUME_TEMPLATE = ("--session", "{session_id}")
 TRANSCRIPT_SOURCE = (
     {"kind": "jsonl", "root": "~/.kimi-code/sessions",
      "layout": "wd_*/session_*/state.json + agents/main/wire.jsonl"},

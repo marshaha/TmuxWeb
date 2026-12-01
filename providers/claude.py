@@ -32,7 +32,7 @@ HOOK_CLEARING = ("stop",)
 GATED = True
 IDLE_MARKERS = ('"subtype":"turn_duration"', '"subtype":"stop_hook_summary"')
 BUSY_MARKERS = ('"type":"user"', '"type":"assistant"')
-# Resume flags, interface only (PR #23 plugs in here later): `claude
+# Resume flags: `claude
 # --resume <id>` — the same form resume_session_hint already parses
 # out of real process trees in transcript_reader.py.
 RESUME_TEMPLATE = ("--resume", "{session_id}")

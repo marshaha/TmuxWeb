@@ -715,6 +715,16 @@ class FedClient:
         path = "/api/fed/panes/" + urllib.parse.quote(pane_id, safe="") + "/position"
         return self._post_once(path, json.dumps(payload).encode(), 12)
 
+    def harness_versions(self, refresh=False):
+        return self._get("/api/fed/harnesses?refresh=" + str(int(refresh)), timeout=45)
+
+    def harness_upgrade(self, payload):
+        return self._post_once("/api/fed/harnesses", json.dumps(payload).encode(), 20)
+
+    def restart_resume(self, pane):
+        path = "/api/fed/panes/" + urllib.parse.quote(pane, safe="") + "/restart-resume"
+        return self._post_once(path, b"{}", 100)
+
     def _post_once(self, path, body, timeout):
         client = self
         if self.fallback_url:

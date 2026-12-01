@@ -17,8 +17,20 @@ def main():
             page = browser.new_page(viewport={"width":width,"height":844}, has_touch=width==390,
                                     service_workers="block")
             base = "http://tmuxweb.test"
+            writes = []
             def route(req):
                 url = urlsplit(req.request.url)
+                if url.path == "/api/hosts":
+                    return req.fulfill(json={"hosts":[{"id":"test-node","name":"Test node",
+                        "panes":[{"id":"test-node~%99","provider":"codex","session":"test","title":"A"*100}]}]})
+                if url.path == "/api/hosts/test-node/harnesses":
+                    if req.request.method == "POST":
+                        writes.append(req.request.post_data_json)
+                        return req.fulfill(json={"running":True})
+                    return req.fulfill(json={"items":[{"name":"codex","installed":True,"version":"1.2.3","upgrade":True}]})
+                if url.path.endswith("/restart-resume"):
+                    writes.append(url.path)
+                    return req.fulfill(json={"session_id":"original-session"})
                 if url.path in ("/","/home","/api/settings","/api/plugins") or url.path.startswith("/assets/"):
                     response = client.get(url.path,params=url.query)
                     return req.fulfill(status=response.status_code,body=response.content,
@@ -35,6 +47,26 @@ def main():
             page.reload()
             on_console()
             page.goto(base+"/home")
+            panel = page.locator("#harness-panel")
+            panel.locator("summary").click()
+            page.locator("#harness-host").select_option("test-node")
+            button = panel.get_by_role("button",name="升级",exact=True)
+            expect(button).to_be_enabled()
+            page.once("dialog",lambda dialog:dialog.dismiss())
+            button.click()
+            assert not writes
+            page.once("dialog",lambda dialog:dialog.accept())
+            button.click()
+            restart = panel.get_by_role("button",name="重启续聊")
+            expect(restart).to_be_enabled()
+            page.once("dialog",lambda dialog:dialog.accept())
+            restart.click()
+            expect(page.locator("#harness-status")).to_contain_text("original-session")
+            expect(panel.get_by_role("link",name="打开原对话")).to_have_attribute("href","/?pane=test-node~%2599")
+            assert writes == [{"name":"codex","version":"1.2.3"}, "/api/panes/test-node~%2599/restart-resume"]
+            for control in panel.locator("summary,select,button").all():
+                assert control.evaluate("e=>e.getBoundingClientRect().right<=innerWidth && (e.tagName==='SELECT'||e.scrollWidth<=e.clientWidth+1)")
+            panel.locator("summary").click()
             if width<=860:
                 page.locator("#side-open").click()
             sidebar = page.locator("#sidebar")

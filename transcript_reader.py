@@ -158,7 +158,10 @@ def provider_for_pane(pane, table=None):
         for pid, (ppid, argv) in table.items():
             children.setdefault(ppid, []).append((pid, argv))
         seen = set()
-        queue = [(child, 1) for child in children.get(root, [])]
+        # the root process itself can be the agent: `tmux new-session 'claude …'`
+        # runs it directly, with no wrapping shell above it
+        queue = [((root, table[root][1]), 0)]
+        queue.extend((child, 1) for child in children.get(root, []))
         while queue:
             (pid, argv), depth = queue.pop(0)
             if pid in seen or depth > 6:
@@ -325,6 +328,115 @@ def _pane_env(pane):
     while len(fields) < 4:
         fields.append("")
     return fields[0], fields[1], fields[2], fields[3]
+
+
+def agent_name_in_argv(argv):
+    """Strict version of :func:`provider_from_argv`: only the executable (or
+    the script an interpreter runs) names the agent. A shell whose ``-c``
+    string merely mentions an agent is not the agent — its child is, and the
+    tree walk finds that child instead of rebuilding a command from the
+    shell's own argv."""
+    if not argv:
+        return None
+    first = os.path.basename(str(argv[0])).lower()
+    for agent in AGENT_NAMES:
+        if first == agent or first.startswith(agent + ".") or first.startswith(agent + "-"):
+            return agent
+    if first in ("node", "nodejs", "python", "python3", "bash", "sh", "zsh", "dash"):
+        # an interpreter runs a script: `bash /path/to/claude …` (a shebang
+        # script is exec'd this way) names the agent through the script token
+        for token in argv[1:]:
+            base = os.path.basename(str(token)).lower()
+            if base.startswith("-"):
+                if base in ("-c", "--command", "-e"):
+                    return None  # the next token is a command string, not a script
+                continue
+            for agent in AGENT_NAMES:
+                if base == agent or base.startswith(agent + ".") or base.startswith(agent + "-"):
+                    return agent
+            break  # only the first non-flag token can be the script
+    return None
+
+
+def agent_argv_from_table(root, table):
+    """macOS has ps/pgrep but no /proc. Walk only this pane's process tree."""
+    import shlex
+    pending = [str(root)]
+    seen = set()
+    while pending:
+        pid = pending.pop()
+        if pid in seen or pid not in table:
+            continue
+        seen.add(pid)
+        try:
+            argv = shlex.split(table[pid][1])
+        except ValueError:
+            argv = []
+        name = agent_name_in_argv(argv)
+        if name:
+            return name, argv
+        pending.extend(child for child, (parent, _) in table.items() if parent == pid)
+    return None
+
+
+def explicit_resume_id(provider, argv):
+    """Read only an actual CLI argument, never text inside a shell wrapper."""
+    flags = {"--resume", "--session-id", "-r"}
+    if provider == "kimi":
+        flags.update(("--session", "-S"))
+    if provider == "codex":
+        flags.add("resume")
+    for index, token in enumerate(argv):
+        name, equal, value = token.partition("=")
+        if name in flags:
+            candidate = value if equal else (argv[index+1] if index+1 < len(argv) else "")
+            if re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z_-]{7,63}", candidate):
+                return candidate
+    return ""
+
+
+def agent_argv(pane_pid, proc_root=None):
+    """(provider, argv) of the agent running in a pane's process tree.
+
+    The pane root is often a shell (``zsh -c 'claude …'``, the keep-open
+    wrapper, a runtime shim), so the agent itself is a descendant. Walks the
+    tree like :func:`resume_session_hint` and returns the first process whose
+    argv names a known agent, with its argv split on the NUL separators so
+    arguments containing spaces survive. ``None`` when no agent runs there.
+    """
+    proc_root = Path(proc_root) if proc_root is not None else Path("/proc")
+    try:
+        queue = [int(pane_pid)]
+    except (TypeError, ValueError):
+        return None
+    seen = set()
+    while queue:
+        pid = queue.pop(0)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            raw = (proc_root / str(pid) / "cmdline").read_bytes()
+        except OSError:
+            raw = b""
+        argv = [token.decode(errors="replace")
+                for token in raw.split(b"\0") if token]
+        if argv:
+            provider = agent_name_in_argv(argv)
+            if provider:
+                return provider, argv
+        try:
+            children = subprocess.run(
+                ["pgrep", "-P", str(pid)], capture_output=True, check=False
+            ).stdout.split()
+        except OSError:
+            children = []
+        for child in children:
+            try:
+                queue.append(int(child))
+            except ValueError:
+                continue
+    return None
 
 
 def resume_session_hint(pane_pid, proc_root=None):

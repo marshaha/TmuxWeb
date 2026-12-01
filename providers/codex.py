@@ -26,7 +26,7 @@ HOOK_CLEARING = ("Stop",)
 GATED = True
 IDLE_MARKERS = ('"type":"task_complete"', '"type":"turn_aborted"')
 BUSY_MARKERS = ('"type":"task_started"', '"type":"item_completed"', '"type":"token_count"')
-# Resume flags, interface only (PR #23 plugs in here later): `codex
+# Resume flags: `codex
 # resume <id>` is a subcommand, not a flag — the same form
 # resume_session_hint already parses out of real process trees.
 RESUME_TEMPLATE = ("resume", "{session_id}")

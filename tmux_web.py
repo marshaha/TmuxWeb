@@ -69,6 +69,7 @@ from tmuxweb import agent_status
 from tmuxweb import agent_catalog
 from tmuxweb import agent_models
 import agent_skills
+from tmuxweb import pane_restart, harness_maintenance
 import agent_prompts
 import terminal_selection
 from tmuxweb import needs_you_inbox
@@ -786,6 +787,33 @@ class TmuxBackend:
     def pane_pid(self, pane_id: str) -> str:
         return self._run("display-message", "-p", "-t", pane_id, "#{pane_pid}").strip()
 
+    def restart_info(self, pane_id: str, pane: dict | None = None) -> dict:
+        """The live agent argv + session hint for a pane, from /proc."""
+        if pane is None:
+            pane = self.validate_pane(pane_id)
+        # never trust the pane dict's pid here: after a respawn it is stale,
+        # and verification would conclude the process was never replaced
+        pid = self.pane_pid(pane_id)
+        provider = pane.get("provider") or transcript_reader.provider_for_command(pane.get("command"))
+        argv: list[str] = []
+        hint = ""
+        if pid:
+            if Path("/proc/self/cmdline").exists():
+                found = transcript_reader.agent_argv(pid)
+            else:
+                found = transcript_reader.agent_argv_from_table(pid, local_process_table(ttl=0))
+            if found:
+                provider, argv = found
+            hint = transcript_reader.explicit_resume_id(provider, argv)
+        return {"provider": provider or "", "session_id": hint,
+                "argv": argv, "pane_pid": pid}
+
+    def restart_resume(self, pane_id, argv, pane=None, term_wait=None):
+        command = pane_restart.guarded_respawn(pane_id, pane["pane_pid"], argv, agent_catalog.probe_local())
+        if self._run(*command).strip():
+            raise pane_restart.RestartResumeError("窗格进程已变化，请刷新")
+        invalidate_process_table()
+
     def transcript(self, pane_id: str, limit: int = 200, refresh: bool = False, pane: dict | None = None) -> dict:
         # `refresh` exists so the API can pass it for every transport: remote hosts cache
         # the pulled bytes, the local read is always fresh, so it is accepted and ignored.
@@ -1357,6 +1385,11 @@ def retry_or_fail(manager: BackgroundResend | None, pane_id: str, text: str) -> 
     return "retrying", True
 
 
+class HarnessUpgrade(BaseModel):
+    name: str = Field(max_length=32)
+    version: str = Field(max_length=80)
+
+
 class HandoffRequest(BaseModel):
     source: str = Field(min_length=1, max_length=160)
     target: str = Field(min_length=1, max_length=160)
@@ -1896,6 +1929,14 @@ def native_form_access(provider, local, pid=""):
         return "terminal"
     spec = providers.get(provider)
     return "owner" if spec and spec.native_form and (local or spec.remote_native_form) else "terminal"
+
+
+def invalidate_process_table() -> None:
+    """Drop the cached process table: the tree just changed (a pane was
+    respawned), so the next listing must re-run ps or the new process is
+    invisible to provider detection for the rest of the TTL."""
+    _PS_CACHE["at"] = 0.0
+    _PS_CACHE["table"] = {}
 
 
 def pane_metadata(pane: dict) -> dict:
@@ -5047,6 +5088,10 @@ def create_app(
         return FileResponse(WEB_DIR / "assets" / "downloads.css", media_type="text/css",
                             headers={"Cache-Control": "no-store"})
 
+    @app.get("/assets/harness-maintenance.js")
+    async def harness_asset():
+        return FileResponse(WEB_DIR / "assets" / "harness-maintenance.js", media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+
     @app.get("/assets/downloads.js")
     async def downloads_script() -> FileResponse:
         """TmuxDownload.maybe(href, {name, meta}) — ask on touch devices, download directly on desktop."""
@@ -5928,6 +5973,110 @@ def create_app(
         require_mcp_auth(request)
         raise HTTPException(status_code=405, detail="this MCP endpoint only accepts POST",
                             headers={"Allow": "POST"})
+
+    harness_cache = {}
+    harness_probes = {}
+    harness_jobs = {}
+    harness_slots = asyncio.Semaphore(4)
+
+    async def harness_worker(transport, *args):
+        if transport is tmux:
+            return await asyncio.to_thread(harness_maintenance.perform, *args)
+        command = shlex.join(["python3", "-I", "-", *args])
+        source = Path(harness_maintenance.__file__).read_bytes()
+        reply = await asyncio.to_thread(transport.run, command, input_bytes=source,
+                                        resolve_tmux=False, timeout=200 if args else 35)
+        if reply.returncode:
+            raise RuntimeError("远端版本管理需要 Python 3")
+        result = json.loads(reply.stdout)
+        if result.get("error"):
+            raise ValueError(result["error"])
+        return result
+
+    async def harness_versions(host, refresh=False):
+        transport, key = host_transport(host)
+        if isinstance(transport, federation.FedTransport):
+            return await asyncio.to_thread(transport.client.harness_versions, refresh)
+        previous = harness_cache.get(key)
+        async def probe():
+            try:
+                async with harness_slots:
+                    result = await harness_worker(transport)
+                harness_cache[key] = (time.monotonic(), result)
+                return result
+            finally:
+                harness_probes.pop(key, None)
+        job = harness_jobs.get(key, {})
+        if previous and ((not refresh and time.monotonic()-previous[0] < 300) or job.get("running")):
+            result = previous[1]
+        else:
+            if key not in harness_probes:
+                harness_probes[key] = asyncio.create_task(probe())
+            result = await asyncio.shield(harness_probes[key])
+        return dict(result, job=harness_jobs.get(key, {}))
+
+    async def harness_upgrade(host, payload):
+        if payload.name not in harness_maintenance.NAMES or not harness_maintenance.VERSION.fullmatch(payload.version):
+            raise HTTPException(422, "未知工具或版本")
+        transport, key = host_transport(host)
+        if isinstance(transport, federation.FedTransport):
+            return await asyncio.to_thread(transport.client.harness_upgrade, payload.model_dump())
+        if harness_jobs.get(key, {}).get("running"):
+            raise HTTPException(409, "主机上已有升级任务")
+        job = {"name": payload.name, "running": True}
+        harness_jobs[key] = job
+        async def upgrade():
+            try:
+                async with harness_slots:
+                    job.update(await harness_worker(transport, payload.name, payload.version))
+            except Exception as exc:
+                job["error"] = str(exc)[:350]
+            finally:
+                job["running"] = False
+                harness_cache.pop(key, None)
+                harness_tasks.discard(asyncio.current_task())
+        harness_tasks.add(asyncio.create_task(upgrade()))
+        return dict(job)
+
+    harness_tasks = set()
+
+    def full_fed_grant(request, scope):
+        grants = require_fed(request, scope)
+        if grants.get("panes", "all") != "all":
+            raise HTTPException(403, "管理整台主机需要全主机授权")
+        return grants
+
+    @app.get("/api/fed/harnesses")
+    async def fed_harness_versions(request: Request, refresh: bool = False):
+        grants = full_fed_grant(request, "view")
+        result = await harness_versions("localhost", refresh)
+        admin = "admin" in grants["scopes"] and fed_policy.allows("admin")
+        return dict(result, can_manage=admin, job=result["job"] if admin else {})
+
+    @app.post("/api/fed/harnesses")
+    async def fed_harness_upgrade(request: Request, payload: HarnessUpgrade):
+        full_fed_grant(request, "admin")
+        return await harness_upgrade("localhost", payload)
+
+    @app.get("/api/hosts/{host}/harnesses")
+    async def host_harness_versions(request: Request, host: str, refresh: bool = False):
+        require_auth(request)
+        try:
+            return await harness_versions(host, refresh)
+        except federation.FederationAccessError as exc:
+            raise HTTPException(403, "子节点未授予全主机管理权限") from exc
+        except (RuntimeError, OSError, ValueError, federation.FederationError) as exc:
+            raise HTTPException(503, "无法读取版本：" + str(exc)[:200]) from exc
+
+    @app.post("/api/hosts/{host}/harnesses")
+    async def host_harness_upgrade(request: Request, host: str, payload: HarnessUpgrade):
+        require_auth(request)
+        try:
+            return await harness_upgrade(host, payload)
+        except federation.FederationAccessError as exc:
+            raise HTTPException(403, "子节点未授予全主机管理权限") from exc
+        except federation.FederationError as exc:
+            raise HTTPException(503, str(exc)[:200]) from exc
 
     AGENT_CACHE: dict[str, tuple[float, list]] = {}
     AGENT_CACHE_TTL = 300.0
@@ -7533,6 +7682,61 @@ def create_app(
             "worktrees": git_tools.parse_worktrees(trees.get("stdout") or ""),
             "checkpoints": git_tools.parse_checkpoints(checkpoints.get("stdout") or ""),
         }
+
+    restarting_panes = set()
+
+    @app.post("/api/panes/{pane_id}/restart-resume")
+    async def restart_resume_pane(request: Request, pane_id: str):
+        require_auth(request)
+        if request.headers.get("sec-fetch-site") == "cross-site":
+            raise HTTPException(403, "需要在本机控制台发起重启")
+        return await restart_one(resolve_pane_ref(pane_id))
+
+    @app.post("/api/fed/panes/{pane_id}/restart-resume")
+    async def fed_restart_resume(request: Request, pane_id: str):
+        actual = fed_pane_or_403(require_fed(request, "admin"), pane_id)
+        return await restart_one(actual)
+
+    async def restart_one(pane_id):
+        if pane_id in restarting_panes:
+            raise HTTPException(409, "正在重启这个窗格")
+        restarting_panes.add(pane_id)
+        try:
+            return await do_restart(pane_id)
+        finally:
+            restarting_panes.discard(pane_id)
+
+    async def do_restart(pane_id):
+        pane = await asyncio.to_thread(pane_or_404, pane_id)
+        provider = pane_provider(pane)
+        if provider not in pane_restart.SUPPORTED_PROVIDERS:
+            raise HTTPException(
+                status_code=422,
+                detail="this pane cannot be restarted with its session")
+        transport, actual = pane_transport(pane_id)
+        if isinstance(transport, federation.FedTransport):
+            try:
+                return await asyncio.to_thread(transport.client.restart_resume, actual)
+            except federation.FederationAccessError as exc:
+                raise HTTPException(403, "子节点没有授予此窗格的管理权限") from exc
+            except federation.FederationConflict as exc:
+                raise HTTPException(409, "子节点无法确认窗格空闲或原会话身份") from exc
+            except federation.FederationError as exc:
+                raise HTTPException(503, str(exc)[:200]) from exc
+        if not hasattr(transport, "restart_resume"):
+            raise HTTPException(
+                status_code=422,
+                detail="this pane cannot be restarted from here")
+        try:
+            result = await asyncio.to_thread(
+                pane_restart.restart_and_resume, transport, actual, pane, provider)
+        except pane_restart.RestartResumeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (TmuxError, RuntimeError, OSError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return result
 
     @app.post("/api/panes/{pane_id}/git/checkpoint")
     async def create_git_checkpoint(request: Request, pane_id: str,

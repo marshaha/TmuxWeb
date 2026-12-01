@@ -28,7 +28,7 @@ HOOK_CLEARING = ()
 GATED = False
 IDLE_MARKERS = ()
 BUSY_MARKERS = ()
-# Resume flags, interface only (PR #23 plugs in here later):
+# Resume flags:
 # `hermes --resume <id>` — the same form resume_session_hint already
 # parses out of real process trees.
 RESUME_TEMPLATE = ("--resume", "{session_id}")

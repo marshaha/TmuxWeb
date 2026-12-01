@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.36.0
+
+- Inspect and upgrade installed harness CLIs by host from Home. Restart an idle CLI pane in place and verify the resumed conversation, including on administratively authorized federated nodes.
+
 ## 0.35.3
 
 - Group backend modules under tmuxweb/ and command-line utilities under scripts/. Keep the existing launchers and data paths. Shorten both READMEs and move the full guides into docs/.
