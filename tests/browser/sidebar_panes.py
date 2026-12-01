@@ -71,6 +71,13 @@ def main():
             projects=pitch("#pane-list > .project-group > summary")
             group.locator("summary").click()
             members=pitch('[data-tree="project:sample"] .project-pane > .pane')
+            assert group.evaluate("""group=>{
+                const header=group.querySelector('summary').getBoundingClientRect();
+                return [...group.querySelectorAll('.project-pane')].every(member=>{
+                    const row=member.getBoundingClientRect();
+                    return Math.abs(row.left-header.left-16)<1 && Math.abs(row.right-header.right)<1;
+                });
+            }""")
             scroll = group.locator(".member-scroll").first
             expect(scroll).to_be_visible()
             assert scroll.evaluate("""e=>{

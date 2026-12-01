@@ -223,6 +223,7 @@
   .project-group summary>span::before{content:'▸ ';color:var(--muted)}
   .project-group[open]>summary>span::before{content:'▾ '}
   .project-pane,.project-candidate{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px}
+  .project-group > .project-pane{margin-inline-start:16px}
   .project-pane .pane{display:block;min-width:0;width:100%;height:auto;min-height:32px;padding:3px 6px}
   #pane-list{--sidebar-row-gap:1px;--sidebar-row-height:32px}
   #pane-list :where(.tree-group,.project-group,.pane){margin-block:0}

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.35.2
+
+- Indent member rows beneath their project headings in the sidebar.
+
 ## 0.35.1
 
 - Report a foreground shell at its prompt as idle even if a finished command left progress hints in the scrollback.
