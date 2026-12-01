@@ -181,8 +181,10 @@
   @media(max-width:600px){#native-form label,#native-form button{min-height:44px}}
   .relay-location{scroll-initial-target:nearest;scroll-margin-block:6px}
   .relay-location .relay-receipt,.relay-location.relay-receipt{outline:2px solid var(--green);outline-offset:-2px}
-  #relay-receipts{min-width:0;font-size:13px;overflow-wrap:anywhere}
+  #relay-receipts{margin-inline:auto;min-width:0;font-size:13px;overflow-wrap:anywhere}
   .relay-receipt{margin:6px 0;padding:9px 12px;border:1px dashed var(--green);border-radius:10px;background:var(--card)}
+  #relay-receipts .relay-receipt{inline-size:fit-content;max-inline-size:min(100%,68ch);margin-inline-start:auto;padding:5px 9px}
+  #relay-receipts .relay-receipt p{margin:3px 0}
   .receipt-route{color:var(--muted);font-weight:650;font-variant-numeric:tabular-nums}
   .receipt-route span:first-child{color:#24588a}
   .receipt-route span:last-child{color:#28633e}

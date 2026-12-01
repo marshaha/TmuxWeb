@@ -27,6 +27,12 @@ def main():
                 {"id":"old","role":"user","text":relay.build_prompt("早期的问题","ab"*12,"mcp")},
                 {"id":"quoted","role":"user","text":"参考这个示例\n"+wire},
             ]
+            progress_question = ("请回报刚才那项任务的进展/结果：新 EXE sha256、f1..f10 的 Y 均值、DEVICE 两行、"
+                                 "cfa/cfg index 错误计数、1..10 帧是否齐、out/log 路径。若还在编译/运行，回复当前进度即可。")
+            sender = dict(base, id="omen~%0", number=1, prefix="omen")
+            receiver = dict(base, id="%371", number=125)
+            outbound = dict(call, parent=sender["id"], child=receiver["id"], question=progress_question,
+                            status="ok", progress="submitted")
             for width in (1440,1180,1024,900,834,768,390):
                 displayed=turns
                 page=browser.new_page(viewport={"width":width,"height":844},service_workers="block")
@@ -36,7 +42,10 @@ def main():
                         res=client.get(path)
                         return r.fulfill(status=res.status_code,body=res.content,content_type=res.headers["content-type"])
                     if path=="/api/hosts":
-                        return r.fulfill(json={"hosts":[{"id":"localhost","name":"Ubuntu","panes":[base,caller]}]})
+                        return r.fulfill(json={"hosts":[{"id":"localhost","name":"Ubuntu","panes":[base,caller,sender,receiver]}]})
+                    if path=="/api/panes/status":
+                        return r.fulfill(json={"panes":[], "outbound":[outbound, dict(outbound, id="ef"*6, question="进度？")]
+                                               if "sender=omen" in r.request.url else []})
                     if path.endswith("/transcript"):
                         return r.fulfill(json={"provider":"codex","session_id":"demo","mtime":len(displayed),"messages":displayed,"signature":str(len(displayed))})
                     return r.fulfill(json={"panes":[],"messages":[],"items":[],"prefs":{}})
@@ -59,6 +68,25 @@ def main():
                     page.reload()
                     expect(cards).to_have_count(500, timeout=15000)
                     assert page.locator("*").count()<=12000
+                page.goto("http://tmuxweb.test/?pane=omen~%250")
+                receipts=page.locator("#relay-receipts .relay-receipt")
+                expect(receipts).to_have_count(2, timeout=20000)
+                progress, short = receipts.nth(0), receipts.nth(1)
+                expect(progress.locator(".receipt-route")).to_have_text("omen#1 → #125")
+                expect(progress.locator("p")).to_have_text(progress_question)
+                expect(progress.locator("a")).to_have_attribute("href","/?pane=%25371&relay="+call["id"]+"&side=received")
+                bounds=progress.evaluate("""el=>{
+                    const card=el.getBoundingClientRect(), column=document.querySelector('.transcript').getBoundingClientRect();
+                    const body=el.querySelector('p'), link=el.querySelector('a').getBoundingClientRect();
+                    return {width:card.width,height:card.height,chrome:card.height-body.offsetHeight,
+                        contained:card.left>=column.left-1 && Math.abs(card.right-column.right)<=1,
+                        readable:body.scrollHeight<=body.clientHeight+1 && el.scrollWidth<=el.clientWidth+1,
+                        linkFits:link.left>=card.left && link.right<=card.right && link.bottom<=card.bottom};
+                }""")
+                assert bounds["contained"] and bounds["readable"] and bounds["linkFits"],bounds
+                assert bounds["width"]<=720 and bounds["chrome"]<65,bounds
+                assert short.bounding_box()["width"] < bounds["width"]-30,bounds
+                print(f"  outbound receipt {bounds['width']:.0f}×{bounds['height']:.0f}",flush=True)
                 page.close()
                 print(f"{width}px pass",flush=True)
             browser.close()

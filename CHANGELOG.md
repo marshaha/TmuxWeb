@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.34.1
+
+- Fit outgoing relay receipts to their content inside the chat column on desktop and mobile.
+
 ## 0.34.0
 
 - Support signed child relay routes to numbered panes on the host, with independent credentials and a check on the target pane identity.
