@@ -40,8 +40,9 @@ def main():
                                  "cfa/cfg index 错误计数、1..10 帧是否齐、out/log 路径。若还在编译/运行，回复当前进度即可。")
             sender = dict(base, id="omen~%0", number=1, prefix="omen")
             receiver = dict(base, id="%371", number=125)
+            answer='{"status":"ok","title":"ISP 软仿真 night water","summary":"已沉淀到 kb"}'
             outbound = dict(call, parent=sender["id"], child=receiver["id"], question=progress_question,
-                            status="ok", progress="submitted")
+                            status="ok", progress="submitted", task_stage="delivered", task_result=answer)
             for width in (1440,1180,1024,900,834,768,390):
                 displayed=turns
                 page=browser.new_page(viewport={"width":width,"height":844},service_workers="block")
@@ -91,10 +92,33 @@ def main():
                     expect(cards).to_contain_text(result_body)
                     expect(cards.locator("tag")).to_have_count(0)
                     assert cards.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth+1")
+                # Same ledger result in the request preview and both native transcripts.
+                # Each Chat should show the question and answer once in their own direction.
+                request=dict(call, parent=sender["id"], child=receiver["id"], task_stage="delivered",
+                             task_result=answer)
+                route_back=dict(back, id=call["id"], parent=sender["id"], child=receiver["id"], body=answer)
+                for where,role in ((receiver["id"],"assistant"),(sender["id"],"user")):
+                    at_child=role=="assistant"
+                    displayed=[dict(id="result",role=role,text=answer,relay_return=route_back)]
+                    if at_child:
+                        displayed.insert(0,dict(id="ask",role="user",text=relay.build_prompt(
+                            progress_question,token,"chat"),relay_receipt=request))
+                    page.goto("http://tmuxweb.test/?pane="+where.replace("%","%25"))
+                    all_cards=page.locator('.relay-receipt[data-call-id="'+call["id"]+'"]')
+                    expect(all_cards).to_have_count(2)
+                    question_card=all_cards.filter(has_text=progress_question)
+                    expect(question_card.locator(".receipt-route")).to_have_text("omen#1 → #125")
+                    expect(question_card.locator("footer")).to_contain_text("已交付")
+                    expect(question_card).not_to_contain_text(answer)
+                    expect(all_cards.filter(has_text=answer)).to_have_count(1)
+                    reply=all_cards.filter(has_text=answer)
+                    expect(reply.locator(".receipt-route")).to_have_text("#125 → omen#1")
+                    expect(reply.get_by_role("link")).to_have_count(1)
+                    assert reply.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
                 if width==390:
                     displayed=[dict(turns[0], id=str(i), text=relay.build_prompt(
                         "测试节点预算",f"{i:024x}","mcp")) for i in range(500)]
-                    page.reload()
+                    page.goto("http://tmuxweb.test/?pane=%254")
                     expect(cards).to_have_count(500, timeout=15000)
                     assert page.locator("*").count()<=12000
                     displayed=[]

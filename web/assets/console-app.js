@@ -566,8 +566,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
       ? `<div class="receipt-body">${plain?htmlEscape(body):userBubbleHtml({...message,text:body})}</div>`
       : `<p>${esc(body)}</p>`;
     const link=peer?`<a data-relay-chat href="${href}" aria-label="${esc(relayPaneLabel(peer))} ${action}">${action}</a>`:'';
+    // The reverse transcript turn owns the answer. A receipt only reports progress.
+    const stage=({assigned:'已委派',working:'执行中',delivered:'已交付',failed:'执行失败'})[call.task_stage];
+    const delivery=stage && !wire?.reply ? stage+' · '+status : status;
     return `<article class="relay-receipt" data-call-id="${esc(call.id||'')}"><div class="receipt-route"><span>${esc(from)}</span> → <span>${esc(to)}</span></div>
-      ${content}${call.task_stage?'<p>'+esc(({assigned:'已委派',working:'执行中',delivered:'已交付',failed:'执行失败'})[call.task_stage]||'任务')+' '+esc(call.task_result||'')+'</p>':''}<footer><span>${esc(status)}</span>${link}</footer></article>`;
+      ${content}<footer><span>${esc(delivery)}</span>${link}</footer></article>`;
   }
   let relayView=null;
   function relayLocation(params){
@@ -2590,7 +2593,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const receipt=receipts.get(id)||'';
       const senderCall=message===relayView?.sender?relayView.call:null;
       const wire=wireTurns.get(message);
-      const revision=[message.role,message.timestamp,message.text,receipt,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.received_at,senderCall?.status,message.relay_return?.id, message.relay_receipt?.id, message.relay_receipt?.task_stage, message.relay_receipt?.task_result, senderCall?.task_stage, senderCall?.task_result,
+      const revision=[message.role,message.timestamp,message.text,receipt,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.received_at,senderCall?.status,message.relay_return?.id, message.relay_return?.body, message.relay_receipt?.id, message.relay_receipt?.task_stage, senderCall?.task_stage,
         message.relay_receipt && relayPaneLabel(message.relay_receipt.parent),
         message.relay_receipt && relayPaneLabel(message.relay_receipt.child)];
       append(id,revision,()=>transcriptBubble(message,false,receipt,senderCall,wire),()=>transcriptBubble(message,true,receipt,senderCall,wire));

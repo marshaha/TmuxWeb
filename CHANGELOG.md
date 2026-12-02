@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.40.1
+
+- Show delegated answers once per Chat, in the reverse-direction MCP card. Keep the original request and its delivery status together.
+
 ## 0.40.0
 
 - Return delegated replies to the originating agent conversation and render their direction in both Chats. The relay records the recipient turn, the result and the return submission separately.
