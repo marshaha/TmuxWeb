@@ -17,6 +17,8 @@ def main():
             page = browser.new_page(viewport={"width":width,"height":844}, has_touch=width==390,
                                     service_workers="block")
             base = "http://tmuxweb.test"
+            sidebar_errors = []
+            page.on("pageerror", lambda error: sidebar_errors.append(str(error)) if "projectPaneRef" in str(error) else None)
             writes = []
             version_reads = []
             job = {}
@@ -29,7 +31,9 @@ def main():
                 # Simulate a returning browser with the pre-projectPaneRef toolbar
                 # cached at the old immutable URL.
                 if url.path == "/assets/sidebar-toolbar.js" and url.query == "v=3":
-                    return req.fulfill(content_type="text/javascript", body="window.TmuxSidebar={setHosts(){},projectGroups(){return []}}")
+                    toolbar = client.get(url.path).text
+                    return req.fulfill(content_type="text/javascript",
+                                       body=toolbar + "\ndelete window.TmuxSidebar.projectPaneRef;")
                 if url.path == "/api/harness-releases":
                     version_reads.append(url.query)
                     return req.fulfill(json={"codex":{"version":"1.2.4"}, "hermes":{"version":"2.0.0"},
@@ -84,6 +88,7 @@ def main():
                 expect(sidebar.locator("#pane-count")).to_have_text("1 host · 3 panes")
                 expect(sidebar.locator('[aria-current="page"]')).to_have_attribute("href",path)
                 sidebar.locator("#project-view").click()
+                assert not sidebar_errors, (path, width, sidebar_errors)
                 group = sidebar.locator("details").filter(has=page.locator("summary").filter(has_text="回归")).first
                 expect(group).to_be_visible()
                 page.reload()
@@ -97,6 +102,7 @@ def main():
                     sidebar.locator("#pane-search").fill("other")
                     expect(group.locator("button[data-pane]")).to_have_count(1)
                     sidebar.locator("#pane-search").fill("")
+                assert not sidebar_errors, (path, width, sidebar_errors)
                 sidebar.locator("#host-view").click()
                 expect(settings).to_be_visible()
                 assert settings.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
