@@ -125,6 +125,18 @@
     .ts-key{padding:11px 12px}
     .ts-key .ts-btn{height:34px}
   }
+  #harness-panel{border-bottom:1px solid var(--line);padding-block:10px}
+  #harness-panel summary{cursor:pointer;font-weight:600;font-size:14px}
+  .harness-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px 9px;padding-block:6px;min-width:0}
+  .harness-row select{max-width:100%;min-width:0;width:auto;box-sizing:border-box;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:7px;padding:5px}
+  #harness-panel [hidden]{display:none}
+  .harness-row button{flex:none;white-space:nowrap}
+  #harness-panel pre{box-sizing:border-box;max-width:100%;max-height:8em;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:6px 8px;margin:4px 0;background:var(--card);border:1px solid var(--line);border-radius:6px;font-size:12px}
+  #harness-progress{max-width:100%;height:.6em}
+  #harness-status,#harness-job,#harness-batch{overflow-wrap:anywhere;color:var(--muted);font-size:13px}
+
+  #harness-rows .harness-row{border-top:1px solid var(--line);padding-block:10px}
+  .harness-versions{flex:1 1 65%;min-width:0;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
   `;
 
   const MARKUP = `
@@ -135,6 +147,19 @@
       <a class="ts-row ts-link" href="/hosts?from=settings"><span>服务器管理</span><span class="ts-go" aria-hidden="true"></span></a>
       <a class="ts-row ts-link" href="/shares"><span>分享管理</span><span class="ts-go" aria-hidden="true"></span></a>
     </section>
+    <section class="ts-block">
+  <details id="harness-panel">
+    <summary>Harness 版本与升级</summary>
+    <div class="harness-row"><select id="harness-host" aria-label="选择服务器"></select>
+      <button class="ts-btn" id="harness-refresh" type="button">刷新版本</button></div>
+    <div id="harness-status" role="status"></div>
+    <div id="harness-job" role="status"></div><pre id="harness-log" hidden></pre>
+    <div id="harness-batch" role="status"></div>
+    <progress id="harness-progress" aria-label="批量重启进度" hidden></progress>
+    <pre id="harness-results" hidden></pre><div id="harness-rows"></div>
+  </details>
+    </section>
+
 
     <section class="ts-block">
       <button class="ts-row" type="button" id="ts-child-toggle" aria-expanded="false" aria-controls="ts-child-panel">
@@ -1183,6 +1208,27 @@
       document.body.appendChild(shell);
     }
     dialog = $('ts-dialog');
+    const harness = $('harness-panel');
+    let maintenance;
+    async function mountMaintenance() {
+      if (!harness.open || !dialog.open) return;
+      try {
+        const module = await import('/assets/harness-maintenance.js');
+        maintenance ||= module.mountHarnessMaintenance(api);
+        const hosts = window.TmuxSidebar?.hosts ?? (await api('/api/hosts')).hosts;
+        if (harness.open && dialog.open) maintenance.setHosts(window.TmuxSidebar?.hosts ?? hosts);
+      } catch (error) {
+        $('harness-status').textContent = '读取失败：'+error.message;
+      }
+    }
+    $('harness-refresh').addEventListener('click', () => {
+      if (!$('harness-host').options.length) mountMaintenance();
+    });
+    harness.addEventListener('toggle', () => harness.open ? mountMaintenance() : maintenance?.pause());
+    dialog.addEventListener('close', () => {harness.open = false; maintenance?.pause();});
+    window.addEventListener('tmuxweb:sidebar-hosts', () => {
+      if (harness.open && dialog.open) maintenance?.setHosts(window.TmuxSidebar.hosts);
+    });
     dialog.querySelector('h2').id = 'ts-title';
 
     sections = [['ts-child-toggle', 'ts-child-panel'],

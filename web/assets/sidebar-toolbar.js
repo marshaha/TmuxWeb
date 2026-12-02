@@ -1,3 +1,30 @@
+// Each page passes its existing inventory, including the cached first paint.
+window.TmuxSidebar = {
+  hosts: null,
+  projectGroups(hosts, names, memberships) {
+    const groups = new Map(names.map(name => [name, []]));
+    for (const host of hosts) {
+      for (const pane of host.panes || []) {
+        const projects = memberships.get(pane.id);
+        for (const name of projects?.length ? projects : ['']) {
+          if (!groups.has(name)) groups.set(name, []);
+          groups.get(name).push({host, pane});
+        }
+      }
+    }
+    return [...groups].sort(([a], [b]) => Number(!a) - Number(!b) || a.localeCompare(b));
+  },
+  setHosts(hosts) {
+    this.hosts = hosts;
+    const counter = document.getElementById('pane-count');
+    if (counter) {
+      const panes = hosts.reduce((n, host) => n + (host.panes || []).length, 0);
+      counter.textContent = hosts.length + (hosts.length === 1 ? ' host · ' : ' hosts · ') +
+        panes + (panes === 1 ? ' pane' : ' panes');
+    }
+    window.dispatchEvent(new Event('tmuxweb:sidebar-hosts'));
+  }
+};
 // Keep the collapse button outside the scroller. Plugins append links inside the row.
 for (const frame of document.querySelectorAll('.sidebar-tool-frame')) {
   const row = frame.firstElementChild;

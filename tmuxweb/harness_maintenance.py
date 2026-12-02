@@ -93,6 +93,8 @@ def inspect(name):
     if not path:
         return {"name": name, "installed": False}
     item = {"name": name, "installed": True, "version": "", "upgrade": False}
+    if name == "kimi" and "kimi-cli" in Path(path).resolve().parts:
+        item["release_channel"] = "kimi-python"
     try:
         item["version"] = version(path)
         if item["version"]:

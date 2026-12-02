@@ -24,9 +24,9 @@
      bundle carries its own content hash instead (?v=<sha1>). theme.js stays
      synchronous on purpose: it paints the theme before first paint. -->
 <script src="/assets/theme.js?v=1"></script>
-<script defer src="/assets/console.bundle.js?v=__CONSOLE_BUNDLE_HASH__"></script>
-  <link rel="stylesheet" href="/assets/sidebar-toolbar.css?v=1">
-  <script defer src="/assets/sidebar-toolbar.js?v=1"></script>
+  <link rel="stylesheet" href="/assets/sidebar-toolbar.css?v=3">
+  <script defer src="/assets/sidebar-toolbar.js?v=3"></script>
+  <script defer src="/assets/console.bundle.js?v=__CONSOLE_BUNDLE_HASH__"></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
@@ -278,11 +278,8 @@
 </style>
 <div class="app">
   <aside class="sidebar" id="sidebar">
-    <header class="brand"><div><div class="brand-name">Tmux Chat</div><div class="brand-sub">本机实时会话</div></div><div class="sidebar-toolbar"><div class="sidebar-tool-frame"><div class="brand-actions"><a class="icon-btn" href="/home" title="主页（收藏与看板）" aria-label="主页" style="text-decoration:none"><svg class="ico"><use href="#i-home"/></svg></a><a class="icon-btn" href="/grid" title="多窗口（几个会话并排）" aria-label="多窗口" style="text-decoration:none"><svg class="ico"><use href="#i-grid"/></svg></a><button class="icon-btn" id="files-toggle" title="文件（当前 pane 目录）" aria-label="文件"><svg class="ico"><use href="#i-folder"/></svg></button><a class="icon-btn" href="/hosts" title="服务器管理" aria-label="服务器管理" style="text-decoration:none"><svg class="ico"><use href="#i-server"/></svg></a><a class="icon-btn" href="/shares" title="管理分享" aria-label="管理分享" style="text-decoration:none"><svg class="ico"><use href="#i-share"/></svg></a><button class="icon-btn inbox-btn" id="inbox-button" title="等你回答（收件箱）" aria-label="等你回答收件箱"><svg class="ico"><use href="#i-bell"/></svg><span class="inbox-badge" id="inbox-badge" hidden></span></button><button class="icon-btn" id="refresh" title="刷新窗口" aria-label="刷新"><svg class="ico"><use href="#i-refresh"/></svg></button></div></div><button class="icon-btn" id="sidebar-close" title="折叠侧边栏" aria-label="折叠侧边栏"><svg class="ico"><use href="#i-chevron-left"/></svg></button></div></header>
-    <div class="project-tools" role="group" aria-label="会话视图">
-      <button type="button" id="host-view" title="主机视图" aria-pressed="true"><svg class="ico" aria-hidden="true"><use href="#i-server"/></svg><span>主机</span></button>
-      <button type="button" id="project-view" title="项目视图" aria-pressed="false"><svg class="ico" aria-hidden="true"><use href="#i-folder"/></svg><span>项目</span></button>
-    </div>
+    <header class="brand"><div><div class="brand-name">TmuxWeb</div><div class="brand-sub">会话</div></div><!--SIDEBAR_NAV--></header>
+    <!--SIDEBAR_VIEWS-->
     <div id="project-actions" hidden><button type="button" id="project-create"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>新建项目</button></div>
     <div class="tree-tools"><input id="pane-search" type="search" placeholder="搜索…" maxlength="256" title="搜索会话信息、最近 500 条聊天；无聊天记录时查最近 200 行终端" autocomplete="off" spellcheck="false" aria-label="搜索会话" aria-describedby="pane-search-progress"><button class="tree-tool" id="tree-expand" type="button" title="展开全部" aria-label="展开全部"><svg class="ico"><use href="#i-tree-open"/></svg></button><button class="tree-tool" id="tree-collapse" type="button" title="折叠全部" aria-label="折叠全部"><svg class="ico"><use href="#i-tree-close"/></svg></button></div><div class="tree-search-count" id="pane-search-count" hidden></div><div class="tree-search-count" id="pane-search-progress" hidden></div><section id="project-editor" aria-labelledby="project-dialog-title" hidden>
       <form id="project-form">
@@ -297,7 +294,7 @@
     </section><nav class="pane-list" id="pane-list" aria-label="Tmux panes"></nav>
 <nav class="file-panel" id="file-panel" hidden aria-label="Pane files"><div class="file-bar"><input class="file-path" id="file-path" type="text" spellcheck="false" autocomplete="off" aria-label="当前路径，可直接修改" title=""><button class="icon-btn" id="file-download" title="打包下载当前目录" aria-label="打包下载"><svg class="ico"><use href="#i-download"/></svg></button><label class="icon-btn file-upload" id="file-choose" title="上传文件" aria-label="上传文件"><svg class="ico"><use href="#i-upload"/></svg><input type="file" id="file-input" multiple></label><button class="icon-btn" id="file-reload" title="刷新" aria-label="刷新目录"><svg class="ico"><use href="#i-refresh"/></svg></button><button class="icon-btn" id="git-open" title="Git：改动 / 检查点 / 回滚" aria-label="Git"><svg class="ico"><use href="#i-git"/></svg></button>
 <button class="icon-btn" id="file-close" title="隐藏文件面板" aria-label="隐藏文件面板"><svg class="ico"><use href="#i-close"/></svg></button></div><div class="file-list" id="file-list"></div><div class="file-foot"><span class="file-host" id="file-host" title="当前主机" hidden></span><span id="file-status">拖拽文件到此处上传</span><span class="file-actions" id="file-actions"><button class="chip-btn" id="file-pick-all" type="button" hidden>全选</button><button class="chip-btn" id="file-pick-none" type="button" hidden>清空</button><button class="chip-btn" id="file-rename" type="button" hidden>重命名</button><button class="chip-btn danger" id="file-delete" type="button" hidden>删除</button><button class="chip-btn primary" id="file-zip" type="button" hidden>下载 zip</button></span></div></nav>
-    <footer class="side-foot"><span id="pane-count">0 panes</span><span style="display:flex;align-items:center;gap:6px"><button class="chip-btn" id="settings-open" type="button" title="设置：改密码、导入导出、退出登录"><svg class="ico"><use href="#i-gear"/></svg>设置</button></span></footer>
+    <!--SIDEBAR_FOOT-->
     <div class="side-resizer" id="side-resizer" title="拖动调整侧边栏宽度（双击恢复默认）"></div>
   </aside>
   <main class="main" id="main">

@@ -18,6 +18,7 @@ def main():
                                     service_workers="block")
             base = "http://tmuxweb.test"
             writes = []
+            version_reads = []
             job = {}
             batch = {}
             inventory = [{"name":"codex","installed":True,"version":"1.2.3","upgrade":True},
@@ -25,6 +26,12 @@ def main():
             inventory.append({"name":"kimi","installed":True,"version":"","upgrade":False,"probe_error":"版本检测超时"})
             def route(req):
                 url = urlsplit(req.request.url)
+                if url.path == "/api/harness-releases":
+                    version_reads.append(url.query)
+                    return req.fulfill(json={"codex":{"version":"1.2.4"}, "hermes":{"version":"2.0.0"},
+                                             "kimi":{"unavailable":True}})
+                if url.path == "/api/pane-projects":
+                    return req.fulfill(json={"names":["回归"],"memberships":{"test-node~%100":["回归"]}})
                 if url.path == "/api/hosts":
                     return req.fulfill(json={"hosts":[{"id":"test-node","name":"Test node",
                         "panes":[{"id":"test-node~%99","provider":"codex","session":"test","title":"A"*100},
@@ -48,7 +55,7 @@ def main():
                 if url.path.endswith("/restart-resume"):
                     writes.append(url.path)
                     return req.fulfill(json={"session_id":"original-session"})
-                if url.path in ("/","/home","/api/settings","/api/plugins") or url.path.startswith("/assets/"):
+                if url.path in ("/","/grid","/home","/api/settings","/api/plugins") or url.path.startswith("/assets/"):
                     response = client.get(url.path,params=url.query)
                     return req.fulfill(status=response.status_code,body=response.content,
                                        content_type=response.headers.get("content-type","text/plain"))
@@ -63,8 +70,31 @@ def main():
             on_console()
             page.reload()
             on_console()
-            page.goto(base+"/home")
+            for path in ("/", "/grid", "/home"):
+                page.goto(base+path)
+                sidebar = page.locator("#sidebar")
+                if width <= (860 if path != "/" else 760):
+                    opener = page.locator("#menu" if path=="/" else "#side-open")
+                    if opener.is_visible(): opener.click()
+                settings = sidebar.get_by_role("button",name="设置",exact=True)
+                expect(sidebar.locator("#pane-count")).to_have_text("1 host · 3 panes")
+                expect(sidebar.locator('[aria-current="page"]')).to_have_attribute("href",path)
+                sidebar.locator("#project-view").click()
+                group = sidebar.locator("details").filter(has=page.locator("summary").filter(has_text="回归")).first
+                expect(group).to_be_visible()
+                if path != "/":
+                    sidebar.locator("#pane-search").fill("other")
+                    expect(group.locator("button[data-pane]")).to_have_count(1)
+                    sidebar.locator("#pane-search").fill("")
+                sidebar.locator("#host-view").click()
+                expect(settings).to_be_visible()
+                assert settings.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+                settings.click()
+                expect(page.get_by_role("dialog",name="设置",exact=True)).to_be_visible()
+                expect(page.locator("#harness-panel")).not_to_have_attribute("open","")
+                if path != "/home": page.locator("#ts-close").click()
             panel = page.locator("#harness-panel")
+            assert not version_reads
             panel.locator("summary").click()
             page.locator("#harness-host").select_option("test-node")
             kimi = panel.get_by_role("group", name="kimi 会话管理")
@@ -75,6 +105,9 @@ def main():
             expect(kimi.get_by_role("button",name="全部重启续聊")).to_have_count(0)
             codex = panel.get_by_role("group",name="codex 会话管理")
             button = codex.get_by_role("button",name="升级",exact=True)
+            expect(codex).to_contain_text("当前 1.2.3 · 最新 1.2.4")
+            expect(kimi).to_contain_text("当前 2.8.1 · 最新 暂不可用")
+            expect(panel.get_by_role("group",name="hermes 会话管理").get_by_role("button",name="已是最新")).to_be_disabled()
             expect(button).to_be_enabled()
             page.once("dialog",lambda dialog:dialog.dismiss())
             button.click()
@@ -123,12 +156,6 @@ def main():
             for control in panel.locator("summary,select,button").all():
                 assert control.evaluate("e=>e.getBoundingClientRect().right<=innerWidth && (e.tagName==='SELECT'||e.scrollWidth<=e.clientWidth+1)")
             panel.locator("summary").click()
-            if width<=860:
-                page.locator("#side-open").click()
-            sidebar = page.locator("#sidebar")
-            settings = sidebar.get_by_role("button",name="设置",exact=True)
-            settings.click()
-            expect(page.locator("#ts-dialog")).to_be_visible()
             version=page.locator("#ts-version")
             expect(version).to_have_text("TmuxWeb v"+client.get("/api/version").json()["release"])
             expect(page.get_by_role("dialog",name="设置",exact=True)).to_be_visible()

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.38.0
+
+- Share sidebar navigation, host/project views, host and pane totals, and the Settings footer across Chat, Home and Grid.
+- Manage harness upgrades and session restarts inside Settings. Installed versions appear first, followed by cached stable-channel versions fetched from upstream.
+
 ## 0.37.3
 
 - Resume native Hermes CLI conversations by their foreground terminal binding and exact database record, including gateway-backed local session IDs. Recheck the binding after respawn.

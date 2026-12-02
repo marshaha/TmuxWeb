@@ -229,20 +229,11 @@
     /* iOS zooms the page when a field under 16px takes focus and never zooms back out */
     @media(max-width:760px){input,textarea,select{font-size:16px!important}}
   .create-project-link{color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:5px 8px;font-size:12px;max-width:100%;overflow-wrap:anywhere;text-decoration:none}
-  #harness-panel{margin-block:12px;padding:10px 14px;background:var(--card);border:1px solid var(--line);border-radius:12px}
-  #harness-panel summary{cursor:pointer;font-weight:600;font-size:14px}
-  .harness-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px 9px;padding-block:6px;min-width:0}
-  .harness-row select{max-width:100%;min-width:0;width:auto;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:7px;padding:5px}
-  #harness-panel [hidden]{display:none}
-  .harness-row button{flex:none;white-space:nowrap}
-  #harness-panel pre{box-sizing:border-box;max-width:100%;max-height:8em;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:6px 8px;margin:4px 0;background:var(--card);border:1px solid var(--line);border-radius:6px;font-size:12px}
-  #harness-progress{max-width:100%;height:.6em}
-  #harness-status,#harness-job,#harness-batch{overflow-wrap:anywhere;color:var(--muted);font-size:13px}
   </style>
 <link rel="stylesheet" href="/assets/theme.css">
 <script src="/assets/theme.js"></script>
-  <link rel="stylesheet" href="/assets/sidebar-toolbar.css?v=1">
-  <script defer src="/assets/sidebar-toolbar.js?v=1"></script>
+  <link rel="stylesheet" href="/assets/sidebar-toolbar.css?v=3">
+
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
@@ -268,30 +259,23 @@
   <symbol id="i-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="1.9" y="5.7" width="14.6" height="17.1" rx="2.7"/><path d="M8.4 5.7V3.9A2.7 2.7 0 0 1 11.1 1.2h8.4a2.7 2.7 0 0 1 2.7 2.7v11.3a2.7 2.7 0 0 1-2.7 2.7h-3.3"/></g></symbol>
   
 <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.1"/><path d="M12 3.6v2.2M12 18.2v2.2M4.6 12h2.2M17.2 12h2.2M6.9 6.9l1.6 1.6M15.5 15.5l1.6 1.6M17.1 6.9l-1.6 1.6M8.5 15.5l-1.6 1.6"/></symbol><symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1.6"/><rect x="13" y="4" width="7" height="7" rx="1.6"/><rect x="4" y="13" width="7" height="7" rx="1.6"/><rect x="13" y="13" width="7" height="7" rx="1.6"/></symbol>
-</defs></svg>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7.5A2 2 0 0 1 5 5.5h3.6a2 2 0 0 1 1.6.8l1.2 1.7H19a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol></defs></svg>
 
 <div class="shell" id="shell">
   <aside class="sidebar" id="sidebar">
     <div class="side-head">
-      <div class="brand"><b>会话</b><span id="side-count">载入中…</span></div>
-      <div class="sidebar-toolbar"><div class="sidebar-tool-frame"><div class="side-actions">
-        <a class="icon-btn" href="/" title="聊天（控制台）" aria-label="聊天"><svg class="ico"><use href="#i-chat"/></svg></a>
-        <button class="icon-btn" id="settings-open" type="button" title="设置" aria-label="设置"><svg class="ico" aria-hidden="true"><use href="#i-gear"/></svg></button>
-        <a class="icon-btn" href="/grid" title="多窗口" aria-label="多窗口"><svg class="ico"><use href="#i-grid"/></svg></a>
-        <a class="icon-btn" href="/hosts" title="服务器管理" aria-label="服务器管理"><svg class="ico"><use href="#i-server"/></svg></a>
-        <a class="icon-btn" href="/shares" title="管理分享" aria-label="管理分享"><svg class="ico"><use href="#i-share"/></svg></a>
-        <a class="icon-btn" href="/?inbox=1" title="等你回答（收件箱）" aria-label="等你回答收件箱"><svg class="ico"><use href="#i-bell"/></svg></a>
-        <button class="icon-btn" id="reload" title="刷新" aria-label="刷新"><svg class="ico"><use href="#i-refresh"/></svg></button>
-        </div></div>
-      <button class="icon-btn" id="side-collapse" title="折叠侧边栏" aria-label="折叠侧边栏"><svg class="ico"><use href="#i-collapse"/></svg></button></div>
+      <div class="brand"><b>TmuxWeb</b><span>会话</span></div>
+      <!--SIDEBAR_NAV-->
     </div>
+    <!--SIDEBAR_VIEWS-->
+    <a id="project-management" href="/?projects=1" hidden>管理项目</a>
     <div class="tree-tools">
-      <span class="tree-tools-label">会话</span>
-      <a class="create-project-link" href="/?projects=1" title="项目视图">项目</a>
+      <input id="pane-search" type="search" placeholder="搜索会话…" aria-label="搜索会话" maxlength="256" autocomplete="off">
       <button class="tree-tool" id="tree-expand" type="button" title="展开全部" aria-label="展开全部"><svg class="ico"><use href="#i-tree-open"/></svg></button>
       <button class="tree-tool" id="tree-collapse" type="button" title="折叠全部" aria-label="折叠全部"><svg class="ico"><use href="#i-tree-close"/></svg></button>
     </div>
     <nav class="tree" id="tree" aria-label="会话树"></nav>
+    <!--SIDEBAR_FOOT-->
     <div class="side-resizer" id="side-resizer" title="拖动调整侧边栏宽度（双击恢复默认）"></div>
   </aside>
   <div class="backdrop" id="drawer-backdrop"></div>
@@ -305,16 +289,7 @@
 
 <main>
   <div class="stats" id="stats"></div>
-  <details id="harness-panel">
-    <summary>服务器 CLI 版本</summary>
-    <div class="harness-row"><select id="harness-host" aria-label="选择服务器"></select>
-      <button class="chip-btn" id="harness-refresh" type="button">刷新版本</button></div>
-    <div id="harness-status" role="status"></div>
-    <div id="harness-job" role="status"></div><pre id="harness-log" hidden></pre>
-    <div id="harness-batch" role="status"></div>
-    <progress id="harness-progress" aria-label="批量重启进度" hidden></progress>
-    <pre id="harness-results" hidden></pre><div id="harness-rows"></div>
-  </details>
+
   <div id="board">
     <h2>收藏 <span class="count" id="fav-count">0</span></h2>
     <div class="grid" id="favorites"></div>
@@ -376,12 +351,10 @@
 <script src="/assets/recents.js"></script>
 <script src="/assets/pane-preview.js"></script>
 <script src="/assets/home-card-detail.js"></script>
+<script src="/assets/sidebar-toolbar.js?v=3"></script>
 <script src="/assets/shell.js"></script>
-<script src="/assets/harness-maintenance.js"></script>
 <script>
   const $=id=>document.getElementById(id);
-  const updateHarnessHosts = window.mountHarnessMaintenance(api);
-  updateHarnessHosts([]);
   const state={board:null,favorites:new Set(),query:'',timer:null,seq:0,hosts:[],states:new Map(),stale:false};
   // The board is painted from this snapshot on the way back from the console, so
   // navigation feels instant; the live answer replaces it a moment later.
@@ -798,7 +771,7 @@
   // the tree stays empty, exactly like /grid's fallback.
   const shell=window.TmuxShell?TmuxShell.mount({
     onPane:paneId=>{location=consoleUrl(paneId);},
-    onHosts:hosts=>{state.hosts=hosts||[];updateHarnessHosts(state.hosts);writeCache();},
+    onHosts:hosts=>{state.hosts=hosts||[];writeCache();},
     onStar:(paneId,on)=>{toast(on?'已收藏到主页':'已取消收藏');load();},
   }):null;
 
@@ -807,7 +780,7 @@
     // paint first, ask the server second
     state.board=cached.board;
     refreshPreviewEntries();
-    state.hosts=cached.hosts||[];updateHarnessHosts(state.hosts);
+    state.hosts=cached.hosts||[];
     state.favorites=new Set((cached.board.favorites||[]).map(item=>item.pane));
     state.stale=true;
     if(shell){shell.setHosts(state.hosts);shell.setFavorites([...state.favorites]);}

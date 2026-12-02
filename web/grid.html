@@ -250,8 +250,8 @@
   </style>
 <link rel="stylesheet" href="/assets/theme.css">
 <script src="/assets/theme.js"></script>
-  <link rel="stylesheet" href="/assets/sidebar-toolbar.css?v=1">
-  <script defer src="/assets/sidebar-toolbar.js?v=1"></script>
+  <link rel="stylesheet" href="/assets/sidebar-toolbar.css?v=3">
+
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
@@ -280,29 +280,24 @@
   <symbol id="i-layout" viewBox="0 0 24 24"><rect x="3.6" y="4.6" width="16.8" height="14.8" rx="2"/><path d="M3.6 10.1h16.8M10.4 10.1v9.3"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="1.9" y="5.7" width="14.6" height="17.1" rx="2.7"/><path d="M8.4 5.7V3.9A2.7 2.7 0 0 1 11.1 1.2h8.4a2.7 2.7 0 0 1 2.7 2.7v11.3a2.7 2.7 0 0 1-2.7 2.7h-3.3"/></g></symbol>
   
-</defs></svg>
+<symbol id="i-bell" viewBox="0 0 24 24"><path d="M12 4a5.5 5.5 0 0 0-5.5 5.5c0 4-1.2 5.5-2 6.5h15c-.8-1-2-2.5-2-6.5A5.5 5.5 0 0 0 12 4Z"/><path d="M10 19a2 2 0 0 0 4 0"/></symbol><symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7.5A2 2 0 0 1 5 5.5h3.6a2 2 0 0 1 1.6.8l1.2 1.7H19a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol></defs></svg>
 
 <div class="shell" id="shell">
 <aside class="sidebar" id="sidebar">
   <div class="side-head">
-    <div class="brand"><b>会话</b><span id="side-count">载入中…</span></div>
-    <div class="sidebar-toolbar"><div class="sidebar-tool-frame"><div class="side-actions">
-      <a class="icon-btn" href="/" title="聊天（控制台）" aria-label="聊天"><svg class="ico"><use href="#i-chat"/></svg></a>
-      <a class="icon-btn" href="/home" title="主页" aria-label="主页"><svg class="ico"><use href="#i-home"/></svg></a>
-      <a class="icon-btn" href="/hosts" title="服务器管理" aria-label="服务器管理"><svg class="ico"><use href="#i-server"/></svg></a>
-      <a class="icon-btn" href="/shares" title="管理分享" aria-label="管理分享"><svg class="ico"><use href="#i-share"/></svg></a>
-      <button class="icon-btn" id="reload" type="button" title="刷新" aria-label="刷新"><svg class="ico"><use href="#i-refresh"/></svg></button>
-      </div></div>
-    <button class="icon-btn" id="side-collapse" type="button" title="折叠侧边栏" aria-label="折叠侧边栏"><svg class="ico"><use href="#i-collapse"/></svg></button></div>
+    <div class="brand"><b>TmuxWeb</b><span>会话</span></div>
+    <!--SIDEBAR_NAV-->
   </div>
-  <div class="tree-tools">
-    <span class="tree-tools-label">会话</span>
+  <!--SIDEBAR_VIEWS-->
+    <a id="project-management" href="/?projects=1" hidden>管理项目</a>
+    <div class="tree-tools">
+      <input id="pane-search" type="search" placeholder="搜索会话…" aria-label="搜索会话" maxlength="256" autocomplete="off">
     <button class="tree-tool" id="tree-expand" type="button" title="展开全部" aria-label="展开全部"><svg class="ico"><use href="#i-tree-open"/></svg></button>
     <button class="tree-tool" id="tree-collapse" type="button" title="折叠全部" aria-label="折叠全部"><svg class="ico"><use href="#i-tree-close"/></svg></button>
   </div>
   <nav class="tree" id="tree" aria-label="Tmux 会话"></nav>
   <div class="side-resizer" id="side-resizer"></div>
-  <footer class="side-foot"><span class="side-hint">点会话即加入窗口</span><button class="chip-btn" id="settings-open" type="button" title="设置：改密码、导入导出、退出登录"><svg class="ico"><use href="#i-gear"/></svg>设置</button></footer>
+  <!--SIDEBAR_FOOT-->
 </aside>
 <div class="backdrop" id="drawer-backdrop"></div>
 <main class="main">
@@ -385,6 +380,7 @@
   </form>
 </dialog>
 <script src="/assets/recents.js"></script>
+<script src="/assets/sidebar-toolbar.js?v=3"></script>
 <script src="/assets/shell.js"></script>
 <script>
 (() => {

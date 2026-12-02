@@ -24,11 +24,12 @@ def sidebar(page, console):
         open_button.click()
     identity = page.locator("#sidebar header.brand > div:first-child" if console else "#sidebar .side-head > .brand")
     expect(identity).to_be_visible()
-    assert identity.evaluate("""el => {
+    # The brand width changes during the drawer transition.
+    page.wait_for_function("""el => {
         const mark = getComputedStyle(el, '::before');
         return mark.backgroundImage.includes('app-icon.svg') && mark.width === '32px' &&
             el.scrollWidth <= el.clientWidth + 1;
-    }""")
+    }""", arg=identity.element_handle())
     expect(row.locator("[data-plugin-button]")).to_have_count(10)
     expect(frame).to_have_class(re.compile("more-right"))
     assert row.evaluate("el => new Set([...el.children].map(b => b.offsetTop)).size === 1")

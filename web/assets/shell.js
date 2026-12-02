@@ -27,7 +27,7 @@
   }
 
   function treeDetails(key, label, children, count, pad, tail) {
-    const open = state.open.has(key) ? ' open' : '';
+    const open = query || state.open.has(key) ? ' open' : '';
     return `<details data-tree="${esc(key)}"${open}><summary><span class="caret">▶</span>`
       + `<span class="tree-label" style="padding-left:${pad}px">${esc(label)}</span>`
       + `<span class="tree-count">${count}</span>${tail || ''}</summary>`
@@ -37,7 +37,7 @@
   function paneRow(pane) {
     const status = state.states.get(pane.id) || 'unknown';
     const starred = state.favorites.has(pane.id);
-    const name = pane.title || `pane ${pane.index ?? ''} · ${pane.command || ''}`;
+    const name = (pane.number ? "#"+pane.number+" · " : "") + (pane.custom_name || pane.title || `pane ${pane.index ?? ''} · ${pane.command || ''}`);
     const need = state.needs.get(pane.id);
     const badge = need
       ? `<span class="tneed" title="等你回答：${esc((need.title || '').trim() || '菜单') }">等你</span>` : '';
@@ -49,14 +49,47 @@
       + `<span class="tmeta">${esc([pane.command, pane.session].filter(Boolean).join(' · '))}</span></button>`;
   }
 
+  let projects = null, projectError = '', loadingProjects = false;
+  let projectView = false, query = '';
+  function selectView(on) {
+    projectView = on;
+    try { localStorage.setItem('tw-project-view', on ? '1' : '0'); } catch {}
+    $('host-view').setAttribute('aria-pressed', String(!on));
+    $('project-view').setAttribute('aria-pressed', String(on));
+    $('project-management').hidden = !on;
+    if (on && !projects) loadProjects();
+    renderTree();
+  }
+  async function loadProjects() {
+    if (loadingProjects) return;
+    loadingProjects = true;
+    try {
+      const result = await api('/api/pane-projects');
+      projects = {names: result.names || [], memberships: new Map(Object.entries(result.memberships || {}))};
+      projectError = '';
+    } catch (error) { projectError = error.message; }
+    finally { loadingProjects = false; if (projectView) renderTree(); }
+  }
   function renderTree() {
     const tree = $('tree');
     if (!tree) return;
-    if (!state.hosts.length) {
+    const hosts = query ? state.hosts.map(host => ({...host, panes: (host.panes || []).filter(pane =>
+      [host.id, host.name, pane.id, pane.session, pane.title, pane.custom_name, pane.path, pane.command,
+       pane.number && '#'+pane.number].filter(Boolean).join(' ').toLowerCase().includes(query))})).filter(h => h.panes.length) : state.hosts;
+    if (projectView) {
+      if (!projects) { tree.textContent = projectError || '正在读取项目…'; return; }
+      const groups = window.TmuxSidebar.projectGroups(hosts, query ? [] : projects.names, projects.memberships);
+      tree.innerHTML = groups.map(([name, members]) => treeDetails('project:'+name, name || '未归入项目',
+        members.map(({pane}) => paneRow(pane)).join(''), members.length, 0)).join('');
+      if (!groups.length) tree.textContent = query ? '没有匹配的会话' : '还没有项目';
+      return;
+    }
+    if (query && !hosts.length) { tree.textContent = '没有匹配的会话'; return; }
+    if (!hosts.length) {
       tree.innerHTML = '<div class="empty" style="margin:10px;padding:14px;font-size:12px">还没有会话</div>';
       return;
     }
-    tree.innerHTML = state.hosts.map(host => {
+    tree.innerHTML = hosts.map(host => {
       const sessions = new Map();
       for (const pane of host.panes || []) {
         const skey = pane.session || 'default';
@@ -80,12 +113,7 @@
         + ` title="刷新这台主机" aria-label="刷新主机"><svg class="ico"><use href="#i-refresh"/></svg></button>`;
       return treeDetails(host.id, host.name || host.id, sessionHtml, (host.panes || []).length, 0, tail);
     }).join('');
-    const panes = state.hosts.reduce((total, host) => total + (host.panes || []).length, 0);
-    const counter = $('side-count');
-    if (counter) {
-      counter.textContent = `${panes} panes`;
-      counter.title = `${state.hosts.length} 台主机 · ${panes} 个 pane`;
-    }
+
   }
 
   function saveOpen() {
@@ -100,6 +128,7 @@
   }
 
   function treeKeys() {
+    if (projectView && projects) return window.TmuxSidebar.projectGroups(state.hosts, projects.names, projects.memberships).map(([name]) => 'project:'+name);
     const keys = [];
     for (const host of state.hosts) {
       keys.push(host.id);
@@ -113,8 +142,10 @@
 
   async function loadHosts() {
     try {
+      if (projectView) loadProjects();
       const data = await api('/api/hosts');
       state.hosts = data.hosts || [];
+      window.TmuxSidebar.setHosts(state.hosts);
       renderTree();
       if (window.TmuxRecents) TmuxRecents.setHosts(state.hosts);
       if (state.hooks.onHosts) state.hooks.onHosts(state.hosts);
@@ -216,7 +247,14 @@
 
   function bind() {
     const tree = $('tree');
+    $('host-view').onclick = () => selectView(false);
+    $('project-view').onclick = () => selectView(true);
+    $('pane-search').oninput = event => { query = event.target.value.trim().toLowerCase(); renderTree(); };
+    let savedView = false;
+    try { savedView = localStorage.getItem('tw-project-view') === '1'; } catch {}
+    selectView(savedView);
     tree?.addEventListener('toggle', event => {
+      if (query || !tree.contains(event.target)) return;
       const details = event.target.closest('details[data-tree]');
       if (!details) return;
       if (details.open) state.open.add(details.dataset.tree);
@@ -302,6 +340,7 @@
     try {
       const data = await api(`/api/hosts?refresh=1&host=${encodeURIComponent(hostId)}`);
       state.hosts = data.hosts || [];
+      window.TmuxSidebar.setHosts(state.hosts);
       renderTree();
       if (window.TmuxRecents) TmuxRecents.setHosts(state.hosts);
       if (state.hooks.onHosts) state.hooks.onHosts(state.hosts);
@@ -317,6 +356,7 @@
   // the live /api/hosts answer replaces it a moment later.
   function setHosts(hosts) {
     state.hosts = hosts || [];
+    window.TmuxSidebar.setHosts(state.hosts);
     renderTree();
     if (window.TmuxRecents) TmuxRecents.setHosts(state.hosts);
   }

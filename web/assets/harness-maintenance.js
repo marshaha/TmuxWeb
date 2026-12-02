@@ -1,5 +1,5 @@
 /* Poll job state without replacing the host picker, CLI rows or focused controls. */
-window.mountHarnessMaintenance = function (api) {
+export function mountHarnessMaintenance(api) {
   const byId = id => document.getElementById(id);
   const panel = byId('harness-panel'), hostSelect = byId('harness-host'), rows = byId('harness-rows');
   const notice = byId('harness-status'), refresh = byId('harness-refresh');
@@ -28,7 +28,7 @@ window.mountHarnessMaintenance = function (api) {
   }
   function button(title) {
     const node = element('button', title);
-    node.className = 'chip-btn';
+    node.className = 'ts-btn';
     node.type = 'button';
     return node;
   }
@@ -67,6 +67,7 @@ window.mountHarnessMaintenance = function (api) {
     const row = element('div'), version = element('span'), upgrade = button('升级');
     const select = element('select'), restart = button('重启续聊'), restartAll = button('全部重启续聊');
     row.className = 'harness-row';
+    version.className = 'harness-versions';
     row.setAttribute('role','group');
     row.setAttribute('aria-label',item.name+' 会话管理');
     select.setAttribute('aria-label',item.name+' 对话');
@@ -87,6 +88,21 @@ window.mountHarnessMaintenance = function (api) {
     };
     return control;
   }
+  let releaseKey = '', releaseRequest = 0, releases = {};
+  async function loadReleases(items, force) {
+    const names = [...new Set(items.filter(i => i.installed).map(i => i.release_channel || i.name))].sort().join(',');
+    if (!names || (!force && names === releaseKey)) return;
+    releaseKey = names;
+    const seq = ++releaseRequest;
+    try {
+      const result = await api('/api/harness-releases?channels='+encodeURIComponent(names));
+      if (seq === releaseRequest) releases = Object.fromEntries(names.split(',').map(n =>
+        [n, result[n] || {...releases[n],unavailable:true}]));
+    } catch {
+      if (seq === releaseRequest) releases = Object.fromEntries(names.split(',').map(n => [n,{...releases[n],unavailable:true}]));
+    }
+    if (seq === releaseRequest && panel.open) render();
+  }
   function render() {
     if (!data || !host()) return;
     const job = data.job || {}, task = data.batch || {};
@@ -102,9 +118,14 @@ window.mountHarnessMaintenance = function (api) {
       const c = controls.get(item.name);
       c.item = item;
       c.panes = panes.filter(p => p.provider === item.name);
-      text(c.version,[item.version,item.probe_error].filter(Boolean).join(' · ') || '版本未知');
-      text(c.upgrade,item.probe_error ? '重新检测' : item.upgrade ? '升级' : '手动升级');
-      c.upgrade.disabled = Boolean(item.probe_error ? detecting || job.running : locked || !item.upgrade);
+      const release = releases[item.release_channel || item.name];
+      const latest = release?.version || (release ? '暂不可用' : '查询中…');
+      const current = item.version || '未知';
+      text(c.version,'当前 '+current+' · 最新 '+latest+(release?.unavailable && release.version ? '（缓存）' : '')+
+        (item.probe_error ? ' · '+item.probe_error : ''));
+      const upToDate = item.version && item.version === release?.version && !release.unavailable;
+      text(c.upgrade,item.probe_error ? '重新检测' : upToDate ? '已是最新' : item.upgrade ? '升级' : '手动升级');
+      c.upgrade.disabled = Boolean(item.probe_error ? detecting || job.running : locked || upToDate || !item.upgrade);
       const entries = c.panes.map(p => [p.id,label(p)]);
       text(c.restartAll,'全部重启续聊（'+entries.length+'）');
       options(c.select,entries);
@@ -148,6 +169,7 @@ window.mountHarnessMaintenance = function (api) {
       if (force || !data || notice.dataset.readError) {text(notice,''); delete notice.dataset.readError;}
       data = next;
       render();
+      loadReleases(next.items,force);
     } catch (error) {
       if (seq !== generation || !panel.open) return;
       detecting = false;
@@ -159,14 +181,24 @@ window.mountHarnessMaintenance = function (api) {
   }
   hostSelect.onchange = () => load();
   refresh.onclick = () => load(true);
-  panel.ontoggle = () => load();
   document.addEventListener('visibilitychange', () => { if (panel.open) load(); });
-  return list => {
-    hosts = list?.length ? list : [{id:'localhost',name:'本机',panes:[]}];
+  function setHosts(list) {
+    hosts = list || [];
+    if (!hosts.length) {
+      pause(); rows.replaceChildren(); jobStatus.textContent = batchStatus.textContent = '';
+      log.hidden = results.hidden = progress.hidden = true;
+      text(notice,'暂无服务器');
+    }
     options(hostSelect,hosts.map(h => [h.id,h.name||h.id]));
     if (panel.open) {
       if (visible !== hostSelect.value) load();
       else render();
     }
-  };
-};
+  }
+  function pause() {
+    clearTimeout(timer);
+    ++generation; ++releaseRequest;
+    visible = ''; releaseKey = ''; data = null; controls.clear();
+  }
+  return {setHosts, pause};
+}

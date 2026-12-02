@@ -247,6 +247,26 @@ CONSOLE_BUNDLE_SOURCES = (
 )
 
 
+def sidebar_page(filename, route):
+    html = (WEB_DIR / filename).read_text(encoding="utf-8")
+    nav, footer = (WEB_DIR / "sidebar-controls.html").read_text(encoding="utf-8").split("<!--FOOTER-->")
+    footer, views = footer.split("<!--VIEWS-->")
+    console = route == "/"
+    files = '<button class="icon-btn" id="files-toggle" title="文件（当前 pane 目录）" aria-label="文件"><svg class="ico"><use href="#i-folder"/></svg></button>'
+    bell = '<svg class="ico"><use href="#i-bell"/></svg>'
+    inbox = ('<button class="icon-btn inbox-btn" id="inbox-button" aria-label="等你回答收件箱" title="等你回答">'
+             + bell + '<span class="inbox-badge" id="inbox-badge" hidden></span></button>' if console else
+             '<a class="icon-btn" href="/?inbox=1" title="等你回答" aria-label="等你回答收件箱">'+bell+'</a>')
+    nav = (nav.replace(f'href="{route}" title=', f'href="{route}" aria-current="page" title=', 1)
+           .replace('title="多窗口"', 'title="多窗口（几个会话并排）"' if console else 'title="多窗口"')
+           .replace("<!--FILES-->", files if console else "").replace("<!--INBOX-->", inbox)
+           .replace("__ACTIONS__", "brand-actions" if console else "side-actions")
+           .replace("__REFRESH__", "refresh" if console else "reload")
+           .replace("__COLLAPSE__", "sidebar-close" if console else "side-collapse")
+           .replace("__COLLAPSE_ICON__", "i-chevron-left" if console else "i-collapse"))
+    return html.replace("<!--SIDEBAR_NAV-->", nav).replace("<!--SIDEBAR_FOOT-->", footer.strip()).replace("<!--SIDEBAR_VIEWS-->", views.strip())
+
+
 def build_console_bundle() -> tuple[bytes, str]:
     """Concatenate the console scripts once; return (bytes, 12-char sha1).
 
@@ -3185,7 +3205,7 @@ def create_app(
     async def home_page(request: Request):
         if not authenticated(request):
             return login_redirect(request)
-        return FileResponse(WEB_DIR / "home.html", media_type="text/html",
+        return HTMLResponse(sidebar_page("home.html", "/home"),
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/term", response_class=HTMLResponse)
@@ -3201,7 +3221,7 @@ def create_app(
         """Several conversations side by side; each cell is an embedded preview."""
         if not authenticated(request):
             return login_redirect(request)
-        return FileResponse(WEB_DIR / "grid.html", media_type="text/html",
+        return HTMLResponse(sidebar_page("grid.html", "/grid"),
                             headers={"Cache-Control": "no-store"})
 
     def login_markup(target: str, error: str = "") -> str:
@@ -3657,7 +3677,7 @@ def create_app(
     async def index(request: Request):
         if not authenticated(request):
             return RedirectResponse(f"/login?next={quote(request.url.path + ('?' + request.url.query if request.url.query else ''))}", status_code=303)
-        html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        html = sidebar_page("index.html", "/")
         html = html.replace("__CONSOLE_BUNDLE_HASH__", CONSOLE_BUNDLE_HASH)
         html = html.replace("__CONSOLE_APP_HASH__", CONSOLE_APP_HASH)
         html = html.replace("__CONSOLE_CSS_HASH__", CONSOLE_CSS_HASH)
@@ -5993,6 +6013,16 @@ def create_app(
         require_mcp_auth(request)
         raise HTTPException(status_code=405, detail="this MCP endpoint only accepts POST",
                             headers={"Allow": "POST"})
+
+    from tmuxweb.harness_releases import CHANNELS, ReleaseCache
+    releases = ReleaseCache()
+
+    @app.get("/api/harness-releases")
+    async def harness_releases(request: Request, channels: str = ""):
+        require_auth(request)
+        names = sorted(set(channels.split(",")) & CHANNELS.keys())
+        values = await asyncio.gather(*(releases.get(name) for name in names))
+        return dict(zip(names, values))
 
     harness_cache = {}
     harness_probes = {}

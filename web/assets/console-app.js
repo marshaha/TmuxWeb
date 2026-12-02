@@ -263,7 +263,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     state.hosts=cached.hosts;
     state.panes=state.hosts.flatMap(host=>(host.panes||[]).map(p=>({...p,host_id:p.host_id||host.id})));
     if(window.TmuxRecents)TmuxRecents.setHosts(state.hosts);
-    $('pane-count').textContent=`${state.hosts.length} hosts · ${state.panes.length} panes`;
+    window.TmuxSidebar.setHosts(state.hosts);
     renderList();
     state.staleSnapshot=true;
     // 顺手把上次看的 pane 也选上：聊天气泡同样先从本地缓存画出来，
@@ -287,7 +287,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const sub=$('selected-sub');if(!sub)return;
     sub.textContent=paneHeaderParts(p).join(' · ')||'（缺少窗格信息）';
   }
-  function applyHosts(d){state.hosts=d.hosts||[];if(window.TmuxRecents)TmuxRecents.setHosts(state.hosts);state.panes=state.hosts.flatMap(host=>(host.panes||[]).map(p=>({...p,host_id:p.host_id||host.id})));$('pane-count').textContent=`${state.hosts.length} hosts · ${state.panes.length} panes`;renderHostList();applyWantedPane();repaintSelectedHeader();loadFavorites();refreshPaneStates();}
+  function applyHosts(d){state.hosts=d.hosts||[];if(window.TmuxRecents)TmuxRecents.setHosts(state.hosts);state.panes=state.hosts.flatMap(host=>(host.panes||[]).map(p=>({...p,host_id:p.host_id||host.id})));window.TmuxSidebar.setHosts(state.hosts);renderHostList();applyWantedPane();repaintSelectedHeader();loadFavorites();refreshPaneStates();}
 
   /** hosts 刷新后把已选中 pane 的顶栏对齐真数据（缓存先画过头时不会一直停在旧值）。 */
   function repaintSelectedHeader(){
@@ -302,7 +302,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(num&&live.number){num.hidden=false;num.textContent=paneLabel(live);}
   }
   async function loadPanes(force){if(projectView)loadProjects();try{const d=await api('/api/hosts'+(force?'?refresh=1':''));state.hosts=d.hosts||[];
-      if(window.TmuxPaneCache&&d.hosts)TmuxPaneCache.saveHosts(d.hosts);if(window.TmuxRecents)TmuxRecents.setHosts(state.hosts);state.panes=state.hosts.flatMap(host=>(host.panes||[]).map(p=>({...p,host_id:p.host_id||host.id})));const valid=new Set();for(const host of state.hosts){valid.add(host.id);for(const p of host.panes||[]){valid.add(`${host.id}/${p.session}`);valid.add(`${host.id}/${p.session}/${p.window}:${p.window_name||''}`);}}state.treeOpen=new Set([...state.treeOpen].filter(key=>valid.has(key)||key.startsWith('project:')));localStorage.setItem('tmux-tree-open',JSON.stringify([...state.treeOpen]));$('pane-count').textContent=`${state.hosts.length} hosts · ${state.panes.length} panes`;renderHostList();applyWantedPane();loadFavorites();refreshPaneStates();if(state.selected)repaintSelectedHeader();if(state.selected&&!state.panes.some(p=>p.id===state.selected)){
+      if(window.TmuxPaneCache&&d.hosts)TmuxPaneCache.saveHosts(d.hosts);if(window.TmuxRecents)TmuxRecents.setHosts(state.hosts);state.panes=state.hosts.flatMap(host=>(host.panes||[]).map(p=>({...p,host_id:p.host_id||host.id})));const valid=new Set();for(const host of state.hosts){valid.add(host.id);for(const p of host.panes||[]){valid.add(`${host.id}/${p.session}`);valid.add(`${host.id}/${p.session}/${p.window}:${p.window_name||''}`);}}state.treeOpen=new Set([...state.treeOpen].filter(key=>valid.has(key)||key.startsWith('project:')));localStorage.setItem('tmux-tree-open',JSON.stringify([...state.treeOpen]));window.TmuxSidebar.setHosts(state.hosts);renderHostList();applyWantedPane();loadFavorites();refreshPaneStates();if(state.selected)repaintSelectedHeader();if(state.selected&&!state.panes.some(p=>p.id===state.selected)){
         // A partial hosts response can temporarily omit a remote pane.
         state.wantedPane=state.selected;
         selectPane(null, {remember:false});
@@ -1330,17 +1330,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   });
   function projectTree(hosts, searching){
     projectStatusRows.clear();
-    const groups=new Map((searching?[]:projectNames).map(name=>[name,[]]));
-    for(const host of hosts){
-      for(const pane of host.panes||[]){
-        const names=projectMap.get(pane.id);
-        for(const name of names?.length?names:['']){
-          if(!groups.has(name))groups.set(name,[]);
-          groups.get(name).push({pane,host});
-        }
-      }
-    }
-    return [...groups].sort(([a],[b])=>Number(!a)-Number(!b)||a.localeCompare(b)).map(([name,rows])=>{
+    return window.TmuxSidebar.projectGroups(hosts,searching?[]:projectNames,projectMap).map(([name,rows])=>{
       const pending=rows.filter(({pane})=>state.needsInput?.has(pane.id));
       const working=rows.filter(({pane})=>!state.needsInput?.has(pane.id)&&state.paneState?.get(pane.id)==='busy');
       projectStatusRows.set(name,{pending,working});
