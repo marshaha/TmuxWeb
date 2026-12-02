@@ -54,14 +54,26 @@ def main():
                 assert head.evaluate("e => e.getBoundingClientRect().height < 22 && e.scrollWidth <= e.clientWidth + 1")
                 assert rows.first.evaluate("""e => {
                     const box=e.getBoundingClientRect(), label=e.querySelector('.label').getBoundingClientRect();
-                    const buttons=[...e.querySelectorAll('button')].map(x=>x.getBoundingClientRect());
-                    return label.width>=42 && label.right<=buttons[1].left+1 &&
-                        buttons.every((b,i)=>b.left>=box.left-1 && b.right<=box.right+1 &&
-                            (!i || b.left>=buttons[i-1].right-1));
+                    const more=e.querySelector('summary').getBoundingClientRect();
+                    return label.width>=42 && label.right<=more.left+1 && more.right<=box.right+1;
                 }"""), width
-                last = rows.last.get_by_role("button",name="改名")
-                last.scroll_into_view_if_needed()
-                last.click()
+                tools=rows.last.locator("details")
+                rename=tools.get_by_role("button",name="改名")
+                expect(rename).to_be_hidden()
+                rows.first.locator("summary").click()
+                tools.locator("summary").click()
+                expect(rows.first.locator("details")).not_to_have_attribute("open","")
+                expect(rename).to_be_visible()
+                assert tools.locator("button").evaluate_all("""buttons=>buttons.every(b=>{
+                    const r=b.getBoundingClientRect(), row=b.closest('.recent-row').getBoundingClientRect();
+                    return r.width>=44 && r.left>=row.left-1 && r.right<=row.right+1;
+                })""")
+                rename.focus()
+                rename.press("Escape")
+                expect(tools.locator("summary")).to_be_focused()
+                expect(rename).to_be_hidden()
+                tools.locator("summary").click()
+                rename.click()
                 expect(rows.last.locator("input")).to_be_visible()
                 page.close()
                 print("874×402 rotation pass" if width == 874 else f"{width}px pass", flush=True)

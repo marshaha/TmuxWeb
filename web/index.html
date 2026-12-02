@@ -236,9 +236,14 @@
   .imported-chat{display:flex;align-items:center;gap:8px;min-height:36px;max-width:100%;padding:4px 8px;color:var(--ink);text-decoration:none}
   .imported-chat .ico{flex:none}.imported-chat span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .imported-chat:hover,.imported-chat:focus-visible{background:var(--card-hover)}
-  .member-scroll{display:block;max-width:100%;overflow-x:auto;scrollbar-width:thin}
-  .member-line{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;vertical-align:middle}
-  .member-line>*{flex:none}.member-line .pane-state{position:static;margin:0}
+  .member-line{display:flex;align-items:center;gap:7px;min-inline-size:0;text-align:start}
+  .member-line .pane-state{position:static;flex:none;margin:0}
+  .member-scroll{flex:1;min-inline-size:0;white-space:nowrap;overflow-x:auto;scrollbar-width:none}
+  .member-scroll::-webkit-scrollbar{display:none}
+  .member-ref{max-inline-size:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+  @media(hover:hover) and (pointer:fine){
+    .project-pane:not(:hover,:focus-within)>.project-manage{opacity:0}
+  }
   .single-window{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center}
   .single-window>.pane{min-width:0;width:100%}
   .single-window .tree-rename{opacity:.6}

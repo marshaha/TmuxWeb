@@ -415,11 +415,12 @@ class HomeBoardTests(unittest.TestCase):
         for marker in ('data-pin="', 'data-star="', "async function togglePin(pane)", "#i-pin", "#i-pin-fill",
                        "recent-act", "touch: noteVisit"):
             self.assertIn(marker, page)
-        # 固定区自成一块浅底 + 列表可滚（不够显示就滚/滑）
+        # 固定区有可识别的分组，列表可滚，操作在行内展开。
         styles = self.recent_styles()
         self.assertIn(".recent-pins{", styles)
         self.assertIn('class="recent-pins"', page)
-        self.assertIn("color-mix(in srgb,var(--green) 16%,transparent)", styles)   # 固定区是淡绿（跟主题走）
+        self.assertIn('role="group" aria-label="已固定"', page)
+        self.assertIn('<details class="recent-actions"', page)
         self.assertIn("padding:8px calc(4px + env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom)) calc(8px + env(safe-area-inset-left))", styles)
         self.assertNotIn("color-mix(in srgb,var(--accent) 9%,transparent)", styles)
         self.assertIn("overscroll-behavior:contain", styles)

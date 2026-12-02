@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.40.2
+
+- Put session names first in project lists and group recent-session actions under a single disclosure across Chat, Home and Grid.
+
 ## 0.40.1
 
 - Show delegated answers once per Chat, in the reverse-direction MCP card. Keep the original request and its delivery status together.

@@ -110,7 +110,8 @@ def main():
                 page.goto('http://tmuxweb.test/home',wait_until='domcontentloaded')
                 if page.locator('#side-open').is_visible():
                     page.locator('#side-open').click()
-                create=page.get_by_role('link',name='项目',exact=True)
+                page.get_by_role('button',name='项目',exact=True).click()
+                create=page.get_by_role('link',name='管理项目',exact=True)
                 assert create.evaluate('el=>el.scrollWidth<=el.clientWidth+1')
                 create.click()
                 page.get_by_role('button',name='新建项目').click()
@@ -206,7 +207,8 @@ def main():
                     expect(fallback).to_be_focused()
                     expect(fallback).to_be_in_viewport()
                     expect(page.locator('.composer')).to_be_visible()
-                page.locator('#menu').click()
+                if page.locator('#menu').is_visible() and not page.locator('#sidebar.open').count():
+                    page.locator('#menu').click()
                 page.get_by_role('button',name='主机',exact=True).click()
                 expect(page.get_by_role('button',name='新建项目')).to_be_hidden()
                 page.get_by_role('button',name='项目',exact=True).click()

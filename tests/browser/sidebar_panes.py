@@ -80,6 +80,9 @@ def main():
             }""")
             scroll = group.locator(".member-scroll").first
             expect(scroll).to_be_visible()
+            expect(group.locator(".member-ref").first).to_have_text("#4")
+            expect(group.locator(".member-ref").first).to_have_css("font-variant-numeric","tabular-nums")
+            expect(scroll).to_have_css("scrollbar-width","none")
             assert scroll.evaluate("""e=>{
                 e.scrollLeft=100;
                 const b=e.closest('button'),row=b.parentElement, action=row.lastElementChild;

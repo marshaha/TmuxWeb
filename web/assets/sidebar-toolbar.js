@@ -1,6 +1,11 @@
 // Each page passes its existing inventory, including the cached first paint.
 window.TmuxSidebar = {
   hosts: null,
+  projectPaneRef(pane, host) {
+    const number = pane.number ? '#' + pane.number : pane.id;
+    if (pane.prefix && pane.number) return pane.prefix + number;
+    return host.id === 'localhost' ? number : (host.name || host.id) + ' · ' + number;
+  },
   projectGroups(hosts, names, memberships) {
     const groups = new Map(names.map(name => [name, []]));
     for (const host of hosts) {

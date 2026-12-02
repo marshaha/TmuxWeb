@@ -34,19 +34,21 @@
       + `<div class="tree-children">${children}</div></details>`;
   }
 
-  function paneRow(pane) {
+  function paneRow(pane, projectHost = null) {
     const status = state.states.get(pane.id) || 'unknown';
     const starred = state.favorites.has(pane.id);
-    const name = (pane.number ? "#"+pane.number+" · " : "") + (pane.custom_name || pane.title || `pane ${pane.index ?? ''} · ${pane.command || ''}`);
+    const title = pane.custom_name || pane.title || `pane ${pane.index ?? ''} · ${pane.command || ''}`;
+    const name = !projectHost && pane.number ? '#'+pane.number+' · '+title : title;
+    const ref = projectHost ? window.TmuxSidebar.projectPaneRef(pane, projectHost) : '';
     const need = state.needs.get(pane.id);
     const badge = need
       ? `<span class="tneed" title="等你回答：${esc((need.title || '').trim() || '菜单') }">等你</span>` : '';
-    return `<button class="tpane${need ? ' needs-you' : ''}" data-pane="${esc(pane.id)}" title="${esc(pane.path || '')}">`
-      + `<span class="trow"><span class="tstate ${esc(status)}"></span><span class="tname">${esc(name)}</span>${badge}`
+    return `<button class="tpane${need ? ' needs-you' : ''}" data-pane="${esc(pane.id)}" title="${esc(ref ? title+' · '+ref : pane.path || '')}">`
+      + `<span class="trow"><span class="tstate ${esc(status)}"></span><span class="tname">${esc(name)}</span>${ref ? `<small class="project-ref">${esc(ref)}</small>` : ''}${badge}`
       + `<span class="tstar ${starred ? 'on' : ''}" data-star="${esc(pane.id)}" role="button" tabindex="-1"`
       + ` title="${starred ? '取消收藏' : '收藏到主页'}">`
       + `<svg class="ico"><use href="#i-${starred ? 'star-fill' : 'star'}"/></svg></span></span>`
-      + `<span class="tmeta">${esc([pane.command, pane.session].filter(Boolean).join(' · '))}</span></button>`;
+      + (ref ? '' : `<span class="tmeta">${esc([pane.command, pane.session].filter(Boolean).join(' · '))}</span>`) + '</button>';
   }
 
   let projects = null, projectError = '', loadingProjects = false;
@@ -80,7 +82,7 @@
       if (!projects) { tree.textContent = projectError || '正在读取项目…'; return; }
       const groups = window.TmuxSidebar.projectGroups(hosts, query ? [] : projects.names, projects.memberships);
       tree.innerHTML = groups.map(([name, members]) => treeDetails('project:'+name, name || '未归入项目',
-        members.map(({pane}) => paneRow(pane)).join(''), members.length, 0)).join('');
+        members.map(({pane,host}) => paneRow(pane,host)).join(''), members.length, 0)).join('');
       if (!groups.length) tree.textContent = query ? '没有匹配的会话' : '还没有项目';
       return;
     }
@@ -105,7 +107,7 @@
           // 等你的 pane 置顶：同窗口内 needs_input 在前，其余保持原顺序。
           const ordered = [...panes].sort((a, b) =>
             (state.needs.has(b.id) ? 1 : 0) - (state.needs.has(a.id) ? 1 : 0));
-          return treeDetails(`${host.id}/${session}/${wkey}`, label, ordered.map(paneRow).join(''), panes.length, 8);
+          return treeDetails(`${host.id}/${session}/${wkey}`, label, ordered.map(pane => paneRow(pane)).join(''), panes.length, 8);
         }).join('');
         return treeDetails(`${host.id}/${session}`, session, windowHtml, `${windows.size}`, 4);
       }).join('');

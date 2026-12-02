@@ -1356,10 +1356,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const members=rows.map(({pane,host})=>{
         const title=paneDisplayName(pane)||pane.session||pane.target;
         const label=esc(paneLabel(pane));
+        const ref=esc(window.TmuxSidebar.projectPaneRef(pane,host));
         const action=name
           ? `<button type="button" class="project-manage" data-remove-member="${esc(pane.id)}" data-project="${esc(name)}" title="移出本组" aria-label="从 ${esc(name)} 移出 ${label}" ${removingProjectMembers.has(pane.id)?'disabled':''}><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg></button>`
           : `<button type="button" class="project-manage" data-edit-pane="${esc(pane.id)}" title="加入项目" aria-label="为 ${label} 选择项目"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`;
-        return `<div class="project-pane"><button type="button" class="pane${pane.id===state.selected?' selected':''}" data-pane="${esc(pane.id)}"><span class="member-scroll"><span class="member-line"><span class="pane-state ${esc(state.paneState?.get(pane.id)||'unknown')}"></span><span class="pane-num">${esc(host.name||host.id)} · ${label}</span><span>${esc(title)}</span>${contentSnippet(pane.id)}</span></span></button>${action}</div>`;
+        return `<div class="project-pane"><button type="button" class="pane${pane.id===state.selected?' selected':''}" data-pane="${esc(pane.id)}" title="${esc(title)} · ${ref}"><span class="member-line"><span class="pane-state ${esc(state.paneState?.get(pane.id)||'unknown')}"></span><span class="member-scroll">${esc(title)}</span><span class="member-ref">${ref}</span></span>${contentSnippet(pane.id)}</button>${action}</div>`;
       }).join('');
       const key='project:'+name;
       const manage=name?`<button type="button" class="project-manage" data-edit-group="${esc(name)}" title="管理成员" aria-label="管理 ${esc(name)} 的成员"><svg class="ico" aria-hidden="true"><use href="#i-members"/></svg></button>`:'';

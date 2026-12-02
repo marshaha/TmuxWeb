@@ -23,6 +23,7 @@
 .tree-children{padding-left:10px}
 .tpane{display:block;width:100%;padding:6px 7px;margin:1px 0;border:0;border-radius:8px;background:transparent;color:var(--ink);text-align:left;cursor:pointer;font:inherit}
 .tpane:hover{background:var(--card-hover)}
+.project-ref{min-inline-size:0;max-inline-size:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
 .trow{display:flex;align-items:center;gap:6px;min-width:0}
 .tstate{width:6px;height:6px;border-radius:50%;flex:none;background:var(--faint)}
 .tstate.idle{background:var(--green)}

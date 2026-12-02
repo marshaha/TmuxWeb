@@ -177,13 +177,11 @@
     }
     state.signature = signature;
     const keepScroll = state.list.scrollTop;
-    const html = rows.map(rowHtml);
     const pinned = rows.filter(row => row.pinned);
     const rest = rows.filter(row => !row.pinned);
     const pinnedHtml = pinned.length
-      ? `<div class="recent-pins">${pinned.map(rowHtml).join('')}</div>` : '';
+      ? `<div class="recent-pins" role="group" aria-label="已固定">${pinned.map(rowHtml).join('')}</div>` : '';
     state.list.innerHTML = pinnedHtml + rest.map(rowHtml).join('');
-    void html;
     state.list.scrollTop = keepScroll;
     refreshLiveBits();
     if (state.hooks.onNames) state.hooks.onNames();     // 顶栏标题跟着名字走
@@ -192,6 +190,11 @@
   function refreshLiveBits() {
     for (const row of state.list.querySelectorAll('.recent-row')) {
       const found = paneById(row.dataset.row);
+      if (found?.pane.number) {
+        const ref = row.querySelector('.pane-num');
+        const number = (found.pane.prefix || '') + '#' + found.pane.number;
+        if (ref && ref.textContent !== number) ref.textContent = number;
+      }
       row.querySelector('.dot').className = 'dot ' +
         (found ? (state.states.get(row.dataset.row) || '') : 'offline');
       const star = row.querySelector('[data-star]');
@@ -235,12 +238,14 @@
     const starred = state.favorites.has(entry.pane);
     const hint = on ? `${label} · ${entry.pane} · 双击改名` : `${fallback} · ${entry.pane}`;
     return `<div class="recent-row${on ? ' pinned' : ''}${active}" data-row="${esc(entry.pane)}">
-      <button class="recent-open" type="button" data-recent="${esc(entry.pane)}" title="${esc(hint)}">
-        <span class="pane-num">${entry.number ? '#' + entry.number : ''}</span>
+      <button class="recent-open" type="button" data-recent="${esc(entry.pane)}" title="${esc(on ? hint : hint + ' · ' + relativeTime(entry.visited_at))}">
         <span class="dot ${esc(status)}"></span>
         <span class="label">${esc(label)}</span>
-        ${on ? '' : `<span class="when">${relativeTime(entry.visited_at)}</span>`}
+        <span class="pane-num">${esc(entry.number ? '#' + entry.number : '')}</span>
       </button>
+      <details class="recent-actions" name="recent-row-actions">
+        <summary title="更多操作" aria-label="${esc(label)}的更多操作">•••</summary>
+        <div class="recent-row-tools">
       <button class="recent-act${on ? ' on' : ''}" type="button" data-pin="${esc(entry.pane)}" aria-pressed="${on ? 'true' : 'false'}"
         title="${on ? '取消固定' : '固定到上面'}" aria-label="${on ? '取消固定' : '固定到上面'}">
         <svg class="ico"><use href="${on ? '#i-pin-fill' : '#i-pin'}"/></svg>
@@ -253,6 +258,8 @@
         aria-label="${starred ? '取消收藏' : '收藏到主页'}">
         <svg class="ico"><use href="${starred ? '#i-star-fill' : '#i-star'}"/></svg>
       </button>
+        </div>
+      </details>
     </div>`;
   }
 
@@ -430,6 +437,15 @@
       const pane = row.dataset.recent;
       // 页面自己决定点击做什么（切会话 / 加窗口 / 跳控制台），顺便用 touch() 记一次访问
       if (state.hooks.onPick) state.hooks.onPick(pane, row);
+    });
+
+    state.list.addEventListener('keydown', event => {
+      const actions = event.target.closest('.recent-actions[open]');
+      if (event.key !== 'Escape' || !actions) return;
+      event.preventDefault();
+      event.stopPropagation();
+      actions.open = false;
+      actions.querySelector('summary').focus();
     });
 
     state.list.addEventListener('dblclick', event => {
