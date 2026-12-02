@@ -701,8 +701,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const box=$('relay-receipts');
     if(relayView?.outbound && !calls.some(call=>call.id===relayView.id))calls=[...calls,relayView.outbound];
     const current=relayView?.sender && calls.find(call=>call.id===relayView.id);
-    if(current && (current.received_at!==relayView.call.received_at || current.status!==relayView.call.status)){
-      relayView.call={...relayView.call,received_at:current.received_at,status:current.status};
+    if(current && (current.received_at!==relayView.call.received_at || current.status!==relayView.call.status || current.return_state!==relayView.call.return_state || current.task_stage!==relayView.call.task_stage)){
+      relayView.call={...relayView.call,...current};
       renderTranscriptNow();
     }
     const html=calls.filter(call=>!relayView?.sender || call.id!==relayView.id || !state.renderedMessages?.has(relayView.sender.id)).map(call=>{
@@ -717,6 +717,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
       else if(recent&&live?.needs_input&&['submitted','working','blocked'].includes(call.progress))label='目标会话等待人工处理';
       else if(call.source==='message'&&call.progress==='submitted'&&recent&&live?.status==='busy')label='已提交 · 目标会话运行中';
       if(call.received_at && !(call.relay_ask && ['ok','timeout','error'].includes(call.status)))label='目标会话已接收';
+      const returned={ready:'已回复 · 等待发送方空闲',sending:'正在回传 · 待确认',submitted:'回复已提交给发送方',received:'发送方已接收回复',uncertain:'回传未确认，请核对发送方 Chat',session_changed:'原会话已切换，回复保留在此'};
+      if(returned[call.return_state])label=returned[call.return_state];
       return relayCard(call,{text:call.question},label);
     }).join('');
     box.hidden=!html;
@@ -2478,6 +2480,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }
     const clock=clockTime(message.timestamp);
     const copy=`<div class="msg-actions">${clock?`<span class="msg-time">${esc(clock)}</span>`:''}${msgResendButton(message)}<button class="msg-copy" type="button" data-msg-copy="${esc(message.id)}" title="复制整条消息（含代码/表格源码）"><svg class="ico"><use href="#i-copy"/></svg><span class="btn-label">复制全部</span></button></div>`;
+    if(message.relay_return){
+      const route=message.relay_return,atChild=message.role==='assistant';
+      const card=relayCard(route,message,atChild?'委派回复':'委派回复 · 本会话已接收',atChild,plain,{reply:true,body:route.body});
+      return `<article class="chat-message ${atChild?'assistant':'user'}" data-id="${esc(message.id)}"><div class="chat-user-wrap incoming-relay">${card}${copy}</div></article>`;
+    }
     if(wire){
       const route=wire.call||{child:state.selected};
       const card=relayCard(route,message,wire.status,true,plain,wire);
@@ -2583,7 +2590,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const receipt=receipts.get(id)||'';
       const senderCall=message===relayView?.sender?relayView.call:null;
       const wire=wireTurns.get(message);
-      const revision=[message.role,message.timestamp,message.text,receipt,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.received_at,senderCall?.status,message.relay_receipt?.id, message.relay_receipt?.task_stage, message.relay_receipt?.task_result, senderCall?.task_stage, senderCall?.task_result,
+      const revision=[message.role,message.timestamp,message.text,receipt,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.received_at,senderCall?.status,message.relay_return?.id, message.relay_receipt?.id, message.relay_receipt?.task_stage, message.relay_receipt?.task_result, senderCall?.task_stage, senderCall?.task_result,
         message.relay_receipt && relayPaneLabel(message.relay_receipt.parent),
         message.relay_receipt && relayPaneLabel(message.relay_receipt.child)];
       append(id,revision,()=>transcriptBubble(message,false,receipt,senderCall,wire),()=>transcriptBubble(message,true,receipt,senderCall,wire));
@@ -3598,7 +3605,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     setSendState('正在委派…');
     try {
       const reply = await api('/api/relay/message',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({caller,target:recipient.id,text:typed,submit:true,delegate:true,agent_only:true})});
+        body:JSON.stringify({caller,target:recipient.id,text:typed,submit:true,delegate:true,agent_only:true,return_result:true})});
       const current = state.selected === caller;
       const draft = current ? input.value : state.drafts.get(caller);
       if ((reply.submitted || reply.retrying) && draft === typed && taskRecipients.get(caller) === recipient) {

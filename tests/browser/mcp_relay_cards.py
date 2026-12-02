@@ -80,6 +80,17 @@ def main():
                 expect(result.locator(".relay-json")).to_have_text(raw)
                 assert result.evaluate("el=>el.scrollWidth<=el.clientWidth+1 && el.getBoundingClientRect().right<=innerWidth+1")
                 assert cards.nth(0).evaluate("el=>el.scrollWidth<=el.clientWidth+1 && el.getBoundingClientRect().right<=innerWidth+1")
+                result_body="已核对 "+("x"*510)+" <tag>"
+                back=dict(id="b"*12,parent=caller["id"],child=base["id"],body=result_body)
+                for where,role in ((base["id"],"assistant"),(caller["id"],"user")):
+                    displayed=[dict(id="return-"+role,role=role,text="wire",relay_return=back)]
+                    page.goto("http://tmuxweb.test/?pane="+where.replace("%","%25"))
+                    page.reload()
+                    expect(cards).to_have_count(1)
+                    expect(cards.locator(".receipt-route")).to_have_text("#4 → #99")
+                    expect(cards).to_contain_text(result_body)
+                    expect(cards.locator("tag")).to_have_count(0)
+                    assert cards.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth+1")
                 if width==390:
                     displayed=[dict(turns[0], id=str(i), text=relay.build_prompt(
                         "测试节点预算",f"{i:024x}","mcp")) for i in range(500)]

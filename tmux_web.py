@@ -1913,6 +1913,7 @@ class TaskUpdate(BaseModel):
 
 class RelayMessageRequest(BaseModel):
     agent_only: bool = False
+    return_result: bool = False
     delegate: bool = False
     caller: str = Field(default="", max_length=80)
     target: str = Field(min_length=1, max_length=64)
@@ -6720,7 +6721,7 @@ def create_app(
         """
         messages = data.get("messages") or []
         last_role, last_user_ts = waiting_facts(messages)
-        waiting = (last_role == "user")
+        waiting = last_role == "user" or data.get("waiting") is True
         if not waiting and pane is not None:
             provider = (data.get("provider") or pane.get("provider")
                         or transcript_reader.provider_for_command(pane.get("command")) or "")
@@ -6982,11 +6983,14 @@ def create_app(
             messages = data.get("messages") or []
             routes = await asyncio.to_thread(calls_store.match_receipts, pane["id"], data)
             # Only this console's call ledger can supply a return link in its own namespace.
-            if routes or any("relay_receipt" in m for m in messages):
+            returned = await asyncio.to_thread(calls_store.return_routes, pane["id"], data)
+            if routes or returned or any("relay_receipt" in m or "relay_return" in m for m in messages):
                 annotated = []
                 for m in messages:
-                    if "relay_receipt" in m:
-                        m = {k: v for k, v in m.items() if k != "relay_receipt"}
+                    if "relay_receipt" in m or "relay_return" in m:
+                        m = {k: v for k, v in m.items() if k not in ("relay_receipt","relay_return")}
+                    if str(m.get("id")) in returned:
+                        m=dict(m,relay_return=returned[str(m["id"])])
                     route = routes.get(str(m.get("id")))
                     if route and m.get("role") == "user":
                         m = dict(m, relay_receipt=route)
@@ -6995,9 +6999,9 @@ def create_app(
             signature = "%s|%s|%s" % (data.get("mtime"), len(messages),
                                      messages[-1].get("id") if messages else "")
             route_tag = ""
-            if routes:
+            if routes or returned:
                 route_tag = "relay-" + hashlib.sha256(
-                    json.dumps(routes, sort_keys=True).encode()).hexdigest()[:16] + ";"
+                    json.dumps([routes,returned], sort_keys=True).encode()).hexdigest()[:16] + ";"
                 signature = route_tag + signature
             last_role, last_user_ts = waiting_facts(messages)
             source_path = data.get("path")
@@ -7637,11 +7641,83 @@ def create_app(
     calls_store = agent_calls.AgentCallStore(
         calls_db or os.environ.get("TMUX_WEB_CALLS_DB") or str(BASE_DIR / "agent_calls.db"))
 
+    async def task_parent_session(parent):
+        pane = await asyncio.to_thread(pane_or_404,parent)
+        if not pane_provider(pane):
+            raise HTTPException(409,"发送方没有可续聊的 agent 会话")
+        try:
+            data = await read_pane_transcript(parent,pane,1,False)
+        except (RuntimeError,OSError,ValueError) as exc:
+            raise HTTPException(409,"无法绑定发送方的原对话，请待会话就绪后重试") from exc
+        session=data.get("session_id")
+        if not session:
+            raise HTTPException(409,"发送方会话尚未就绪，请稍后委派")
+        return session
+
+    @app.post("/api/relay/tasks/{ident}/enable-return")
+    async def enable_task_return(request: Request, ident: str, caller: str):
+        require_auth(request)
+        if "application/json" not in request.headers.get("content-type",""):
+            raise HTTPException(415,"需要 JSON")
+        call=await asyncio.to_thread(calls_store.get,ident)
+        parent=await asyncio.to_thread(relay_ref,caller)
+        if not call or call.source!="message" or call.parent!=parent or not call.task_stage:
+            raise HTTPException(404,"没有此委派")
+        session=await task_parent_session(parent)
+        await asyncio.to_thread(calls_store.enable_return,ident,parent,session)
+        return (await asyncio.to_thread(calls_store.get,ident)).as_dict()
+
+    async def forward_task_result(call):
+        # Claim immediately before I/O. A lost acknowledgement must never cause a second paste.
+        parent=call.parent
+        pane=await asyncio.to_thread(pane_or_404,parent)
+        if not pane_provider(pane):
+            return
+        data=await read_pane_transcript(parent,pane,8,False)
+        if data.get("session_id")!=call.return_session:
+            calls_store.return_transition(call.id,"ready","session_changed")
+            return
+        if data.get("waiting") or (await read_prompt(parent))[0]:
+            return
+        transport,actual=pane_transport(parent)
+        if not calls_store.return_transition(call.id,"ready","sending"):
+            return
+        try:
+            submitted=await asyncio.to_thread(transport.send,actual,call.return_text(),True,pane=pane)
+        except Exception:
+            calls_store.return_transition(call.id,"sending","uncertain")
+            raise
+        calls_store.return_transition(call.id,"sending","uncertain" if submitted is False else "submitted")
+        transcript_sig_cache.pop(parent,None)
+
+    async def task_return_worker():
+        checked={}
+        while True:
+            try:
+                rows=await asyncio.to_thread(calls_store.ready_return_ids)
+                active=set(rows)
+                checked={k:v for k,v in checked.items() if k in active}
+                now=time.monotonic()
+                due=sorted((ident for ident in rows if now-checked.get(ident,0)>=12),key=lambda ident:checked.get(ident,0))
+                for ident in due[:3]:
+                    checked[ident]=now
+                    call=await asyncio.to_thread(calls_store.get,ident)
+                    try:
+                        await forward_task_result(call)
+                    except (HTTPException, RuntimeError, OSError, ValueError):
+                        LOGGER.debug("Unable to deliver task result %s",call.id,exc_info=True)
+            except Exception:
+                LOGGER.exception("Unable to reconcile task replies")
+            await asyncio.sleep(4)
+
     async def check_recipient(child, limit):
         try:
             pane = await asyncio.to_thread(pane_or_404, child)
             data = await read_pane_transcript(child, pane, limit, False)
-            if await asyncio.to_thread(calls_store.match_receipts, child, data):
+            await asyncio.to_thread(calls_store.return_routes, child, data)
+            routes=await asyncio.to_thread(calls_store.match_receipts, child, data)
+            if routes:
+                await asyncio.to_thread(calls_store.observe_answers,child,data,routes)
                 transcript_sig_cache.pop(child, None)
         except (HTTPException, TmuxError, RuntimeError, OSError, ValueError, federation.FederationError):
             LOGGER.debug("Unable to check relay receipt for %s", child, exc_info=True)
@@ -9900,10 +9976,18 @@ def create_app(
             raise HTTPException(409, "目标已不是 agent 会话，请重新选择")
         if payload.delegate and (not parent or parent == target or not payload.submit or len(payload.text) > 20000):
             raise HTTPException(422, "委派需要发送方、不同的接收方和可提交的任务")
-        call = calls_store.start(parent, target, payload.text, "message", timeout=320, delegate=payload.delegate)
+        text = payload.text
+        session = ""
+        if payload.return_result:
+            if not payload.delegate:
+                raise HTTPException(422, "回复回程需要委派任务")
+            session = await task_parent_session(parent)
+            text = relay.build_prompt(text,secrets.token_hex(12),"chat")
+        call = calls_store.start(parent, target, payload.text, "message", timeout=320, delegate=payload.delegate,
+                                 wire_hash=agent_calls.wire_hash(text) if text!=payload.text else "", return_session=session)
         resend_manager.cancel(target, "superseded")
         try:
-            sent = await asyncio.to_thread(transport.send, actual, payload.text, payload.submit)
+            sent = await asyncio.to_thread(transport.send, actual, text, payload.submit)
         except federation.FederationError as exc:
             error = relay_federation_error(exc)
             calls_store.finish(call.id, status="error", error=error.detail)
@@ -9915,7 +9999,7 @@ def create_app(
         status, retrying = "sent", False
         stage = "submitted" if payload.submit else "pasted"
         if payload.submit and not sent:
-            status, retrying = retry_or_fail(resend_manager if retry else None, target, payload.text)
+            status, retrying = retry_or_fail(resend_manager if retry else None, target, text)
             stage = "retrying" if retrying else "unsubmitted"
         calls_store.progress(call.id, stage)
         if retrying:
@@ -10319,8 +10403,13 @@ def create_app(
             LOGGER.exception("queue: reset_inflight failed")
         app.state.queue_worker = asyncio.create_task(queue_worker_loop())
         app.state.receipt_worker = asyncio.create_task(receipt_worker())
+        app.state.task_return_worker = asyncio.create_task(task_return_worker())
 
     async def stop_queue_worker():
+        return_worker=getattr(app.state,"task_return_worker",None)
+        if return_worker:
+            return_worker.cancel()
+            await asyncio.gather(return_worker,return_exceptions=True)
         receipt_task = getattr(app.state, "receipt_worker", None)
         if receipt_task is not None:
             receipt_task.cancel()

@@ -18,6 +18,7 @@ two agents decide to consult each other.
 """
 from __future__ import annotations
 
+import json
 import hashlib
 import math
 import os
@@ -106,6 +107,14 @@ class Call:
 
     task_stage: str = ""
     task_result: str = ""
+    return_state: str = ""
+    return_session: str = ""
+    reply_message: str = ""
+    reply_digest: str = ""
+
+    def return_text(self):
+        return "[TmuxWeb 委派结果 "+self.id+"]\n"+self.task_result
+
 
     @property
     def duration(self) -> float:
@@ -124,7 +133,9 @@ class Call:
             data["reply"] = self.reply
         else:
             data["reply_preview"] = self.reply[:280]
-        if self.wire_hash:
+        if self.return_state:
+            data["return_state"] = self.return_state
+        if self.wire_hash and not self.task_stage:
             data["relay_ask"] = True
         if self.task_stage:
             data["task_stage"] = self.task_stage
@@ -192,6 +203,10 @@ class AgentCallStore:
             if "task_stage" not in columns:
                 self._connection.execute("ALTER TABLE calls ADD COLUMN task_stage TEXT NOT NULL DEFAULT ''")
                 self._connection.execute("ALTER TABLE calls ADD COLUMN task_result TEXT NOT NULL DEFAULT ''")
+            for field in ("return_state", "return_session", "reply_message", "reply_digest"):
+                if field not in columns:
+                    self._connection.execute(f"ALTER TABLE calls ADD COLUMN {field} TEXT NOT NULL DEFAULT ''")
+            self._connection.execute("CREATE INDEX IF NOT EXISTS calls_returns ON calls(return_state, created) WHERE return_state!=''")
             self._connection.execute("CREATE INDEX IF NOT EXISTS calls_tasks ON calls(created DESC) WHERE task_stage!=''")
             self._connection.execute("CREATE INDEX IF NOT EXISTS calls_reviews ON calls(task_stage) WHERE task_stage='review'")
             self._connection.execute("""CREATE INDEX IF NOT EXISTS calls_pending_tasks ON calls(created DESC)
@@ -220,19 +235,21 @@ class AgentCallStore:
             return bool(self._connection.execute(
                 "INSERT OR IGNORE INTO handoff_deliveries VALUES (?,?)", (revision, now)).rowcount)
 
-    def start(self, parent: str, child: str, question: str, source: str = "", timeout: float = 0, *, delegate=False, wire_hash="") -> Call:
+    def start(self, parent: str, child: str, question: str, source: str = "", timeout: float = 0, *, delegate=False, wire_hash="", return_session="") -> Call:
         call = Call(id=uuid.uuid4().hex[:12], parent=parent or "", child=child or "",
                     question=(question or "")[:MAX_TEXT], reply="", status="running",
                     source=source or "", created=time.time(), finished=0.0, error="")
+        call.return_session = return_session
+        call.return_state = "waiting" if return_session else ""
         call.wire_hash = wire_hash
         call.task_stage = "assigned" if delegate else ""
         call.deadline = call.created + timeout if timeout else 0
         with self._lock:
             self._connection.execute(
-                "INSERT INTO calls (id,parent,child,question,reply,status,source,created,finished,error,deadline,task_stage,wire_hash)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO calls (id,parent,child,question,reply,status,source,created,finished,error,deadline,task_stage,wire_hash,return_session,return_state)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (call.id, call.parent, call.child, call.question, "", "running",
-                 call.source, call.created, 0.0, "", call.deadline, call.task_stage, wire_hash))
+                 call.source, call.created, 0.0, "", call.deadline, call.task_stage, wire_hash, return_session, call.return_state))
             self._connection.commit()
         return call
 
@@ -251,9 +268,14 @@ class AgentCallStore:
     def pending_recipients(self):
         with self._lock:
             return dict(self._connection.execute(
-                "SELECT child, MAX(created) FROM calls WHERE source='message' AND parent!='' "
-                "AND progress='submitted' AND received_at=0 AND created>=? GROUP BY child",
-                (time.time()-86400,)))
+                "SELECT child, MAX(created) FROM ("
+                "SELECT child, created FROM calls WHERE source='message' AND parent!='' "
+                "AND progress='submitted' AND received_at=0 AND created>=? UNION ALL "
+                "SELECT child, created FROM calls WHERE return_state='waiting' AND status='ok' "
+                "AND progress='submitted' AND created>=? UNION ALL "
+                "SELECT parent, created FROM calls WHERE return_state IN ('sending','submitted','uncertain') "
+                "AND created>=?) GROUP BY child",
+                (time.time()-86400,time.time()-7*86400,time.time()-7*86400)))
 
     def match_receipts(self, child, transcript, known_only=False):
         """Correlate whole user turns, then return verified routes for this transcript page."""
@@ -289,7 +311,7 @@ class AgentCallStore:
                 same = wire_hash(text) == row["wire_hash"] if row["wire_hash"] else text == row["question"].strip().replace("\r\n", "\n")
                 if ts == row["received_at"] and same:
                     result[mid] = {"parent": row["parent"], "child": row["child"], "id": row["id"]}
-                    if row["wire_hash"]:
+                    if row["wire_hash"] and not row["task_stage"]:
                         status = row["status"]
                         if status == "running" and 0 < row["deadline"] < time.time()-15:
                             status = "timeout"
@@ -320,6 +342,93 @@ class AgentCallStore:
                 "WHERE id=? AND received_at=0", changes)
             return linked()
 
+    def enable_return(self, ident, parent, session):
+        with self._lock, self._connection:
+            self._connection.execute("""UPDATE calls SET return_state=CASE WHEN task_stage IN ('delivered','failed')
+                THEN 'ready' ELSE 'waiting' END,return_session=? WHERE id=? AND parent=? AND task_stage!=''
+                AND source='message' AND status='ok' AND progress='submitted' AND return_state=''""",(session,ident,parent))
+
+    def observe_answers(self, child, transcript, routes):
+        """Only the verified user anchor owns following assistant messages in this turn."""
+        active = None
+        for msg in transcript.get("messages", []):
+            mid = str(msg.get("id") or "")
+            if msg.get("role") == "user":
+                route = routes.get(mid) or {}
+                active = self.get(route["id"]) if route.get("task_stage") in ("assigned","working") else None
+                if active and (active.return_state!="waiting" or active.receipt_session!=transcript.get("session_id")):
+                    active = None
+                anchor = msg.get("text") or ""
+                continue
+            if not active or msg.get("role")!="assistant" or not mid:
+                continue
+            text = msg.get("text")
+            if not isinstance(text,str) or not text.strip():
+                continue
+            final = msg.get("turn_final") is True
+            if active.wire_hash:
+                marker = anchor.rstrip().rsplit("\n",1)[-1]
+                if marker.startswith("TMUXWEB_REPLY_") and text.strip().startswith(marker):
+                    try:
+                        raw = text.strip()[len(marker):].strip()
+                        parsed = json.loads(raw)
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(parsed,(dict,list,str)):
+                        text = parsed if isinstance(parsed,str) else raw
+                        final = True
+            if final and text.strip():
+                with self._lock, self._connection:
+                    self._connection.execute("""UPDATE calls SET task_stage='delivered',task_result=?,reply=?,
+                        reply_message=?,reply_digest=?,return_state='ready' WHERE id=? AND return_state='waiting'
+                        AND status='ok' AND progress='submitted' AND task_stage IN ('assigned','working')""",
+                        (text[:MAX_TEXT],text[:MAX_TEXT],mid,wire_hash(msg["text"]),active.id))
+                active=None
+
+    def ready_return_ids(self):
+        with self._lock:
+            return [row[0] for row in self._connection.execute(
+                "SELECT id FROM calls WHERE return_state='ready' ORDER BY created")]
+
+    def return_transition(self, ident, before, after):
+        with self._lock, self._connection:
+            return self._connection.execute("UPDATE calls SET return_state=? WHERE id=? AND return_state=?",
+                                            (after,ident,before)).rowcount==1
+
+    def return_routes(self, pane, data):
+        """Authenticate both the original assistant reply and the returned user turn."""
+        session=data.get("session_id")
+        if not session:
+            return {}
+        found={}
+        with self._lock, self._connection:
+            if not self._connection.execute("SELECT 1 FROM calls WHERE (child=? OR parent=?) AND return_state!='' LIMIT 1",
+                                            (pane,pane)).fetchone():
+                return {}
+            msgs=data.get("messages") or []
+            ids=[str(m["id"]) for m in msgs if m.get("role")=="assistant" and m.get("id") is not None]
+            by_id={}
+            if ids:
+                slots=",".join("?" for _ in ids)
+                by_id={row["reply_message"]: self._call(row) for row in self._connection.execute(
+                    f"SELECT * FROM calls WHERE child=? AND receipt_session=? AND reply_message IN ({slots})",
+                    (pane,session,*ids))}
+            for msg in msgs:
+                mid=str(msg.get("id"))
+                body=msg.get("text") or ""
+                if msg.get("role")=="user" and body.startswith("[TmuxWeb 委派结果 "):
+                    ident=body.split("]",1)[0][len("[TmuxWeb 委派结果 "):]
+                    call=self.get(ident) if len(ident)==12 else None
+                    if not (call and call.parent==pane and call.return_session==session and
+                            call.return_state in ("sending","submitted","uncertain","received") and body==call.return_text()):
+                        continue
+                    self._connection.execute("UPDATE calls SET return_state='received' WHERE id=? AND return_state!='received'",(ident,))
+                else:
+                    call=by_id.get(mid) if msg.get("role")=="assistant" else None
+                    if not call or call.reply_digest!=wire_hash(body): continue
+                found[mid]={"id":call.id,"parent":call.parent,"child":call.child,"body":call.task_result}
+        return found
+
     def finish(self, call_id: str, reply: str = "", status: str = "ok",
                error: str = "") -> Call | None:
         if status not in STATUSES or status == "running":
@@ -338,10 +447,11 @@ class AgentCallStore:
             raise ValueError("交付或失败时请填写结果")
         with self._lock, self._connection:
             # A guarded update also serializes independent server processes.
-            self._connection.execute("""UPDATE calls SET task_stage=?, task_result=?
+            self._connection.execute("""UPDATE calls SET task_stage=?, task_result=?,
+                return_state=CASE WHEN return_state='waiting' AND ? IN ('failed','delivered') THEN 'ready' ELSE return_state END
                 WHERE id=? AND child=? AND status='ok' AND progress='submitted' AND
                 (task_stage='assigned' AND ?='working' OR task_stage='working' AND ? IN ('delivered','failed'))""",
-                (stage, result, call_id, child, stage, stage))
+                (stage, result, stage, call_id, child, stage, stage))
             call = self.get(call_id)
             if not call or call.child != child or not call.task_stage:
                 raise KeyError(call_id)
@@ -475,4 +585,5 @@ class AgentCallStore:
                     question=row["question"], reply=row["reply"], status=("timeout" if row["status"] == "running" and 0 < row["deadline"] < time.time()-15 else row["status"]),
                     source=row["source"], created=row["created"], finished=row["finished"],
                     wire_hash=row["wire_hash"], error=row["error"], progress=row["progress"], deadline=row["deadline"], received_at=row["received_at"],
-                    receipt_session=row["receipt_session"] or "", receipt_message=row["receipt_message"] or "", task_stage=row["task_stage"], task_result=row["task_result"])
+                    receipt_session=row["receipt_session"] or "", receipt_message=row["receipt_message"] or "", task_stage=row["task_stage"], task_result=row["task_result"], return_state=row["return_state"],
+                    return_session=row["return_session"], reply_message=row["reply_message"], reply_digest=row["reply_digest"])

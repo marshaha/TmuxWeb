@@ -579,7 +579,9 @@ def parse_claude(lines, limit, session_id="", mtime=0):
                         batch.append(record)
         text = content_text(content, ("text",))
         if text and not text.startswith(CLAUDE_SKIP_PREFIXES):
-            batch.insert(0, {"id": uuid, "role": role, "text": text, "timestamp": event.get("timestamp")})
+            final = role == "assistant" and event["message"].get("stop_reason") == "end_turn"
+            batch.insert(0, {"id": uuid, "role": role, "text": text, "timestamp": event.get("timestamp"),
+                             **({"turn_final": True} if final else {})})
         if batch:
             seen.add(uuid)
             records.extend(reversed(batch))
@@ -699,7 +701,8 @@ def parse_codex(lines, limit, session_id="", mtime=0):
             continue
         seen.add(message_id)
         records.append({"id": message_id, "role": payload["role"], "text": text,
-                        "timestamp": event.get("timestamp")})
+                        "timestamp": event.get("timestamp"),
+                        **({"turn_final": True} if payload.get("phase")=="final_answer" else {})})
     return {"provider": "codex", "session_id": session_id, "model": model,
             "async_question_record": delivered_question,
             "open_questions": [{"id": item["id"], "text": item["text"]} for item in pending.values()],
@@ -933,8 +936,10 @@ def read_hermes(home, cwd, limit, hint=None):
         if session is None:
             raise TranscriptError("Hermes session not found")
         session_id = session["id"]
+        columns = {r[1] for r in connection.execute("PRAGMA table_info(messages)")}
+        final = ", (finish_reason IN ('stop','end_turn') AND COALESCE(tool_calls,'') IN ('','null','[]')) AS turn_final" if {"finish_reason","tool_calls"} <= columns else ""
         rows = connection.execute(
-            "SELECT id, role, content, timestamp FROM messages WHERE session_id = ? AND active = 1 "
+            f"SELECT id, role, content, timestamp{final} FROM messages WHERE session_id = ? AND active = 1 "
             "AND role IN ('user','assistant') AND COALESCE(content,'') <> '' ORDER BY id DESC LIMIT ?",
             (session_id, max(1, min(int(limit), 1000))),
         ).fetchall()
@@ -945,7 +950,7 @@ def parse_hermes_rows(rows, limit, session_id="", mtime=0):
     """Rows from state.db messages (id, role, content, timestamp), newest first."""
     messages = [
         {"id": str(row.get("id")), "role": row.get("role"), "text": row.get("content"),
-         "timestamp": row.get("timestamp")}
+         "timestamp": row.get("timestamp"), **({"turn_final": True} if row.get("role")=="assistant" and row.get("turn_final")==1 else {})}
         for row in reversed(rows)
         if (row.get("content") or "").strip()
     ]

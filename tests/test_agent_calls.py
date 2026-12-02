@@ -105,6 +105,34 @@ class AgentCallStoreTests(unittest.TestCase):
             self.assertCountEqual([future.result() for future in outcomes],[True,False])
         self.assertEqual(len(other.results()["items"]),1)
 
+    def test_delegated_return_binds_both_sessions_and_can_only_be_claimed_once(self):
+        call=self.store.start("%1","node~%2","review","message",delegate=True,return_session="parent-session")
+        self.store.progress(call.id,"submitted")
+        self.store.finish(call.id)
+        question={"id":"q","role":"user","text":"review","timestamp":call.created+1}
+        answer={"id":"a","role":"assistant","text":"verified","timestamp":call.created+3,"turn_final":True}
+        data={"session_id":"child-session","messages":[question, dict(answer,turn_final=False)]}
+        routes=self.store.match_receipts(call.child,data)
+        self.store.observe_answers(call.child,data,routes)
+        self.assertFalse(self.store.ready_return_ids())
+        data["messages"]=[question,dict(question,id="q2",text="unrelated"),answer]
+        self.store.observe_answers(call.child,data,routes)
+        self.assertFalse(self.store.ready_return_ids())
+        data["messages"]=[question,answer]
+        self.store.observe_answers(call.child,data,routes)
+        returned,=self.store.ready_return_ids()
+        result=self.store.get(returned)
+        self.assertEqual(result.task_result,"verified")
+        self.assertEqual(self.store.return_routes(call.child,data)["a"]["parent"],"%1")
+        self.assertTrue(self.store.return_transition(call.id,"ready","sending"))
+        self.assertFalse(self.store.return_transition(call.id,"ready","sending"))
+        data["messages"]=[dict(question,text=result.return_text())]
+        self.assertFalse(self.store.return_routes("%1",data))
+        data["session_id"]="parent-session"
+        self.assertIn("q",self.store.return_routes("%1",data))
+        self.assertEqual(self.store.get(call.id).return_state,"received")
+        self.assertEqual(len(self.store.results()["items"]),1)
+
     def test_task_receipt_and_result_have_independent_lifecycles(self):
         call = self.store.start("%1", "remote~%2", "review", "message", delegate=True)
         self.store.progress(call.id, "submitted")
@@ -187,6 +215,39 @@ class AgentCallApiTests(unittest.TestCase):
         result = self.client.get("/api/relay/results").json()
         self.assertEqual([row["id"] for row in result["items"]], [ident])
         self.assertFalse(self.tmux.sent or self.tmux.keys)
+
+    def test_chat_result_returns_to_original_agent_and_both_transcripts(self):
+        import re
+        self.tmux.panes.append(dict(self.tmux.panes[0],id="%5",title="peer"))
+        turns={"%4":[], "%5":[]}
+        def transcript(pid,limit=200,refresh=False,pane=None):
+            return {"pane":pid,"provider":"codex","session_id":"session"+pid,
+                    "mtime":len(turns[pid]),"messages":turns[pid][-limit:]}
+        self.tmux.transcript=transcript
+        def send(pid,text,submit=True,pane=None):
+            self.tmux.sent.append((pid,text,submit))
+            stamp=time.time()
+            turns[pid].append({"id":"q"+pid,"role":"user","text":text,"timestamp":stamp})
+            if pid=="%5":
+                marker=re.search(r"TMUXWEB_REPLY_[a-f0-9]{24}:",text)[0]
+                turns[pid].append({"id":"answer","role":"assistant","text":marker+' "verified result"',"timestamp":stamp+0.01})
+            return True
+        self.tmux.send=send
+        with self.client as client:
+            response=client.post("/api/relay/message",json={"target":"%5","caller":"%4","text":"check",
+                "delegate":True,"return_result":True,"submit":True})
+            self.assertEqual(response.status_code,200,response.text)
+            ident=response.json()["call"]
+            end=time.monotonic()+32
+            while len(self.tmux.sent)<2 and time.monotonic()<end:
+                time.sleep(.15)
+            self.assertEqual([p for p,_,_ in self.tmux.sent],["%5","%4"])
+            self.assertEqual(self.tmux.sent[-1][1],f"[TmuxWeb 委派结果 {ident}]\nverified result")
+            for target in ("%4","%5"):
+                data=client.get("/api/panes/"+target.replace("%","%25")+"/transcript?refresh=1").json()
+                route=data["messages"][-1]["relay_return"]
+                self.assertEqual((route["id"],route["body"]),(ident,"verified result"))
+            self.assertEqual(client.get("/api/agents/calls/"+ident).json()["return_state"],"received")
 
     def test_an_ask_records_a_parent_child_edge(self):
         """真正的 relay ask 走完要留下一条 ok 记录，别人问的也算。"""

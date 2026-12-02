@@ -13,6 +13,7 @@ def main():
     fixture = TmuxWebTests()
     fixture.setUp()
     fixture.tmux.panes.append(dict(fixture.tmux.panes[0], id="%5", title="reviewer"))
+    fixture.tmux.transcript = lambda pane_id,limit=200,refresh=False,pane=None: {"session_id":"fixture-"+pane_id,"messages":[]}
     try:
         with fixture.client as client, sync_playwright() as pw:
             fixture.login()
@@ -101,7 +102,7 @@ def main():
                 expect(recipient).to_be_hidden()
                 expect(field).to_have_value("")
                 assert messages[-1] == {"caller":"%4","target":"%5","text":"check "+str(width),
-                                        "delegate":True,"agent_only":True,"submit":True}
+                                        "delegate":True,"agent_only":True,"return_result":True,"submit":True}
                 assert len(messages)==2
                 page.goto("http://tmuxweb.test/?pane=%255",wait_until="domcontentloaded")
                 expect(page.locator("#agents-button")).to_be_enabled()

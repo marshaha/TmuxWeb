@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.40.0
+
+- Return delegated replies to the originating agent conversation and render their direction in both Chats. The relay records the recipient turn, the result and the return submission separately.
+
 ## 0.39.0
 
 - Delegate from Chat by selecting an agent with a leading @. The picker prioritizes shared projects and searches host, project and pane names. Delivery receipts and task results remain in the inbox.

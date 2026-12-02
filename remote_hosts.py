@@ -678,8 +678,12 @@ if [ -n "$sqlite_bin" ] && [ -f "$HOME/.hermes/state.db" ] \
   header "$sid" hermes-rows "$HOME/.hermes/state.db"
   # 必须走 emit：header 已经声明白 "$encoding"，这里直接 cat 会让客户端拿到
   # "声明 gzip、实际明文" 的负载（报 Not a gzipped file）
+  final_field=''
+  if "$sqlite_bin" -readonly "$HOME/.hermes/state.db" 'select finish_reason,tool_calls from messages limit 0' >/dev/null 2>&1; then
+    final_field=", (finish_reason in ('stop','end_turn') and coalesce(tool_calls,'') in ('','null','[]')) as turn_final"
+  fi
   "$sqlite_bin" -readonly -json "$HOME/.hermes/state.db" \
-    "select id, role, content, timestamp from messages where session_id='$sid' and active=1 and role in ('user','assistant') and coalesce(content,'')<>'' order by id desc limit $limit" 2>/dev/null | emit
+    "select id, role, content, timestamp$final_field from messages where session_id='$sid' and active=1 and role in ('user','assistant') and coalesce(content,'')<>'' order by id desc limit $limit" 2>/dev/null | emit
   exit 0
 fi
 
@@ -724,8 +728,10 @@ try:
         sid = row["id"] if row else ""
     if not sid:
         sys.exit(3)
+    columns = {r[1] for r in con.execute("pragma table_info(messages)")}
+    final_field = ", (finish_reason in ('stop','end_turn') and coalesce(tool_calls,'') in ('','null','[]')) as turn_final" if {"finish_reason","tool_calls"} <= columns else ""
     rows = [dict(row) for row in con.execute(
-        "select id, role, content, timestamp from messages where session_id=?"
+        f"select id, role, content, timestamp{final_field} from messages where session_id=?"
         " and active=1 and role in ('user','assistant') and coalesce(content,'')<>''"
         " order by id desc limit ?",
         (sid, limit),
