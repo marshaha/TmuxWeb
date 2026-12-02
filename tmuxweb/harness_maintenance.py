@@ -1,5 +1,6 @@
 """Fixed CLI inventory and upgrade operations. Also runs via python3 -I - on a host."""
 import concurrent.futures
+import errno
 import fcntl
 import json
 import os
@@ -13,6 +14,8 @@ import sqlite3
 import time
 import subprocess
 import sys
+import struct
+import termios
 
 NAMES = ("codex", "claude", "hermes", "kimi", "opencode", "gemini")
 PACKAGES = {"codex": "@openai/codex", "claude": "@anthropic-ai/claude-code",
@@ -162,41 +165,52 @@ def run_upgrade(command, ticket):
 
     publish("install")
     env = dict(os.environ, CI="1", NO_COLOR="1", GIT_TERMINAL_PROMPT="0")
-    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, cwd=Path.home(), env=env, start_new_session=True) as proc:
-        deadline = time.monotonic()+180
-        last_write = 0
-        dirty = False
-        try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(proc.stdout, selectors.EVENT_READ)
-                while True:
-                    remaining = deadline-time.monotonic()
-                    if remaining <= 0:
-                        raise subprocess.TimeoutExpired(command, 180)
-                    if not selector.select(min(1, remaining) if dirty else remaining):
-                        if dirty:
+    # Some installers only emit download updates to a terminal. Keep stdin closed
+    # and give only stdout/stderr a private tty, independent of any user pane.
+    master, slave = os.openpty()
+    with os.fdopen(master, "rb", buffering=0) as stream, os.fdopen(slave, "wb", buffering=0) as writer:
+        fcntl.ioctl(writer, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=writer,
+                              stderr=subprocess.STDOUT, cwd=Path.home(), env=env, start_new_session=True) as proc:
+            writer.close()
+            deadline = time.monotonic()+180
+            last_write = 0
+            dirty = False
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(stream, selectors.EVENT_READ)
+                    while True:
+                        remaining = deadline-time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(command, 180)
+                        if not selector.select(min(1, remaining) if dirty else remaining):
+                            if dirty:
+                                publish("install")
+                                dirty = False
+                                last_write = time.monotonic()
+                            continue
+                        try:
+                            chunk = os.read(stream.fileno(), 8192)
+                        except OSError as exc:
+                            if exc.errno != errno.EIO:  # Linux pty EOF
+                                raise
+                            break
+                        if not chunk:
+                            break
+                        tail = (tail + chunk)[-8192:]
+                        dirty = True
+                        if time.monotonic()-last_write >= 1:
                             publish("install")
                             dirty = False
                             last_write = time.monotonic()
-                        continue
-                    chunk = os.read(proc.stdout.fileno(), 8192)
-                    if not chunk:
-                        break
-                    tail = (tail + chunk)[-8192:]
-                    dirty = True
-                    if time.monotonic()-last_write >= 1:
-                        publish("install")
-                        dirty = False
-                        last_write = time.monotonic()
-            code = proc.wait(timeout=max(.01, deadline-time.monotonic()))
-        except BaseException:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            publish("failed")
-            raise
+                code = proc.wait(timeout=max(.01, deadline-time.monotonic()))
+            except BaseException:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                publish("failed")
+                raise
     final = publish("failed" if code else "verify")
     if code:
         raise ValueError(f"升级命令退出码 {code}：" + final[-240:])

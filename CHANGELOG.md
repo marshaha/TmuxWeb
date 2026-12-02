@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.50.0
+
+- Rename the Settings section to harness管理. Show live installer output, follow the latest download line, and distinguish active, successful and failed upgrades. Collapsing the section dismisses the completed preview for that host and job.
+
 ## 0.40.4
 
 - Clear the outbound Chat receipt once the originating conversation acknowledges its delegated reply. The original request and reply remain available in history.

@@ -141,12 +141,12 @@ class HostMaintenanceTests(unittest.TestCase):
         calls = []
         def worker(*args):
             calls.append(args)
-            return {"previous":"1.0.0","current":"1.1.0"} if args else {"items":[]}
+            return {"previous":"1.0.0","current":"1.1.0"} if args else {"items":[{"name":"codex","version":"1.0.0"}]}
         with client, patch.object(maintenance, "perform", side_effect=worker):
             path = "/api/hosts/localhost/harnesses"
             self.assertEqual(client.get(path).status_code, 401)
             client.post("/login", data={"password":"unit-test-admin-password"})
-            self.assertEqual(client.get(path).json()["items"], [])
+            self.assertEqual(client.get(path).json()["items"][0]["version"], "1.0.0")
             client.get(path)
             self.assertEqual(calls, [()])
             payload = {"name":"codex","version":"1.0.0"}
@@ -157,6 +157,8 @@ class HostMaintenanceTests(unittest.TestCase):
                     break
                 time.sleep(.02)
             self.assertEqual(job["current"], "1.1.0")
+            self.assertEqual(client.get(path).json()["items"][0]["version"], "1.1.0")
+            self.assertEqual(calls.count(()), 1)
             client.post("/api/fed/policy", json={"admin":True})
             view = grants.issue("viewer", ["view"], "all", 600)
             headers = {"Authorization":"Bearer "+view["token"]}
@@ -215,7 +217,7 @@ class HostMaintenanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,HOME=tmp):
             maintenance.progress_file().parent.mkdir(parents=True)
             done = Path(tmp)/"finish"
-            command = ["sh","-c",'echo "Downloading 40%"; while [ ! -f "$HOME/finish" ]; do sleep .05; done; echo verified']
+            command = ["sh","-c",'test -t 1 && test -t 2 && ! test -t 0 || exit 2; printf "Downloading 40%%\\r" >&2; while [ ! -f "$HOME/finish" ]; do sleep .05; done; echo verified']
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(1) as pool:
                 task = pool.submit(maintenance.run_upgrade,command,"example")

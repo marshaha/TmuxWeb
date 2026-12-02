@@ -5,6 +5,14 @@ export function mountHarnessMaintenance(api) {
   const notice = byId('harness-status'), refresh = byId('harness-refresh');
   const jobStatus = byId('harness-job'), log = byId('harness-log'), batchStatus = byId('harness-batch');
   const progress = byId('harness-progress'), results = byId('harness-results');
+  const preview = byId('harness-preview'), elapsed = byId('harness-elapsed');
+  const dismissed = new Map();
+  let previewTicket = '', lastOutputChange = 0;
+  const dismissalKey = hostId => 'tmuxweb.harness.dismissed.'+hostId;
+  function dismissedTicket(id) {
+    try { return sessionStorage.getItem(dismissalKey(id)) || dismissed.get(id); }
+    catch { return dismissed.get(id); }
+  }
   const resumable = new Set(['codex', 'claude', 'hermes', 'kimi']);
   const controls = new Map(), pending = new Set();
   let hosts = [], visible = '', data = null, generation = 0, timer = 0;
@@ -42,6 +50,10 @@ export function mountHarnessMaintenance(api) {
       const response = await run();
       if (id === visible) {
         notice.replaceChildren();
+        if (response.ticket && response.running && data) {
+          data.job = response;
+          render();
+        }
         if (response.session_id) {
           notice.append('已接回会话 '+response.session_id+' · ');
           const link = element('a','打开原对话');
@@ -132,13 +144,28 @@ export function mountHarnessMaintenance(api) {
       c.restartAll.hidden = c.restart.hidden = c.select.hidden = !entries.length;
       c.restartAll.disabled = c.restart.disabled = c.select.disabled = Boolean(locked);
     }
+    const hiddenJob = !job.running && job.ticket && job.ticket === dismissedTicket(visible);
+    const phase = {queued:'等待执行',check:'检查安装',install:'正在升级',verify:'核对新版本',failed:'升级失败'};
+    const message = hiddenJob ? '' : job.running ? job.name+' · '+(phase[job.phase]||'正在升级') :
+      job.error ? job.name+' · 升级失败 · '+job.error : job.current ? job.name+' · 升级完成 · '+job.previous+' → '+job.current : '';
+    const info = data.can_manage === false ? '此节点授权仅可查看版本' : installed.length ? '' : '未发现已安装的 CLI';
+    preview.hidden = !message && !info;
+    if (message) preview.dataset.state = job.running ? 'running' : job.error ? 'failed' : 'done';
+    else delete preview.dataset.state;
+    text(jobStatus, message || info);
+    const output = message ? job.output || '' : '';
+    const newJob = previewTicket !== job.ticket;
+    log.hidden = !output;
+    if (newJob || log.textContent !== output) {
+      const follow = newJob || log.scrollHeight-log.clientHeight-log.scrollTop <= 3;
+      lastOutputChange = Date.now();
+      text(log, output);
+      if (follow) log.scrollTop = log.scrollHeight;
+    }
+    previewTicket = job.ticket;
     const seconds = Math.max(0, Math.floor(Date.now()/1000-(job.started || Date.now()/1000)));
-    const phase = {queued:'等待执行',check:'检查安装',install:'运行升级命令',verify:'核对新版本',failed:'升级失败'};
-    text(jobStatus,job.running ? job.name+' · '+(phase[job.phase]||'正在升级')+' · '+seconds+' 秒' :
-      (job.error ? job.name+' · '+job.error : '') || (job.current ? job.name+'：'+job.previous+' → '+job.current :
-        data.can_manage === false ? '此节点授权仅可查看版本' : installed.length ? '' : '未发现已安装的 CLI'));
-    text(log, job.output || '');
-    log.hidden = !job.output;
+    const quiet = Math.floor((Date.now()-lastOutputChange)/1000);
+    text(elapsed,job.running ? seconds+' 秒'+(!output ? ' · 等待命令输出' : quiet >= 8 ? ' · '+quiet+' 秒无新输出' : '') : '');
     progress.hidden = !task.total;
     const done = task.done || 0, outcomes = task.results || [];
     if (task.total) {progress.max = task.total; progress.value = done;}
@@ -159,7 +186,7 @@ export function mountHarnessMaintenance(api) {
     if (visible !== current.id) {
       visible = current.id; data = null; controls.clear(); rows.replaceChildren();
       text(notice,'正在读取版本…'); text(jobStatus,''); text(batchStatus,'');
-      log.hidden = results.hidden = progress.hidden = true;
+      preview.hidden = log.hidden = results.hidden = progress.hidden = true;
     }
     if (force) {text(notice,'正在重新检测版本…'); render();}
     try {
@@ -176,8 +203,8 @@ export function mountHarnessMaintenance(api) {
       notice.dataset.readError = '1'; text(notice,error.message);
       if (data) render();
     }
-    if (data?.job?.running || data?.batch?.running)
-      timer = setTimeout(load,3500);
+    if (notice.dataset.readError || data?.job?.running || data?.batch?.running)
+      timer = setTimeout(load, notice.dataset.readError ? 3500 : data?.job?.running ? 1000 : 3500);
   }
   hostSelect.onchange = () => load();
   refresh.onclick = () => load(true);
@@ -185,8 +212,8 @@ export function mountHarnessMaintenance(api) {
   function setHosts(list) {
     hosts = list || [];
     if (!hosts.length) {
-      pause(); rows.replaceChildren(); jobStatus.textContent = batchStatus.textContent = '';
-      log.hidden = results.hidden = progress.hidden = true;
+      pause(false); rows.replaceChildren(); jobStatus.textContent = batchStatus.textContent = '';
+      preview.hidden = log.hidden = results.hidden = progress.hidden = true;
       text(notice,'暂无服务器');
     }
     options(hostSelect,hosts.map(h => [h.id,h.name||h.id]));
@@ -195,7 +222,14 @@ export function mountHarnessMaintenance(api) {
       else render();
     }
   }
-  function pause() {
+  function pause(dismissCompleted=true) {
+    const job = data?.job;
+    if (dismissCompleted && visible && job?.ticket && !job.running && (job.current || job.error)) {
+      dismissed.set(visible, job.ticket);
+      try { sessionStorage.setItem(dismissalKey(visible),job.ticket); } catch { /* in-memory fallback */ }
+    }
+    preview.hidden = true;
+    previewTicket = '';
     clearTimeout(timer);
     ++generation; ++releaseRequest;
     visible = ''; releaseKey = ''; data = null; controls.clear();

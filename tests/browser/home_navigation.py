@@ -40,7 +40,7 @@ def main():
                 if url.path == "/api/hosts/test-node/harnesses":
                     if req.request.method == "POST":
                         writes.append(req.request.post_data_json)
-                        job.update(running=True,name="codex",phase="install",output="Downloading 27%")
+                        job.update(ticket='job-a',running=True,name="codex",phase="install",output="Downloading 27%")
                         return req.fulfill(json=job)
                     if url.query == "refresh=1":
                         inventory[-1] = {"name":"kimi","installed":True,"version":"2.8.1","upgrade":True}
@@ -94,6 +94,8 @@ def main():
                 expect(page.locator("#harness-panel")).not_to_have_attribute("open","")
                 if path != "/home": page.locator("#ts-close").click()
             panel = page.locator("#harness-panel")
+            expect(panel.locator('summary')).to_have_text('harness管理')
+            expect(panel.locator('summary')).to_have_css('list-style-type','none')
             assert not version_reads
             panel.locator("summary").click()
             page.locator("#harness-host").select_option("test-node")
@@ -118,14 +120,33 @@ def main():
             page.once("dialog",lambda dialog:dialog.accept())
             button.click()
             expect(panel.locator("#harness-log")).to_have_text("Downloading 27%")
+            preview = panel.locator("#harness-preview")
+            expect(preview).to_have_attribute("data-state","running")
             refresh = panel.get_by_role("button",name="刷新版本")
             refresh.focus()
             job["output"] = "Downloading 73%"
-            expect(panel.locator("#harness-log")).to_have_text("Downloading 73%",timeout=10000)
+            expect(panel.locator("#harness-log")).to_have_text("Downloading 73%",timeout=3000)
             expect(refresh).to_be_focused()
             assert picker.evaluate("e=>e===window.originalPicker && e.value==='test-node~%100'")
+            panel.locator('summary').click()
+            panel.locator('summary').click()
+            expect(panel.locator('#harness-log')).to_have_text('Downloading 73%')
             job.update(running=False,phase="verify",previous="1.2.3",current="1.2.4")
-            panel.get_by_role("button",name="刷新版本").click()
+            expect(preview).to_have_attribute("data-state","done",timeout=3000)
+            panel.locator('summary').click()
+            panel.locator('summary').click()
+            expect(picker).to_be_visible()
+            expect(preview).to_be_hidden()
+            job.clear()
+            job.update(ticket='job-b',running=True,name='kimi',phase='install',output='')
+            refresh.click()
+            expect(preview).to_have_attribute("data-state","running")
+            expect(preview).to_contain_text("等待命令输出")
+            job["output"] = "Downloading Kimi 54%"
+            expect(panel.locator("#harness-log")).to_have_text("Downloading Kimi 54%",timeout=3000)
+            job.update(running=False,error='下载中断',output='fixture error')
+            expect(preview).to_have_attribute("data-state","failed")
+            expect(preview).to_contain_text("下载中断")
             expect(picker).to_be_enabled()
             picker.select_option("test-node~%99")
             restart = panel.locator('.harness-row:has(select[aria-label="codex 对话"])').get_by_role("button",name="重启续聊",exact=True)

@@ -6031,6 +6031,7 @@ def create_app(
     harness_jobs = {}
     harness_batches = {}
     harness_log_reads = {}
+    sampling_harness_logs = set()
     restart_slots = asyncio.Semaphore(3)
     harness_slots = asyncio.Semaphore(4)
 
@@ -6055,7 +6056,8 @@ def create_app(
         job = harness_jobs.get(key, {})
         if job.get("running") and job.get("phase") != "queued":
             last = harness_log_reads.get(key, 0)
-            if time.monotonic()-last >= 3:
+            if key not in sampling_harness_logs and time.monotonic()-last >= (0.8 if transport is tmux else 1.5):
+                sampling_harness_logs.add(key)
                 harness_log_reads[key] = time.monotonic()
                 try:
                     snapshot = await harness_worker(transport, "read-progress", job["ticket"])
@@ -6063,6 +6065,8 @@ def create_app(
                         job.update(output=snapshot["output"], phase=snapshot["phase"])
                 except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
                     pass  # A missed log sample must not change the upgrade result.
+                finally:
+                    sampling_harness_logs.discard(key)
         previous = harness_cache.get(key)
         async def probe():
             try:
@@ -6109,7 +6113,15 @@ def create_app(
                     pass  # Preserve the original upgrade failure.
             finally:
                 job["running"] = False
-                harness_cache.pop(key, None)
+                previous = harness_cache.get(key)
+                if previous and job.get("current"):
+                    # Version was verified on the host. Return completion promptly even
+                    # when another installed CLI is slow to answer --version.
+                    items = [dict(item, version=job["current"]) if item["name"] == job["name"] else item
+                             for item in previous[1]["items"]]
+                    harness_cache[key] = (time.monotonic()+15, dict(previous[1], items=items))
+                else:
+                    harness_cache.pop(key, None)
                 harness_tasks.discard(asyncio.current_task())
         harness_tasks.add(asyncio.create_task(upgrade()))
         return dict(job)

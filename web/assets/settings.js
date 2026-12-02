@@ -126,7 +126,13 @@
     .ts-key .ts-btn{height:34px}
   }
   #harness-panel{border-bottom:1px solid var(--line);padding-block:10px}
-  #harness-panel summary{cursor:pointer;font-weight:600;font-size:14px}
+  #harness-panel summary{display:block;list-style:none;cursor:pointer;font-weight:600;font-size:14px}
+  #harness-panel summary::-webkit-details-marker{display:none}
+  #harness-preview[data-state]{--job-color:var(--accent);border-inline-start:3px solid var(--job-color);padding:5px 8px;background:var(--surface2);border-radius:5px}
+  #harness-preview[data-state="done"]{--job-color:var(--green)}
+  #harness-preview[data-state="failed"]{--job-color:var(--danger)}
+  #harness-preview[data-state] #harness-job{color:var(--job-color);font-weight:600}
+  #harness-elapsed{color:var(--muted);font-size:12px}
   .harness-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px 9px;padding-block:6px;min-width:0}
   .harness-row select{max-width:100%;min-width:0;width:auto;box-sizing:border-box;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:7px;padding:5px}
   #harness-panel [hidden]{display:none}
@@ -149,11 +155,14 @@
     </section>
     <section class="ts-block">
   <details id="harness-panel">
-    <summary>Harness 版本与升级</summary>
+    <summary>harness管理</summary>
     <div class="harness-row"><select id="harness-host" aria-label="选择服务器"></select>
       <button class="ts-btn" id="harness-refresh" type="button">刷新版本</button></div>
     <div id="harness-status" role="status"></div>
-    <div id="harness-job" role="status"></div><pre id="harness-log" hidden></pre>
+    <div id="harness-preview" hidden>
+      <span id="harness-job" role="status"></span> <span id="harness-elapsed"></span>
+      <pre id="harness-log" aria-label="升级命令输出" hidden></pre>
+    </div>
     <div id="harness-batch" role="status"></div>
     <progress id="harness-progress" aria-label="批量重启进度" hidden></progress>
     <pre id="harness-results" hidden></pre><div id="harness-rows"></div>
