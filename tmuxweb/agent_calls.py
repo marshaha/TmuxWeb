@@ -261,7 +261,8 @@ class AgentCallStore:
     def outbound(self, parent, limit=8):
         with self._lock:
             rows = self._connection.execute(
-                "SELECT * FROM calls WHERE parent=? AND created>=? ORDER BY created DESC LIMIT ?",
+                "SELECT * FROM calls WHERE parent=? AND created>=? AND return_state != 'received' "
+                "ORDER BY created DESC LIMIT ?",
                 (parent, time.time()-86400, limit)).fetchall()
         return [self._call(row).as_dict() for row in rows]
 

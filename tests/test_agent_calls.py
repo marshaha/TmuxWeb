@@ -128,9 +128,12 @@ class AgentCallStoreTests(unittest.TestCase):
         self.assertFalse(self.store.return_transition(call.id,"ready","sending"))
         data["messages"]=[dict(question,text=result.return_text())]
         self.assertFalse(self.store.return_routes("%1",data))
+        self.assertEqual([row["id"] for row in self.store.outbound("%1")], [call.id])
         data["session_id"]="parent-session"
         self.assertIn("q",self.store.return_routes("%1",data))
         self.assertEqual(self.store.get(call.id).return_state,"received")
+        self.assertEqual(self.store.outbound("%1"), [])
+        self.assertEqual(self.store.return_routes("%1",data)["q"]["body"], "verified")
         self.assertEqual(len(self.store.results()["items"]),1)
 
     def test_task_receipt_and_result_have_independent_lifecycles(self):

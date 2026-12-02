@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.40.4
+
+- Clear the outbound Chat receipt once the originating conversation acknowledges its delegated reply. The original request and reply remain available in history.
+
 ## 0.40.3
 
 - Restore inline pin, rename and favorite controls in Recent sessions, the green pinned group and the tinted active row.
