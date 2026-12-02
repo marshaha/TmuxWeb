@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.50.1
+
+- Restore the project sidebar for returning browsers on Chat, Home and Grid by giving the shared toolbar script and stylesheet content-based cache keys.
+
 ## 0.50.0
 
 - Rename the Settings section to harness管理. Show live installer output, follow the latest download line, and distinguish active, successful and failed upgrades. Collapsing the section dismisses the completed preview for that host and job.

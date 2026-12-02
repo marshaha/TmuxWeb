@@ -247,8 +247,15 @@ CONSOLE_BUNDLE_SOURCES = (
 )
 
 
+SIDEBAR_ASSETS = {kind: (WEB_DIR / "assets" / f"sidebar-toolbar.{kind}").read_bytes()
+                  for kind in ("js", "css")}
+SIDEBAR_HASHES = {kind: hashlib.sha1(content).hexdigest()[:12] for kind, content in SIDEBAR_ASSETS.items()}
+
+
 def sidebar_page(filename, route):
     html = (WEB_DIR / filename).read_text(encoding="utf-8")
+    for kind, digest in SIDEBAR_HASHES.items():
+        html = html.replace(f"__SIDEBAR_{kind.upper()}_HASH__", digest)
     nav, footer = (WEB_DIR / "sidebar-controls.html").read_text(encoding="utf-8").split("<!--FOOTER-->")
     footer, views = footer.split("<!--VIEWS-->")
     console = route == "/"
@@ -5041,11 +5048,11 @@ def create_app(
     @app.get("/assets/sidebar-toolbar.{kind}")
     async def sidebar_toolbar_asset(kind: str):
         """Scrollable tools shared by the console, board and grid."""
-        if kind not in {"css", "js"}:
+        if kind not in SIDEBAR_ASSETS:
             raise HTTPException(status_code=404, detail="asset not found")
         media = "text/css" if kind == "css" else "text/javascript"
-        return FileResponse(WEB_DIR / "assets" / f"sidebar-toolbar.{kind}", media_type=media,
-                            headers={"Cache-Control": "no-store"})
+        return Response(SIDEBAR_ASSETS[kind], media_type=media,
+                        headers={"Cache-Control": "no-store"})
 
     @app.get("/assets/theme.css")
     async def theme_stylesheet() -> FileResponse:

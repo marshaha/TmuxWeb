@@ -26,6 +26,10 @@ def main():
             inventory.append({"name":"kimi","installed":True,"version":"","upgrade":False,"probe_error":"版本检测超时"})
             def route(req):
                 url = urlsplit(req.request.url)
+                # Simulate a returning browser with the pre-projectPaneRef toolbar
+                # cached at the old immutable URL.
+                if url.path == "/assets/sidebar-toolbar.js" and url.query == "v=3":
+                    return req.fulfill(content_type="text/javascript", body="window.TmuxSidebar={setHosts(){},projectGroups(){return []}}")
                 if url.path == "/api/harness-releases":
                     version_reads.append(url.query)
                     return req.fulfill(json={"codex":{"version":"1.2.4"}, "hermes":{"version":"2.0.0"},
@@ -82,6 +86,13 @@ def main():
                 sidebar.locator("#project-view").click()
                 group = sidebar.locator("details").filter(has=page.locator("summary").filter(has_text="回归")).first
                 expect(group).to_be_visible()
+                page.reload()
+                if width <= (860 if path != "/" else 760) and opener.is_visible():
+                    opener.click()
+                expect(sidebar.locator("#project-view")).to_have_attribute("aria-pressed","true")
+                expect(group).to_be_visible()
+                expect(group.locator('button[data-pane="test-node~%100"]')).to_have_count(1)
+                expect(sidebar.locator('details[data-tree="test-node"]')).to_have_count(0)
                 if path != "/":
                     sidebar.locator("#pane-search").fill("other")
                     expect(group.locator("button[data-pane]")).to_have_count(1)

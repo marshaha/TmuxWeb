@@ -1,3 +1,4 @@
+import hashlib
 import json
 import time
 import unittest
@@ -582,15 +583,18 @@ class HomeBoardTests(unittest.TestCase):
         self.assertIn(".app.sidebar-collapsed{grid-template-columns:0 minmax(0,1fr)}", console)
 
     def test_sidebars_use_the_same_scrollable_toolbar(self):
+        versions = {}
+        for ext in ("css", "js"):
+            asset = self.client.get(f"/assets/sidebar-toolbar.{ext}")
+            self.assertEqual(asset.status_code, 200)
+            versions[ext] = hashlib.sha1(asset.content).hexdigest()[:12]
         for path, collapse in (("/?pane=%254", "sidebar-close"), ("/home", "side-collapse"), ("/grid", "side-collapse")):
             with self.subTest(path=path):
                 page = self.client.get(path).text
                 self.assertIn('class="sidebar-tool-frame"', page)
                 self.assertIn(f'id="{collapse}"', page)
-                self.assertIn('/assets/sidebar-toolbar.css', page)
-                self.assertIn('/assets/sidebar-toolbar.js', page)
-        for ext in ("css", "js"):
-            self.assertEqual(self.client.get(f"/assets/sidebar-toolbar.{ext}").status_code, 200)
+                for ext, version in versions.items():
+                    self.assertIn(f'/assets/sidebar-toolbar.{ext}?v={version}"', page)
 
     def test_a_card_previews_first_and_the_panel_holds_the_ways_in(self):
         """Cards preview; the panel offers full preview / chat / close."""
