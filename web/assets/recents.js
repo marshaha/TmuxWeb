@@ -238,14 +238,12 @@
     const starred = state.favorites.has(entry.pane);
     const hint = on ? `${label} · ${entry.pane} · 双击改名` : `${fallback} · ${entry.pane}`;
     return `<div class="recent-row${on ? ' pinned' : ''}${active}" data-row="${esc(entry.pane)}">
-      <button class="recent-open" type="button" data-recent="${esc(entry.pane)}" title="${esc(on ? hint : hint + ' · ' + relativeTime(entry.visited_at))}">
+      <button class="recent-open" type="button" data-recent="${esc(entry.pane)}" title="${esc(hint)}">
+        <span class="pane-num">${esc(entry.number ? '#' + entry.number : '')}</span>
         <span class="dot ${esc(status)}"></span>
         <span class="label">${esc(label)}</span>
-        <span class="pane-num">${esc(entry.number ? '#' + entry.number : '')}</span>
+        ${on ? '' : `<span class="when">${relativeTime(entry.visited_at)}</span>`}
       </button>
-      <details class="recent-actions" name="recent-row-actions">
-        <summary title="更多操作" aria-label="${esc(label)}的更多操作">•••</summary>
-        <div class="recent-row-tools">
       <button class="recent-act${on ? ' on' : ''}" type="button" data-pin="${esc(entry.pane)}" aria-pressed="${on ? 'true' : 'false'}"
         title="${on ? '取消固定' : '固定到上面'}" aria-label="${on ? '取消固定' : '固定到上面'}">
         <svg class="ico"><use href="${on ? '#i-pin-fill' : '#i-pin'}"/></svg>
@@ -258,8 +256,6 @@
         aria-label="${starred ? '取消收藏' : '收藏到主页'}">
         <svg class="ico"><use href="${starred ? '#i-star-fill' : '#i-star'}"/></svg>
       </button>
-        </div>
-      </details>
     </div>`;
   }
 
@@ -437,15 +433,6 @@
       const pane = row.dataset.recent;
       // 页面自己决定点击做什么（切会话 / 加窗口 / 跳控制台），顺便用 touch() 记一次访问
       if (state.hooks.onPick) state.hooks.onPick(pane, row);
-    });
-
-    state.list.addEventListener('keydown', event => {
-      const actions = event.target.closest('.recent-actions[open]');
-      if (event.key !== 'Escape' || !actions) return;
-      event.preventDefault();
-      event.stopPropagation();
-      actions.open = false;
-      actions.querySelector('summary').focus();
     });
 
     state.list.addEventListener('dblclick', event => {

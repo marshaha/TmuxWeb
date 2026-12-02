@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.40.3
+
+- Restore inline pin, rename and favorite controls in Recent sessions, the green pinned group and the tinted active row.
+
 ## 0.40.2
 
 - Put session names first in project lists and group recent-session actions under a single disclosure across Chat, Home and Grid.
