@@ -1,12 +1,12 @@
 /* A visible drawer reads task rows and an indexed result cursor, never pane transcripts. */
 (() => {
   const $ = id => document.getElementById(id);
-  function mount({api, pane, targets, label, close}) {
-    const drawer = $('inbox-drawer'), entry = $('delegate-task'), report = $('task-report');
+  function mount({api, pane, label, close}) {
+    const drawer = $('inbox-drawer'), report = $('task-report');
     const tasks = $('inbox-tasks'), results = $('inbox-results'), note = $('task-status');
     const feed = new Map();
     let view = 'pending', cursor = null, epoch = 0, timer = 0, loading = false;
-    let lastTasks = '', lastResults = '', reporting = null, creating = false;
+    let lastTasks = '', lastResults = '', reporting = null;
     const stages = {assigned:'已委派', working:'执行中', delivered:'已交付', failed:'执行失败',review:'待审阅',acknowledged:'已接手，待人工处理',declined:'已拒绝'};
     function stage(c) {
       if (c.status === 'error' || c.status === 'timeout') return '传递失败';
@@ -102,34 +102,13 @@
       note.textContent=''; refresh();
     }
     for(const btn of drawer.querySelectorAll('[data-inbox-tab]'))btn.onclick=()=>tab(btn.dataset.inboxTab);
-    $('new-task').onclick=()=>{
-      entry.hidden=!entry.hidden;
-      if(!entry.hidden){
-        const choices=targets().filter(p=>p.id!==pane());
-        $('task-target').replaceChildren(...choices.map(p=>new Option(label(p.id),p.id)));
-        $('task-text').focus();
-      }
-    };
-    entry.onsubmit=async e=>{
-      e.preventDefault(); if(creating || !pane() || !$('task-target').value)return;
-      const id=pane(),target=$('task-target').value,text=$('task-text').value.trim();
-      if(!text)return;
-      creating=true; $('task-create').disabled=true;
-      try {
-        const reply=await api('/api/relay/message',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({caller:id,target,text,submit:true,delegate:true})});
-        entry.hidden=true; $('task-text').value='';
-        note.textContent=reply.submitted?'任务已提交':'任务已记录，等待提交确认'; await refresh();
-      }catch(err){note.textContent=err.message+'；重试前请核对任务记录';}
-      finally{creating=false;$('task-create').disabled=false;}
-    };
     report.onsubmit=e=>{
       e.preventDefault();const output=$('task-result-text').value.trim();
       if(reporting && output && e.submitter)update(reporting,e.submitter.value,output,e.submitter);
     };
     return {
       open(){clearInterval(timer);tab(view);timer=setInterval(refresh,9000);},
-      close(){epoch++;loading=false;clearInterval(timer);entry.hidden=true;report.hidden=true;reporting=null;},
+      close(){epoch++;loading=false;clearInterval(timer);report.hidden=true;reporting=null;},
       refresh
     };
   }

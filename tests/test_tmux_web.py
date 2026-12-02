@@ -2489,12 +2489,12 @@ class TmuxWebTests(unittest.TestCase):
         '@' -> AtCommands and '/' -> SlashCommands, rendered by
         getSuggestionRenderer(CommandSuggestionList). Only the interaction
         is borrowed: the textarea stays plain text, completion only deletes
-        a token, inserts plain text, or switches pane; sendInput is untouched
-        and the text goes to tmux verbatim. No Tiptap, no rich text."""
+        a token, inserts plain text, or selects the relay recipient.
+        Selecting an option alone must never submit a task."""
         page = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text()
         app = (Path(__file__).resolve().parent.parent / "web" / "assets" / "console-app.js").read_text()
         self.assertIn('id="input-complete"', page)
-        self.assertIn("@ 提及会话 · / 技能和提示词", page)
+        self.assertIn("开头 @ 选人委派 · / 技能和提示词", page)
         self.assertIn(".input-complete{", page)
         self.assertIn("function matchInputCompletion(", app)
         self.assertIn("function filterPaneCompletions(", app)
@@ -3103,6 +3103,14 @@ class TmuxWebTests(unittest.TestCase):
         self.assertEqual(result.status_code, 409)
         self.assertEqual(self.tmux.keys, [])
         self.assertEqual(self.tmux.sent, [])
+
+    def test_chat_delegate_rechecks_target_before_sending_to_a_shell(self):
+        self.login()
+        self.tmux.panes.append(dict(self.tmux.panes[0], id="%5", command="bash"))
+        resp = self.client.post("/api/relay/message", json={"caller":"%4","target":"%5","text":"draft",
+            "delegate":True,"agent_only":True})
+        self.assertEqual(resp.status_code, 409)
+        self.assertFalse(self.tmux.sent)
 
     def test_relay_receipt_visible_only_from_its_sender(self):
         self.login()

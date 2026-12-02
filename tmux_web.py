@@ -1912,6 +1912,7 @@ class TaskUpdate(BaseModel):
 
 
 class RelayMessageRequest(BaseModel):
+    agent_only: bool = False
     delegate: bool = False
     caller: str = Field(default="", max_length=80)
     target: str = Field(min_length=1, max_length=64)
@@ -9895,6 +9896,8 @@ def create_app(
         transport, actual, pane, host = await asyncio.to_thread(relay_target, payload.target)
         target = pane["id"]
         parent = await asyncio.to_thread(relay_ref, payload.caller) if payload.caller else ""
+        if payload.agent_only and not (pane.get("provider") or transcript_reader.provider_for_command(pane.get("command"))):
+            raise HTTPException(409, "目标已不是 agent 会话，请重新选择")
         if payload.delegate and (not parent or parent == target or not payload.submit or len(payload.text) > 20000):
             raise HTTPException(422, "委派需要发送方、不同的接收方和可提交的任务")
         call = calls_store.start(parent, target, payload.text, "message", timeout=320, delegate=payload.delegate)

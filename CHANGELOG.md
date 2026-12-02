@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.39.0
+
+- Delegate from Chat by selecting an agent with a leading @. The picker prioritizes shared projects and searches host, project and pane names. Delivery receipts and task results remain in the inbox.
+
 ## 0.38.0
 
 - Share sidebar navigation, host/project views, host and pane totals, and the Settings footer across Chat, Home and Grid.

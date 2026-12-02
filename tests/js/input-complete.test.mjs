@@ -2,8 +2,7 @@
 // (Open WebUI MessageInput.svelte: @ mention + / slash-command suggestions,
 // CommandSuggestionList.svelte: '/' -> SlashCommands, '@' -> AtCommands).
 // Only the interaction is borrowed: the textarea stays plain text, the
-// completion inserts a relay mention or plain text into the current draft;
-// sendInput is untouched and the text goes to tmux verbatim.
+// completion sets a task recipient or inserts plain text in the draft.
 // Run with: node --test tests/js/input-complete.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -77,9 +76,9 @@ const PANES = [
   { id: null, title: 'ghost', target: '?', command: 'x', number: 9 },
 ];
 
-test('filterPaneCompletions: empty query lists every pane, capped at 8', () => {
+test('filterPaneCompletions: empty query keeps every pane searchable before menu pagination', () => {
   const many = Array.from({ length: 10 }, (_, i) => ({ id: `%${i}`, title: `p${i}`, number: i }));
-  assert.equal(filterPaneCompletions(many, '').length, 8);
+  assert.equal(filterPaneCompletions(many, '').length, 10);
   assert.deepEqual(filterPaneCompletions(PANES, '').map((p) => p.id), ['%1', '%2', '%3']);
 });
 
@@ -89,6 +88,14 @@ test('filterPaneCompletions: matches title, command, number and #number', () => 
   assert.deepEqual(filterPaneCompletions(PANES, '#3').map((p) => p.id), ['%3']);
   assert.deepEqual(filterPaneCompletions(PANES, 'CLAUDE').map((p) => p.id), ['%1']);
   assert.deepEqual(filterPaneCompletions(PANES, '不存在'), []);
+});
+
+test('addressing ranks shared projects first and limits routing to other agents', () => {
+  const rows = [...PANES, {id:'node~%1',number:1,prefix:'robo',host_name:'远端',provider:'kimi',custom_name:'回归机'}];
+  const projects = new Map([['%2',['alpha','beta']],['node~%1',['beta']]]);
+  const find = query => filterPaneCompletions(rows, query, '%2', projects, true).map(p=>p.id);
+  assert.deepEqual(find(''), ['node~%1','%1']);
+  for (const query of ['beta','远端','回归机','robo#1']) assert.deepEqual(find(query), ['node~%1']);
 });
 
 test('filterCommandCompletions: six built-in commands, matched by label or pinyin key', () => {
@@ -129,7 +136,7 @@ const wiringSrc = [
   grab('matchInputCompletion'),
   grab('filterPaneCompletions'),
   grab('filterCommandCompletions'),
-  'let completionLimit=40;',
+  'let completionLimit=40; const projectMap=new Map(),taskRecipients=new Map();function ensureMentionProjects(){}',
   'const skillSuggestions=()=>({items:[],hint:\'\'});',
   grab('applyCompletion'),
   grab('inputCommands'),
@@ -150,19 +157,19 @@ function makeHarness({ panes, selected }) {
   const state = { selected, panes, drafts: new Map() };
   const input = {
     value: '',
-    selectionStart: 0,
+    selectionStart: 0, setAttribute() {}, removeAttribute() {},
     dispatchEvent(e) { dispatched.push(e.type); },
     setSelectionRange(a, b) { this._sel = [a, b]; },
     focus() { this._focused = true; },
   };
   const api = new Function(
     'state', 'input', 'selectPane', 'isMobile', '$',
-    wiringSrc + '\nreturn {acceptInputComplete,refreshInputComplete,completeState:()=>({completeMatch,completeItems,completeIndex,completeOpen})};',
+    wiringSrc + '\nreturn {taskRecipients,acceptInputComplete,refreshInputComplete,completeState:()=>({completeMatch,completeItems,completeIndex,completeOpen})};',
   )(state, input, (id) => calls.selectPane.push(id), () => false, (id) => (id === 'input-complete' ? box : null));
   return { api, state, input, box, calls, dispatched };
 }
 
-test('accept pane: inserts a relay address in the current draft', () => {
+test('accept leading pane: sets the exact recipient without posting or navigating', () => {
   const h = makeHarness({ panes: PANES, selected: '%3' });
   h.input.value = '@cl';
   h.input.selectionStart = 3;
@@ -173,7 +180,8 @@ test('accept pane: inserts a relay address in the current draft', () => {
   h.api.acceptInputComplete(st.completeItems[0]);
   assert.deepEqual(h.calls.selectPane, []);
   assert.equal(h.state.selected, '%3');
-  assert.equal(h.input.value, '@1 ');
+  assert.equal(h.input.value, '');
+  assert.equal(h.api.taskRecipients.get('%3').id,'%1');
   assert.equal(h.input._focused, true);
 });
 
@@ -232,7 +240,7 @@ test('transcriptBubble: user messages get a resend button, assistant messages do
 
 test('composer wires the completion popup and the resend action', () => {
   assert.ok(index.includes('id="input-complete"'));
-  assert.ok(index.includes('@ 提及会话 · / 技能和提示词'));
+  assert.ok(index.includes('开头 @ 选人委派 · / 技能和提示词'));
   assert.ok(index.includes('.input-complete{'));
   assert.ok(page.includes('data-msg-resend'));
   assert.ok(page.includes("box.addEventListener('mousedown'"));

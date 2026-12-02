@@ -20,9 +20,11 @@ def main():
             for width in (1440, 1180, 1024, 900, 834, 768, 390):
                 revision = "a" * 64
                 messages = []
+                reject_delegation = True
                 page = browser.new_page(viewport={"width": width, "height": 844},
                                         has_touch=width == 390, service_workers="block")
                 def route(r):
+                    nonlocal reject_delegation
                     req = r.request
                     uri = urlsplit(req.url)
                     path = uri.path
@@ -31,6 +33,9 @@ def main():
                     if path.endswith("/git/diff"):
                         return r.fulfill(json={"patch": "@@ -1 +1 @@\n-old\n+new", "revision": revision})
                     if path == "/api/relay/message":
+                        if req.post_data_json.get("delegate") and reject_delegation:
+                            reject_delegation = False
+                            return r.fulfill(status=409,json={"detail":"目标暂不可用"})
                         messages.append(req.post_data_json)
                     if path in ("/", "/api/hosts") or path.startswith(("/assets/", "/api/relay/")):
                         full = path + ("?" + uri.query if uri.query else "")
@@ -64,12 +69,40 @@ def main():
                 expect(page.locator("#review-status")).to_contain_text("已提交")
                 assert len(messages)==1 and messages[0]["target"]=="%5"
                 act("#gp-close")
-                page.evaluate("TmuxNeedsYouInbox.open()")
-                act("#new-task")
-                page.locator("#task-text").fill("check "+str(width))
-                page.locator("#task-target").select_option("%5")
-                act("#task-create")
-                expect(page.locator("#task-status")).to_contain_text("已提交")
+                field = page.locator("#input")
+                field.fill("@reviewer")
+                option = page.locator("#input-complete [role=option]").first
+                expect(option).to_contain_text("reviewer")
+                if width == 390:
+                    option.tap()
+                else:
+                    field.press("Enter")
+                recipient = page.locator("#task-recipient")
+                expect(recipient).to_contain_text("reviewer")
+                assert len(messages)==1
+                field.fill("check "+str(width))
+                recipient.click()
+                expect(recipient).to_be_hidden()
+                expect(field).to_have_value("check "+str(width))
+                field.fill("@reviewer")
+                expect(option).to_be_visible()
+                if width == 390: option.tap()
+                else: field.press("Tab")
+                expect(recipient).to_be_visible()
+                field.fill("check "+str(width))
+                assert recipient.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth")
+                act("#send")
+                expect(page.locator("#send-state")).to_contain_text("目标暂不可用")
+                expect(recipient).to_be_visible()
+                expect(field).to_have_value("check "+str(width))
+                expect(recipient).to_be_enabled()
+                if width == 390: act("#send")
+                else: field.press("Enter")
+                expect(recipient).to_be_hidden()
+                expect(field).to_have_value("")
+                assert messages[-1] == {"caller":"%4","target":"%5","text":"check "+str(width),
+                                        "delegate":True,"agent_only":True,"submit":True}
+                assert len(messages)==2
                 page.goto("http://tmuxweb.test/?pane=%255",wait_until="domcontentloaded")
                 expect(page.locator("#agents-button")).to_be_enabled()
                 req=client.post("/api/relay/file-reviews", json={"requester":"other node", "target":"%5",
