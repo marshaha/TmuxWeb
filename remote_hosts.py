@@ -2856,6 +2856,16 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         if info.get("TMUXWEB_ERROR"):
             raise RuntimeError(info["TMUXWEB_ERROR"])
         provider = info.get("TMUXWEB_PROVIDER") or ""
+        pid = info.get("TMUXWEB_PANE_PID") or ""
+        if provider == "hermes" and pid.isdigit():
+            import hermes_forms
+            result = self.run(shlex.join(["python3", "-I", "-", "restart-info", pid]),
+                              input_bytes=Path(hermes_forms.__file__).read_bytes(),
+                              resolve_tmux=False, timeout=self.probe_timeout)
+            if result.returncode == 0:
+                native = json.loads(result.stdout)
+                if native.get("hermes_owner"):
+                    return native
         argv = _split_argv(info.get("TMUXWEB_ARGV") or "")
         return {"provider": provider, "session_id": transcript_reader.explicit_resume_id(provider, argv),
                 "argv": argv, "pane_pid": info.get("TMUXWEB_PANE_PID") or ""}

@@ -75,6 +75,7 @@ import terminal_selection
 from tmuxweb import needs_you_inbox
 import relay
 import transcript_reader
+import hermes_forms
 from tmuxweb import tunnel as tunnel_mod
 from tmuxweb import transfer_tickets
 from remote_hosts import (AUTH_TYPES, FIELD_SEPARATOR, cursor_frame_args, prompt_region_lines, RemoteHostStore, RemoteTerminalSession, SSHRunner,
@@ -795,6 +796,10 @@ class TmuxBackend:
         # and verification would conclude the process was never replaced
         pid = self.pane_pid(pane_id)
         provider = pane.get("provider") or transcript_reader.provider_for_command(pane.get("command"))
+        if pid and provider == "hermes":
+            native = hermes_forms.restart_info(pid, Path.home())
+            if native:
+                return native
         argv: list[str] = []
         hint = ""
         if pid:
@@ -849,11 +854,14 @@ class TmuxBackend:
                 pid = self.pane_pid(pane_id)
             except (TmuxError, RuntimeError, OSError, ValueError):
                 pid = ""
+        hermes_binding = hermes_forms.terminal_session(pid, Path.home(), include_children=True) if pid and provider == "hermes" else None
         if managed_kimi:
             binding = kimi_acp.query(pid,pane_id,{"binding":True})
             hint = binding.get("session")
             if not hint:
                 raise TmuxError("Kimi ACP 会话正在连接")
+        elif hermes_binding:
+            hint = hermes_binding[0]
         else:
             hint = transcript_reader.resume_session_hint(pid) if pid and provider != "kimi" else None
         try:
@@ -864,6 +872,8 @@ class TmuxBackend:
             )
         except transcript_reader.TranscriptError as exc:
             raise TmuxError(str(exc)) from exc
+        if hermes_binding and data.get("session_id") != hint:
+            raise TmuxError("此 Hermes 窗格的会话记录尚不可读")
         data["pane"] = pane_id
         return data
 

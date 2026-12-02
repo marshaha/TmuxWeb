@@ -18,39 +18,103 @@ import time
 from contextlib import closing
 
 
-def terminal_session(pid, home):
-    """Match Hermes' per-tty breadcrumb to the current foreground CLI lifetime on Linux."""
+def _proc_stat(root, pid):
+    return (root / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+
+
+def _cli_args(process, home, *, strict):
+    argv = (process / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    root = home / ".hermes/hermes-agent"
+    launchers = {os.fsencode(home/".local/bin/hermes"), os.fsencode(root/".hermes/bin/hermes"),
+                 os.fsencode(root/"venv/bin/hermes")}
+    if not Path(os.readlink(process/"exe")).name.startswith("python"):
+        return None
+    if not strict and (any(arg in launchers for arg in argv[:2]) or
+                       (b"-I" in argv[:4] and any(b"from hermes_cli.main import main" in arg and
+                        os.fsencode(root) in arg for arg in argv[:5]))):
+        return []
+    if len(argv) >= 2 and argv[1] in launchers:
+        return argv[2:]
+    if (len(argv) >= 4 and argv[1:3] == [b"-I", b"-c"]
+            and b"from hermes_cli.main import main" in argv[3].splitlines()
+            and os.fsencode(root) in argv[3] and argv[3].rstrip().endswith(b"sys.exit(main())")):
+        return argv[4:]
+    return None
+
+
+def _terminal_owner(pid, home, *, children=False, proc=Path("/proc")):
+    """Bind the pane tty, foreground process group and breadcrumb lifetime."""
     try:
-        tty = os.readlink(f"/proc/{pid}/fd/0")
+        pid = str(int(pid))
+        tty = os.readlink(proc/pid/"fd/0")
         if not re.fullmatch(r"/dev/pts/[0-9]+", tty):
             return None
-        def stat(process):
-            return Path(f"/proc/{process}/stat").read_text().rsplit(")", 1)[1].split()
-        parent = stat(pid)
-        foreground = parent[5]  # tpgid, field 8
+        parent = _proc_stat(proc, pid)
+        foreground = parent[5]
         if not foreground.isdigit():
             return None
-        process = stat(foreground)
-        if process[3:5] != parent[3:5] or process[5] != foreground:
+        candidates = [foreground]
+        if children and foreground == pid:
+            candidates.extend((proc/pid/"task"/pid/"children").read_text().split())
+        matches = []
+        for child in candidates:
+            process = proc/child
+            st = _proc_stat(proc, child)
+            if (st[0] in ("T","t","Z") or st[2:6] != [foreground, *parent[3:5], foreground]
+                    or os.readlink(process/"fd/0") != tty):
+                continue
+            args = _cli_args(process, home, strict=children)
+            if args is not None:
+                matches.append((child, st[19], args))
+        if len(matches) != 1:
             return None
-        argv = Path(f"/proc/{foreground}/cmdline").read_bytes().split(b"\0")
-        root = home/".hermes/hermes-agent"
-        launchers = {os.fsencode(home/".local/bin/hermes"), os.fsencode(root/".hermes/bin/hermes"),
-                     os.fsencode(root/"venv/bin/hermes")}
-        python = Path(os.readlink(f"/proc/{foreground}/exe")).name.startswith("python")
-        if not (python and (any(arg in launchers for arg in argv[:2]) or (
-                b"-I" in argv[:4] and any(b"from hermes_cli.main import main" in arg and
-                os.fsencode(root) in arg for arg in argv[:5])))):
-            return None
+        child, ticks, args = matches[0]
         key = "tty-" + tty.strip("/").replace("/", "-")
         data = json.loads((home/".hermes/terminal-sessions"/key).read_text())
         boot = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
-        started = boot + int(process[19]) / os.sysconf("SC_CLK_TCK")
+        started = boot + int(ticks) / os.sysconf("SC_CLK_TCK")
         if not started <= data["ts"] <= time.time()+1 or not short(data.get("session_id"), 160):
             return None
-        return (data["session_id"], f"tty:{foreground}:{process[19]}", "live", "")
-    except (OSError, ValueError, KeyError, TypeError, IndexError, StopIteration):
+        return data, child, ticks, args
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
         return None
+
+
+def terminal_session(pid, home, *, include_children=False):
+    owner = _terminal_owner(pid, home, children=include_children)
+    if owner:
+        data, child, ticks, _ = owner
+        return data["session_id"], f"tty:{child}:{ticks}", "live", ""
+
+
+def restart_info(pid, home, proc=Path("/proc")):
+    """Read only the foreground CLI's own conversation in the default Hermes database."""
+    owner = _terminal_owner(pid, home, children=True, proc=proc)
+    if not owner:
+        return {}
+    data, child, ticks, args = owner
+    session = data["session_id"]
+    result = {"provider":"hermes", "pane_pid":str(pid), "session_id":session,
+              "hermes_owner":f"{child}:{ticks}", "argv":["hermes"], "hermes_transcript_id":""}
+    # Restarting a profile, subcommand or customized invocation as a bare CLI
+    # would lose its settings. Only plain interactive launches are supported.
+    # -c/--continue may originally have selected by name. The terminal
+    # breadcrumb records the durable ID actually opened by that selector.
+    continuing = (args[:1] in ([b"-c"], [b"--continue"]) and
+                  (len(args) == 1 or (len(args) == 2 and not args[1].startswith(b"-"))))
+    if args and not continuing and args not in ([b"--resume", session.encode()], [b"-r", session.encode()]):
+        return dict(result, restart_error="Hermes 启动参数或原会话已变化，已保留进程")
+    try:
+        env = (proc/child/"environ").read_bytes().split(b"\0")
+        if any(v.startswith(b"HERMES_HOME=") and v.split(b"=",1)[1] not in (b"",os.fsencode(home/".hermes")) for v in env):
+            return dict(result, restart_error="此 Hermes 使用独立配置目录，已保留进程")
+        with closing(sqlite3.connect((home/".hermes/state.db").as_uri()+"?mode=ro", uri=True, timeout=2)) as db:
+            row = db.execute("SELECT id FROM sessions WHERE id=? AND cwd=?", (session,data["cwd"])).fetchone()
+        if row:
+            result["hermes_transcript_id"] = row[0]
+    except (OSError, ValueError, KeyError, sqlite3.Error):
+        pass
+    return result
 
 
 def binding(pane, pid, home):
@@ -399,7 +463,8 @@ os.execv(args[0], args)
 
 if __name__ == "__main__":
     try:
-        output = asyncio.run(asyncio.wait_for(local(json.load(sys.stdin)), 5))
+        output = (restart_info(sys.argv[2], Path.home()) if sys.argv[1:2] == ["restart-info"] else
+                  asyncio.run(asyncio.wait_for(local(json.load(sys.stdin)), 5)))
     except Exception:
         # Provider and transport errors may contain authenticated endpoint URLs.
         output = {"status": "unavailable"}

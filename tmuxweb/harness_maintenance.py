@@ -112,6 +112,16 @@ def hermes_finished(session):
     try:
         db = sqlite3.connect((home/"state.db").resolve().as_uri()+"?mode=ro", uri=True, timeout=2)
         try:
+            db.execute("BEGIN")
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_turn_leases'").fetchone():
+                # Hermes may key a compressed conversation's active turn to a parent.
+                lease = db.execute("WITH RECURSIVE lineage(id) AS (SELECT ? UNION "
+                                   "SELECT s.parent_session_id FROM sessions s JOIN lineage ON s.id=lineage.id "
+                                   "WHERE s.parent_session_id IS NOT NULL) SELECT 1 FROM session_turn_leases "
+                                   "WHERE conversation_id IN (SELECT id FROM lineage) AND expires_at >= ? LIMIT 1",
+                                   (session, time.time())).fetchone()
+                if lease:
+                    return False
             row = db.execute("SELECT role, finish_reason, tool_calls, timestamp FROM messages "
                              "WHERE session_id=? AND active=1 ORDER BY id DESC LIMIT 1", (session,)).fetchone()
         finally:

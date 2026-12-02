@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.37.3
+
+- Resume native Hermes CLI conversations by their foreground terminal binding and exact database record, including gateway-backed local session IDs. Recheck the binding after respawn.
+
 ## 0.37.2
 
 - Verify native Kimi restart and resume against its welcome box and transcript, including conversations ending in a failed user turn and Kimi processes that overwrite their launch arguments.

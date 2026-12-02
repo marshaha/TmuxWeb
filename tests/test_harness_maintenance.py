@@ -26,6 +26,70 @@ class HostMaintenanceTests(unittest.TestCase):
                 db.commit()
                 self.assertFalse(maintenance.hermes_finished("session-a"))
 
+    @unittest.skipUnless(shutil.which("tmux") and Path("/proc/self/stat").exists(), "requires Linux tmux")
+    def test_managed_hermes_uses_its_tty_session_before_and_after_guarded_respawn(self):
+        from tmux_web import TmuxBackend
+        from unittest.mock import patch
+        import shlex
+        import sys
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, HERMES_HOME=tmp+"/.hermes"):
+            root = Path(tmp)
+            hermes = root/".hermes"
+            package = hermes/"hermes-agent/hermes_cli"
+            package.mkdir(parents=True)
+            (package/"__init__.py").touch()
+            crumbs = hermes/"terminal-sessions"
+            crumbs.mkdir()
+            session = "local-" + "a"*64
+            (package/"main.py").write_text(
+                'import json, os, sys, time\nfrom pathlib import Path\ndef main():\n'
+                '    tty = os.ttyname(0).strip("/").replace("/", "-")\n'
+                '    session = sys.argv[2] if sys.argv[1:2]==["--resume"] else '+repr(session)+'\n'
+                '    record = dict(cwd=os.getcwd(), session_id=session, ts=time.time())\n'
+                '    (Path.home()/".hermes/terminal-sessions"/("tty-"+tty)).write_text(json.dumps(record))\n'
+                '    time.sleep(60)\n')
+            binary = root/".local/bin/hermes"
+            binary.parent.mkdir(parents=True)
+            code = ("import sys\nsys.path.insert(0,"+repr(str(package.parent))+")\n"
+                    "from hermes_cli.main import main\nsys.exit(main())")
+            binary.write_text("#!/bin/sh\nexec "+shlex.join([sys.executable,"-I","-c",code])+' "$@"\n')
+            binary.chmod(0o700)
+            with sqlite3.connect(hermes/"state.db") as db:
+                db.execute("CREATE TABLE sessions(id PRIMARY KEY,cwd,parent_session_id)")
+                db.executemany("INSERT INTO sessions VALUES (?,?,NULL)", [(session,tmp),("other-session",tmp)])
+                db.execute("CREATE TABLE messages(id,session_id,role,finish_reason,tool_calls,timestamp,active,content)")
+                db.execute("INSERT INTO messages VALUES(1,?,'assistant','stop',NULL,1,1,'Original reply')",(session,))
+                db.execute("CREATE TABLE session_turn_leases(conversation_id,expires_at)")
+            class Isolated(TmuxBackend):
+                def _run(self,*args,**kwargs):
+                    return subprocess.check_output(["tmux","-S",str(root/"socket"),"-f","/dev/null",*args],text=True)
+            tx = Isolated()
+            pane = tx._run("new-session","-d","-c",tmp,"-P","-F","#{pane_id}",str(binary),"-c","named fixture").strip()
+            context = {"path":tmp,"provider":"hermes","command":"python3"}
+            try:
+                for _ in range(80):
+                    if tx.restart_info(pane,context).get("hermes_transcript_id")==session:
+                        break
+                    time.sleep(.05)
+                pid = tx.pane_pid(pane)
+                with sqlite3.connect(hermes/"state.db") as db:
+                    db.execute("INSERT INTO session_turn_leases VALUES(?,?)",(session,time.time()+30))
+                with self.assertRaises(pane_restart.RestartResumeError):
+                    pane_restart.restart_and_resume(tx,pane,context,"hermes")
+                self.assertEqual(pid,tx.pane_pid(pane))
+                with sqlite3.connect(hermes/"state.db") as db:
+                    db.execute("DELETE FROM session_turn_leases")
+                with patch("tmux_web.agent_catalog.probe_local", return_value=[{"name":"hermes","path":str(binary)}]):
+                    result = pane_restart.restart_and_resume(tx,pane,context,"hermes",verify_timeout=6,verify_poll=.05)
+                self.assertEqual(result["session_id"],session)
+                self.assertTrue(result["verified"])
+                self.assertNotEqual(pid,tx.pane_pid(pane))
+                chat = tx.transcript(pane, pane=dict(context,pane_pid=tx.pane_pid(pane)))
+                self.assertEqual(chat["session_id"], session)
+                self.assertEqual(chat["messages"][-1]["text"], "Original reply")
+            finally:
+                tx._run("kill-server")
+
     def test_native_upgrade_verifies_the_binary_and_rejects_a_stale_version(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

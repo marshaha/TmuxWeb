@@ -179,6 +179,7 @@ def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None, e
     provider = (provider or "").lower()
     if provider not in SUPPORTED_PROVIDERS:
         raise ValueError("restart-and-resume is not supported for provider %r" % provider)
+    pane = dict(pane, provider=provider)
     check = idle_check or default_idle_check
     info = transport.restart_info(pane_id, pane=pane)
     old_pid = str((info or {}).get("pane_pid") or "")
@@ -189,6 +190,10 @@ def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None, e
     if not old_pid:
         raise RestartResumeError(
             "could not read the pane process; refusing to respawn blind")
+    if info.get("restart_error"):
+        raise RestartResumeError(info["restart_error"])
+    if not argv and provider == "hermes" and pane.get("command") in ("sudo", "docker", "podman"):
+        raise RestartResumeError("宿主机无法核对容器或提权进程中的 Hermes 会话，已跳过")
     if not argv:
         raise RestartResumeError(
             "could not read the agent command for this pane; refusing to respawn blind")
@@ -197,13 +202,18 @@ def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None, e
     data = None
     transcript_id = ""
     try:
-        data = transport.transcript(pane_id, 16 if provider == "kimi" and not hint else 1,
-                                    refresh=True, pane=pane)
+        if info.get("hermes_owner"):
+            data = {"session_id":info["hermes_transcript_id"]}
+        else:
+            data = transport.transcript(pane_id, 16 if provider == "kimi" and not hint else 1,
+                                        refresh=True, pane=pane)
         transcript_id = str((data or {}).get("session_id") or "")
     except Exception:  # noqa: BLE001 - the argv hint below may still name the session
         data = None
     if info.get("provider") != provider or (hint and transcript_id and hint != transcript_id):
         raise RestartResumeError("进程和聊天记录的身份不一致")
+    if info.get("hermes_owner") and not transcript_id:
+        raise RestartResumeError("Hermes 终端记录与数据库中的原会话无法相互核对")
     native_kimi = False
     if not hint and transcript_id:
         siblings = transport.list_panes()
@@ -237,7 +247,7 @@ def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None, e
     if not session_id:
         raise RestartResumeError(
             "no session could be named for this pane, so there is nothing safe to resume into")
-    if not _valid_session_id(session_id):
+    if not (_valid_session_id(session_id) or (provider == "hermes" and re.fullmatch(r"local-[0-9a-f]{64}", session_id))):
         raise RestartResumeError(
             "the session id %r does not look resumable" % session_id)
     state = check(transport, pane_id, pane, provider, data)
@@ -246,12 +256,20 @@ def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None, e
             "the agent is %s; restart-and-resume only runs while it is idle" % state)
     command = [provider, *providers.get(provider).resume_argv(session_id)]
     pane = dict(pane, pane_pid=old_pid)
+    if info.get("hermes_owner") and transport.restart_info(pane_id, pane=pane) != info:
+        raise RestartResumeError("Hermes 前台进程或会话已变化，已保留进程")
     transport.restart_resume(pane_id, command, pane=pane)
+    new_hermes_transcript = None
 
     def _info():
+        nonlocal new_hermes_transcript
         current = transport.restart_info(pane_id, pane=pane)
         if not current.get("argv") or current.get("provider") != provider:
             return {}
+        if info.get("hermes_owner"):
+            new_hermes_transcript = current.get("hermes_transcript_id")
+            if not current.get("hermes_owner") or current.get("restart_error") or current["hermes_owner"] == info["hermes_owner"]:
+                return {}
         # Native Kimi replaces its argv with "kimi-code" after startup. tmux
         # resets the pane grid on respawn. Its newly drawn welcome box reports
         # the ID Kimi actually opened, independently of our launch arguments.
@@ -263,6 +281,8 @@ def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None, e
         return current
 
     def _session():
+        if info.get("hermes_owner"):
+            return new_hermes_transcript
         try:
             current = transport.transcript(pane_id, 1, refresh=True)
         except Exception:  # noqa: BLE001 - unreadable is "not yet", handled by verify
