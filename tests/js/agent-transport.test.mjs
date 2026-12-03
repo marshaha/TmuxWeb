@@ -82,12 +82,12 @@ test('agentInstallLabel shows 重新安装 only while the agent is online', () =
 
 test('manualInstallCommand splices the tailnet server, program URL and token into the exact command', () => {
   assert.equal(
-    manualInstallCommand('ws://100.123.123.3:8787/ws/agent', 'http://100.123.123.3:8787/agent/agent.py', 'TOKEN123'),
-    'curl -fsSL http://100.123.123.3:8787/agent/agent.py -o ~/.tmuxweb-agent/agent.py && python3 ~/.tmuxweb-agent/agent.py install --server ws://100.123.123.3:8787/ws/agent --token TOKEN123');
-  const cmd = manualInstallCommand('ws://100.123.123.3:8787/ws/agent', 'http://100.123.123.3:8787/agent/agent.py', 'tok-9');
+    manualInstallCommand('ws://100.64.0.3:8787/ws/agent', 'http://100.64.0.3:8787/agent/agent.py', 'TOKEN123'),
+    'curl -fsSL http://100.64.0.3:8787/agent/agent.py -o ~/.tmuxweb-agent/agent.py && python3 ~/.tmuxweb-agent/agent.py install --server ws://100.64.0.3:8787/ws/agent --token TOKEN123');
+  const cmd = manualInstallCommand('ws://100.64.0.3:8787/ws/agent', 'http://100.64.0.3:8787/agent/agent.py', 'tok-9');
   assert.equal(cmd.match(/tok-9/g).length, 1, 'token appears exactly once, in --token');
-  assert.ok(cmd.includes('--server ws://100.123.123.3:8787/ws/agent'));
-  assert.ok(!cmd.includes('tmux.122990.xyz'), 'no public domain in the install command');
+  assert.ok(cmd.includes('--server ws://100.64.0.3:8787/ws/agent'));
+  assert.ok(!cmd.includes('console.example.com'), 'no public domain in the install command');
   assert.ok(!cmd.includes('wss://'), 'the tailnet link is plain ws, not wss');
 });
 

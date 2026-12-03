@@ -344,7 +344,7 @@ class HomeBoardTests(unittest.TestCase):
         store.close()
 
     def test_old_diverged_rows_are_merged_on_open(self):
-        """老数据：#6 钉住时 label 是空的、收藏处叫 DDR分析 —— 打开库时合并成一个名字。"""
+        """老数据：#6 钉住时 label 是空的、收藏处叫 示例项目 —— 打开库时合并成一个名字。"""
         from tmuxweb import home_store as hs
         import tempfile
         from pathlib import Path as _Path
@@ -354,12 +354,12 @@ class HomeBoardTests(unittest.TestCase):
             # 手工造出历史分叉：钉住用空 label、收藏处有名字
             store._conn.execute("INSERT INTO pins (pane_id, label, created_at) VALUES (?, '', ?)", ("%6", 1.0))
             store._conn.execute("INSERT INTO favorites (pane_id, note, title, created_at) VALUES (?, '', ?, ?)",
-                                ("%6", "DDR分析", 1.0))
+                                ("%6", "示例项目", 1.0))
             store._conn.commit()
             store.close()
             reopened = hs.HomeStore(db)
-            self.assertEqual(reopened.pins()[0]["label"], "DDR分析")
-            self.assertEqual(reopened.favorites()[0]["title"], "DDR分析")
+            self.assertEqual(reopened.pins()[0]["label"], "示例项目")
+            self.assertEqual(reopened.favorites()[0]["title"], "示例项目")
             # 幂等：再开一次不会改动任何东西
             reopened.close()
             again = hs.HomeStore(db)
@@ -369,13 +369,13 @@ class HomeBoardTests(unittest.TestCase):
     def test_a_pinned_row_shows_the_favorite_name_when_it_has_no_label_of_its_own(self):
         """钉子区 #6 这种：钉住但没单独改名 → 侧栏要显示收藏处的名字，不要退化成 claude · 0: main · oracle。"""
         self.favourite("%6")
-        self.client.patch("/api/home/favorites/%256", json={"title": "DDR分析"})
+        self.client.patch("/api/home/favorites/%256", json={"title": "示例项目"})
         self.client.post("/api/home/recent/pin", json={"pane": "%6", "label": ""})
         row = next(r for r in self.client.get("/api/home/recent?limit=8").json()["recent"]
                    if r["pane"] == "%6")
         # 完全同步之后钉子会直接继承收藏处的名字（以前这里是空串，靠前端兜底）
-        self.assertEqual(row["label"], "DDR分析")
-        self.assertEqual(row["title"], "DDR分析")
+        self.assertEqual(row["label"], "示例项目")
+        self.assertEqual(row["title"], "示例项目")
         self.assertTrue(row["pinned"])
         # 渲染时的优先级：钉子名字 → 收藏名字 → 自动名
         script = self.client.get("/assets/recents.js").text
@@ -718,7 +718,7 @@ class HomeBoardTests(unittest.TestCase):
     def test_several_favourites_all_come_back(self):
         self.tmux.panes.append({
             "id": "%12", "target": "shell:0.0", "session": "shell", "window": "0",
-            "window_name": "shell", "index": "0", "command": "zsh", "title": "SY0100667",
+            "window_name": "shell", "index": "0", "command": "zsh", "title": "sample-workstation",
             "path": "/tmp", "active": False,
         })
         for pane in ("%4", "%12"):

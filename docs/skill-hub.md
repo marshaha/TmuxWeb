@@ -1,13 +1,13 @@
 # Shared Skills on WS clients
 
-Publish trusted Skills in robo's MCPHub. A native MCP Skills client can discover the group directly. The TmuxWeb WebSocket (WS) client, installed as `tmuxweb-agent` version 1.3.0, also mirrors a group into per-user harness directories, so Chat can use the existing local slash menu and keep working through an outage. The sync runs in a background thread at startup and every ten minutes.
+Publish trusted Skills in your MCPHub instance. A native MCP Skills client can discover the group directly. The TmuxWeb WebSocket (WS) client, installed as `tmuxweb-agent` version 1.3.0, also mirrors a group into per-user harness directories, so Chat can use the existing local slash menu and keep working through an outage. The sync runs in a background thread at startup and every ten minutes.
 
 1. In MCPHub 1.3.2 create a private group owned by a regular service user. Import the Skill directory and enable publication for that group. Leave global publication off. Give each node a separate **user** bearer key owned by that user and restricted to the group. A system key lacks the user context required for a private Skill group.
 2. Place the node's bearer in a mode-0600 file in its WS client account. Create `~/.config/tmuxweb-agent/skill-hub.json` in the same account, for example:
 
    ```json
    {
-     "url": "http://100.123.123.3:3300/mcp/tmuxweb-node-skills",
+     "url": "https://hub.example.com/mcp/tmuxweb-node-skills",
      "token_file": "~/.config/tmuxweb-agent/skill-hub.token",
      "providers": ["codex", "hermes"]
    }

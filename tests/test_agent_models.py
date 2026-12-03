@@ -13,8 +13,8 @@ class SwitchCommandTests(unittest.TestCase):
 
     def test_switching_across_providers_names_the_provider(self):
         # Hermes 一个 config 里挂好几组 provider，跨组必须带 --provider
-        self.assertEqual(agent_models.switch_command("hermes", "gpt-5.6-sol", "ctyun"),
-                         "/model gpt-5.6-sol --provider ctyun")
+        self.assertEqual(agent_models.switch_command("hermes", "gpt-5.6-sol", "cloud"),
+                         "/model gpt-5.6-sol --provider cloud")
         self.assertEqual(agent_models.switch_command("hermes", "deepseek-flash"),
                          "/model deepseek-flash")
         with self.assertRaises(ValueError):
@@ -53,7 +53,7 @@ class ProviderLabelTests(unittest.TestCase):
         self.assertEqual(agent_models.provider_label("codex"), "OpenAI")
         self.assertEqual(agent_models.provider_label("kimi"), "Kimi Code")
         # Hermes 走哪个网关是用户自己的配置，配置了就用它
-        self.assertEqual(agent_models.provider_label("hermes", "axera"), "axera")
+        self.assertEqual(agent_models.provider_label("hermes", "alpha"), "alpha")
         self.assertEqual(agent_models.provider_label("hermes"), "Hermes")
         self.assertEqual(agent_models.provider_label(""), "")
 
@@ -72,11 +72,11 @@ class ProviderLabelTests(unittest.TestCase):
                 "model:\n"
                 "  default: gpt-5.6-sol\n"
                 "  # route for this box\n"
-                "  provider: \"ctyun\"\n"
+                "  provider: \"cloud\"\n"
                 "agent:\n"
                 "  max_turns: 500\n"
             )
-            self.assertEqual(agent_models.hermes_route(home), "ctyun")
+            self.assertEqual(agent_models.hermes_route(home), "cloud")
             self.assertEqual(agent_models.hermes_route(home + "-missing"), "")
 
 
@@ -91,13 +91,13 @@ class ProviderLabelTests(unittest.TestCase):
             config.write_text(HermesModelListTests.CONFIG)
 
             def fake_fetch(base_url, key, timeout=8.0):
-                return {"https://axera.example/v1": ["a1", "a2"],
-                        "https://ctyun.example/v1": ["c1"]}.get(base_url, [])
+                return {"https://alpha.example/v1": ["a1", "a2"],
+                        "https://cloud.example/v1": ["c1"]}.get(base_url, [])
 
             with mock.patch.object(agent_models, "fetch_models", fake_fetch), \
-                    mock.patch.dict("os.environ", {"CTYUN_API_KEY": "k", "AXERA_API_KEY": "k"}):
-                groups = agent_models.hermes_groups(home, route="ctyun")
-        self.assertEqual([group["provider"] for group in groups], ["ctyun", "axera"])
+                    mock.patch.dict("os.environ", {"CLOUD_API_KEY": "k", "ALPHA_API_KEY": "k"}):
+                groups = agent_models.hermes_groups(home, route="cloud")
+        self.assertEqual([group["provider"] for group in groups], ["cloud", "alpha"])
         self.assertEqual(groups[0]["models"], ["c1"])
         self.assertEqual(groups[1]["models"], ["a1", "a2"])
 
@@ -110,25 +110,25 @@ class HermesModelListTests(unittest.TestCase):
         "model:\n"
         "  default: \"gpt-5.6-sol\"\n"
         "  # provider for this box\n"
-        "  provider: \"ctyun\"\n"
+        "  provider: \"cloud\"\n"
         "providers:\n"
-        "  axera:\n"
-        "    name: axera\n"
-        "    base_url: https://axera.example/v1\n"
-        "    key_env: AXERA_API_KEY\n"
-        "  ctyun:\n"
-        "    name: ctyun\n"
-        "    base_url: https://ctyun.example/v1\n"
-        "    key_env: CTYUN_API_KEY\n"
+        "  alpha:\n"
+        "    name: alpha\n"
+        "    base_url: https://alpha.example/v1\n"
+        "    key_env: ALPHA_API_KEY\n"
+        "  cloud:\n"
+        "    name: cloud\n"
+        "    base_url: https://cloud.example/v1\n"
+        "    key_env: CLOUD_API_KEY\n"
         "agent:\n"
         "  max_turns: 500\n"
     )
 
     def test_provider_map_reads_names_urls_and_keys(self):
         providers = agent_models.provider_map(self.CONFIG)
-        self.assertEqual(sorted(providers), ["axera", "ctyun"])
-        self.assertEqual(providers["ctyun"]["base_url"], "https://ctyun.example/v1")
-        self.assertEqual(providers["axera"]["key_env"], "AXERA_API_KEY")
+        self.assertEqual(sorted(providers), ["alpha", "cloud"])
+        self.assertEqual(providers["cloud"]["base_url"], "https://cloud.example/v1")
+        self.assertEqual(providers["alpha"]["key_env"], "ALPHA_API_KEY")
 
     def test_models_come_from_the_providers_endpoint(self):
         import tempfile
@@ -145,13 +145,13 @@ class HermesModelListTests(unittest.TestCase):
                 seen["base_url"], seen["key"] = base_url, key
                 return ["gpt-5.5", "gpt-5.6-sol"]
 
-            with mock.patch.dict("os.environ", {"CTYUN_API_KEY": "k-123"}), \
+            with mock.patch.dict("os.environ", {"CLOUD_API_KEY": "k-123"}), \
                     mock.patch.object(agent_models, "fetch_models", fake_fetch):
                 models = agent_models.hermes_models(home)
                 again = agent_models.hermes_models(home)      # 命中缓存
         self.assertEqual(models, ["gpt-5.5", "gpt-5.6-sol"])
         self.assertEqual(again, models)
-        self.assertEqual(seen["base_url"], "https://ctyun.example/v1")
+        self.assertEqual(seen["base_url"], "https://cloud.example/v1")
         self.assertEqual(seen["key"], "k-123")
 
     def test_a_dead_provider_returns_no_models_instead_of_raising(self):
@@ -230,14 +230,14 @@ class RemoteModelListTests(unittest.TestCase):
                 self.commands.append(command)
                 class Result:
                     returncode = 0
-                    stdout = b"axera<::>m1\naxera<::>m2\n"
+                    stdout = b"alpha<::>m1\nalpha<::>m2\n"
                     stderr = b""
                 return Result()
 
         runner = Runner()
-        models = agent_models._remote_models(runner, "axera")
+        models = agent_models._remote_models(runner, "alpha")
         self.assertEqual(models, ["m1", "m2"])
-        self.assertTrue(runner.commands[0].startswith("TMUXWEB_ROUTE='axera' python3 -"),
+        self.assertTrue(runner.commands[0].startswith("TMUXWEB_ROUTE='alpha' python3 -"),
                         runner.commands[0][:60])
 
     def test_remote_script_lists_models_from_a_loopback_gateway(self):
@@ -274,7 +274,7 @@ class RemoteModelListTests(unittest.TestCase):
                     hermes = Path(home) / ".hermes"
                     hermes.mkdir()
                     (hermes / "config.yaml").write_text(
-                        "model:\n  provider: \"axera\"\nproviders:\n  axera:\n"
+                        "model:\n  provider: \"alpha\"\nproviders:\n  alpha:\n"
                         f"    base_url: \"http://127.0.0.1:{port}/v1\"\n")
                     lines = agent_models.REMOTE_MODELS_SCRIPT.strip().splitlines()
                     self.assertTrue(lines[0].startswith("python3 - <<"))
@@ -287,7 +287,7 @@ class RemoteModelListTests(unittest.TestCase):
                 server.shutdown()
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(completed.stdout.strip().splitlines(),
-                         ["axera<::>m1", "axera<::>m2"])
+                         ["alpha<::>m1", "alpha<::>m2"])
 
 
 if __name__ == "__main__":

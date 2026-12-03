@@ -17,7 +17,7 @@ def cache_rows(selected=0):
     for i, (label, desc) in enumerate(choices):
         prefix = "   \x1b[36m❯ \x1b[1m" if i == selected else "     "
         rows.append(prefix + label + "\x1b[0m" + ("    "+desc if desc else ""))
-    return rows + ["", " ─────────────────", " Never Ask   K3.1 Pro thinking: high   ~/workspace/5037"]
+    return rows + ["", " ─────────────────", " Never Ask   K3.1 Pro thinking: high   ~/workspace/sample"]
 
 
 class CacheHintBackend(MenuBackend):

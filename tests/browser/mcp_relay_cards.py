@@ -21,10 +21,10 @@ def main():
             question = "检查 <RTL> " + "x"*120
             wire = relay.build_prompt(question, token, "mcp")
             call = {"id":"ba"*6, "parent":"%99", "child":base["id"], "source":"mcp", "relay_ask":True}
-            raw = (r'{"status":"completed","windows_paths":{"out":"C:\\Temp\\run.nv12","log":"C:\\Temp\\run.log"},'
-                   '"linux_paths":{"out":"/work/run.nv12"},"sha256":{"out":"' + "a"*64 + '"},'
-                   '"y_mean_f1_f10":[72.790,72.789,72.787,72.788,72.785,72.787,72.786,72.793,72.792,72.793],'
-                   '"cfa_kernel_errors":0,"frames":"10 frames","rc":"-1073741819 (known post-quit crash)",'
+            raw = (r'{"status":"completed","windows_paths":{"out":"C:\\Temp\\run.bin","log":"C:\\Temp\\run.log"},'
+                   '"linux_paths":{"out":"/work/run.bin"},"sha256":{"out":"' + "a"*64 + '"},'
+                   '"samples":[12.340,13.450,14.560,15.670,16.780,17.890,18.010,19.120,20.230,21.340],'
+                   '"errors":0,"frames":"10 frames","rc":"-12 (sample exit code)",'
                    '"conclusion":"criterion passed","unknown_field":"<img src=x>","counter":9007199254740993}')
             structured = relay.marker("ab"*12) + " " + raw
             turns = [
@@ -36,11 +36,11 @@ def main():
                 {"id":"example","role":"user","text":structured},
                 {"id":"quoted","role":"user","text":"参考这个示例\n"+wire},
             ]
-            progress_question = ("请回报刚才那项任务的进展/结果：新 EXE sha256、f1..f10 的 Y 均值、DEVICE 两行、"
-                                 "cfa/cfg index 错误计数、1..10 帧是否齐、out/log 路径。若还在编译/运行，回复当前进度即可。")
-            sender = dict(base, id="omen~%0", number=1, prefix="omen")
-            receiver = dict(base, id="%371", number=125)
-            answer='{"status":"ok","title":"ISP 软仿真 night water","summary":"已沉淀到 kb"}'
+            progress_question = ("请核对这批示例文件：列出每个输入的名称、输出的校验和、各步骤的用时，以及是否生成完整报告。"
+                                 "如果仍有任务在队列中，请注明当前已完成的数量和下一批结果的预计时间。")
+            sender = dict(base, id="child~%0", number=1, prefix="child")
+            receiver = dict(base, id="%371", number=42)
+            answer='{"status":"ok","title":"示例文件校验","summary":"示例报告已生成"}'
             outbound = dict(call, parent=sender["id"], child=receiver["id"], question=progress_question,
                             status="ok", progress="submitted", task_stage="delivered", task_result=answer)
             for width in (1440,1180,1024,900,834,768,390):
@@ -55,7 +55,7 @@ def main():
                         return r.fulfill(json={"hosts":[{"id":"localhost","name":"Ubuntu","panes":[base,caller,sender,receiver]}]})
                     if path=="/api/panes/status":
                         return r.fulfill(json={"panes":[], "outbound":[outbound, dict(outbound, id="ef"*6, question="进度？")]
-                                               if "sender=omen" in r.request.url else []})
+                                               if "sender=child" in r.request.url else []})
                     if path.endswith("/transcript"):
                         return r.fulfill(json={"provider":"codex","session_id":"demo","mtime":len(displayed),"messages":displayed,"signature":f"{len(displayed)}:{displayed[-1]['id']}"})
                     return r.fulfill(json={"panes":[],"messages":[],"items":[],"prefs":{}})
@@ -72,9 +72,9 @@ def main():
                 expect(cards.nth(2).locator(".receipt-route")).to_have_text("MCP → #4")
                 expect(cards.nth(2).locator("a")).to_have_count(0)
                 result=cards.nth(3)
-                expect(result.locator(".relay-summary")).to_contain_text("-1073741819")
-                for text in ("completed","criterion passed",r"C:\Temp\run.nv12","a"*64,
-                             "72.790, 72.789","9007199254740993","<img src=x>"):
+                expect(result.locator(".relay-summary")).to_contain_text("-12")
+                for text in ("completed","criterion passed",r"C:\Temp\run.bin","a"*64,
+                             "12.340, 13.450","9007199254740993","<img src=x>"):
                     expect(result.locator("dd").filter(has_text=text).first).to_be_visible()
                 expect(result.locator("img")).to_have_count(0)
                 result.locator("summary").click()
@@ -107,12 +107,12 @@ def main():
                     all_cards=page.locator('.relay-receipt[data-call-id="'+call["id"]+'"]')
                     expect(all_cards).to_have_count(2)
                     question_card=all_cards.filter(has_text=progress_question)
-                    expect(question_card.locator(".receipt-route")).to_have_text("omen#1 → #125")
+                    expect(question_card.locator(".receipt-route")).to_have_text("child#1 → #42")
                     expect(question_card.locator("footer")).to_contain_text("已交付")
                     expect(question_card).not_to_contain_text(answer)
                     expect(all_cards.filter(has_text=answer)).to_have_count(1)
                     reply=all_cards.filter(has_text=answer)
-                    expect(reply.locator(".receipt-route")).to_have_text("#125 → omen#1")
+                    expect(reply.locator(".receipt-route")).to_have_text("#42 → child#1")
                     expect(reply.get_by_role("link")).to_have_count(1)
                     assert reply.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
                 if width==390:
@@ -129,11 +129,11 @@ def main():
                     page.reload()
                     expect(cards).to_have_count(500, timeout=15000)
                     assert page.locator("*").count()<=12000
-                page.goto("http://tmuxweb.test/?pane=omen~%250")
+                page.goto("http://tmuxweb.test/?pane=child~%250")
                 receipts=page.locator("#relay-receipts .relay-receipt")
                 expect(receipts).to_have_count(2, timeout=20000)
                 progress, short = receipts.nth(0), receipts.nth(1)
-                expect(progress.locator(".receipt-route")).to_have_text("omen#1 → #125")
+                expect(progress.locator(".receipt-route")).to_have_text("child#1 → #42")
                 expect(progress.locator("p")).to_have_text(progress_question)
                 expect(progress.locator("a")).to_have_attribute("href","/?pane=%25371&relay="+call["id"]+"&side=received")
                 bounds=progress.evaluate("""el=>{

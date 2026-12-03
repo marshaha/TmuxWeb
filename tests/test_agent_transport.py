@@ -590,7 +590,7 @@ class AgentTransportTests(unittest.TestCase, _UvicornServer):
         # The tests pretend this host's Tailscale IPv4 is fixed, so install
         # and token issue always resolve a tailnet address; the no-tailnet
         # tests unset it (and mock discovery) per test.
-        self.plugin.tailscale_ip = "100.123.123.5"
+        self.plugin.tailscale_ip = "100.64.0.5"
         self._hello_timeout = self.plugin.hello_timeout
         self._agents = []
         FakeSSHRunner.run_calls.clear()
@@ -1172,7 +1172,7 @@ class AgentTransportTests(unittest.TestCase, _UvicornServer):
         self.assertFalse(any(token in command for command in commands))
         self.assertFalse(any(token.encode() in data
                               for _, data in FakeSSHRunner.upload_calls))
-        self.assertTrue(any("ws://100.123.123.5:8787/ws/agent" in command for command in commands))
+        self.assertTrue(any("ws://100.64.0.5:8787/ws/agent" in command for command in commands))
         self.assertFalse(any("testserver" in command for command in commands))
         self.assertFalse(any("wss://" in command for command in commands))
         self.assertTrue(any("install" in command and "--token-file" in command
@@ -1214,9 +1214,9 @@ class AgentTransportTests(unittest.TestCase, _UvicornServer):
     def test_peer_allowed_matrix(self):
         module = self._plugin_module()
         allowed = [
-            "100.123.123.5", "100.64.0.1", "100.127.255.255",  # tailnet CIDR
+            "100.64.0.5", "100.64.0.1", "100.127.255.255",  # tailnet CIDR
             "127.0.0.1", "127.9.8.7", "::1",                   # loopback
-            "::ffff:100.123.123.5",                             # mapped tailnet
+            "::ffff:100.64.0.5",                             # mapped tailnet
         ]
         for host in allowed:
             self.assertTrue(module._peer_allowed(host), host)
@@ -1225,7 +1225,7 @@ class AgentTransportTests(unittest.TestCase, _UvicornServer):
             "192.168.1.5", "10.0.0.8", "172.16.0.1",            # private LAN, not tailnet
             "100.128.0.1",                                      # just outside 100.64/10
             "::ffff:8.8.8.8",                                   # mapped public
-            None, "", "testclient", "tmux.122990.xyz",           # unparseable
+            None, "", "testclient", "console.example.com",           # unparseable
         ]
         for host in denied:
             self.assertFalse(module._peer_allowed(host), host)
@@ -1233,14 +1233,14 @@ class AgentTransportTests(unittest.TestCase, _UvicornServer):
     def test_peer_allowed_custom_cidr_and_invalid_cidr(self):
         module = self._plugin_module()
         self.assertTrue(module._peer_allowed("10.0.0.8", "10.0.0.0/8"))
-        self.assertFalse(module._peer_allowed("100.123.123.5", "10.0.0.0/8"))
+        self.assertFalse(module._peer_allowed("100.64.0.5", "10.0.0.0/8"))
         # junk CIDR falls back to the Tailscale default instead of denying all
-        self.assertTrue(module._peer_allowed("100.123.123.5", "not-a-cidr"))
+        self.assertTrue(module._peer_allowed("100.64.0.5", "not-a-cidr"))
         self.assertFalse(module._peer_allowed("8.8.8.8", "not-a-cidr"))
 
     def test_tailscale_ipv4_override_and_discovery(self):
         module = self._plugin_module()
-        self.assertEqual(module._tailscale_ipv4("100.123.123.5"), "100.123.123.5")
+        self.assertEqual(module._tailscale_ipv4("100.64.0.5"), "100.64.0.5")
         with self.assertRaises(ValueError):
             module._tailscale_ipv4("192.168.1.5")     # LAN, not tailnet
         with self.assertRaises(ValueError):
@@ -1250,8 +1250,8 @@ class AgentTransportTests(unittest.TestCase, _UvicornServer):
         with mock.patch.object(module.subprocess, "run") as run:
             run.return_value = subprocess.CompletedProcess(
                 args=["tailscale", "ip", "-4"], returncode=0,
-                stdout="100.123.123.9\n", stderr="")
-            self.assertEqual(module._tailscale_ipv4(), "100.123.123.9")
+                stdout="100.64.0.9\n", stderr="")
+            self.assertEqual(module._tailscale_ipv4(), "100.64.0.9")
         with mock.patch.object(module.subprocess, "run",
                                side_effect=FileNotFoundError("no tailscale")):
             self.assertIsNone(module._tailscale_ipv4())
@@ -1260,9 +1260,9 @@ class AgentTransportTests(unittest.TestCase, _UvicornServer):
         response = self.client.post("/api/hosts/%s/agent-token" % self.host_id)
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
-        self.assertEqual(body["server"], "ws://100.123.123.5:8787/ws/agent")
+        self.assertEqual(body["server"], "ws://100.64.0.5:8787/ws/agent")
         self.assertEqual(body["program_url"],
-                         "http://100.123.123.5:8787/agent/agent.py")
+                         "http://100.64.0.5:8787/agent/agent.py")
         self.assertNotIn("testserver", response.text)
         self.assertNotIn("wss://", response.text)
 
@@ -1490,7 +1490,7 @@ class AgentCaptureEndpointTests(unittest.TestCase, _UvicornServer):
         self.host_id = self.host["id"]
         self.plugin = self.app.state.plugins.loaded["agent"]
         self.registry = self.plugin.registry
-        self.plugin.tailscale_ip = "100.123.123.5"
+        self.plugin.tailscale_ip = "100.64.0.5"
         self._agents = []
         self._start_server(self.app)
 

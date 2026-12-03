@@ -2,7 +2,7 @@
 
 两半在同一模块里：
 
-* **被集成端**（比如 oracle 上的 ddr）用 :class:`FedGrants` 签发**联邦令牌**：
+* **被集成端**（例如名为 child 的子节点）用 :class:`FedGrants` 签发**联邦令牌**：
   只需要 ``view`` 就能看屏幕/对话，``input``/``files``/``admin`` 另外给。可见范围
   （哪些 pane）也记在令牌上，由被集成端裁剪 —— 客户端自律不可靠。
 * **集成端**（robo）用 :class:`FederationStore` 记住节点，用 :class:`FedClient`
@@ -10,7 +10,7 @@
   ``RemoteHostTransport`` 一样：pane 列表、capture、transcript 都能直接用。
 
 节点 id 故意用 16 位十六进制，和 SSH 主机同一个形状，于是 ``<id>~%12`` 这套
-pane 引用、编号、URL 编码全都不用改；显示时再加 ``ddr#12`` 的前缀。
+pane 引用、编号、URL 编码全都不用改；显示时再加 ``child#12`` 的前缀。
 """
 from __future__ import annotations
 
@@ -832,7 +832,7 @@ class FedTransport:
             entry["capabilities"] = {"share": True, **(entry.get("capabilities") or {})}
             entry["host_id"] = self.host_id
             entry["prefix"] = self.prefix
-            # 上游的编号显示成 `ddr#12`；id 仍然是本地的 `<node>~%12`
+            # 上游的编号显示成 `child#12`；id 仍然是本地的 `<node>~%12`
             raw_pane = str(entry.get("id") or entry.get("pane_id") or "")
             try:
                 split_pane_ref(raw_pane)

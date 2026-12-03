@@ -8,7 +8,7 @@ agent 之间互相问（MCP 的 `ask_agent`）以前只在屏幕上留一行输�
 | 字段 | 含义 |
 | --- | --- |
 | `parent` | 发起方所在的 pane（MCP 客户端从自己的进程树反查 tmux pane；人/curl 直接调时为空） |
-| `child` | 被问的 pane（relay 的 target，可以是 `#12` / `ddr#12`） |
+| `child` | 被问的 pane（relay 的 target，可以是 `#12` / `child#12`） |
 | `question` / `reply` | 全文（各 2 万字符上限） |
 | `status` | `running` / `ok` / `timeout` / `error` |
 | `duration` | 从开始到结束的秒数 |

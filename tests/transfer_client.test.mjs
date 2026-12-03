@@ -172,7 +172,7 @@ test('本机没存过线路时，按账号里的偏好来（旧 transfer=off 不
       }
       if (url.endsWith('/api/system/addresses')) {
         return {ok: true, status: 200, json: async () => ({addresses: [
-          {url: 'https://robo.neko-chroma.ts.net', kind: 'tailnet', transfer: true}]})};
+          {url: 'https://demo.example.ts.net', kind: 'tailnet', transfer: true}]})};
       }
       if (url.endsWith('/t/ping')) return {ok: true, status: 200, json: async () => ({tmuxweb: true})};
       if (url.endsWith('/api/transfer/ticket')) {
@@ -183,7 +183,7 @@ test('本机没存过线路时，按账号里的偏好来（旧 transfer=off 不
   });
   store.set('tmuxweb.transfer.direct', 'off');           // 旧版本留下的开关
   const href = await transfer.downloadHref('/api/panes/%2524/files/download?path=/srv/a.bin');
-  assert.match(href, /^https:\/\/robo\.neko-chroma\.ts\.net\/t\/download\?t=/);
+  assert.match(href, /^https:\/\/demo\.example\.ts\.net\/t\/download\?t=/);
   assert.equal(store.get('tmuxweb.transfer.route'), 'ts');
 });
 
@@ -192,7 +192,7 @@ test('切到 CF 再切回 TS，不能因为"没探到"把 TS 挡掉 5 分钟', a
     fetch: async url => {
       if (url.endsWith('/api/system/addresses')) {
         return {ok: true, status: 200, json: async () => ({addresses: [
-          {url: 'https://robo.neko-chroma.ts.net', kind: 'tailnet', transfer: true}]})};
+          {url: 'https://demo.example.ts.net', kind: 'tailnet', transfer: true}]})};
       }
       if (url.endsWith('/t/ping')) return {ok: true, status: 200, json: async () => ({tmuxweb: true})};
       if (url.endsWith('/api/transfer/ticket')) {
@@ -204,7 +204,7 @@ test('切到 CF 再切回 TS，不能因为"没探到"把 TS 挡掉 5 分钟', a
   transfer.setRoutePref('cf');
   assert.equal(await transfer.pick(), null);
   transfer.setRoutePref('ts');
-  assert.equal(await transfer.pick(), 'https://robo.neko-chroma.ts.net');
+  assert.equal(await transfer.pick(), 'https://demo.example.ts.net');
 });
 
 test('换了线路，记住的旧源站立刻作废', async () => {
@@ -213,7 +213,7 @@ test('换了线路，记住的旧源站立刻作废', async () => {
     fetch: async url => {
       if (url.endsWith('/api/system/addresses')) {
         return {ok: true, status: 200, json: async () => ({addresses: [
-          {url: 'https://robo.neko-chroma.ts.net', kind: 'tailnet', transfer: true}]})};
+          {url: 'https://demo.example.ts.net', kind: 'tailnet', transfer: true}]})};
       }
       if (url.endsWith('/t/ping')) return {ok: true, status: 200, json: async () => ({tmuxweb: true})};
       if (url.endsWith('/api/transfer/ticket')) {
@@ -223,9 +223,9 @@ test('换了线路，记住的旧源站立刻作废', async () => {
     },
   });
   store.set('tmuxweb.transfer.origin', JSON.stringify({
-    origin: 'https://tmux.122990.xyz', at: Date.now(), route: 'cf'}));
+    origin: 'https://console.example.com', at: Date.now(), route: 'cf'}));
   const href = await transfer.downloadHref('/api/panes/%2524/files/download?path=/srv/a.bin');
-  assert.equal(href, 'https://robo.neko-chroma.ts.net/t/download?t=ts.tok');
+  assert.equal(href, 'https://demo.example.ts.net/t/download?t=ts.tok');
 });
 
 test('forget() 清掉记住的源站', async () => {
@@ -241,9 +241,9 @@ test('子节点的 pane 也能改道：MagicDNS 名字排在 100.x 和局域网�
     fetch: async url => {
       if (url.endsWith('/api/system/addresses')) {
         return {ok: true, status: 200, json: async () => ({addresses: [
-          {url: 'https://robo.neko-chroma.ts.net', kind: 'tailnet', transfer: true},
-          {url: 'http://100.123.123.3:8787', kind: 'tailnet', transfer: true},
-          {url: 'http://10.168.236.31:8787', kind: 'lan', transfer: true},
+          {url: 'https://demo.example.ts.net', kind: 'tailnet', transfer: true},
+          {url: 'http://100.64.0.3:8787', kind: 'tailnet', transfer: true},
+          {url: 'http://10.20.0.10:8787', kind: 'lan', transfer: true},
         ]})};
       }
       if (url.endsWith('/t/ping')) return {ok: true, status: 200, json: async () => ({tmuxweb: true})};
@@ -255,7 +255,7 @@ test('子节点的 pane 也能改道：MagicDNS 名字排在 100.x 和局域网�
   });
   const href = `/api/panes/${encodeURIComponent(pane)}/files/download?path=/srv/a.bin`;
   assert.equal(await transfer.downloadHref(href),
-    'https://robo.neko-chroma.ts.net/t/download?t=abc.def');
+    'https://demo.example.ts.net/t/download?t=abc.def');
 });
 
 test('线路选 CF 时完全不探测、不改道', async () => {
@@ -272,8 +272,8 @@ test('线路选局域网时只用局域网地址', async () => {
     fetch: async url => {
       if (url.endsWith('/api/system/addresses')) {
         return {ok: true, status: 200, json: async () => ({addresses: [
-          {url: 'https://robo.neko-chroma.ts.net', kind: 'tailnet', transfer: true},
-          {url: 'http://10.168.236.31:8787', kind: 'lan', transfer: true},
+          {url: 'https://demo.example.ts.net', kind: 'tailnet', transfer: true},
+          {url: 'http://10.20.0.10:8787', kind: 'lan', transfer: true},
         ]})};
       }
       if (url.endsWith('/t/ping')) return {ok: true, status: 200, json: async () => ({tmuxweb: true})};
@@ -285,7 +285,7 @@ test('线路选局域网时只用局域网地址', async () => {
   });
   transfer.setRoutePref('lan');
   const href = await transfer.downloadHref('/api/panes/%2524/files/download?path=/srv/a.bin');
-  assert.equal(href, 'http://10.168.236.31:8787/t/download?t=zzz.yyy');
+  assert.equal(href, 'http://10.20.0.10:8787/t/download?t=zzz.yyy');
 });
 
 test('本机 / SSH 主机默认仍然改走直连', async () => {

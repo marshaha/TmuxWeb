@@ -5,11 +5,11 @@
 它被允许的那部分，自己放宽不了。
 
 ```
-子节点 oracle (ddr.167990.xyz)                父节点 localhost / robo
+子节点 child (child.example.com)                父节点 localhost / hub
   设置 › 子节点：让别人接入                     设置 › 添加子节点
-    · 权限（只能看 / +发按键 / +文件）             · 名字：oracle
+    · 权限（只能看 / +发按键 / +文件）             · 名字：child
     · 有效期（1 小时 … 永久）                     · auth key：粘贴那一串
-    · 范围（全部 / 指定编号）                     → 侧栏多一组 oracle#12
+    · 范围（全部 / 指定编号）                     → 侧栏多一组 child#12
     → 生成一串 auth key，列表里随时吊销
 ```
 
@@ -26,7 +26,7 @@
 生成后得到一串，只显示这一次：
 
 ```
-fed_<id>.<secret>@https://ddr.167990.xyz
+fed_<id>.<secret>@https://child.example.com
                  └── @ 后面是"本机是怎么被访问到的"，父节点不用再问地址
 ```
 
@@ -34,27 +34,27 @@ fed_<id>.<secret>@https://ddr.167990.xyz
 
 ## 二、在父节点上添加子节点
 
-设置 › **添加子节点**：填名字（`oracle`），粘上那串 auth key，点「添加子节点」。
+设置 › **添加子节点**：填名字（`child`），粘上那串 auth key，点「添加子节点」。
 
-- 名字就是编号前缀：`oracle` → 侧栏显示 `oracle#12`。名字要能用：2–16 位小写字母/数字，以字母开头。
+- 名字就是编号前缀：`child` → 侧栏显示 `child#12`。名字要能用：2–16 位小写字母/数字，以字母开头。
 - auth key 带了 `@地址` 就直接用；没带（比如手写 curl）才需要填「地址」。
 - **先走哪条线路**：`直连`（tailnet / 局域网，最快）或 `Cloudflare`（公网域名，哪儿都能连）。
   默认直连；选直连但只知道公网地址时，父节点会问一句子节点有没有内网地址并自动改用直连。
   列表里每行都有「改 CF 优先 / 改直连优先」，一键换 —— 只是把两条地址的顺序调过来，
   另一条永远是备用。
-- 添加后立刻 ping 一次并报结果：`通了：ddr · 85 个窗格`；连不上就把原因写在黄/红字里。
+- 添加后立刻 ping 一次并报结果：`通了：child · 8 个窗格`；连不上就把原因写在黄/红字里。
 - 列表里「测试」随时重探；「删除」只删这边的记录 —— 想彻底断开，去子节点那边吊销 auth key。
 
-## 三、编号：`oracle#12`
+## 三、编号：`child#12`
 
 | 写法 | 含义 |
 |---|---|
 | `#12` / `12` | 本机（沿用现有的全局编号，永不回收） |
-| `oracle#12` / `oracle:12` / `oracle/12` | 子节点自己的第 12 号 |
+| `child#12` / `child:12` / `child/12` | 子节点自己的第 12 号 |
 
 两边各自维护自己的编号，子节点只负责命名空间 —— 所以不会因为抢号错位。内部 id 是
 `<node_id>~%12`（和 SSH 主机的 `<host_id>~%N` 同一个形状），`/api/panes`、URL 编码、
-中继全部不用改；界面只是把 `#12` 显示成 `oracle#12`。
+中继全部不用改；界面只是把 `#12` 显示成 `child#12`。
 
 ## 四、HTTP 接口（给脚本用）
 
@@ -95,7 +95,7 @@ fed_<id>.<secret>@https://ddr.167990.xyz
 
 | 作用域 | 能做到 |
 |---|---|
-| `view` | 侧栏列出窗格（带前缀）、看 capture（可见屏）、读 transcript、`/api/panes/<node~%N>/…` 走同一套接口、MCP `read_agent`（`handle` 就是 `oracle#12`） |
+| `view` | 侧栏列出窗格（带前缀）、看 capture（可见屏）、读 transcript、`/api/panes/<node~%N>/…` 走同一套接口、MCP `read_agent`（`handle` 就是 `child#12`） |
 | `input` | 聊天里发消息、发单个按键（Enter / Esc / C-c / 方向键 …）、点交互菜单卡片 —— 等于在对端键盘上打字 |
 | `files` | 文件面板列目录、下载（流式）、上传（含分块续传）、改名、删除、打包下载 |
 | `admin` | 建 tmux 会话、关窗格 / 关会话、**开终端**（PTY 经 WS 借用对端的窗格） |
@@ -164,22 +164,22 @@ auth key 里的 scopes 是"这把钥匙想干什么"，这里才是"这台机器
 
 ## 子节点通过 host relay 对话
 
-例如让 Omen 上的一个 Hermes 通过 robo 给 Windows 上的一个 agent 发消息。两个子节点都由 robo 管理。Windows 给 robo 的联邦凭证须覆盖目标窗格，发送还需要 Windows 开启并授予 `input`。
+例如让 Laptop 上的一个 Hermes 通过 hub 给 Windows 上的一个 agent 发消息。两个子节点都由 hub 管理。Windows 给 hub 的联邦凭证须覆盖目标窗格，发送还需要 Windows 开启并授予 `input`。
 
 ### 绑定设备与撤销授权（0.32.0）
 
-1. 在 **Omen 本机**的受限用户目录运行下面的命令。使用安装了项目依赖的 Python，保存命令输出的公钥。在 Windows 上用该用户的文件 ACL 保护私钥和路线凭证。
+1. 在 **Laptop 本机**的受限用户目录运行下面的命令。使用安装了项目依赖的 Python，保存命令输出的公钥。在 Windows 上用该用户的文件 ACL 保护私钥和路线凭证。
 
    ```sh
-   python3 relay_device.py keygen --key ./robo-device.key
+   python3 relay_device.py keygen --key ./hub-device.key
    ```
 
-2. robo 管理员通过可信渠道核对 Omen 导出的公钥，使用管理员身份向 `PUT /api/fed/nodes/{omen的节点ID}/relay-device` 提交 `{"public_key":"64位十六进制公钥"}`。节点 ID 来自管理接口 `GET /api/fed/nodes`。重新绑定相同公钥会保留路线，更换公钥或删除绑定会撤销该设备发起的全部路线。
-3. 管理员向 `POST /api/relay/grants` 提交 `{"caller":"omen#1","target":"windows#2","ttl":86400}`。保留返回的 `id`，将仅显示一次的 `token` 安全交付到 Omen 的私有文件，例如 `robo-route.token`。路线默认一天，最长三十天。0.31.0 签发的旧凭证需要重新签发。
-4. 在 Omen 的 harness 中增加名为 `host-relay` 的 **stdio MCP** 服务。选择绝对路径的 Python 解释器，参数如下。将示例路径和 host 地址换成自己的实际值。
+2. hub 管理员通过可信渠道核对 Laptop 导出的公钥，使用管理员身份向 `PUT /api/fed/nodes/{laptop的节点ID}/relay-device` 提交 `{"public_key":"64位十六进制公钥"}`。节点 ID 来自管理接口 `GET /api/fed/nodes`。重新绑定相同公钥会保留路线，更换公钥或删除绑定会撤销该设备发起的全部路线。
+3. 管理员向 `POST /api/relay/grants` 提交 `{"caller":"laptop#1","target":"windows#2","ttl":86400}`。保留返回的 `id`，将仅显示一次的 `token` 安全交付到 Laptop 的私有文件，例如 `hub-route.token`。路线默认一天，最长三十天。0.31.0 签发的旧凭证需要重新签发。
+4. 在 Laptop 的 harness 中增加名为 `host-relay` 的 **stdio MCP** 服务。选择绝对路径的 Python 解释器，参数如下。将示例路径和 host 地址换成自己的实际值。
 
    ```text
-   /opt/TmuxWeb/relay_device.py stdio --url https://robo.example/mcp --key /private/robo-device.key --token-file /private/robo-route.token
+   /opt/TmuxWeb/relay_device.py stdio --url https://hub.example/mcp --key /private/hub-device.key --token-file /private/hub-route.token
    ```
 
    签名客户端也支持回环隧道和直接连接 Tailscale IP。它对每个请求的内容和路线凭证分别签名，host 核验设备公钥、时间及一次性随机数。设备与 host 的系统时钟需要同步。私钥始终保存在来源设备，两份秘密同时泄露时，应立即撤销绑定。
@@ -187,4 +187,4 @@ auth key 里的 scopes 是"这把钥匙想干什么"，这里才是"这台机器
 5. `list_agents({})` 列出获准的目标，`send_agent({"target":"windows#2","text":"收到了吗？"})` 返回提交状态，`ask_agent({"target":"windows#2","question":"准备好了吗？"})` 等待本次回复。目标仍可拒绝输入。反方向发起对话需要绑定另一台设备并签发反向路线。
 6. 用 `DELETE /api/relay/grants/{id}` 撤销单条路线，或用 `DELETE /api/fed/nodes/{id}/relay-device` 解除设备绑定。撤销对后续请求立即生效。
 
-从 0.34.0 起，管理员也可以把路线的目标设为 host 本机的编号，例如 `{"caller":"omen#1","target":"#125","ttl":86400}`。用单独的 stdio MCP 配置和 token 文件保存第二条路线，两条路线共用来源设备的签名密钥。每条路线只显示其授权目标。目标 pane 被替换后需要重新签发授权。
+从 0.34.0 起，管理员也可以把路线的目标设为 host 本机的编号，例如 `{"caller":"laptop#1","target":"#125","ttl":86400}`。用单独的 stdio MCP 配置和 token 文件保存第二条路线，两条路线共用来源设备的签名密钥。每条路线只显示其授权目标。目标 pane 被替换后需要重新签发授权。

@@ -20,25 +20,25 @@ _SPEC.loader.exec_module(check)
 
 class MagicDNSNameTests(unittest.TestCase):
     def test_a_tailnet_name_is_magicdns(self):
-        self.assertTrue(check.is_magicdns("https://robo.neko-chroma.ts.net"))
-        self.assertTrue(check.is_magicdns("https://robo.neko-chroma.ts.net/t/download?t=x"))
+        self.assertTrue(check.is_magicdns("https://demo.example.ts.net"))
+        self.assertTrue(check.is_magicdns("https://demo.example.ts.net/t/download?t=x"))
 
     def test_a_bare_tailnet_ip_is_not(self):
-        self.assertFalse(check.is_magicdns("https://100.123.123.3:8787"))
-        self.assertFalse(check.is_magicdns("http://100.123.123.3:8787/t/download"))
+        self.assertFalse(check.is_magicdns("https://100.64.0.3:8787"))
+        self.assertFalse(check.is_magicdns("http://100.64.0.3:8787/t/download"))
 
     def test_the_public_domain_is_not(self):
-        self.assertFalse(check.is_magicdns("https://tmux.122990.xyz"))
-        self.assertFalse(check.is_magicdns("https://ddr.167990.xyz"))
+        self.assertFalse(check.is_magicdns("https://console.example.com"))
+        self.assertFalse(check.is_magicdns("https://child.example.com"))
 
 
 class OriginPickTests(unittest.TestCase):
     def test_the_magicdns_name_wins_over_the_lan_address(self):
         entries = [
-            {"url": "https://tmux.122990.xyz", "kind": "public", "transfer": False},
-            {"url": "https://robo.neko-chroma.ts.net", "kind": "tailnet", "transfer": True},
+            {"url": "https://console.example.com", "kind": "public", "transfer": False},
+            {"url": "https://demo.example.ts.net", "kind": "tailnet", "transfer": True},
         ]
-        self.assertEqual(check.pick_origin(entries)["url"], "https://robo.neko-chroma.ts.net")
+        self.assertEqual(check.pick_origin(entries)["url"], "https://demo.example.ts.net")
 
     def test_without_a_magicdns_name_it_falls_back_to_another_direct_origin(self):
         entries = [{"url": "https://relay.example.com", "kind": "transfer", "transfer": True}]

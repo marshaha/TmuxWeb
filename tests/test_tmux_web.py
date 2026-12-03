@@ -479,7 +479,7 @@ class TmuxWebTests(unittest.TestCase):
     def _fake_ip_output(self):
         return (
             "1: lo    inet 127.0.0.1/8 scope host lo\n"
-            "2: eno1    inet 10.168.236.31/23 brd 10.168.237.255 scope global eno1\n"
+            "2: eno1    inet 10.20.0.10/23 brd 10.20.1.255 scope global eno1\n"
             "3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\n"
             "4: br-9c1    inet 172.18.0.1/16 brd 172.18.255.255 scope global br-9c1\n"
             "5: veth12ab    inet 172.19.0.7/16 brd 172.19.255.255 scope global veth12ab\n"
@@ -487,7 +487,7 @@ class TmuxWebTests(unittest.TestCase):
             "6: enp0s6    inet 10.0.2.12/24 brd 10.0.2.255 scope global dynamic enp0s6\n"
         )
 
-    def _patch_addresses(self, serve="No serve config", json_dns="robo.neko-chroma.ts.net."):
+    def _patch_addresses(self, serve="No serve config", json_dns="demo.example.ts.net."):
         """直连地址端点靠外部命令取地址，测试里把 subprocess.run 换掉。
 
         缓存要先清掉：startup 事件会真的跑一遍 ip/tailscale（见 warm_addresses），
@@ -507,7 +507,7 @@ class TmuxWebTests(unittest.TestCase):
             if cmd[:2] == ["ip", "-4"]:
                 return SimpleNamespace(stdout=self._fake_ip_output(), stderr="", returncode=0)
             if joined.startswith("tailscale ip"):
-                return SimpleNamespace(stdout="100.123.123.3\n", stderr="", returncode=0)
+                return SimpleNamespace(stdout="100.64.0.3\n", stderr="", returncode=0)
             if joined.startswith("tailscale status"):
                 return SimpleNamespace(stdout='{"Self": {"DNSName": "%s"}}' % json_dns, stderr="", returncode=0)
             if joined.startswith("tailscale serve"):
@@ -523,8 +523,8 @@ class TmuxWebTests(unittest.TestCase):
         with patcher:
             payload = self.client.get("/api/system/addresses").json()
         urls = [item["url"] for item in payload["addresses"]]
-        self.assertIn("http://10.168.236.31:8787", urls)
-        self.assertIn("http://100.123.123.3:8787", urls)
+        self.assertIn("http://10.20.0.10:8787", urls)
+        self.assertIn("http://100.64.0.3:8787", urls)
         self.assertFalse([u for u in urls if "172.1" in u or "127.0.0.1" in u], urls)
 
     def test_tailnet_https_entry_only_when_serve_is_configured(self):
@@ -538,12 +538,12 @@ class TmuxWebTests(unittest.TestCase):
         self.assertFalse([a for a in first["addresses"] if a["url"].startswith("https://")],
                          first["addresses"])
 
-        patcher, _ = self._patch_addresses(serve="https://robo.neko-chroma.ts.net (tailnet only)\n")
+        patcher, _ = self._patch_addresses(serve="https://demo.example.ts.net (tailnet only)\n")
         with patcher:
             tmux_web.ADDRESS_CACHE.update({"at": 0.0, "value": []})
             second = self.client.get("/api/system/addresses").json()
         https = [a["url"] for a in second["addresses"] if a["url"].startswith("https://")]
-        self.assertEqual(["https://robo.neko-chroma.ts.net"], https)
+        self.assertEqual(["https://demo.example.ts.net"], https)
 
     def test_direct_addresses_need_a_login(self):
         response = self.client.get("/api/system/addresses", follow_redirects=False)
@@ -2130,8 +2130,8 @@ class TmuxWebTests(unittest.TestCase):
         """openlist 少了 /d/ 会回自己的网页(200 + text/html)，不是文件 —— 代理要补一次。"""
         import tmux_web
 
-        self.assertEqual(tmux_web.openlist_d_link("https://alist.461922950.xyz/189Cloud/videos/x.mp4"),
-                         "https://alist.461922950.xyz/d/189Cloud/videos/x.mp4")
+        self.assertEqual(tmux_web.openlist_d_link("https://files.example.com/189Cloud/videos/x.mp4"),
+                         "https://files.example.com/d/189Cloud/videos/x.mp4")
         # 已经是对的、或者本来就没有路径：不要瞎补
         self.assertEqual(tmux_web.openlist_d_link("https://h/d/189Cloud/videos/x.mp4"), "")
         self.assertEqual(tmux_web.openlist_d_link("https://h/"), "")
@@ -2309,7 +2309,7 @@ class TmuxWebTests(unittest.TestCase):
             fingerprint=host_key_fingerprint(host_key))
         hosts = self.client.get("/api/hosts").json()["hosts"]
         pane = next(p for h in hosts for p in (h.get("panes") or []) if h["id"] == host["id"])
-        path = pane["path"].rstrip("/") + "/lamp_bird.mp4"
+        path = pane["path"].rstrip("/") + "/sample_video.mp4"
         FakeSSHRunner.remote_files[path] = b"0123456789" * 100
 
         response = self.client.get(f"/api/panes/{pane['id']}/files/raw", params={"path": path},
@@ -2331,7 +2331,7 @@ class TmuxWebTests(unittest.TestCase):
             payload = self.client.get("/api/system/addresses").json()
         urls = [item["url"] for item in payload["addresses"]]
         self.assertNotIn("http://10.0.2.12:8787", urls)
-        self.assertIn("http://10.168.236.31:8787", urls, "真实局域网地址不能被误杀")
+        self.assertIn("http://10.20.0.10:8787", urls, "真实局域网地址不能被误杀")
 
     def test_the_pause_button_is_hidden_until_the_pref_turns_it_on(self):
         html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text()
@@ -2963,7 +2963,7 @@ class TmuxWebTests(unittest.TestCase):
         page = self.console_surface()
         self.assertIn('class="session-num" id="selected-number"', page)
         self.assertIn("$('selected-number')", page)
-        # 编号统一走 paneLabel()：联邦节点显示 ddr#12，本机仍是 #12
+        # 编号统一走 paneLabel()：联邦节点显示 child#12，本机仍是 #12
         self.assertIn("function paneLabel(pane)", page)
         self.assertIn("num.textContent=p.number?paneLabel(p):''", page)
         self.assertIn(".session-num{flex:none", page)
@@ -3023,7 +3023,7 @@ class TmuxWebTests(unittest.TestCase):
         self.assertIn('class="pane-num"', page)
         self.assertIn("/^#?\\d{1,5}$/.test(wanted.trim())", page)
         self.assertIn("state.panes.find(p=>p.number===number)", page)
-        self.assertIn("${paneLabel(p)}", page, "侧栏编号也走 paneLabel（联邦显示 ddr#12）")
+        self.assertIn("${paneLabel(p)}", page, "侧栏编号也走 paneLabel（联邦显示 child#12）")
         recents = self.client.get("/assets/recents.js").text
         self.assertIn("entry.number ? '#' + entry.number", recents)
         # 「最近」的行也带同一个编号
@@ -3485,7 +3485,7 @@ class TmuxWebTests(unittest.TestCase):
         self.assertEqual(self.tmux.created_commands[0],
                          ("agent-run", ["/usr/local/bin/codex", "--model", "o3", "-c", "a b"]))
         self.assertEqual(response.json()["session"]["command"], "/usr/local/bin/codex --model o3 -c 'a b'")
-        # agent 退出后会话不被带走：ctyun 上 claude 不在 PATH，127 直接把会话关了
+        # agent 退出后会话不被带走：cloud 上 claude 不在 PATH，127 直接把会话关了
         shell = self.tmux.created_shell[0]
         self.assertIn('exec "${SHELL:-bash}"', shell)
         self.assertIn("已退出", shell)
@@ -3647,19 +3647,19 @@ class TmuxWebTests(unittest.TestCase):
         self.tmux.panes[0].update({"command": "hermes", "provider": "hermes"})
         self.tmux.transcript = lambda pane_id, limit=1, pane=None: {
             "provider": "hermes", "messages": [{"id": "1"}], "model": "deepseek-flash",
-            "model_provider": "axera"}
-        groups = [{"provider": "axera", "models": ["deepseek-flash", "glm-5.3"]},
-                  {"provider": "ctyun", "models": ["gpt-5.6-sol"]}]
+            "model_provider": "alpha"}
+        groups = [{"provider": "alpha", "models": ["deepseek-flash", "glm-5.3"]},
+                  {"provider": "cloud", "models": ["gpt-5.6-sol"]}]
         with mock.patch.object(tmux_web.agent_models, "hermes_groups", return_value=groups):
             body = self.client.get("/api/panes/%254/models").json()
-        self.assertEqual([group["provider"] for group in body["groups"]], ["axera", "ctyun"])
-        self.assertEqual(body["current_provider"], "axera")
+        self.assertEqual([group["provider"] for group in body["groups"]], ["alpha", "cloud"])
+        self.assertEqual(body["current_provider"], "alpha")
         sent = []
         self.tmux.send = lambda pane_id, text, submit=True, pane=None: sent.append(text)
-        response = self.client.post("/api/panes/%254/model", json={"model": "gpt-5.6-sol", "provider": "ctyun"})
+        response = self.client.post("/api/panes/%254/model", json={"model": "gpt-5.6-sol", "provider": "cloud"})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["command"], "/model gpt-5.6-sol --provider ctyun")
-        self.assertEqual(sent, ["/model gpt-5.6-sol --provider ctyun"])
+        self.assertEqual(response.json()["command"], "/model gpt-5.6-sol --provider cloud")
+        self.assertEqual(sent, ["/model gpt-5.6-sol --provider cloud"])
 
     def test_switching_model_types_the_slash_command(self):
         self.login()
@@ -4400,7 +4400,7 @@ class TmuxWebTests(unittest.TestCase):
         self.assertIn("timeout", body["stderr"])
 
     def test_exec_works_with_the_api_token(self):
-        """muse 这种远程 agent 用的是 token，不是登录 cookie。"""
+        """远程 agent 用的是 token，不是登录 cookie。"""
         token = "unit-test-api-token"
         import os
         os.environ["TMUX_WEB_API_TOKEN"] = token
@@ -4900,14 +4900,14 @@ class TmuxWebTests(unittest.TestCase):
 
     def test_direct_addresses_are_only_transfer_candidates_over_https(self):
         self.login()
-        patcher, _ = self._patch_addresses(serve="https://robo.neko-chroma.ts.net (tailnet only)\n")
+        patcher, _ = self._patch_addresses(serve="https://demo.example.ts.net (tailnet only)\n")
         with patcher:
             payload = self.client.get("/api/system/addresses").json()
         by_url = {item["url"]: item for item in payload["addresses"]}
         # MagicDNS 名字来自 tailscale status --json 的 Self.DNSName
-        self.assertTrue(by_url["https://robo.neko-chroma.ts.net"]["transfer"])
-        self.assertFalse(by_url["http://100.123.123.3:8787"]["transfer"])
-        self.assertFalse(by_url["http://10.168.236.31:8787"]["transfer"])
+        self.assertTrue(by_url["https://demo.example.ts.net"]["transfer"])
+        self.assertFalse(by_url["http://100.64.0.3:8787"]["transfer"])
+        self.assertFalse(by_url["http://10.20.0.10:8787"]["transfer"])
 
     def test_downloads_a_file_as_an_attachment(self):
         self.login()
@@ -5746,8 +5746,8 @@ class TmuxWebTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             work = Path(root, "work")
             work.mkdir()
-            Path(root, "ate", "s3k").mkdir(parents=True)
-            Path(root, "ate", "s3k", "crossboard.md").write_text("# x")
+            Path(root, "reports", "sample").mkdir(parents=True)
+            Path(root, "reports", "sample", "summary.md").write_text("# x")
             Path(work, "ate").mkdir()
             Path(work, "ate", "local.md").write_text("# y")
             self.tmux.panes[0]["path"] = str(work)
@@ -5758,44 +5758,44 @@ class TmuxWebTests(unittest.TestCase):
             self.assertEqual(local["offset"], 0)
             self.assertEqual(local["path"], str(work / "ate" / "local.md"))
             # cwd 里没有 → 往上一级（work 的父目录）命中
-            up = self.client.get(endpoint, params={"path": "ate/s3k/crossboard.md"}).json()
+            up = self.client.get(endpoint, params={"path": "reports/sample/summary.md"}).json()
             self.assertTrue(up["exists"], up)
             self.assertEqual(up["offset"], 1)
-            self.assertEqual(up["path"], str(Path(root, "ate", "s3k", "crossboard.md")))
+            self.assertEqual(up["path"], str(Path(root, "reports", "sample", "summary.md")))
             # 哪儿都没有 → 仍然是不存在
-            missing = self.client.get(endpoint, params={"path": "ate/s3k/nope.md"}).json()
+            missing = self.client.get(endpoint, params={"path": "reports/sample/nope.md"}).json()
             self.assertFalse(missing["exists"])
 
     def test_a_path_one_level_deeper_is_found_by_searching(self):
-        """agent 报 ate/s3k/x.md，真实位置在 cwd 的下一级 runs/195/ate/s3k/ 里（#6 那种）。"""
+        """agent 报 reports/sample/x.md，真实位置在 cwd 的下一级 runs/001/reports/sample/ 里（#6 那种）。"""
         self.login()
         with tempfile.TemporaryDirectory() as root:
             work = Path(root, "work")
-            deep = work / "runs" / "195" / "ate" / "s3k"
+            deep = work / "runs" / "001" / "reports" / "sample"
             deep.mkdir(parents=True)
-            (deep / "retrain195_1103.md").write_text("# 报告")
+            (deep / "sample-report.md").write_text("# 报告")
             (deep / "evidence").mkdir()
             self.tmux.panes[0]["path"] = str(work)
             endpoint = "/api/panes/%254/files/stat"
-            hit = self.client.get(endpoint, params={"path": "ate/s3k/retrain195_1103.md"}).json()
+            hit = self.client.get(endpoint, params={"path": "reports/sample/sample-report.md"}).json()
             self.assertTrue(hit["exists"], hit)
             self.assertEqual(hit["via"], "search")
             self.assertEqual(hit["kind"], "file")
-            self.assertEqual(hit["path"], str(deep / "retrain195_1103.md"))
-            self.assertEqual(hit["relative"], "runs/195/ate/s3k/retrain195_1103.md")
+            self.assertEqual(hit["path"], str(deep / "sample-report.md"))
+            self.assertEqual(hit["relative"], "runs/001/reports/sample/sample-report.md")
             # 目录同样能找到
-            folder = self.client.get(endpoint, params={"path": "ate/s3k/evidence"}).json()
+            folder = self.client.get(endpoint, params={"path": "reports/sample/evidence"}).json()
             self.assertEqual(folder["kind"], "dir")
             self.assertEqual(folder["via"], "search")
             # 真没有的东西仍然判空，且带 via=none
-            miss = self.client.get(endpoint, params={"path": "ate/s3k/definitely-not-here.md"}).json()
+            miss = self.client.get(endpoint, params={"path": "reports/sample/definitely-not-here.md"}).json()
             self.assertFalse(miss["exists"])
             self.assertEqual(miss["via"], "none")
             # 前端会把相对路径拼成「旧 cwd + 相对路径」的绝对路径发过来，同样要能搜到
-            joined = self.client.get(endpoint, params={"path": str(work / "ate/s3k/retrain195_1103.md")}).json()
+            joined = self.client.get(endpoint, params={"path": str(work / "reports/sample/sample-report.md")}).json()
             self.assertTrue(joined["exists"], joined)
             self.assertEqual(joined["via"], "search")
-            self.assertEqual(joined["path"], str(deep / "retrain195_1103.md"))
+            self.assertEqual(joined["path"], str(deep / "sample-report.md"))
             # 气泡里要说明是“在子目录找到的”，别让人以为原样就存在
             script = self.client.get("/assets/path-links.js").text
             self.assertIn("info.via === 'search' && info.relative", script)

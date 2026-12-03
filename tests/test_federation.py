@@ -1,4 +1,4 @@
-"""单向联邦：令牌、作用域、可见范围、`ddr#12` 解析。
+"""单向联邦：令牌、作用域、可见范围、`child#12` 解析。
 
 这里不碰真实网络：要么直接测 store/transport，要么把 ``FedClient._get`` 换成
 固定返回值 —— 断言的是"权限和编号"，不是 HTTP 细节。
@@ -69,12 +69,12 @@ class UserAgentTests(unittest.TestCase):
 
         def fake_urlopen(request, timeout=None):
             seen.append(request)
-            return Reply(b'{"tmuxweb":true,"host":"ddr"}')
+            return Reply(b'{"tmuxweb":true,"host":"child"}')
 
         original = urllib.request.urlopen
         urllib.request.urlopen = fake_urlopen
         try:
-            client = federation.FedClient("https://ddr.example", "", "fed_a.b")
+            client = federation.FedClient("https://child.example", "", "fed_a.b")
             self.assertTrue(client.ping()["tmuxweb"])
         finally:
             urllib.request.urlopen = original
@@ -97,7 +97,7 @@ class UserAgentTests(unittest.TestCase):
         urllib.request.urlopen = blocked
         try:
             with self.assertRaises(federation.FederationError) as caught:
-                federation.FedClient("https://ddr.example", "", "fed_a.b").ping()
+                federation.FedClient("https://child.example", "", "fed_a.b").ping()
         finally:
             urllib.request.urlopen = original
         self.assertIn("Cloudflare", str(caught.exception))
@@ -123,16 +123,16 @@ class PermanentTests(unittest.TestCase):
 class PreferTests(unittest.TestCase):
     def test_switching_the_preferred_route_swaps_the_two_addresses(self):
         store, _ = memory_stores()
-        node = store.add("oracle", "", "http://100.123.123.17:8787", "https://ddr.167990.xyz", "fed_x.y")
+        node = store.add("oracle", "", "http://100.64.0.17:8787", "https://child.example.com", "fed_x.y")
         self.assertEqual((node["base_url"], node["fallback_url"], node["prefer"]),
-                         ("http://100.123.123.17:8787", "https://ddr.167990.xyz", "direct"))
+                         ("http://100.64.0.17:8787", "https://child.example.com", "direct"))
 
         swapped = store.set_prefer(node["id"], "public")
         self.assertEqual((swapped["base_url"], swapped["fallback_url"], swapped["prefer"]),
-                         ("https://ddr.167990.xyz", "http://100.123.123.17:8787", "public"))
+                         ("https://child.example.com", "http://100.64.0.17:8787", "public"))
         # 再切回来就是原样，且不带 token
         back = store.set_prefer(node["id"], "direct")
-        self.assertEqual(back["base_url"], "http://100.123.123.17:8787")
+        self.assertEqual(back["base_url"], "http://100.64.0.17:8787")
         self.assertNotIn("token", back)
 
 
@@ -142,38 +142,38 @@ class ThreeRouteTests(unittest.TestCase):
     def test_a_new_node_sorts_tailnet_then_lan_then_domain(self):
         store, _ = memory_stores()
         # add 时不排序会被排序：直连优先，tailnet 排在最前
-        node = store.add("oracle", "", "https://ddr.167990.xyz", "http://100.123.123.17:8787", "fed_x.y")
-        self.assertEqual(node["base_url"], "http://100.123.123.17:8787")
+        node = store.add("oracle", "", "https://child.example.com", "http://100.64.0.17:8787", "fed_x.y")
+        self.assertEqual(node["base_url"], "http://100.64.0.17:8787")
         self.assertEqual(node["routes"], ["tailnet", "public"])
 
     def test_three_addresses_keep_the_order_they_were_given(self):
         store, _ = memory_stores()
-        node = store.add("oracle", "", "https://ddr.167990.xyz", "", "fed_x.y")
+        node = store.add("oracle", "", "https://child.example.com", "", "fed_x.y")
         saved = store.set_addresses(node["id"], [
-            "https://ddr.167990.xyz",
+            "https://child.example.com",
             "http://10.0.2.12:8787",
-            "http://100.123.123.17:8787",
+            "http://100.64.0.17:8787",
         ])
         # 手填的顺序就是真顺序（页面上点了哪个就存哪个）
         self.assertEqual([entry["kind"] for entry in saved["addresses"]],
                          ["public", "lan", "tailnet"])
-        self.assertEqual(saved["base_url"], "https://ddr.167990.xyz")
+        self.assertEqual(saved["base_url"], "https://child.example.com")
 
         # 想换回 tailnet 优先，点一下就行
         moved = store.set_route(node["id"], "tailnet")
-        self.assertEqual(moved["base_url"], "http://100.123.123.17:8787")
+        self.assertEqual(moved["base_url"], "http://100.64.0.17:8787")
         self.assertEqual(len(moved["addresses"]), 3, "换顺序不该丢地址")
 
     def test_asking_for_the_domain_first_moves_it_up_without_losing_the_others(self):
         store, _ = memory_stores()
-        node = store.add("oracle", "", "http://100.123.123.17:8787", "https://ddr.167990.xyz", "fed_x.y")
+        node = store.add("oracle", "", "http://100.64.0.17:8787", "https://child.example.com", "fed_x.y")
         store.set_addresses(node["id"], [
-            {"url": "http://100.123.123.17:8787"},
+            {"url": "http://100.64.0.17:8787"},
             {"url": "http://10.0.2.12:8787"},
-            {"url": "https://ddr.167990.xyz"},
+            {"url": "https://child.example.com"},
         ])
         moved = store.set_route(node["id"], "public")
-        self.assertEqual(moved["base_url"], "https://ddr.167990.xyz")
+        self.assertEqual(moved["base_url"], "https://child.example.com")
         self.assertEqual(moved["prefer"], "public")
         self.assertEqual(len(moved["addresses"]), 3)
 
@@ -182,13 +182,13 @@ class ThreeRouteTests(unittest.TestCase):
 
     def test_a_route_the_node_does_not_have_is_refused(self):
         store, _ = memory_stores()
-        node = store.add("oracle", "", "https://ddr.167990.xyz", "", "fed_x.y")
+        node = store.add("oracle", "", "https://child.example.com", "", "fed_x.y")
         with self.assertRaises(federation.FederationError):
             store.set_route(node["id"], "tailnet")
 
     def test_an_old_record_with_only_two_addresses_still_reports_routes(self):
         store, _ = memory_stores()
-        node = store.add("oracle", "", "https://ddr.167990.xyz", "http://100.1.2.3:8787", "fed_x.y")
+        node = store.add("oracle", "", "https://child.example.com", "http://100.1.2.3:8787", "fed_x.y")
         store.connection.execute("UPDATE fed_nodes SET addresses=NULL WHERE id=?", (node["id"],))
         store.connection.commit()
         again = store.get_node(node["id"])
@@ -197,8 +197,8 @@ class ThreeRouteTests(unittest.TestCase):
 
 class AuthKeyTests(unittest.TestCase):
     def test_an_auth_key_can_carry_the_address_after_the_at_sign(self):
-        self.assertEqual(federation.parse_auth_key("fed_a.b@https://ddr.167990.xyz/"),
-                         ("fed_a.b", "https://ddr.167990.xyz"))
+        self.assertEqual(federation.parse_auth_key("fed_a.b@https://child.example.com/"),
+                         ("fed_a.b", "https://child.example.com"))
         self.assertEqual(federation.parse_auth_key("  fed_a.b  "), ("fed_a.b", ""))
         # 不是地址就别拆：令牌里本来没有 @ 之外的花样
         self.assertEqual(federation.parse_auth_key("fed_a.b@nonsense"), ("fed_a.b@nonsense", ""))
@@ -214,20 +214,20 @@ class AuthKeyTests(unittest.TestCase):
 class StoreTests(unittest.TestCase):
     def test_prefixes_are_unique_and_lowercase(self):
         store, _ = memory_stores()
-        store.add("oracle", "ddr", "http://10.0.0.9:8787", "https://ddr.167990.xyz", "fed_x.y")
+        store.add("oracle", "child", "http://10.0.0.9:8787", "https://child.example.com", "fed_x.y")
         with self.assertRaises(federation.FederationError):
-            store.add("again", "ddr", "http://elsewhere", "", "fed_x.y")
+            store.add("again", "child", "http://elsewhere", "", "fed_x.y")
         with self.assertRaises(federation.FederationError):
-            store.add("bad", "DDR", "http://elsewhere", "", "fed_x.y")
+            store.add("bad", "CHILD", "http://elsewhere", "", "fed_x.y")
 
     def test_adding_a_node_does_not_echo_its_token(self):
         store, _ = memory_stores()
-        node = store.add("oracle", "", "https://ddr.167990.xyz", "", "fed_x.y", )
+        node = store.add("oracle", "", "https://child.example.com", "", "fed_x.y", )
         self.assertNotIn("token", node)
 
     def test_the_token_is_not_returned_by_listing(self):
         store, _ = memory_stores()
-        store.add("oracle", "ddr", "http://10.0.0.9:8787", "", "fed_secret.zz")
+        store.add("oracle", "child", "http://10.0.0.9:8787", "", "fed_secret.zz")
         self.assertNotIn("token", store.listing()[0])
         self.assertEqual(store.get_node(store.listing()[0]["id"], True)["token"], "fed_secret.zz")
 
@@ -245,17 +245,17 @@ class TransportTests(unittest.TestCase):
             transport.ping()
 
     def test_remote_panes_get_a_host_scoped_id_and_their_prefix(self):
-        node = {"id": "a1b2c3d4e5f60718", "prefix": "ddr", "base_url": "http://node", "token": "t"}
+        node = {"id": "a1b2c3d4e5f60718", "prefix": "child", "base_url": "http://node", "token": "t"}
         transport = federation.FedTransport(node)
         transport.client = type("Stub", (), {"panes": lambda self: [
             {"id": "%12", "number": 12, "title": "kimi", "command": "kimi", "path": "/srv"}]})()
         panes = transport.list_panes()
         self.assertEqual(panes[0]["id"], "a1b2c3d4e5f60718~%12")
         self.assertEqual(panes[0]["pane_id"], "%12")
-        self.assertEqual(panes[0]["prefix"], "ddr")
+        self.assertEqual(panes[0]["prefix"], "child")
 
     def test_writes_fail_loudly_instead_of_silently(self):
-        node = {"id": "a1b2c3d4e5f60718", "prefix": "ddr", "base_url": "http://node", "token": "t"}
+        node = {"id": "a1b2c3d4e5f60718", "prefix": "child", "base_url": "http://node", "token": "t"}
         with self.assertRaises(federation.FederationError):
             federation.FedTransport(node).send("%12", "hi", True)
 
@@ -571,23 +571,23 @@ class AdminScopeTests(unittest.TestCase):
 class RouteChoiceTests(unittest.TestCase):
     def test_files_use_the_same_route_the_user_picked(self):
         """用户说 CF 可能比 tailnet 快 —— 那就别自作聪明，文件和其它请求走同一条。"""
-        node = {"id": "a1", "prefix": "ddr", "token": "t",
-                "base_url": "https://ddr.167990.xyz", "fallback_url": "http://100.123.123.17:8787"}
+        node = {"id": "a1", "prefix": "child", "token": "t",
+                "base_url": "https://child.example.com", "fallback_url": "http://100.64.0.17:8787"}
         transport = federation.FedTransport(node)
         calls = []
         transport.client = type("Stub", (), {
             "files": lambda self, path, hidden, limit: calls.append(self.base_url) or {"entries": []},
-            "base_url": "https://ddr.167990.xyz",
+            "base_url": "https://child.example.com",
         })()
         transport.list_files("/srv", False, 100)
-        self.assertEqual(calls, ["https://ddr.167990.xyz"])
+        self.assertEqual(calls, ["https://child.example.com"])
 
 
 class TransportWriteTests(unittest.TestCase):
     """父节点这边：路径要还原成对端的编号，调用要落到 /api/fed/... 上。"""
 
     def node(self):
-        return {"id": "a1b2c3d4e5f60718", "prefix": "ddr", "base_url": "http://node", "token": "t"}
+        return {"id": "a1b2c3d4e5f60718", "prefix": "child", "base_url": "http://node", "token": "t"}
 
     def test_a_prefixed_pane_id_is_stripped_before_talking_to_the_child(self):
         transport = federation.FedTransport(self.node())
@@ -670,8 +670,8 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/fed/panes/%255/skills", headers=headers).status_code, 403)
 
     def test_prefix_reference_resolves_to_the_node_pane(self):
-        """`ddr#12` 落到 `<node>~%12`；靠 hosts 快照解析，解析时不发 HTTP（会死锁）。"""
-        self.store.add("oracle", "ddr", "http://node.invalid", "", "fed_x.y")
+        """`child#12` 落到 `<node>~%12`；靠 hosts 快照解析，解析时不发 HTTP（会死锁）。"""
+        self.store.add("oracle", "child", "http://node.invalid", "", "fed_x.y")
         node_id = self.store.listing()[0]["id"]
 
         calls = []
@@ -692,15 +692,15 @@ class EndpointTests(unittest.TestCase):
             warm = self.client.get("/api/hosts?refresh=1")
             self.assertEqual(warm.status_code, 200)
             group = [h for h in warm.json()["hosts"] if h.get("kind") == "fed"][0]
-            self.assertEqual(group["prefix"], "ddr")
+            self.assertEqual(group["prefix"], "child")
             self.assertEqual(group["status"], "online")
 
             before = len(calls)
-            captured = self.client.get("/api/panes/ddr%2312/capture?history=20")
+            captured = self.client.get("/api/panes/child%2312/capture?history=20")
             self.assertEqual(captured.status_code, 200, captured.text)
             self.assertIn("hello from oracle", captured.json()["content"])
             after_resolve = calls[before:]
-            self.assertEqual(self.client.get("/api/panes/@ddr%2312/capture?history=20").status_code, 200)
+            self.assertEqual(self.client.get("/api/panes/@child%2312/capture?history=20").status_code, 200)
         finally:
             federation.FedClient._get = original
 
@@ -719,7 +719,7 @@ class EndpointTests(unittest.TestCase):
 
         def fake_get(client, path, timeout=None):
             if path == "/api/fed/ping":
-                return {"tmuxweb": True, "host": "ddr"}
+                return {"tmuxweb": True, "host": "child"}
             if path.startswith("/api/fed/panes"):
                 return {"panes": [{"id": "%12", "number": 12}]}
             raise AssertionError(path)
@@ -732,98 +732,98 @@ class EndpointTests(unittest.TestCase):
             federation.FedClient._get = original
         self.assertEqual(probed.status_code, 200, probed.text)
         self.assertEqual(probed.json()["panes"], 1)
-        self.assertEqual(probed.json()["host"], "ddr")
+        self.assertEqual(probed.json()["host"], "child")
 
     def test_a_public_only_key_is_rewritten_to_the_direct_address_when_the_node_offers_one(self):
         """key 里只有 CF 域名时，问一句对方的内网地址：能直连就别绕 Cloudflare。"""
         def fake_get(client, path, timeout=None):
             if path == "/api/fed/ping":
-                return {"tmuxweb": True, "host": "ddr",
+                return {"tmuxweb": True, "host": "child",
                         "addresses": [{"url": "http://10.0.0.9:8787", "kind": "lan"},
-                                      {"url": "http://100.123.123.17:8787", "kind": "tailnet"}]}
+                                      {"url": "http://100.64.0.17:8787", "kind": "tailnet"}]}
             raise AssertionError(path)
 
         original = federation.FedClient._get
         federation.FedClient._get = fake_get
         try:
             added = self.client.post("/api/fed/nodes", json={
-                "label": "ddr", "token": "fed_a.b@https://ddr.167990.xyz"})
+                "label": "child", "token": "fed_a.b@https://child.example.com"})
         finally:
             federation.FedClient._get = original
         self.assertEqual(added.status_code, 201, added.text)
         # tailnet 优先：云主机的 NAT 内网地址往往连不通，挑错它每次都要先等超时
-        self.assertEqual(added.json()["base_url"], "http://100.123.123.17:8787")
-        self.assertEqual(added.json()["fallback_url"], "https://ddr.167990.xyz")
+        self.assertEqual(added.json()["base_url"], "http://100.64.0.17:8787")
+        self.assertEqual(added.json()["fallback_url"], "https://child.example.com")
 
     def test_the_route_preference_can_be_flipped_from_the_panel(self):
         added = self.client.post("/api/fed/nodes", json={
-            "label": "ddr", "token": "fed_a.b@https://ddr.167990.xyz",
-            "base_url": "http://100.123.123.17:8787"}).json()
+            "label": "child", "token": "fed_a.b@https://child.example.com",
+            "base_url": "http://100.64.0.17:8787"}).json()
         flipped = self.client.post(f"/api/fed/nodes/{added['id']}/prefer", json={"prefer": "public"})
         self.assertEqual(flipped.status_code, 200, flipped.text)
-        self.assertEqual(flipped.json()["base_url"], "https://ddr.167990.xyz")
-        self.assertEqual(flipped.json()["fallback_url"], "http://100.123.123.17:8787")
+        self.assertEqual(flipped.json()["base_url"], "https://child.example.com")
+        self.assertEqual(flipped.json()["fallback_url"], "http://100.64.0.17:8787")
 
     def test_asking_for_cloudflare_first_keeps_the_public_address(self):
         """选了 CF 优先：base 保持公网地址，直连只作为备用（大文件传输会用到）。"""
         def fake_get(client, path, timeout=None):
             if path == "/api/fed/ping":
-                return {"tmuxweb": True, "host": "ddr", "addresses": []}
+                return {"tmuxweb": True, "host": "child", "addresses": []}
             raise AssertionError(path)
 
         original = federation.FedClient._get
         federation.FedClient._get = fake_get
         try:
             added = self.client.post("/api/fed/nodes", json={
-                "label": "ddr", "token": "fed_a.b@https://ddr.167990.xyz", "prefer": "public"})
+                "label": "child", "token": "fed_a.b@https://child.example.com", "prefer": "public"})
         finally:
             federation.FedClient._get = original
         self.assertEqual(added.status_code, 201, added.text)
-        self.assertEqual(added.json()["base_url"], "https://ddr.167990.xyz")
+        self.assertEqual(added.json()["base_url"], "https://child.example.com")
         self.assertEqual(added.json()["prefer"], "public")
 
     def test_choosing_cloudflare_still_records_the_direct_address_as_a_spare(self):
         def fake_get(client, path, timeout=None):
             if path == "/api/fed/ping":
-                return {"tmuxweb": True, "host": "ddr",
-                        "addresses": [{"url": "http://100.123.123.17:8787", "kind": "tailnet"}]}
+                return {"tmuxweb": True, "host": "child",
+                        "addresses": [{"url": "http://100.64.0.17:8787", "kind": "tailnet"}]}
             raise AssertionError(path)
 
         original = federation.FedClient._get
         federation.FedClient._get = fake_get
         try:
             added = self.client.post("/api/fed/nodes", json={
-                "label": "ddr", "token": "fed_a.b@https://ddr.167990.xyz", "prefer": "public"})
+                "label": "child", "token": "fed_a.b@https://child.example.com", "prefer": "public"})
         finally:
             federation.FedClient._get = original
         self.assertEqual(added.status_code, 201, added.text)
-        self.assertEqual(added.json()["base_url"], "https://ddr.167990.xyz")
-        self.assertEqual(added.json()["fallback_url"], "http://100.123.123.17:8787")
+        self.assertEqual(added.json()["base_url"], "https://child.example.com")
+        self.assertEqual(added.json()["fallback_url"], "http://100.64.0.17:8787")
 
     def test_the_two_addresses_can_be_replaced_by_hand(self):
         added = self.client.post("/api/fed/nodes", json={
-            "label": "old", "token": "fed_a.b@https://ddr.167990.xyz"}).json()
+            "label": "old", "token": "fed_a.b@https://child.example.com"}).json()
         saved = self.client.post(f"/api/fed/nodes/{added['id']}/addresses", json={
-            "base_url": "http://100.123.123.17:8787/", "fallback_url": " https://ddr.167990.xyz "})
+            "base_url": "http://100.64.0.17:8787/", "fallback_url": " https://child.example.com "})
         self.assertEqual(saved.status_code, 200, saved.text)
-        self.assertEqual(saved.json()["base_url"], "http://100.123.123.17:8787")
-        self.assertEqual(saved.json()["fallback_url"], "https://ddr.167990.xyz")
+        self.assertEqual(saved.json()["base_url"], "http://100.64.0.17:8787")
+        self.assertEqual(saved.json()["fallback_url"], "https://child.example.com")
         # 只给一个地址也行，顺序以 base 为准
         only = self.client.post(f"/api/fed/nodes/{added['id']}/addresses",
-                                json={"base_url": "", "fallback_url": "https://ddr.167990.xyz"})
-        self.assertEqual(only.json()["base_url"], "https://ddr.167990.xyz")
+                                json={"base_url": "", "fallback_url": "https://child.example.com"})
+        self.assertEqual(only.json()["base_url"], "https://child.example.com")
         self.assertEqual(only.json()["fallback_url"], "")
         self.assertEqual(self.client.post(f"/api/fed/nodes/{added['id']}/addresses",
                                           json={"base_url": "ftp://x"}).status_code, 422)
 
     def test_a_probe_backfills_the_direct_address_on_an_old_node(self):
         # 模拟一条"只记了 CF 地址"的旧节点：直接写库，不走 add 的探测
-        node_id = self.store.add("ddr", "ddr", "https://ddr.167990.xyz", "", "fed_a.b")["id"]
+        node_id = self.store.add("child", "child", "https://child.example.com", "", "fed_a.b")["id"]
 
         def fake_get(client, path, timeout=None):
             if path == "/api/fed/ping":
-                return {"tmuxweb": True, "host": "ddr",
-                        "addresses": [{"url": "http://100.123.123.17:8787", "kind": "tailnet"}]}
+                return {"tmuxweb": True, "host": "child",
+                        "addresses": [{"url": "http://100.64.0.17:8787", "kind": "tailnet"}]}
             if path.startswith("/api/fed/panes"):
                 return {"panes": []}
             raise AssertionError(path)
@@ -835,20 +835,20 @@ class EndpointTests(unittest.TestCase):
         finally:
             federation.FedClient._get = original
         self.assertEqual(probed.status_code, 200, probed.text)
-        self.assertEqual(probed.json()["learned"], "http://100.123.123.17:8787")
+        self.assertEqual(probed.json()["learned"], "http://100.64.0.17:8787")
         stored = self.client.get("/api/fed/nodes").json()["nodes"][0]
         # 学到的直连地址直接排到最前面，域名降成备用 —— 不用再绕 CF
-        self.assertEqual(stored["base_url"], "http://100.123.123.17:8787")
-        self.assertEqual(stored["fallback_url"], "https://ddr.167990.xyz")
+        self.assertEqual(stored["base_url"], "http://100.64.0.17:8787")
+        self.assertEqual(stored["fallback_url"], "https://child.example.com")
         self.assertEqual([entry["kind"] for entry in stored["addresses"]], ["tailnet", "public"])
 
     def test_a_typed_address_wins_and_the_one_in_the_key_becomes_the_spare(self):
         added = self.client.post("/api/fed/nodes", json={
-            "label": "oracle", "token": "fed_a.b@https://ddr.167990.xyz",
-            "base_url": "http://100.123.123.17:8787"})
+            "label": "oracle", "token": "fed_a.b@https://child.example.com",
+            "base_url": "http://100.64.0.17:8787"})
         self.assertEqual(added.status_code, 201, added.text)
-        self.assertEqual(added.json()["base_url"], "http://100.123.123.17:8787")
-        self.assertEqual(added.json()["fallback_url"], "https://ddr.167990.xyz")
+        self.assertEqual(added.json()["base_url"], "http://100.64.0.17:8787")
+        self.assertEqual(added.json()["fallback_url"], "https://child.example.com")
 
     def test_a_node_without_an_auth_key_is_refused(self):
         refused = self.client.post("/api/fed/nodes", json={"label": "oracle"})

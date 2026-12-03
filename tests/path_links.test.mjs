@@ -72,13 +72,13 @@ function enhanceLinks(text) {
 
 test('代码块里只有一条绝对路径 → 认成路径', () => {
   const paths = load();
-  assert.equal(paths.bareCodePath('/Users/marscrazy/Downloads/lamp_bird.mp4'),
-               '/Users/marscrazy/Downloads/lamp_bird.mp4');
+  assert.equal(paths.bareCodePath('/Users/demo/Downloads/sample_video.mp4'),
+               '/Users/demo/Downloads/sample_video.mp4');
 });
 
 test('带换行和空格的命令不算路径', () => {
   const paths = load();
-  assert.equal(paths.bareCodePath('ls /Users/marscrazy/Downloads'), '');
+  assert.equal(paths.bareCodePath('ls /Users/demo/Downloads'), '');
   assert.equal(paths.bareCodePath('/tmp/a\n/tmp/b'), '');
 });
 
@@ -101,8 +101,8 @@ test('空块和超长块不认', () => {
 test('代码块里"路径 + 说明"混排时，路径那一行仍然认', () => {
   const paths = load();
   // #179 那条消息的形态：第一行是视频路径，下面几行是时长/分辨率
-  assert.equal(paths.bareCodePath('/Users/marscrazy/Downloads/bathhouse_itching_powder.mp4'),
-               '/Users/marscrazy/Downloads/bathhouse_itching_powder.mp4');
+  assert.equal(paths.bareCodePath('/Users/demo/Downloads/another_sample_video.mp4'),
+               '/Users/demo/Downloads/another_sample_video.mp4');
   // 说明那行不是路径
   assert.ok(!paths.bareCodePath('26.4 秒 · 960×544（16:9）· 24fps · 632 帧 · 5.7 MB'));
 });
@@ -115,12 +115,12 @@ test('时间码不会被当成文件路径', () => {
 
 test('全角左括号不进路径：用户报的 authorized_keys（3', () => {
   // 中文注释“（3个）”里的（不是路径的一部分：以前整段都被链成一个链接
-  const one = enhanceLinks('/Users/marscrazy/.ssh/authorized_keys（3');
-  assert.deepEqual(one.links, ['/Users/marscrazy/.ssh/authorized_keys']);
-  assert.equal(one.text, '/Users/marscrazy/.ssh/authorized_keys（3');
-  const sentence = enhanceLinks('见 /Users/marscrazy/.ssh/authorized_keys（3个）这个文件');
-  assert.deepEqual(sentence.links, ['/Users/marscrazy/.ssh/authorized_keys']);
-  assert.equal(sentence.text, '见 /Users/marscrazy/.ssh/authorized_keys（3个）这个文件');
+  const one = enhanceLinks('/Users/demo/.ssh/authorized_keys（3');
+  assert.deepEqual(one.links, ['/Users/demo/.ssh/authorized_keys']);
+  assert.equal(one.text, '/Users/demo/.ssh/authorized_keys（3');
+  const sentence = enhanceLinks('见 /Users/demo/.ssh/authorized_keys（3个）这个文件');
+  assert.deepEqual(sentence.links, ['/Users/demo/.ssh/authorized_keys']);
+  assert.equal(sentence.text, '见 /Users/demo/.ssh/authorized_keys（3个）这个文件');
 });
 
 test('同类全角左开符号也不进路径：【 《', () => {
@@ -140,9 +140,9 @@ test('全角右闭符号也不进路径：》 」 』（）】 本来就拦得�
 });
 
 test('正常路径不受影响，ASCII 左括号先不动', () => {
-  assert.deepEqual(enhanceLinks('/Users/marscrazy/.ssh/authorized_keys').links,
-    ['/Users/marscrazy/.ssh/authorized_keys']);
-  assert.deepEqual(enhanceLinks('~/Downloads/lamp_bird.mp4').links, ['~/Downloads/lamp_bird.mp4']);
+  assert.deepEqual(enhanceLinks('/Users/demo/.ssh/authorized_keys').links,
+    ['/Users/demo/.ssh/authorized_keys']);
+  assert.deepEqual(enhanceLinks('~/Downloads/sample_video.mp4').links, ['~/Downloads/sample_video.mp4']);
   assert.deepEqual(enhanceLinks('./results/out.md').links, ['./results/out.md']);
   // 空格本来就会断开路径：(1) 不影响前面的路径段
   assert.deepEqual(enhanceLinks('/a/b (1).txt').links, ['/a/b']);

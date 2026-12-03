@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.50.2
+
+- Remove personal screenshots and replace private deployment details with example addresses and accounts in the host settings, documentation and test fixtures.
+
 ## 0.50.1
 
 - Restore the project sidebar for returning browsers on Chat, Home and Grid by giving the shared toolbar script and stylesheet content-based cache keys.

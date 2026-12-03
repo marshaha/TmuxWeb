@@ -126,7 +126,7 @@ function serverPane(paneId) {
   const target = makeEl('span', 'pane-target'); target.textContent = 'pane 0 · hermes';
   paneRow.appendChild(dot); paneRow.appendChild(num); paneRow.appendChild(target);
   const title = makeEl('div', 'pane-title'); title.textContent = 'hermes 会话标题';
-  const meta = makeEl('div', 'pane-meta'); meta.textContent = '/Users/mars/hermes';
+  const meta = makeEl('div', 'pane-meta'); meta.textContent = '/Users/demo/hermes';
   btn.appendChild(paneRow); btn.appendChild(title); btn.appendChild(meta);
   return { btn, paneRow, dot, num, target, title, meta };
 }

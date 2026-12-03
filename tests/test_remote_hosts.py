@@ -421,7 +421,7 @@ class RemoteHostTests(unittest.TestCase):
                             "username": "user", "auth_type": "password", "credential": "x",
                             "host_key": "host ssh-ed25519 AAAA"})
         fields = ["%132", "codexrt:0.0", "codexrt195", "0", "codexrt", "0", "zsh", "title",
-                  "/home/ubuntu/ddr", "1", "120", "40", "1793742663", "3239203"]
+                  "/home/demo/project", "1", "120", "40", "1793742663", "3239203"]
         panes_raw = FIELD_SEPARATOR.join(fields) + "\n"
         processes = " 3239203 1 zsh\n 3239300 3239203 node /opt/codex/bin/codex.js\n"
 
@@ -446,19 +446,19 @@ class RemoteHostTests(unittest.TestCase):
 
         class Result:
             returncode = 0
-            stdout = b"./runs/195/ate/s3k/note.md\n./other/ate/s3k/note.md\n"
+            stdout = b"./runs/001/reports/sample/note.md\n./other/reports/sample/note.md\n"
             stderr = b""
 
         runner.run = lambda command, **kwargs: (captured.setdefault("command", command), Result())[1]
-        hits = runner.find_suffix("/home/u/ddr/ddr_patch", "ate/s3k/note.md")
-        self.assertEqual(hits, ["/home/u/ddr/ddr_patch/runs/195/ate/s3k/note.md",
-                                "/home/u/ddr/ddr_patch/other/ate/s3k/note.md"])
+        hits = runner.find_suffix("/home/u/project/worktree", "reports/sample/note.md")
+        self.assertEqual(hits, ["/home/u/project/worktree/runs/001/reports/sample/note.md",
+                                "/home/u/project/worktree/other/reports/sample/note.md"])
         command = captured["command"]
-        self.assertIn("cd /home/u/ddr/ddr_patch", command)
+        self.assertIn("cd /home/u/project/worktree", command)
         self.assertIn("-maxdepth 4", command)
         self.assertIn("-name .git", command)
         self.assertIn("-name node_modules", command)
-        self.assertIn("-path '*ate/s3k/note.md'", command)
+        self.assertIn("-path '*reports/sample/note.md'", command)
         # 不接受穿越和换行
         self.assertEqual(runner.find_suffix("/tmp", "../../etc/passwd"), [])
         self.assertEqual(runner.find_suffix("/tmp", "a\nb"), [])

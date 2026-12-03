@@ -124,9 +124,9 @@ class SessionHintShellTests(unittest.TestCase):
     def test_codex_resume_last_yields_no_hint(self):
         self.assertEqual(self.run_hint("codex resume --last"), "")
 
-    AGENT_ARGS = ("/Users/marscrazy/.hermes/tools/python-3.14.9/bin/python3 -I -c "
-                  "from hermes_cli.main import main --provider axera -m deepseek-flash")
-    GATEWAY_ARGS = ("/Users/marscrazy/.hermes/tools/python-3.14.9/bin/python3 -m "
+    AGENT_ARGS = ("/Users/demo/.hermes/tools/python-3.14.9/bin/python3 -I -c "
+                  "from hermes_cli.main import main --provider alpha -m deepseek-flash")
+    GATEWAY_ARGS = ("/Users/demo/.hermes/tools/python-3.14.9/bin/python3 -m "
                     "hermes_cli.main --profile default gateway run --quiet --idle-exit")
 
     def run_agent_pid(self, children, args_lines, root="5446"):
@@ -172,7 +172,7 @@ class SessionHintShellTests(unittest.TestCase):
             "")
 
     def test_agent_pid_finds_the_agent_behind_a_launcher_shell(self):
-        wrapper = "zsh -c /Users/marscrazy/.local/bin/hermes --provider axera -m deepseek-flash"
+        wrapper = "zsh -c /Users/demo/.local/bin/hermes --provider alpha -m deepseek-flash"
         self.assertEqual(
             self.run_agent_pid({5446: [35791], 35791: [35792], 35792: []},
                                {5446: "-zsh", 35791: wrapper, 35792: self.AGENT_ARGS}),
@@ -210,8 +210,8 @@ class HermesAnchorEndToEndTests(unittest.TestCase):
 
     OLD_ID = "20261010_183501_df9c7f"
     NEW_ID = "local-aff8d567test"
-    AGENT_ARGS = ("/Users/marscrazy/.hermes/tools/python-3.14.9/bin/python3 -I -c "
-                  "from hermes_cli.main import main --provider axera -m deepseek-flash")
+    AGENT_ARGS = ("/Users/demo/.hermes/tools/python-3.14.9/bin/python3 -I -c "
+                  "from hermes_cli.main import main --provider alpha -m deepseek-flash")
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -26,16 +26,16 @@ MODEL_PICKER = """
   Select a model  (type to search)
   Tab toggle provider · ↑↓ navigate · Enter select · Alt+S session-only · Esc cancel
 
-   All   axera   ctyun   Kimi Code
+   All   alpha   cloud   Kimi Code
 
-     Claude Sonnet 5 5 High            ctyun
+     Claude Sonnet 5 5 High            cloud
      K2.8 Preview                      Kimi Code
      K2.7 Code Highspeed               Kimi Code
      K3                                Kimi Code
      K3-256k                           Kimi Code
   ❯ K3.1 Pro                          Kimi Code ↑ current
      K3.1 Pro Highspeed 2x Usage Cost  Kimi Code
-     GPT 6 Chat Thinking               ctyun
+     GPT 6 Chat Thinking               cloud
   ▼ 24 more
   Thinking  (←→ to switch)
    [ On ]    Off
@@ -48,9 +48,9 @@ PICKER_WITH_THINKING = """
   Select a model  (type to search)
   Tab toggle provider · ↑↓ navigate · Enter select · Alt+S session-only · Esc cancel
 
-   All   axera   ctyun   Kimi Code
+   All   alpha   cloud   Kimi Code
 
-     Claude Sonnet 5 5 High            ctyun
+     Claude Sonnet 5 5 High            cloud
   ❯ K3.1 Pro                          Kimi Code ← current
      K2.8 Preview                      Kimi Code
   ▼ 24 more
@@ -180,7 +180,7 @@ CHAT_PROSE_QUOTING_HINTS = """
 # hermes / 普通 shell：底部那个 ❯ 是输入提示符，不是菜单
 PLAIN_PROMPT = """
  ❯ 帮我看一下 tmux_web.py 的下载逻辑
-   congyong@robo:~/workspace/TmuxWeb$ ls
+   demo@sample-host:~/workspace/TmuxWeb$ ls
    README.md  tmux_web.py  transfer_tickets.py
  ❯
 """

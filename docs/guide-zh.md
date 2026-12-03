@@ -54,11 +54,11 @@ TmuxWeb 是一个自托管的 tmux 与 AI CLI 会话管理中心。它把本机�
   自动名。打开旧的 `home.db` 时会把历史上分叉的名字合并（只填空的一侧，不删记录）。
   显示顺序固定为「钉子 label → 收藏 title → 会话/窗口自动名」，侧栏、控制台顶栏（含浏览器窗口标题）、
   `/grid` 每格、`/preview` 都走同一个出口，所以钉住一个收藏过的 pane 不会退化成
-  `claude · 0: main · oracle`。
+  `claude · 0: main · nodea`。
 - **每个窗口一个短编号 `#N`**：跨主机统一（`home.db` 的 `pane_numbers`，首次见到时分配、**不回收**），
   侧栏的会话树和「最近」、控制台顶栏、`/grid` 每格标题栏、`/preview` 与 `/term` 标题栏都显示它，浏览器/PWA 的窗口标题也带 `#N` 前缀（控制台、单窗口或最大化的多窗口、预览、终端）。用途有三处：`?pane=#12` 直接打开、MCP relay 里
   `ask_agent`/`send_agent`/`read_agent` 的 `target` 可以写 `#12`（`list_agents` 会返回 `handle`），
-  聊天输入框用 `@` 搜索并提及窗格；选中后在当前草稿插入 `@12` 或联邦编号 `@oracle#12`。发送仍交给当前会话，relay 可以直接用这个编号寻址。
+  聊天输入框用 `@` 搜索并提及窗格；选中后在当前草稿插入 `@12` 或联邦编号 `@nodea#12`。发送仍交给当前会话，relay 可以直接用这个编号寻址。
   口头/文档里也能用一个号指代某个 agent。编号解析统一在 `pane_or_404` / `pane_transport`，所以 `read_agent`、`send_agent`、`ask_agent` 以及任何 `/api/panes/#12/...` 的 HTTP 调用都认这个写法。编号指向已经关掉的窗口会 404 并说明原因，不会落到别人的会话上。
 - **侧栏悬停预览**：鼠标在会话树或「最近」列表的其他会话上停留 2 秒（可在设置中调节或关闭），
   旁边浮出这个会话的最后一条消息，卡片底部是「完整预览 / 聊天 / 关闭」。面板和首页卡片是**同一份实现**
@@ -143,7 +143,7 @@ attach 会整屏重绘一次），所以在慢链路上点继续也是「旧的�
   `log`/`txt`/`json`/`yaml`/`csv`/源码等文本类点开是**预览**（查看器里带下载按钮），
   不再是点一下就静默下载；二进制文件才直接下载。气泡在触摸设备上不弹。
 - **相对路径自动补偏移，再往下搜一级**：agent 常吐“自己 cwd 下”的路径（如
-  `ate/s3k/ca_pu_crossboard_1102.md`），但真实文件可能在 cwd 的下一级（`ddr_patch/ate/s3k/...`）。
+  `reports/sample/summary.md`），但真实文件可能在 cwd 的下一级（`worktree/reports/sample/...`）。
   `GET /files/stat` 的顺序是：按 pane 当前目录 → 上一级目录 → 家目录解析；都不中就在 cwd / 上一级里
   做一次**有界后缀搜索**（pty 只发一条命令：远端 `find -maxdepth 4` 并跳过 `.git`/`node_modules`/`.venv`
   等目录；本地是剪枝后的 `os.walk`，上限 4000 个目录）。命中后返回体带 `via:"search"` 与 `relative`
@@ -450,8 +450,8 @@ HTTP 接口（`Authorization: Bearer $TMUX_WEB_API_TOKEN`）：
 
 界面两步：
 
-    子节点 oracle：设置 › 子节点：让别人接入 → 选权限 / 有效期（可以永久）/ 范围 → 生成 auth key
-    父节点 localhost：设置 › 添加子节点 → 名字填 oracle、粘上那串 auth key
+    子节点 nodea：设置 › 子节点：让别人接入 → 选权限 / 有效期（可以永久）/ 范围 → 生成 auth key
+    父节点 localhost：设置 › 添加子节点 → 名字填 nodea、粘上那串 auth key
                      先走哪条线路可选：默认直连优先（tailnet → 局域网 → 域名），随时一键换
     （聊天、capture、文件都按这一个顺序走；点一次「测试」会把对端的 tailnet 地址记进备用位，
       只在优先线路连不上时才用）
@@ -459,9 +459,9 @@ HTTP 接口（`Authorization: Bearer $TMUX_WEB_API_TOKEN`）：
 
 auth key 长这样，`@` 后面是"本机被访问到的地址"，所以父节点不用再问地址：
 
-    fed_<id>.<secret>@https://ddr.167990.xyz
+    fed_<id>.<secret>@https://child.example.com
 
-两边各自的 `#N` 会撞号，所以子节点的窗格显示成 `oracle#12`（也接受 `oracle:12` / `oracle/12`）；
+两边各自的 `#N` 会撞号，所以子节点的窗格显示成 `nodea#12`（也接受 `nodea:12` / `nodea/12`）；
 内部 id 是 `<node_id>~%12`，和 SSH 主机的 `<host_id>~%N` 同形状，URL 编码、中继、MCP 都不用改。
 `GET /api/fed/ping` 不需要鉴权，用来探测"对面是不是 TmuxWeb"。
 
@@ -580,11 +580,11 @@ TMUX_WEB_HOST=0.0.0.0
 
 ### 状态扫描与 transcript 轮询
 
-- busy/idle 扫描原来**每个 pane 一次 SSH capture**：69 个 pane（macmini 35、oracle 15）要 69 次往返，一次 8.7–14.4s。
+- busy/idle 扫描原来**每个 pane 一次 SSH capture**：69 个 pane（workstation 35、nodea 15）要 69 次往返，一次 8.7–14.4s。
   现在按主机批量：`capture_many()` 用一条命令取回该主机所有 pane 的尾部，再在本地 `classify()`，并且优先复用 `/api/hosts` 刚探测过的 pane 列表
   （不再重复 `list-panes`）。实测 **2.1–3.2s**（冷启动首个扫描仍是 ~8s，因为要建立 4 条 SSH 连接）。
 - transcript 轮询的缓存 TTL 跟着链路走：最后一次拉取耗时多少，就缓存多久（下限 2s、上限 10s）。
-  所以弱网主机不会每秒发一次 SSH——oracle 的连续 8 次轮询实测 0.36–2.0s（首次 10.6s），之前每次 1.4–7.6s。
+  所以弱网主机不会每秒发一次 SSH——nodea 的连续 8 次轮询实测 0.36–2.0s（首次 10.6s），之前每次 1.4–7.6s。
 - 聊天视图改成**增量渲染**：新消息只追加自己那一个气泡（连同 markdown/代码块增强），不再把整段对话重建一遍；
   只有「加载更早」、发送中的乐观气泡、或 DOM 与消息列表不一致时才回退到全量重绘。
 - 页面隐藏（切到别的标签）时暂停 transcript 轮询，回到前台立刻补一次。
@@ -646,8 +646,8 @@ curl -X POST https://your-host/api/remote-hosts -H "Authorization: Bearer $TOKEN
 - **agent 参数（可选）**：按 shell 词法切分后原样跟在该 agent 后面，例如 `--model o3`、
   `--dangerously-skip-permissions`。引号没闭合会直接 422，不会被悄悄吞掉。
 - **用探测到的绝对路径启动**：tmux pane 的 PATH 和 ssh 探测时看到的不一定一样
-  （oracle 上 `claude` 装在 `~/.local/bin`，非交互 shell 里 `command not found`，exit 127）。
-  所以命令行里写的是 `/home/ubuntu/.local/bin/claude`，不是裸 `claude`。
+  （nodea 上 `claude` 装在 `~/.local/bin`，非交互 shell 里 `command not found`，exit 127）。
+  所以命令行里写的是 `/home/demo/.local/bin/claude`，不是裸 `claude`。
 - **agent 退出不带走会话**：默认 `keep_open=true`，agent 一退出就先打印
   `[<路径> 已退出，code N] 会话保留…` 再 `exec $SHELL`，省得“创建成功然后会话凭空消失”。
   想要“agent 退出即结束会话”就传 `"keep_open": false`。
@@ -675,9 +675,9 @@ curl -X POST https://your-host/api/remote-hosts -H "Authorization: Bearer $TOKEN
   正文按 **markdown** 渲染（粗体/列表/代码/链接/表格，复用 marked 与 `.md` 样式），卡片里约 6 行封顶，
   点卡片进预览看全文，正文里的链接新窗口打开、不会误触发卡片
 - **「抓屏」和「终端」是两件事**：聊天模式兜底时用 `tmux capture-pane` 取一份**文本快照**（把整屏文字 + ANSI 转成 HTML 塞进页面），它没有终端语义、每帧整屏重建，全屏 TUI 会卡；「终端」模式是真正的 xterm + PTY（增量写 VT 序列，只重绘变化的格子）。所以 agent 会话读不到 transcript 时不再抓屏，而是给一个「用终端打开（xterm）」按钮。
-- **tmux 路径只探测一次**：探测到的绝对路径（例如 macmini 的 `/opt/homebrew/bin/tmux`）会存进主机记录（`remote_hosts.tmux_path`），之后所有命令、以及终端模式的 PTY attach 都直接用它——之前 macmini 切终端会报 `zsh:1:1 command not found: tmux`，就是因为 attach 那条命令没带上解析出的路径。主机管理页会显示这个路径，没有时提示「tmux 路径待首次连通时记录」。
-- **传输窗口自动适应**：不需要配参数——每次「发现会话」的拉取耗时 >8s 就把该主机的 tail 窗口减半（4MB→1MB 下限），耗时 <2.5s 就加倍回 4MB；实测 oracle（弱网）从 14–30s 降到 5–7s，消息条数不变。
-- **慢网络**：远端 transcript 单次拉取有超时（`TMUX_WEB_TRANSCRIPT_TIMEOUT`，默认 30s；超时提示是「网络较慢」而不是解析失败），tmux 路径探测也限时（`TMUX_WEB_PROBE_TIMEOUT`，默认 10s，超时就退回裸 `tmux` 而不是报错），单次传输字节可调（`TMUX_WEB_REMOTE_PAYLOAD_BYTES`）。实测 oracle（单条 ssh 命令 2–4s）：首次发现会话 ~29s，之后走增量探测 0.9–7.6s。
+- **tmux 路径只探测一次**：探测到的绝对路径（例如 workstation 的 `/opt/homebrew/bin/tmux`）会存进主机记录（`remote_hosts.tmux_path`），之后所有命令、以及终端模式的 PTY attach 都直接用它——之前 workstation 切终端会报 `zsh:1:1 command not found: tmux`，就是因为 attach 那条命令没带上解析出的路径。主机管理页会显示这个路径，没有时提示「tmux 路径待首次连通时记录」。
+- **传输窗口自动适应**：不需要配参数——每次「发现会话」的拉取耗时 >8s 就把该主机的 tail 窗口减半（4MB→1MB 下限），耗时 <2.5s 就加倍回 4MB；实测 nodea（弱网）从 14–30s 降到 5–7s，消息条数不变。
+- **慢网络**：远端 transcript 单次拉取有超时（`TMUX_WEB_TRANSCRIPT_TIMEOUT`，默认 30s；超时提示是「网络较慢」而不是解析失败），tmux 路径探测也限时（`TMUX_WEB_PROBE_TIMEOUT`，默认 10s，超时就退回裸 `tmux` 而不是报错），单次传输字节可调（`TMUX_WEB_REMOTE_PAYLOAD_BYTES`）。实测 nodea（单条 ssh 命令 2–4s）：首次发现会话 ~29s，之后走增量探测 0.9–7.6s。
 - **agent 会话不会退化成刷屏终端**：transcript 读不到内容时（会话刚开、或解析不出来），聊天区显示说明 + 「查看原始屏幕」按钮并自动重试，不再自动切去流式抓屏（Kimi/Claude 这类全屏 TUI 每秒重绘整屏，600 行 × 7000 个节点会把浏览器卡死）。shell pane 仍然照旧显示屏幕。
 - **Kimi 会话挑选**：同一个目录/标题可能有多个 kimi session，只挑 `updatedAt` 最新的那个（旧的往往是中断的回合，里面没有消息）。
 - **切回主页不等待**：`/home` 先用 `localStorage` 里的上一份看板（标「显示缓存，正在更新…」）立刻画出卡片和会话树，再拉最新数据替换；没有缓存就显示骨架屏（统计/卡片/树的占位），不会空白。接口侧 `/api/home` 最多等 1.2 秒——收藏卡片的实时状态和最后一条消息要按 pane 走 SSH，慢的话先返回占位（`pending`），后台读完写进 25 秒缓存，下一次轮询补上。
@@ -804,7 +804,7 @@ prompt 时 TUI 可能还在处理，第一个回车会被吃掉——表现就�
 
 **开会话/关会话**：`create_session` 就是控制台那个「新建会话」，`agent` 选了就直接把 agent 拉起来
 （可带 `agent_args`、`keep_open`），返回里带 `pane` 与新分配的 `#N`，后面 `send_agent`/`read_agent`
-直接用这个 `#N` 就行。`host` 既接受主机 id 也接受主机名（`oracle`、`macmini`）。
+直接用这个 `#N` 就行。`host` 既接受主机 id 也接受主机名（`nodea`、`workstation`）。
 
 网页端也有入口：顶栏垃圾桶图标「关闭这个窗格」，点了先弹二次确认（会显示 `#N` 和 `session:window`），
 确认后调 `DELETE /api/panes/{pane}`，只关这一个；关完如果同会话还有别的 pane 会自动落到它上面，
@@ -827,7 +827,7 @@ claude/codex/kimi 的会话文件），而**一条助手消息是这一轮跑完
 - 条带上显示真实百分比（`上传中 42%`），不再是干等；
 - 断线只丢一块，同一块自动重试 3 次（退避 0.5s/1s/1.5s）；彻底失败时附件留在条带上显示
   `上传失败 · 点这里重试`，已传的块还在服务端，点一下从断点继续（服务端用 `409 + offset` 告诉客户端它手上有多少字节）；
-- 单请求最大 4MB，天然绕开 Cloudflare 代理域名的 100MB 请求体上限，走 `tmux.122990.xyz` 也能传大文件。
+- 单请求最大 4MB，天然绕开 Cloudflare 代理域名的 100MB 请求体上限，走 `console.example.com` 也能传大文件。
 
 文件面板上传走的是同一个 `TmuxUpload`，所以行为一致，只是多一条目录刷新。
 
@@ -859,7 +859,7 @@ agent 打一行 `[file] <绝对路径> (N bytes)`。两台机器**不需要**共
 ./install_relay_mcp.sh             # 默认 auto：能连上就 HTTP（claude/codex/hermes/kimi 全走 URL）
 ./install_relay_mcp.sh --http      # 强制 HTTP
 ./install_relay_mcp.sh --stdio     # 兼容模式：本机 stdio，客户端各自 spawn python3 mcp_relay.py
-./install_relay_mcp.sh --hub user@robo   # 连不上 8787 的机器：自动改成 stdio over ssh
+./install_relay_mcp.sh --hub user@hub   # 连不上 8787 的机器：自动改成 stdio over ssh
 ./install_relay_mcp.sh --uninstall # 卸载（带 --hub 时连 hub 上的 wrapper 一起清）
 ```
 
@@ -890,7 +890,7 @@ printf 'y\ny\n' | hermes mcp add tmuxweb --url http://host:8787/mcp --auth heade
 如需远程发布 Skill，管理员需显式导入并启用 Skill，客户端也要支持相应扩展。本地 `SKILL.md` 目录仍需单独部署。[MCPHub Skills over MCP](https://github.com/samanhappy/mcphub/blob/main/docs/features/skills.mdx)
 
 **探测一律测直连**：有 HTTP 代理的机器上，代理会把别的网段答成 200/502，把真正可达的地址
-掩盖掉（实测 ctyun：直连 tailnet `100.123.123.3` 通、直连局域网不通，而代理恰好反过来）。
+掩盖掉。
 所以 `relay-endpoint.sh` / `install_relay_mcp.sh` 的探测都带 `--noproxy '*'`，按 tailnet →
 物理局域网 → 127.0.0.1 的顺序取第一个**直连**能通的。客户端自己带代理（比如 Hermes 的 httpx
 读 `http_proxy`）时，把目标 IP 加进 `NO_PROXY` 即可；改不动客户端环境才退到 `mcp_relay.py`
@@ -904,7 +904,7 @@ ZeroTier、WireGuard、子网代理、一个物理局域网——对 TmuxWeb 都
 zerotier / wireguard）→ 物理局域网默认路由地址 → `127.0.0.1`」的顺序**逐个探测**，取第一个真能通的；
 `install_relay_mcp.sh` 直接用它，所以装了 EasyTier 而没装 Tailscale 的机器一样是零配置。
 
-只有**必须经跳板机**的主机才另说（例如 `oracle` 走 `aliyun` 跳，两个网段互不可见）：那种情况在
+只有**必须经跳板机**的主机才另说（例如 `nodea` 走 `bastion` 跳，两个网段互不可见）：那种情况在
 `remote_hosts` 里配 `jump_host_id`，relay 侧仍是同一条 URL；如果连"从它自己的网络里连回来"都做不到，
 就退到 `--hub`（stdio over ssh）或 `scripts/reverse_tunnel.sh`。
 
@@ -920,7 +920,7 @@ hermes mcp test tmuxweb        # ✓ Connected · 13 tools
 ```
 
 判断通不通：`curl http://<那个地址>:8787/` 回 303（未登录跳转）就是通，`/mcp` 不带 token 回 401 说明
-鉴权正常。别用 MagicDNS 短名（实测 `http://robo:8787/` 回 502），写 IP。
+鉴权正常。别用 MagicDNS 短名（实测 `http://hub:8787/` 回 502），写 IP。
 
 ### 机器连不回来时：反向隧道 / stdio over SSH
 
@@ -930,11 +930,11 @@ tailnet 是首选。**如果那台机器既不在 tailnet、又从外面连不�
 **1) 反向端口转发**（本机主动 dial 远端，把本机的 8787 挂到远端的 127.0.0.1:8787）：
 
 ```bash
-./scripts/reverse_tunnel.sh marscrazy@远端地址            # 默认 -R 8787:127.0.0.1:8787
-./scripts/reverse_tunnel.sh marscrazy@远端 --ssh-port 2222 --identity ~/.ssh/id_ed25519
-./scripts/reverse_tunnel.sh marscrazy@远端 --print-systemd   # 本机常驻用
-./scripts/reverse_tunnel.sh marscrazy@远端 --print-launchd   # macOS 常驻用
-./scripts/reverse_tunnel.sh oracle-embedded@host --jump root@aliyun   # 只能经跳板机进的
+./scripts/reverse_tunnel.sh demo@远端地址            # 默认 -R 8787:127.0.0.1:8787
+./scripts/reverse_tunnel.sh demo@远端 --ssh-port 2222 --identity ~/.ssh/id_ed25519
+./scripts/reverse_tunnel.sh demo@远端 --print-systemd   # 本机常驻用
+./scripts/reverse_tunnel.sh demo@远端 --print-launchd   # macOS 常驻用
+./scripts/reverse_tunnel.sh user@host --jump root@bastion   # 只能经跳板机进的
 ```
 
 `--jump` 可以重复（多级跳板按顺序拼成 ProxyJump），systemd / launchd 模板里也会带上 `-J`。
@@ -1033,7 +1033,7 @@ sudo tailscale set --operator=$USER        # 只需一次
 所以链接即使泄露也只能动那一个文件，而且很快失效。
 
 ```bash
-# 可选：额外的传输中转（aliyun 反代之类），逗号分隔；只有 https 会被采用
+# 可选：额外的传输中转（bastion 反代之类），逗号分隔；只有 https 会被采用
 TMUX_WEB_TRANSFER_ORIGINS=https://transfer.example.com
 # 可选：票据签名密钥，默认由 TMUX_WEB_SESSION_SECRET 派生
 TMUX_WEB_TRANSFER_SECRET=…

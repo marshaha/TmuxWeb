@@ -86,13 +86,13 @@ class QuickTunnelTests(unittest.TestCase):
 
     def test_tailscale_reports_only_this_hosts_addresses(self):
         payload = ('{"BackendState":"Running","Self":{"HostName":"robo",'
-                   '"TailscaleIPs":["100.123.123.3","fd7a::1"]},'
+                   '"TailscaleIPs":["100.64.0.3","fd7a::1"]},'
                    '"Peer":{"a":{"TailscaleIPs":["100.99.99.99"]}}}')
         completed = subprocess.CompletedProcess([], 0, payload, "")
         with mock.patch.object(tunnel.shutil, "which", return_value="/usr/bin/tailscale"), \
              mock.patch.object(tunnel.subprocess, "run", return_value=completed):
             info = tunnel._tailscale()
-        self.assertEqual(info["addresses"], ["100.123.123.3"],
+        self.assertEqual(info["addresses"], ["100.64.0.3"],
                          "Peer 的地址是别的机器，列出来会误导")
         self.assertEqual(info["hostname"], "robo")
 

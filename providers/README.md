@@ -91,25 +91,10 @@ provider.
   post-migration; supported reads are `opencode export <id>` /
   `opencode session list --format json` / `opencode db path`). The
   interface expresses it; the implementation waits until real-host
-  verification. On 2026-11-16 no host had the binary or the database
-  (`command -v opencode` failed on localhost, oracle, macmini,
-  aliyun, ctyun; no `~/.local/share/opencode/opencode.db`
-  anywhere).
-- **Gemini CLI** — pilot run first, before any Gemini code
-  (2026-11-16, read-only `/api/exec` checks on all five hosts):
-  no working binary on any host — `command -v gemini` failed
-  everywhere, and on ctyun `/usr/bin/gemini` is a **broken symlink**
-  to the uninstalled npm `@google/gemini-cli` bundle. Real session
-  files *do* exist on ctyun only (5 files under
-  `~/.gemini/tmp/*/chats/`, Apr–Jul 2026), and their format was read
-  from those real files: JSONL with a `sessionId`/`projectHash`
-  header record, `$set` snapshots, and `user`/`gemini`/`info`/`error`
-  records — but the newest session (2026-07-09) ends waiting on a
-  Google OAuth page, consistent with Gemini CLI having stopped
-  serving free/Google One users. With no live binary there is nothing
-  that can start a new session, so Gemini stays catalog-only (bins in
-  `agent_catalog.py`, honored by no other layer) and is NOT added to
-  this registry.
+  verification.
+- **Gemini CLI** — historical session files under `~/.gemini/tmp/*/chats/`
+  use JSONL records. Live session creation and resumption still need
+  verification before adding a transcript provider.
 
 ## Adding a harness
 

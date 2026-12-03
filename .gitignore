@@ -36,6 +36,8 @@ cookies.txt
 *.swp
 *.bak
 captures/
+IMG_[0-9]*.png
+pasted-[0-9]*.png
 transcripts/
 .DS_Store
 

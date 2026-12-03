@@ -3,10 +3,10 @@
 # (no tailnet, behind NAT, outbound-only) can still reach the TmuxWeb MCP
 # endpoint through its own 127.0.0.1.
 #
-#   ./scripts/reverse_tunnel.sh marscrazy@100.123.123.12
-#   ./scripts/reverse_tunnel.sh marscrazy@host --remote-port 8787 --local-port 8787
-#   ./scripts/reverse_tunnel.sh marscrazy@host --print-systemd   # unit for the *remote*
-#   ./scripts/reverse_tunnel.sh marscrazy@host --print-launchd   # plist for the *remote* (macOS)
+#   ./scripts/reverse_tunnel.sh demo@100.64.0.12
+#   ./scripts/reverse_tunnel.sh demo@host --remote-port 8787 --local-port 8787
+#   ./scripts/reverse_tunnel.sh demo@host --print-systemd   # unit for the *remote*
+#   ./scripts/reverse_tunnel.sh demo@host --print-launchd   # plist for the *remote* (macOS)
 #
 # Then, on the far side, the MCP client points at http://127.0.0.1:8787/mcp.
 set -euo pipefail
@@ -71,7 +71,7 @@ SSH_CPU_OPTS=(
   -o StrictHostKeyChecking=accept-new
 )
 [ -n "$IDENTITY" ] && SSH_CPU_OPTS+=(-i "$IDENTITY")
-# 经跳板机（oracle 这种只能从 aliyun 进去的）：整条链交给 ProxyJump
+# 经跳板机：整条链交给 ProxyJump
 if [ "${#JUMPS[@]}" -gt 0 ]; then
   HOP_LIST=$(IFS=,; printf "%s" "${JUMPS[*]}")
   SSH_CPU_OPTS+=(-J "$HOP_LIST")

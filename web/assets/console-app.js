@@ -477,7 +477,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function structuredReplyHtml(raw){
     const original='<pre class="relay-json">'+htmlEscape(raw)+'</pre>';
     if(raw.length>49152)return original;
-    // JSON numbers carry display precision (e.g. 72.790, or a 64-bit counter).
+    // JSON numbers carry display precision (e.g. 12.340, or a 64-bit counter).
     // Keep their original lexemes in the display tree. Quoted strings stay intact.
     const tokens=/"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
     const data=JSON.parse(raw.replace(tokens,token=>token.startsWith('"')?token:JSON.stringify(token)));
@@ -2454,7 +2454,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function pendingAnchorIndex(messages,pending){const baseline=pending.baselineIds||new Set();
     for(let index=messages.length-1;index>=0;index--){if(baseline.has(String(messages[index].id)))return index+1;}
     return 0;}
-  // 联邦 pane 的编号带节点前缀（ddr#12），本机仍是 #12；两边各自的 #N 会撞号
+  // 联邦 pane 的编号带节点前缀（child#12），本机仍是 #12；两边各自的 #N 会撞号
   function paneLabel(pane){if(!pane||!pane.number)return '—';return (pane.prefix?pane.prefix+'#':'#')+pane.number;}
   function userBubbleHtml(message){
     // 附件那一行只有一个文件名，看不出是什么：交给 upload-cards 换成预览图

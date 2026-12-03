@@ -31,17 +31,17 @@ const { parsePaneSearchTerms, paneMatchesSearch, filterHostsForSearch } = new Fu
   + 'return {parsePaneSearchTerms, paneMatchesSearch, filterHostsForSearch};',
 )();
 
-const MACMINI = { id: '5ae77f56bbb13200', name: 'macmini' };
+const MACMINI = { id: '0123456789abcdef', name: 'macmini' };
 const LOCAL = { id: 'localhost', name: 'localhost' };
 
 const HERMES_39 = {
-  id: '5ae77f56bbb13200~%143', number: 39, command: 'hermes', provider: 'hermes',
-  title: 'hermes', target: 'hermes:0.0', path: '/Users/marscrazy/workspace/hermes',
+  id: '0123456789abcdef~%143', number: 39, command: 'hermes', provider: 'hermes',
+  title: 'hermes', target: 'hermes:0.0', path: '/Users/demo/workspace/hermes',
   session: 'hermes', window: '0', window_name: 'hermes', index: '143',
 };
 const KIMI_42 = {
-  id: '5ae77f56bbb13200~%0', number: 42, command: 'kimi', provider: 'kimi',
-  title: '阅读 AGENT.md', target: 'kimi:0.0', path: '/Users/marscrazy/workspace/new_eda',
+  id: '0123456789abcdef~%0', number: 42, command: 'kimi', provider: 'kimi',
+  title: '阅读 AGENT.md', target: 'kimi:0.0', path: '/Users/demo/workspace/sample_project',
   session: 'main', window: '1', window_name: '', index: '0',
 };
 const CLAUDE_6 = {
@@ -51,7 +51,7 @@ const CLAUDE_6 = {
 };
 const SHELL = {
   id: '%9', number: null, command: 'zsh', provider: '',
-  title: 'zsh', target: 'main:0.0', path: '/home/congyong',
+  title: 'zsh', target: 'main:0.0', path: '/home/demo',
   session: 'main', window: '2', window_name: '', index: '9',
 };
 
@@ -98,7 +98,7 @@ test('the server name and id prefix match', () => {
   assert.equal(matches(HERMES_39, MACMINI, 'macmini'), true);
   assert.equal(matches(KIMI_42, MACMINI, 'macmini'), true);
   assert.equal(matches(CLAUDE_6, LOCAL, 'macmini'), false);
-  assert.equal(matches(HERMES_39, MACMINI, '5ae77f56'), true);
+  assert.equal(matches(HERMES_39, MACMINI, '01234567'), true);
   assert.equal(matches(CLAUDE_6, LOCAL, 'localhost'), true);
   assert.equal(matches(HERMES_39, MACMINI, 'MACMINI'), true);
 });
@@ -118,7 +118,7 @@ test('title, path, session and window names match', () => {
   assert.equal(matches(CLAUDE_6, LOCAL, 'REVIEW'), true);
   assert.equal(matches(CLAUDE_6, LOCAL, 'repo'), true);
   assert.equal(matches(KIMI_42, MACMINI, 'agent.md'), true);
-  assert.equal(matches(KIMI_42, MACMINI, 'new_eda'), true);
+  assert.equal(matches(KIMI_42, MACMINI, 'sample_project'), true);
   assert.equal(matches(CLAUDE_6, LOCAL, 'codex'), true);
   assert.equal(matches(CLAUDE_6, LOCAL, 'editor'), true);
   assert.equal(matches(CLAUDE_6, LOCAL, 'hermes'), false);
@@ -153,7 +153,7 @@ test('an empty query matches every pane', () => {
 test('filterHostsForSearch keeps only matching panes and counts them', () => {
   const byHarness = filterHostsForSearch(HOSTS, terms('hermes'), NEEDS);
   assert.equal(byHarness.matched, 1);
-  assert.deepEqual(byHarness.hosts.map((host) => host.id), ['5ae77f56bbb13200']);
+  assert.deepEqual(byHarness.hosts.map((host) => host.id), ['0123456789abcdef']);
   assert.deepEqual(byHarness.hosts[0].panes.map((pane) => pane.id), [HERMES_39.id]);
 
   const byHost = filterHostsForSearch(HOSTS, terms('macmini'), NEEDS);
@@ -181,7 +181,7 @@ test('filterHostsForSearch with no terms returns the input untouched', () => {
 test('a host whose panes all miss is dropped, not left empty', () => {
   // without the needs-you prompt in play, only the kimi pane matches
   const view = filterHostsForSearch(HOSTS, terms('kimi'));
-  assert.deepEqual(view.hosts.map((host) => host.id), ['5ae77f56bbb13200']);
+  assert.deepEqual(view.hosts.map((host) => host.id), ['0123456789abcdef']);
   assert.equal(view.matched, 1);
 });
 

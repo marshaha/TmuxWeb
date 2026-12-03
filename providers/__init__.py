@@ -163,9 +163,8 @@ def provider_from_argv(argv) -> str | None:
 #
 #   {"kind": "jsonl", "root": ..., "layout": ...}   — a session file
 #       (claude, codex, kimi; also the shape Gemini would need:
-#       ~/.gemini/tmp/*/chats/session-*.jsonl, verified from real files
-#       on ctyun 2026-11-16 — but Gemini is NOT a provider here: no
-#       working binary exists on any host, see providers/README.md)
+#       ~/.gemini/tmp/*/chats/session-*.jsonl, see providers/README.md
+#       for current coverage)
 #   {"kind": "sqlite", "db": ..., "tables": {...}}  — a state database
 #       (hermes ~/.hermes/state.db; also the shape OpenCode would need:
 #       a single ~/.local/share/opencode/opencode.db, tables

@@ -33,7 +33,7 @@ class ClassifyTests(unittest.TestCase):
 
     def test_shell_prompt_is_idle(self):
         self.assertEqual(relay.classify("$ "), "idle")
-        self.assertEqual(relay.classify("congyong@host:~/repo$ "), "idle")
+        self.assertEqual(relay.classify("demo@host:~/repo$ "), "idle")
 
     def test_spinner_and_escape_hints_mean_busy(self):
         self.assertEqual(relay.classify("回答中\n⠋ Thinking…"), "busy")
@@ -86,7 +86,7 @@ class ReplyExtractionTests(unittest.TestCase):
         self.assertEqual(relay.extract_reply(text, self.TOKEN), "line one\nline two")
 
     def test_structured_reply_preserves_json_and_legacy_string_wrapper(self):
-        for raw in ('{"status":"completed","samples":[72.790],"rc":0}', '[false,0,null]'):
+        for raw in ('{"status":"completed","samples":[12.340],"rc":0}', '[false,0,null]'):
             self.assertEqual(relay.extract_reply(relay.marker(self.TOKEN) + " " + raw, self.TOKEN), raw)
             self.assertIsNone(relay.extract_reply(relay.marker(self.TOKEN) + " " + raw[:-1], self.TOKEN))
         self.assertEqual(relay.extract_reply(relay.marker(self.TOKEN) + ' {"reply":"old","extra":1}', self.TOKEN), "old")

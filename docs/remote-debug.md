@@ -1,14 +1,14 @@
 # 远程调试接口（给 agent 用）
 
-给另一个 agent（比如 muse）远程调试 TmuxWeb 时，**不要给交互 shell**：抢一个 pane、敲命令、
+给另一个 agent 远程调试 TmuxWeb 时，**不要给交互 shell**：抢一个 pane、敲命令、
 读屏、再猜输出，一轮就要几十秒。这里的接口一次调用换一次结果。
 
-- 基址：`https://tmux.122990.xyz`（局域网可换 `http://10.168.236.31:8787`）
+- 基址：`https://console.example.com`（局域网可换 `http://10.20.0.10:8787`）
 - 鉴权：`X-TmuxWeb-Token: <token>`（也接受 `Authorization: Bearer <token>`）
 - token 在服务器的 `~/workspace/TmuxWeb/.env` → `TMUX_WEB_API_TOKEN`，**不要贴进聊天或提交**
 
 ```bash
-export TW=https://tmux.122990.xyz
+export TW=https://console.example.com
 export TK=...        # TMUX_WEB_API_TOKEN
 ```
 
@@ -21,7 +21,7 @@ curl -s -X POST $TW/api/exec -H "X-TmuxWeb-Token: $TK" -H 'Content-Type: applica
 ```
 
 ```json
-{"host":"local","cwd":"/home/congyong/workspace/TmuxWeb","exit":0,
+{"host":"local","cwd":"/home/demo/workspace/TmuxWeb","exit":0,
  "stdout":"Ran 631 tests in 46s\nOK\n","stderr":"","truncated":false,"duration":46.2}
 ```
 
@@ -49,7 +49,7 @@ P=%28                                          # pane id，或 #12 这种短编�
 ENC=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$P")
 
 # 列目录
-curl -s -H "X-TmuxWeb-Token: $TK" "$TW/api/panes/$ENC/files?path=/home/congyong/workspace/TmuxWeb"
+curl -s -H "X-TmuxWeb-Token: $TK" "$TW/api/panes/$ENC/files?path=/home/demo/workspace/TmuxWeb"
 # 读文本/图片（inline）
 curl -s -H "X-TmuxWeb-Token: $TK" "$TW/api/panes/$ENC/files/raw?path=/path/to/file.md"
 # 下载（附件）
@@ -77,7 +77,7 @@ curl -s -X POST -H "X-TmuxWeb-Token: $TK" -H 'Content-Type: application/json' \
 
 ## 4. MCP（agent 原生调用）
 
-TmuxWeb 自带 `/mcp`，MCPHub（`http://100.123.123.3:3300/mcp`）也把它聚合了。
+TmuxWeb 自带 `/mcp`，也可以通过自己配置的 MCPHub 聚合。
 新工具 **`run_command`** 就是第 1 节的 exec，参数一致：
 
 ```json
@@ -89,7 +89,7 @@ TmuxWeb 自带 `/mcp`，MCPHub（`http://100.123.123.3:3300/mcp`）也把它聚�
 
 ## 5. 安全
 
-- 这个 token 等价于 **congyong 的 shell**（他在 docker 组）。只发给可信 agent，别写进仓库。
+- 这个 token 等价于 **运行 TmuxWeb 的系统账户的 shell 权限**。只发给可信 agent，别写进仓库。
 - 不想要 exec：`.env` 里 `TMUX_WEB_EXEC=off`，重启后 `/api/exec` 返回 403（其余接口照常）。
 - 轮换 token：改 `.env` 的 `TMUX_WEB_API_TOKEN` 后重启服务；旧 token 立刻失效。
 - 需要临时给人看屏幕/敲键盘，才用 `/share/<slug>`（带密码、有到期时间、可 `/stop`）。

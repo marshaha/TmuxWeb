@@ -306,7 +306,7 @@ session_hint() {
 # Codex / Claude 有时被 shell 包着启动（`zsh -c 'codex …'`、后台进程、runtime 外壳），
 # pane_current_command 就退化成 zsh/bash。这时只能看 pane_pid 的后代在跑什么，
 # 否则脚本会直接报 "unsupported pane command"，对话视图也就空着。
-# `--provider axera` 在命令行上，比 config.yaml 的 model.provider 更接近事实：
+# `--provider alpha` 在命令行上，比 config.yaml 的 model.provider 更接近事实：
 # 同一个 config 下可以开不同 provider 的会话（model.provider 只是默认值）。
 provider_hint() {
   root=${1:-0}

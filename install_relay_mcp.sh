@@ -4,7 +4,7 @@
 #   ./install_relay_mcp.sh              # auto: tailnet address if reachable, else stdio over ssh
 #   ./install_relay_mcp.sh --http       # force HTTP (/mcp), no python3 on the client side
 #   ./install_relay_mcp.sh --stdio      # legacy local stdio: clients spawn `python3 mcp_relay.py`
-#   ./install_relay_mcp.sh --hub user@robo   # the machine that cannot reach 8787: register
+#   ./install_relay_mcp.sh --hub user@hub   # the machine that cannot reach 8787: register
 #                                            # stdio over ssh against this hub instead
 #   ./install_relay_mcp.sh --dry-run    # print the commands, token masked
 #   ./install_relay_mcp.sh --uninstall  # remove it again

@@ -922,7 +922,7 @@ class TmuxBackend:
     def find_suffix(self, base: str, relative: str, max_depth: int = 4, limit: int = 5) -> list[str]:
         """在 base 下面找以 relative 结尾的路径（agent 常报相对某个子目录的路径）。
 
-        agent 说 ``ate/s3k/note.md``，真实位置可能是 ``<cwd>/runs/195/ate/s3k/note.md``。
+        agent 说 ``reports/sample/note.md``，真实位置可能是 ``<cwd>/runs/001/reports/sample/note.md``。
         按层走，跳过 .git/node_modules 这类目录，最多 max_depth 层、limit 个结果。
         """
         import os as _os
@@ -2495,7 +2495,7 @@ def create_app(
     FED_REF_RE = re.compile(r"^@?([a-z][a-z0-9]{1,15})\s*[#:/]\s*(\d{1,5})$")
 
     def resolve_fed_ref(text: str) -> str | None:
-        """`ddr#12` → `<node_id>~%12`；对端编号由对端自己维护。"""
+        """`child#12` → `<node_id>~%12`；对端编号由对端自己维护。"""
         match = FED_REF_RE.match((text or "").strip().lower())
         if not match:
             return None
@@ -2519,7 +2519,7 @@ def create_app(
                             detail=f"还没有 {match.group(1)} 的 pane 列表（打开控制台让它刷新一次）")
 
     def resolve_pane_ref(pane_ref: str) -> str:
-        """`#12` / `12` / `ddr#12` 解析成真正的 pane 引用，其他写法原样返回。"""
+        """`#12` / `12` / `child#12` 解析成真正的 pane 引用，其他写法原样返回。"""
         text = str(pane_ref or "").strip()
         federated = resolve_fed_ref(text)
         if federated:
@@ -8314,7 +8314,7 @@ def create_app(
     async def stat_pane_path(request: Request, pane_id: str, path: str = ""):
         """Is this path a file or a directory? Used by chat text that mentions paths.
 
-        Agents often print paths relative to *their* cwd, e.g. ``ate/s3k/note.md``
+        Agents often print paths relative to *their* cwd, e.g. ``reports/sample/note.md``
         while the pane sits one or two levels elsewhere. So a relative path is
         probed against several bases (pane cwd → its parent → home) and the first
         hit wins; the answer always carries the absolute ``path`` plus
@@ -8358,8 +8358,8 @@ def create_app(
                         break
                 if found:
                     break
-            # 更鲁棒的一步：agent 报的路径可能相对它自己的子目录（cwd=runs/195 时说
-            # ate/s3k/x.md），前端也可能已经把它拼成了「旧 cwd + 相对路径」的绝对路径。
+            # 更鲁棒的一步：agent 报的路径可能相对它自己的子目录（cwd=runs/001 时说
+            # reports/sample/x.md），前端也可能已经把它拼成了「旧 cwd + 相对路径」的绝对路径。
             # 两种都归一成 (从哪里找, 找什么后缀) 再搜。
             searches: list[tuple[str, str]] = []
             if os.path.isabs(raw):

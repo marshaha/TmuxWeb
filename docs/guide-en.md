@@ -158,8 +158,8 @@ console and `/preview`, and usable on any subtree:
   viewer (which has its own download button) instead of downloading silently; binaries still download.
   The card is not shown on touch devices.
 - **relative-path offset, then a bounded search one level deeper**: agents often print paths relative to
-  *their* cwd (e.g. `ate/s3k/ca_pu_crossboard_1102.md`) while the file really sits under a subdirectory
-  (`ddr_patch/ate/s3k/...`). `GET /files/stat` resolves against the pane cwd first, then its parent and
+  *their* cwd (e.g. `reports/sample/summary.md`) while the file really sits under a subdirectory
+  (`worktree/reports/sample/...`). `GET /files/stat` resolves against the pane cwd first, then its parent and
   finally home; when nothing matches it runs a **bounded suffix search** from the cwd and its parent — one
   command per host (remote `find -maxdepth 4`, pruning `.git`, `node_modules`, `.venv`, ...; local a pruned
   `os.walk`, capped at 4000 directories). A hit answers with `via:"search"` plus `relative` (its real place
@@ -460,19 +460,19 @@ the **child** when it issues an auth key — the parent cannot widen them.
 
 Two steps in the UI:
 
-    child (oracle):  设置 › 子节点：让别人接入 → pick permissions / lifetime (permanent allowed) / range
+    child (nodea):  设置 › 子节点：让别人接入 → pick permissions / lifetime (permanent allowed) / range
                      → 生成 auth key
-    parent (local):  设置 › 添加子节点 → name it `oracle`, paste that auth key
+    parent (local):  设置 › 添加子节点 → name it `nodea`, paste that auth key
                      route preference: direct (tailnet/LAN) or Cloudflare, switchable any time
                      (chat, capture and files all follow it; 测试 only records a
                      spare address, used when the preferred one fails)
 
 The key carries the address you reach the child at, so the parent never asks for one:
 
-    fed_<id>.<secret>@https://ddr.167990.xyz
+    fed_<id>.<secret>@https://child.example.com
 
-Both sides keep their own `#N` numbering, so child panes show as `oracle#12` (and accept
-`oracle:12` / `oracle/12`); internally the id is `<node_id>~%12`, the same shape as an SSH host's
+Both sides keep their own `#N` numbering, so child panes show as `nodea#12` (and accept
+`nodea:12` / `nodea/12`); internally the id is `<node_id>~%12`, the same shape as an SSH host's
 `<host_id>~%N`, so URL encoding, relay and MCP need no changes. `GET /api/fed/ping` needs no auth —
 it answers "is this thing a TmuxWeb?".
 
@@ -616,9 +616,9 @@ The `+` next to a host opens **New tmux session**; every field is optional:
   and no `--version` calls (macOS has no `timeout` to bound them).
 - **Agent arguments (optional)** - split with shell rules and appended verbatim (`--model o3`,
   `--dangerously-skip-permissions`). Unbalanced quoting is a 422, never silently dropped.
-- **Started by absolute path** - a tmux pane's PATH is not the PATH ssh saw: on oracle `claude`
+- **Started by absolute path** - a tmux pane's PATH is not the PATH ssh saw: on nodea `claude`
   lives in `~/.local/bin`, so a bare `claude` is `command not found` (exit 127). The session is
-  therefore started with `/home/ubuntu/.local/bin/claude`, not `claude`.
+  therefore started with `/home/demo/.local/bin/claude`, not `claude`.
 - **An exiting agent does not take the session with it** - `keep_open=true` by default: the pane
   prints `[<path> exited, code N] session kept ...` and `exec $SHELL`. Pass `"keep_open": false`
   to get the old "agent exits, session ends" behaviour.
@@ -655,17 +655,17 @@ previous agent turn; capped at 6000 chars). Plus a status badge (busy / idle / o
 - **“Screen capture” is not a terminal** — the chat fallback used `tmux capture-pane`, i.e. a text snapshot rendered into HTML,
   rebuilt from scratch every frame; a full-screen TUI makes that expensive. Terminal mode is a real xterm + PTY (incremental VT
   writes). Agent panes therefore offer a “用终端打开（xterm）” button instead of capturing.
-- **The tmux path is probed once** — the resolved absolute path (e.g. `/opt/homebrew/bin/tmux` on macmini) is saved with the host
+- **The tmux path is probed once** — the resolved absolute path (e.g. `/opt/homebrew/bin/tmux` on workstation) is saved with the host
   (`remote_hosts.tmux_path`) and reused by every command *and* by the terminal-mode PTY attach; that attach was missing the path,
   which is why switching to terminal mode on macOS printed `zsh:1:1 command not found: tmux`. The hosts page shows the saved path.
 - **Each host row refreshes on its own** — the sidebar (console and board) has a refresh icon per host calling
-  `/api/hosts?refresh=1&host=<id>`, which re-lists that host only (measured: macmini 0.14s, oracle 0.37s) instead of probing all
+  `/api/hosts?refresh=1&host=<id>`, which re-lists that host only (measured: workstation 0.14s, nodea 0.37s) instead of probing all
   of them for a full snapshot.
 - **The transfer window adapts by itself** — no setting: a discovery pull slower than 8s halves that host's tail (4MB → 1MB
   floor), a pull faster than 2.5s doubles it back. Oracle went from 14–30s to 5–7s with the same 28 messages.
 - **Slow links** — a transcript pull is bounded (`TMUX_WEB_TRANSCRIPT_TIMEOUT`, 30s; the error says the network is slow rather than
   claiming the transcript is broken), the tmux path probe is bounded (`TMUX_WEB_PROBE_TIMEOUT`, 10s, then it falls back to bare
-  `tmux`), and the transfer size is tunable (`TMUX_WEB_REMOTE_PAYLOAD_BYTES`). Measured on oracle (2–4s per ssh command): ~29s to
+  `tmux`), and the transfer size is tunable (`TMUX_WEB_REMOTE_PAYLOAD_BYTES`). Measured on nodea (2–4s per ssh command): ~29s to
   discover a session the first time, 0.9–7.6s for the incremental polls after that.
 - **An agent pane never degrades into a firehose screen** — when the transcript is empty or unreadable the chat area shows a notice
   plus a “view raw screen” button and retries; it no longer auto-falls back to streaming the TUI (a full-screen Kimi/Claude redraw
@@ -858,7 +858,7 @@ visible. That buys three things:
   When retries run out the item stays in the strip as `上传失败 · 点这里重试`; the bytes already sent are
   still in the `.part` file and the server answers `409 + offset` so the retry resumes instead of restarting;
 - every request stays at 4 MB, below Cloudflare's 100 MB proxied-body limit, so big files work through
-  `tmux.122990.xyz` too.
+  `console.example.com` too.
 
 The file panel uses the same `TmuxUpload` helper, so it behaves identically (it just refreshes the
 directory afterwards).
@@ -867,7 +867,7 @@ directory afterwards).
 "发送失败，点发送重试" and you can press send again.
 
 **Switching models happens in the chat.** The gear dropdown right of the attach button groups models
-by provider (`OpenAI · gpt-6-luna`, `ctyun · gpt-5.5`, …); picking one types that agent's own
+by provider (`OpenAI · gpt-6-luna`, `cloud · gpt-5.5`, …); picking one types that agent's own
 `/model <id>` into the pane — one line of text, no new protocol.
 
 - The current model *and* its provider are read, not assumed: claude / codex / kimi from the last
@@ -877,7 +877,7 @@ by provider (`OpenAI · gpt-6-luna`, `ctyun · gpt-5.5`, …); picking one types
 - **Hermes gets the real list, grouped by provider**: every provider in `config.yaml` is an
   OpenAI-compatible endpoint, so the console asks each one's `/v1/models` (locally, or by running the
   same snippet on the remote host) and caches the result for fifteen minutes. Groups are collapsible,
-  the one in use starts open (19 on the local axera route, 50 on ctyun), and a filter box sits on top.
+  the one in use starts open, and a filter box sits on top.
 - Crossing providers sends `/model <id> --provider <name>` (Hermes' own syntax); same-provider switches
   stay `/model <id>`. If the listing fails the picker falls back to "current + custom".
 - claude / codex use aliases/model ids as presets; anything else goes through "custom".
@@ -913,9 +913,7 @@ Register the gateway in each harness user profile. To audit a connection, call `
 Remote Skills require an administrator to import and publish them and a client that supports the extension. Local `SKILL.md` directories have their own deployment. [MCPHub Skills over MCP](https://github.com/samanhappy/mcphub/blob/main/docs/features/skills.mdx)
 
 **Probe directly, never through a proxy**: on a host with an HTTP proxy configured, the proxy happily
-answers 200/502 for *other* networks and hides the address that is really reachable (measured on ctyun:
-direct to the tailnet `100.123.123.3` works, direct to the LAN does not — and the proxy is exactly the
-opposite). `relay-endpoint.sh` and `install_relay_mcp.sh` therefore probe with `--noproxy '*'` and take the
+answers 200/502 for *other* networks and hides the address that is really reachable. `relay-endpoint.sh` and `install_relay_mcp.sh` therefore probe with `--noproxy '*'` and take the
 first address that answers **directly** (tailnet → physical LAN → `127.0.0.1`). If the *client* carries its
 own proxy settings (Hermes' httpx reads `http_proxy`), add the target IP to `NO_PROXY`; only fall back to a
 stdio bridge when the client environment cannot be changed.
@@ -930,7 +928,7 @@ zerotier / wireguard) → the physical LAN's default-route address → `127.0.0.
 first that answers. `install_relay_mcp.sh` uses it, so a host running EasyTier instead of Tailscale needs no config
 either.
 
-Hosts that must go **through a jump host** are the exception (`oracle` via `aliyun`: neither sees the other's subnet).
+Hosts that must go **through a jump host** are the exception (`nodea` via `bastion`: neither sees the other's subnet).
 Set `jump_host_id` in `remote_hosts`; the relay still points at the same URL. If the host cannot reach back on *any*
 network of its own, fall back to `--hub` (stdio over ssh) or `scripts/reverse_tunnel.sh`.
 
@@ -944,7 +942,7 @@ hermes mcp test tmuxweb        # -> Connected, 13 tools
 ```
 
 `curl http://<address>:8787/` returning 303 means the path is open (303 is the login redirect; `/mcp` without a token
-should return 401). Use the IP rather than a MagicDNS short name — `http://robo:8787/` answered 502 in testing.
+should return 401). Use the IP rather than a MagicDNS short name — `http://hub:8787/` answered 502 in testing.
 
 ### When the machine cannot be reached at all: reverse tunnel or stdio over SSH
 
@@ -954,10 +952,10 @@ A tailnet is the preferred answer. If the machine is neither on the tailnet nor 
 **1) Reverse port forward** (this host dials the remote and hangs its 8787 on the remote's `127.0.0.1:8787`):
 
 ```bash
-./scripts/reverse_tunnel.sh marscrazy@remote            # -R 8787:127.0.0.1:8787 by default
-./scripts/reverse_tunnel.sh marscrazy@remote --ssh-port 2222 --identity ~/.ssh/id_ed25519
-./scripts/reverse_tunnel.sh marscrazy@remote --print-systemd   # long-running unit for this host
-./scripts/reverse_tunnel.sh marscrazy@remote --print-launchd   # macOS plist for this host
+./scripts/reverse_tunnel.sh demo@remote            # -R 8787:127.0.0.1:8787 by default
+./scripts/reverse_tunnel.sh demo@remote --ssh-port 2222 --identity ~/.ssh/id_ed25519
+./scripts/reverse_tunnel.sh demo@remote --print-systemd   # long-running unit for this host
+./scripts/reverse_tunnel.sh demo@remote --print-launchd   # macOS plist for this host
 ```
 
 - Uses `autossh` when installed, otherwise a supervised loop with exponential backoff (capped at 30 s).
