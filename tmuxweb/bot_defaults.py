@@ -1,8 +1,10 @@
 """Seed a new bot from the launching node's model configuration, inside its private staging directory."""
+import fcntl
 import json
 import os
 import re
 import stat
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -160,6 +162,42 @@ def _hermes(source, target):
                 lines.append(f"{key}='{value}'\n")
         if lines:
             _write(target / ".env", "".join(lines))
+
+
+def inherit_missing_hermes(source, target):
+    """Backfill a blank profile on launch. Keep native configuration and logins intact."""
+    config = target / "config.yaml"
+    env = target / ".env"
+    if os.path.lexists(config) or os.path.lexists(target / "auth.json"):
+        return
+    fd = os.open(target, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if os.path.lexists(config) or os.path.lexists(target / "auth.json"):
+            return
+        with tempfile.TemporaryDirectory(dir=target, prefix=".inherit-") as tmp:
+            stage = Path(tmp)
+            seed("hermes", source, stage)
+            if not (stage / "config.yaml").is_file():
+                return
+            if (stage / ".env").is_file():
+                try:
+                    os.link(stage / ".env", env)
+                except FileExistsError:
+                    # An interrupted publication can leave just the projected .env.
+                    # Never overwrite a profile with independently configured secrets.
+                    if (env.is_symlink() or not env.is_file() or
+                            env.stat().st_size != (stage / ".env").stat().st_size or
+                            env.read_bytes() != (stage / ".env").read_bytes()):
+                        return
+            elif os.path.lexists(env):
+                return
+            try:
+                os.link(stage / "config.yaml", config)
+            except FileExistsError:
+                pass  # A native setup completed while the defaults were being staged.
+    finally:
+        os.close(fd)
 
 
 def seed(agent, source, target):

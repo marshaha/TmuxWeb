@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.55.1
+
+- Give new Bots an editable Soul starter covering purpose, voice and boundaries.
+
+- Initialize an existing blank Hermes Bot profile from its node when opening a Chat or resuming Hermes.
+
 ## 0.55.0
 
 - Browse Bot chats across enabled nodes in one sidebar. Start a Chat from its Bot row and manage creation, documents and removal in Bot 管理. Removing an inactive Bot archives its local files.

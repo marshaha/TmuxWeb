@@ -104,6 +104,32 @@ class BotDefaultsTests(unittest.TestCase):
         self.assertEqual((prof/".env").stat().st_mode & 0o777,0o600)
         self.assertFalse((prof/"auth.json").exists())
 
+    def test_existing_blank_hermes_bot_inherits_on_next_launch(self):
+        bot = bot_home.create("旧 Bot", "hermes")
+        base = bot_home.directory(bot["id"])
+        profile = base / ".hermes"
+        before = {name:(base / name).read_bytes() for name in ("SOUL.md", "MEMORY.md")}
+        owner = {"model":{"default":"fixture", "provider":"axera", "base_url":"https://example.invalid"},
+                 "providers":{"axera":{"key_env":"AXERA_API_KEY"}}}
+        (self.host / "config.yaml").write_text(yaml.safe_dump(owner))
+        (self.host / ".env").write_text("AXERA_API_KEY=fixture\nOTHER_SECRET=omit\n")
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(lambda _:bot_home.environment(bot), range(4)))
+        self.assertEqual(yaml.safe_load((profile / "config.yaml").read_text()),owner)
+        self.assertEqual(dict(dotenv_values(profile / ".env")),{"AXERA_API_KEY":"fixture"})
+        self.assertEqual({name:(base / name).read_bytes() for name in before},before)
+        (profile / "config.yaml").unlink()  # Retry after publishing only .env.
+        bot_home.environment(bot)
+        self.assertTrue((profile / "config.yaml").is_file())
+        (profile / "config.yaml").write_text("model: private\n")
+        bot_home.environment(bot)
+        self.assertEqual((profile / "config.yaml").read_text(),"model: private\n")
+        (profile / "config.yaml").unlink()
+        (profile / ".env").write_text("CUSTOM_KEY=private\n")
+        bot_home.environment(bot)
+        self.assertFalse((profile / "config.yaml").exists())
+        self.assertEqual((profile / ".env").read_text(),"CUSTOM_KEY=private\n")
+
     def test_invalid_settings_never_publish_or_echo_secrets(self):
         (self.host/"config.toml").write_text('SECRET FIXTURE = ]')
         with self.assertRaisesRegex(ValueError,"主机 codex") as caught:

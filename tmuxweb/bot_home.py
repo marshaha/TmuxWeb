@@ -93,7 +93,11 @@ def create(name, agent):
         profile = stage / PROFILES[agent][1]
         profile.mkdir(mode=0o700)
         memory = path / "MEMORY.md"
-        (stage/"SOUL.md").write_text(f"# {name}\n\n开始新对话时读取 {memory}，将需要在本 Bot 的其他 Chat 使用的约定记入该文件。\n", encoding="utf-8")
+        (stage/"SOUL.md").write_text(
+            f"# {name}\n\n在这里描述{name}的用途、说话方式，以及它绝不能做的事。\n\n"
+            f"开始新对话时读取 {memory}，将需要在本 Bot 的其他 Chat 使用的约定记入该文件。\n",
+            encoding="utf-8",
+        )
         if agent == "hermes":
             (profile/"memories").mkdir()
             (profile/"memories/MEMORY.md").touch()
@@ -167,6 +171,7 @@ def hermes_profile(base):
              Path.home() / (".hermes" + os.environ.get("HERMES_DATA_DIR_SUFFIX", "")))
     if not owner.is_absolute():
         raise ValueError("主机 Hermes 数据目录需要绝对路径")
+    source = owner
     if owner.parent.name == "profiles":
         owner = owner.parent.parent
     profiles = owner / "profiles"
@@ -179,6 +184,7 @@ def hermes_profile(base):
     except FileExistsError:
         if not alias.is_symlink() or alias.readlink() != target:
             raise ValueError("Hermes profile 名称已被其他目录使用")
+    bot_defaults.inherit_missing_hermes(source, target)
     return alias
 
 
