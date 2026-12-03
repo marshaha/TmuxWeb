@@ -8,7 +8,7 @@ import secrets
 import stat
 import tempfile
 import unicodedata
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from tmuxweb import bot_defaults
@@ -202,18 +202,48 @@ def status_options(pane):
     return {"home":directory(token.partition("/")[0])}
 
 
+@contextmanager
+def _locked_home(base):
+    fd = os.open(base, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not os.path.samestat(os.fstat(fd), base.stat()):
+            raise ValueError("Bot 已变更，请刷新列表")
+        yield
+    finally:
+        os.close(fd)
+
+
+def _live_chats(backend, ident):
+    try:
+        panes = backend.list_panes()
+    except RuntimeError as exc:
+        detail = str(exc)
+        if "no server running" in detail or ("error connecting to " in detail and "No such file or directory" in detail):
+            return []
+        raise
+    return [p for p in panes if (p.get("bot_chat") or "").startswith(ident + "/")]
+
+
+class BotInUse(ValueError):
+    pass
+
+
+def archive(backend, ident):
+    base = directory(ident)
+    with _locked_home(base):
+        get(ident)
+        if _live_chats(backend, ident):
+            raise BotInUse("请先关闭这个 Bot 的所有 Chat，再删除 Bot")
+        base.rename(base.with_name(".deleted-" + ident + "-" + secrets.token_hex(8)))
+    return {"removed": True}
+
+
 def open_chat(backend, bot, chat_id, title, command, keep_open, in_session=""):
     """Serialize first-window selection and request replay across API workers."""
     base = directory(bot["id"])
-    with (base/".launch.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            panes = backend.list_panes()
-        except RuntimeError as exc:
-            if "no server running" not in str(exc) and "No such file or directory" not in str(exc):
-                raise
-            panes = []
-        members = [p for p in panes if (p.get("bot_chat") or "").startswith(bot["id"] + "/")]
+    with _locked_home(base):
+        members = _live_chats(backend, bot["id"])
         chat_id = chat_id or secrets.token_hex(12)
         token = bot["id"] + "/" + chat_id
         for pane in members:

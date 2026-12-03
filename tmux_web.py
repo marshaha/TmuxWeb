@@ -6411,6 +6411,38 @@ def create_app(
         except (OSError, ValueError) as exc:
             raise HTTPException(422, "无法访问 Bot 文档，请检查路径、编码和 64 KiB 大小限制") from exc
 
+    async def remove_bot_for(host_id, ident):
+        if not bot_home.ID.fullmatch(ident):
+            raise HTTPException(404, "未知 Bot")
+        try:
+            if host_id == "localhost":
+                return await asyncio.to_thread(bot_home.archive, tmux, ident)
+            node = fed_node(host_id)
+            if not node or not node["enabled"]:
+                raise HTTPException(403, "需要已启用的子节点")
+            transport = federation.FedTransport(node)
+            return await asyncio.to_thread(transport.client.remove_bot, ident)
+        except (bot_home.BotInUse, federation.FederationConflict) as exc:
+            raise HTTPException(409, "请先关闭这个 Bot 的所有 Chat，再删除 Bot") from exc
+        except federation.FederationAccessError as exc:
+            raise HTTPException(403, "子节点未授予整机管理权限") from exc
+        except (federation.FederationError, RuntimeError) as exc:
+            raise HTTPException(503, "暂时无法确认 Bot 状态，请刷新后重试") from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "Bot 不存在") from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(422, "无法移除 Bot，请检查节点上的目录权限") from exc
+
+    @app.delete("/api/fed/bots/{ident}")
+    async def fed_remove_bot(request: Request, ident: str):
+        full_fed_grant(request, "admin")
+        return await remove_bot_for("localhost", ident)
+
+    @app.delete("/api/hosts/{host_id}/bots/{ident}")
+    async def remove_host_bot(request: Request, host_id: str, ident: str):
+        require_auth(request)
+        return await remove_bot_for(host_id, ident)
+
     @app.get("/api/fed/bots/{ident}/{kind}")
     async def fed_read_bot_document(request: Request, ident: str, kind: str):
         full_fed_grant(request, "admin")

@@ -113,20 +113,44 @@
 #sidebar .side-head ~ .tree-tools input{flex:1;min-width:0;border:1px solid var(--line);border-radius:8px;background:var(--card);padding:5px 8px;color:var(--ink);font:inherit}
 
 #sidebar.browsing-bots > :is(.tree-tools,#tree,#pane-list,#file-panel,#project-management,#project-actions,#project-editor){display:none!important}
-#bot-panel {min-height:0;overflow:auto;flex:1;padding:8px 12px;color:var(--ink)}
-#bot-panel[hidden],#bot-dialog [hidden] {display:none}
-#bot-panel label,#bot-form label {display:grid;gap:5px;min-width:0;font-size:.85rem}
-#bot-panel :is(button,select),#bot-form :is(input,select,textarea,button) {box-sizing:border-box;min-width:0;max-width:100%;padding:6px 9px;border:1px solid var(--line,#8888);border-radius:8px;background:var(--card,Canvas);color:inherit;font:inherit}
-#bot-panel select,#bot-form :is(select,textarea,input){width:100%}
-#bot-new {margin-top:8px}
-#bot-panel details {padding:7px 0;border-bottom:1px solid var(--line,#8888)}
-#bot-panel summary,#bot-panel a,#bot-title,#bot-error {overflow-wrap:anywhere}
-#bot-panel summary,#bot-panel button,#bot-form button {cursor:pointer}
-.bot-actions,#bot-form footer {display:flex;flex-wrap:wrap;gap:5px;margin:6px 0}
-#bot-panel a {display:block;padding:4px;color:var(--accent)}
-#bot-dialog {box-sizing:border-box;width:min(30rem,calc(100% - 24px));max-height:85dvh;overflow:auto;padding:16px;background:var(--card,Canvas);color:var(--ink,CanvasText);border:1px solid var(--line,#8888);border-radius:12px}
-#bot-dialog::backdrop {background:#0006}
+#bot-panel {min-height:0;min-width:0;overflow:auto;flex:1;padding:4px 10px 12px;color:var(--ink)}
+#bot-panel[hidden],#bot-dialog [hidden],#bot-panel nav[hidden] {display:none}
+#bot-panel button,#bot-manager button,#bot-form button {cursor:pointer;font:inherit;color:inherit}
+#bot-manage {display:inline-flex;align-items:center;gap:6px;padding:5px 8px;margin:0 0 6px;border:0;border-radius:7px;background:transparent;color:var(--muted)!important;font-size:12px!important}
+#bot-manage .ico {width:14px;height:14px}
+.bot-row {display:flex;align-items:center;gap:4px;border-radius:9px}
+#bot-manage:hover,.bot-row:hover,#bot-list a:hover {background:var(--card-hover)}
+.bot-heading {display:flex;align-items:center;gap:9px;flex:1;min-width:0;padding:6px 4px;text-align:start;border:0;background:transparent}
+.bot-avatar {display:grid;place-items:center;flex:none;width:30px;height:30px;font-size:14px;font-weight:650;color:var(--accent);background:var(--card-hover);border:1px solid var(--line);border-radius:9px}
+.bot-labels {display:grid;gap:1px;min-width:0}
+.bot-labels strong,.bot-labels small,#bot-list a {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.bot-labels strong {font-size:13px;font-weight:600}
+.bot-labels small {font-size:11px;color:var(--muted)}
+.bot-plus {flex:none;width:34px;height:36px;padding:0;border:0;border-radius:8px;background:transparent;font-size:21px!important;line-height:1}
+.bot-plus:hover,.bot-plus:focus-visible {color:var(--accent)!important;background:var(--card)}
+#bot-list nav {margin:0 4px 4px 18px;padding-inline-start:13px;border-inline-start:1px solid var(--line)}
+#bot-list nav:empty {display:none}
+#bot-list a {display:block;padding:5px 8px;border-radius:6px;font-size:13px;color:var(--muted);text-decoration:none}
+#bot-list a[aria-current=page] {color:var(--accent);background:var(--card-hover)}
+#bot-manager,#bot-dialog {box-sizing:border-box;width:min(30rem,calc(100% - 24px));max-height:85dvh;overflow:auto;padding:18px;background:var(--card,Canvas);color:var(--ink,CanvasText);border:1px solid var(--line,#8888);border-radius:14px}
+:is(#bot-manager,#bot-dialog):modal {overscroll-behavior:contain}
+:is(#bot-manager,#bot-dialog)::backdrop {background:#0006;overflow:hidden;overscroll-behavior:contain}
+#bot-manager header,.bot-manager-tools,.bot-management-row,#bot-form footer,.bot-actions {display:flex;align-items:center;gap:8px}
+#bot-manager header,.bot-management-row {justify-content:space-between}
+#bot-manager h2,#bot-title {margin:0;font-size:1.1rem;overflow-wrap:anywhere}
+#bot-manager button,#bot-manager select,#bot-form :is(input,select,textarea,button) {box-sizing:border-box;min-width:0;max-width:100%;padding:7px 10px;border:1px solid var(--line,#8888);border-radius:8px;background:var(--card,Canvas);color:inherit;font:inherit}
+#bot-manager button,#bot-form button {overflow-wrap:anywhere}
+#bot-manager-close {border:0!important;font-size:20px!important}
+.bot-manager-tools {align-items:end;margin:12px 0}
+.bot-manager-tools label {flex:1}
+.bot-management-row {border-top:1px solid var(--line);padding:10px 0;flex-wrap:wrap}
+.bot-actions {flex-wrap:wrap;gap:4px}
+.bot-actions button {font-size:12px!important}
+#bot-manager label,#bot-form label {display:grid;gap:5px;min-width:0;font-size:.85rem}
+#bot-host,#bot-form :is(input,select,textarea) {width:100%}
 #bot-form {display:grid;gap:10px}
-#bot-title,#bot-error,#bot-status:empty {margin:0}
 #bot-form textarea {resize:vertical}
-#bot-form footer {justify-content:flex-end}
+#bot-form footer {justify-content:flex-end;flex-wrap:wrap}
+#bot-status,#bot-error,#bot-manager-status,#bot-delete-note {font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+#bot-status:empty,#bot-error:empty,#bot-manager-status:empty {display:none}
+@media (pointer:coarse) {.bot-plus {width:44px;height:44px}}

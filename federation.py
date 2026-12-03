@@ -742,6 +742,9 @@ class FedClient:
         return self._post_once(path, b"{}", 100)
 
     def _post_once(self, path, body, timeout):
+        return self._write_once("POST", path, body, timeout)
+
+    def _write_once(self, method, path, body, timeout):
         client = self
         if self.fallback_url:
             # Resolve failover on a harmless read. A lost response to a write must never replay keys.
@@ -749,7 +752,7 @@ class FedClient:
             if not self._read_url:
                 raise FederationError("could not determine the reachable child address")
             client = FedClient(self._read_url, "", self.token, self.timeout)
-        return client._call("POST", path, body, {"Content-Type": "application/json"},
+        return client._call(method, path, body, {"Content-Type": "application/json"},
                             timeout=timeout, once=True)
 
     def capture(self, pane_id: str, history: int = 80, *, prefer_agent: bool = False, color: bool = False) -> str:
@@ -766,6 +769,9 @@ class FedClient:
 
     def bot_catalog(self, refresh=False):
         return self._get("/api/fed/bots" + ("?refresh=1" if refresh else ""))
+
+    def remove_bot(self, ident):
+        return self._write_once("DELETE", "/api/fed/bots/" + urllib.parse.quote(ident, safe=""), None, 30)
 
     def bot_document(self, ident, kind, payload=None):
         path = f"/api/fed/bots/{urllib.parse.quote(ident, safe='')}/{urllib.parse.quote(kind, safe='')}"

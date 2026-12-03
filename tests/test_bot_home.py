@@ -25,6 +25,29 @@ class BotHomeTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_delete_archives_only_an_inactive_bot_and_preserves_shared_credentials(self):
+        backend = FakeTmux()
+        bot = bot_home.create("评审", "kimi")
+        base = bot_home.directory(bot["id"])
+        outside = self.work/"shared-token"
+        outside.write_text("fixture")
+        (base/".kimi-code"/"shared").symlink_to(outside)
+        member = {"bot_chat":bot["id"] + "/" + "1"*24}
+        backend.panes.append(member)
+        with self.assertRaises(bot_home.BotInUse):
+            bot_home.archive(backend, bot["id"])
+        backend.panes.remove(member)
+        with patch.object(backend,"list_panes",side_effect=RuntimeError("connection refused")):
+            with self.assertRaises(RuntimeError):
+                bot_home.archive(backend,bot["id"])
+        self.assertEqual(bot_home.get(bot["id"]),bot)
+        self.assertEqual(bot_home.archive(backend,bot["id"]),{"removed":True})
+        self.assertFalse(base.exists())
+        self.assertFalse(bot_home.listing())
+        self.assertEqual(outside.read_text(),"fixture")
+        archived, = base.parent.glob(".deleted-*")
+        self.assertTrue((archived/".kimi-code/shared").is_symlink())
+
     def test_publish_once_and_isolate_all_profiles(self):
         with ThreadPoolExecutor(max_workers=4) as pool:
             records = list(pool.map(lambda _:bot_home.create("构建 Bot", "codex"), range(4)))
@@ -176,6 +199,11 @@ class BotHomeTests(unittest.TestCase):
             self.assertEqual(Path(second.json()["session"]["path"]).parent,Path(bot["home"])/"chats")
             self.assertEqual(len(backend.created),2)
             self.assertFalse(parent_backend.created)
+            endpoint = "/api/fed/bots/"+bot["id"]
+            self.assertEqual(child.delete(endpoint,headers={"Authorization":"Bearer "+limited}).status_code,403)
+            self.assertEqual(child.delete(endpoint,headers={"Authorization":"Bearer "+token}).status_code,409)
+            backend.panes[:] = [p for p in backend.panes if not p.get("bot_chat")]
+            self.assertTrue(parent.delete(doc.rsplit("/",1)[0]).json()["removed"])
             with parent_nodes.lock, parent_nodes.connection:
                 parent_nodes.connection.execute("UPDATE fed_nodes SET enabled=0 WHERE id=?", (node,))
             self.assertEqual(parent.get("/api/hosts/"+node+"/agents").status_code,403)

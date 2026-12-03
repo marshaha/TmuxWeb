@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.55.0
+
+- Browse Bot chats across enabled nodes in one sidebar. Start a Chat from its Bot row and manage creation, documents and removal in Bot 管理. Removing an inactive Bot archives its local files.
+
 ## 0.54.0
 
 - Seed new bots with model and provider settings on their owning node, preserving separate history, Soul and Memory. Reuse native login storage where supported.
