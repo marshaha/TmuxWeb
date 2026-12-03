@@ -107,8 +107,15 @@ def restart_info(pid, home, proc=Path("/proc"), *, profile_home=None):
     try:
         home = profile_home or home
         env = (proc/child/"environ").read_bytes().split(b"\0")
-        if any(v.startswith(b"HERMES_HOME=") and v.split(b"=",1)[1] not in (b"",os.fsencode(home/".hermes")) for v in env):
-            return dict(result, restart_error="此 Hermes 使用独立配置目录，已保留进程")
+        active = next((os.fsdecode(v.split(b"=", 1)[1]) for v in env if v.startswith(b"HERMES_HOME=")), "")
+        if active and active != str(home / ".hermes"):
+            # A named Bot profile and its private data directory are the same directory.
+            try:
+                matches_bot = profile_home is not None and Path(active).is_absolute() and (home / ".hermes").samefile(active)
+            except OSError:
+                matches_bot = False
+            if not matches_bot:
+                return dict(result, restart_error="此 Hermes 使用独立配置目录，已保留进程")
         with closing(sqlite3.connect((home/".hermes/state.db").as_uri()+"?mode=ro", uri=True, timeout=2)) as db:
             row = db.execute("SELECT id FROM sessions WHERE id=? AND cwd=?", (session,data["cwd"])).fetchone()
         if row:
@@ -450,7 +457,10 @@ os.execv(args[0], args)
 """
     args = ["python3", "-I", "-c", bootstrap, program]
     if runner is None:
-        env_args = {"env":dict(os.environ, HERMES_HOME=str(profile_home/".hermes"))} if profile_home else {}
+        env_args = {}
+        if profile_home:
+            from tmuxweb.bot_home import hermes_profile
+            env_args["env"] = dict(os.environ, HERMES_HOME=str(hermes_profile(profile_home)))
         proc = subprocess.run([sys.executable, *args[1:]], input=body, capture_output=True, timeout=9, **env_args)
     else:
         proc = runner.run(shlex.join(args), input_bytes=body, timeout=9, resolve_tmux=False)

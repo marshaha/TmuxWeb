@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.1
+
+- Launch Hermes bots as named profiles of the node’s installation so new chats, resumed sessions and interaction helpers reuse its Python environment. Existing bot data stays in place.
+
 ## 0.53.0
 
 - Add a shared Bot sidebar to Chat, Home and Grid. Pick a node, start a bot or a child chat, and edit the bot’s Soul and Memory with revision checks. Registered child nodes gain a configurable bot creation switch. Existing enabled registrations retain access.

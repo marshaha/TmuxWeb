@@ -137,9 +137,40 @@ def binding(pane):
     return get(bot), path
 
 
+def hermes_profile(base):
+    """Register this bot as a named profile of the node's Hermes installation.
+
+    Hermes derives its dependency root from the *spelling* of HERMES_HOME.
+    Keep existing bot data in place, including sessions opened by older launches.
+    """
+    target = base / ".hermes"
+    if base != directory(base.name) or base.is_symlink() or target.is_symlink() or not target.is_dir():
+        raise ValueError("Hermes Bot 配置目录无效")
+    configured = os.environ.get("HERMES_HOME")
+    owner = (Path(configured).expanduser() if configured else
+             Path.home() / (".hermes" + os.environ.get("HERMES_DATA_DIR_SUFFIX", "")))
+    if not owner.is_absolute():
+        raise ValueError("主机 Hermes 数据目录需要绝对路径")
+    if owner.parent.name == "profiles":
+        owner = owner.parent.parent
+    profiles = owner / "profiles"
+    profiles.mkdir(parents=True, exist_ok=True, mode=0o700)
+    alias = profiles / ("tmuxweb-" + base.name)
+    if (profiles / ".deleted" / alias.name).exists():
+        raise ValueError("此 Bot 的 Hermes profile 已标记删除")
+    try:
+        alias.symlink_to(target, target_is_directory=True)
+    except FileExistsError:
+        if not alias.is_symlink() or alias.readlink() != target:
+            raise ValueError("Hermes profile 名称已被其他目录使用")
+    return alias
+
+
 def environment(bot):
     key, folder = PROFILES[bot["agent"]]
-    return {key: str(directory(bot["id"])/folder)}
+    base = directory(bot["id"])
+    profile = hermes_profile(base) if bot["agent"] == "hermes" else base / folder
+    return {key: str(profile)}
 
 
 def status_options(pane):
@@ -166,6 +197,8 @@ def open_chat(backend, bot, chat_id, title, command, keep_open, in_session=""):
         for pane in members:
             if pane["bot_chat"] == token:
                 return {"session": pane["session"], "pane_id": pane["id"], "path": str(chat_path(bot["id"], chat_id))}
+        if bot["agent"] == "hermes":
+            hermes_profile(base)
         try:
             path = reserve_chat(bot, chat_id)
         except FileExistsError as exc:

@@ -21,7 +21,7 @@ class BotHomeTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.work = Path(tmp.name)
-        env = patch.dict(os.environ, {"TMUXWEB_BOTS_DIR":str(self.work/"bots")})
+        env = patch.dict(os.environ, {"TMUXWEB_BOTS_DIR":str(self.work/"bots"), "HERMES_HOME":str(self.work/"owner")})
         env.start()
         self.addCleanup(env.stop)
 
@@ -35,7 +35,10 @@ class BotHomeTests(unittest.TestCase):
             with self.subTest(agent=agent):
                 bot = bot_home.create("test "+agent, agent)
                 base = bot_home.directory(bot["id"])
-                self.assertEqual(bot_home.environment(bot), {variable:str(base/dirname)})
+                profile = Path(bot_home.environment(bot)[variable])
+                self.assertEqual(profile.resolve(), base/dirname)
+                if agent == "hermes":
+                    self.assertEqual(profile.parent, self.work/"owner/profiles")
                 first, second = (bot_home.reserve_chat(bot) for _ in range(2))
                 self.assertNotEqual(first, second)
                 self.assertEqual(first.parent, base/"chats")
@@ -51,6 +54,29 @@ class BotHomeTests(unittest.TestCase):
         self.assertEqual(len(bot_home.listing()), 5)
         with self.assertRaises(ValueError):
             bot_home.get(damaged.name)
+
+    def test_legacy_hermes_home_becomes_named_profile_without_copying(self):
+        bot = bot_home.create("已有 Bot","hermes")
+        base = bot_home.directory(bot["id"])
+        data = base/".hermes"
+        (data/"state.db").write_bytes(b"existing history")
+        (data/"installs").mkdir()
+        other = bot_home.create("另一个 Bot","hermes")
+        with ThreadPoolExecutor(4) as pool:
+            aliases = list(pool.map(lambda _:bot_home.hermes_profile(base), range(8)))
+        a, b = aliases[0], Path(bot_home.environment(other)["HERMES_HOME"])
+        self.assertEqual(len(set(aliases)),1)
+        self.assertEqual(a.parent,b.parent)
+        self.assertFalse(a.samefile(b))
+        self.assertTrue((a/"state.db").samefile(data/"state.db"))
+        self.assertFalse((b/"state.db").exists())
+        with patch.dict(os.environ, HERMES_HOME=str(b)):
+            self.assertEqual(bot_home.hermes_profile(base),a)
+        a.unlink()
+        a.symlink_to(b)
+        with self.assertRaisesRegex(ValueError,"名称已被其他目录使用"):
+            bot_home.hermes_profile(base)
+        self.assertEqual(a.readlink(),b)
 
     @unittest.skipUnless(shutil.which("tmux"), "requires tmux")
     def test_four_launches_replay_and_resume_on_private_socket(self):
@@ -70,13 +96,14 @@ class BotHomeTests(unittest.TestCase):
             script.chmod(0o700)
             catalog.append({"name":agent,"path":str(script)})
             bot = bot_home.create(agent,agent)
+            launch_home = bot_home.environment(bot)[key]
             chats = []
             for i in (1,2):
                 ident = str(i)*24
                 result = bot_home.open_chat(backend,bot,ident,"chat", [str(script)],True)
                 chats.append(result)
                 seen = Path(result["path"])/"observed"
-                self.await_text(seen, str(bot_home.directory(bot["id"])/folder))
+                self.await_text(seen, launch_home)
                 self.assertEqual(seen.read_text().splitlines()[0], result["path"])
                 replay = bot_home.open_chat(backend,bot,ident,"chat", [str(script)],True)
                 self.assertEqual(result["pane_id"],replay["pane_id"])
@@ -88,7 +115,7 @@ class BotHomeTests(unittest.TestCase):
                 backend.restart_resume(pane["id"],[agent,"resume-fixture"],pane)
             self.await_text(Path(chats[1]["path"])/"observed","resume-fixture")
             self.assertEqual((Path(chats[1]["path"])/"observed").read_text().splitlines(),
-                             [chats[1]["path"],str(bot_home.directory(bot["id"])/folder),"resume-fixture"])
+                             [chats[1]["path"],launch_home,"resume-fixture"])
         self.assertEqual(len(backend.list_panes()),8)
 
     def test_federation_uses_owner_home_and_checks_admin_scope(self):
