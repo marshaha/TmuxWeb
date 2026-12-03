@@ -47,4 +47,4 @@ PY
 
 ## 更多
 
-[使用手册](docs/guide-zh.md) · [多主机与联邦授权](docs/federation.md) · [Chat 交互](docs/chat-interactions.md) · [更新记录](CHANGELOG.md) · [许可证](LICENSE)
+[使用手册](docs/guide-zh.md) · [Bot 与分 Chat](docs/bots.md) · [多主机与联邦授权](docs/federation.md) · [Chat 交互](docs/chat-interactions.md) · [更新记录](CHANGELOG.md) · [许可证](LICENSE)

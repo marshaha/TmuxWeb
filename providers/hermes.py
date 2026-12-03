@@ -54,7 +54,8 @@ def hermes_resolve_session_file(home, cwd, title, screen=None, hint=None):
 REMOTE_NATIVE_FORM = True
 
 
-def native_form(transport, local, actual, pid, provider_for, submission):
+def native_form(transport, local, actual, pid, provider_for, submission, *, home=None):
     """Hermes verifies the live gateway owner locally or through the host transport."""
     import hermes_forms
-    return hermes_forms.on_host(actual, pid, submission, None if transport is local else transport)
+    return hermes_forms.on_host(actual, pid, submission, None if transport is local else transport,
+                                **({"profile_home":home} if home else {}))

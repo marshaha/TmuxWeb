@@ -1634,14 +1634,55 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(state.mode==='terminal')connectTerminal(state.selected,true);
     else connectTranscript(state.selected,true);}
   function closeConnections(keepTerminal){cancelScheduledTranscriptRender();stopLiveTail();state.termPending='';state.viewportFitTimers.forEach(clearTimeout);state.viewportFitTimers=[];if(state.ws){state.ws.close();state.ws=null;}if(state.termWs){state.termWs.close();state.termWs=null;}if(state.transcriptTimer){clearTimeout(state.transcriptTimer);state.transcriptTimer=null;}if(state.resizeObserver){state.resizeObserver.disconnect();state.resizeObserver=null;}if(!keepTerminal&&state.xterm){state.xterm.dispose();state.xterm=null;state.fit=null;$('terminal-host').innerHTML='';}}
-  async function loadSessionAgents(hostId){const select=$('session-agent');
+  let sessionCatalogRequest=0;
+  function syncBotFields(){
+    const picker=$('session-bot'), choice=picker.value, creating=choice==='new';
+    const agent=$('session-agent'), option=picker.selectedOptions[0];
+    $('session-bot-name-field').hidden=!creating;
+    $('session-bot-name').required=creating;
+    $('session-path-field').hidden=!!choice;
+    agent.disabled=!!choice && !creating;
+    for(const item of agent.options){
+      item.disabled=!!choice && !item.dataset.botAgent;
+    }
+    if(agent.disabled)agent.value=option.dataset.agent||'';
+    else if(creating && !agent.selectedOptions[0]?.dataset.botAgent)
+      agent.value=Array.from(agent.options).find(item=>item.dataset.botAgent)?.value||'';
+    const anchor=$('session-dialog').dataset.anchor;
+    $('session-name-label').textContent=choice?'分 Chat 名称（可选）':anchor?'窗口名称（可选）':'会话名称';
+    $('session-name').required=!anchor && !choice;
+    $('session-name').placeholder=choice?'默认使用工具名':anchor?'默认使用工具名或 shell':'my-agent';
+    syncAgentHint();
+  }
+  async function loadSessionAgents(hostId){const select=$('session-agent'), request=++sessionCatalogRequest;
+    const picker=$('session-bot');
+    picker.replaceChildren(new Option('普通会话',''));
+    picker.disabled=false;
+    $('session-bot-field').hidden=true;
+    select.disabled=false;
     $('session-kimi-mode').hidden=true;$('session-kimi-chat').value='terminal';
     select.innerHTML='<option value="">无（普通 shell）</option>';$('session-args-field').hidden=true;$('session-args').value='';
     try{const data=await api(`/api/hosts/${encodeURIComponent(hostId)}/agents`);
-      if(state.sessionHost!==hostId)return;
+      if(state.sessionHost!==hostId || request!==sessionCatalogRequest)return;
       select.dataset.structuredChat=(data.structured_chat || (data.kimi_chat ? ['kimi'] : [])).join(' ');
       for(const agent of data.agents||[]){const option=document.createElement('option');option.value=agent.name;
-        option.textContent=agent.label||agent.name;option.dataset.path=agent.path||'';select.appendChild(option);}
+        option.textContent=agent.label||agent.name;option.dataset.path=agent.path||'';
+        if(data.bot_agents?.includes(agent.name))option.dataset.botAgent='1';
+        select.appendChild(option);}
+      const anchorId=$('session-dialog').dataset.anchor;
+      const anchorPane=state.panes.find(p=>p.id===anchorId);
+      if(data.bot_agents?.length && (!anchorId || anchorPane?.bot_chat)){
+        picker.add(new Option('＋ 新建 Bot','new'));
+        for(const bot of data.bots||[]){
+          const option=new Option(bot.name+' · '+bot.agent,bot.id);
+          option.dataset.agent=bot.agent;
+          option.dataset.home=bot.home;
+          picker.add(option);
+        }
+        $('session-bot-field').hidden=false;
+        if(anchorPane?.bot_chat){picker.value=anchorPane.bot_chat.split('/')[0];picker.disabled=true;}
+      }
+      syncBotFields();
       syncAgentHint();
       select.dataset.count=String((data.agents||[]).length);
       if(!(data.agents||[]).length){const option=document.createElement('option');option.value='';option.disabled=true;
@@ -1652,11 +1693,22 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const managedChat=!!select.value && (select.dataset.structuredChat || '').split(' ').includes(select.value) && (state.sessionHost||'localhost')==='localhost';
     $('session-kimi-mode').hidden=!managedChat;
     $('session-args-field').hidden=!select.value || managedChat && $('session-kimi-chat').value==='acp';
+    if($('session-bot').value)$('session-args-field').hidden=true;
     if(!managedChat)$('session-kimi-chat').value='terminal';
+    if($('session-bot').value){
+      const home=$('session-bot').selectedOptions[0]?.dataset.home;
+      hint.textContent=home?'Bot home：'+home:'每个 Bot 有独立 home，每个分 Chat 在 chats/ 下使用独立工作目录。';
+      hint.hidden=false;return;
+    }
     hint.textContent=path?`将运行：${option.textContent} · ${path}`:'';hint.hidden=!path;}
   function openSessionDialog(hostId,path,anchor='',session=''){
     state.sessionHost=hostId;
     $('session-dialog').dataset.anchor=anchor;
+    $('session-dialog').dataset.chatId=Array.from(crypto.getRandomValues(new Uint8Array(12)), b=>b.toString(16).padStart(2,'0')).join('');
+    $('session-bot-name').value='';
+    $('session-bot-name').required=false;
+    $('session-bot-name-field').hidden=true;
+    $('session-path-field').hidden=false;
     $('session-dialog-title').textContent=anchor?'新建 pane':'新建 tmux 会话';
     $('session-name-label').textContent=anchor?'窗口名称（可选）':'会话名称';
     $('session-name').required=!anchor;
@@ -1668,12 +1720,16 @@ import {marked} from '/assets/marked.esm.js?v=1';
     $('session-name').focus();}
   let launchingPane=null;
   async function submitSessionForm(){const hostId=state.sessionHost||'localhost';const anchor=$('session-dialog').dataset.anchor;
-    const name=$('session-name').value.trim()||(anchor?($('session-agent').value||'shell'):'');
+    const botChoice=$('session-bot').value;
+    const name=$('session-name').value.trim()||((anchor || botChoice)?($('session-agent').value||'shell'):'');
     if(!name){$('session-status').textContent='请填写会话名称';return;}
     const agent=$('session-agent').value;
+    if(botChoice && !agent){$('session-status').textContent='本机尚未安装该 harness';return;}
+    const bot=botChoice ? {chat_id:$('session-dialog').dataset.chatId,
+      ...(botChoice==='new'?{bot_name:$('session-bot-name').value.trim()}:{bot_id:botChoice})} : {};
     $('session-create').disabled=true;$('session-status').textContent='正在创建会话…';
     try{const result=await api(anchor?`/api/panes/${encodeURIComponent(anchor)}/windows`:'/api/sessions',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({host:hostId,name,path:$('session-path').value.trim(),
+      body:JSON.stringify({host:hostId,name,...bot,path:botChoice?'':$('session-path').value.trim(),
         agent,agent_args:$('session-args-field').hidden?'':$('session-args').value.trim(),
         structured_chat:!$('session-kimi-mode').hidden && $('session-kimi-chat').value==='acp'})});
       state.treeOpen.add(hostId);if(result.session&&result.session.session)state.treeOpen.add(`${hostId}/${result.session.session}`);
@@ -4040,7 +4096,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   $('pane-search').addEventListener('input',event=>{if(!event.isComposing)updatePaneSearch(event.target.value);});
   $('pane-search').addEventListener('compositionend',event=>updatePaneSearch(event.target.value));
   $('pane-search').addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();event.stopPropagation();clearPaneSearch();}});
-  $('grid-add').onclick=()=>{if(!state.selected){showError('先选择一个 pane');return;}location='/grid?add='+encodeURIComponent(state.selected);};$('session-form').onsubmit=e=>{e.preventDefault();submitSessionForm();};$('session-cancel').onclick=()=>$('session-dialog').close();$('session-kimi-chat').onchange=syncAgentHint;$('session-agent').onchange=()=>{const on=!!$('session-agent').value;$('session-args-field').hidden=!on;syncAgentHint();if(on)$('session-args').focus();};
+  $('grid-add').onclick=()=>{if(!state.selected){showError('先选择一个 pane');return;}location='/grid?add='+encodeURIComponent(state.selected);};$('session-form').onsubmit=e=>{e.preventDefault();submitSessionForm();};$('session-cancel').onclick=()=>$('session-dialog').close();$('session-bot').onchange=syncBotFields;$('session-kimi-chat').onchange=syncAgentHint;$('session-agent').onchange=()=>{const on=!!$('session-agent').value;$('session-args-field').hidden=!on;syncAgentHint();if(on)$('session-args').focus();};
   $('task-recipient').onclick=()=>{
     taskRecipients.delete(state.selected);
     syncSendButton();

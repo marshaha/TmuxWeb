@@ -42,7 +42,7 @@ def _cli_args(process, home, *, strict):
     return None
 
 
-def _terminal_owner(pid, home, *, children=False, proc=Path("/proc")):
+def _terminal_owner(pid, home, *, children=False, proc=Path("/proc"), profile_home=None):
     """Bind the pane tty, foreground process group and breadcrumb lifetime."""
     try:
         pid = str(int(pid))
@@ -70,7 +70,7 @@ def _terminal_owner(pid, home, *, children=False, proc=Path("/proc")):
             return None
         child, ticks, args = matches[0]
         key = "tty-" + tty.strip("/").replace("/", "-")
-        data = json.loads((home/".hermes/terminal-sessions"/key).read_text())
+        data = json.loads(((profile_home or home)/".hermes/terminal-sessions"/key).read_text())
         boot = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
         started = boot + int(ticks) / os.sysconf("SC_CLK_TCK")
         if not started <= data["ts"] <= time.time()+1 or not short(data.get("session_id"), 160):
@@ -80,16 +80,16 @@ def _terminal_owner(pid, home, *, children=False, proc=Path("/proc")):
         return None
 
 
-def terminal_session(pid, home, *, include_children=False):
-    owner = _terminal_owner(pid, home, children=include_children)
+def terminal_session(pid, home, *, include_children=False, profile_home=None):
+    owner = _terminal_owner(pid, home, children=include_children, **({"profile_home":profile_home} if profile_home else {}))
     if owner:
         data, child, ticks, _ = owner
         return data["session_id"], f"tty:{child}:{ticks}", "live", ""
 
 
-def restart_info(pid, home, proc=Path("/proc")):
+def restart_info(pid, home, proc=Path("/proc"), *, profile_home=None):
     """Read only the foreground CLI's own conversation in the default Hermes database."""
-    owner = _terminal_owner(pid, home, children=True, proc=proc)
+    owner = _terminal_owner(pid, home, children=True, proc=proc, **({"profile_home":profile_home} if profile_home else {}))
     if not owner:
         return {}
     data, child, ticks, args = owner
@@ -105,6 +105,7 @@ def restart_info(pid, home, proc=Path("/proc")):
     if args and not continuing and args not in ([b"--resume", session.encode()], [b"-r", session.encode()]):
         return dict(result, restart_error="Hermes 启动参数或原会话已变化，已保留进程")
     try:
+        home = profile_home or home
         env = (proc/child/"environ").read_bytes().split(b"\0")
         if any(v.startswith(b"HERMES_HOME=") and v.split(b"=",1)[1] not in (b"",os.fsencode(home/".hermes")) for v in env):
             return dict(result, restart_error="此 Hermes 使用独立配置目录，已保留进程")
@@ -117,9 +118,9 @@ def restart_info(pid, home, proc=Path("/proc")):
     return result
 
 
-def binding(pane, pid, home):
+def binding(pane, pid, home, *, profile_home=None):
     path = home / ".config/tmuxweb-agent/interactions.sqlite3"
-    native = terminal_session(pid, home)
+    native = terminal_session(pid, home, **({"profile_home":profile_home} if profile_home else {}))
     if not native or not path.is_file():
         return native
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.5)) as db:
@@ -382,8 +383,9 @@ async def respond(client, session, snapshot, form, rid, submission, answers, cur
 
 async def local(args):
     pane, pid = args["pane"], args["pid"]
+    profile_home = Path(args["profile_home"]) if args.get("profile_home") else None
     def read():
-        return binding(pane, pid, Path.home())
+        return binding(pane, pid, Path.home(), **({"profile_home":profile_home} if profile_home else {}))
     receipts = None
     if args.get("submission") is not None:
         receipts = Receipts(Path.home()/".config/tmuxweb-agent", pane, pid, args["submission"])
@@ -397,7 +399,7 @@ async def local(args):
     from hermes_cli.gateway_runtime import attachable, discover_gateway_endpoint, gateway_profile_home
     from hermes_constants import get_hermes_home
     profile = Path(get_hermes_home()).resolve()
-    if profile != (Path.home()/".hermes").resolve():
+    if profile != ((profile_home or Path.home())/".hermes").resolve():
         return {"status": "unavailable"}
     owner = discover_gateway_endpoint(gateway_profile_home(profile), timeout=1)
     if not attachable(owner) or not owner.endpoint:
@@ -417,15 +419,16 @@ _cursors = OrderedDict()
 _cursor_lock = threading.Lock()
 
 
-def on_host(pane, pid, submission, runner=None):
+def on_host(pane, pid, submission, runner=None, *, profile_home=None):
     import shlex
     import subprocess
 
     key = (str(getattr(runner, "host", {}).get("id", "")), pane, pid)
     with _cursor_lock:
         cursor = _cursors.get(key)
-    body = json.dumps({"pane": pane, "pid": pid, "submission": submission, "cursor": cursor}).encode()
-    if runner is None and submission is None and not binding(pane, pid, Path.home()):
+    options = {"profile_home":str(profile_home)} if profile_home else {}
+    body = json.dumps({"pane": pane, "pid": pid, "submission": submission, "cursor": cursor, **options}).encode()
+    if runner is None and submission is None and not binding(pane, pid, Path.home(), **({"profile_home":profile_home} if profile_home else {})):
         return {"status": "closed"}
     program = Path(__file__).read_text()
     # Hermes' packaged launcher selects the generation and ABI for this checkout.
@@ -447,7 +450,8 @@ os.execv(args[0], args)
 """
     args = ["python3", "-I", "-c", bootstrap, program]
     if runner is None:
-        proc = subprocess.run([sys.executable, *args[1:]], input=body, capture_output=True, timeout=9)
+        env_args = {"env":dict(os.environ, HERMES_HOME=str(profile_home/".hermes"))} if profile_home else {}
+        proc = subprocess.run([sys.executable, *args[1:]], input=body, capture_output=True, timeout=9, **env_args)
     else:
         proc = runner.run(shlex.join(args), input_bytes=body, timeout=9, resolve_tmux=False)
     result = json.loads(proc.stdout) if proc.returncode == 0 else {"status": "unavailable"}

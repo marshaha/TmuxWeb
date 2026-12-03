@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.52.0
+
+- Create a node-owned bot home for installed Hermes, Kimi, Codex and Claude Code. Each Chat starts in its own subdirectory, with native profile state shared within the bot. Open another Chat from the host or the bot session.
+
 ## 0.51.0
 
 - Add durable asynchronous receipts to device-bound host relay. A stable request ID deduplicates submissions, and the originating device collects marked results for its original conversation after reconnecting.

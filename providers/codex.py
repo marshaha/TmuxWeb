@@ -115,7 +115,7 @@ def codex_resolve_session_file(home, cwd, title, screen=None, hint=None):
     return None
 
 
-def native_form(transport, local, actual, pid, provider_for, submission):
+def native_form(transport, local, actual, pid, provider_for, submission, *, home=None):
     """Codex uses a local owner socket. A federation peer runs this on its own host."""
     import asyncio
     from pathlib import Path
@@ -129,4 +129,4 @@ def native_form(transport, local, actual, pid, provider_for, submission):
             return "", "", ""
         return transport.capture(actual, 80, pane=pane, visible_only=True), pane.get("title", ""), pane.get("path", "")
 
-    return asyncio.run(codex_forms.on_host(Path.home(), actual, pid, snapshot, submission))
+    return asyncio.run(codex_forms.on_host(home or Path.home(), actual, pid, snapshot, submission))

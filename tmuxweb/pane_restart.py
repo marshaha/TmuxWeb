@@ -40,7 +40,7 @@ def _valid_session_id(session_id) -> bool:
     return isinstance(session_id, str) and SESSION_ID_RE.match(session_id) is not None
 
 
-def guarded_respawn(pane_id, pid, argv, catalog):
+def guarded_respawn(pane_id, pid, argv, catalog, *, environment=None, cwd="#{pane_current_path}"):
     """Let tmux compare the pane and PID in the same queue as the respawn."""
     if not re.fullmatch(r"%[0-9]+", pane_id) or not re.fullmatch(r"[1-9][0-9]*", str(pid)):
         raise RestartResumeError("无法确认原窗格进程")
@@ -50,7 +50,8 @@ def guarded_respawn(pane_id, pid, argv, catalog):
         raise RestartResumeError("找不到升级后的可执行文件")
     # One tmux command string. Only the trusted catalog supplies the executable.
     launch = '"$@"; code=$?; printf "\\nCLI exited (%s)\\n" "$code"; exec "${SHELL:-/bin/sh}"'
-    command = shlex.join(["respawn-pane", "-k", "-t", pane_id, "-c", "#{pane_current_path}",
+    env_args = [arg for key, value in (environment or {}).items() for arg in ("-e", f"{key}={value}")]
+    command = shlex.join(["respawn-pane", "-k", "-t", pane_id, "-c", cwd, *env_args,
                           "/bin/sh", "-c", launch, "tmuxweb-resume", binary, *argv[1:]])
     return ("if-shell", "-F", "-t", pane_id, f"#{{==:#{{pane_pid}},{pid}}}",
             command, "display-message -p changed")

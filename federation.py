@@ -755,6 +755,15 @@ class FedClient:
         return self._call("POST", "/api/fed/sessions/rename", body,
                           {"Content-Type": "application/json"}, timeout=30)
 
+    def bot_catalog(self, refresh=False):
+        return self._get("/api/fed/bots" + ("?refresh=1" if refresh else ""))
+
+    def bot_chat(self, payload, anchor=""):
+        url = "/api/fed/bot-chats"
+        if anchor:
+            url += "?" + urllib.parse.urlencode({"anchor":anchor})
+        return self._post_once(url, json.dumps(payload).encode(), 60)
+
     def new_window(self, pane_id, payload):
         quoted = urllib.parse.quote(pane_id, safe="")
         return self._post_once(f"/api/fed/panes/{quoted}/windows", json.dumps(payload).encode(), 60)

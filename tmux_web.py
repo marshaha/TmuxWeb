@@ -33,6 +33,7 @@ from tmuxweb import git_tools
 import chat_ipc
 import claude_chat
 import kimi_acp
+from tmuxweb import bot_home
 from tmuxweb import agent_calls
 from tmuxweb import chat_handoff
 from tmuxweb import event_log
@@ -594,7 +595,8 @@ class TmuxBackend:
         return completed.stdout.decode(errors="replace")
 
     def create_session(self, name: str, path: str = "", command: list[str] | None = None,
-                       create_dir: bool = True, keep_open: bool = True, *, in_session: str = "") -> dict:
+                       create_dir: bool = True, keep_open: bool = True, *, in_session: str = "", bot: dict | None = None,
+                       chat_title: str = "") -> dict:
         try:
             name = normalize_session_name(name)
         except ValueError as exc:
@@ -618,17 +620,28 @@ class TmuxBackend:
             directory = str(resolved)
         args = (["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={in_session}:", "-n", name]
                 if in_session else ["new-session", "-d", "-s", name])
+        if bot:
+            if not in_session:
+                args += ["-P", "-F", "#{pane_id}", "-n", chat_title or name]
+            for key, value in bot_home.environment(bot).items():
+                args += ["-e", f"{key}={value}"]
         if directory:
             args += ["-c", directory]
         if command:
             args += [agent_catalog.with_keep_open(command) if keep_open else agent_catalog.render(command)]
         try:
             output = self._run(*args)
+            if bot:
+                pid = output.strip()
+                if not PANE_RE.fullmatch(pid):
+                    raise TmuxError("tmux 未返回 Bot 窗格编号")
+                self._run("set-option", "-p", "-t", pid, "@tmuxweb_bot_chat",
+                          bot["id"] + "/" + Path(directory).name)
         except TmuxError as exc:
             if "duplicate session" in str(exc):
                 raise TmuxError("session already exists: %s" % name) from exc
             raise
-        return {"session": in_session or name, **({"pane_id": output.strip()} if in_session else {}),
+        return {"session": in_session or name, **({"pane_id": output.strip()} if in_session or bot else {}),
                 "path": directory, "created_dir": made_directory,
                 "command": agent_catalog.render(command) if command else ""}
 
@@ -718,13 +731,13 @@ class TmuxBackend:
             "#{session_name}", "#{window_index}", "#{window_name}", "#{pane_index}",
             "#{pane_current_command}", HARNESS_TITLE_FORMAT, "#{pane_current_path}",
             "#{pane_active}", "#{pane_width}", "#{pane_height}", "#{window_activity}",
-            "#{pane_pid}", "#{@tmuxweb_status}", "#{@tmuxweb_name}",
+            "#{pane_pid}", "#{@tmuxweb_status}", "#{@tmuxweb_name}", "#{@tmuxweb_bot_chat}",
         ])
         raw = self._run("list-panes", "-a", "-F", format_string)
         panes = []
         for line in raw.splitlines():
             fields = line.split(FIELD_SEPARATOR)
-            if len(fields) not in (12, 13, 14, 15, 16):
+            if len(fields) not in (12, 13, 14, 15, 16, 17):
                 continue
             pane_id, target, session, window, window_name, index, command, title, path, active, width, height = fields[:12]
             activity = fields[12] if len(fields) > 12 else ""
@@ -745,9 +758,11 @@ class TmuxBackend:
                 "width": int(width),
                 "height": int(height),
             }
-            if len(fields) in (15, 16) and script_report(fields[14], pane_pid):
+            if len(fields) >= 15 and script_report(fields[14], pane_pid):
                 pane["script_signal"] = fields[14]
-            if len(fields) == 16 and fields[15].strip():
+            if len(fields) == 17 and fields[16]:
+                pane["bot_chat"] = fields[16]
+            if len(fields) >= 16 and fields[15].strip():
                 # 用户给这段对话起的名字：pane_title 会被程序不停覆盖，窗口名和
                 # 侧栏共用，所以单独放一个 pane option
                 pane["custom_name"] = fields[15].strip()
@@ -824,7 +839,9 @@ class TmuxBackend:
         pid = self.pane_pid(pane_id)
         provider = pane.get("provider") or transcript_reader.provider_for_command(pane.get("command"))
         if pid and provider == "hermes":
-            native = hermes_forms.restart_info(pid, Path.home())
+            bound = bot_home.binding(pane)
+            native = (hermes_forms.restart_info(pid, Path.home(), profile_home=bot_home.directory(bound[0]["id"]))
+                      if bound else hermes_forms.restart_info(pid, Path.home()))
             if native:
                 return native
         argv: list[str] = []
@@ -841,7 +858,11 @@ class TmuxBackend:
                 "argv": argv, "pane_pid": pid}
 
     def restart_resume(self, pane_id, argv, pane=None, term_wait=None):
-        command = pane_restart.guarded_respawn(pane_id, pane["pane_pid"], argv, agent_catalog.probe_local())
+        bound = bot_home.binding(pane)
+        if bound and argv[0] != bound[0]["agent"]:
+            raise pane_restart.RestartResumeError("当前 harness 与 Bot 不匹配")
+        options = {"environment": bot_home.environment(bound[0]), "cwd": str(bound[1])} if bound else {}
+        command = pane_restart.guarded_respawn(pane_id, pane["pane_pid"], argv, agent_catalog.probe_local(), **options)
         if self._run(*command).strip():
             raise pane_restart.RestartResumeError("窗格进程已变化，请刷新")
         invalidate_process_table()
@@ -853,13 +874,16 @@ class TmuxBackend:
         # produces transcripts here and on SSH remote hosts.
         if pane is None:
             pane = self.validate_pane(pane_id)
+        bound = bot_home.binding(pane)
+        home = bot_home.directory(bound[0]["id"]) if bound else Path.home()
+        cwd = str(bound[1]) if bound else pane.get("path", "")
         managed_claude = chat_ipc.available(pane.get("pane_pid"), "claude")
         if managed_claude:
             binding = chat_ipc.query(pane.get("pane_pid"), pane_id, {"binding": True}, provider="claude")
             session = binding.get("session", "")
             if not re.fullmatch(r"[0-9a-f-]{36}", session):
                 raise TmuxError("Claude Code 会话正在连接")
-            matches = list((Path.home()/".claude/projects").glob("*/" + session + ".jsonl"))
+            matches = list((home/".claude/projects").glob("*/" + session + ".jsonl"))
             if len(matches) != 1:
                 return {"provider": "claude", "session_id": session, "messages": [], "pane": pane_id, "has_more": False}
             path = matches[0]
@@ -881,7 +905,8 @@ class TmuxBackend:
                 pid = self.pane_pid(pane_id)
             except (TmuxError, RuntimeError, OSError, ValueError):
                 pid = ""
-        hermes_binding = hermes_forms.terminal_session(pid, Path.home(), include_children=True) if pid and provider == "hermes" else None
+        hermes_binding = hermes_forms.terminal_session(pid, Path.home(), include_children=True,
+            **({"profile_home":home} if bound else {})) if pid and provider == "hermes" else None
         if managed_kimi:
             binding = kimi_acp.query(pid,pane_id,{"binding":True})
             hint = binding.get("session")
@@ -893,8 +918,8 @@ class TmuxBackend:
             hint = transcript_reader.resume_session_hint(pid) if pid and provider != "kimi" else None
         try:
             data = transcript_reader.read_transcript(
-                provider, pane.get("path", ""), pane.get("title", ""), limit,
-                home=Path.home(), hint=hint, screen=lambda: self.capture(pane_id, 80, pane=pane),
+                provider, cwd, "" if bound else pane.get("title", ""), limit,
+                home=home, hint=hint, screen=lambda: self.capture(pane_id, 80, pane=pane),
                 **({"kimi_home":binding["home"]} if managed_kimi else {}),
             )
         except transcript_reader.TranscriptError as exc:
@@ -1766,6 +1791,9 @@ class PaneNameRequest(BaseModel):
 
 
 class SessionCreateRequest(BaseModel):
+    bot_id: str = Field(default="", max_length=24)
+    bot_name: str = Field(default="", max_length=64)
+    chat_id: str = Field(default="", max_length=24)
     host: str = Field(default="localhost", max_length=64)
     name: str = Field(min_length=1, max_length=64)
     path: str = Field(default="", max_length=4096)
@@ -2949,7 +2977,8 @@ def create_app(
                     try:
                         turn = {}
                         state = agent_status.status_for_pane(
-                            provider, pane.get("path", ""), pane.get("title", ""), turn=turn)
+                            provider, pane.get("path", ""), pane.get("title", ""), turn=turn,
+                            **bot_home.status_options(pane))
                     except Exception:  # noqa: BLE001
                         continue
                     out.append((pane["id"], state, turn))
@@ -4114,6 +4143,8 @@ def create_app(
         grants = require_fed(request, "admin")
         actual = fed_pane_or_403(grants, pane_id)
         host, _ = split_pane_ref(actual)
+        if payload.bot_id or payload.bot_name or (await asyncio.to_thread(pane_or_404, actual)).get("bot_chat"):
+            full_fed_grant(request, "admin")
         result = await create_session_impl(payload.model_copy(update={"host": host}), actual)
         visible = [p for p in result["panes"] if federation.pane_allowed(grants, p["id"])]
         session = dict(result["session"])
@@ -6323,12 +6354,41 @@ def create_app(
         AGENT_CACHE[key] = (time.monotonic(), found)
         return [dict(item) for item in found]
 
+    async def local_bot_catalog(refresh):
+        return {"agents": await agents_for("localhost", refresh), "bots": await asyncio.to_thread(bot_home.listing),
+                "bot_agents": list(bot_home.PROFILES)}
+
+    @app.get("/api/fed/bots")
+    async def fed_bot_catalog(request: Request, refresh: bool = False):
+        full_fed_grant(request, "admin")
+        return await local_bot_catalog(refresh)
+
+    @app.post("/api/fed/bot-chats", status_code=201)
+    async def fed_bot_chat(request: Request, payload: SessionCreateRequest, anchor: str = ""):
+        full_fed_grant(request, "admin")
+        if not (payload.bot_name or payload.bot_id) or (anchor and not PANE_RE.fullmatch(anchor)):
+            raise HTTPException(422, "需要本机 Bot 和有效的窗格")
+        return await create_session_impl(payload.model_copy(update={"host":"localhost"}), anchor)
+
     @app.get("/api/hosts/{host_id}/agents")
     async def list_host_agents(request: Request, host_id: str, refresh: bool = False):
         require_auth(request)
+        node = fed_node(host_id)
+        if node:
+            if not node["enabled"]:
+                raise HTTPException(403, "该联邦节点已停用")
+            try:
+                data = await asyncio.to_thread(federation.FedTransport(node).client.bot_catalog, refresh)
+                return dict(data, host=host_id, structured_chat=[])
+            except federation.FederationAccessError as exc:
+                raise HTTPException(403, "子节点未授予整机管理权限") from exc
+            except federation.FederationError as exc:
+                raise HTTPException(503, "子节点 Bot 接口不可用") from exc
         agents = await agents_for(host_id, refresh=refresh)
         local_chat = host_id == "localhost" and sys.platform.startswith("linux")
         return {"host": host_id, "agents": agents, "kimi_chat": local_chat,
+                **({"bots":await asyncio.to_thread(bot_home.listing), "bot_agents":list(bot_home.PROFILES)}
+                   if host_id == "localhost" else {}),
                 "structured_chat": ["claude", "kimi"] if local_chat else []}
 
     async def create_session_impl(payload: SessionCreateRequest, window_anchor: str = "") -> dict:
@@ -6351,20 +6411,53 @@ def create_app(
                 raise HTTPException(status_code=404, detail="remote host not found") from exc
             transport, host_id = runner_for(host), payload.host
         in_session = ""
+        bot_request = bool(payload.bot_name or payload.bot_id)
+        if isinstance(transport, federation.FedTransport) and (window_anchor or bot_request):
+            if not transport.node["enabled"]:
+                raise HTTPException(403, "该联邦节点已停用")
+            args = payload.model_dump(exclude={"host"})
+            try:
+                if bot_request:
+                    raw_anchor = transport.raw_pane(window_anchor) if window_anchor else ""
+                    child = await asyncio.to_thread(transport.client.bot_chat, args, raw_anchor)
+                else:
+                    child = await asyncio.to_thread(transport.new_window, window_anchor, args)
+            except federation.FederationAccessError as exc:
+                raise HTTPException(403, str(exc)) from exc
+            except federation.FederationError as exc:
+                raise HTTPException(503, str(exc)) from exc
+            fresh = [dict(p, id=f"{host_id}~{p['id']}", pane_id=p["id"], host_id=host_id,
+                          prefix=transport.prefix) for p in child["panes"]]
+            publish_created(host_id, fresh)
+            return {"session": child["session"], "host": host_id, "panes": fresh}
         if window_anchor:
-            if isinstance(transport, federation.FedTransport):
-                try:
-                    child = await asyncio.to_thread(transport.new_window, window_anchor, payload.model_dump(exclude={"host"}))
-                except federation.FederationAccessError as exc:
-                    raise HTTPException(403, str(exc)) from exc
-                except federation.FederationError as exc:
-                    raise HTTPException(503, str(exc)) from exc
-                fresh = [dict(p, id=f"{host_id}~{p['id']}", pane_id=p["id"], host_id=host_id,
-                              prefix=transport.prefix) for p in child["panes"]]
-                publish_created(host_id, fresh)
-                return {"session": child["session"], "host": host_id, "panes": fresh}
             pane = await asyncio.to_thread(pane_or_404, window_anchor)
             in_session = pane["session"]
+            if bot_request and not pane.get("bot_chat"):
+                raise HTTPException(422, "请从主机的加号创建 Bot")
+            if pane.get("bot_chat"):
+                owner = pane["bot_chat"].split("/")[0]
+                if payload.bot_name or payload.bot_id not in ("", owner):
+                    raise HTTPException(409, "请在所属 Bot 下创建分 Chat")
+                payload = payload.model_copy(update={"bot_id":owner})
+                bot_request = True
+        bot = None
+        if bot_request:
+            if transport is not tmux or payload.bot_name and payload.bot_id or payload.agent_args or payload.path:
+                raise HTTPException(422, "Bot 使用所属节点分配的目录和启动参数")
+            try:
+                if payload.bot_id:
+                    bot = await asyncio.to_thread(bot_home.get, payload.bot_id)
+                    if payload.agent and payload.agent != bot["agent"]:
+                        raise ValueError("Bot 已绑定其他 harness")
+                    payload = payload.model_copy(update={"agent":bot["agent"]})
+                if payload.agent not in bot_home.PROFILES:
+                    raise ValueError("请选择已安装的 Bot harness")
+                if payload.chat_id and not bot_home.ID.fullmatch(payload.chat_id):
+                    raise ValueError("Chat 编号无效")
+                normalize_session_name(payload.name)
+            except (ValueError, OSError) as exc:
+                raise HTTPException(422, str(exc)) from exc
         command = None
         managed = payload.structured_chat or payload.kimi_chat
         if managed and (payload.agent not in ("claude", "kimi") or payload.kimi_chat and payload.agent != "kimi"
@@ -6391,15 +6484,21 @@ def create_app(
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
         try:
-            created = await asyncio.to_thread(
-                transport.create_session, payload.name, payload.path, command,
-                payload.create_dir, payload.keep_open, **({"in_session": in_session} if window_anchor else {}))
+            if bot_request:
+                if bot is None:
+                    bot = await asyncio.to_thread(bot_home.create, payload.bot_name, payload.agent)
+                created = await asyncio.to_thread(bot_home.open_chat, transport, bot, payload.chat_id,
+                                                 payload.name, command, payload.keep_open, in_session)
+            else:
+                created = await asyncio.to_thread(
+                    transport.create_session, payload.name, payload.path, command,
+                    payload.create_dir, payload.keep_open, **({"in_session": in_session} if window_anchor else {}))
             panes = await asyncio.to_thread(transport.list_panes)
         except (TmuxError, RuntimeError, OSError, ValueError) as exc:
             message = str(exc)
             if "already exists" in message or "duplicate" in message:
                 status = 409
-            elif any(marker in message for marker in
+            elif isinstance(exc, ValueError) or any(marker in message for marker in
                      ("no such directory", "cannot create directory", "not a directory",
                       "session name", "agent")):
                 status = 422
@@ -6409,7 +6508,7 @@ def create_app(
         session = created["session"]
         fresh = []
         for pane in panes:
-            if pane.get("session") != session or (window_anchor and
+            if pane.get("session") != session or ((window_anchor or bot_request) and
                     (pane.get("pane_id") or pane["id"]) != created["pane_id"]):
                 continue
             metadata = pane_metadata(pane)
@@ -6798,7 +6897,7 @@ def create_app(
             return False
         try:
             return agent_status.status_for_pane(
-                provider, pane.get("path", ""), pane.get("title", "")) == agent_status.BUSY
+                provider, pane.get("path", ""), pane.get("title", ""), **bot_home.status_options(pane)) == agent_status.BUSY
         except Exception:  # noqa: BLE001 - a failed probe must not fail the transcript
             return False
 
@@ -7271,7 +7370,7 @@ def create_app(
     def skill_context(pane_ref):
         transport, actual = pane_transport(pane_ref, prefer_agent=True)
         if isinstance(transport, federation.FedTransport):
-            return transport, actual, "", ""
+            return transport, actual, "", "", None
         pane = None
         if transport is not tmux:
             host_id, _ = split_pane_ref(pane_ref)
@@ -7284,18 +7383,19 @@ def create_app(
             pane = pane_or_404(pane_ref, prefer_agent=True)
         provider = pane_provider(pane) if transport is tmux else (
             pane.get("provider") or transcript_reader.provider_for_command(pane.get("command")))
-        return transport, actual, provider, pane.get("path") or ""
+        return transport, actual, provider, pane.get("path") or "", bot_home.status_options(pane).get("home") if transport is tmux else None
 
-    def read_skills(transport, provider, cwd):
+    def read_skills(transport, provider, cwd, profile_home=None):
         if transport is tmux:
-            return agent_skills.suggestions(provider, cwd)
+            return (agent_skills.suggestions(provider, cwd, profile_home) if profile_home
+                    else agent_skills.suggestions(provider, cwd))
         data = remote_skill_names(transport, provider, cwd)
         return data if isinstance(data, dict) else {"provider": provider, "skills": data}
 
     async def skills_for(pane_ref):
         pane_ref = resolve_pane_ref(pane_ref)
         async with skill_slots:
-            transport, actual, provider, cwd = await asyncio.to_thread(skill_context, pane_ref)
+            transport, actual, provider, cwd, profile_home = await asyncio.to_thread(skill_context, pane_ref)
         if isinstance(transport, federation.FedTransport):
             try:
                 return await asyncio.to_thread(transport.client.skills, actual)
@@ -7305,7 +7405,7 @@ def create_app(
                 raise HTTPException(503, "联邦节点暂时无法提供技能目录") from exc
         if provider not in agent_skills.PROVIDERS:
             return {"provider": provider, "skills": []}
-        key = (split_pane_ref(pane_ref)[0], provider, cwd)
+        key = (split_pane_ref(pane_ref)[0], provider, cwd, profile_home)
         cached = skill_cache.get(key)
         if cached and time.monotonic() < cached[0]:
             return cached[1]
@@ -7313,7 +7413,7 @@ def create_app(
         async def load():
             try:
                 async with skill_slots:
-                    data = await asyncio.to_thread(read_skills, transport, provider, cwd)
+                    data = await asyncio.to_thread(read_skills, transport, provider, cwd, profile_home)
                 skill_cache[key] = (time.monotonic() + 15, data)
                 skill_cache.move_to_end(key)
                 if len(skill_cache) > 256:
@@ -7369,8 +7469,9 @@ def create_app(
             current = ""
         configured = (current_data.get("model_provider") or "") if isinstance(current_data, dict) else ""
         remote = split_pane_ref(resolve_pane_ref(pane_id))[0] != "localhost"
+        profile_home = bot_home.status_options(pane).get("home") if not remote else None
         if not configured and provider == "hermes" and not remote:
-            configured = agent_models.hermes_route()
+            configured = agent_models.hermes_route(str(profile_home)) if profile_home else agent_models.hermes_route()
         presets = agent_models.preset_for(provider)
         groups = []
         if provider == "codex":
@@ -7388,7 +7489,7 @@ def create_app(
                 if remote:
                     runner, _ = pane_transport(pane_id)
                 if not remote or hasattr(runner, "run"):
-                    groups = await asyncio.to_thread(agent_models.hermes_groups, None, runner, configured)
+                    groups = await asyncio.to_thread(agent_models.hermes_groups, profile_home, runner, configured)
             except (HTTPException, RuntimeError, OSError, ValueError):
                 groups = []
             if groups:
@@ -7543,7 +7644,8 @@ def create_app(
         adapter = providers.get(pane_provider(pane))
         if not pid.isdigit() or not adapter or not adapter.native_form:
             return {"status": "closed"}
-        return adapter.native_form(transport, tmux, actual, pid, pane_provider, submission)
+        options = bot_home.status_options(pane) if transport is tmux and adapter.name in ("codex","hermes") else {}
+        return adapter.native_form(transport, tmux, actual, pid, pane_provider, submission, **options)
 
     async def native_form_for(pane_id, submission=None):
         pane_id = resolve_pane_ref(pane_id)

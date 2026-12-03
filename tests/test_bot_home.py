@@ -1,0 +1,169 @@
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+import federation
+from tests.test_federation import FakeTmux, federation_app, memory_stores
+from tmux_web import TmuxBackend
+from tmuxweb import bot_home
+
+
+class BotHomeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        env = patch.dict(os.environ, {"TMUXWEB_BOTS_DIR":str(self.work/"bots")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_publish_once_and_isolate_all_profiles(self):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            records = list(pool.map(lambda _:bot_home.create("构建 Bot", "codex"), range(4)))
+        self.assertEqual(len({b["id"] for b in records}), 1)
+        with self.assertRaises(ValueError):
+            bot_home.create("构建 Bot", "kimi")
+        for agent, (variable, dirname) in bot_home.PROFILES.items():
+            with self.subTest(agent=agent):
+                bot = bot_home.create("test "+agent, agent)
+                base = bot_home.directory(bot["id"])
+                self.assertEqual(bot_home.environment(bot), {variable:str(base/dirname)})
+                first, second = (bot_home.reserve_chat(bot) for _ in range(2))
+                self.assertNotEqual(first, second)
+                self.assertEqual(first.parent, base/"chats")
+                self.assertEqual(second.parent, first.parent)
+                self.assertTrue((base/"SOUL.md").is_file())
+                self.assertTrue((base/"MEMORY.md").is_file())
+                with self.assertRaises(ValueError):
+                    bot_home.reserve_chat(bot,"../escape")
+        self.assertEqual(len(bot_home.listing()), 5)
+        damaged = bot_home.directory("0"*24)
+        damaged.mkdir()
+        (damaged/"bot.json").write_text("{}")
+        self.assertEqual(len(bot_home.listing()), 5)
+        with self.assertRaises(ValueError):
+            bot_home.get(damaged.name)
+
+    @unittest.skipUnless(shutil.which("tmux"), "requires tmux")
+    def test_four_launches_replay_and_resume_on_private_socket(self):
+        socket = str(self.work/"tmux.sock")
+        self.addCleanup(lambda: subprocess.run(["tmux","-S",socket,"kill-server"], capture_output=True))
+        class PrivateTmux(TmuxBackend):
+            def _run(self,*args,**kwargs):
+                result = subprocess.run(["tmux","-S",socket,*args],capture_output=True,text=True)
+                if result.returncode:
+                    raise RuntimeError(result.stderr)
+                return result.stdout
+        backend = PrivateTmux()
+        catalog = []
+        for agent,(key,folder) in bot_home.PROFILES.items():
+            script = self.work/agent
+            script.write_text('#!/bin/sh\nprintf "%s\\n%s\\n%s\\n" "$PWD" "$'+key+'" "$*" > observed\nexec sleep 180\n')
+            script.chmod(0o700)
+            catalog.append({"name":agent,"path":str(script)})
+            bot = bot_home.create(agent,agent)
+            chats = []
+            for i in (1,2):
+                ident = str(i)*24
+                result = bot_home.open_chat(backend,bot,ident,"chat", [str(script)],True)
+                chats.append(result)
+                seen = Path(result["path"])/"observed"
+                self.await_text(seen, str(bot_home.directory(bot["id"])/folder))
+                self.assertEqual(seen.read_text().splitlines()[0], result["path"])
+                replay = bot_home.open_chat(backend,bot,ident,"chat", [str(script)],True)
+                self.assertEqual(result["pane_id"],replay["pane_id"])
+            self.assertEqual(chats[0]["session"], chats[1]["session"])
+            self.assertNotEqual(chats[0]["pane_id"],chats[1]["pane_id"])
+            pane = backend.validate_pane(chats[1]["pane_id"])
+            self.assertEqual(bot_home.binding(pane)[0],bot)
+            with patch("tmuxweb.agent_catalog.probe_local",return_value=catalog):
+                backend.restart_resume(pane["id"],[agent,"resume-fixture"],pane)
+            self.await_text(Path(chats[1]["path"])/"observed","resume-fixture")
+            self.assertEqual((Path(chats[1]["path"])/"observed").read_text().splitlines(),
+                             [chats[1]["path"],str(bot_home.directory(bot["id"])/folder),"resume-fixture"])
+        self.assertEqual(len(backend.list_panes()),8)
+
+    def test_federation_uses_owner_home_and_checks_admin_scope(self):
+        class Owner(FakeTmux):
+            def create_session(self, name, path, command, create_dir, keep_open, *, in_session, bot, chat_title):
+                pid = "%" + str(20+len(self.created))
+                session = in_session or name
+                self.created.append(pid)
+                self.panes.append(dict(self.panes[0], id=pid, session=session, path=path,
+                                       bot_chat=bot["id"]+"/"+Path(path).name))
+                return {"session":session,"pane_id":pid,"path":path}
+        nodes, grants = memory_stores()
+        backend = Owner()
+        child = TestClient(federation_app(backend, nodes, grants))
+        child.post("/login",data={"password":"unit-test-admin-password"})
+        child.post("/api/fed/policy",json={"admin":True})
+        limited = grants.issue("limited", ["view","admin"], ["%4"], 600)["token"]
+        with self.subTest("limited administrator"):
+            self.assertEqual(child.get("/api/fed/bots", headers={"Authorization":"Bearer "+limited}).status_code,403)
+        parent_nodes, parent_grants = memory_stores()
+        token = grants.issue("host", ["view","admin"], "all", 600)["token"]
+        node = parent_nodes.add("child","child","https://child.invalid","",token)["id"]
+        parent_backend = FakeTmux()
+        parent = TestClient(federation_app(parent_backend, parent_nodes, parent_grants))
+        parent.post("/login",data={"password":"unit-test-admin-password"})
+        def route(connection, method, path, data=None, headers=None, **kwargs):
+            response = child.request(method, path, content=data,
+                headers={"Authorization":"Bearer "+connection.token, **(headers or {})})
+            self.assertEqual(response.status_code//100, 2, response.text)
+            return response.json()
+        agent = {"name":"codex","path":"/fixture/codex","label":"Codex"}
+        with patch.object(federation.FedClient,"_get",lambda c,p:route(c,"GET",p)), \
+             patch.object(federation.FedClient,"_call",route), \
+             patch("tmuxweb.agent_catalog.probe_local",return_value=[agent]):
+            args = {"name":"first","host":node,"bot_name":"评审","agent":"codex","chat_id":"1"*24}
+            first = parent.post("/api/sessions",json=args)
+            self.assertEqual(first.status_code,201,first.text)
+            pane = first.json()["panes"][0]
+            self.assertTrue(pane["id"].startswith(node+"~"))
+            catalog = parent.get("/api/hosts/"+node+"/agents").json()
+            bot, = catalog["bots"]
+            self.assertEqual(bot["name"],"评审")
+            replay = parent.post("/api/sessions",json=args)
+            self.assertEqual(replay.json()["panes"][0]["id"],pane["id"])
+            second = parent.post("/api/sessions",json={"host":node,"name":"second","bot_id":bot["id"]})
+            self.assertEqual(second.status_code,201,second.text)
+            self.assertEqual(second.json()["session"]["session"],first.json()["session"]["session"])
+            self.assertNotEqual(second.json()["session"]["path"],first.json()["session"]["path"])
+            self.assertEqual(Path(second.json()["session"]["path"]).parent,Path(bot["home"])/"chats")
+            self.assertEqual(len(backend.created),2)
+            self.assertFalse(parent_backend.created)
+            with parent_nodes.lock, parent_nodes.connection:
+                parent_nodes.connection.execute("UPDATE fed_nodes SET enabled=0 WHERE id=?", (node,))
+            self.assertEqual(parent.get("/api/hosts/"+node+"/agents").status_code,403)
+            self.assertEqual(parent.post("/api/sessions",json=args).status_code,403)
+            self.assertEqual(len(backend.created),2)
+            self.assertEqual(child.post("/api/sessions",json={"name":"other","agent":"kimi","bot_id":bot["id"]}).status_code,422)
+
+    def test_reader_uses_bound_home_and_initial_cwd_after_directory_changes(self):
+        backend = TmuxBackend()
+        bot = bot_home.create("mock","codex")
+        path = bot_home.reserve_chat(bot)
+        other = self.work/"unrelated"
+        pane = {"bot_chat":bot["id"]+"/"+path.name,"pane_pid":"123456","path":str(other),
+                "id":"%9","provider":"codex","title":"same title"}
+        with patch("transcript_reader.read_transcript",return_value={"messages":[]}) as read, \
+             patch("transcript_reader.resume_session_hint",return_value=None):
+            backend.transcript("%9",pane=pane)
+        self.assertEqual(read.call_args.args[:3],("codex",str(path),""))
+        self.assertEqual(read.call_args.kwargs["home"],bot_home.directory(bot["id"]))
+
+    def await_text(self,path,expected):
+        end = time.monotonic()+5
+        while time.monotonic()<end:
+            if path.is_file() and expected in path.read_text():
+                return
+            time.sleep(.05)
+        self.fail(f"missing {expected} in {path}")

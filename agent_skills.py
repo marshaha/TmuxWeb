@@ -14,10 +14,12 @@ PROVIDERS = ("codex", "claude", "hermes", "kimi")
 NAME = re.compile(r"[\w][\w.-]{0,95}")
 
 
-def roots(provider, cwd):
+def roots(provider, cwd, profile_home=None):
     home = Path.home()
 
     def profile(variable, default):
+        if profile_home:
+            return Path(profile_home)/default/"skills"
         return Path(os.environ.get(variable) or home / default) / "skills"
 
     project = Path(cwd) if cwd and Path(cwd).is_absolute() else None
@@ -66,7 +68,7 @@ def manifest_fields(path):
     return fields
 
 
-def catalog(provider, cwd):
+def catalog(provider, cwd, profile_home=None):
     found = {}
     visited = set()
     budget = 4096
@@ -117,7 +119,7 @@ def catalog(provider, cwd):
             if NAME.fullmatch(name):
                 found.setdefault(name, None)
 
-    for folder in roots(provider, cwd):
+    for folder in roots(provider, cwd, profile_home):
         walk(folder, 4 if provider == "hermes" else 0)
     return sorted(found, key=str.casefold)
 
@@ -182,8 +184,8 @@ def command_names(provider):
     return COMMON_COMMANDS.get(provider, "").split()
 
 
-def suggestions(provider, cwd):
-    return {"provider": provider, "skills": catalog(provider, cwd), "commands": command_names(provider)}
+def suggestions(provider, cwd, profile_home=None):
+    return {"provider": provider, "skills": catalog(provider, cwd, profile_home), "commands": command_names(provider)}
 
 
 if __name__ == "__main__":

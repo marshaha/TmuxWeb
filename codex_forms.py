@@ -83,6 +83,11 @@ def fields_for(item):
 
 
 def hook_rows(home, pane, pid):
+    # Hooks run under the OS account even when the Codex socket and transcripts
+    # live in a bot-specific CODEX_HOME.
+    from tmuxweb import bot_home
+    if bot_home.ID.fullmatch(home.name) and home.parent == bot_home.root():
+        home = Path.home()
     path = home / ".config/tmuxweb-agent/interactions.sqlite3"
     if not path.is_file():
         return []
