@@ -239,6 +239,21 @@ class AgentCallStore:
             return bool(self._connection.execute(
                 "INSERT OR IGNORE INTO handoff_deliveries VALUES (?,?)", (revision, now)).rowcount)
 
+    def import_host_receipt(self, key, pane, session, target, result):
+        # Redelivery after losing the acknowledgement finds the same local outbox row.
+        ident = key[:12]
+        now = time.time()
+        with self._lock, self._connection:
+            self._connection.execute("""INSERT OR IGNORE INTO calls
+                (id,parent,child,source,created,finished,status,progress,task_stage,reply,task_result,
+                 return_session,return_state,reply_digest) VALUES (?,?,?,'host_receipt',?,?,'ok',
+                 'submitted','delivered',?,?,?,'ready',?)""",
+                (ident, pane, target, now, now, result, result, session, key))
+            row = self.get(ident)
+            if row.source != "host_receipt" or row.reply_digest != key or row.parent != pane or row.return_session != session:
+                raise ValueError("conflicting local receipt")
+            return row
+
     def start(self, parent: str, child: str, question: str, source: str = "", timeout: float = 0, *, delegate=False, wire_hash="", return_session="") -> Call:
         call = Call(id=uuid.uuid4().hex[:12], parent=parent or "", child=child or "",
                     question=(question or "")[:MAX_TEXT], reply="", status="running",

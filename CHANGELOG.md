@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.51.0
+
+- Add durable asynchronous receipts to device-bound host relay. A stable request ID deduplicates submissions, and the originating device collects marked results for its original conversation after reconnecting.
+
 ## 0.50.3
 
 - Let MCP callers request completion reports with the boolean `send_agent.return_result`. Normal clients receive an asynchronous result in the original agent session. Device-bound relay clients receive the marked answer in their tool call.

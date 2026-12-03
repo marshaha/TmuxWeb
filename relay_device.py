@@ -7,6 +7,9 @@ import os
 import re
 import secrets
 import sys
+import sqlite3
+import threading
+import logging
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -93,12 +96,84 @@ def serve(source, sink, opener, url, key, token):
         sink.flush()
 
 
+def import_receipts(rpc, store, pane, route_key):
+    """Persist locally before acknowledging. Network failures can replay every step."""
+    items = rpc({}).get("items", [])
+    for item in items:
+        if pane != item["pane"] or not item["session"]:
+            continue
+        args = {"request_id": item["request_id"]}
+        key = hashlib.sha256((route_key + ":" + item["call"]).encode()).hexdigest()
+        local = store.get(key[:12])
+        if local is None:
+            receipt = rpc(args)
+            state = receipt["return_state"]
+            if state == "ready":
+                result = receipt["reply"]
+            elif state in ("target_changed", "invalid_reply", "denied"):
+                result = {"denied":"目标节点拒绝了此次投递。", "target_changed":"目标会话已更换，未取得本次任务的结果。",
+                          "invalid_reply":"目标返回的回执超出大小限制或包含控制字符。"}[state]
+            else:
+                continue
+            if not isinstance(result, str) or not 0 < len(result) <= 20000 or any(
+                    ord(c)<32 and c not in "\n\t" or ord(c)==127 for c in result):
+                raise ValueError("invalid receipt payload")
+            local = store.import_host_receipt(key, pane, item["session"], receipt["target"], result)
+        if (local.source != "host_receipt" or local.reply_digest != key or local.parent != pane
+                or local.return_session != item["session"]):
+            raise ValueError("conflicting receipt")
+        status = local.return_state
+        delivery = status if status in ("received","session_changed","uncertain") else "stored"
+        if item["delivery"] != delivery:
+            rpc(dict(args, delivery=delivery))
+    return bool(items)
+
+
+def pull_receipts(stop, url, key, token, db):
+    from mcp_relay import RelayTools
+    from tmuxweb.agent_calls import AgentCallStore
+    pane = RelayTools().caller_pane() or os.environ.get("TMUX_PANE", "")
+    if not re.fullmatch(r"%[0-9]+", pane):
+        return
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    route_key = hashlib.sha256(token.encode()).hexdigest()
+    def rpc(args):
+        body = json.dumps({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                           "params":{"name":"relay_receipts","arguments":args}}).encode()
+        request = Request(url, data=body, headers=signed_headers(key, token, body))
+        with opener.open(request, timeout=12) as response:
+            result = json.load(response)["result"]
+        if result.get("isError"):
+            raise ValueError("receipt tool unavailable")
+        return json.loads(result["content"][0]["text"])
+
+    store = None
+    delay = 3
+    while not stop.wait(delay):
+        try:
+            if store is None:
+                if not db.is_file():
+                    delay = 60
+                    continue
+                store = AgentCallStore(str(db))
+            active = import_receipts(rpc, store, pane, route_key)
+            delay = 8 if active else min(60, delay * 2)
+        except HTTPError as exc:
+            if exc.code in (401,403):
+                return
+            delay = min(90, delay * 2)
+        except (URLError, OSError, RuntimeError, ValueError, KeyError, sqlite3.Error):
+            logging.getLogger(__name__).debug("Host receipt pull deferred", exc_info=True)
+            delay = min(90, delay * 2)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("keygen", "public-key", "stdio"))
     parser.add_argument("--key", type=Path, required=True)
     parser.add_argument("--url")
     parser.add_argument("--token-file", type=Path)
+    parser.add_argument("--calls-db", type=Path, help="existing local TmuxWeb calls database for receipt delivery")
     args = parser.parse_args()
     if args.action == "keygen":
         key = Ed25519PrivateKey.generate()
@@ -114,8 +189,15 @@ def main():
     token = args.token_file.read_text().strip()
     if not re.fullmatch(r"twrelay_[a-f0-9]{64}", token):
         parser.error("expected a scoped host relay credential")
-    serve(sys.stdin.buffer, sys.stdout.buffer, build_opener(ProxyHandler({}), NoRedirect()),
-          endpoint(args.url), key, token)
+    url = endpoint(args.url)
+    db = args.calls_db or Path(os.environ.get("TMUX_WEB_CALLS_DB") or Path(__file__).with_name("agent_calls.db"))
+    stop = threading.Event()
+    worker = threading.Thread(target=pull_receipts, args=(stop, url, key, token, db), daemon=True)
+    worker.start()
+    try:
+        serve(sys.stdin.buffer, sys.stdout.buffer, build_opener(ProxyHandler({}), NoRedirect()), url, key, token)
+    finally:
+        stop.set()
 
 
 if __name__ == "__main__":

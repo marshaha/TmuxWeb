@@ -415,15 +415,19 @@ class FederationStore:
         if not re.fullmatch(r"twrelay_[0-9a-f]{64}", token):
             return None
         with self.lock:
-            row = self.connection.execute(
-                "SELECT g.id,g.caller_node,g.caller_number,g.target_node,g.target_number,"
-                "c.prefix AS caller_prefix,COALESCE(t.prefix,'') AS target_prefix,g.local_target,d.public_key "
-                "FROM host_relay_grants g "
-                "JOIN relay_devices d ON d.node=g.caller_node "
-                "JOIN fed_nodes c ON c.id=g.caller_node AND c.enabled=1 "
-                "LEFT JOIN fed_nodes t ON t.id=g.target_node AND t.enabled=1 "
-                "WHERE (t.id IS NOT NULL OR (g.target_node='localhost' AND g.local_target IS NOT NULL)) "
-                "AND g.digest=? AND g.expires_at>?", (hash_secret(token), time.time())).fetchone()
+            row = self.connection.execute("SELECT id FROM host_relay_grants WHERE digest=?",
+                                          (hash_secret(token),)).fetchone()
+            return self.active_relay_locked(row["id"]) if row else None
+
+    def active_relay_locked(self, grant_id):
+        row = self.connection.execute(
+            "SELECT g.id,g.caller_node,g.caller_number,g.target_node,g.target_number,g.expires_at,"
+            "c.prefix AS caller_prefix,COALESCE(t.prefix,'') AS target_prefix,g.local_target,d.public_key "
+            "FROM host_relay_grants g JOIN relay_devices d ON d.node=g.caller_node "
+            "JOIN fed_nodes c ON c.id=g.caller_node AND c.enabled=1 "
+            "LEFT JOIN fed_nodes t ON t.id=g.target_node AND t.enabled=1 "
+            "WHERE (t.id IS NOT NULL OR (g.target_node='localhost' AND g.local_target IS NOT NULL)) "
+            "AND g.id=? AND g.expires_at>?", (grant_id,time.time())).fetchone()
         return dict(row) if row else None
 
     def claim_relay_nonce(self, grant, nonce, expires_at):
@@ -633,7 +637,7 @@ class FedClient:
     def input(self, pane_id: str, text: str, submit: bool = True) -> dict:
         body = json.dumps({"text": text, "submit": bool(submit)}).encode()
         path = f"/api/fed/panes/{urllib.parse.quote(pane_id, safe='')}/input"
-        if text.startswith(HANDOFF_PREFIX):
+        if text.startswith((HANDOFF_PREFIX, "[TMUXWEB_RELAY · host relay · ")):
             return self._post_once(path, body, self.timeout)
         return self._call("POST", path, body, {"Content-Type": "application/json"})
 

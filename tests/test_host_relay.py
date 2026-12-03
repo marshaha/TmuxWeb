@@ -1,4 +1,7 @@
+import asyncio
 import io
+import tempfile
+from pathlib import Path
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +14,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import federation
 import relay_device
+from tmuxweb.agent_calls import AgentCallStore
+from tmuxweb.relay_receipts import RelayReceipts
 from tests.test_federation import FakeTmux, federation_app, memory_stores
 
 
@@ -80,7 +85,7 @@ class HostRelayTests(unittest.TestCase):
     def test_discovery_cold_routing_and_marked_reply(self):
         target = self.route["target"]
         tools = self.rpc("tools/list").json()["result"]["tools"]
-        self.assertEqual({t["name"] for t in tools}, {"list_agents", "send_agent", "ask_agent"})
+        self.assertEqual({t["name"] for t in tools}, {"list_agents", "send_agent", "ask_agent", "relay_receipts"})
         self.assertEqual(self.tool("list_agents")["agents"], [
             {"target": target, "handle": target, "provider": "codex"}])
         result = self.tool("send_agent", {"target": target, "text": "hello"})
@@ -134,6 +139,117 @@ class HostRelayTests(unittest.TestCase):
         self.assertEqual(self.tool("list_agents")["agents"][0]["target"], self.route["target"])
         self.assertEqual(self.owner.post("/api/relay/grants", json=dict(route, target="#99999")).status_code, 404)
         self.assertEqual(self.owner.post("/api/relay/grants", json=dict(route, target="#999999")).status_code, 422)
+
+    def async_fixtures(self):
+        caller = self.children["http://omen.invalid"][1]
+        target = self.children["http://windows.invalid"][1]
+        messages = []
+        def target_transcript(*args, **kwargs):
+            return {"session_id":"target-session", "messages":list(messages)}
+        caller.transcript = lambda *args, **kwargs: {"session_id":"origin-session", "messages":[]}
+        target.transcript = target_transcript
+        return target, messages, {"target":self.route["target"], "text":"long task",
+                                  "return_result":True, "request_id":"request-001"}
+
+    def test_async_late_reply_reconnect_and_local_ack(self):
+        target, messages, args = self.async_fixtures()
+        first = self.tool("send_agent", args)
+        self.assertEqual(first["return_state"], "waiting")
+        self.assertEqual(self.tool("send_agent", args), first)
+        conflict = self.tool("send_agent", dict(args, text="different task"), error=True)
+        self.assertIn("409", conflict["error"])
+        self.assertEqual(len(target.sent), 1)
+        marker = target.sent[0][1].strip().splitlines()[-1]
+        messages.extend([{"role":"assistant","turn_final":True,"text":"unrelated final answer"},
+                         {"role":"user","text":marker + ' "echo"'}])
+        def check_after(seconds):
+            with patch("time.time", return_value=time.time()+seconds):
+                asyncio.run(self.hub.app.state.check_scoped_receipts())
+        check_after(10)
+        self.assertEqual(self.tool("relay_receipts"), {"items":[]})
+        messages.append({"role":"assistant","text":marker + ' {"frames":150}'})
+        check_after(450)
+        self.assertEqual(self.tool("relay_receipts", {"request_id":"request-001"})["reply"], '{"frames":150}')
+        # The signer may disappear before its ACK; restart with the same local DB.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp)/"calls.db")
+            store = AgentCallStore(path)
+            rpc = lambda args: self.tool("relay_receipts", args)
+            relay_device.import_receipts(rpc, store, "%99", "fixture-route")
+            self.assertEqual(store.ready_return_ids(), [])
+            def lost_ack(args):
+                if "delivery" in args:
+                    raise OSError("lost acknowledgement")
+                return rpc(args)
+            with self.assertRaises(OSError):
+                relay_device.import_receipts(lost_ack, store, "%4", "fixture-route")
+            store = AgentCallStore(path)
+            relay_device.import_receipts(rpc, store, "%4", "fixture-route")
+            ident, = store.ready_return_ids()
+            call = store.get(ident)
+            self.assertEqual((call.return_session,call.task_result), ("origin-session",'{"frames":150}'))
+            self.assertEqual(rpc({"request_id":"request-001"})["delivery"], "stored")
+            self.assertTrue(store.return_transition(ident,"ready","sending"))
+            store.return_routes("%4", {"session_id":"unrelated","messages":[{"role":"user","text":call.return_text()}]})
+            self.assertEqual(store.get(ident).return_state, "sending")
+            store.return_routes("%4", {"session_id":"origin-session","messages":[{"role":"user","text":call.return_text()}]})
+            relay_device.import_receipts(rpc, store, "%4", "fixture-route")
+            self.assertEqual(rpc({"request_id":"request-001"})["delivery"], "received")
+            self.assertEqual(rpc({}), {"items":[]})
+
+    def test_async_grant_isolation_and_unknown_dispatch(self):
+        target, messages, args = self.async_fixtures()
+        def uncertain(*values, **kwargs):
+            target.sent.append(values)
+            raise federation.FederationError("lost response")
+        with patch.object(federation.FedTransport, "send", uncertain):
+            self.assertEqual(self.tool("send_agent", args)["return_state"], "uncertain")
+            self.assertEqual(self.tool("send_agent", args)["return_state"], "uncertain")
+        self.assertEqual(len(target.sent), 1)
+        old = self.token
+        self.token = self.owner.post("/api/relay/grants", json=self.route).json()["token"]
+        self.assertIn("404", self.tool("relay_receipts", {"request_id":args["request_id"]}, error=True)["error"])
+        self.token = old
+        self.owner.delete("/api/relay/grants/" + self.grant_id)
+        self.assertEqual(self.rpc("tools/list").status_code, 401)
+        receipts = RelayReceipts(self.nodes)
+        self.assertEqual(receipts.due(), [])
+        receipts.purge()
+        self.assertIsNone(receipts.lookup(self.grant_id,args["request_id"]))
+
+    def test_async_route_never_repeats_write_on_backup_address(self):
+        client = federation.FedClient("https://node.invalid", "https://backup.invalid", "fixture")
+        def select_backup():
+            client._read_url = client.fallback_url
+        with patch.object(client, "ping", side_effect=select_backup), patch.object(
+                federation.FedClient, "_call", autospec=True, side_effect=TimeoutError("lost response")) as post:
+            with self.assertRaises(TimeoutError):
+                client.input("%2", "[TMUXWEB_RELAY · host relay · task]\nlong task")
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(post.call_args.args[0].base_url, client.fallback_url)
+            self.assertTrue(post.call_args.kwargs["once"])
+
+    def test_async_concurrent_reservation_and_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp)/"federation.db")
+            nodes = federation.FederationStore(path)
+            caller = nodes.add("source","source","https://source.invalid","","test")["id"]
+            target = nodes.add("target","target","https://target.invalid","","test")["id"]
+            nodes.bind_relay_device(caller, self.public)
+            grant = nodes.issue_relay((caller,1),(target,2),600)
+            stores = [RelayReceipts(federation.FederationStore(path)) for _ in range(2)]
+            fields = (grant,"stable-id","task","%1","source-session","%2","target-session")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda store:store.reserve(*fields), stores))
+            self.assertEqual(sum(fresh for _,fresh in results), 1)
+            row = results[0][0]
+            self.assertEqual(row["call"],results[1][0]["call"])
+            restarted = RelayReceipts(federation.FederationStore(path))
+            restarted.observe(row, {"session_id":"another-session","messages":[]})
+            self.assertEqual(restarted.inbox(grant["id"])[0]["state"],"target_changed")
+            restarted.close(grant["id"],"stable-id")
+            self.assertEqual(restarted.inbox(grant["id"]),[])
+            self.assertFalse(restarted.reserve(*fields)[1])
 
     def test_grant_boundaries_and_revocation(self):
         target = self.route["target"]

@@ -58,7 +58,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, Redirec
 from pydantic import BaseModel, Field, StrictInt, ValidationError, field_validator, model_validator
 import file_browser
 import relay_device
-from tmuxweb import host_relay
+from tmuxweb import host_relay, relay_receipts
 from tmuxweb import mcp_file_grants
 from tmuxweb.home_store import HomeStore
 import mcp_relay
@@ -5880,6 +5880,59 @@ def create_app(
             raise HTTPException(404, "unknown relay grant")
         return {"revoked": True}
 
+    receipts = relay_receipts.RelayReceipts(fed_nodes)
+
+    async def submit_scoped_task(grant, args, caller, pane, handle):
+        parent, child = caller["id"], pane["id"]
+        lock = relay_locks.setdefault(child, asyncio.Lock())
+        if lock.locked():
+            raise HTTPException(409, "another relay request is using this pane; retry with the same request_id")
+        async with lock:
+            existing = await asyncio.to_thread(receipts.lookup, grant["id"], args["request_id"], args["text"])
+            if existing:
+                return relay_receipts.public(existing, handle)
+            transport, actual = pane_transport(child)
+            try:
+                origin, dest = await asyncio.gather(read_pane_transcript(parent, caller, 1, False),
+                                                    read_pane_transcript(child, pane, 1, False))
+            except (RuntimeError, OSError, federation.FederationError) as exc:
+                raise HTTPException(503, "cannot verify the originating and target conversations") from exc
+            if not origin.get("session_id") or not dest.get("session_id"):
+                raise HTTPException(409, "both agents need a bound conversation")
+            prompt, screen = await read_prompt(child)
+            if dest.get("waiting") or prompt or relay.classify(screen) == "busy":
+                raise HTTPException(409, "target is busy or waiting for user input")
+            row, fresh = await asyncio.to_thread(receipts.reserve, grant, args["request_id"], args["text"],
+                                                 parent, origin["session_id"], child, dest["session_id"])
+            if fresh:
+                envelope = relay.build_prompt(args["text"], row["marker"], "host relay · 完成或失败后回报最终结果")
+                try:
+                    submitted = await asyncio.to_thread(transport.send, actual, envelope, True, pane=pane)
+                except federation.FederationAccessError:
+                    await asyncio.to_thread(receipts.denied, row["call"])
+                    submitted = False
+                except (federation.FederationError, RuntimeError, OSError, ValueError):
+                    LOGGER.warning("Dispatch outcome unknown for relay call %s", row["call"], exc_info=True)
+                    submitted = False
+                await asyncio.to_thread(receipts.dispatched, row["call"], submitted is not False)
+                row = await asyncio.to_thread(receipts.lookup, grant["id"], args["request_id"])
+            return relay_receipts.public(row, handle)
+
+    def scoped_receipt_status(grant, args, handle):
+        ident = args.get("request_id")
+        if ident is None:
+            return {"items":[{"request_id": r["request_id"], "call": r["call"], "delivery": r["delivery"],
+                              "pane": split_pane_ref(r["parent"])[1], "session": r["origin_session"]}
+                             for r in receipts.inbox(grant["id"])]}
+        if args.get("close_tracking"):
+            receipts.close(grant["id"], ident)
+        if "delivery" in args:
+            receipts.ack(grant["id"], ident, args["delivery"])
+        row = receipts.lookup(grant["id"], ident)
+        if not row:
+            raise ValueError("404: unknown receipt on this route")
+        return relay_receipts.public(row, handle)
+
     async def scoped_relay_tool(grant, params):
         if not isinstance(params, dict):
             raise McpToolError("422: invalid tool request")
@@ -5889,6 +5942,12 @@ def create_app(
             if not isinstance(name, str):
                 raise ValueError("422: invalid tool name")
             host_relay.validate(name, args, handle)
+            if name == "relay_receipts":
+                return await asyncio.to_thread(scoped_receipt_status, grant, args, handle)
+            if name == "send_agent" and "request_id" in args:
+                existing = await asyncio.to_thread(receipts.lookup, grant["id"], args["request_id"], args["text"])
+                if existing:
+                    return relay_receipts.public(existing, handle)
             if name != "list_agents":
                 caller = await asyncio.to_thread(numbered_relay_pane, grant["caller_node"], grant["caller_number"])
             if grant["target_node"] == "localhost":
@@ -5902,6 +5961,8 @@ def create_app(
                 raise HTTPException(409, "the allowed pane is not running a recognized agent")
             if name == "list_agents":
                 return {"agents": [{"handle": handle, "target": handle, "provider": provider}]}
+            if name == "send_agent" and "request_id" in args:
+                return await submit_scoped_task(grant, args, caller, pane, handle)
             if name == "send_agent" and not args.get("return_result"):
                 result = await perform_relay_message(RelayMessageRequest(
                     caller=caller["id"], target=pane["id"], text=args["text"]), retry=False)
@@ -5918,6 +5979,8 @@ def create_app(
             raise McpToolError("504: timed out waiting for the target's reply") from exc
         except HTTPException as exc:
             raise mcp_http_error(exc) from exc
+        except (federation.FederationError, TmuxError, OSError) as exc:
+            raise McpToolError("503: relay node unavailable") from exc
         except ValueError as exc:
             raise McpToolError(str(exc)) from exc
 
@@ -7704,6 +7767,8 @@ def create_app(
         if not pane_provider(pane):
             return
         data=await read_pane_transcript(parent,pane,8,False)
+        if not data.get("session_id"):
+            return
         if data.get("session_id")!=call.return_session:
             calls_store.return_transition(call.id,"ready","session_changed")
             return
@@ -7751,6 +7816,37 @@ def create_app(
                 transcript_sig_cache.pop(child, None)
         except (HTTPException, TmuxError, RuntimeError, OSError, ValueError, federation.FederationError):
             LOGGER.debug("Unable to check relay receipt for %s", child, exc_info=True)
+
+    async def check_scoped_receipts():
+        # One bounded transcript read per target, shared by its due receipts.
+        groups = defaultdict(list)
+        for row in await asyncio.to_thread(receipts.due):
+            groups[row["child"]].append(row)
+        slots = asyncio.Semaphore(3)
+        async def reconcile(child, rows):
+            try:
+                async with slots:
+                    pane = await asyncio.to_thread(pane_or_404, child)
+                    data = await read_pane_transcript(child, pane, 300, False)
+                for row in rows:
+                    await asyncio.to_thread(receipts.observe, row, data)
+            except (HTTPException, RuntimeError, OSError, ValueError, federation.FederationError):
+                LOGGER.debug("Async receipt target unavailable", exc_info=True)
+        await asyncio.gather(*(reconcile(child, rows) for child, rows in groups.items()))
+
+    async def scoped_receipt_worker():
+        cleanup = 0
+        while True:
+            try:
+                if time.monotonic() >= cleanup:
+                    await asyncio.to_thread(receipts.purge)
+                    cleanup = time.monotonic() + 600
+                await check_scoped_receipts()
+            except Exception:
+                LOGGER.exception("Unable to reconcile scoped relay receipts")
+            await asyncio.sleep(5)
+
+    app.state.check_scoped_receipts = check_scoped_receipts
 
     async def receipt_worker():
         # Group concurrent sends to the same pane. Old undelivered calls back off,
@@ -10434,9 +10530,14 @@ def create_app(
             LOGGER.exception("queue: reset_inflight failed")
         app.state.queue_worker = asyncio.create_task(queue_worker_loop())
         app.state.receipt_worker = asyncio.create_task(receipt_worker())
+        app.state.scoped_receipt_worker = asyncio.create_task(scoped_receipt_worker())
         app.state.task_return_worker = asyncio.create_task(task_return_worker())
 
     async def stop_queue_worker():
+        scoped_worker = getattr(app.state, "scoped_receipt_worker", None)
+        if scoped_worker:
+            scoped_worker.cancel()
+            await asyncio.gather(scoped_worker, return_exceptions=True)
         return_worker=getattr(app.state,"task_return_worker",None)
         if return_worker:
             return_worker.cancel()

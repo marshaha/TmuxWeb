@@ -188,3 +188,12 @@ auth key 里的 scopes 是"这把钥匙想干什么"，这里才是"这台机器
 6. 用 `DELETE /api/relay/grants/{id}` 撤销单条路线，或用 `DELETE /api/fed/nodes/{id}/relay-device` 解除设备绑定。撤销对后续请求立即生效。
 
 从 0.34.0 起，管理员也可以把路线的目标设为 host 本机的编号，例如 `{"caller":"laptop#1","target":"#125","ttl":86400}`。用单独的 stdio MCP 配置和 token 文件保存第二条路线，两条路线共用来源设备的签名密钥。每条路线只显示其授权目标。目标 pane 被替换后需要重新签发授权。
+
+### 超过 240 秒的委派
+
+在设备签名的 host relay 上调用 `send_agent({"target":"windows#2","text":"完成后回报结果","return_result":true,"request_id":"build-001"})`。调用返回持久化的 `call`。每个任务使用新的 `request_id`；网络中断后用相同 ID 和原文重试。旧客户端省略 ID 时仍会同步等待。
+
+- B 在原对话中按提示返回带本次标记的完整 JSON。Hub 后台检查最近 300 条记录，结果保留至路线到期或撤销。B 更换会话、回复过大和拒绝输入均有独立状态。发送状态 `uncertain` 表示输入可能已经送达，仍会追踪回执，请先核对再决定是否另发任务。
+- A 的 `relay_device.py stdio` 在后台签名拉取结果，写入本机 TmuxWeb 的回程队列。关闭 Chat 后仍可接收。签名客户端离线期间，Hub 保留已经观察到的结果。重新连接后自动补收。A 须在原 pane 运行新版签名客户端，本机 TmuxWeb 服务也须运行，并共用调用数据库（自定义路径可传 `--calls-db /path/to/agent_calls.db`）。
+- 用 `relay_receipts({"request_id":"build-001"})` 查询。结果可读取时为 `ready`；A 的本机队列已接收为 `delivery=stored`；原对话记录出现对应回执后为 `delivery=received`。原对话已更换显示 `session_changed`。一个授权最多同时跟踪 16 个待签收任务，总计最多 4096 条。签名客户端和 Hub 无需保持 HTTP 长连接。
+- 放弃尚未完成的回执可调用 `relay_receipts({"request_id":"build-001","close_tracking":true})` 释放名额。B 已收到的任务和 A 已入本机队列的回执会继续处理。相同 ID 始终指向原任务。
