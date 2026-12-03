@@ -250,6 +250,7 @@ CONSOLE_BUNDLE_SOURCES = (
 
 SIDEBAR_ASSETS = {kind: (WEB_DIR / "assets" / f"sidebar-toolbar.{kind}").read_bytes()
                   for kind in ("js", "css")}
+SIDEBAR_ASSETS["js"] += b";\n" + (WEB_DIR / "assets" / "sidebar-bots.js").read_bytes()
 SIDEBAR_HASHES = {kind: hashlib.sha1(content).hexdigest()[:12] for kind, content in SIDEBAR_ASSETS.items()}
 
 
@@ -1699,9 +1700,19 @@ class HostRelayGrantRequest(BaseModel):
     ttl: int = Field(default=86400, ge=60, le=30 * 86400)
 
 
+class BotDocumentUpdate(BaseModel):
+    content: str = Field(max_length=65536)
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class BotCreationPolicy(BaseModel):
+    allow_bot_create: bool
+
+
 class FedNodeRequest(BaseModel):
     """父节点记住的一个子节点：名字 + auth key（key 可带 @地址）+ 可选备用地址。"""
     label: str = Field(default="", max_length=64)
+    allow_bot_create: bool = False
     prefix: str = Field(default="", max_length=16)      # 留空就从名字派生
     base_url: str = Field(default="", max_length=400)
     fallback_url: str = Field(default="", max_length=400)
@@ -3876,6 +3887,8 @@ def create_app(
                         "native_form": native_form_access(pane_provider(pane), host_id == "localhost", pane.get("pane_pid"))
                         if can_read_form else "view"},
                 })
+                if host_id == "localhost" and pane.get("bot_chat"):
+                    found[-1]["bot_chat"] = pane["bot_chat"]
                 if script_report(pane.get("script_signal"), pane.get("pane_pid")):
                     found[-1].update(script_signal=pane["script_signal"], turn_owner=str(pane["pane_pid"]))
                 turn = turns.get(pane_id)
@@ -4374,10 +4387,17 @@ def create_app(
             raise HTTPException(status_code=422, detail="还差 auth key")
         try:
             node = await asyncio.to_thread(fed_nodes.add, payload.label, payload.prefix,
-                                           base_url, fallback_url, token, payload.prefer)
+                                           base_url, fallback_url, token, payload.prefer, payload.allow_bot_create)
         except federation.FederationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return node
+
+    @app.put("/api/fed/nodes/{node_id}/bot-creation")
+    async def set_node_bot_creation(request: Request, node_id: str, payload: BotCreationPolicy):
+        require_auth(request)
+        if not await asyncio.to_thread(fed_nodes.set_bot_creation, node_id, payload.allow_bot_create):
+            raise HTTPException(404, "子节点不存在")
+        return payload
 
     @app.post("/api/fed/nodes/{node_id}/prefer")
     async def prefer_fed_node(request: Request, node_id: str, payload: FedPreferRequest):
@@ -6370,6 +6390,47 @@ def create_app(
             raise HTTPException(422, "需要本机 Bot 和有效的窗格")
         return await create_session_impl(payload.model_copy(update={"host":"localhost"}), anchor)
 
+    async def bot_document_for(host_id, ident, kind, update=None):
+        if not bot_home.ID.fullmatch(ident) or kind not in ("soul", "memory"):
+            raise HTTPException(404, "未知 Bot 文档")
+        try:
+            if host_id == "localhost":
+                arguments = (update.content, update.revision) if update else ()
+                return await asyncio.to_thread(bot_home.document, ident, kind, *arguments)
+            node = fed_node(host_id)
+            if not node or not node["enabled"]:
+                raise HTTPException(403, "需要已启用的子节点")
+            client = federation.FedTransport(node).client
+            return await asyncio.to_thread(client.bot_document, ident, kind, update.model_dump() if update else None)
+        except (bot_home.DocumentConflict, federation.FederationConflict) as exc:
+            raise HTTPException(409, "文档已更新，请保留草稿并重新载入") from exc
+        except federation.FederationAccessError as exc:
+            raise HTTPException(403, "子节点未授予整机管理权限") from exc
+        except federation.FederationError as exc:
+            raise HTTPException(503, "子节点 Bot 文档接口不可用") from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(422, "无法访问 Bot 文档，请检查路径、编码和 64 KiB 大小限制") from exc
+
+    @app.get("/api/fed/bots/{ident}/{kind}")
+    async def fed_read_bot_document(request: Request, ident: str, kind: str):
+        full_fed_grant(request, "admin")
+        return await bot_document_for("localhost", ident, kind)
+
+    @app.post("/api/fed/bots/{ident}/{kind}")
+    async def fed_save_bot_document(request: Request, ident: str, kind: str, payload: BotDocumentUpdate):
+        full_fed_grant(request, "admin")
+        return await bot_document_for("localhost", ident, kind, payload)
+
+    @app.get("/api/hosts/{host_id}/bots/{ident}/{kind}")
+    async def read_bot_document(request: Request, host_id: str, ident: str, kind: str):
+        require_auth(request)
+        return await bot_document_for(host_id, ident, kind)
+
+    @app.post("/api/hosts/{host_id}/bots/{ident}/{kind}")
+    async def save_bot_document(request: Request, host_id: str, ident: str, kind: str, payload: BotDocumentUpdate):
+        require_auth(request)
+        return await bot_document_for(host_id, ident, kind, payload)
+
     @app.get("/api/hosts/{host_id}/agents")
     async def list_host_agents(request: Request, host_id: str, refresh: bool = False):
         require_auth(request)
@@ -6379,7 +6440,7 @@ def create_app(
                 raise HTTPException(403, "该联邦节点已停用")
             try:
                 data = await asyncio.to_thread(federation.FedTransport(node).client.bot_catalog, refresh)
-                return dict(data, host=host_id, structured_chat=[])
+                return dict(data, host=host_id, structured_chat=[], allow_bot_create=node["allow_bot_create"])
             except federation.FederationAccessError as exc:
                 raise HTTPException(403, "子节点未授予整机管理权限") from exc
             except federation.FederationError as exc:
@@ -6415,6 +6476,8 @@ def create_app(
         if isinstance(transport, federation.FedTransport) and (window_anchor or bot_request):
             if not transport.node["enabled"]:
                 raise HTTPException(403, "该联邦节点已停用")
+            if payload.bot_name and not transport.node["allow_bot_create"]:
+                raise HTTPException(403, "这台子节点已关闭新建 Bot")
             args = payload.model_dump(exclude={"host"})
             try:
                 if bot_request:

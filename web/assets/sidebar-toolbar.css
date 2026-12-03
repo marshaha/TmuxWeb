@@ -111,3 +111,22 @@
 #sidebar .side-head ~ .project-tools [aria-pressed=true]{background:var(--card-hover);border-color:var(--accent);color:var(--ink)}
 #project-management{align-self:flex-start;margin:0 10px 5px;font-size:12px;color:var(--accent)}
 #sidebar .side-head ~ .tree-tools input{flex:1;min-width:0;border:1px solid var(--line);border-radius:8px;background:var(--card);padding:5px 8px;color:var(--ink);font:inherit}
+
+#sidebar.browsing-bots > :is(.tree-tools,#tree,#pane-list,#file-panel,#project-management,#project-actions,#project-editor){display:none!important}
+#bot-panel {min-height:0;overflow:auto;flex:1;padding:8px 12px;color:var(--ink)}
+#bot-panel[hidden],#bot-dialog [hidden] {display:none}
+#bot-panel label,#bot-form label {display:grid;gap:5px;min-width:0;font-size:.85rem}
+#bot-panel :is(button,select),#bot-form :is(input,select,textarea,button) {box-sizing:border-box;min-width:0;max-width:100%;padding:6px 9px;border:1px solid var(--line,#8888);border-radius:8px;background:var(--card,Canvas);color:inherit;font:inherit}
+#bot-panel select,#bot-form :is(select,textarea,input){width:100%}
+#bot-new {margin-top:8px}
+#bot-panel details {padding:7px 0;border-bottom:1px solid var(--line,#8888)}
+#bot-panel summary,#bot-panel a,#bot-title,#bot-error {overflow-wrap:anywhere}
+#bot-panel summary,#bot-panel button,#bot-form button {cursor:pointer}
+.bot-actions,#bot-form footer {display:flex;flex-wrap:wrap;gap:5px;margin:6px 0}
+#bot-panel a {display:block;padding:4px;color:var(--accent)}
+#bot-dialog {box-sizing:border-box;width:min(30rem,calc(100% - 24px));max-height:85dvh;overflow:auto;padding:16px;background:var(--card,Canvas);color:var(--ink,CanvasText);border:1px solid var(--line,#8888);border-radius:12px}
+#bot-dialog::backdrop {background:#0006}
+#bot-form {display:grid;gap:10px}
+#bot-title,#bot-error,#bot-status:empty {margin:0}
+#bot-form textarea {resize:vertical}
+#bot-form footer {justify-content:flex-end}

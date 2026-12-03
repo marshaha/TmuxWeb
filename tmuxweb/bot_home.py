@@ -8,6 +8,7 @@ import secrets
 import stat
 import tempfile
 import unicodedata
+from contextlib import ExitStack
 from pathlib import Path
 
 PROFILES = {
@@ -174,3 +175,55 @@ def open_chat(backend, bot, chat_id, title, command, keep_open, in_session=""):
         session = "-".join(filter(None, ("bot", slug, bot["id"][:10])))
         return backend.create_session(title if group else session, str(path), command, False, keep_open,
                                       in_session=group, bot=bot, chat_title=title)
+
+
+class DocumentConflict(ValueError):
+    pass
+
+
+def document(ident, kind, content=None, revision=None):
+    """Operate only on canonical profile files while holding the bot directory lock."""
+    bot = get(ident)
+    if kind not in ("soul", "memory"):
+        raise ValueError("未知 Bot 文档")
+    folders = []
+    if bot["agent"] == "hermes":
+        folders = [".hermes"] if kind == "soul" else [".hermes", "memories"]
+    name = kind.upper() + ".md"
+    limit = 65536
+    updated = content.encode("utf-8") if content is not None else None
+    if updated is not None and len(updated) > limit:
+        raise ValueError("文档最多支持 64 KiB")
+    flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        parent = os.open(directory(ident), flags)
+        stack.callback(os.close, parent)
+        fcntl.flock(parent, fcntl.LOCK_EX if updated is not None else fcntl.LOCK_SH)
+        for folder in folders:
+            parent = os.open(folder, flags, dir_fd=parent)
+            stack.callback(os.close, parent)
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent), "rb") as src:
+            info = os.fstat(src.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Bot 文档路径无效")
+            data = src.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("文档超过 64 KiB")
+        if updated is not None:
+            if hashlib.sha256(data).hexdigest() != revision:
+                raise DocumentConflict("文档已更新，请保留草稿并重新载入")
+            tmp = ".edit-" + secrets.token_hex(16)
+            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+            try:
+                with os.fdopen(fd, "wb") as dst:
+                    dst.write(updated)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                os.replace(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
+            finally:
+                try:
+                    os.unlink(tmp, dir_fd=parent)
+                except FileNotFoundError:
+                    pass
+            data = updated
+        return {"content": data.decode("utf-8"), "revision": hashlib.sha256(data).hexdigest()}

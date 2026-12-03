@@ -1377,8 +1377,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
   $('host-view').onclick=()=>setProjectView(false);
   function syncProjectTools(){
     $('project-actions').hidden=!projectView;
-    $('host-view').setAttribute('aria-pressed',String(!projectView));
-    $('project-view').setAttribute('aria-pressed',String(projectView));
+    $('host-view').setAttribute('aria-pressed',String(!projectView && $('bot-panel').hidden));
+    $('project-view').setAttribute('aria-pressed',String(projectView && $('bot-panel').hidden));
   }
   let projectEdit=null;
   function closeProjectEditor(restoreFocus=true){
@@ -1672,7 +1672,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const anchorId=$('session-dialog').dataset.anchor;
       const anchorPane=state.panes.find(p=>p.id===anchorId);
       if(data.bot_agents?.length && (!anchorId || anchorPane?.bot_chat)){
-        picker.add(new Option('＋ 新建 Bot','new'));
+        if(data.allow_bot_create!==false)picker.add(new Option('＋ 新建 Bot','new'));
         for(const bot of data.bots||[]){
           const option=new Option(bot.name+' · '+bot.agent,bot.id);
           option.dataset.agent=bot.agent;

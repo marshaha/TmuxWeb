@@ -317,6 +317,9 @@ class FederationStore:
                                     "PRIMARY KEY(grant_id,nonce))")
             self.connection.execute("CREATE INDEX IF NOT EXISTS relay_nonce_expiry ON relay_nonces(expires_at)")
             columns = {row[1] for row in self.connection.execute("PRAGMA table_info(fed_nodes)")}
+            if "allow_bot_create" not in columns:
+                self.connection.execute("ALTER TABLE fed_nodes ADD COLUMN allow_bot_create INTEGER NOT NULL DEFAULT 0")
+                self.connection.execute("UPDATE fed_nodes SET allow_bot_create=1 WHERE enabled=1")
             if "addresses" not in columns:              # 有序地址表：[{"url","kind"}]
                 self.connection.execute("ALTER TABLE fed_nodes ADD COLUMN addresses TEXT")
             if "prefer" not in columns:                 # 老库补列：直连优先，和之前的行为一致
@@ -345,6 +348,7 @@ class FederationStore:
     def _decorate(self, row) -> dict:
         node = dict(row)
         node["enabled"] = bool(node["enabled"])
+        node["allow_bot_create"] = bool(node["allow_bot_create"])
         entries = self._entries(row)
         node["addresses"] = entries
         node["routes"] = [entry["kind"] for entry in entries]
@@ -457,7 +461,7 @@ class FederationStore:
         return self._decorate(row)
 
     def add(self, label: str, prefix: str, base_url: str, fallback_url: str, token: str,
-            prefer: str = "direct") -> dict:
+            prefer: str = "direct", allow_bot_create: bool = False) -> dict:
         # 界面上只填"名字 + auth key"，前缀就从名字里取（oracle → oracle）
         prefix = re.sub(r"[^a-z0-9]+", "", (prefix or label or "").strip().lower())[:16]
         if not PREFIX_RE.fullmatch(prefix):
@@ -476,14 +480,14 @@ class FederationStore:
         record = {"id": salt, "label": (label or prefix)[:64], "prefix": prefix,
                   "base_url": base, "fallback_url": fallback,
                   "token": (token or "").strip(), "enabled": 1, "created_at": time.time(),
-                  "prefer": prefer, "addresses": json.dumps(entries, ensure_ascii=False)}
+                  "prefer": prefer, "allow_bot_create": allow_bot_create, "addresses": json.dumps(entries, ensure_ascii=False)}
         try:
             with self.lock:
                 self.connection.execute(
                     "INSERT INTO fed_nodes(id,label,prefix,base_url,fallback_url,token,enabled,"
-                    "created_at,prefer,addresses)"
+                    "created_at,prefer,addresses,allow_bot_create)"
                     " VALUES (:id,:label,:prefix,:base_url,:fallback_url,:token,:enabled,"
-                    ":created_at,:prefer,:addresses)", record)
+                    ":created_at,:prefer,:addresses,:allow_bot_create)", record)
                 self.connection.commit()
         except sqlite3.IntegrityError as exc:
             raise FederationError(f"prefix already used: {prefix}") from exc
@@ -492,6 +496,11 @@ class FederationStore:
         node = self._decorate(fresh)
         node.pop("token", None)
         return node
+
+    def set_bot_creation(self, host_id, allowed):
+        with self.lock, self.connection:
+            return self.connection.execute(
+                "UPDATE fed_nodes SET allow_bot_create=? WHERE id=?", (allowed, host_id)).rowcount == 1
 
     def set_prefer(self, host_id: str, prefer: str) -> dict:
         """旧接口：direct = tailnet/局域网优先，public = 域名优先。"""
@@ -757,6 +766,12 @@ class FedClient:
 
     def bot_catalog(self, refresh=False):
         return self._get("/api/fed/bots" + ("?refresh=1" if refresh else ""))
+
+    def bot_document(self, ident, kind, payload=None):
+        path = f"/api/fed/bots/{urllib.parse.quote(ident, safe='')}/{urllib.parse.quote(kind, safe='')}"
+        if payload is None:
+            return self._get(path)
+        return self._post_once(path, json.dumps(payload).encode(), 30)
 
     def bot_chat(self, payload, anchor=""):
         url = "/api/fed/bot-chats"

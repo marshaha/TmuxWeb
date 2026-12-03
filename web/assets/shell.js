@@ -56,8 +56,8 @@
   function selectView(on) {
     projectView = on;
     try { localStorage.setItem('tw-project-view', on ? '1' : '0'); } catch {}
-    $('host-view').setAttribute('aria-pressed', String(!on));
-    $('project-view').setAttribute('aria-pressed', String(on));
+    $('host-view').setAttribute('aria-pressed', String(!on && $('bot-panel').hidden));
+    $('project-view').setAttribute('aria-pressed', String(on && $('bot-panel').hidden));
     $('project-management').hidden = !on;
     if (on && !projects) loadProjects();
     renderTree();

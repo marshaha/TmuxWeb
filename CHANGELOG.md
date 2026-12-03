@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.53.0
+
+- Add a shared Bot sidebar to Chat, Home and Grid. Pick a node, start a bot or a child chat, and edit the bot’s Soul and Memory with revision checks. Registered child nodes gain a configurable bot creation switch. Existing enabled registrations retain access.
+
 ## 0.52.0
 
 - Create a node-owned bot home for installed Hermes, Kimi, Codex and Claude Code. Each Chat starts in its own subdirectory, with native profile state shared within the bot. Open another Chat from the host or the bot session.

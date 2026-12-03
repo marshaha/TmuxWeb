@@ -124,6 +124,9 @@ class BotHomeTests(unittest.TestCase):
              patch.object(federation.FedClient,"_call",route), \
              patch("tmuxweb.agent_catalog.probe_local",return_value=[agent]):
             args = {"name":"first","host":node,"bot_name":"评审","agent":"codex","chat_id":"1"*24}
+            self.assertEqual(parent.post("/api/sessions",json=args).status_code,403)
+            policy = parent.put("/api/fed/nodes/"+node+"/bot-creation",json={"allow_bot_create":True})
+            self.assertEqual(policy.status_code,200)
             first = parent.post("/api/sessions",json=args)
             self.assertEqual(first.status_code,201,first.text)
             pane = first.json()["panes"][0]
@@ -131,6 +134,12 @@ class BotHomeTests(unittest.TestCase):
             catalog = parent.get("/api/hosts/"+node+"/agents").json()
             bot, = catalog["bots"]
             self.assertEqual(bot["name"],"评审")
+            doc = "/api/hosts/"+node+"/bots/"+bot["id"]+"/memory"
+            before = parent.get(doc).json()
+            body = {"content":"跨 Chat 约定","revision":before["revision"]}
+            self.assertEqual(parent.post(doc,json=body).json()["content"],body["content"])
+            self.assertEqual(child.get("/api/fed/bots/"+bot["id"]+"/memory",
+                headers={"Authorization":"Bearer "+limited}).status_code,403)
             replay = parent.post("/api/sessions",json=args)
             self.assertEqual(replay.json()["panes"][0]["id"],pane["id"])
             second = parent.post("/api/sessions",json={"host":node,"name":"second","bot_id":bot["id"]})
@@ -146,6 +155,46 @@ class BotHomeTests(unittest.TestCase):
             self.assertEqual(parent.post("/api/sessions",json=args).status_code,403)
             self.assertEqual(len(backend.created),2)
             self.assertEqual(child.post("/api/sessions",json={"name":"other","agent":"kimi","bot_id":bot["id"]}).status_code,422)
+
+    def test_profile_documents_keep_native_links_and_refuse_stale_writes(self):
+        for agent in bot_home.PROFILES:
+            bot = bot_home.create(agent, agent)
+            base = bot_home.directory(bot["id"])
+            for kind in ("soul", "memory"):
+                read = bot_home.document(bot["id"], kind)
+                write = bot_home.document(bot["id"], kind, "配置", read["revision"])
+                self.assertEqual((base/(kind.upper()+".md")).read_text(), "配置")
+                self.assertEqual(bot_home.document(bot["id"], kind), write)
+                with self.assertRaises(bot_home.DocumentConflict):
+                    bot_home.document(bot["id"], kind, "旧草稿", read["revision"])
+        target = self.work/"external"
+        target.write_text("private")
+        memory = base/"MEMORY.md"
+        memory.unlink()
+        memory.symlink_to(target)
+        with self.assertRaises(OSError):
+            bot_home.document(bot["id"], "memory")
+        memory.unlink()
+        os.link(target, memory)
+        with self.assertRaises(ValueError):
+            bot_home.document(bot["id"], "memory")
+
+    def test_creation_policy_migrates_existing_nodes_only_once(self):
+        database = str(self.work/"federation.db")
+        import sqlite3
+        with sqlite3.connect(database) as conn:
+            conn.execute("CREATE TABLE fed_nodes(id TEXT PRIMARY KEY, label TEXT, prefix TEXT, "
+                         "base_url TEXT,fallback_url TEXT,token TEXT,enabled INTEGER,created_at REAL)")
+            for enabled in (1,0):
+                conn.execute("INSERT INTO fed_nodes(id,enabled) VALUES (?,?)",(str(enabled),enabled))
+        store = federation.FederationStore(database)
+        self.assertTrue(store.get_node("1")["allow_bot_create"])
+        self.assertFalse(store.get_node("0")["allow_bot_create"])
+        store.set_bot_creation("1",False)
+        store.connection.close()
+        store = federation.FederationStore(database)
+        self.assertFalse(store.get_node("1")["allow_bot_create"])
+        store.connection.close()
 
     def test_reader_uses_bound_home_and_initial_cwd_after_directory_changes(self):
         backend = TmuxBackend()

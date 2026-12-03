@@ -56,7 +56,7 @@
 </details>
 <details class="panel" id="node-panel">
 <summary><svg class="source-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8v5M5 16v-3h14v3"/><rect x="9" y="2" width="6" height="6" rx="1.5"/><rect x="2" y="16" width="6" height="6" rx="1.5"/><rect x="16" y="16" width="6" height="6" rx="1.5"/></svg><span>联邦子节点</span><span class="section-count" id="child-count"></span></summary>
-<div class="panel-body"><p class="hint">另一台 TmuxWeb 把窗格借给这里用。在对方「设置 › 子节点：让别人接入」里生成一串 auth key，回来填名字、粘上去即可；名字就是编号前缀（oracle → oracle#12）。</p><div class="grid"><label class="field name">名字<input id="child-name" placeholder="oracle" maxlength="16" autocomplete="off" spellcheck="false"></label><label class="field host-row">auth key（对方生成的那一串，可带 @地址）<input id="child-key" placeholder="fed_…@https://…" autocomplete="off" spellcheck="false"></label><label class="field">先走哪条线路<select id="child-prefer"><option value="direct" selected>直连（tailnet / 局域网，最快）</option><option value="public">Cloudflare（公网域名，哪儿都能连）</option></select></label><label class="field host-row">地址（auth key 里没带地址时才要填）<input id="child-url" placeholder="http://100.64.0.17:8787" autocomplete="off" spellcheck="false"></label></div><div class="status" id="child-status"></div><div class="actions"><button class="primary" type="button" id="child-add">添加子节点</button></div><div class="list" id="child-list"></div></div>
+<div class="panel-body"><p class="hint">另一台 TmuxWeb 把窗格借给这里用。在对方「设置 › 子节点：让别人接入」里生成一串 auth key，回来填名字、粘上去即可；名字就是编号前缀（oracle → oracle#12）。</p><div class="grid"><label class="field name">名字<input id="child-name" placeholder="oracle" maxlength="16" autocomplete="off" spellcheck="false"></label><label class="field host-row">auth key（对方生成的那一串，可带 @地址）<input id="child-key" placeholder="fed_…@https://…" autocomplete="off" spellcheck="false"></label><label class="field">先走哪条线路<select id="child-prefer"><option value="direct" selected>直连（tailnet / 局域网，最快）</option><option value="public">Cloudflare（公网域名，哪儿都能连）</option></select></label><label class="field host-row">地址（auth key 里没带地址时才要填）<input id="child-url" placeholder="http://100.64.0.17:8787" autocomplete="off" spellcheck="false"></label></div><label><input type="checkbox" id="child-bots">允许在此子节点新建 Bot</label><div class="status" id="child-status"></div><div class="actions"><button class="primary" type="button" id="child-add">添加子节点</button></div><div class="list" id="child-list"></div></div>
 </details>
 <details class="panel" id="imported-panel">
 <summary><svg class="source-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-2 2M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l2-2"/></svg><span>导入分享 Chat</span><span class="section-count" id="import-count"></span></summary>
@@ -218,6 +218,7 @@ async function loadChildNodes(){
         +`<div class="host-title"><svg class="source-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8v5M5 16v-3h14v3"/><rect x="9" y="2" width="6" height="6" rx="1.5"/><rect x="2" y="16" width="6" height="6" rx="1.5"/><rect x="16" y="16" width="6" height="6" rx="1.5"/></svg>${esc(node.label||node.prefix)} <span class="meta">前缀 ${esc(node.prefix)}</span></div>`
         +`<div class="child-meta"><span class="route-chips">${chips}</span> 现在走 ${esc(route)}：${esc(node.base_url||'—')}${esc(spare)}</div></div>`
         +`<div class="row-actions">`
+        +`<button type="button" data-child="bots" data-id="${esc(node.id)}" data-to="${!node.allow_bot_create}" aria-pressed="${!!node.allow_bot_create}">新建 Bot · ${node.allow_bot_create?'允许':'关闭'}</button>`
         +`<button type="button" data-child="edit" data-id="${esc(node.id)}">改地址</button>`
         +`<button type="button" data-child="probe" data-id="${esc(node.id)}">测试</button>`
         +`<button type="button" class="danger" data-child="drop" data-id="${esc(node.id)}">删除</button>`
@@ -234,14 +235,14 @@ async function addChildNode(){
   $('child-add').disabled=true;out.textContent='正在添加…';
   try{
     const node=await api('/api/fed/nodes',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({label:name,token:key,base_url:address,prefer:$('child-prefer').value})});
+      body:JSON.stringify({label:name,token:key,base_url:address,prefer:$('child-prefer').value,allow_bot_create:$('child-bots').checked})});
     out.textContent=`已添加 ${node.prefix}，正在测试连接…`;
     try{
       const r=await api(`/api/fed/nodes/${node.id}/probe`,{method:'POST'});
       out.textContent=`通了：${r.host||node.base_url} · ${r.panes===null?'窗格列表还没准备好':r.panes+' 个窗格'}（编号 ${node.prefix}#N）`
         +(r.learned?`；直连 ${r.learned}`:'');
     }catch(error){out.textContent=`已添加，但现在连不上：${error.message}`}
-    $('child-name').value='';$('child-key').value='';$('child-url').value='';
+    $('child-name').value='';$('child-key').value='';$('child-url').value='';$('child-bots').checked=false;
     await loadChildNodes();
   }catch(error){out.textContent=error.message}
   finally{$('child-add').disabled=false}
@@ -250,6 +251,7 @@ async function addChildNode(){
 async function handleChildAction(action,id,to){
   const out=$('child-status');
   try{
+    if(action==='bots'){await api('/api/fed/nodes/'+id+'/bot-creation',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({allow_bot_create:to==='true'})});await loadChildNodes();return}
     if(action==='edit'){ await editChildAddresses(id); return; }
     if(action==='probe'){
       out.textContent='正在测试…';
