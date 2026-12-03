@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.55.2
+
+- Give Hermes Bots physical named profiles so gateway restarts reuse the node runtime and preserve the Bot’s own sessions.
+
 ## 0.55.1
 
 - Give new Bots an editable Soul starter covering purpose, voice and boundaries.

@@ -1,10 +1,12 @@
 """Node-owned bot homes. Only opaque, server-validated IDs participate in paths."""
+import ctypes
 import fcntl
 import hashlib
 import json
 import os
 import re
 import secrets
+import shutil
 import stat
 import tempfile
 import unicodedata
@@ -86,12 +88,19 @@ def create(name, agent):
     record = {"id": ident, "name": name, "agent": agent, "node_account": True}
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Publish only fully initialized homes. Concurrent creates can reuse the winner.
-    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".create-") as tmp:
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".create-") as tmp, ExitStack() as unpublished:
         stage = Path(tmp)/"home"
         stage.mkdir(mode=0o700)
         (stage/"chats").mkdir(mode=0o700)
         profile = stage / PROFILES[agent][1]
-        profile.mkdir(mode=0o700)
+        if agent == "hermes":
+            _, profiles = _hermes_paths()
+            profiles.mkdir(parents=True, exist_ok=True, mode=0o700)
+            native = Path(tempfile.mkdtemp(prefix=f"tmuxweb-{ident}-", dir=profiles))
+            unpublished.callback(shutil.rmtree, native)
+            profile.symlink_to(native, target_is_directory=True)
+        else:
+            profile.mkdir(mode=0o700)
         memory = path / "MEMORY.md"
         (stage/"SOUL.md").write_text(
             f"# {name}\n\n在这里描述{name}的用途、说话方式，以及它绝不能做的事。\n\n"
@@ -118,6 +127,7 @@ def create(name, agent):
         (stage/"bot.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
         try:
             stage.rename(path)
+            unpublished.pop_all()
         except OSError:
             if not path.is_dir():
                 raise
@@ -157,35 +167,77 @@ def binding(pane):
     return get(bot), path
 
 
-def hermes_profile(base):
-    """Register this bot as a named profile of the node's Hermes installation.
-
-    Hermes derives its dependency root from the *spelling* of HERMES_HOME.
-    Keep existing bot data in place, including sessions opened by older launches.
-    """
-    target = base / ".hermes"
-    if base != directory(base.name) or base.is_symlink() or target.is_symlink() or not target.is_dir():
-        raise ValueError("Hermes Bot 配置目录无效")
-    configured = os.environ.get("HERMES_HOME")
-    owner = (Path(configured).expanduser() if configured else
-             Path.home() / (".hermes" + os.environ.get("HERMES_DATA_DIR_SUFFIX", "")))
-    if not owner.is_absolute():
+def _hermes_paths():
+    source = Path(os.environ.get("HERMES_HOME") or
+                  Path.home() / (".hermes" + os.environ.get("HERMES_DATA_DIR_SUFFIX", ""))).expanduser()
+    if not source.is_absolute():
         raise ValueError("主机 Hermes 数据目录需要绝对路径")
-    source = owner
-    if owner.parent.name == "profiles":
-        owner = owner.parent.parent
-    profiles = owner / "profiles"
+    owner = source.parent.parent if source.parent.name == "profiles" else source
+    return source, (owner / "profiles").resolve()
+
+
+def _native_profile(base, profiles):
+    """Only follow our Bot-to-profile link, never another bot's or a substituted directory."""
+    path = (base / ".hermes").readlink()
+    if (path.parent != profiles or not re.fullmatch("tmuxweb-" + base.name + r"-[a-z0-9_]{8,16}", path.name)
+            or path.is_symlink() or not path.is_dir()):
+        raise ValueError("Hermes profile 名称已被其他目录使用")
+    return path
+
+
+def _promote_hermes_profile(base, profiles):
+    # Preserve SQLite inodes and open handles. Both old and new paths name the same
+    # directory immediately after the exchange, even for an already running CLI.
+    target = base / ".hermes"
+    if target.stat().st_dev != profiles.stat().st_dev:
+        raise ValueError("旧 Hermes Bot 与原生 profiles 不在同一文件系统，请停用该 Bot 后迁移数据")
+    native = profiles / ("tmuxweb-" + base.name + "-" + secrets.token_hex(6))
+    exchange = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if exchange is None:
+        raise ValueError("此系统无法原子迁移旧 Hermes profile")
+    native.symlink_to(native, target_is_directory=True)
+    if exchange(-100, os.fsencode(target), -100, os.fsencode(native), 2) != 0:  # RENAME_EXCHANGE
+        code = ctypes.get_errno()
+        native.unlink()
+        raise OSError(code, os.strerror(code))
+    return native
+
+
+def _pin_legacy_alias(legacy, expected, destination):
+    if legacy.is_symlink() and legacy.readlink() == expected:
+        with tempfile.TemporaryDirectory(dir=legacy.parent) as tmp:
+            replacement = Path(tmp) / "link"
+            replacement.symlink_to(destination, target_is_directory=True)
+            replacement.replace(legacy)
+
+
+def hermes_profile(base):
+    """Return a physical named profile: Hermes resolves it before spawning the gateway."""
+    if base != directory(base.name) or base.is_symlink() or not base.is_dir():
+        raise ValueError("Hermes Bot 配置目录无效")
+    source, profiles = _hermes_paths()
     profiles.mkdir(parents=True, exist_ok=True, mode=0o700)
-    alias = profiles / ("tmuxweb-" + base.name)
-    if (profiles / ".deleted" / alias.name).exists():
-        raise ValueError("此 Bot 的 Hermes profile 已标记删除")
-    try:
-        alias.symlink_to(target, target_is_directory=True)
-    except FileExistsError:
-        if not alias.is_symlink() or alias.readlink() != target:
-            raise ValueError("Hermes profile 名称已被其他目录使用")
-    bot_defaults.inherit_missing_hermes(source, target)
-    return alias
+    target = base / ".hermes"
+    legacy = profiles / ("tmuxweb-" + base.name)
+    # Separate from the launch lock: launch, resume and interaction helpers all enter here.
+    with (base / "bot.json").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if target.is_symlink():
+            native = _native_profile(base, profiles)
+        else:
+            if not target.is_dir():
+                raise ValueError("Hermes Bot 配置目录无效")
+            if os.path.lexists(legacy) and (not legacy.is_symlink() or legacy.readlink() != target):
+                raise ValueError("Hermes profile 名称已被其他目录使用")
+            if (profiles / ".deleted" / legacy.name).exists():
+                raise ValueError("此 Bot 的 Hermes profile 已标记删除")
+            native = _promote_hermes_profile(base, profiles)
+        if (profiles / ".deleted" / native.name).exists():
+            raise ValueError("此 Bot 的 Hermes profile 已标记删除")
+        # Old CLI launchers keep working after archival or recreation under the same name.
+        _pin_legacy_alias(legacy, target, native)
+        bot_defaults.inherit_missing_hermes(source, native)
+    return native
 
 
 def environment(bot):
@@ -238,10 +290,20 @@ class BotInUse(ValueError):
 def archive(backend, ident):
     base = directory(ident)
     with _locked_home(base):
-        get(ident)
+        bot = get(ident)
         if _live_chats(backend, ident):
             raise BotInUse("请先关闭这个 Bot 的所有 Chat，再删除 Bot")
-        base.rename(base.with_name(".deleted-" + ident + "-" + secrets.token_hex(8)))
+        archived = base.with_name(".deleted-" + ident + "-" + secrets.token_hex(8))
+        if bot["agent"] == "hermes":
+            _, profiles = _hermes_paths()
+            legacy = profiles / ("tmuxweb-" + ident)
+            _pin_legacy_alias(legacy, base / ".hermes", archived / ".hermes")
+        try:
+            base.rename(archived)
+        except OSError:
+            if bot["agent"] == "hermes":
+                _pin_legacy_alias(legacy, archived / ".hermes", base / ".hermes")
+            raise
     return {"removed": True}
 
 
@@ -290,6 +352,12 @@ def document(ident, kind, content=None, revision=None):
         parent = os.open(directory(ident), flags)
         stack.callback(os.close, parent)
         fcntl.flock(parent, fcntl.LOCK_EX if updated is not None else fcntl.LOCK_SH)
+        if folders and (directory(ident) / ".hermes").is_symlink():
+            _, profiles = _hermes_paths()
+            native = _native_profile(directory(ident), profiles)
+            parent = os.open(native, flags)
+            stack.callback(os.close, parent)
+            folders = folders[1:]
         for folder in folders:
             parent = os.open(folder, flags, dir_fd=parent)
             stack.callback(os.close, parent)

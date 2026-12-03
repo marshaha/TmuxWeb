@@ -59,7 +59,7 @@ class BotHomeTests(unittest.TestCase):
                 bot = bot_home.create("test "+agent, agent)
                 base = bot_home.directory(bot["id"])
                 profile = Path(bot_home.environment(bot)[variable])
-                self.assertEqual(profile.resolve(), base/dirname)
+                self.assertTrue(profile.samefile(base/dirname))
                 if agent == "hermes":
                     self.assertEqual(profile.parent, self.work/"owner/profiles")
                 first, second = (bot_home.reserve_chat(bot) for _ in range(2))
@@ -88,6 +88,12 @@ class BotHomeTests(unittest.TestCase):
         bot = bot_home.create("已有 Bot","hermes")
         base = bot_home.directory(bot["id"])
         data = base/".hermes"
+        # Recreate the v0.55.1 layout: real data in the Bot, named profile symlink outside.
+        original = data.readlink()
+        data.unlink()
+        original.rename(data)
+        legacy = self.work/"owner/profiles"/("tmuxweb-" + bot["id"])
+        legacy.symlink_to(data, target_is_directory=True)
         (data/"state.db").write_bytes(b"existing history")
         (data/"installs").mkdir()
         other = bot_home.create("另一个 Bot","hermes")
@@ -101,11 +107,22 @@ class BotHomeTests(unittest.TestCase):
         self.assertFalse((b/"state.db").exists())
         with patch.dict(os.environ, HERMES_HOME=str(b)):
             self.assertEqual(bot_home.hermes_profile(base),a)
-        a.unlink()
-        a.symlink_to(b)
+        self.assertEqual(a,a.resolve())
+        self.assertEqual(legacy.resolve(),a)
+        self.assertEqual(a.parent.name,"profiles")
+        self.assertTrue(data.is_symlink())
+        self.assertTrue((a/"installs").is_dir())
+        bot_home.archive(FakeTmux(),bot["id"])
+        new = bot_home.create(bot["name"], "hermes")
+        fresh = Path(bot_home.environment(new)["HERMES_HOME"])
+        self.assertNotEqual(fresh,a)
+        self.assertEqual(legacy.resolve(),a)
+        self.assertFalse((fresh/"state.db").exists())
+        fresh.rename(fresh.with_name(fresh.name + "-saved"))
+        fresh.symlink_to(b)
         with self.assertRaisesRegex(ValueError,"名称已被其他目录使用"):
             bot_home.hermes_profile(base)
-        self.assertEqual(a.readlink(),b)
+        self.assertEqual(fresh.readlink(),b)
 
     @unittest.skipUnless(shutil.which("tmux"), "requires tmux")
     def test_four_launches_replay_and_resume_on_private_socket(self):

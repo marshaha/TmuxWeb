@@ -16,7 +16,7 @@
 
 登录方式取决于节点上的 harness：
 
-- Hermes 使用命名 profile 的原生 OAuth 回退。创建时写入主机模型、选中的自定义端点及该端点引用的 API key；节点上的环境变量也可供 CLI 使用。
+- Hermes 的真实数据目录位于节点的 `profiles/tmuxweb-…/`，Bot 目录中的 `.hermes` 指向它。CLI 和 gateway 均复用主机运行环境。备份或迁移时要包含该原生 profile；归档 Bot 会保留它。旧版同文件系统的 profile 在使用时原子迁移，跨文件系统的旧数据需停用后迁移。Hermes 使用命名 profile 的原生 OAuth 回退。创建时写入主机模型、选中的自定义端点及该端点引用的 API key；节点上的环境变量也可供 CLI 使用。
 - Codex 的文件登录沿用节点的 `auth.json` 和刷新锁。仅保存在系统钥匙圈、按 `CODEX_HOME` 区分的账号可能仍需在 Bot 首次登录。
 - Claude Code 通过 `CLAUDE_SECURESTORAGE_CONFIG_DIR` 选用节点现有的登录库，`CLAUDE_CONFIG_DIR` 继续指向 Bot。此方式需要支持该变量的 Claude Code 版本。
 - Kimi 继承选中的模型、provider 和 API key 配置。Kimi 把模型 OAuth 和 MCP OAuth 放在同一个 `credentials/` 目录。使用 OAuth 的新 Bot 默认共用该节点的整个原生凭证目录和刷新锁，包含 MCP 登录。仅用 API key 的 Bot 保留独立凭证目录。在某个节点设置 `TMUXWEB_KIMI_SHARE_CREDENTIALS=0` 可关闭该节点之后新建 Bot 的 OAuth 库共享。使用共享登录库时，在 CLI 中切换或退出共享账号会影响使用该登录的其他会话。
