@@ -133,8 +133,12 @@ class Call:
             data["reply"] = self.reply
         else:
             data["reply_preview"] = self.reply[:280]
+        if self.source == "message" and self.task_stage:
+            data["return_result"] = bool(self.return_session)
         if self.return_state:
             data["return_state"] = self.return_state
+            if self.return_state == "waiting" and self.status == "error":
+                data["return_state"] = "unsubmitted" if self.progress == "unsubmitted" else "send_failed"
         if self.wire_hash and not self.task_stage:
             data["relay_ask"] = True
         if self.task_stage:

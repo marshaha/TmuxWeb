@@ -3,6 +3,19 @@
 agent 之间互相问（MCP 的 `ask_agent`）以前只在屏幕上留一行输出：谁问的、问到哪一步、
 答完没有，全靠翻 pane。现在每次 ask 都记一条**父 → 子**的边。
 
+## MCP 委派与回报
+
+A 用 `send_agent` 给 B 安排任务时，用布尔字段 `return_result` 指定是否要回报。例如：
+
+```json
+{"target":"child#2","caller":"#7","text":"核对构建结果，完成后给出通过或失败的原因","return_result":true}
+```
+
+- 普通 HTTP MCP 和 stdio 下，`true` 自动登记委派并绑定 A 的原会话。工具立即返回 `call` 和 `return_state: "waiting"`。B 在原任务中提交最终结果后，服务将结果送回 A；用 `relay_tasks(pane="#7")` 查看状态。`received` 表示已在 A 的原会话记录中确认收到，`session_changed` 表示 A 已切换会话。
+- HTTP 或远端 stdio 需要传 `caller`；连接本机服务的 stdio 可从当前 pane 推断。仅粘贴（`submit: false`）不能请求回报。
+- `false` 或省略表示单向通知。单独设置 `delegate: true` 仍可登记任务。已有调用保持原语义。
+- 使用受限设备凭证的 host relay 时，`true` 会等待 B 的带标记回复，并通过**本次 MCP 调用**返回 `reply` 和 `return_state: "inline"`，默认等待 240 秒。需要指定等待时间时可使用 `ask_agent`。
+
 ## 记录什么
 
 | 字段 | 含义 |

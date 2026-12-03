@@ -219,7 +219,28 @@ class AgentCallApiTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in result["items"]], [ident])
         self.assertFalse(self.tmux.sent or self.tmux.keys)
 
+    def test_mcp_notification_and_invalid_return_requests(self):
+        import json
+        def send(**options):
+            args = {"target":"%4","text":"fixture notification",**options}
+            return self.client.post("/mcp", json={"jsonrpc":"2.0","id":1,"method":"tools/call",
+                                    "params":{"name":"send_agent","arguments":args}}).json()["result"]
+        for options in ({"return_result":True},{"return_result":"false"},{"return_result":True,"submit":False}):
+            self.assertTrue(send(**options)["isError"])
+        self.assertFalse(self.tmux.sent)
+        reply = send(return_result=False)
+        self.assertFalse(reply["isError"])
+        self.assertFalse(json.loads(reply["content"][0]["text"])["return_result"])
+        self.assertEqual(self.tmux.sent, [("%4","fixture notification",True)])
+
     def test_chat_result_returns_to_original_agent_and_both_transcripts(self):
+        self.check_result_return(via_mcp=False)
+
+    def test_mcp_send_returns_final_result_to_original_agent_and_both_transcripts(self):
+        self.check_result_return(via_mcp=True)
+
+    def check_result_return(self, via_mcp):
+        import json
         import re
         self.tmux.panes.append(dict(self.tmux.panes[0],id="%5",title="peer"))
         turns={"%4":[], "%5":[]}
@@ -237,10 +258,19 @@ class AgentCallApiTests(unittest.TestCase):
             return True
         self.tmux.send=send
         with self.client as client:
-            response=client.post("/api/relay/message",json={"target":"%5","caller":"%4","text":"check",
-                "delegate":True,"return_result":True,"submit":True})
-            self.assertEqual(response.status_code,200,response.text)
-            ident=response.json()["call"]
+            args = {"target":"%5","caller":"%4","text":"check","return_result":True}
+            if via_mcp:
+                rpc = client.post("/mcp", json={"jsonrpc":"2.0","id":1,"method":"tools/call",
+                                  "params":{"name":"send_agent","arguments":args}}).json()["result"]
+                self.assertFalse(rpc["isError"],rpc)
+                receipt = json.loads(rpc["content"][0]["text"])
+            else:
+                response=client.post("/api/relay/message",json=dict(args,delegate=True,submit=True))
+                self.assertEqual(response.status_code,200,response.text)
+                receipt=response.json()
+            self.assertTrue(receipt["return_result"])
+            self.assertEqual(receipt["return_state"], "waiting")
+            ident=receipt["call"]
             end=time.monotonic()+32
             while len(self.tmux.sent)<2 and time.monotonic()<end:
                 time.sleep(.15)

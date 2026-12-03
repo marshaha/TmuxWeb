@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.50.3
+
+- Let MCP callers request completion reports with the boolean `send_agent.return_result`. Normal clients receive an asynchronous result in the original agent session. Device-bound relay clients receive the marked answer in their tool call.
+
 ## 0.50.2
 
 - Remove personal screenshots and replace private deployment details with example addresses and accounts in the host settings, documentation and test fixtures.

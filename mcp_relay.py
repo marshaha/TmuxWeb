@@ -118,6 +118,15 @@ def local_relay_url():
     return urllib.parse.urlsplit(base_url()).hostname in ("localhost", "127.0.0.1", "::1")
 
 
+def wants_result(arguments):
+    value = arguments.get("return_result", False)
+    if type(value) is not bool:
+        raise ValueError("return_result must be a JSON boolean")
+    if value and arguments.get("submit", True) is not True:
+        raise ValueError("return_result requires submit=true")
+    return value
+
+
 def project_target(name, arguments):
     field = "target" if name == "remove_project_member" else "caller"
     value = arguments.get(field)
@@ -211,16 +220,25 @@ class RelayTools:
         target = self._target(arguments)
         text = self._text(arguments, "text", limit=20_000)
         body = {"target": target, "text": text, "submit": bool(arguments.get("submit", True))}
-        caller = arguments.get("caller") or self.caller_pane()
+        returning = wants_result(arguments)
+        caller = arguments.get("caller")
+        if not caller and (not returning or local_relay_url()):
+            caller = self.caller_pane()
+        if returning and not caller:
+            raise ValueError("return_result requires caller; supply your host-scoped pane or handle")
         if caller:
             body["caller"] = caller
-        if arguments.get("delegate") is True:
+        if returning or arguments.get("delegate") is True:
             body["delegate"] = True
+        if returning:
+            body.update(return_result=True, agent_only=True)
         result = request("/api/relay/message", body)
         # The server reports whether the paste actually left the prompt box;
         # an old server without the field is treated as submitted, as before.
         submitted = bool(result.get("submitted", True))
-        return {**({"call": result["call"]} if result.get("call") else {}), "target": target, "sent": submitted, "submitted": submitted,
+        return {"return_result": returning,
+                **({"return_state": result.get("return_state", "unconfirmed")} if returning else {}),
+                **({"call": result["call"]} if result.get("call") else {}), "target": target, "sent": submitted, "submitted": submitted,
                 "pane": result.get("pane"), "retrying": bool(result.get("retrying", False)),
                 "status": result.get("status", "sent" if submitted else "pasted_not_submitted")}
 
@@ -689,7 +707,7 @@ def tool_schemas(*, require_project_caller=False, shared=True) -> list[dict]:
         },
         {
             "name": "send_agent",
-            "description": "Type a message into another agent's pane without waiting for an answer.",
+            "description": "Send a notification or assign work asynchronously. For assignments that need a completion report, set return_result=true and identify the caller.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -698,6 +716,8 @@ def tool_schemas(*, require_project_caller=False, shared=True) -> list[dict]:
                     "caller": {"type": "string", "maxLength": 64,
                                "description": "Your host-scoped pane or handle for the delivery receipt."},
                     "submit": {"type": "boolean", "default": True},
+                    "return_result": {"type": "boolean", "default": False,
+                                      "description": "True: track the task and deliver its final result to the caller’s original agent session. Requires caller (local stdio can infer it) and submit=true. False or omitted: no automatic reply."},
                     "delegate": {"type": "boolean", "description": "Track this assignment through explicit delivery. Requires caller and submit."},
                 },
                 "required": ["target", "text"],

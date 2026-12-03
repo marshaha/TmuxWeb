@@ -90,6 +90,24 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(path, "/api/relay/message")
         self.assertEqual(payload, {"target": "abc~%3", "text": "run the tests", "submit": True})
 
+    def test_send_agent_requests_a_bound_async_return(self):
+        recorder = Recorder({"/api/relay/message":{"call":"job","submitted":True,"return_state":"waiting"}})
+        args = {"target":"child#2","text":"verify","return_result":True}
+        tools = mcp_relay.RelayTools()
+        with patch.object(mcp_relay,"request",recorder), patch.object(mcp_relay,"local_relay_url",return_value=False):
+            for invalid in (args, dict(args,caller="#1",submit=False), dict(args,return_result="false")):
+                with self.assertRaises(ValueError):
+                    tools.send_agent(invalid)
+            self.assertEqual(recorder.calls,[])
+            receipt = tools.send_agent(dict(args,caller="#1"))
+            self.assertEqual(recorder.calls[-1][1],dict(args,caller="#1",submit=True,delegate=True,agent_only=True))
+            self.assertEqual(receipt["return_state"],"waiting")
+            self.assertTrue(receipt["return_result"])
+            one_way = tools.send_agent(dict(args,caller="#1",return_result=False))
+            self.assertNotIn("return_result",recorder.calls[-1][1])
+            self.assertNotIn("delegate",recorder.calls[-1][1])
+            self.assertFalse(one_way["return_result"])
+
     def test_create_session_passes_the_agent_and_returns_the_pane(self):
         recorder = Recorder({"/api/hosts": {"hosts": [{"id": "abc123", "name": "oracle"}]},
                              "/api/sessions": {"host": "abc123",

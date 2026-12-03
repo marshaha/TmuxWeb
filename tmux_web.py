@@ -5700,9 +5700,17 @@ def create_app(
             if not target or not text:
                 raise McpToolError("target and text are required")
             try:
+                returning = mcp_relay.wants_result(arguments)
+                if returning and not str(arguments.get("caller") or "").strip():
+                    raise ValueError("return_result requires caller; supply your host-scoped pane or handle")
+                if returning and len(text) > 20000:
+                    raise ValueError("text exceeds 20000 characters")
                 result = await perform_relay_message(RelayMessageRequest(
-                    target=target, text=text[:20000], delegate=arguments.get("delegate") is True, submit=bool(arguments.get("submit", True)),
+                    target=target, text=text[:20000], delegate=returning or arguments.get("delegate") is True,
+                    return_result=returning, agent_only=returning, submit=bool(arguments.get("submit", True)),
                     caller=str(arguments.get("caller") or "")), retry=False)
+            except ValueError as exc:
+                raise McpToolError(str(exc)) from exc
             except HTTPException as exc:
                 raise mcp_http_error(exc) from exc
             return dict(result, sent=result["submitted"])
@@ -5894,14 +5902,17 @@ def create_app(
                 raise HTTPException(409, "the allowed pane is not running a recognized agent")
             if name == "list_agents":
                 return {"agents": [{"handle": handle, "target": handle, "provider": provider}]}
-            if name == "send_agent":
+            if name == "send_agent" and not args.get("return_result"):
                 result = await perform_relay_message(RelayMessageRequest(
                     caller=caller["id"], target=pane["id"], text=args["text"]), retry=False)
-                return {"target": handle, "submitted": result["submitted"], "call": result["call"]}
+                return {"target": handle, "submitted": result["submitted"], "call": result["call"], "return_result": False}
             result = await perform_relay_ask(RelayAskRequest(
-                caller=caller["id"], target=pane["id"], question=args["question"],
+                caller=caller["id"], target=pane["id"], question=args["text"] if name == "send_agent" else args["question"],
                 source="host relay", timeout=args.get("timeout", 240)))
-            return {"target": handle, "reply": result["reply"], "call": result["call"]}
+            receipt = {"target": handle, "reply": result["reply"], "call": result["call"]}
+            if name == "send_agent":
+                receipt.update(return_result=True, submitted=True, return_state="inline")
+            return receipt
         except RelayTimeoutError as exc:
             # Only the reply carrying this call's marker may leave this scoped route.
             raise McpToolError("504: timed out waiting for the target's reply") from exc
@@ -10001,7 +10012,7 @@ def create_app(
             if not payload.delegate:
                 raise HTTPException(422, "回复回程需要委派任务")
             session = await task_parent_session(parent)
-            text = relay.build_prompt(text,secrets.token_hex(12),"chat")
+            text = relay.build_prompt(text, secrets.token_hex(12), "委派任务，完成或失败后回报最终结果")
         call = calls_store.start(parent, target, payload.text, "message", timeout=320, delegate=payload.delegate,
                                  wire_hash=agent_calls.wire_hash(text) if text!=payload.text else "", return_session=session)
         resend_manager.cancel(target, "superseded")
@@ -10032,7 +10043,8 @@ def create_app(
         relay_log.appendleft({"at": time.time(), "target": target, "source": "message",
                               "status": status, "question": payload.text[:400], "elapsed": 0})
         return {"status": status, "target": payload.target, "pane": target, "host": host, "call": call.id,
-                "submitted": sent, "retrying": retrying}
+                "submitted": sent, "retrying": retrying, "return_result": payload.return_result,
+                **({"return_state": "waiting" if sent or retrying else "unsubmitted"} if payload.return_result else {})}
 
     async def perform_relay_ask(payload: RelayAskRequest) -> dict:
         """Ask a pane and wait for the answer: used by the HTTP route and the MCP endpoint."""

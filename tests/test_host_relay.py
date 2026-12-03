@@ -87,7 +87,14 @@ class HostRelayTests(unittest.TestCase):
         self.assertTrue(result["submitted"])
         _, windows = self.children["http://windows.invalid"]
         self.assertEqual(windows.sent, [("%4", "hello", True)])
+        self.assertFalse(result["return_result"])
+        send_schema = next(t for t in tools if t["name"]=="send_agent")["inputSchema"]
+        self.assertEqual(send_schema["properties"]["return_result"]["type"],"boolean")
+        self.tool("send_agent", {"target":target,"text":"skip","return_result":"false"}, error=True)
+        self.assertEqual(len(windows.sent), 1)
         windows.auto_reply = "received"
+        receipt = self.tool("send_agent", {"target":target,"text":"finish this","return_result":True})
+        self.assertEqual((receipt["return_state"],receipt["reply"]), ("inline","received"))
         self.assertEqual(self.tool("ask_agent", {"target": target, "question": "ready?", "timeout": 5})["reply"],
                          "received")
         self.assertFalse(self.hub_tmux.sent)

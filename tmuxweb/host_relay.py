@@ -1,9 +1,9 @@
 """MCP surface for a bearer credential bound to a single child-to-child route."""
 
-from mcp_relay import tool_schemas
+from mcp_relay import tool_schemas, wants_result
 
 
-FIELDS = {"list_agents": (), "send_agent": ("target", "text"),
+FIELDS = {"list_agents": (), "send_agent": ("target", "text", "return_result"),
           "ask_agent": ("target", "question", "timeout")}
 
 
@@ -17,8 +17,12 @@ def schemas(handle):
         schema["properties"] = {k: v for k, v in schema["properties"].items() if k in FIELDS[name]}
         if "target" in schema["properties"]:
             schema["properties"]["target"] = {"type": "string", "enum": [handle]}
+        if name == "send_agent":
+            schema["properties"]["return_result"]["description"] = (
+                "True: wait for the permitted target’s marked answer and return it in this MCP call. "
+                "False or omitted: submit a one-way message.")
         tool["description"] = {"list_agents": "List the agent permitted by this route.",
-                               "send_agent": "Submit a message to the permitted agent.",
+                               "send_agent": "Send to the permitted agent. Set return_result=true when you need its reply.",
                                "ask_agent": "Ask the permitted agent and wait for its marked reply."}[name]
         result.append(tool)
     return result
@@ -29,6 +33,8 @@ def validate(name, args, handle):
         raise ValueError("403: tool or arguments outside this relay grant")
     if name == "list_agents":
         return
+    if name == "send_agent":
+        wants_result(args)
     if args.get("target") != handle:
         raise ValueError("403: target outside this relay grant")
     message = args.get("text" if name == "send_agent" else "question")
