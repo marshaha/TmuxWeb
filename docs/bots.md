@@ -10,7 +10,16 @@
 | 每个分 Chat 的初始工作目录 | `chats/<chat-id>/` |
 | Hermes、Kimi、Codex、Claude Code 的专属状态 | 所选工具对应的 `.hermes/`、`.kimi-code/`、`.codex/` 或 `.claude/` |
 
-启动器分别设置 `HERMES_HOME`、`KIMI_CODE_HOME`、`CODEX_HOME` 或 `CLAUDE_CONFIG_DIR`，系统用户的 `HOME` 继续供 Git、SSH 和其他工具使用。新配置目录首次使用时，若 harness 提示登录，可在该 Bot 的终端完成。运行身份和文件访问权限沿用该节点的用户设置。Bot home 用于组织状态，不提供操作系统级沙箱。
+启动器分别设置 `HERMES_HOME`、`KIMI_CODE_HOME`、`CODEX_HOME` 或 `CLAUDE_CONFIG_DIR`，系统用户的 `HOME` 继续供 Git、SSH 和其他工具使用。从 0.54.0 开始，新 Bot 在所属节点读取该工具的 provider 和模型设置，之后可以单独修改。已创建的 Bot 继续使用原有配置。运行身份和文件访问权限沿用该节点的用户设置。Bot home 用于组织状态，不提供操作系统级沙箱。
+
+登录方式取决于节点上的 harness：
+
+- Hermes 使用命名 profile 的原生 OAuth 回退。创建时写入主机模型、选中的自定义端点及该端点引用的 API key；节点上的环境变量也可供 CLI 使用。
+- Codex 的文件登录沿用节点的 `auth.json` 和刷新锁。仅保存在系统钥匙圈、按 `CODEX_HOME` 区分的账号可能仍需在 Bot 首次登录。
+- Claude Code 通过 `CLAUDE_SECURESTORAGE_CONFIG_DIR` 选用节点现有的登录库，`CLAUDE_CONFIG_DIR` 继续指向 Bot。此方式需要支持该变量的 Claude Code 版本。
+- Kimi 继承选中的模型、provider 和 API key 配置。Kimi 把模型 OAuth 和 MCP OAuth 放在同一个 `credentials/` 目录。使用 OAuth 的新 Bot 默认共用该节点的整个原生凭证目录和刷新锁，包含 MCP 登录。仅用 API key 的 Bot 保留独立凭证目录。在某个节点设置 `TMUXWEB_KIMI_SHARE_CREDENTIALS=0` 可关闭该节点之后新建 Bot 的 OAuth 库共享。使用共享登录库时，在 CLI 中切换或退出共享账号会影响使用该登录的其他会话。
+
+模型配置在创建时写入权限为 `0600` 的文件，OAuth 由相应 CLI 的登录库维护。分 Chat 共用本 Bot 的配置。联邦父节点只接收 Bot 和窗格元数据。
 
 可直接在所属节点编辑人格和长期约定。Hermes 使用自己的记忆文件；其余工具的 Bot 指令会引导读取共享的 `MEMORY.md`，各工具仍按原生规则维护会话历史与自动记忆。需要同时编辑长期约定的多个 Chat 应协调写入。网页创建的分 Chat 分配新目录；在 harness 内执行 `/new` 沿用当前工作目录。
 

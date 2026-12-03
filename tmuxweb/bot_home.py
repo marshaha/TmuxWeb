@@ -11,6 +11,8 @@ import unicodedata
 from contextlib import ExitStack
 from pathlib import Path
 
+from tmuxweb import bot_defaults
+
 PROFILES = {
     "claude": ("CLAUDE_CONFIG_DIR", ".claude"),
     "codex": ("CODEX_HOME", ".codex"),
@@ -48,7 +50,10 @@ def get(ident):
     if not isinstance(agent, str) or agent not in PROFILES or not isinstance(name, str) or not (
             name.isprintable() and 0 < len(name) <= 64):
         raise ValueError("Bot 名称或 harness 无效")
-    return {"id": ident, "name": name, "agent": agent}
+    bot = {"id": ident, "name": name, "agent": agent}
+    if record.get("node_account") is True:
+        bot["node_account"] = True
+    return bot
 
 
 def listing():
@@ -73,7 +78,12 @@ def create(name, agent):
         raise ValueError("请填写 Bot 名称并选择已安装的 harness")
     ident = hashlib.sha256(name.casefold().encode()).hexdigest()[:24]
     path = directory(ident)
-    record = {"id": ident, "name": name, "agent": agent}
+    if path.exists():
+        existing = get(ident)
+        if existing["agent"] != agent:
+            raise ValueError("同名 Bot 已绑定其他 harness")
+        return existing
+    record = {"id": ident, "name": name, "agent": agent, "node_account": True}
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Publish only fully initialized homes. Concurrent creates can reuse the winner.
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".create-") as tmp:
@@ -95,6 +105,12 @@ def create(name, agent):
             (stage/"MEMORY.md").write_text("", encoding="utf-8")
             instructions = "CLAUDE.md" if agent == "claude" else "AGENTS.md"
             (profile/instructions).symlink_to("../SOUL.md")
+        key, folder = PROFILES[agent]
+        if agent == "hermes":
+            folder += os.environ.get("HERMES_DATA_DIR_SUFFIX", "")
+        default = Path.home() / folder
+        source = Path(os.environ.get(key) or default).expanduser()
+        bot_defaults.seed(agent, source, profile)
         (stage/"bot.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
         try:
             stage.rename(path)
@@ -170,7 +186,13 @@ def environment(bot):
     key, folder = PROFILES[bot["agent"]]
     base = directory(bot["id"])
     profile = hermes_profile(base) if bot["agent"] == "hermes" else base / folder
-    return {key: str(profile)}
+    env = {key: str(profile)}
+    if bot["agent"] == "claude" and bot.get("node_account"):
+        # Claude uses the empty override for the ordinary OS keychain service;
+        # spelling ~/.claude explicitly selects a different keychain identifier.
+        env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = os.environ.get(
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR", os.environ.get("CLAUDE_CONFIG_DIR", ""))
+    return env
 
 
 def status_options(pane):

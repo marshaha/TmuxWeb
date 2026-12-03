@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.54.0
+
+- Seed new bots with model and provider settings on their owning node, preserving separate history, Soul and Memory. Reuse native login storage where supported.
+
 ## 0.53.1
 
 - Launch Hermes bots as named profiles of the node’s installation so new chats, resumed sessions and interaction helpers reuse its Python environment. Existing bot data stays in place.
