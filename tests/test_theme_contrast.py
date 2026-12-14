@@ -68,6 +68,21 @@ class ThemePaletteTests(unittest.TestCase):
             if name in ("claude-code", "night"):
                 self.assertIn("color-scheme:dark", body, name)
 
+    def test_optional_theme_text_has_aa_contrast(self):
+        css = (ASSETS / "theme.css").read_text()
+        for name in ("momo", "studio"):
+            block = re.search(rf':root\[data-theme="{name}"\]\{{(.*?)\}}', css, re.S)
+            self.assertIsNotNone(block, name)
+            colors = dict(re.findall(r"(--[a-z-]+):(#[0-9a-f]{6})", block.group(1)))
+            for fg, bg in (
+                ("--ink", "--page"), ("--ink", "--card"), ("--ink", "--bubble"),
+                ("--muted", "--page"), ("--faint", "--card"), ("--accent", "--page"),
+                ("--accent", "#ffffff"),
+            ):
+                with self.subTest(theme=name, foreground=fg, background=bg):
+                    light, dark = sorted((_lum(colors[fg]), _lum(colors.get(bg, bg))), reverse=True)
+                    self.assertGreaterEqual((light + .05) / (dark + .05), 4.5)
+
     def test_dark_themes_keep_the_chat_surfaces_dark(self):
         css = (ASSETS / "theme.css").read_text()
         for name in ("claude-code", "night"):

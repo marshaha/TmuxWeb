@@ -346,6 +346,82 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(window.ResizeObserver)new ResizeObserver(syncTopActionsScroll).observe(acts);
     setTimeout(syncTopActionsScroll,600);
   })();
+  // Layout presets only rearrange the authenticated console's existing actions.
+  (function setupConsoleLayout(){
+    const actions=document.querySelector('.top-actions');
+    if(window.TmuxShare||!actions)return;
+    const root=document.documentElement;
+    const search=$('chat-search-button'),fullscreen=$('fullscreen');
+    const primary=[search,fullscreen].filter(Boolean).map(button=>{
+      const anchor=document.createComment('classic toolbar slot');
+      button.before(anchor);
+      return {button,anchor};
+    });
+    const more=document.createElement('button');
+    const sheet=document.createElement('dialog');
+    if(typeof sheet.showModal==='function'){
+      more.type='button';more.id='layout-more';more.className='icon-btn';
+      more.setAttribute('aria-label','更多操作');more.setAttribute('aria-haspopup','dialog');
+      more.setAttribute('aria-controls','layout-actions');more.setAttribute('aria-expanded','false');
+      more.innerHTML='<svg class="ico" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>';
+      actions.append(more);
+      sheet.id='layout-actions';sheet.setAttribute('aria-labelledby','layout-actions-title');
+      sheet.innerHTML='<header><h2 id="layout-actions-title">会话操作</h2><button type="button" autofocus>完成</button></header><div class="layout-action-list"></div>';
+      const list=sheet.querySelector('.layout-action-list');
+      const items=[
+        ['chat-search-button','对话内搜索'],['share-button','分享'],['fav-toggle','收藏到主页'],
+        ['grid-add','加到多窗口'],['agents-button','子 Agent'],['fullscreen','全屏'],
+        ['tabs-toggle','切换分页栏'],['route-switch','下载线路'],['pane-close','关闭此窗格']
+      ];
+      const canUse=()=>root.dataset.consoleLayout==='compact'&&!$('main').hasAttribute('data-native-chat');
+      more.addEventListener('click',()=>{
+        if(sheet.open||!canUse())return;
+        list.replaceChildren();
+        for(const [id,label] of items){
+          const original=$(id);
+          if(!original||original.hidden)continue;
+          const row=document.createElement('button');row.type='button';
+          row.textContent=id==='route-switch'&&original.textContent.trim()
+            ? label+' · '+original.textContent.trim()
+            : /^(tabs-toggle|fullscreen)$/.test(id) ? original.getAttribute('aria-label')||original.title||label : label;
+          row.disabled=original.disabled;
+          if(original.hasAttribute('aria-pressed'))row.setAttribute('aria-pressed',original.getAttribute('aria-pressed'));
+          row.addEventListener('click',()=>{
+            if(!canUse()||original.hidden||original.disabled)return;
+            sheet.close();
+            original.click(); // Preserve the current user gesture, including fullscreen.
+          });
+          list.append(row);
+        }
+        sheet.showModal();
+        more.setAttribute('aria-expanded','true');
+      });
+      sheet.querySelector('header button').addEventListener('click',()=>sheet.close());
+      sheet.addEventListener('click',event=>{
+        if(event.target!==sheet)return;
+        const box=sheet.getBoundingClientRect();
+        if(event.clientX<box.left||event.clientX>box.right||event.clientY<box.top||event.clientY>box.bottom)sheet.close();
+      });
+      sheet.addEventListener('close',()=>more.setAttribute('aria-expanded','false'));
+      sheet.addEventListener('keydown',event=>{if(event.key==='Escape')event.stopPropagation();});
+      document.body.append(sheet);
+      root.setAttribute('data-layout-tools','');
+    }
+    let last;
+    function update(){
+      const current=root.dataset.consoleLayout;
+      if(current===last)return;
+      if(sheet.open)sheet.close();
+      if(current==='workbench'&&last!=='workbench')actions.prepend(...primary.map(({button})=>button));
+      else if(last==='workbench'){
+        for(const {button,anchor} of primary)anchor.after(button);
+      }
+      last=current;
+      syncTopActionsScroll();
+    }
+    update();
+    document.addEventListener('tmuxweb:layout',update);
+  })();
   // "本轮"的边界 = 最后一条用户消息。授权用 turn 作用域时靠它判断过期。
   window.TmuxTurn={key:()=>{const list=state.transcriptMessages||[];for(let i=list.length-1;i>=0;i--){const m=list[i];if(m&&(m.role==='user'||m.kind==='user'))return String(m.id||m.uuid||'');}return '';}};
   function hideLoadCard(){if(!loadCard.shownAt)return;loadCard.shownAt=0;loadCard.kind='';loadCard.label='';

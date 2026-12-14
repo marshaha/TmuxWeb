@@ -8,6 +8,39 @@
  */
 (() => {
   const KEY = 'tmux-theme';
+  const LAYOUT_KEY = 'tmux-console-layout';
+  const layoutNames = new Set(['auto', 'classic', 'compact', 'workbench']);
+  const mobileLayout = window.matchMedia?.('(max-width:760px)');
+  const ownerConsole = document.documentElement.dataset.screen === 'index' && !window.TmuxShare;
+  let layoutOverride;
+  function readLayout(){
+    if(layoutOverride) return layoutOverride;
+    try {
+      const saved = localStorage.getItem(LAYOUT_KEY);
+      return layoutNames.has(saved) ? saved : 'auto';
+    } catch { return 'auto'; }
+  }
+  function getLayout(themeName = read()){
+    const preferred = readLayout();
+    const recommended = THEMES.find(theme => theme.name === themeName)?.layout || 'classic';
+    const requested = preferred === 'auto' ? recommended : preferred;
+    const narrow = !!mobileLayout?.matches;
+    const active = (requested === 'compact' && !narrow) || (requested === 'workbench' && narrow)
+      ? 'classic' : requested;
+    return { available: ownerConsole, preferred, recommended, requested, active };
+  }
+  function paintLayout(themeName){
+    if(!ownerConsole) return;
+    const layout = getLayout(themeName);
+    document.documentElement.dataset.consoleLayout = layout.active;
+    document.dispatchEvent(new CustomEvent('tmuxweb:layout', { detail: layout }));
+  }
+  function setLayout(name){
+    if(!ownerConsole || !layoutNames.has(name)) return;
+    layoutOverride = name;
+    try { localStorage.setItem(LAYOUT_KEY, name); } catch {}
+    paintLayout();
+  }
   // `page`/`accent` only feed the swatch in the settings panel
   const THEMES = [
     { name: 'orca', label: 'Orca', hint: '深色工作区 · 会话分页与文件分栏', page: '#202020', accent: '#9ebeff' },
@@ -17,6 +50,8 @@
     { name: 'github', label: 'GitHub', hint: '白底 + 蓝色强调', page: '#ffffff', accent: '#0969da' },
     { name: 'claude-code', label: 'Claude Code', hint: '深色终端 + 橙色强调', page: '#1a1917', accent: '#d97757' },
     { name: 'night', label: '夜间', hint: '中性深灰 + 蓝色强调', page: '#15161a', accent: '#7aa2f7' },
+    { name: 'momo', layout: 'compact', label: '绒紫 · 可爱', hint: '淡紫底 · 软圆气泡与小兔', page: '#f8f4ff', accent: '#6541aa' },
+    { name: 'studio', layout: 'workbench', label: '松墨 · 商务', hint: '深青顶栏 · 轻量会话排版', page: '#ffffff', accent: '#0a605b' },
   ];
   const known = new Set(THEMES.map(theme => theme.name));
 
@@ -85,6 +120,7 @@
     if (name === 'orca' || (name === 'warm' && systemDark?.matches)) root.setAttribute('data-theme', 'night');
     else if (name === 'warm') root.removeAttribute('data-theme');
     else root.setAttribute('data-theme', name);
+    paintLayout(name);
   }
 
   function set(name) {
@@ -98,7 +134,13 @@
   }
 
   systemDark?.addEventListener?.('change', () => paint(read()));
+  mobileLayout?.addEventListener?.('change', () => paintLayout());
+  window.addEventListener('storage', event => {
+    if(event.key !== LAYOUT_KEY && event.key !== null) return;
+    layoutOverride = undefined;
+    paintLayout();
+  });
   paint(read());
   syncWithAccount();
-  window.TmuxTheme = { get: read, set, list: () => THEMES.slice() };
+  window.TmuxTheme = { get: read, set, list: () => THEMES.slice(), getLayout, setLayout };
 })();

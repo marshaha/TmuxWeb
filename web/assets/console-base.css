@@ -752,3 +752,43 @@ color:var(--muted);font-size:11px;cursor:pointer;line-height:1}
 @media(prefers-reduced-motion:reduce){.chat-message .msg-actions{transition:none}}
 /* Phone: the conversation's name keeps close to half of the header; the tools scroll beside it. */
 @media(max-width:760px){.app .main .topbar .topbar-lead{flex:1 0 44%}}
+
+/* Optional console arrangements. Original controls remain the source of truth. */
+#layout-more{display:none}
+#layout-actions{
+  position:fixed;inset:auto 0 0;margin:0 auto;width:min(100%,460px);max-height:min(75dvh,640px);
+  overflow:auto;overscroll-behavior:contain;box-sizing:border-box;
+  padding:10px 16px max(12px,env(safe-area-inset-bottom));border:1px solid var(--line);
+  border-radius:20px 20px 0 0;background:var(--card);color:var(--ink);
+}
+#layout-actions::backdrop{background:rgb(12 16 22 / .42)}
+#layout-actions > header{display:flex;justify-content:space-between;align-items:center;gap:12px}
+#layout-actions h2{margin:0;font-size:16px}
+#layout-actions button{
+  min-height:44px;padding:0 8px;border:0;background:none;color:inherit;text-align:start;font:inherit;cursor:pointer;
+}
+#layout-actions button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+#layout-actions button:disabled{opacity:.5;cursor:default}
+#layout-actions .layout-action-list > button{display:block;width:100%;border-top:1px solid var(--line)}
+#layout-actions #layout-actions-title + button{color:var(--accent);font-weight:650}
+[data-console-layout="compact"][data-layout-tools] .main:not([data-native-chat]) .topbar > .topbar-lead{
+  flex:1 1 0;max-width:none;
+}
+[data-console-layout="compact"][data-layout-tools] .main:not([data-native-chat]) .topbar .top-actions{
+  flex:0 0 auto;width:auto;overflow:visible;padding:0;gap:4px;background:transparent;box-shadow:none;
+}
+[data-console-layout="compact"][data-layout-tools] .main:not([data-native-chat]) .topbar .top-actions > :not(.mode-switch,#layout-more){
+  display:none;
+}
+[data-console-layout="compact"][data-layout-tools] .main:not([data-native-chat]) #layout-more{
+  display:grid;place-items:center;padding:0;width:44px;height:44px;color:var(--ink);
+}
+[data-console-layout="compact"][data-layout-tools] .main:not([data-native-chat]) .mode-btn{
+  width:44px;height:44px;
+}
+[data-console-layout="compact"][data-layout-tools] .main:not([data-native-chat]) #menu{
+  width:44px;height:44px;margin-inline-end:5px;
+}
+[data-console-layout="workbench"] .topbar :is(#chat-search-button,#fullscreen):not([hidden]){
+  border-color:var(--line-strong);background:var(--card);
+}

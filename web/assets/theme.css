@@ -283,3 +283,63 @@
 [data-orca] .composer .send:not(:disabled) {background:var(--ink);color:var(--sidebar);}
 [data-orca] .workspace-head .mode-switch {background:var(--page);box-shadow:none;}
 [data-orca] .workspace-head .mode-btn.active {background:var(--card-hover);color:var(--ink);box-shadow:none;}
+
+/* Optional light themes. These only skin existing elements; the console's
+   layout, media queries and keyboard/scroll behavior remain unchanged. */
+:root[data-theme="momo"]{
+  color-scheme:light;
+  --page:#f8f4ff;--bg:#f2e9fa;--sidebar:#f5edfc;--surface:#fffdfd;--surface2:#f2eafb;
+  --card:#fffdfd;--card-hover:#f3eafb;--bubble:#e8dafa;--line:#e8dcf3;--line-strong:#d9cae8;
+  --shimmer:rgba(255,255,255,.7);
+  --ink:#2c2044;--muted:#655779;--faint:#655779;--accent:#6541aa;--green:#367257;--danger:#9e3568;
+  --shadow:0 8px 28px rgba(76,46,106,.09);--ui-radius:20px;--ui-pill:14px;
+}
+:root[data-theme="studio"]{
+  color-scheme:light;
+  --page:#ffffff;--bg:#f6f8f8;--sidebar:#f6f8f8;--surface:#ffffff;--surface2:#edf4f3;
+  --card:#ffffff;--card-hover:#f0f5f4;--bubble:#f1f6f5;--line:#dce3e7;--line-strong:#ced9dd;
+  --shimmer:rgba(255,255,255,.75);
+  --ink:#172b3c;--muted:#4b5c6c;--faint:#4b5c6c;--accent:#0a605b;--green:#176e5b;--danger:#a13b4a;
+  --shadow:0 8px 28px rgba(16,46,54,.08);--ui-radius:9px;--ui-pill:7px;
+}
+[data-screen="index"][data-theme="momo"] .app .topbar {
+  background:linear-gradient(105deg,var(--page),#f4e2f6);
+}
+[data-screen="index"][data-theme="momo"] .chat-message.user .chat-bubble {
+  background:var(--bubble);border-color:transparent;border-radius:17px 17px 5px 17px;box-shadow:none;
+}
+[data-screen="index"][data-theme="momo"] .chat-message.assistant .assistant-body {
+  background:var(--card);border-color:var(--line);border-radius:5px 19px 19px 19px;box-shadow:none;
+}
+[data-screen="index"][data-theme="momo"] .assistant-body > .msg-actions::before {
+  content:"";display:inline-block;flex:none;width:16px;height:16px;
+  background:var(--accent);
+  -webkit-mask:var(--momo-avatar) center/contain no-repeat;mask:var(--momo-avatar) center/contain no-repeat;
+  --momo-avatar:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'%3E%3Cpath d='M7 9C5 7 4 2 6.5 2c2 0 3 3 3.5 5m4 0c.5-2 1.5-5 3.5-5C20 2 19 7 17 9'/%3E%3Crect x='3' y='8' width='18' height='12' rx='6'/%3E%3Cpath stroke-width='2.5' d='M8.5 13h.01m7 0h.01M11 16q1 1 2 0'/%3E%3C/svg%3E");
+}
+[data-screen="index"][data-theme="studio"] .app .topbar {
+  --ink:#edf6f4;--muted:#c0d8d4;--faint:#b0ccc7;--accent:#adf2e6;--green:#88e4c7;
+  --card:#183c44;--card-hover:#284b53;--surface2:#183c44;--page:#102e36;
+  --ui-control:#183c44;--line:#395a61;--line-strong:#57777d;--ui-divider:#395a61;
+  background:var(--page);color:var(--ink);backdrop-filter:none;-webkit-backdrop-filter:none;
+}
+[data-screen="index"][data-theme="studio"] .app .topbar :is(.icon-btn,.fullscreen-btn,.mode-switch) {
+  background:var(--card);color:var(--ink);border-color:var(--line);
+}
+[data-screen="index"][data-theme="studio"] .app .topbar .mode-btn:not(.active) {color:var(--muted);}
+[data-screen="index"][data-theme="studio"] .app .topbar :is(.icon-btn,.fullscreen-btn,.mode-btn):focus-visible {
+  outline:2px solid var(--accent);outline-offset:-2px;
+}
+[data-screen="index"][data-theme="studio"] .chat-message.user .chat-bubble {
+  background:var(--bubble);border:1px solid var(--line);border-radius:9px;box-shadow:none;
+}
+[data-screen="index"][data-theme="studio"] .chat-message.assistant .assistant-body {
+  background:transparent;border-color:transparent;border-inline-start:2px solid var(--line-strong);
+  border-radius:0;box-shadow:none;
+}
+[data-screen="index"]:is([data-theme="momo"],[data-theme="studio"]) .assistant-body .block-wrap pre {
+  background:var(--card);color:var(--ink);
+}
+[data-screen="index"]:is([data-theme="momo"],[data-theme="studio"]) .composer .send:not(:disabled):not(.stop) {
+  background:var(--accent);color:#fff;border-radius:var(--ui-pill);
+}
