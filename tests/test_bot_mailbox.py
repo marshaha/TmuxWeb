@@ -2,6 +2,8 @@
 import hashlib
 import hmac
 import json
+import smtplib
+import sqlite3
 import threading
 import time
 import unittest
@@ -48,7 +50,7 @@ class BotMailboxTests(unittest.TestCase):
         # The description needs no token and holds none.
         spec = self.bot.get("/bot/dot/api/openapi.json").json()
         self.assertEqual({op["operationId"] for path in spec["paths"].values() for op in path.values()},
-                         {"readInbox", "replyToRequest"})
+                         {"listRequests", "readRequest", "claimRequest", "replyToRequest", "readInbox"})
         self.assertEqual(self.owner.delete("/api/ext-bots/dot").json(), {"removed": True})
         self.assertEqual(self.bot.get("/bot/dot/api/inbox", headers={"Authorization": "Bearer " + made["token"]}).status_code, 401)
 
@@ -83,6 +85,9 @@ class BotMailboxTests(unittest.TestCase):
         self.assertEqual(result["answer"].json()["reply"], "会，带伞")
         # Answered once: a second answer is refused and the inbox is empty. Nothing was typed into a pane.
         self.assertEqual(self.bot.post(f"/bot/dot/api/inbox/{ident}/reply", headers=auth, json={"text": "x"}).status_code, 409)
+        # A retry of the same reply is accepted and delivers nothing twice.
+        again = self.bot.post(f"/bot/dot/api/requests/{ident}/reply", headers=auth, json={"text": "会，带伞"})
+        self.assertEqual(again.json(), {"status": "delivered", "duplicate": True})
         self.assertEqual(self.bot.get("/bot/dot/api/inbox", headers=auth).json(), {"requests": []})
         self.assertEqual(self.tmux.sent, [])
 
@@ -135,6 +140,182 @@ class BotMailboxTests(unittest.TestCase):
         with patch.object(bot_mailbox.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("10.0.0.5", 443))]):
             with self.assertRaises(ValueError):
                 bot_mailbox.post_webhook("https://inside.example/in", "s", {"id": "1"})
+
+    # ---- waking a bot that is not always running
+
+    def mail(self, **extra):
+        body = {"host": "smtp.163.com", "port": 465, "user": "server@163.com", "password": "auth-code-1", **extra}
+        return self.owner.put("/api/ext-bots/mail", json=body)
+
+    def wait_for(self, check, seconds=5):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            if check():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_the_sending_account_is_the_owners_and_its_password_is_never_returned(self):
+        self.assertEqual(self.bot.put("/api/ext-bots/mail", json={"host": "smtp.163.com", "user": "a@163.com"}).status_code, 401)
+        self.assertEqual(self.owner.get("/api/ext-bots").json()["mail"]["ready"], False)
+        for bad in ({"host": "smtp 163"}, {"port": 25}, {"user": "not-an-address"}):
+            self.assertEqual(self.mail(**bad).status_code, 422, bad)
+        saved = self.mail()
+        self.assertEqual(saved.json(), {"host": "smtp.163.com", "port": 465, "user": "server@163.com",
+                                        "password_set": True, "ready": True})
+        # Saving again without a password keeps the one already there.
+        self.assertEqual(self.mail(password="", port=587).json()["ready"], True)
+        listed = self.owner.get("/api/ext-bots")
+        self.assertNotIn("auth-code-1", listed.text)
+        self.assertEqual(listed.json()["mail"]["port"], 587)
+
+    def test_a_request_sends_one_mail_that_names_it_and_the_bot_claims_it_by_id(self):
+        self.mail()
+        made = self.register(notify_email="owner@gmail.com")
+        auth = {"Authorization": "Bearer " + made["token"]}
+        sent = []
+        with patch.object(bot_mailbox, "send_mail", side_effect=lambda *a, **k: sent.append((a, k))):
+            self.owner.post("/api/relay/message", json={
+                "target": "ext:dot", "text": "机密任务正文", "caller": "%4", "return_result": True}).raise_for_status()
+            self.assertTrue(self.wait_for(lambda: sent))
+            self.assertTrue(self.wait_for(lambda: self.owner.get("/api/ext-bots").json()["bots"][0]["notified"]))
+        (config, to, subject, body), extra = sent[0]
+        ident = extra["request"]
+        self.assertEqual((config["host"], config["user"], config["password"], to),
+                         ("smtp.163.com", "server@163.com", "auth-code-1", "owner@gmail.com"))
+        self.assertEqual(subject, "[TmuxWeb-Bot] dot request " + ident)
+        self.assertRegex(body, r"^bot: dot\nrequest: %s\ncreated: \d{4}-\d\d-\d\dT[\d:]{8}Z\nnotification_id: [a-f0-9]{16}\n" % ident)
+        self.assertEqual(extra["notification_id"], body.split("notification_id: ")[1][:16])
+        # The mail is a signal: nothing of the task, no credential, no address to follow.
+        self.assertNotIn("机密", subject + body)
+        self.assertNotIn(made["token"], body)
+        self.assertNotIn("http", body)
+        self.assertEqual(len(sent), 1)
+        # The owner sees when the mail server took it; no task text is shown there.
+        self.assertEqual(self.bot.get("/api/ext-bots/dot/requests").status_code, 401)
+        line = self.owner.get("/api/ext-bots/dot/requests")
+        self.assertNotIn("机密", line.text)
+        line = line.json()["requests"][0]
+        self.assertEqual((line["id"], line["status"], line["mail_error"], line["claimed"]), (ident, "pending", "", ""))
+        self.assertRegex(line["mail_accepted"], r"^\d{4}-\d\d-\d\dT[\d:]{8}Z$")
+        # Woken, the bot reads exactly that request. Reading is not claiming.
+        self.assertEqual(self.bot.get(f"/bot/dot/api/requests/{ident}").status_code, 401)
+        self.assertEqual(self.bot.get("/bot/dot/api/requests/nope", headers=auth).status_code, 404)
+        for _ in range(2):
+            got = self.bot.get(f"/bot/dot/api/requests/{ident}", headers=auth).json()
+            self.assertEqual((got["id"], got["text"], got["needs_reply"], got["status"]), (ident, "机密任务正文", True, "pending"))
+        # Another bot's token opens nothing of it.
+        other = {"Authorization": "Bearer " + self.register("grok")["token"]}
+        self.assertEqual(self.bot.get(f"/bot/dot/api/requests/{ident}", headers=other).status_code, 401)
+        self.assertEqual(self.bot.get(f"/bot/grok/api/requests/{ident}", headers=other).status_code, 404)
+        self.assertEqual(self.bot.post(f"/bot/grok/api/requests/{ident}/claim", headers=other).status_code, 404)
+        # Two wake-ups for one request: one claim wins, the other is told to stop.
+        won = self.bot.post(f"/bot/dot/api/requests/{ident}/claim", headers=auth)
+        self.assertEqual((won.status_code, won.json()["status"], won.json()["text"]), (200, "claimed", "机密任务正文"))
+        lost = self.bot.post(f"/bot/dot/api/requests/{ident}/claim", headers=auth)
+        self.assertEqual((lost.status_code, lost.json()["status"]), (409, "claimed"))
+        self.assertEqual(self.bot.post("/bot/dot/api/requests/nope/claim", headers=auth).status_code, 404)
+        self.bot.post(f"/bot/dot/api/requests/{ident}/reply", headers=auth, json={"text": "做完了"}).raise_for_status()
+        self.assertEqual(self.bot.get(f"/bot/dot/api/requests/{ident}", headers=auth).json()["status"], "replied")
+        done = self.bot.post(f"/bot/dot/api/requests/{ident}/claim", headers=auth)
+        self.assertEqual((done.status_code, done.json()["status"]), (409, "replied"))
+        self.assertEqual(len(self.tmux.sent), 1)
+        self.assertIn("做完了", self.tmux.sent[0][1])
+        line = self.owner.get("/api/ext-bots/dot/requests").json()["requests"][0]
+        self.assertTrue(line["status"] == "replied" and line["claimed"] and line["replied"])
+
+    def test_pending_requests_are_listed_in_pages_without_being_consumed(self):
+        made = self.register()
+        auth = {"Authorization": "Bearer " + made["token"]}
+        for number in range(5):
+            self.owner.post("/api/relay/message", json={"target": "ext:dot", "text": "通知 %d" % number}).raise_for_status()
+        self.assertEqual(self.bot.get("/bot/dot/api/requests").status_code, 401)
+        self.assertEqual(self.bot.get("/bot/dot/api/requests?after=x", headers=auth).status_code, 422)
+        first = self.bot.get("/bot/dot/api/requests?limit=2", headers=auth).json()
+        self.assertEqual([r["text"] for r in first["requests"]], ["通知 0", "通知 1"])
+        self.assertEqual({(r["needs_reply"], r["status"]) for r in first["requests"]}, {(False, "pending")})
+        second = self.bot.get("/bot/dot/api/requests?limit=2&after=" + first["next"], headers=auth).json()
+        last = self.bot.get("/bot/dot/api/requests?limit=2&after=" + second["next"], headers=auth).json()
+        self.assertEqual([r["text"] for r in second["requests"] + last["requests"]], ["通知 2", "通知 3", "通知 4"])
+        self.assertIsNone(last["next"])
+        # Listing took nothing: the notices are all still there, until each is claimed.
+        self.assertEqual(len(self.bot.get("/bot/dot/api/requests", headers=auth).json()["requests"]), 5)
+        taken = first["requests"][0]["id"]
+        self.bot.post(f"/bot/dot/api/requests/{taken}/claim", headers=auth).raise_for_status()
+        left = self.bot.get("/bot/dot/api/requests", headers=auth).json()
+        self.assertEqual((len(left["requests"]), left["next"]), (4, None))
+        self.assertNotIn(taken, [r["id"] for r in left["requests"]])
+        # The first interface does not hand out again what was claimed.
+        self.assertNotIn(taken, [r["id"] for r in self.bot.get("/bot/dot/api/inbox", headers=auth).json()["requests"]])
+
+    def test_a_notice_that_cannot_be_sent_is_shown_to_the_owner(self):
+        made = self.register()
+        self.assertEqual(self.owner.post("/api/ext-bots/dot/notify-test").status_code, 409)
+        self.assertEqual(self.bot.patch("/api/ext-bots/dot", json={"notify_email": "a@b.co"}).status_code, 401)
+        self.assertEqual(self.owner.patch("/api/ext-bots/dot", json={"notify_email": "nope"}).status_code, 422)
+        self.assertEqual(self.owner.patch("/api/ext-bots/gone", json={"notify_email": "a@b.co"}).status_code, 404)
+        self.assertEqual(self.owner.patch("/api/ext-bots/dot", json={"notify_email": "owner@gmail.com"}).json(),
+                         {"name": "dot", "notify_email": "owner@gmail.com"})
+        # No sending account yet: the test says so and sends nothing.
+        with patch.object(bot_mailbox, "send_mail") as send:
+            missing = self.owner.post("/api/ext-bots/dot/notify-test")
+        self.assertEqual(missing.status_code, 502)
+        self.assertIn("还没有设置发信邮箱", missing.json()["detail"])
+        send.assert_not_called()
+        self.mail()
+        refused = smtplib.SMTPAuthenticationError(535, b"authentication failed")
+        with patch.object(bot_mailbox, "send_mail", side_effect=refused):
+            self.assertEqual(self.owner.post("/api/ext-bots/dot/notify-test").status_code, 502)
+            self.owner.post("/api/relay/message", json={"target": "ext:dot", "text": "x"}).raise_for_status()
+            self.assertTrue(self.wait_for(lambda: self.owner.get("/api/ext-bots").json()["bots"][0]["notify_error"]))
+        self.assertIn("发信失败", self.owner.get("/api/ext-bots").json()["bots"][0]["notify_error"])
+        line = self.owner.get("/api/ext-bots/dot/requests").json()["requests"][0]
+        self.assertEqual((line["mail_accepted"], line["mail_attempts_failed"]), ("", 1))
+        self.assertTrue(line["mail_retry_at"])
+        with patch.object(bot_mailbox, "send_mail") as send:
+            ok = self.owner.post("/api/ext-bots/dot/notify-test").json()
+        self.assertEqual((ok["sent"], ok["to"]), (True, "owner@gmail.com"))
+        self.assertRegex(send.call_args.args[2], r"^\[TmuxWeb-Bot\] dot test test-[a-f0-9]{8}$")
+        # The request is still collected the ordinary way.
+        auth = {"Authorization": "Bearer " + made["token"]}
+        self.assertEqual(len(self.bot.get("/bot/dot/api/requests", headers=auth).json()["requests"]), 1)
+
+    def test_a_refused_notice_is_retried_with_the_same_id_then_given_up(self):
+        connection = sqlite3.connect(":memory:", check_same_thread=False)
+        connection.row_factory = sqlite3.Row
+        box = bot_mailbox.Mailbox(connection, threading.Lock())
+        box.create("dot", notify_email="owner@gmail.com")
+        box.create("quiet")
+        ask = box.add("dot", "任务", needs_reply=True)
+        box.add("quiet", "任务", needs_reply=True)
+        # The notice is queued with the request; a bot without an address has none.
+        due = box.due()
+        self.assertEqual([(row["id"], row["notify_email"]) for row in due], [(ask, "owner@gmail.com")])
+        notification = due[0]["notification_id"]
+        self.assertRegex(notification, r"^[a-f0-9]{16}$")
+        start = time.time()
+        for attempt, wait in enumerate(bot_mailbox.RETRY, 1):
+            box.noticed(ask, "发信失败：x")
+            self.assertEqual(box.due(), [], "not before its wait is over")
+            with patch.object(bot_mailbox.time, "time", return_value=start + sum(bot_mailbox.RETRY[:attempt]) + attempt):
+                again = box.due()
+                self.assertEqual([(row["id"], row["notification_id"]) for row in again], [(ask, notification)])
+        # One more refusal and it is given up: nothing is due, the error stays for the owner.
+        with patch.object(bot_mailbox.time, "time", return_value=start + 5000):
+            box.noticed(ask, "发信失败：最后一次")
+        with patch.object(bot_mailbox.time, "time", return_value=start + 90000):
+            self.assertEqual(box.due(), [])
+        line = box.timeline("dot")[0]
+        self.assertEqual((line["mail_attempts_failed"], line["mail_error"], line["mail_accepted"], line["mail_retry_at"]),
+                         (4, "发信失败：最后一次", "", ""))
+        # Accepted: nothing more is due, however long the bot takes. There is no repeat for an unanswered request.
+        other = box.add("dot", "任务二", needs_reply=True)
+        box.noticed(other)
+        with patch.object(bot_mailbox.time, "time", return_value=time.time() + 86400):
+            self.assertEqual(box.due(), [])
+        subject, body = bot_mailbox.notice("dot", ask, created=0, notification_id=notification)
+        self.assertEqual(subject, "[TmuxWeb-Bot] dot request " + ask)
+        self.assertIn("notification_id: " + notification, body)
 
 
 if __name__ == "__main__":

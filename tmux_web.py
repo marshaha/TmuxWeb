@@ -15,6 +15,7 @@ import fcntl
 import re
 import secrets
 import shlex
+import smtplib
 import socket
 import sys
 import urllib.error
@@ -1586,6 +1587,19 @@ class RelayChatMessage(BaseModel):
 class ExternalBotRequest(BaseModel):
     name: str = Field(min_length=2, max_length=24)
     webhook_url: str = Field(default="", max_length=500)
+    notify_email: str = Field(default="", max_length=200)
+
+
+class ExternalBotNotify(BaseModel):
+    notify_email: str = Field(default="", max_length=200)
+
+
+class ExternalBotMail(BaseModel):
+    host: str = Field(min_length=3, max_length=200)
+    port: int = 465
+    user: str = Field(min_length=3, max_length=200)
+    # Left empty, the saved password stays.
+    password: str = Field(default="", max_length=200)
 
 
 class ExternalBotReply(BaseModel):
@@ -2535,6 +2549,8 @@ def create_app(
     mailbox_waiters: dict[str, asyncio.Future] = {}
     mailbox_news: dict[str, asyncio.Event] = {}
     mailbox_tasks: set = set()
+    mailbox_flushing = asyncio.Lock()
+    mailbox_outbox_poll = float(os.environ.get("TMUX_WEB_BOT_OUTBOX_POLL") or 20)
     # Production reuses the persisted host credential key. Injected stores may only supply a session secret.
     import_cipher = getattr(remote_hosts, "fernet", None) or Fernet(base64.urlsafe_b64encode(
         hmac.digest(secret.encode(), b"tmuxweb-imported-chat-storage", "sha256")))
@@ -11416,6 +11432,9 @@ def create_app(
             mailbox_waiters[ident] = waiter
         mailbox_news.setdefault(name, asyncio.Event()).set()
         bot = await asyncio.to_thread(mailbox.get, name)
+        if bot and bot["notify_email"]:
+            # The notice was stored with the request; sending it is not this caller's wait.
+            mailbox_spawn(mailbox_flush())
         if bot and bot["webhook_url"]:
             event = {"id": ident, "bot": name, "from": sender, "text": text, "needs_reply": needs_reply}
 
@@ -11430,13 +11449,72 @@ def create_app(
                 if reply and needs_reply:
                     with suppress(KeyError, ValueError):
                         await mailbox_reply(name, ident, reply)
-            task = asyncio.create_task(push())
-            mailbox_tasks.add(task)
-            task.add_done_callback(mailbox_tasks.discard)
+            mailbox_spawn(push())
         return ident
+
+    def mailbox_spawn(job):
+        task = asyncio.create_task(job)
+        mailbox_tasks.add(task)
+        task.add_done_callback(mailbox_tasks.discard)
+
+    def mailbox_mail():
+        """The saved SMTP account with its password, or None while it is incomplete."""
+        try:
+            config = json.loads(mailbox.setting("mail") or "{}")
+            secret_text = mailbox.setting("mail_password")
+            if not config.get("host") or not secret_text:
+                return None
+            return dict(config, password=import_cipher.decrypt(secret_text.encode()).decode())
+        except (ValueError, InvalidToken):
+            return None
+
+    def mailbox_mail_view():
+        try:
+            config = json.loads(mailbox.setting("mail") or "{}")
+        except ValueError:
+            config = {}
+        return {"host": config.get("host", ""), "port": config.get("port", 465), "user": config.get("user", ""),
+                "password_set": bool(mailbox.setting("mail_password")), "ready": mailbox_mail() is not None}
+
+    async def mailbox_send(row, kind="request"):
+        """Hand one notice to the mail server. Returns "" when it was accepted, else why not."""
+        config = await asyncio.to_thread(mailbox_mail)
+        if config is None:
+            return "还没有设置发信邮箱"
+        subject, body = bot_mailbox.notice(row["bot"], row["id"], created=row["created"],
+                                           notification_id=row["notification_id"], kind=kind)
+        try:
+            await asyncio.to_thread(bot_mailbox.send_mail, config, row["notify_email"], subject, body,
+                                    request=row["id"], notification_id=row["notification_id"])
+        except (OSError, smtplib.SMTPException) as exc:
+            return "发信失败：" + (str(exc) or type(exc).__name__)[:200]
+        return ""
+
+    async def mailbox_flush():
+        """Send the notices that are due. A refused one is kept and tried again later with the same id."""
+        if mailbox_flushing.locked():
+            return
+        async with mailbox_flushing:
+            for row in await asyncio.to_thread(mailbox.due):
+                error = await mailbox_send(row)
+                await asyncio.to_thread(mailbox.noticed, row["id"], error)
+                if error:
+                    relay_log.appendleft({"at": time.time(), "target": bot_mailbox.ref(row["bot"]), "source": "mail",
+                                          "status": "error", "question": error, "elapsed": 0})
+
+    async def mailbox_outbox_loop():
+        """Notices left over from a restart, and retries, go out from here."""
+        while True:
+            try:
+                await mailbox_flush()
+            except Exception:                              # noqa: BLE001
+                LOGGER.exception("bot mailbox: sending notices failed")
+            await asyncio.sleep(mailbox_outbox_poll)
 
     async def mailbox_reply(name, ident, text):
         row = await asyncio.to_thread(mailbox.answer, name, ident, text)
+        if row["duplicate"]:
+            return True
         waiter = mailbox_waiters.pop(ident, None)
         if waiter is not None and not waiter.done():
             waiter.set_result(text)
@@ -11445,6 +11523,7 @@ def create_app(
             note = f"[外部机器人 {name} 对请求 {ident} 的答复]\n{text}"
             with suppress(HTTPException, RelayTimeoutError):
                 await perform_relay_message(RelayMessageRequest(target=row["caller"], text=note[:100_000]))
+        return False
 
     def external_peers():
         bots = mailbox.listing()
@@ -11467,7 +11546,60 @@ def create_app(
     @app.get("/api/ext-bots")
     async def list_external_bots(request: Request):
         require_auth(request)
-        return {"bots": await asyncio.to_thread(external_peer_rows)}
+        return {"bots": await asyncio.to_thread(external_peer_rows), "mail": await asyncio.to_thread(mailbox_mail_view)}
+
+    @app.put("/api/ext-bots/mail")
+    async def set_external_bot_mail(request: Request, payload: ExternalBotMail):
+        """The account notices are sent from. The password is kept encrypted and never returned."""
+        require_auth(request)
+        try:
+            config = bot_mailbox.checked_mail(payload.host, payload.port, payload.user)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+        def save():
+            mailbox.set_setting("mail", json.dumps(config))
+            if payload.password.strip():
+                mailbox.set_setting("mail_password", import_cipher.encrypt(payload.password.strip().encode()).decode())
+            return mailbox_mail_view()
+        return JSONResponse(await asyncio.to_thread(save), headers={"Cache-Control": "no-store"})
+
+    @app.patch("/api/ext-bots/{name}")
+    async def update_external_bot(request: Request, name: str, payload: ExternalBotNotify):
+        require_auth(request)
+        try:
+            saved = await asyncio.to_thread(mailbox.set_notify, name, payload.notify_email)
+        except KeyError as exc:
+            raise HTTPException(404, "没有这个外部机器人") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"name": name, "notify_email": saved}
+
+    @app.post("/api/ext-bots/{name}/notify-test")
+    async def test_external_bot_notice(request: Request, name: str):
+        """Send the bot's notice address one test mail and say whether the server accepted it."""
+        require_auth(request)
+        bot = await asyncio.to_thread(mailbox.get, name)
+        if bot is None:
+            raise HTTPException(404, "没有这个外部机器人")
+        if not bot["notify_email"]:
+            raise HTTPException(409, "这个机器人还没有设置通知邮箱")
+        row = dict(id="test-" + secrets.token_hex(4), bot=name, created=time.time(),
+                   notification_id=secrets.token_hex(8), notify_email=bot["notify_email"])
+        error = await mailbox_send(row, kind="test")
+        if error:
+            raise HTTPException(502, error)
+        return {"sent": True, "to": bot["notify_email"], "id": row["id"],
+                "accepted": bot_mailbox.stamp(time.time())}
+
+    @app.get("/api/ext-bots/{name}/requests")
+    async def external_bot_timeline(request: Request, name: str, limit: int = 20):
+        """When each recent request was stored, announced by mail, claimed and answered. No task text."""
+        require_auth(request)
+        if await asyncio.to_thread(mailbox.get, name) is None:
+            raise HTTPException(404, "没有这个外部机器人")
+        return JSONResponse({"requests": await asyncio.to_thread(mailbox.timeline, name, limit)},
+                            headers={"Cache-Control": "no-store"})
 
     def external_peer_rows():
         numbers = {peer["title"]: peer["number"] for peer in external_peers()}
@@ -11477,7 +11609,8 @@ def create_app(
     async def add_external_bot(request: Request, payload: ExternalBotRequest):
         require_auth(request)
         try:
-            made = await asyncio.to_thread(mailbox.create, payload.name.strip(), payload.webhook_url)
+            made = await asyncio.to_thread(mailbox.create, payload.name.strip(), payload.webhook_url,
+                                           payload.notify_email)
         except KeyError as exc:
             raise HTTPException(409, "已有同名的外部机器人") from exc
         except ValueError as exc:
@@ -11513,18 +11646,52 @@ def create_app(
                 await asyncio.wait_for(news.wait(), left)
             bot_caller(request, name)
 
+    @app.get("/bot/{name}/api/requests")
+    async def external_bot_pending(request: Request, name: str, after: str = "0", limit: int = 20):
+        """Requests nobody has claimed yet. Reading changes nothing; `next` continues the list."""
+        bot_caller(request, name)
+        if not after.isdigit() or len(after) > 18:
+            raise HTTPException(422, "after 须是上一页返回的 next")
+        items, following = await asyncio.to_thread(mailbox.pending, name, int(after), limit)
+        return JSONResponse({"requests": items, "next": following}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/bot/{name}/api/requests/{ident}")
+    async def external_bot_request(request: Request, name: str, ident: str):
+        """One request and its status, by the id a notice carried. Reading is not claiming."""
+        bot_caller(request, name)
+        try:
+            found = await asyncio.to_thread(mailbox.read, name, ident)
+        except KeyError as exc:
+            raise HTTPException(404, "没有这条请求") from exc
+        return JSONResponse(found, headers={"Cache-Control": "no-store"})
+
+    @app.post("/bot/{name}/api/requests/{ident}/claim")
+    async def external_bot_claim(request: Request, name: str, ident: str):
+        """Take a pending request for processing. Only the first caller succeeds."""
+        bot_caller(request, name)
+        try:
+            found = await asyncio.to_thread(mailbox.claim, name, ident)
+        except KeyError as exc:
+            raise HTTPException(404, "没有这条请求") from exc
+        except bot_mailbox.Taken as exc:
+            return JSONResponse({"detail": "这条请求已经被领取" if exc.status == "claimed" else "这条请求已经答复过",
+                                 "status": exc.status}, status_code=409, headers={"Cache-Control": "no-store"})
+        return JSONResponse(found, headers={"Cache-Control": "no-store"})
+
+    @app.post("/bot/{name}/api/requests/{ident}/reply")
     @app.post("/bot/{name}/api/inbox/{ident}/reply")
     async def external_bot_reply(request: Request, name: str, ident: str, payload: ExternalBotReply):
         bot_caller(request, name)
         if not payload.text.strip():
             raise HTTPException(422, "答复不能为空")
         try:
-            await mailbox_reply(name, ident, payload.text.strip())
+            repeated = await mailbox_reply(name, ident, payload.text.strip())
         except KeyError as exc:
             raise HTTPException(404, "没有这条请求") from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        return {"status": "delivered"}
+        # The same reply sent twice (a retry) is accepted once and not delivered again.
+        return {"status": "delivered", "duplicate": True} if repeated else {"status": "delivered"}
 
     @app.get("/bot/{name}/api/openapi.json")
     async def external_bot_openapi(request: Request, name: str):
@@ -11532,31 +11699,69 @@ def create_app(
             raise HTTPException(404, "没有这个外部机器人")
         item = {"type": "object", "properties": {
             "id": {"type": "string"}, "from": {"type": "string"}, "text": {"type": "string"},
-            "needs_reply": {"type": "boolean"}, "created": {"type": "number"}}}
+            "needs_reply": {"type": "boolean"}, "created": {"type": "number"},
+            "status": {"type": "string", "enum": ["pending", "claimed", "replied"]}}}
+        ident = [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}]
+        problem = {"401": {"description": "bot token missing or wrong"}, "404": {"description": "no such request"}}
+
+        def body(schema, description):
+            return {"description": description, "content": {"application/json": {"schema": schema}}}
         return JSONResponse({
             "openapi": "3.1.0",
-            "info": {"title": "TmuxWeb bot mailbox", "version": "1",
-                     "description": "Requests that agents in TmuxWeb sent to this bot. Send the bot token as a Bearer token."},
+            "info": {"title": "TmuxWeb bot mailbox", "version": "2", "x-tmuxweb-release": RELEASE_VERSION,
+                     "description": "Requests that agents in TmuxWeb sent to this bot. Send the bot token as a Bearer "
+                                    "token and a User-Agent of your own. A request is pending, then claimed, then replied. "
+                                    "A notice mail carries only a request id: read the task here."},
             "servers": [{"url": request_origin(request) + "/bot/" + name + "/api"}],
             "components": {"securitySchemes": {"botToken": {"type": "http", "scheme": "bearer"}}},
             "security": [{"botToken": []}],
             "paths": {
+                "/requests": {"get": {
+                    "operationId": "listRequests",
+                    "summary": "List pending requests, oldest first. Reading changes nothing.",
+                    "parameters": [
+                        {"name": "after", "in": "query", "required": False, "schema": {"type": "string", "default": "0"},
+                         "description": "The `next` value of the previous page."},
+                        {"name": "limit", "in": "query", "required": False,
+                         "schema": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}}],
+                    "responses": {"200": body({"type": "object", "properties": {
+                        "requests": {"type": "array", "items": item},
+                        "next": {"type": ["string", "null"], "description": "null when this is the last page"}}},
+                        "pending requests"), "401": problem["401"], "422": {"description": "after is not a cursor"}}}},
+                "/requests/{id}": {"get": {
+                    "operationId": "readRequest",
+                    "summary": "Read one request and its status by id. Reading is not claiming.",
+                    "parameters": ident,
+                    "responses": {"200": body(item, "the request; skip it when status is replied"), **problem}}},
+                "/requests/{id}/claim": {"post": {
+                    "operationId": "claimRequest",
+                    "summary": "Take a pending request for processing. Exactly one call succeeds.",
+                    "parameters": ident,
+                    "responses": {"200": body(item, "claimed by this call; status is now claimed"),
+                                  "409": body({"type": "object", "properties": {"status": {"type": "string"}}},
+                                              "already claimed or replied (see status): do not process it again"),
+                                  **problem}}},
+                "/requests/{id}/reply": {"post": {
+                    "operationId": "replyToRequest",
+                    "summary": "Answer one request by its id, once.",
+                    "description": "Sending the same text again returns 200 with duplicate=true and delivers nothing new.",
+                    "parameters": ident,
+                    "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                        "type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}}}},
+                    "responses": {"200": body({"type": "object", "properties": {
+                        "status": {"type": "string"}, "duplicate": {"type": "boolean"}}}, "delivered to the asking agent"),
+                                  "409": {"description": "already answered with a different text"},
+                                  "422": {"description": "empty reply"}, **problem}}},
                 "/inbox": {"get": {
-                    "operationId": "readInbox",
-                    "summary": "Read the requests waiting for this bot.",
-                    "description": "Requests with needs_reply=true stay listed until answered with replyToRequest. "
-                                   "Notices (needs_reply=false) are listed once.",
+                    "operationId": "readInbox", "deprecated": True,
+                    "summary": "First interface: unanswered requests, with long poll. Prefer listRequests.",
+                    "description": "Requests with needs_reply=true stay listed until answered. "
+                                   "Notices (needs_reply=false) are consumed by this call and listed once.",
                     "parameters": [{"name": "wait", "in": "query", "required": False,
                                     "description": "Seconds to hold the call until a request arrives (0-50).",
                                     "schema": {"type": "integer", "minimum": 0, "maximum": 50, "default": 0}}],
-                    "responses": {"200": {"description": "waiting requests", "content": {"application/json": {
-                        "schema": {"type": "object", "properties": {"requests": {"type": "array", "items": item}}}}}}}}},
-                "/inbox/{id}/reply": {"post": {
-                    "operationId": "replyToRequest", "summary": "Answer one request by its id.",
-                    "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}],
-                    "requestBody": {"required": True, "content": {"application/json": {"schema": {
-                        "type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}}}},
-                    "responses": {"200": {"description": "delivered to the asking agent"}}}}},
+                    "responses": {"200": body({"type": "object", "properties": {
+                        "requests": {"type": "array", "items": item}}}, "waiting requests"), "401": problem["401"]}}}},
         }, headers={"Cache-Control": "no-store"})
 
     async def perform_relay_message(payload: RelayMessageRequest, *, retry=True):
@@ -12152,6 +12357,7 @@ def create_app(
         app.state.receipt_worker = asyncio.create_task(receipt_worker())
         app.state.scoped_receipt_worker = asyncio.create_task(scoped_receipt_worker())
         app.state.task_return_worker = asyncio.create_task(task_return_worker())
+        app.state.mailbox_reminders = asyncio.create_task(mailbox_outbox_loop())
 
     async def stop_queue_worker():
         if sleep_wakes:
@@ -12165,6 +12371,10 @@ def create_app(
         if scoped_worker:
             scoped_worker.cancel()
             await asyncio.gather(scoped_worker, return_exceptions=True)
+        reminders = getattr(app.state, "mailbox_reminders", None)
+        if reminders:
+            reminders.cancel()
+            await asyncio.gather(reminders, return_exceptions=True)
         return_worker=getattr(app.state,"task_return_worker",None)
         if return_worker:
             return_worker.cancel()

@@ -55,20 +55,43 @@
 
 ## 机器人怎么取和答
 
-所有请求带 `Authorization: Bearer <机器人凭证>`。`<base>` 为 `https://主机/bot/<名字>/api`。
+所有请求带 `Authorization: Bearer <机器人凭证>` 和自己的 `User-Agent`（例如 `dot-bot/1.0`；经 Cloudflare 时 `Python-urllib` 的默认值会被拦）。`<base>` 为 `https://主机/bot/<名字>/api`。
 
-| 调用 | 作用 |
-| --- | --- |
-| `GET <base>/inbox?wait=30` | 取等待中的请求。`wait` 为 0–50 秒：没有请求时挂起，有请求立刻返回。 |
-| `POST <base>/inbox/<id>/reply`，正文 `{"text":"…"}` | 答复一条请求。每条只能答复一次。 |
-| `GET <base>/openapi.json` | OpenAPI 3.1 描述，无需凭证。 |
+一条请求的状态依次是 `pending` → `claimed` → `replied`。
 
-`inbox` 返回 `{"requests":[{"id","from","text","needs_reply","created"}]}`，一次最多 20 条：
+| 调用 | 作用 | 状态码 |
+| --- | --- | --- |
+| `GET <base>/requests?after=<游标>&limit=20` | 列出没人领取的请求，最早的在前。只读，不改变任何东西。返回 `{"requests":[…],"next":…}`；`next` 为 `null` 表示最后一页，否则作为下一次的 `after`。`limit` 1–50。 | 200；401；422（`after` 不是游标） |
+| `GET <base>/requests/<id>` | 按编号读取一条及其 `status`。读取不等于领取。 | 200；401；404 |
+| `POST <base>/requests/<id>/claim` | 领取一条待处理请求。同一条只有第一次调用成功，返回请求本身。 | 200；401；404；409（正文 `status` 为 `claimed` 或 `replied`，不要再处理） |
+| `POST <base>/requests/<id>/reply`，正文 `{"text":"…"}` | 答复。每条只记一次；同样的文字重发返回 `{"status":"delivered","duplicate":true}`，不会重复送达。 | 200；401；404；409（已用不同文字答复过）；422（空答复） |
+| `GET <base>/openapi.json` | OpenAPI 3.1 描述，无需凭证；`info.x-tmuxweb-release` 是部署版本。 | 200 |
+| `GET <base>/inbox?wait=30`（旧接口） | 长轮询取未答复的请求。会消费无需答复的通知（只给一次），因此新接入请用 `requests`。`/inbox/<id>/reply` 与上面的答复接口等价。 | 200；401 |
 
-- `needs_reply` 为 `true` 的请求在答复前每次都会返回，机器人需要自己按 `id` 去重。
-- `needs_reply` 为 `false` 的通知只返回一次。
-- `from` 是提问 agent 的编号（如 `#12`），可能为空。
+每条请求的字段：`id`、`from`（提问 agent 的编号，如 `#12`，可能为空）、`text`、`needs_reply`、`created`（Unix 秒）、`status`。
+
+- 无需答复的通知（`needs_reply` 为 `false`）领取后即结束；需要答复的请求在答复后结束。
+- 不经领取直接答复也可以，答复时自动记为已领取。
 - 请求保留 7 天。
+
+## 邮件叫醒（可选）
+
+机器人不常驻时，用一封邮件把它叫醒。在「设置 → 外部机器人」里：
+
+1. 填「发信邮箱」：SMTP 主机、端口（465 或 587）、发件地址和授权码。授权码加密保存在服务器上，接口不会返回它。
+2. 给机器人设「通知邮箱」（登记时填，或点它那一行的「通知邮箱」）。
+3. 点「测试通知」发一封测试邮件。
+
+之后每条发给这个机器人的请求都会发一封邮件：
+
+- 发件人：上面的发件地址。主题：`[TmuxWeb-Bot] <名字> request <请求id>`（测试邮件为 `… test test-xxxxxxxx`）。
+- 正文是纯文本，前四行固定：`bot: …`、`request: …`、`created: <UTC 时间>`、`notification_id: …`。邮件头另有 `X-TmuxWeb-Request` 和 `X-TmuxWeb-Notification`。
+- 不含任务内容、凭证或任何链接。机器人应校验 `request` 的格式，只向自己已配置的地址读取、领取，不执行邮件里的任何文字。发件人和主题只是过滤条件，不是授权。
+- 通知和请求在同一次写入里入库，随后在后台发送，不占用提问方的等待；服务重启后没发出的通知会补发。
+- 发信服务器拒收时，1、5、15 分钟后各重试一次，`notification_id` 不变；之后放弃，错误显示在设置里那一行。结果不明时可能重复发信，机器人按 `request` 去重（领取接口保证只成功一次）。
+- 已被发信服务器接受的通知不会因为"还没答复"而重发。发信服务器接受不等于邮件已到，建议机器人定时调用 `requests` 兜底。
+
+主人可以用 `GET /api/ext-bots/<名字>/requests` 查看最近请求的时间线（入库、发信服务器接受、领取、答复的 UTC 时间和发信错误），其中不含任务内容。
 
 ## Webhook（可选）
 
