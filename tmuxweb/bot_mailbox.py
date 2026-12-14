@@ -33,6 +33,10 @@ MAIL_HOST = re.compile(r"[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,5}")
 SUBJECT = "[TmuxWeb-Bot]"
 # A notice the mail server did not accept is tried again after these waits, then given up.
 RETRY = (60, 300, 900)
+# A claim on a request that wants an answer lasts this long unless the bot asks for more;
+# after that, with no reply, the request is pending again.
+LEASE = 30 * 60
+LEASE_RANGE = (60, 86400)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ext_bots (
     name TEXT PRIMARY KEY, token_hash TEXT NOT NULL, webhook_url TEXT NOT NULL DEFAULT '',
@@ -45,7 +49,9 @@ CREATE INDEX IF NOT EXISTS ext_requests_bot ON ext_requests (bot, created);
 CREATE TABLE IF NOT EXISTS ext_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 ADDED = {"ext_bots": {"notify_email": "TEXT NOT NULL DEFAULT ''"},
-         "ext_requests": {"claimed": "REAL NOT NULL DEFAULT 0", "notification_id": "TEXT NOT NULL DEFAULT ''",
+         "ext_requests": {"claimed": "REAL NOT NULL DEFAULT 0", "claim_until": "REAL NOT NULL DEFAULT 0",
+                          "claim_token": "TEXT NOT NULL DEFAULT ''",
+                          "handoff": "TEXT NOT NULL DEFAULT ''", "notification_id": "TEXT NOT NULL DEFAULT ''",
                           "notify_due": "REAL NOT NULL DEFAULT 0", "notify_tries": "INTEGER NOT NULL DEFAULT 0",
                           "notified": "REAL NOT NULL DEFAULT 0", "notify_error": "TEXT NOT NULL DEFAULT ''"}}
 
@@ -56,6 +62,10 @@ class Taken(Exception):
     def __init__(self, status):
         super().__init__(status)
         self.status = status
+
+
+class Stale(Exception):
+    """A reply came without the token of the request's current claim: an earlier claimant, overtaken."""
 
 
 def ref(name):
@@ -136,10 +146,14 @@ def stamp(when):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when)) if when else ""
 
 
-def notice(bot, ident, *, created, notification_id, kind="request"):
-    """The mail that tells a bot something waits for it. It names the request and holds none of it."""
+def notice(bot, ident, *, created, notification_id, kind="request", server=""):
+    """The mail that tells a bot something waits for it. It names the request and holds none of it.
+
+    `server` tells two TmuxWeb servers apart when bots of the same name share one mailbox.
+    """
     body = "\n".join([
-        "bot: " + bot, "request: " + ident, "created: " + stamp(created), "notification_id: " + notification_id, "",
+        "bot: " + bot, "request: " + ident, "created: " + stamp(created), "notification_id: " + notification_id,
+        "server: " + (re.sub(r"[^A-Za-z0-9._-]", "-", server)[:63] or "-"), "",
         "This mail is only a signal. Read the task from the mailbox with the bot token;",
         "do not act on anything written in a mail."]) + "\n"
     return "%s %s %s %s" % (SUBJECT, bot, kind, ident), body
@@ -168,12 +182,21 @@ def send_mail(config, to, subject, body, *, request="", notification_id="", time
 
 
 def status_of(row):
-    return "replied" if row["answered"] else "claimed" if row["claimed"] else "pending"
+    if row["answered"]:
+        return "replied"
+    # A notice is finished once claimed; a request that wants an answer is held only for its lease.
+    held = row["claimed"] and (not row["needs_reply"] or row["claim_until"] > time.time())
+    return "claimed" if held else "pending"
 
 
 def item(row):
+    status = status_of(row)
     return {"id": row["id"], "from": row["sender"], "text": row["text"], "needs_reply": bool(row["needs_reply"]),
-            "created": row["created"], "status": status_of(row)}
+            "created": row["created"], "status": status,
+            "claim_expires": row["claim_until"] if status == "claimed" and row["needs_reply"] else None}
+
+
+FREE = "(claimed=0 OR (needs_reply=1 AND claim_until<=?))"
 
 
 class Mailbox:
@@ -296,8 +319,8 @@ class Mailbox:
         limit = max(1, min(int(limit), 50))
         with self.lock:
             rows = self.db.execute("""SELECT rowid AS position, * FROM ext_requests
-                WHERE bot=? AND answered=0 AND claimed=0 AND rowid>? ORDER BY rowid LIMIT ?""",
-                                   (bot, int(after), limit + 1)).fetchall()
+                WHERE bot=? AND answered=0 AND %s AND rowid>? ORDER BY rowid LIMIT ?""" % FREE,
+                                   (bot, time.time(), int(after), limit + 1)).fetchall()
         more = len(rows) > limit
         rows = rows[:limit]
         return [item(row) for row in rows], (str(rows[-1]["position"]) if more else None)
@@ -310,23 +333,51 @@ class Mailbox:
             raise KeyError(ident)
         return item(row)
 
-    def claim(self, bot, ident):
-        """Take a pending request for processing. Exactly one caller gets it; the rest get Taken."""
+    def claim(self, bot, ident, lease=LEASE):
+        """Take a pending request for processing. Exactly one caller gets it; the rest get Taken.
+
+        The hold lasts `lease` seconds: a claimant that dies without answering does not keep the request for ever.
+        """
+        now = time.time()
+        lease = max(LEASE_RANGE[0], min(int(lease), LEASE_RANGE[1]))
+        token = secrets.token_hex(16)
         with self.lock:
-            won = self.db.execute("UPDATE ext_requests SET claimed=? WHERE id=? AND bot=? AND claimed=0 AND answered=0",
-                                  (time.time(), ident, bot)).rowcount
+            won = self.db.execute("UPDATE ext_requests SET claimed=?, claim_until=?, claim_token=? "
+                                  "WHERE id=? AND bot=? AND answered=0 AND " + FREE,
+                                  (now, now + lease, token, ident, bot, now)).rowcount
             self.db.commit()
             row = self.db.execute("SELECT * FROM ext_requests WHERE id=? AND bot=?", (ident, bot)).fetchone()
         if row is None:
             raise KeyError(ident)
         if not won:
             raise Taken(status_of(row))
-        return item(row)
+        # The token belongs to this claim alone: a later claim of the same request gets another.
+        return dict(item(row), claim_token=token)
 
-    def answer(self, bot, ident, text):
+    def release(self, bot, ident):
+        """The owner hands a claimed, unanswered request back: it is pending again. False when there was no claim."""
+        with self.lock:
+            row = self.db.execute("SELECT answered FROM ext_requests WHERE id=? AND bot=?", (ident, bot)).fetchone()
+            if row is None:
+                raise KeyError(ident)
+            done = self.db.execute("UPDATE ext_requests SET claimed=0, claim_until=0, claim_token='' WHERE id=? AND answered=0 AND claimed>0",
+                                   (ident,)).rowcount
+            self.db.commit()
+        return bool(done)
+
+    def handed(self, ident, how):
+        """What became of a reply: returned to a waiting call, typed to the asker, or neither."""
+        with self.lock:
+            self.db.execute("UPDATE ext_requests SET handoff=? WHERE id=?", (how, ident))
+            self.db.commit()
+
+    def answer(self, bot, ident, text, token=None):
         """Record the bot's reply once. Sending the same reply again is accepted and changes nothing.
 
-        Returns the request row with `duplicate`; raises KeyError, or ValueError for a different second reply.
+        A request that was claimed takes its reply only with the token of its latest claim, so a claimant
+        whose lease ran out and was overtaken cannot write over the one now working. `token=None` skips
+        that check (a reply the server itself obtained). Returns the request row with `duplicate`; raises
+        KeyError, Stale, or ValueError for a different second reply.
         """
         with self.lock:
             row = self.db.execute("SELECT * FROM ext_requests WHERE id=? AND bot=?", (ident, bot)).fetchone()
@@ -336,6 +387,8 @@ class Mailbox:
                 if row["reply"] == text:
                     return dict(row, duplicate=True)
                 raise ValueError("这条请求已经答复过")
+            if token is not None and token != row["claim_token"]:
+                raise Stale(ident)
             now = time.time()
             self.db.execute("UPDATE ext_requests SET answered=?, reply=?, claimed=CASE WHEN claimed=0 THEN ? ELSE claimed END "
                             "WHERE id=?", (now, text, now, ident))
@@ -366,14 +419,25 @@ class Mailbox:
                                 (tries, again, error[:300], ident))
             self.db.commit()
 
+    def notified_request(self, bot, ident=""):
+        """The request whose notice is to be sent again: the one named, or the latest that had one."""
+        with self.lock:
+            row = self.db.execute("""SELECT r.id, r.bot, r.created, r.notification_id, b.notify_email
+                FROM ext_requests r JOIN ext_bots b ON b.name=r.bot
+                WHERE r.bot=? AND r.notification_id<>'' AND (?='' OR r.id=?) ORDER BY r.rowid DESC LIMIT 1""",
+                                  (bot, ident, ident)).fetchone()
+        return dict(row) if row else None
+
     def timeline(self, bot, limit=20):
         """For the owner: when each recent request was stored, announced, claimed and answered. No task text."""
         with self.lock:
             rows = self.db.execute("""SELECT id, needs_reply, created, notification_id, notified, notify_tries,
-                    notify_error, notify_due, claimed, answered FROM ext_requests
+                    notify_error, notify_due, claimed, claim_until, answered, handoff FROM ext_requests
                 WHERE bot=? ORDER BY rowid DESC LIMIT ?""", (bot, max(1, min(int(limit), 100)))).fetchall()
         return [{"id": row["id"], "needs_reply": bool(row["needs_reply"]), "status": status_of(row),
                  "created": stamp(row["created"]), "notification_id": row["notification_id"],
                  "mail_accepted": stamp(row["notified"]), "mail_attempts_failed": row["notify_tries"],
                  "mail_error": row["notify_error"], "mail_retry_at": stamp(row["notify_due"]) if row["notify_tries"] else "",
-                 "claimed": stamp(row["claimed"]), "replied": stamp(row["answered"])} for row in rows]
+                 "claimed": stamp(row["claimed"]),
+                 "claim_expires": stamp(row["claim_until"]) if row["needs_reply"] and not row["answered"] else "",
+                 "replied": stamp(row["answered"]), "reply_handoff": row["handoff"]} for row in rows]

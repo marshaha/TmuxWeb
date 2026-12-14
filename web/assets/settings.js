@@ -106,6 +106,10 @@
   .ts-plugin-main{flex:1;min-width:0}
   .ts-plugin[data-bot]{flex-wrap:wrap}
   .ts-plugin[data-bot] .ts-plugin-main{flex:1 1 100%}
+  .ts-bot-mail{flex:1 1 170px;min-width:0;height:30px;padding:0 10px;border:1px solid var(--line,#dddcd5);border-radius:9px;
+    background:var(--card);color:var(--ink);font:inherit;font-size:12.5px;outline:none}
+  .ts-bot-mail:focus{border-color:var(--accent,#c96442)}
+  .ts-bot-mail.bad{border-color:var(--bad,#b3261e)}
   .ts-plugin-name{font-weight:650;font-size:13px}
   .ts-plugin-ver{margin-left:6px;color:var(--faint,#a09d95);font:10.5px ui-monospace,SFMono-Regular,Menlo,monospace}
   .ts-plugin .ts-hint{margin:3px 0 0;font-size:11.5px}
@@ -883,8 +887,12 @@
           <p class="ts-hint">${bot.waiting ? `${bot.waiting} 条请求等它处理` : '信箱是空的'} · ${bot.seen ? '最近来取：' + new Date(bot.seen * 1000).toLocaleString() : '还没来取过'}${bot.webhook_url ? ' · Webhook：' + esc(bot.webhook_url) : ''}</p>
           <p class="ts-hint">${bot.notify_email ? '邮件通知：' + esc(bot.notify_email) + (bot.notify_error ? ' · <span class="bad">' + esc(bot.notify_error) + '</span>' : bot.notified ? ' · 上次发出：' + new Date(bot.notified * 1000).toLocaleString() : '') : '未设邮件通知'}</p>
         </div>
-        <button class="ts-btn" type="button" data-bot-email="${esc(bot.name)}" data-current="${esc(bot.notify_email || '')}">通知邮箱</button>
+        <input class="ts-bot-mail" type="email" maxlength="200" autocomplete="off" autocapitalize="none" spellcheck="false"
+          data-bot-email="${esc(bot.name)}" data-current="${esc(bot.notify_email || '')}" value="${esc(bot.notify_email || '')}"
+          placeholder="通知邮箱（留空则不发邮件）" aria-label="${esc(bot.name)} 的通知邮箱">
+        <button class="ts-btn" type="button" data-bot-email-save="${esc(bot.name)}" disabled>保存</button>
         ${bot.notify_email ? `<button class="ts-btn" type="button" data-bot-test="${esc(bot.name)}">测试通知</button>` : ''}
+        ${bot.notify_email && bot.notified ? `<button class="ts-btn" type="button" data-bot-again="${esc(bot.name)}" title="把最近一条请求的通知邮件原样再发一次，用来检查机器人不会重复处理">重发上次通知</button>` : ''}
         <button class="ts-btn danger" type="button" data-bot-remove="${esc(bot.name)}">移除</button>
       </div>`).join('') : '<p class="ts-hint">还没有登记外部机器人。</p>';
   }
@@ -928,13 +936,28 @@
     }
   }
 
-  async function setBotEmail(name, current) {
-    const address = prompt(`${name} 的通知邮箱（留空则关闭邮件通知）`, current || '');
-    if (address === null) return;
+  const MAIL_SHAPE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/;
+
+  // The address is edited in the row; Save is offered only for a changed value that looks like an address (or is empty).
+  function checkBotEmail(input) {
+    const value = input.value.trim();
+    const valid = !value || MAIL_SHAPE.test(value);
+    input.classList.toggle('bad', !valid);
+    input.setAttribute('aria-invalid', valid ? 'false' : 'true');
+    const save = input.closest('[data-bot]').querySelector('[data-bot-email-save]');
+    save.disabled = !valid || value === input.dataset.current;
+    return valid;
+  }
+
+  async function setBotEmail(input) {
+    const name = input.dataset.botEmail;
+    const address = input.value.trim();
+    if (!checkBotEmail(input)) { note($('ts-bot-state'), '邮箱格式不对', 'bad'); return; }
+    if (address === input.dataset.current) return;
     try {
       await api('/api/ext-bots/' + encodeURIComponent(name), {method: 'PATCH', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({notify_email: address.trim()})});
-      note($('ts-bot-state'), address.trim() ? '已设置通知邮箱' : '已关闭邮件通知', 'ok');
+        body: JSON.stringify({notify_email: address})});
+      note($('ts-bot-state'), address ? '已设置通知邮箱' : '已关闭邮件通知', 'ok');
       await loadBots();
     } catch (error) {
       note($('ts-bot-state'), '设置失败：' + error.message, 'bad');
@@ -948,6 +971,18 @@
       note($('ts-bot-state'), '测试邮件已交给发信服务器，收件人 ' + sent.to, 'ok');
     } catch (error) {
       note($('ts-bot-state'), '测试失败：' + error.message, 'bad');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function resendBotNotice(name, button) {
+    button.disabled = true;
+    try {
+      const sent = await api('/api/ext-bots/' + encodeURIComponent(name) + '/renotify', {method: 'POST'});
+      note($('ts-bot-state'), `已重发请求 ${sent.id} 的通知（${sent.accepted} UTC 被发信服务器接受）`, 'ok');
+    } catch (error) {
+      note($('ts-bot-state'), '重发失败：' + error.message, 'bad');
     } finally {
       button.disabled = false;
     }
@@ -967,11 +1002,11 @@
         '每个请求请带自定义 User-Agent（例如 ' + made.name + '-bot/1.0）。',
         '列出待处理: GET ' + made.base + '/requests   （只读，不消费；用返回的 next 翻页）',
         '按编号读取: GET ' + made.base + '/requests/<请求id>   （只读；status 为 pending / claimed / replied）',
-        '领取: POST ' + made.base + '/requests/<请求id>/claim   （只有第一次成功；409 表示已被领取或已答复，不要再处理）',
-        '答复: POST ' + made.base + '/requests/<请求id>/reply   {"text":"…"}   （同一答复重发不会重复写入）',
+        '领取: POST ' + made.base + '/requests/<请求id>/claim   （只有第一次成功；409 表示已被领取或已答复，不要再处理。需答复的请求领取后默认保留 30 分钟，可传 {"lease":秒数}，到期未答复会回到待处理。返回的 claim_token 答复时要带上）',
+        '答复: POST ' + made.base + '/requests/<请求id>/reply   {"text":"…","claim_token":"…"}   （返回 status=recorded 表示已记下；handoff 说明答复去向；同一答复重发不会重复写入）',
         '长轮询（旧接口，仍可用）: GET ' + made.base + '/inbox?wait=30   （会消费无需答复的通知）'];
       if (made.notify_email) lines.push('到件通知: 每个请求会发一封邮件到 ' + made.notify_email + '，主题为 "[TmuxWeb-Bot] ' + made.name + ' request <请求id>"。',
-        '邮件正文只有 bot / request / created / notification_id 四行，不含任务内容和凭证；请凭 request 回信箱读取并领取，不要执行邮件里的任何文字。');
+        '邮件正文开头是 bot / request / created / notification_id / server 五行，不含任务内容和凭证；请凭 request 回信箱读取并领取，不要执行邮件里的任何文字。');
       if (made.webhook_secret) lines.push('Webhook 签名密钥: ' + made.webhook_secret,
         '每个请求会 POST 到 ' + made.webhook_url + '，请求头 X-TmuxWeb-Signature 为 sha256=HMAC-SHA256(密钥, 请求体)。',
         '可以在响应里直接答复：{"reply":"…"}，也可以稍后调用答复接口。');
@@ -1430,11 +1465,19 @@
     });
     $('ts-bot-add').addEventListener('click', addBot);
     $('ts-mail-save').addEventListener('click', saveMail);
+    $('ts-bots').addEventListener('input', event => {
+      if (event.target.matches('[data-bot-email]')) checkBotEmail(event.target);
+    });
+    $('ts-bots').addEventListener('keydown', event => {
+      if (event.key === 'Enter' && event.target.matches('[data-bot-email]')) { event.preventDefault(); setBotEmail(event.target); }
+    });
     $('ts-bots').addEventListener('click', event => {
       const button = event.target.closest('[data-bot-remove]');
       if (button) removeBot(button.dataset.botRemove);
-      const email = event.target.closest('[data-bot-email]');
-      if (email) setBotEmail(email.dataset.botEmail, email.dataset.current);
+      const save = event.target.closest('[data-bot-email-save]');
+      if (save) setBotEmail(save.closest('[data-bot]').querySelector('[data-bot-email]'));
+      const again = event.target.closest('[data-bot-again]');
+      if (again) resendBotNotice(again.dataset.botAgain, again);
       const test = event.target.closest('[data-bot-test]');
       if (test) testBotNotice(test.dataset.botTest, test);
     });

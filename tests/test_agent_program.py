@@ -14,6 +14,7 @@ import base64
 import json
 import os
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -972,6 +973,86 @@ class InstallTests(unittest.TestCase):
             code = agent_program.cmd_status(self._args(["status"]))
         self.assertEqual(code, 1)
         self.assertIn("not running", out.getvalue())
+
+    def _loop(self, agent_body, path=None):
+        """Start the generated keep-alive loop around a stand-in agent; returns (process, agent dir)."""
+        folder = self.home / ".config" / "tmuxweb-agent"
+        folder.mkdir(parents=True)
+        agent = self.home / "agent.py"
+        agent.write_text(agent_body, encoding="utf-8")
+        config = folder / "config.json"
+        config.write_text("{}", encoding="utf-8")
+        script = folder / "run.sh"
+        script.write_text(agent_program._run_sh_content(str(agent), str(config)), encoding="utf-8")
+        env = dict(os.environ, HOME=str(self.home))
+        if path is not None:
+            env["PATH"] = path
+        process = subprocess.Popen(["/bin/sh", str(script)], env=env, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        return process, folder
+
+    def _starts(self, folder):
+        log = folder / "starts.log"
+        return len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0
+
+    def test_the_loop_ends_when_its_files_are_cleaned_away(self):
+        # A test run or a cache sweep deletes the directory under a running
+        # loop. The shell keeps executing the deleted script; left alone it
+        # restarts an agent that can no longer start, for ever (631 of them
+        # once held 48 cores at load 327).
+        process, folder = self._loop(
+            "import pathlib, sys\n"
+            "with open(pathlib.Path(sys.argv[2]).with_name('starts.log'), 'a') as log: log.write('x\\n')\n")
+        deadline = time.monotonic() + 10
+        while self._starts(folder) < 2 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertGreaterEqual(self._starts(folder), 2, "the loop restarts an agent that exits")
+        self.assertEqual((folder / "tmuxweb-agent-loop.pid").read_text().strip(), str(process.pid))
+        shutil.rmtree(folder)
+        self.assertEqual(process.wait(timeout=10), 0)
+
+    def test_the_loop_pauses_between_restarts_even_without_a_usable_path(self):
+        # Installed from a shell whose PATH has no `sleep`, the loop used to
+        # restart the agent as fast as it could fork.
+        process, folder = self._loop(
+            "import pathlib, sys\n"
+            "with open(pathlib.Path(sys.argv[2]).with_name('starts.log'), 'a') as log: log.write('x\\n')\n",
+            path="/nonexistent-dir")
+        time.sleep(4)
+        starts = self._starts(folder)
+        self.assertIsNone(process.poll(), "still keeping the agent alive")
+        # Pauses of 1, 2, 4 seconds: three or four starts in four seconds, not thousands.
+        self.assertTrue(2 <= starts <= 5, starts)
+        (folder / "config.json").unlink()
+        self.assertEqual(process.wait(timeout=10), 0)
+
+    def test_stopping_the_loop_stops_its_agent_and_a_newer_loop_replaces_an_older_one(self):
+        process, folder = self._loop("import time\ntime.sleep(60)\n")
+        pid_file = folder / "tmuxweb-agent.pid"
+        deadline = time.monotonic() + 10
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        child = int(pid_file.read_text().strip())
+        self.assertTrue(agent_program._pid_alive(child))
+        # Another install's loop takes the pid file: this one must not start a second agent.
+        (folder / "tmuxweb-agent-loop.pid").write_text("1\n", encoding="utf-8")
+        os.kill(child, signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=10), 0)
+        # And a loop that is told to stop takes its agent with it.
+        shutil.rmtree(folder)
+        process, folder = self._loop("import time\ntime.sleep(60)\n")
+        pid_file = folder / "tmuxweb-agent.pid"
+        deadline = time.monotonic() + 10
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        child = int(pid_file.read_text().strip())
+        process.terminate()
+        self.assertEqual(process.wait(timeout=10), 0)
+        deadline = time.monotonic() + 5
+        while agent_program._pid_alive(child) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(agent_program._pid_alive(child))
 
     def test_uninstall_when_nothing_is_installed(self):
         import io

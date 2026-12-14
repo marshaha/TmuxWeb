@@ -63,15 +63,19 @@
 | --- | --- | --- |
 | `GET <base>/requests?after=<游标>&limit=20` | 列出没人领取的请求，最早的在前。只读，不改变任何东西。返回 `{"requests":[…],"next":…}`；`next` 为 `null` 表示最后一页，否则作为下一次的 `after`。`limit` 1–50。 | 200；401；422（`after` 不是游标） |
 | `GET <base>/requests/<id>` | 按编号读取一条及其 `status`。读取不等于领取。 | 200；401；404 |
-| `POST <base>/requests/<id>/claim` | 领取一条待处理请求。同一条只有第一次调用成功，返回请求本身。 | 200；401；404；409（正文 `status` 为 `claimed` 或 `replied`，不要再处理） |
-| `POST <base>/requests/<id>/reply`，正文 `{"text":"…"}` | 答复。每条只记一次；同样的文字重发返回 `{"status":"delivered","duplicate":true}`，不会重复送达。 | 200；401；404；409（已用不同文字答复过）；422（空答复） |
+| `POST <base>/requests/<id>/claim`，可选正文 `{"lease":秒数}` | 领取一条待处理请求。同一条只有第一次调用成功，返回请求本身、`claim_expires` 和 `claim_token`。 | 200；401；404；409（正文 `status` 为 `claimed` 或 `replied`，不要再处理） |
+| `POST <base>/requests/<id>/reply`，正文 `{"text":"…","claim_token":"…"}` | 答复。每条只记一次，返回 `{"status":"recorded","handoff":…,"duplicate":false}`；同样的文字重发返回 `duplicate: true`，不会重复转交。 | 200；401；404；409（已用不同文字答复过；或 `reason: "stale_claim"`，令牌不是当前这次领取的）；422（空答复） |
 | `GET <base>/openapi.json` | OpenAPI 3.1 描述，无需凭证；`info.x-tmuxweb-release` 是部署版本。 | 200 |
 | `GET <base>/inbox?wait=30`（旧接口） | 长轮询取未答复的请求。会消费无需答复的通知（只给一次），因此新接入请用 `requests`。`/inbox/<id>/reply` 与上面的答复接口等价。 | 200；401 |
 
 每条请求的字段：`id`、`from`（提问 agent 的编号，如 `#12`，可能为空）、`text`、`needs_reply`、`created`（Unix 秒）、`status`。
 
 - 无需答复的通知（`needs_reply` 为 `false`）领取后即结束；需要答复的请求在答复后结束。
-- 不经领取直接答复也可以，答复时自动记为已领取。
+- 不经领取直接答复也可以（不带 `claim_token`），答复时自动记为已领取。
+- 请求一旦被领取，答复必须带上最近一次领取返回的 `claim_token`。每次领取的令牌都不同：租约到期后被别人重新领取，或被主人释放，旧令牌即失效，旧领取者的答复返回 409 `stale_claim`，不会写入。
+- 领取是有期限的：需要答复的请求领取后保留 `lease` 秒（默认 1800，范围 60–86400），`claim_expires` 是到期的 Unix 时间。到期仍未答复，请求回到 `pending`，可以再次被列出和领取；到期后只要还没被重新领取或释放，原领取者凭自己的令牌仍可答复。处理时间长的任务请在领取时传更长的 `lease`。
+- 主人可以提前释放一条被领取而未答复的请求：`POST /api/ext-bots/<名字>/requests/<id>/release`（需主人登录）。
+- 答复结果里的 `status: "recorded"` 只表示答复已存入信箱。`handoff` 说明它的去向：`returned`（返回给了仍在等待的 `ask_agent` 调用）、`sent`（作为一条消息发进了提问 agent 的会话，不代表对方已读或已处理）、`failed`（这条消息没发出去，答复仍保存着）、`none`（没有需要通知的提问方）。
 - 请求保留 7 天。
 
 ## 邮件叫醒（可选）
@@ -85,13 +89,16 @@
 之后每条发给这个机器人的请求都会发一封邮件：
 
 - 发件人：上面的发件地址。主题：`[TmuxWeb-Bot] <名字> request <请求id>`（测试邮件为 `… test test-xxxxxxxx`）。
-- 正文是纯文本，前四行固定：`bot: …`、`request: …`、`created: <UTC 时间>`、`notification_id: …`。邮件头另有 `X-TmuxWeb-Request` 和 `X-TmuxWeb-Notification`。
+- 正文是纯文本，前五行固定：`bot: …`、`request: …`、`created: <UTC 时间>`、`notification_id: …`、`server: <这台 TmuxWeb 的主机名>`。邮件头另有 `X-TmuxWeb-Request` 和 `X-TmuxWeb-Notification`。
+- 多个机器人共用一个邮箱时，按主题里的机器人名区分（每个机器人只过滤自己的 `[TmuxWeb-Bot] <名字> request` 前缀）。多台 TmuxWeb 上有同名机器人时，再看 `server` 一行；它默认是主机名，可用节点环境变量 `TMUX_WEB_BOT_SERVER_NAME` 改。
 - 不含任务内容、凭证或任何链接。机器人应校验 `request` 的格式，只向自己已配置的地址读取、领取，不执行邮件里的任何文字。发件人和主题只是过滤条件，不是授权。
 - 通知和请求在同一次写入里入库，随后在后台发送，不占用提问方的等待；服务重启后没发出的通知会补发。
 - 发信服务器拒收时，1、5、15 分钟后各重试一次，`notification_id` 不变；之后放弃，错误显示在设置里那一行。结果不明时可能重复发信，机器人按 `request` 去重（领取接口保证只成功一次）。
 - 已被发信服务器接受的通知不会因为"还没答复"而重发。发信服务器接受不等于邮件已到，建议机器人定时调用 `requests` 兜底。
 
-主人可以用 `GET /api/ext-bots/<名字>/requests` 查看最近请求的时间线（入库、发信服务器接受、领取、答复的 UTC 时间和发信错误），其中不含任务内容。
+要检查机器人被同一条请求叫醒两次时只处理一次，可以在设置里点「重发上次通知」（或 `POST /api/ext-bots/<名字>/renotify`，可加 `?id=<请求id>`）：同一封通知原样再发一次，请求编号和通知编号都不变。
+
+主人可以用 `GET /api/ext-bots/<名字>/requests` 查看最近请求的时间线（入库、发信服务器接受、领取及其到期、答复的 UTC 时间，答复去向和发信错误），其中不含任务内容。
 
 ## Webhook（可选）
 

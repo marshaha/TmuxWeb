@@ -57,7 +57,8 @@ def main():
                         return r.fulfill(json={"revision":"fixture","calls":[dict(outbound,id="12"*6,
                             created=1700000001,question="已归档协作记录",return_state="received")]})
                     if path=="/api/panes/status":
-                        return r.fulfill(json={"panes":[], "outbound":[dict(outbound, id="ef"*6, created=1700000060, received_at=1700000061, question="进度？"), outbound]
+                        return r.fulfill(json={"panes":[], "outbound":[dict(outbound, id="ef"*6, created=1700000060, received_at=1700000061, question="进度？"), outbound,
+                            dict(outbound, id="aa"*6, created=1699990000, received_at=1699990001, question="昨天的旧通知")]
                                                if "sender=child" in r.request.url else []})
                     if path.endswith("/transcript"):
                         return r.fulfill(json={"provider":"codex","session_id":"demo","mtime":len(displayed),"messages":displayed,"signature":f"{len(displayed)}:{displayed[-1]['id']}"})
@@ -148,6 +149,8 @@ def main():
                 expect(archived).to_contain_text("发送方已接收回复")
                 receipts=page.locator("#relay-receipts .relay-receipt")
                 expect(receipts).to_have_count(2, timeout=20000)
+                # A notice sent before the first message on screen is history, not something pending below it.
+                expect(page.locator("#relay-receipts")).not_to_contain_text("昨天的旧通知")
                 progress, short = receipts.nth(0), receipts.nth(1)
                 expect(progress.locator(".receipt-route")).to_have_text("child#1 → #42")
                 expect(progress.locator("time")).to_have_attribute("datetime","2023-11-14T22:13:20.000Z")

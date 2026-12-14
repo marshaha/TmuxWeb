@@ -1594,6 +1594,10 @@ class ExternalBotNotify(BaseModel):
     notify_email: str = Field(default="", max_length=200)
 
 
+class ExternalBotClaim(BaseModel):
+    lease: int = Field(default=bot_mailbox.LEASE, ge=bot_mailbox.LEASE_RANGE[0], le=bot_mailbox.LEASE_RANGE[1])
+
+
 class ExternalBotMail(BaseModel):
     host: str = Field(min_length=3, max_length=200)
     port: int = 465
@@ -1604,6 +1608,8 @@ class ExternalBotMail(BaseModel):
 
 class ExternalBotReply(BaseModel):
     text: str = Field(min_length=1, max_length=100_000)
+    # The token the claim returned. Needed when the request was claimed; empty for a reply without a claim.
+    claim_token: str = Field(default="", max_length=64)
 
 
 class RelayChatAsk(RelayChatMessage):
@@ -2550,6 +2556,8 @@ def create_app(
     mailbox_news: dict[str, asyncio.Event] = {}
     mailbox_tasks: set = set()
     mailbox_flushing = asyncio.Lock()
+    # Named in each notice so that two servers with a bot of the same name can be told apart.
+    mailbox_server = (os.environ.get("TMUX_WEB_BOT_SERVER_NAME") or socket.gethostname()).strip()
     mailbox_outbox_poll = float(os.environ.get("TMUX_WEB_BOT_OUTBOX_POLL") or 20)
     # Production reuses the persisted host credential key. Injected stores may only supply a session secret.
     import_cipher = getattr(remote_hosts, "fernet", None) or Fernet(base64.urlsafe_b64encode(
@@ -11448,7 +11456,7 @@ def create_app(
                     return
                 if reply and needs_reply:
                     with suppress(KeyError, ValueError):
-                        await mailbox_reply(name, ident, reply)
+                        await mailbox_reply(name, ident, reply)   # result recorded with the request
             mailbox_spawn(push())
         return ident
 
@@ -11482,7 +11490,8 @@ def create_app(
         if config is None:
             return "还没有设置发信邮箱"
         subject, body = bot_mailbox.notice(row["bot"], row["id"], created=row["created"],
-                                           notification_id=row["notification_id"], kind=kind)
+                                           notification_id=row["notification_id"], kind=kind,
+                                           server=mailbox_server)
         try:
             await asyncio.to_thread(bot_mailbox.send_mail, config, row["notify_email"], subject, body,
                                     request=row["id"], notification_id=row["notification_id"])
@@ -11511,19 +11520,30 @@ def create_app(
                 LOGGER.exception("bot mailbox: sending notices failed")
             await asyncio.sleep(mailbox_outbox_poll)
 
-    async def mailbox_reply(name, ident, text):
-        row = await asyncio.to_thread(mailbox.answer, name, ident, text)
+    async def mailbox_reply(name, ident, text, token=None):
+        """Record a reply and hand it to whoever asked. Returns (duplicate, handoff).
+
+        handoff: `returned` to an ask that was still waiting, `sent` to the asker's session as a message,
+        `failed` when that message could not be sent, `none` when nobody is to be told.
+        """
+        row = await asyncio.to_thread(mailbox.answer, name, ident, text, token)
         if row["duplicate"]:
-            return True
+            return True, row["handoff"]
+        how = "none"
         waiter = mailbox_waiters.pop(ident, None)
         if waiter is not None and not waiter.done():
             waiter.set_result(text)
+            how = "returned"
         elif row["caller"]:
             # Nobody is holding the line any more (a notice, or an ask that timed out): hand it to the asker.
             note = f"[外部机器人 {name} 对请求 {ident} 的答复]\n{text}"
-            with suppress(HTTPException, RelayTimeoutError):
+            try:
                 await perform_relay_message(RelayMessageRequest(target=row["caller"], text=note[:100_000]))
-        return False
+                how = "sent"
+            except (HTTPException, RelayTimeoutError):
+                how = "failed"
+        await asyncio.to_thread(mailbox.handed, ident, how)
+        return False, how
 
     def external_peers():
         bots = mailbox.listing()
@@ -11546,7 +11566,8 @@ def create_app(
     @app.get("/api/ext-bots")
     async def list_external_bots(request: Request):
         require_auth(request)
-        return {"bots": await asyncio.to_thread(external_peer_rows), "mail": await asyncio.to_thread(mailbox_mail_view)}
+        return {"bots": await asyncio.to_thread(external_peer_rows), "mail": await asyncio.to_thread(mailbox_mail_view),
+                "server": mailbox_server}
 
     @app.put("/api/ext-bots/mail")
     async def set_external_bot_mail(request: Request, payload: ExternalBotMail):
@@ -11591,6 +11612,36 @@ def create_app(
             raise HTTPException(502, error)
         return {"sent": True, "to": bot["notify_email"], "id": row["id"],
                 "accepted": bot_mailbox.stamp(time.time())}
+
+    @app.post("/api/ext-bots/{name}/renotify")
+    async def resend_external_bot_notice(request: Request, name: str, id: str = ""):
+        """Send a request's notice once more, unchanged: same request, same notification id.
+
+        For checking that a bot woken twice for one request works on it once. Without `id`, the latest notice.
+        """
+        require_auth(request)
+        bot = await asyncio.to_thread(mailbox.get, name)
+        if bot is None:
+            raise HTTPException(404, "没有这个外部机器人")
+        if not bot["notify_email"]:
+            raise HTTPException(409, "这个机器人还没有设置通知邮箱")
+        row = await asyncio.to_thread(mailbox.notified_request, name, id)
+        if row is None:
+            raise HTTPException(404, "没有可重发的通知")
+        error = await mailbox_send(row)
+        if error:
+            raise HTTPException(502, error)
+        return {"sent": True, "to": bot["notify_email"], "id": row["id"], "notification_id": row["notification_id"],
+                "accepted": bot_mailbox.stamp(time.time())}
+
+    @app.post("/api/ext-bots/{name}/requests/{ident}/release")
+    async def release_external_bot_claim(request: Request, name: str, ident: str):
+        """Hand a claimed, unanswered request back to pending (a claimant that died)."""
+        require_auth(request)
+        try:
+            return {"released": await asyncio.to_thread(mailbox.release, name, ident)}
+        except KeyError as exc:
+            raise HTTPException(404, "没有这条请求") from exc
 
     @app.get("/api/ext-bots/{name}/requests")
     async def external_bot_timeline(request: Request, name: str, limit: int = 20):
@@ -11666,11 +11717,11 @@ def create_app(
         return JSONResponse(found, headers={"Cache-Control": "no-store"})
 
     @app.post("/bot/{name}/api/requests/{ident}/claim")
-    async def external_bot_claim(request: Request, name: str, ident: str):
-        """Take a pending request for processing. Only the first caller succeeds."""
+    async def external_bot_claim(request: Request, name: str, ident: str, payload: ExternalBotClaim | None = None):
+        """Take a pending request for processing. Only the first caller succeeds, for the length of its lease."""
         bot_caller(request, name)
         try:
-            found = await asyncio.to_thread(mailbox.claim, name, ident)
+            found = await asyncio.to_thread(mailbox.claim, name, ident, payload.lease if payload else bot_mailbox.LEASE)
         except KeyError as exc:
             raise HTTPException(404, "没有这条请求") from exc
         except bot_mailbox.Taken as exc:
@@ -11685,13 +11736,16 @@ def create_app(
         if not payload.text.strip():
             raise HTTPException(422, "答复不能为空")
         try:
-            repeated = await mailbox_reply(name, ident, payload.text.strip())
+            repeated, handoff = await mailbox_reply(name, ident, payload.text.strip(), payload.claim_token)
         except KeyError as exc:
             raise HTTPException(404, "没有这条请求") from exc
+        except bot_mailbox.Stale:
+            return JSONResponse({"detail": "这次答复不属于当前的领取：请带上最近一次 claim 返回的 claim_token",
+                                 "reason": "stale_claim"}, status_code=409)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
-        # The same reply sent twice (a retry) is accepted once and not delivered again.
-        return {"status": "delivered", "duplicate": True} if repeated else {"status": "delivered"}
+        # `recorded` is what is certain. `handoff` says what became of it; the same reply sent twice is not handed on again.
+        return {"status": "recorded", "handoff": handoff, "duplicate": repeated}
 
     @app.get("/bot/{name}/api/openapi.json")
     async def external_bot_openapi(request: Request, name: str):
@@ -11700,7 +11754,9 @@ def create_app(
         item = {"type": "object", "properties": {
             "id": {"type": "string"}, "from": {"type": "string"}, "text": {"type": "string"},
             "needs_reply": {"type": "boolean"}, "created": {"type": "number"},
-            "status": {"type": "string", "enum": ["pending", "claimed", "replied"]}}}
+            "status": {"type": "string", "enum": ["pending", "claimed", "replied"]},
+            "claim_expires": {"type": ["number", "null"],
+                              "description": "Unix time the claim on a request that needs a reply lapses; null otherwise."}}}
         ident = [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}]
         problem = {"401": {"description": "bot token missing or wrong"}, "404": {"description": "no such request"}}
 
@@ -11736,21 +11792,39 @@ def create_app(
                 "/requests/{id}/claim": {"post": {
                     "operationId": "claimRequest",
                     "summary": "Take a pending request for processing. Exactly one call succeeds.",
+                    "description": "A claim on a request that needs a reply is a lease (default 1800 s, 60-86400): "
+                                   "unanswered when it lapses, the request is pending again. A reply is accepted "
+                                   "after the lease too. A claimed notice (needs_reply=false) is finished.",
                     "parameters": ident,
-                    "responses": {"200": body(item, "claimed by this call; status is now claimed"),
+                    "requestBody": {"required": False, "content": {"application/json": {"schema": {
+                        "type": "object", "properties": {"lease": {
+                            "type": "integer", "minimum": 60, "maximum": 86400, "default": 1800}}}}}},
+                    "responses": {"200": body(dict(item, properties=dict(item["properties"], claim_token={
+                        "type": "string", "description": "Send this with the reply. A later claim gets another."})),
+                                             "claimed by this call; status is now claimed"),
                                   "409": body({"type": "object", "properties": {"status": {"type": "string"}}},
                                               "already claimed or replied (see status): do not process it again"),
                                   **problem}}},
                 "/requests/{id}/reply": {"post": {
                     "operationId": "replyToRequest",
                     "summary": "Answer one request by its id, once.",
-                    "description": "Sending the same text again returns 200 with duplicate=true and delivers nothing new.",
+                    "description": "status=recorded means the reply is stored. handoff says what became of it: "
+                                   "returned (to an ask still waiting), sent (as a message to the asker's session, "
+                                   "not a confirmation that it was read), failed (that message could not be sent; "
+                                   "the reply stays stored), none (nobody to tell). Sending the same text again "
+                                   "returns duplicate=true and hands on nothing new.",
                     "parameters": ident,
                     "requestBody": {"required": True, "content": {"application/json": {"schema": {
-                        "type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}}}},
+                        "type": "object", "required": ["text"], "properties": {
+                            "text": {"type": "string"},
+                            "claim_token": {"type": "string", "description":
+                                            "The claim_token of your claim. Required once the request has been claimed; "
+                                            "omit it only when replying without a claim."}}}}}},
                     "responses": {"200": body({"type": "object", "properties": {
-                        "status": {"type": "string"}, "duplicate": {"type": "boolean"}}}, "delivered to the asking agent"),
-                                  "409": {"description": "already answered with a different text"},
+                        "status": {"type": "string", "enum": ["recorded"]}, "duplicate": {"type": "boolean"},
+                        "handoff": {"type": "string", "enum": ["returned", "sent", "failed", "none"]}}}, "reply stored"),
+                                  "409": {"description": "already answered with a different text, or (reason="
+                                                         "stale_claim) the claim_token is not that of the current claim"},
                                   "422": {"description": "empty reply"}, **problem}}},
                 "/inbox": {"get": {
                     "operationId": "readInbox", "deprecated": True,

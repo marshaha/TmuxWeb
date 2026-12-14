@@ -1105,6 +1105,12 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const historyIds=new Set(senderLedger?.pane===state.selected && senderLedger.session===state.transcriptSession
       && !relayView?.history ? senderLedger.calls.map(call=>call.id) : []);
     calls=calls.filter(call=>!historyIds.has(call.id));
+    // What was sent before the first message on screen belongs to the history above it, not under the
+    // conversation: after a compaction every notice of the last day used to pile up here. Work that is
+    // still owed an answer stays.
+    const shownFrom=messageDate(state.transcriptMessages.find(m=>m.timestamp)?.timestamp)?.getTime()/1000 || 0;
+    const owed=call=>['waiting','ready','sending'].includes(call.return_state) || ['assigned','working'].includes(call.task_stage);
+    if(shownFrom)calls=calls.filter(call=>call.created>=shownFrom || owed(call));
     if(relayView?.outbound && !calls.some(call=>call.id===relayView.id))calls=[...calls,relayView.outbound];
     const current=relayView?.sender && calls.find(call=>call.id===relayView.id);
     if(current && (current.received_at!==relayView.call.received_at || current.status!==relayView.call.status || current.return_state!==relayView.call.return_state || current.task_stage!==relayView.call.task_stage)){

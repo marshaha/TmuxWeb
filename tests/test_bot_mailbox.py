@@ -79,7 +79,8 @@ class BotMailboxTests(unittest.TestCase):
         self.assertEqual(self.bot.post(f"/bot/dot/api/inbox/{ident}/reply", json={"text": "会"}).status_code, 401)
         self.assertEqual(self.bot.post("/bot/dot/api/inbox/nope/reply", headers=auth, json={"text": "会"}).status_code, 404)
         done = self.bot.post(f"/bot/dot/api/inbox/{ident}/reply", headers=auth, json={"text": "会，带伞"})
-        self.assertEqual(done.json(), {"status": "delivered"})
+        # Stored, and returned to the ask that was still holding the line.
+        self.assertEqual(done.json(), {"status": "recorded", "handoff": "returned", "duplicate": False})
         thread.join(15)
         self.assertEqual(result["answer"].status_code, 200, result["answer"].text)
         self.assertEqual(result["answer"].json()["reply"], "会，带伞")
@@ -87,7 +88,7 @@ class BotMailboxTests(unittest.TestCase):
         self.assertEqual(self.bot.post(f"/bot/dot/api/inbox/{ident}/reply", headers=auth, json={"text": "x"}).status_code, 409)
         # A retry of the same reply is accepted and delivers nothing twice.
         again = self.bot.post(f"/bot/dot/api/requests/{ident}/reply", headers=auth, json={"text": "会，带伞"})
-        self.assertEqual(again.json(), {"status": "delivered", "duplicate": True})
+        self.assertEqual(again.json(), {"status": "recorded", "handoff": "returned", "duplicate": True})
         self.assertEqual(self.bot.get("/bot/dot/api/inbox", headers=auth).json(), {"requests": []})
         self.assertEqual(self.tmux.sent, [])
 
@@ -105,7 +106,9 @@ class BotMailboxTests(unittest.TestCase):
         self.assertIn("仍在它的信箱里", late.json()["detail"])
         ident = self.bot.get("/bot/dot/api/inbox", headers=auth).json()["requests"][0]["id"]
         # ...and the answer, when it comes, is typed to the agent that asked.
-        self.bot.post(f"/bot/dot/api/inbox/{ident}/reply", headers=auth, json={"text": "迟到的答复"}).raise_for_status()
+        late = self.bot.post(f"/bot/dot/api/inbox/{ident}/reply", headers=auth, json={"text": "迟到的答复"})
+        # Nobody was waiting any more: the reply went to the asker's session as a message.
+        self.assertEqual(late.json(), {"status": "recorded", "handoff": "sent", "duplicate": False})
         self.assertEqual(len(self.tmux.sent), 1)
         pane, text, submitted = self.tmux.sent[0]
         self.assertEqual((pane, submitted), ("%4", True))
@@ -184,13 +187,21 @@ class BotMailboxTests(unittest.TestCase):
         self.assertEqual((config["host"], config["user"], config["password"], to),
                          ("smtp.163.com", "server@163.com", "auth-code-1", "owner@gmail.com"))
         self.assertEqual(subject, "[TmuxWeb-Bot] dot request " + ident)
-        self.assertRegex(body, r"^bot: dot\nrequest: %s\ncreated: \d{4}-\d\d-\d\dT[\d:]{8}Z\nnotification_id: [a-f0-9]{16}\n" % ident)
+        self.assertRegex(body, r"^bot: dot\nrequest: %s\ncreated: \d{4}-\d\d-\d\dT[\d:]{8}Z\nnotification_id: [a-f0-9]{16}\nserver: [A-Za-z0-9._-]+\n\n" % ident)
+        self.assertIn("server: " + self.owner.get("/api/ext-bots").json()["server"] + "\n", body)
         self.assertEqual(extra["notification_id"], body.split("notification_id: ")[1][:16])
         # The mail is a signal: nothing of the task, no credential, no address to follow.
         self.assertNotIn("机密", subject + body)
         self.assertNotIn(made["token"], body)
         self.assertNotIn("http", body)
         self.assertEqual(len(sent), 1)
+        # The same notice can be sent once more, unchanged, to check a bot does not work twice.
+        self.assertEqual(self.bot.post("/api/ext-bots/dot/renotify").status_code, 401)
+        self.assertEqual(self.owner.post("/api/ext-bots/dot/renotify?id=nope").status_code, 404)
+        with patch.object(bot_mailbox, "send_mail", side_effect=lambda *a, **k: sent.append((a, k))):
+            again = self.owner.post("/api/ext-bots/dot/renotify").json()
+        self.assertEqual((again["id"], again["notification_id"], len(sent)), (ident, extra["notification_id"], 2))
+        self.assertEqual((sent[1][0][2], sent[1][0][3], sent[1][1]), (subject, body, extra))
         # The owner sees when the mail server took it; no task text is shown there.
         self.assertEqual(self.bot.get("/api/ext-bots/dot/requests").status_code, 401)
         line = self.owner.get("/api/ext-bots/dot/requests")
@@ -212,10 +223,19 @@ class BotMailboxTests(unittest.TestCase):
         # Two wake-ups for one request: one claim wins, the other is told to stop.
         won = self.bot.post(f"/bot/dot/api/requests/{ident}/claim", headers=auth)
         self.assertEqual((won.status_code, won.json()["status"], won.json()["text"]), (200, "claimed", "机密任务正文"))
+        self.assertAlmostEqual(won.json()["claim_expires"], time.time() + 1800, delta=30)
         lost = self.bot.post(f"/bot/dot/api/requests/{ident}/claim", headers=auth)
         self.assertEqual((lost.status_code, lost.json()["status"]), (409, "claimed"))
         self.assertEqual(self.bot.post("/bot/dot/api/requests/nope/claim", headers=auth).status_code, 404)
-        self.bot.post(f"/bot/dot/api/requests/{ident}/reply", headers=auth, json={"text": "做完了"}).raise_for_status()
+        self.assertRegex(won.json()["claim_token"], r"^[a-f0-9]{32}$")
+        self.assertNotIn("claim_token", self.bot.get(f"/bot/dot/api/requests/{ident}", headers=auth).json())
+        # Claimed, it takes its reply only from the claimant.
+        for wrong in ({}, {"claim_token": "0" * 32}):
+            refused = self.bot.post(f"/bot/dot/api/requests/{ident}/reply", headers=auth, json={"text": "做完了", **wrong})
+            self.assertEqual((refused.status_code, refused.json()["reason"]), (409, "stale_claim"))
+        self.assertEqual(self.tmux.sent, [])
+        self.bot.post(f"/bot/dot/api/requests/{ident}/reply", headers=auth,
+                      json={"text": "做完了", "claim_token": won.json()["claim_token"]}).raise_for_status()
         self.assertEqual(self.bot.get(f"/bot/dot/api/requests/{ident}", headers=auth).json()["status"], "replied")
         done = self.bot.post(f"/bot/dot/api/requests/{ident}/claim", headers=auth)
         self.assertEqual((done.status_code, done.json()["status"]), (409, "replied"))
@@ -223,6 +243,46 @@ class BotMailboxTests(unittest.TestCase):
         self.assertIn("做完了", self.tmux.sent[0][1])
         line = self.owner.get("/api/ext-bots/dot/requests").json()["requests"][0]
         self.assertTrue(line["status"] == "replied" and line["claimed"] and line["replied"])
+        self.assertEqual(line["reply_handoff"], "sent")
+
+    def test_a_claim_is_a_lease_and_the_owner_can_release_it(self):
+        made = self.register()
+        auth = {"Authorization": "Bearer " + made["token"]}
+        self.owner.post("/api/relay/message", json={
+            "target": "ext:dot", "text": "要答复的", "caller": "%4", "return_result": True}).raise_for_status()
+        self.owner.post("/api/relay/message", json={"target": "ext:dot", "text": "仅通知"}).raise_for_status()
+        ask, fyi = [r["id"] for r in self.bot.get("/bot/dot/api/requests", headers=auth).json()["requests"]]
+        for bad in (59, 86401, "x"):
+            self.assertEqual(self.bot.post(f"/bot/dot/api/requests/{ask}/claim", headers=auth, json={"lease": bad}).status_code, 422)
+        held = self.bot.post(f"/bot/dot/api/requests/{ask}/claim", headers=auth, json={"lease": 120}).json()
+        self.assertAlmostEqual(held["claim_expires"], time.time() + 120, delta=30)
+        note = self.bot.post(f"/bot/dot/api/requests/{fyi}/claim", headers=auth).json()
+        self.assertEqual((note["status"], note["claim_expires"]), ("claimed", None))
+        self.assertEqual(self.bot.get("/bot/dot/api/requests", headers=auth).json()["requests"], [])
+        # The claimant died: when the lease is over the request is pending again and can be claimed anew.
+        with patch.object(bot_mailbox.time, "time", return_value=time.time() + 121):
+            listed = self.bot.get("/bot/dot/api/requests", headers=auth).json()["requests"]
+            self.assertEqual([(r["id"], r["status"], r["claim_expires"]) for r in listed], [(ask, "pending", None)])
+            # The one overtaken cannot write over the one now working.
+            second = self.bot.post(f"/bot/dot/api/requests/{ask}/claim", headers=auth).json()
+            self.assertNotEqual(second["claim_token"], held["claim_token"])
+            late = self.bot.post(f"/bot/dot/api/requests/{ask}/reply", headers=auth,
+                                 json={"text": "旧领取者", "claim_token": held["claim_token"]})
+            self.assertEqual((late.status_code, late.json()["reason"]), (409, "stale_claim"))
+            # A claimed notice is finished, however long ago.
+            self.assertEqual(self.bot.get(f"/bot/dot/api/requests/{fyi}", headers=auth).json()["status"], "claimed")
+        # The owner need not wait for the lease.
+        self.assertEqual(self.bot.post(f"/api/ext-bots/dot/requests/{ask}/release").status_code, 401)
+        self.assertEqual(self.owner.post("/api/ext-bots/dot/requests/nope/release").status_code, 404)
+        self.assertEqual(self.owner.post(f"/api/ext-bots/dot/requests/{ask}/release").json(), {"released": True})
+        self.assertEqual(self.owner.post(f"/api/ext-bots/dot/requests/{ask}/release").json(), {"released": False})
+        self.assertEqual(self.bot.get(f"/bot/dot/api/requests/{ask}", headers=auth).json()["status"], "pending")
+        # Released, it is nobody's: the old token is void, and a reply without a claim is accepted.
+        self.assertEqual(self.bot.post(f"/bot/dot/api/requests/{ask}/reply", headers=auth,
+                                       json={"text": "旧", "claim_token": second["claim_token"]}).status_code, 409)
+        self.bot.post(f"/bot/dot/api/requests/{ask}/reply", headers=auth, json={"text": "好"}).raise_for_status()
+        self.assertEqual(self.owner.post(f"/api/ext-bots/dot/requests/{ask}/release").json(), {"released": False})
+        self.assertEqual(self.bot.get(f"/bot/dot/api/requests/{ask}", headers=auth).json()["status"], "replied")
 
     def test_pending_requests_are_listed_in_pages_without_being_consumed(self):
         made = self.register()
@@ -316,6 +376,11 @@ class BotMailboxTests(unittest.TestCase):
         subject, body = bot_mailbox.notice("dot", ask, created=0, notification_id=notification)
         self.assertEqual(subject, "[TmuxWeb-Bot] dot request " + ask)
         self.assertIn("notification_id: " + notification, body)
+        self.assertIn("\nserver: -\n", body)
+        self.assertIn("\nserver: node-a.example\n",
+                      bot_mailbox.notice("dot", ask, created=0, notification_id=notification, server="node-a.example")[1])
+        self.assertIn("\nserver: a-b-c\n",
+                      bot_mailbox.notice("dot", ask, created=0, notification_id=notification, server="a b\nc")[1])
 
 
 if __name__ == "__main__":

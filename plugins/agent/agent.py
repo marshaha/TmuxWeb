@@ -3407,18 +3407,39 @@ def _run_sh_content(agent_abs: str, config_abs: str) -> str:
         "# Managed by `agent.py install`; re-running install replaces this file.\n"
         f"AGENT=\"{agent_abs}\"\n"
         f"CONFIG=\"{config_abs}\"\n"
+        f"SELF=\"{run_sh_path()}\"\n"
         f"PID_FILE=\"{pid_path()}\"\n"
+        f"LOOP_PID_FILE=\"{loop_pid_path()}\"\n"
         f"LOG_FILE=\"{log_path()}\"\n"
         f"PYTHON=\"{python_command()}\"\n"
+        # `sleep` must be found whatever PATH the installer was started with:
+        # a loop that cannot sleep restarts the agent as fast as it can fork.
+        "PATH=\"${PATH:+$PATH:}/usr/bin:/bin\"\n"
+        "export PATH\n"
+        # Stopping the loop stops the agent it started.
+        "child=\n"
+        "trap 'if [ -n \"$child\" ]; then kill \"$child\" 2>/dev/null; fi; exit 0' TERM INT HUP\n"
         # macOS soft limit is 256 by default: raise it before the loop so a
         # long-lived agent cannot run out of descriptors mid-week.
         "ulimit -n 4096 2>/dev/null || true\n"
+        "echo $$ > \"$LOOP_PID_FILE\" || exit 1\n"
         "delay=1\n"
         "while true; do\n"
+        # The installed files are gone (uninstall, or the directory was
+        # cleaned away under us): there is nothing left to keep alive. A shell
+        # goes on running a deleted script, so it has to notice by itself.
+        "    [ -f \"$SELF\" ] && [ -f \"$CONFIG\" ] && [ -f \"$AGENT\" ] || exit 0\n"
+        # A later install started its own loop: one loop per install.
+        "    owner=\n"
+        "    read -r owner < \"$LOOP_PID_FILE\" 2>/dev/null || true\n"
+        "    [ \"$owner\" = \"$$\" ] || exit 0\n"
         "    \"$PYTHON\" \"$AGENT\" --config \"$CONFIG\" >> \"$LOG_FILE\" 2>&1 &\n"
-        "    echo $! > \"$PID_FILE\"\n"
-        "    wait $!\n"
-        "    sleep \"$delay\"\n"
+        "    child=$!\n"
+        "    echo \"$child\" > \"$PID_FILE\"\n"
+        "    wait \"$child\"\n"
+        "    child=\n"
+        # Never a busy loop: if the pause itself cannot run, stop.
+        "    sleep \"$delay\" || exit 1\n"
         "    if [ \"$delay\" -lt 60 ]; then\n"
         "        delay=$((delay * 2))\n"
         "        if [ \"$delay\" -gt 60 ]; then delay=60; fi\n"
