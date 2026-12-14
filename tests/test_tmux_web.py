@@ -2506,6 +2506,10 @@ class TmuxWebTests(unittest.TestCase):
             prefs = self.client.get("/api/prefs").json()["prefs"]
             self.assertEqual((prefs["manual_inspect"], prefs["prompt_card"]), (value, "off"))
         self.assertEqual(self.client.put("/api/prefs", json={"manual_inspect": "maybe"}).status_code, 400)
+        # The console layout follows the account, like the theme.
+        self.assertEqual(self.client.put("/api/prefs", json={"layout": "compact"}).json()["prefs"]["layout"], "compact")
+        self.assertEqual(self.client.get("/api/prefs").json()["prefs"]["layout"], "compact")
+        self.assertEqual(self.client.put("/api/prefs", json={"layout": "sideways"}).status_code, 400)
 
     def test_input_completion_borrows_open_webui_at_and_slash_without_rich_text(self):
         """Borrowed from Open WebUI MessageInput.svelte (3164 lines, 0.13.3):

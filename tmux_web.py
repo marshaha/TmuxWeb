@@ -3682,11 +3682,12 @@ def create_app(
             raise HTTPException(status_code=400, detail="invalid JSON") from None
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="expected an object of preferences")
-        allowed = {"theme", "sidebar", "preview", "prompt_card", "transfer", "manual_inspect"}
+        allowed = {"theme", "layout", "sidebar", "preview", "prompt_card", "transfer", "manual_inspect"}
         # preview = 侧栏悬停预览的延迟（off 关闭；1/2/3 秒）
         # Older clients still PUT prompt_card. This legacy screen poll is always off.
         # transfer = 下载文件时要不要把字节改走直连源站（off 就一律走当前页面/CF）
-        choices = {"sidebar": {"pane", "none"}, "preview": {"off", "1", "2", "3"},
+        # layout = 控制台布局；窄屏/宽屏专用的布局在不适用的设备上由页面退回经典
+        choices = {"layout": {"auto", "classic", "compact", "workbench"}, "sidebar": {"pane", "none"}, "preview": {"off", "1", "2", "3"},
                    "prompt_card": {"off", "on"}, "transfer": {"off", "on"}, "manual_inspect": {"off", "on"}}
         saved = home.get_prefs()
         for key, value in payload.items():

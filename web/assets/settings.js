@@ -365,7 +365,7 @@
       </button>
       <div class="ts-panel" id="ts-theme-panel" hidden>
         <div class="ts-themes" id="ts-themes"></div>
-        <p class="ts-hint">主题随账号保存；插件自己的页面也会跟着变。</p>
+        <p class="ts-hint">主题和布局随账号保存；插件自己的页面也会跟着变。</p>
         <div id="ts-layout-settings" hidden>
           <label class="ts-row ts-static" for="ts-layout">控制台布局
             <select class="ts-select" id="ts-layout" aria-describedby="ts-layout-hint">
@@ -844,7 +844,7 @@
     const labels = { classic:'经典', compact:'极简', workbench:'工作台' };
     $('ts-layout').value = layout.preferred;
     const fallback = layout.active === layout.requested ? '' : '（当前屏宽不适用所选布局）';
-    $('ts-layout-hint').textContent = '当前：' + labels[layout.active] + fallback + '。布局只记在本浏览器。';
+    $('ts-layout-hint').textContent = '当前：' + labels[layout.active] + fallback + '。布局随账号保存，其他设备会跟着变。';
   }
   function renderThemes() {
     const box = $('ts-themes');

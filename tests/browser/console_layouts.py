@@ -13,7 +13,7 @@ from tests.test_share_console import ShareConsoleTests
 
 
 def check(browser, client, width):
-    client.put("/api/prefs", json={"theme": "orca"}).raise_for_status()
+    client.put("/api/prefs", json={"theme": "orca", "layout": "auto"}).raise_for_status()
     page = browser.new_page(viewport={"width": width, "height": 844},
                             has_touch=width <= 760, service_workers="block")
     page.set_default_timeout(7000)
@@ -113,9 +113,21 @@ def check(browser, client, width):
             expect(page.locator('#sidebar')).to_be_in_viewport()
             page.locator('#chat-search-button').click()
             expect(page.locator('#chat-search')).to_be_visible()
+        # The layout follows the account: a device that never chose one shows the same choice.
+        assert client.get("/api/prefs").json()["prefs"]["layout"] == ('compact' if width <= 760 else 'auto')
+        client.put("/api/prefs", json={"layout": "workbench" if width > 760 else "compact"}).raise_for_status()
+        other = browser.new_page(viewport={"width": width, "height": 844}, has_touch=width <= 760, service_workers="block")
+        other.route("**/*", route)
+        other.route_web_socket("**/*", lambda _: None)
+        other.goto("http://tmuxweb.test/?pane=%254", wait_until="load")
+        other.wait_for_function("want => window.TmuxTheme.getLayout().preferred === want", arg="workbench" if width > 760 else "compact")
+        expect(other.locator('html')).to_have_attribute('data-console-layout', expected)
+        other.close()
         open_settings()
-        layout.select_option('classic')
+        with page.expect_response(lambda r: r.url.endswith('/api/prefs') and r.request.method == 'PUT'):
+            layout.select_option('classic')
         close_settings()
+        assert client.get("/api/prefs").json()["prefs"]["layout"] == "classic"
         expect(html).to_have_attribute('data-console-layout','classic')
         assert toolbar.evaluate("el => [...el.children].filter(x=>x.id && x.id!=='layout-more').map(x=>x.id)") == [x for x in classic_order if x!='layout-more']
         print(width, "layout precedence, reload, original controls and reset OK",flush=True)

@@ -40,6 +40,7 @@
     layoutOverride = name;
     try { localStorage.setItem(LAYOUT_KEY, name); } catch {}
     paintLayout();
+    saveToAccount({ layout: name });
   }
   // `page`/`accent` only feed the swatch in the settings panel
   const THEMES = [
@@ -97,18 +98,26 @@
         paint(stored);
         document.dispatchEvent(new CustomEvent('tmuxweb:theme', { detail: { name: stored } }));
       }
+      // The layout follows the account too. A choice made on this page while the answer was on its way wins.
+      const layout = (data.prefs || {}).layout;
+      if (ownerConsole && !layoutOverride && layoutNames.has(layout) && layout !== readLayout()) {
+        try { localStorage.setItem(LAYOUT_KEY, layout); } catch {}
+        paintLayout();
+      } else if (ownerConsole && !layoutNames.has(layout) && readLayout() !== 'auto') {
+        saveToAccount({ layout: readLayout() });   // chosen here before layouts synced: carry it over
+      }
     } catch { /* offline: keep what we painted */ }
   }
 
   // Persist to the account; the optimistic paint below means the switch feels instant even on a slow link.
-  async function saveToAccount(name) {
+  async function saveToAccount(prefs) {
     if (!window.fetch) return;
     try {
       await fetch('/api/prefs', {
         method: 'PUT',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ theme: name }),
+        body: JSON.stringify(prefs),
       });
     } catch { /* the local copy is already applied; the next page load retries */ }
   }
@@ -129,7 +138,7 @@
     writeCookie(wanted);
     paint(wanted);
     document.dispatchEvent(new CustomEvent('tmuxweb:theme', { detail: { name: wanted } }));
-    saveToAccount(wanted);
+    saveToAccount({ theme: wanted });
     return wanted;
   }
 

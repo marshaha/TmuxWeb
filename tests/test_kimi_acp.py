@@ -87,7 +87,8 @@ class KimiForms(unittest.TestCase):
                     action={"revision":form["revision"],"answers":{"permission":{"indices":[1]}}}
                     for _ in range(2):
                         self.assertEqual(kimi_acp.query(pid,pane,action)["status"],"resolved")
-                    until(lambda:(root/"count").exists())
+                    # The peer creates the file, then writes it: wait for the content, not for the name.
+                    until(lambda:(root/"count").exists() and (root/"count").read_text())
                     self.assertEqual((root/"count").read_text(),"1")
                     self.assertEqual(json.loads((root/"prompt.json").read_text())["prompt"][0]["text"],text)
                 finally:
