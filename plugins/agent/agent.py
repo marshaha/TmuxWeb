@@ -131,7 +131,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 AGENT_NAME = "tmuxweb-agent"
 HEARTBEAT_INTERVAL = 30.0
 DEFAULT_EXEC_TIMEOUT = 15.0
@@ -3416,9 +3416,16 @@ def _run_sh_content(agent_abs: str, config_abs: str) -> str:
         # a loop that cannot sleep restarts the agent as fast as it can fork.
         "PATH=\"${PATH:+$PATH:}/usr/bin:/bin\"\n"
         "export PATH\n"
-        # Stopping the loop stops the agent it started.
+        # Stopping the loop stops the agent it started. The stop can arrive
+        # after the agent was started and before its pid was noted: `$!`
+        # already names it then, and differs from the last agent seen (`seen`).
+        # It is asked twice: a signal that reaches the new process before it
+        # has become the agent (still a copy of this shell) is lost.
         "child=\n"
-        "trap 'if [ -n \"$child\" ]; then kill \"$child\" 2>/dev/null; fi; exit 0' TERM INT HUP\n"
+        "seen=\n"
+        "trap 'pid=$child; if [ -z \"$pid\" ] && [ \"$!\" != \"$seen\" ]; then pid=$!; fi; "
+        "if [ -n \"$pid\" ]; then kill \"$pid\" 2>/dev/null; sleep 0.3 2>/dev/null; kill \"$pid\" 2>/dev/null; fi; "
+        "exit 0' TERM INT HUP\n"
         # macOS soft limit is 256 by default: raise it before the loop so a
         # long-lived agent cannot run out of descriptors mid-week.
         "ulimit -n 4096 2>/dev/null || true\n"
@@ -3437,6 +3444,7 @@ def _run_sh_content(agent_abs: str, config_abs: str) -> str:
         "    child=$!\n"
         "    echo \"$child\" > \"$PID_FILE\"\n"
         "    wait \"$child\"\n"
+        "    seen=$child\n"
         "    child=\n"
         # Never a busy loop: if the pause itself cannot run, stop.
         "    sleep \"$delay\" || exit 1\n"

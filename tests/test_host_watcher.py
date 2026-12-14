@@ -569,6 +569,30 @@ class ControlModeParseTests(unittest.TestCase):
             self.assertFalse(client.ensure_started(session="test"))
             self.assertEqual(spawn.call_count, 1)
 
+    def test_output_that_is_not_utf8_does_not_leak_a_client_per_restart(self):
+        # 1.3.0: the reader died on undecodable bytes while its tmux client lived on, and every
+        # retry started another one. A week of that left thousands of clients on one host.
+        with tempfile.TemporaryDirectory() as directory:
+            started = Path(directory) / "started"
+            fake = Path(directory) / "tmux"
+            fake.write_text("#!/bin/sh\necho $$ >> '%s'\nwhile :; do printf '%%%%output %%%%1 ok \\377\\376\\n'; sleep 0.05; done\n" % started)
+            fake.chmod(0o755)
+            client = agent_program._ControlModeClient(str(fake))
+            client._RESTART_MIN_INTERVAL = 0.0
+            try:
+                for _ in range(8):
+                    self.assertTrue(client.ensure_started(str(fake), "s"))
+                    time.sleep(0.15)
+                pids = started.read_text().split()
+                self.assertEqual(len(pids), 1, "the same client must still be the one reading")
+                self.assertIsNotNone(client.quiet_seconds("%1"))
+            finally:
+                self.assertTrue(client.stop())
+            time.sleep(0.2)
+            for pid in started.read_text().split():
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid), 0)
+
     def test_unresponsive_child_is_killed_and_reaped(self):
         child = subprocess.Popen([sys.executable, "-c",
             "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print('ready',flush=True); time.sleep(30)"],

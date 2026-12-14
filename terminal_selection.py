@@ -198,8 +198,9 @@ def inspect(frame, pane_id, pid, provider, *, owner=False):
         return None
     runtime = ""
     if meta[8] not in FOREGROUNDS.get(provider, ()):
-        proof = runtime_identity.foreground(pid, meta[8]) if owner else None
-        if not proof:
+        proof = runtime_identity.foreground(pid, meta[8], FOREGROUNDS) if owner else None
+        # Behind a shell wrapper the agent found must be the one this pane is known to run.
+        if not proof or (meta[8] in runtime_identity.SHELLS and proof[0] != provider):
             return None
         provider, runtime = proof
     width, height, x, y = map(int, meta[2:6])

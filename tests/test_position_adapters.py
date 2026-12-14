@@ -2,6 +2,7 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from providers import runtime_identity
 import terminal_selection as selection
@@ -84,6 +85,80 @@ class RuntimeIdentityTests(unittest.TestCase):
             self.assertIsNone(runtime_identity.program("node", args))
         self.assertIsNone(runtime_identity.program("python3", ["python3", "-c", "/venv/bin/kimi"]))
         self.assertEqual(runtime_identity.program("python3", ["python3", "-I", "-m", "kimi_cli"]), "kimi")
+
+    def test_foreground_is_verified_with_ps_where_there_is_no_proc(self):
+        """macOS: every menu on a Mac host used to be read-only, its process could not be checked."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        table = {"9649": "9649  9692 ttys003  Ss   Mon Dec  7 01:02:03 2026\n",       # the pane's shell
+                 "9692": "9692  9692 ttys003  S+   Fri Dec 11 05:06:07 2026\n"}       # the agent in front
+        calls = []
+        def ps(argv, **kwargs):
+            calls.append((argv, kwargs["env"]))
+            return SimpleNamespace(stdout=table.get(argv[-1], ""))
+        missing = Path("/nonexistent-proc")
+        with patch.object(runtime_identity.sys, "platform", "darwin"), patch.object(runtime_identity.subprocess, "run", ps):
+            self.assertEqual(runtime_identity.foreground_stamp("9649", root=missing), "9692/Fri Dec 11 05:06:07 2026")
+            self.assertEqual(calls[0][0][:2] + calls[0][0][-2:], ["/bin/ps", "-o", "-p", "9649"])
+            self.assertEqual(calls[0][1]["TZ"], "UTC")
+            table["9692"] = "9692  9692 ttys004  S+   Fri Dec 11 05:06:07 2026\n"   # another terminal's group
+            self.assertEqual(runtime_identity.foreground_stamp("9649", root=missing), "")
+            table["9649"] = "9649  9692 ??       Ss   Mon Dec  7 01:02:03 2026\n"   # no terminal
+            self.assertEqual(runtime_identity.foreground_stamp("9649", root=missing), "")
+            self.assertEqual(runtime_identity.foreground_stamp("1234", root=missing), "")  # gone
+        with patch.object(runtime_identity.subprocess, "run", ps):                           # Linux never asks ps
+            self.assertEqual(runtime_identity.foreground_stamp("9649", root=missing), "")
+
+    def test_agent_behind_a_shell_wrapper_is_found_in_the_foreground_group(self):
+        natives = {"kimi": {"kimi", "kimi-code"}, "claude": {"claude"}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("zsh", "kimi-code", "vim"):
+                (root / name).touch()
+            def proc(pid, group, fg, exe, children="", comm=None, tty="8"):
+                path = root / pid
+                (path / "task" / pid).mkdir(parents=True, exist_ok=True)
+                (path / "task" / pid / "children").write_text(children)
+                fields = ["S", "1", group, "1", tty, fg] + ["0"] * 13 + ["1000"]
+                (path / "stat").write_text(pid + " (x) " + " ".join(fields))
+                (path / "cmdline").write_bytes(exe.encode() + b"\0")
+                (path / "comm").write_text((comm or exe) + "\n")
+                if (path / "exe").is_symlink():
+                    (path / "exe").unlink()
+                (path / "exe").symlink_to(root / exe)
+            proc("8", "8", "8", "zsh", "9")            # zsh -c 'kimi; ...' is the pane itself
+            proc("9", "8", "8", "kimi-code", "10")
+            proc("10", "8", "8", "kimi-code")          # the agent's own helper does not make it ambiguous
+            name, stamp = runtime_identity.foreground("8", "zsh", natives, root=root)
+            self.assertEqual(name, "kimi")
+            self.assertRegex(stamp, r"^[0-9a-f]{64}$")
+            self.assertIsNone(runtime_identity.foreground("8", "zsh", root=root))        # no names given: shells prove nothing
+            self.assertIsNone(runtime_identity.foreground("8", "kimi", natives, root=root))
+            proc("9", "8", "8", "vim")                  # something else is running under the wrapper
+            self.assertIsNone(runtime_identity.foreground("8", "zsh", natives, root=root))
+            proc("9", "9", "8", "kimi-code")            # the agent is not in the foreground group
+            self.assertIsNone(runtime_identity.foreground("8", "zsh", natives, root=root))
+            proc("9", "8", "8", "kimi-code", "10")
+            proc("10", "8", "8", "vim", "11")
+            proc("8", "8", "8", "zsh", "9 12")
+            proc("12", "8", "8", "vim", comm="claude")  # two different agents: refuse
+            self.assertIsNone(runtime_identity.foreground("8", "zsh", natives, root=root))
+            proc("8", "8", "8", "zsh", "9", comm="kimi")  # the wrapper itself is never the agent
+            proc("9", "8", "8", "vim")
+            self.assertIsNone(runtime_identity.foreground("8", "zsh", natives, root=root))
+
+    def test_macos_reads_the_same_facts_without_proc(self):
+        missing = Path("/nonexistent-proc")
+        stats = {"9183": ("9183", "ttys002", "9183", "start"), "9184": ("9183", "ttys002", "9183", "start2")}
+        with tempfile.TemporaryDirectory() as directory:
+            images = {"9183": ("zsh", 1, ["zsh", "-c", "kimi"], lambda: {"zsh"}), "9184": ("kimi-code", 2, ["kimi-code"], lambda: {"kimi-code"})}
+            with patch.object(runtime_identity.sys, "platform", "darwin"), \
+                    patch.object(runtime_identity._Ps, "stat", lambda self, pid: stats.get(pid)), \
+                    patch.object(runtime_identity._Ps, "children", lambda self, pid: {"9183": ["9184"]}.get(pid, [])), \
+                    patch.object(runtime_identity._Ps, "image", lambda self, pid: images[pid]):
+                found = runtime_identity.foreground("9183", "zsh", {"kimi": {"kimi", "kimi-code"}}, root=missing)
+                self.assertEqual(found[0], "kimi")
+                self.assertIsNone(runtime_identity.foreground("9183", "zsh", {"claude": {"claude"}}, root=missing))
 
     def test_linux_foreground_group_and_unambiguous_runtime(self):
         with tempfile.TemporaryDirectory() as directory:

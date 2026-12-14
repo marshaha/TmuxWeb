@@ -21,6 +21,10 @@ class BotMailboxTests(unittest.TestCase):
         self.tmux = FakeTmux()
         self.tmux.panes[0]["command"] = "claude"
         self.owner = TestClient(federation_app(self.tmux, *memory_stores()))
+        # One event loop for the whole test, as in the running server: a notice is sent by a task that
+        # outlives the request that queued it. Without this each request gets a loop that ends with it.
+        self.owner.__enter__()
+        self.addCleanup(self.owner.__exit__, None, None, None)
         self.owner.post("/login", data={"password": "unit-test-admin-password"})
         self.bot = TestClient(self.owner.app)
         self.addCleanup(self.owner.close)
