@@ -1,0 +1,75 @@
+# WorkBuddy（在线版）
+
+把在线版 WorkBuddy（workbuddy.ai）接进 TmuxWeb：服务器上跑一个持久登录的
+Chromium（`worker.py` 子进程 + Playwright），插件页面里创建任务、对话、
+上传文件。侧边栏会出现「WorkBuddy」按钮，打开插件自己的页面。
+
+为什么不用官方 Open API：云端任务 API 需要开放平台的 Buddy/硬件应用
+clientId/secret，企业认证才能创建；个人免费账号走不通。等资格有了，
+ACP 通道是更好的长期形态，这个插件的 API 形状（任务/消息/状态）就是
+照着那个方向留的。
+
+## 安装
+
+在 TmuxWeb 服务所在的机器、服务用的 venv 里：
+
+```bash
+pip install playwright
+playwright install chromium        # 缺系统库时用 --with-deps（需要 sudo）
+```
+
+然后在 TmuxWeb 设置 → 插件里打开「WorkBuddy」（或 `TMUX_WEB_PLUGINS=relay,agent,workbuddy`）。
+
+## 首次登录
+
+打开插件页面 →「登录 / 接管浏览器」：看到的是服务器浏览器的实时画面，
+点画面即点页面。扫码用手机扫，手机号/验证码在画面下方的输入框里打。
+登录态存在插件数据目录的 `profile/`（0700），之后不用再登，直到过期；
+过期时页面会提示未登录，同样方式再登一次。
+
+## 配置（可选）
+
+插件目录下 `config.json`，或环境变量 `TMUX_WEB_PLUGIN_WORKBUDDY_CONFIG`（JSON）：
+
+```json
+{
+  "model": "Deepseek-V4.1-Flash",
+  "max_upload_mb": 100,
+  "max_files": 10
+}
+```
+
+- `model`：每次发送前确认/切换到这个模型，切不过去就报错不发送，避免
+  默认模型漂移烧积分。注意免费模型可能是限时免费，过期后换一个。
+  不设则用页面当前模型（状态栏会显示）。
+- `python`：worker 用的解释器，默认与 TmuxWeb 相同。Playwright 装在
+  别的 venv 里时指向那个解释器。
+- `chromium_path`：用系统 Chromium 时填路径，跳过 Playwright 自带浏览器。
+- `base_url`：默认 `https://www.workbuddy.ai/app?locale=zh-CN`，
+  只允许 workbuddy.ai / workbuddy.cn 域名。
+- `headed: true`：服务器有桌面时可开有头模式调试。
+
+## 现在能做什么 / 不能做什么（MVP 边界）
+
+能：建任务（带附件）、追问（带附件）、看对话与运行状态、停止、
+登录接管、MCP 工具 `workbuddy_create_task / workbuddy_list_tasks /
+workbuddy_task`（别的 agent 可以派活给 WorkBuddy）。
+
+不能/未做：
+
+- 任务列表只含经 TmuxWeb 创建/打开过的任务（本地注册表），网页里
+  直接建的任务不会同步进来。
+- 一个浏览器一个页面：同时只能盯一个任务的实时状态，其它任务在
+  WorkBuddy 云端照常跑，打开时看结果。
+- 对话内容是 DOM 抓取（消息块优先，抓不到退回整页文本），页面改版
+  可能要跟。worker 把页面请求路径记在 `GET /api/workbuddy/netlog`
+  （只记 host/path/方法/状态），后续换页面内部 API 时对照用。
+- 产物文件下载、专家/技能/连接器选择、场景（办公/开发）切换还没做。
+
+## 安全
+
+- 所有接口要 TmuxWeb 登录；写接口还要同源 + 页面头（防 CSRF）。
+- 登录 profile、上传暂存、任务注册表都在插件数据目录（0700），
+  上传文件发送后即删暂存。
+- 截图/输入转发等于远程控制这个浏览器，所以 `base_url` 锁死
+  WorkBuddy 域名，不做通用远程浏览器。

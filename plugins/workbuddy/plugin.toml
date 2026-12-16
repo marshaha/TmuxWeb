@@ -1,0 +1,8 @@
+name = "workbuddy"
+display_name = "WorkBuddy"
+version = "0.1.0"
+api = 1
+entry = "plugin.py"
+description = "在线版 WorkBuddy（workbuddy.ai）：服务器浏览器持久登录，创建任务、对话、上传文件。"
+default_enabled = false
+permissions = ["ui", "mcp", "assets"]

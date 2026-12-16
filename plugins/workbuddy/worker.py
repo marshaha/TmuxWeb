@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""WorkBuddy 浏览器 worker：常驻子进程，stdin/stdout JSON 行协议。
+
+一个持久化 Chromium profile（登录态在里面）+ 一个页面。所有命令串行执行。
+页面内部 API 尚未摸清之前，操作走 DOM（带明确文字/aria 标签的控件），
+同时把页面发出的请求路径记进 netlog（只记 host+path+方法+状态，不记
+query/header/body），供后续把 DOM 操作换成页面上下文 fetch 时对照。
+
+环境变量（plugin.py 注入）：
+  WB_PROFILE_DIR / WB_DATA_DIR / WB_BASE_URL / WB_HEADLESS /
+  WB_CHROMIUM_PATH / WB_MODEL / WB_VIEWPORT
+"""
+import base64
+import json
+import os
+import re
+import sys
+import time
+import traceback
+import uuid
+from pathlib import Path
+from urllib.parse import urlsplit
+
+PROFILE_DIR = os.environ.get("WB_PROFILE_DIR") or str(Path.home() / ".workbuddy-profile")
+DATA_DIR = Path(os.environ.get("WB_DATA_DIR") or PROFILE_DIR)
+BASE_URL = os.environ.get("WB_BASE_URL") or "https://www.workbuddy.ai/app?locale=zh-CN"
+HEADLESS = os.environ.get("WB_HEADLESS", "1") != "0"
+CHROMIUM_PATH = os.environ.get("WB_CHROMIUM_PATH") or None
+MODEL = os.environ.get("WB_MODEL") or ""
+_vp = (os.environ.get("WB_VIEWPORT") or "1280x800").lower().split("x")
+VIEWPORT = {"width": int(_vp[0]), "height": int(_vp[1])}
+
+MODEL_BUTTON = re.compile(r"Auto|DeepSeek|Deepseek|GLM|Kimi|MiniMax|Hy\d|GPT|Claude|Gemini")
+STOP_BUTTON = re.compile(r"停止|Stop")
+COMPOSER_HINT = "今天帮你做些什么"
+
+
+class Fail(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class Worker:
+    def __init__(self):
+        self.pw = None
+        self.context = None
+        self.page = None
+        self.netlog = []
+        self.registry_path = DATA_DIR / "tasks.json"
+
+    # ---------------------------------------------------------- 浏览器
+    def ensure_page(self):
+        if self.page is not None and not self.page.is_closed():
+            return self.page
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError as exc:
+            raise Fail("playwright_missing",
+                       "服务器上没有 Playwright：在 TmuxWeb 的 venv 里执行 "
+                       "`pip install playwright && playwright install chromium`，"
+                       "或在插件配置里把 python 指向装了 Playwright 的解释器") from exc
+        if self.pw is None:
+            self.pw = sync_playwright().start()
+        try:
+            self.context = self.pw.chromium.launch_persistent_context(
+                PROFILE_DIR,
+                headless=HEADLESS,
+                executable_path=CHROMIUM_PATH,
+                viewport=VIEWPORT,
+                args=["--no-first-run", "--disable-dev-shm-usage"],
+            )
+        except Exception as exc:
+            raise Fail("browser_launch_failed",
+                       f"Chromium 启动失败：{exc}。若是缺浏览器二进制，执行 "
+                       "`playwright install chromium`；缺系统库则 `playwright install --with-deps chromium`") from exc
+        self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
+        self.page.on("response", self._on_response)
+        self.page.on("websocket", lambda ws: self._log("WS", ws.url, 0))
+        if self.page.url in ("", "about:blank"):
+            self.page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
+            self.page.wait_for_timeout(1500)
+        return self.page
+
+    def _log(self, method, url, status):
+        parts = urlsplit(url)
+        if "workbuddy" not in (parts.hostname or ""):
+            return
+        self.netlog.append({"method": method, "host": parts.hostname,
+                            "path": parts.path, "status": status,
+                            "at": int(time.time())})
+        del self.netlog[:-300]
+
+    def _on_response(self, response):
+        try:
+            self._log(response.request.method, response.url, response.status)
+        except Exception:
+            pass
+
+    # ---------------------------------------------------------- 页面状态
+    def logged_in(self, page):
+        try:
+            if page.get_by_placeholder(re.compile(COMPOSER_HINT)).count():
+                return True
+            return page.get_by_text("新建任务", exact=False).count() > 0 \
+                and page.get_by_text("登录", exact=False).count() == 0
+        except Exception:
+            return False
+
+    def require_login(self, page):
+        if not self.logged_in(page):
+            raise Fail("not_logged_in", "WorkBuddy 未登录（或登录已过期），请在插件页面完成登录")
+
+    def model_label(self, page):
+        try:
+            btn = page.get_by_role("button", name=MODEL_BUTTON).first
+            if btn.count():
+                return (btn.inner_text(timeout=1000) or "").strip()
+        except Exception:
+            pass
+        return ""
+
+    def ensure_model(self, page):
+        """配置了模型就切过去；切不过去宁可报错，也不拿错模型烧积分。"""
+        if not MODEL:
+            return self.model_label(page)
+        current = self.model_label(page)
+        if MODEL in current:
+            return current
+        btn = page.get_by_role("button", name=MODEL_BUTTON).first
+        btn.click(timeout=5000)
+        page.wait_for_timeout(600)
+        item = page.get_by_text(MODEL, exact=False).first
+        item.click(timeout=5000)
+        page.wait_for_timeout(600)
+        current = self.model_label(page)
+        if MODEL not in current:
+            raise Fail("model_switch_failed",
+                       f"模型切换失败：想要 {MODEL}，当前按钮显示 {current!r}，未发送")
+        return current
+
+    # ---------------------------------------------------------- 任务注册表
+    def registry(self):
+        try:
+            return json.loads(self.registry_path.read_text())
+        except (OSError, ValueError):
+            return []
+
+    def save_registry(self, tasks):
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = self.registry_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(tasks, ensure_ascii=False))
+        tmp.replace(self.registry_path)
+
+    def register(self, url, title):
+        tasks = self.registry()
+        task_id = self._id_from_url(url) or uuid.uuid4().hex[:16]
+        now = int(time.time())
+        for task in tasks:
+            if task["id"] == task_id or (url and task.get("url") == url):
+                task.update({"url": url or task.get("url"), "updated_at": now})
+                if title:
+                    task["title"] = title
+                self.save_registry(tasks)
+                return task
+        task = {"id": task_id, "url": url, "title": title or task_id,
+                "created_at": now, "updated_at": now}
+        tasks.append(task)
+        self.save_registry(tasks)
+        return task
+
+    @staticmethod
+    def _id_from_url(url):
+        parts = [p for p in urlsplit(url or "").path.split("/") if p]
+        if "conversation" in parts:
+            i = parts.index("conversation")
+            if i + 1 < len(parts):
+                return parts[i + 1]
+        for part in reversed(parts):
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{7,127}", part) \
+                    and part not in ("app", "experts", "connectors", "space", "home"):
+                return part
+        return None
+
+    def find_task(self, task_id):
+        for task in self.registry():
+            if task["id"] == task_id:
+                return task
+        raise Fail("unknown_task", f"未知任务 {task_id}（只认经 TmuxWeb 创建/打开过的任务）")
+
+    # ---------------------------------------------------------- 操作
+    def attach(self, page, files):
+        if not files:
+            return
+        for path in files:
+            if not Path(path).is_file():
+                raise Fail("attach_failed", f"附件不存在：{path}")
+        # 先试现成的 file input（菜单打开后通常就有），不行再走菜单 + 文件选择器。
+        inputs = page.locator("input[type=file]")
+        if inputs.count():
+            inputs.first.set_input_files(files)
+        else:
+            # 实测菜单第一次点击偶尔只关菜单不开选择器，重试几次再报错。
+            last = None
+            for _ in range(3):
+                try:
+                    page.get_by_role("button", name=re.compile("更多操作")).first.click(timeout=5000)
+                    page.wait_for_timeout(600)
+                    page.get_by_text("添加文件", exact=False).first.hover(timeout=5000)
+                    page.wait_for_timeout(600)
+                    with page.expect_file_chooser(timeout=8000) as chooser:
+                        page.get_by_text("本地文件", exact=False).first.click(timeout=5000)
+                    chooser.value.set_files(files)
+                    last = None
+                    break
+                except Exception as exc:
+                    last = exc
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(500)
+            if last is not None:
+                raise Fail("attach_failed", f"附件菜单打不开文件选择器：{last}") from last
+        # 等文件名出现在页面上，说明上传卡片建好了；等不到就报错，别把没带附件的消息发出去。
+        for path in files:
+            name = Path(path).name
+            try:
+                page.get_by_text(name, exact=False).first.wait_for(timeout=60000)
+            except Exception as exc:
+                raise Fail("attach_failed", f"附件 {name} 上传后页面上没出现，未发送") from exc
+        page.wait_for_timeout(800)
+
+    def fill_and_send(self, page, prompt, files):
+        self.attach(page, files)
+        if prompt:
+            box = page.get_by_placeholder(re.compile(COMPOSER_HINT)).first
+            if not box.count():
+                box = page.get_by_role("textbox").last
+            box.click(timeout=5000)
+            page.keyboard.insert_text(prompt)
+            page.wait_for_timeout(300)
+        send = page.get_by_role("button", name=re.compile("^发送$|发送")).last
+        send.click(timeout=5000)
+        page.wait_for_timeout(1800)
+
+    def scrape(self, page):
+        return page.evaluate(r"""() => {
+          const visible = el => {
+            const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+          };
+          const sel = '[data-message-role],[data-role],[class*="message"],[class*="Message"]';
+          const nodes = [...document.querySelectorAll(sel)].filter(visible);
+          const leaves = nodes.filter(el => !nodes.some(o => o !== el && el.contains(o)));
+          const messages = [];
+          for (const el of leaves) {
+            const text = (el.innerText || '').trim();
+            if (!text || text.length > 20000) continue;
+            if (messages.length && messages[messages.length-1].text === text) continue;
+            const role = el.getAttribute('data-message-role') || el.getAttribute('data-role') || '';
+            messages.push({role: /user|human/i.test(role) ? 'user'
+                                : /assistant|ai|bot/i.test(role) ? 'assistant' : 'unknown',
+                           text});
+          }
+          const main = document.querySelector('main') || document.body;
+          const clone = main.cloneNode(true);
+          clone.querySelectorAll('textarea,button,nav,aside,header,script,style,[role=menu],[role=listbox]').forEach(n => n.remove());
+          const raw = (clone.innerText || '').trim().slice(0, 60000);
+          const stopVisible = [...document.querySelectorAll('button')].filter(visible)
+            .some(b => /停止|Stop/.test(b.innerText || b.getAttribute('aria-label') || ''));
+          const thinking = /正在思考|生成中|思考中/.test(document.body.innerText || '');
+          return {messages: messages.slice(-100), raw_text: raw,
+                  running: stopVisible || thinking || /已处理\s*\d+s/.test(document.body.innerText || ''),
+                  page_title: document.title};
+        }""")
+
+    def open_task_page(self, task):
+        page = self.ensure_page()
+        self.require_login(page)
+        if task.get("url") and page.url != task["url"]:
+            page.goto(task["url"], wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(1200)
+        return page
+
+    # ---------------------------------------------------------- 命令
+    def cmd_status(self, args):
+        page = self.ensure_page()
+        return {"logged_in": self.logged_in(page), "url": page.url,
+                "model": self.model_label(page),
+                "viewport": {"w": VIEWPORT["width"], "h": VIEWPORT["height"]},
+                "base_url": BASE_URL}
+
+    def cmd_screen(self, args):
+        page = self.ensure_page()
+        shot = page.screenshot(type="jpeg", quality=65)
+        return {"image": base64.b64encode(shot).decode(),
+                "media_type": "image/jpeg", "url": page.url,
+                "logged_in": self.logged_in(page)}
+
+    def cmd_input(self, args):
+        page = self.ensure_page()
+        kind = args.get("kind")
+        if kind == "click":
+            page.mouse.click(float(args["x"]), float(args["y"]))
+        elif kind == "type":
+            page.keyboard.insert_text(args.get("text", ""))
+        elif kind == "key":
+            page.keyboard.press(args["key"])
+        elif kind == "goto":
+            page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
+        else:
+            raise Fail("bad_input", f"未知输入类型 {kind}")
+        page.wait_for_timeout(700)
+        return {"url": page.url, "logged_in": self.logged_in(page)}
+
+    def cmd_tasks(self, args):
+        page = self.ensure_page()
+        self.require_login(page)
+        tasks = sorted(self.registry(), key=lambda t: -t.get("updated_at", 0))
+        return {"tasks": tasks}
+
+    def cmd_create(self, args):
+        page = self.ensure_page()
+        self.require_login(page)
+        if page.url.split("?")[0].rstrip("/").endswith("/app") is False \
+                or "/app/" in urlsplit(page.url).path:
+            page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(1200)
+        else:
+            new = page.get_by_text("新建任务", exact=False).first
+            if new.count():
+                new.click(timeout=5000)
+                page.wait_for_timeout(800)
+        model = self.ensure_model(page)
+        before = page.url
+        self.fill_and_send(page, args.get("prompt", ""), args.get("files") or [])
+        # 给 SPA 一点时间把 URL 切到任务页；切不过去也登记，url 字段如实记录。
+        for _ in range(60):
+            if "/conversation/" in page.url or page.url != before:
+                break
+            page.wait_for_timeout(500)
+        title = (args.get("prompt") or "附件任务").strip().splitlines()[0][:60]
+        task = self.register(page.url, title)
+        state = self.scrape(page)
+        return {**task, "model": model, "running": state["running"],
+                "messages": state["messages"], "raw_text": state["raw_text"]}
+
+    def cmd_task(self, args):
+        task = self.find_task(args["task_id"])
+        page = self.open_task_page(task)
+        state = self.scrape(page)
+        task = self.register(page.url, task.get("title"))
+        return {**task, **state, "logged_in": True}
+
+    def cmd_send(self, args):
+        task = self.find_task(args["task_id"])
+        page = self.open_task_page(task)
+        model = self.ensure_model(page)
+        self.fill_and_send(page, args.get("prompt", ""), args.get("files") or [])
+        task = self.register(page.url, task.get("title"))
+        state = self.scrape(page)
+        return {**task, "model": model, "running": state["running"],
+                "messages": state["messages"], "raw_text": state["raw_text"]}
+
+    def cmd_stop(self, args):
+        task = self.find_task(args["task_id"])
+        page = self.open_task_page(task)
+        btn = page.get_by_role("button", name=STOP_BUTTON).first
+        if btn.count() and btn.is_visible():
+            btn.click(timeout=5000)
+            page.wait_for_timeout(800)
+            return {"stopped": True}
+        return {"stopped": False, "note": "页面上没有停止按钮（可能已结束）"}
+
+    def cmd_netlog(self, args):
+        return {"entries": self.netlog[-200:]}
+
+
+def main():
+    worker = Worker()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            frame = json.loads(line)
+        except ValueError:
+            continue
+        rid = frame.get("id")
+        try:
+            handler = getattr(worker, "cmd_" + str(frame.get("cmd")), None)
+            if handler is None:
+                raise Fail("unknown_cmd", f"未知命令 {frame.get('cmd')}")
+            result = handler(frame.get("args") or {})
+            out = {"id": rid, "ok": True, "result": result}
+        except Fail as exc:
+            out = {"id": rid, "ok": False,
+                   "error": {"code": exc.code, "message": exc.message}}
+        except Exception as exc:  # 页面结构变了之类：把真实错误带回去，别吞
+            traceback.print_exc(file=sys.stderr)
+            out = {"id": rid, "ok": False,
+                   "error": {"code": "page_error",
+                             "message": f"{type(exc).__name__}: {exc}"[:500]}}
+        sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

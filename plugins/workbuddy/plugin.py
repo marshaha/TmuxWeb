@@ -1,0 +1,360 @@
+"""WorkBuddy（在线版 workbuddy.ai）插件。
+
+服务器上跑一个持久登录的浏览器（worker.py 子进程 + Playwright），TmuxWeb 这边
+提供任务列表 / 对话 / 上传文件的页面与 API。登录态只存在插件数据目录的浏览器
+profile 里（0700），不经过 TmuxWeb 的数据库；首次登录和登录过期时，在插件页面
+里用截图 + 点击/输入转发完成（扫码或验证码都走这条路）。
+
+为什么是子进程而不是进程内：浏览器会崩、会卡、要重启，隔离在 worker 里，
+插件只通过 stdin/stdout 的 JSON 行协议跟它说话（和 dsh 插件的 bridge 同一思路，
+只是这个 worker 是常驻的，因为浏览器和登录态要活着）。
+"""
+import asyncio
+import base64
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from fastapi import HTTPException, Request
+from fastapi.responses import Response
+
+from plugin_api import Plugin
+
+DEFAULT_BASE_URL = "https://www.workbuddy.ai/app?locale=zh-CN"
+# 只允许把浏览器指向 WorkBuddy 自己的域名，避免配置被改成任意站点后
+# 截图/输入转发变成一个通用远程浏览器。
+ALLOWED_HOSTS = {"www.workbuddy.ai", "workbuddy.ai", "www.workbuddy.cn", "workbuddy.cn"}
+TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+SAFE_NAME = re.compile(r"[^\w.\- ]+", re.UNICODE)
+
+
+class WorkerError(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class Worker:
+    """常驻 worker 子进程的 JSON 行协议客户端。命令串行执行（一个浏览器）。"""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.proc = None
+        self.reader = None
+        self.lock = asyncio.Lock()
+        self.seq = 0
+        self.pending = {}
+        self.started_at = 0.0
+
+    def _command(self):
+        cfg = self.ctx.config
+        python = cfg.get("python") or sys.executable
+        return [python, str(self.ctx.directory / "worker.py")]
+
+    def _env(self):
+        cfg = self.ctx.config
+        data = self.ctx.data_dir
+        profile = data / "profile"
+        profile.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(profile, 0o700)
+            os.chmod(data, 0o700)
+        except OSError:
+            pass
+        env = dict(os.environ)
+        env.update({
+            "WB_PROFILE_DIR": str(profile),
+            "WB_DATA_DIR": str(data),
+            "WB_BASE_URL": cfg.get("base_url") or DEFAULT_BASE_URL,
+            "WB_HEADLESS": "0" if cfg.get("headed") else "1",
+            "WB_CHROMIUM_PATH": cfg.get("chromium_path") or "",
+            "WB_MODEL": cfg.get("model") or "",
+            "WB_VIEWPORT": cfg.get("viewport") or "1280x800",
+            "PYTHONUNBUFFERED": "1",
+        })
+        return env
+
+    async def _start(self):
+        if self.proc is not None and self.proc.returncode is None:
+            return
+        log_path = self.ctx.data_dir / "worker.log"
+        log = open(log_path, "ab", buffering=0)
+        try:
+            self.proc = await asyncio.create_subprocess_exec(
+                *self._command(),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=log,
+                env=self._env(),
+            )
+        finally:
+            log.close()
+        self.started_at = time.time()
+        self.reader = asyncio.create_task(self._read_loop(self.proc))
+
+    async def _read_loop(self, proc):
+        try:
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                try:
+                    frame = json.loads(line)
+                except ValueError:
+                    continue
+                fut = self.pending.pop(frame.get("id"), None)
+                if fut is not None and not fut.done():
+                    fut.set_result(frame)
+        except (asyncio.CancelledError, ConnectionResetError):
+            pass
+        finally:
+            for fut in self.pending.values():
+                if not fut.done():
+                    fut.set_exception(WorkerError("worker_died", "WorkBuddy worker 已退出，请重试"))
+            self.pending.clear()
+            if self.proc is proc:
+                self.proc = None
+
+    async def call(self, cmd, args=None, timeout=120):
+        async with self.lock:
+            await self._start()
+            self.seq += 1
+            rid = self.seq
+            fut = asyncio.get_running_loop().create_future()
+            self.pending[rid] = fut
+            payload = json.dumps({"id": rid, "cmd": cmd, "args": args or {}},
+                                 ensure_ascii=False).encode() + b"\n"
+            try:
+                self.proc.stdin.write(payload)
+                await self.proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError) as exc:
+                self.pending.pop(rid, None)
+                raise WorkerError("worker_died", "WorkBuddy worker 已退出，请重试") from exc
+            try:
+                frame = await asyncio.wait_for(fut, timeout)
+            except asyncio.TimeoutError as exc:
+                self.pending.pop(rid, None)
+                # 超时后 worker 状态未知（可能还在点页面），重启它而不是让后续命令排队等一个僵尸。
+                await self.stop()
+                raise WorkerError("timeout", f"WorkBuddy 操作超时（{timeout}s），worker 已重启") from exc
+            if not frame.get("ok"):
+                err = frame.get("error") or {}
+                raise WorkerError(err.get("code", "worker_error"),
+                                  err.get("message", "WorkBuddy worker 出错"))
+            return frame.get("result") or {}
+
+    async def stop(self):
+        proc, self.proc = self.proc, None
+        if self.reader is not None:
+            self.reader.cancel()
+            self.reader = None
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.stdin.close()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), 5)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+
+    @property
+    def running(self):
+        return self.proc is not None and self.proc.returncode is None
+
+
+def _check_base_url(ctx):
+    url = ctx.config.get("base_url") or DEFAULT_BASE_URL
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.hostname not in ALLOWED_HOSTS:
+        raise WorkerError("bad_config",
+                          f"base_url 只允许 WorkBuddy 域名（{sorted(ALLOWED_HOSTS)}），当前是 {url!r}")
+    return url
+
+
+class WorkBuddy(Plugin):
+    def setup(self, ctx):
+        self.ctx = ctx
+        self.worker = Worker(ctx)
+        self.enabled = lambda: ctx.manager.is_enabled(ctx.name)
+        ctx.on_shutdown(lambda: asyncio.ensure_future(self.worker.stop()))
+
+        def owner(request):
+            ctx.require_auth(request)
+            if not self.enabled():
+                raise HTTPException(404, "插件已关闭")
+
+        def write_guard(request):
+            owner(request)
+            origin = request.headers.get("origin")
+            if (request.headers.get("sec-fetch-site") == "cross-site"
+                    or (origin and urlsplit(origin).netloc != request.headers.get("host"))
+                    or request.headers.get("x-tmuxweb-workbuddy") != "page"):
+                raise HTTPException(403, "请从 WorkBuddy 插件页面提交")
+
+        async def run(cmd, args=None, timeout=120):
+            try:
+                _check_base_url(ctx)
+                return await self.worker.call(cmd, args, timeout=timeout)
+            except WorkerError as exc:
+                status = {"not_logged_in": 409, "bad_config": 500,
+                          "playwright_missing": 503, "timeout": 504}.get(exc.code, 502)
+                raise HTTPException(status, exc.message) from exc
+
+        @ctx.app.get("/api/workbuddy/status")
+        async def status(request: Request):
+            owner(request)
+            result = await run("status", timeout=90)
+            result["worker_running"] = self.worker.running
+            return result
+
+        @ctx.app.post("/api/workbuddy/worker/restart")
+        async def restart(request: Request):
+            write_guard(request)
+            await self.worker.stop()
+            return await run("status", timeout=90)
+
+        @ctx.app.get("/api/workbuddy/screen")
+        async def screen(request: Request):
+            owner(request)
+            result = await run("screen", timeout=60)
+            return Response(base64.b64decode(result["image"]),
+                            media_type=result.get("media_type", "image/jpeg"),
+                            headers={"Cache-Control": "no-store",
+                                     "X-WorkBuddy-Logged-In": "1" if result.get("logged_in") else "0",
+                                     "X-WorkBuddy-Url": result.get("url", "")})
+
+        @ctx.app.post("/api/workbuddy/input")
+        async def relay_input(request: Request):
+            write_guard(request)
+            body = await request.json()
+            kind = body.get("kind")
+            if kind == "click":
+                args = {"kind": kind, "x": float(body["x"]), "y": float(body["y"])}
+            elif kind == "type":
+                args = {"kind": kind, "text": str(body.get("text", ""))[:2000]}
+            elif kind == "key":
+                key = str(body.get("key", ""))
+                if key not in {"Enter", "Tab", "Escape", "Backspace", "Delete",
+                               "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"}:
+                    raise HTTPException(422, "不支持的按键")
+                args = {"kind": kind, "key": key}
+            elif kind == "goto":
+                args = {"kind": kind}
+            else:
+                raise HTTPException(422, "无效的输入类型")
+            return await run("input", args, timeout=60)
+
+        @ctx.app.get("/api/workbuddy/tasks")
+        async def tasks(request: Request):
+            owner(request)
+            return await run("tasks", timeout=90)
+
+        async def save_uploads(form):
+            """把 multipart 文件暂存到插件数据目录，返回路径列表；调用方负责清理。"""
+            files = [f for f in form.getlist("files") if getattr(f, "filename", "")]
+            max_files = int(ctx.config.get("max_files") or 10)
+            max_bytes = int(ctx.config.get("max_upload_mb") or 100) * 1024 * 1024
+            if len(files) > max_files:
+                raise HTTPException(422, f"一次最多 {max_files} 个文件")
+            if not files:
+                return [], None
+            batch = ctx.data_dir / "uploads" / uuid4().hex
+            batch.mkdir(parents=True, exist_ok=True)
+            paths = []
+            try:
+                for upload in files:
+                    name = SAFE_NAME.sub("_", Path(upload.filename).name).strip() or "file"
+                    target = batch / name
+                    size = 0
+                    with open(target, "wb") as out:
+                        while True:
+                            chunk = await upload.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            size += len(chunk)
+                            if size > max_bytes:
+                                raise HTTPException(413, f"文件 {name} 超过上限")
+                            out.write(chunk)
+                    paths.append(str(target))
+            except BaseException:
+                shutil.rmtree(batch, ignore_errors=True)
+                raise
+            return paths, batch
+
+        async def send_form(request, cmd, extra):
+            write_guard(request)
+            form = await request.form()
+            prompt = str(form.get("prompt") or "").strip()
+            paths, batch = await save_uploads(form)
+            if not prompt and not paths:
+                raise HTTPException(422, "消息和附件不能都为空")
+            try:
+                return await run(cmd, {**extra, "prompt": prompt, "files": paths}, timeout=300)
+            finally:
+                if batch is not None:
+                    shutil.rmtree(batch, ignore_errors=True)
+
+        @ctx.app.post("/api/workbuddy/tasks", status_code=201)
+        async def create_task(request: Request):
+            return await send_form(request, "create", {})
+
+        @ctx.app.get("/api/workbuddy/tasks/{task_id}")
+        async def task_detail(request: Request, task_id: str):
+            owner(request)
+            if not TASK_ID.fullmatch(task_id):
+                raise HTTPException(422, "无效的任务 id")
+            return await run("task", {"task_id": task_id}, timeout=90)
+
+        @ctx.app.post("/api/workbuddy/tasks/{task_id}/messages")
+        async def task_message(request: Request, task_id: str):
+            if not TASK_ID.fullmatch(task_id):
+                raise HTTPException(422, "无效的任务 id")
+            return await send_form(request, "send", {"task_id": task_id})
+
+        @ctx.app.post("/api/workbuddy/tasks/{task_id}/stop")
+        async def task_stop(request: Request, task_id: str):
+            write_guard(request)
+            if not TASK_ID.fullmatch(task_id):
+                raise HTTPException(422, "无效的任务 id")
+            return await run("stop", {"task_id": task_id}, timeout=60)
+
+        @ctx.app.get("/api/workbuddy/netlog")
+        async def netlog(request: Request):
+            owner(request)
+            return await run("netlog", timeout=30)
+
+        ctx.add_sidebar_button("WorkBuddy", f"{ctx.static_url}/index.html",
+                               icon="plug", title="WorkBuddy 在线任务")
+
+        async def mcp_create(args):
+            prompt = str(args.get("prompt") or "").strip()
+            if not prompt:
+                return {"error": "prompt 不能为空"}
+            return await run("create", {"prompt": prompt, "files": []}, timeout=300)
+
+        async def mcp_tasks(args):
+            return await run("tasks", timeout=90)
+
+        async def mcp_task(args):
+            task_id = str(args.get("task_id") or "")
+            if not TASK_ID.fullmatch(task_id):
+                return {"error": "无效的任务 id"}
+            return await run("task", {"task_id": task_id}, timeout=90)
+
+        ctx.add_mcp_tool("workbuddy_create_task", "在在线版 WorkBuddy 创建一个新任务并发送首条消息",
+                         {"type": "object", "properties": {"prompt": {"type": "string"}},
+                          "required": ["prompt"]}, mcp_create)
+        ctx.add_mcp_tool("workbuddy_list_tasks", "列出通过 TmuxWeb 创建/打开过的 WorkBuddy 任务",
+                         {"type": "object", "properties": {}}, mcp_tasks)
+        ctx.add_mcp_tool("workbuddy_task", "读取一个 WorkBuddy 任务的当前对话与运行状态",
+                         {"type": "object", "properties": {"task_id": {"type": "string"}},
+                          "required": ["task_id"]}, mcp_task)

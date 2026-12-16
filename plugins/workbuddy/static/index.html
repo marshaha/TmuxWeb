@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WorkBuddy · TmuxWeb</title>
+<style>
+  :root { color-scheme: light dark; --bd: #8884; --mut: #888; --acc: #2563eb; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.55 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { display: flex; gap: .6rem; align-items: center; padding: .6rem .9rem; border-bottom: 1px solid var(--bd); flex-wrap: wrap; }
+  header b { font-size: 1.05rem; }
+  .mut { color: var(--mut); font-size: .85rem; }
+  .ok { color: #16a34a; } .bad { color: #dc2626; }
+  button { font: inherit; padding: .35rem .8rem; border: 1px solid var(--bd); border-radius: .5rem; background: transparent; cursor: pointer; }
+  button.primary { background: var(--acc); color: #fff; border-color: var(--acc); }
+  button:disabled { opacity: .45; cursor: default; }
+  main { display: grid; grid-template-columns: 260px 1fr; min-height: calc(100vh - 53px); }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; } #side { border-right: 0; border-bottom: 1px solid var(--bd); } }
+  #side { border-right: 1px solid var(--bd); padding: .7rem; }
+  .task { display: block; width: 100%; text-align: left; margin: .3rem 0; }
+  .task.active { border-color: var(--acc); }
+  .task small { display: block; color: var(--mut); }
+  #pane { padding: .9rem; display: flex; flex-direction: column; gap: .7rem; min-width: 0; }
+  #log { flex: 1; overflow: auto; white-space: pre-wrap; word-break: break-word; border: 1px solid var(--bd); border-radius: .6rem; padding: .8rem; min-height: 240px; }
+  .msg { margin: 0 0 .8rem; } .msg .who { font-size: .8rem; color: var(--mut); }
+  #composer { display: flex; flex-direction: column; gap: .5rem; }
+  textarea { width: 100%; min-height: 76px; font: inherit; padding: .6rem; border: 1px solid var(--bd); border-radius: .6rem; background: transparent; color: inherit; }
+  .row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+  #login { border: 1px solid var(--bd); border-radius: .6rem; padding: .8rem; }
+  #screen { max-width: 100%; border: 1px solid var(--bd); border-radius: .4rem; cursor: crosshair; }
+  input[type=text] { font: inherit; padding: .35rem .6rem; border: 1px solid var(--bd); border-radius: .5rem; background: transparent; color: inherit; }
+  #err { color: #dc2626; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<header>
+  <b>WorkBuddy</b>
+  <span id="state" class="mut">连接中…</span>
+  <span style="flex:1"></span>
+  <button id="btn-login-view">登录 / 接管浏览器</button>
+  <button id="btn-restart">重启 worker</button>
+  <a href="/" class="mut">← TmuxWeb</a>
+</header>
+<main>
+  <section id="side">
+    <button id="btn-new" class="primary" style="width:100%">＋ 新建任务</button>
+    <div id="tasks" style="margin-top:.6rem"></div>
+    <p class="mut">列表是经 TmuxWeb 创建/打开过的任务；在 WorkBuddy 网页里直接建的任务暂时不会出现在这里。</p>
+  </section>
+  <section id="pane">
+    <div id="err"></div>
+    <div id="login" hidden>
+      <p style="margin-top:0">这是服务器上浏览器的实时画面（约 1 秒刷新）。点画面即点页面；扫码登录直接用手机扫，验证码在下面输入后点「输入」。</p>
+      <img id="screen" alt="服务器浏览器画面">
+      <div class="row" style="margin-top:.5rem">
+        <input type="text" id="typebox" placeholder="要输入到页面的文字（手机号/验证码…）" size="32">
+        <button id="btn-type">输入</button>
+        <button data-key="Enter">回车</button>
+        <button data-key="Tab">Tab</button>
+        <button data-key="Escape">Esc</button>
+        <button id="btn-goto">回到 WorkBuddy 首页</button>
+        <button id="btn-login-done" class="primary">登录好了</button>
+      </div>
+      <p class="mut" id="screen-url"></p>
+    </div>
+    <div id="log" class="mut">选一个任务，或新建任务开始。</div>
+    <form id="composer">
+      <textarea id="prompt" placeholder="给 WorkBuddy 的消息…（新建任务时这就是首条消息）"></textarea>
+      <div class="row">
+        <input type="file" id="files" multiple>
+        <span style="flex:1"></span>
+        <span id="runstate" class="mut"></span>
+        <button type="button" id="btn-stop" hidden>停止</button>
+        <button type="submit" id="btn-send" class="primary">发送</button>
+      </div>
+    </form>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let current = null;        // 当前任务 id，null = 新建
+let pollTimer = null, screenTimer = null, viewport = {w: 1280, h: 800};
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {headers: {"X-Tmuxweb-Workbuddy": "page"}, ...opts});
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || ("HTTP " + res.status));
+  return data;
+}
+function showErr(e) { $("err").textContent = e ? String(e.message || e) : ""; }
+
+async function refreshStatus() {
+  try {
+    const s = await api("/api/workbuddy/status");
+    viewport = s.viewport || viewport;
+    $("state").innerHTML = s.logged_in
+      ? `<span class="ok">● 已登录</span> ${s.model ? "· 模型 " + s.model : ""}`
+      : `<span class="bad">● 未登录</span> 点「登录 / 接管浏览器」完成登录`;
+    if (!s.logged_in) openLogin();
+    return s;
+  } catch (e) {
+    $("state").innerHTML = `<span class="bad">● ${e.message}</span>`;
+    showErr(e);
+  }
+}
+
+async function refreshTasks() {
+  try {
+    const {tasks} = await api("/api/workbuddy/tasks");
+    $("tasks").innerHTML = "";
+    for (const t of tasks) {
+      const b = document.createElement("button");
+      b.className = "task" + (t.id === current ? " active" : "");
+      b.innerHTML = "";
+      b.append(document.createTextNode(t.title || t.id));
+      const sm = document.createElement("small");
+      sm.textContent = new Date(t.updated_at * 1000).toLocaleString();
+      b.append(sm);
+      b.onclick = () => openTask(t.id);
+      $("tasks").append(b);
+    }
+    if (!tasks.length) $("tasks").innerHTML = '<p class="mut">暂无任务</p>';
+  } catch (e) { showErr(e); }
+}
+
+function renderTask(t) {
+  const log = $("log");
+  log.classList.remove("mut");
+  if (t.messages && t.messages.length) {
+    log.innerHTML = "";
+    for (const m of t.messages) {
+      const d = document.createElement("div"); d.className = "msg";
+      const who = document.createElement("div"); who.className = "who";
+      who.textContent = m.role === "user" ? "你" : m.role === "assistant" ? "WorkBuddy" : "";
+      const body = document.createElement("div"); body.textContent = m.text;
+      d.append(who, body); log.append(d);
+    }
+  } else {
+    log.textContent = t.raw_text || "（页面上还没有读到内容）";
+  }
+  log.scrollTop = log.scrollHeight;
+  $("runstate").textContent = t.running ? "运行中…" : "";
+  $("btn-stop").hidden = !t.running;
+  return t.running;
+}
+
+async function openTask(id) {
+  current = id; showErr("");
+  await refreshTasks();
+  clearInterval(pollTimer);
+  const tick = async () => {
+    try {
+      const t = await api("/api/workbuddy/tasks/" + encodeURIComponent(id));
+      if (!renderTask(t)) clearInterval(pollTimer);
+    } catch (e) { showErr(e); clearInterval(pollTimer); }
+  };
+  await tick();
+  pollTimer = setInterval(tick, 3000);
+}
+
+$("btn-new").onclick = () => {
+  current = null; clearInterval(pollTimer);
+  $("log").textContent = "新任务：写下首条消息（可带附件），点发送。";
+  $("log").classList.add("mut"); $("runstate").textContent = ""; $("btn-stop").hidden = true;
+  refreshTasks(); $("prompt").focus();
+};
+
+$("composer").onsubmit = async ev => {
+  ev.preventDefault(); showErr("");
+  const fd = new FormData();
+  fd.append("prompt", $("prompt").value);
+  for (const f of $("files").files) fd.append("files", f);
+  $("btn-send").disabled = true;
+  try {
+    const path = current ? `/api/workbuddy/tasks/${encodeURIComponent(current)}/messages`
+                         : "/api/workbuddy/tasks";
+    const t = await api(path, {method: "POST", body: fd});
+    $("prompt").value = ""; $("files").value = "";
+    await openTask(t.id);
+  } catch (e) { showErr(e); }
+  $("btn-send").disabled = false;
+};
+
+$("btn-stop").onclick = async () => {
+  if (!current) return;
+  try { await api(`/api/workbuddy/tasks/${encodeURIComponent(current)}/stop`, {method: "POST"}); }
+  catch (e) { showErr(e); }
+};
+$("btn-restart").onclick = async () => {
+  try { await api("/api/workbuddy/worker/restart", {method: "POST"}); await refreshStatus(); await refreshTasks(); }
+  catch (e) { showErr(e); }
+};
+
+/* ---- 登录 / 接管：截图轮询 + 点击/输入转发 ---- */
+function openLogin() {
+  $("login").hidden = false;
+  clearInterval(screenTimer);
+  const tick = async () => {
+    try {
+      const res = await fetch("/api/workbuddy/screen");
+      if (!res.ok) throw new Error("截图失败 HTTP " + res.status);
+      $("screen-url").textContent = res.headers.get("X-WorkBuddy-Url") || "";
+      const blob = await res.blob();
+      const old = $("screen").src;
+      $("screen").src = URL.createObjectURL(blob);
+      if (old.startsWith("blob:")) URL.revokeObjectURL(old);
+    } catch (e) { showErr(e); }
+  };
+  tick(); screenTimer = setInterval(tick, 1200);
+}
+function closeLogin() { $("login").hidden = true; clearInterval(screenTimer); }
+$("btn-login-view").onclick = () => $("login").hidden ? openLogin() : closeLogin();
+$("btn-login-done").onclick = async () => { closeLogin(); await refreshStatus(); await refreshTasks(); };
+$("screen").onclick = async ev => {
+  const r = ev.target.getBoundingClientRect();
+  const x = (ev.clientX - r.left) / r.width * viewport.w;
+  const y = (ev.clientY - r.top) / r.height * viewport.h;
+  try { await api("/api/workbuddy/input", {method: "POST",
+    headers: {"Content-Type": "application/json", "X-Tmuxweb-Workbuddy": "page"},
+    body: JSON.stringify({kind: "click", x, y})}); } catch (e) { showErr(e); }
+};
+async function sendInput(body) {
+  try { await api("/api/workbuddy/input", {method: "POST",
+    headers: {"Content-Type": "application/json", "X-Tmuxweb-Workbuddy": "page"},
+    body: JSON.stringify(body)}); } catch (e) { showErr(e); }
+}
+$("btn-type").onclick = () => { sendInput({kind: "type", text: $("typebox").value}); $("typebox").value = ""; };
+$("btn-goto").onclick = () => sendInput({kind: "goto"});
+document.querySelectorAll("[data-key]").forEach(b => b.onclick = () => sendInput({kind: "key", key: b.dataset.key}));
+
+refreshStatus().then(refreshTasks);
+</script>
+</body>
+</html>
