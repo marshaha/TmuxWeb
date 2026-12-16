@@ -76,6 +76,9 @@ class Worker:
             "WB_HEADLESS": "0" if cfg.get("headed") else "1",
             "WB_CHROMIUM_PATH": cfg.get("chromium_path") or "",
             "WB_MODEL": cfg.get("model") or "",
+            "WB_CDP_URL": cfg.get("cdp_url") or "",
+            "WB_PROXY": cfg.get("proxy") or "",
+            "WB_IGNORE_HTTPS_ERRORS": "1" if cfg.get("ignore_https_errors") else "",
             "WB_VIEWPORT": cfg.get("viewport") or "1280x800",
             "PYTHONUNBUFFERED": "1",
         })

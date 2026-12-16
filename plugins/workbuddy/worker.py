@@ -27,6 +27,12 @@ BASE_URL = os.environ.get("WB_BASE_URL") or "https://www.workbuddy.ai/app?locale
 HEADLESS = os.environ.get("WB_HEADLESS", "1") != "0"
 CHROMIUM_PATH = os.environ.get("WB_CHROMIUM_PATH") or None
 MODEL = os.environ.get("WB_MODEL") or ""
+CDP_URL = os.environ.get("WB_CDP_URL") or ""
+PROXY = os.environ.get("WB_PROXY") or ""
+IGNORE_HTTPS_ERRORS = os.environ.get("WB_IGNORE_HTTPS_ERRORS") == "1"
+# 测试用：允许额外 cookie 域名（逗号分隔）。生产不要设，默认只认 WorkBuddy。
+EXTRA_COOKIE_DOMAINS = {d.strip().lstrip(".") for d in
+                        (os.environ.get("WB_COOKIE_DOMAINS") or "").split(",") if d.strip()}
 _vp = (os.environ.get("WB_VIEWPORT") or "1280x800").lower().split("x")
 VIEWPORT = {"width": int(_vp[0]), "height": int(_vp[1])}
 
@@ -63,6 +69,22 @@ class Worker:
                        "或在插件配置里把 python 指向装了 Playwright 的解释器") from exc
         if self.pw is None:
             self.pw = sync_playwright().start()
+        if CDP_URL:
+            # 控制外部真实 Chrome（如 KasmVNC 容器里的 Chrome，用户在
+            # VNC 网页里亲自登录，worker 通过 CDP 驱动同一个浏览器）。
+            try:
+                browser = self.pw.chromium.connect_over_cdp(CDP_URL)
+            except Exception as exc:
+                raise Fail("cdp_unreachable",
+                           f"连不上 Chrome 的 CDP（{CDP_URL}）：{exc}") from exc
+            self.context = browser.contexts[0] if browser.contexts else browser.new_context()
+            self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
+            self.page.on("response", self._on_response)
+            self.page.on("websocket", lambda ws: self._log("WS", ws.url, 0))
+            if "workbuddy" not in self.page.url:
+                self.page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
+                self.page.wait_for_timeout(1500)
+            return self.page
         try:
             self.context = self.pw.chromium.launch_persistent_context(
                 PROFILE_DIR,
@@ -72,6 +94,8 @@ class Worker:
                 args=["--no-first-run", "--disable-dev-shm-usage",
                       "--disable-blink-features=AutomationControlled"],
                 locale="zh-CN", timezone_id="Asia/Shanghai",
+                proxy={"server": PROXY} if PROXY else None,
+                ignore_https_errors=IGNORE_HTTPS_ERRORS,
             )
         except Exception as exc:
             raise Fail("browser_launch_failed",
@@ -385,17 +409,20 @@ class Worker:
         clean = []
         for c in cookies:
             domain = str(c.get("domain") or "").lstrip(".")
-            if not (domain == "workbuddy.ai" or domain.endswith(".workbuddy.ai")
-                    or domain == "workbuddy.cn" or domain.endswith(".workbuddy.cn")):
+            allowed = ("workbuddy.ai", "workbuddy.cn") + tuple(EXTRA_COOKIE_DOMAINS)
+            if not any(domain == d or domain.endswith("." + d) for d in allowed):
                 continue
             item = {"name": str(c["name"]), "value": str(c["value"]),
                     "domain": "." + domain, "path": str(c.get("path") or "/"),
                     "httpOnly": bool(c.get("httpOnly")), "secure": bool(c.get("secure", True))}
-            if c.get("expires"):
-                try:
-                    item["expires"] = float(c["expires"])
-                except (TypeError, ValueError):
-                    pass
+            # Cookie-Editor 对 session cookie 给 session:true、无过期时间；
+            # 原样导入的话浏览器一关登录态就没了。给它一个 30 天期限，
+            # 这正是"服务器上保持登录"要的语义。
+            expires = c.get("expires") or c.get("expirationDate")
+            try:
+                item["expires"] = float(expires) if expires else time.time() + 30 * 86400
+            except (TypeError, ValueError):
+                item["expires"] = time.time() + 30 * 86400
             if c.get("sameSite") in ("Strict", "Lax", "None"):
                 item["sameSite"] = c["sameSite"]
             clean.append(item)
@@ -437,6 +464,14 @@ def main():
                              "message": f"{type(exc).__name__}: {exc}"[:500]}}
         sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
         sys.stdout.flush()
+    # stdin 关闭 = 插件让退出：优雅关浏览器，把 cookie/profile 落盘。
+    try:
+        if worker.context is not None and not CDP_URL:
+            worker.context.close()
+        if worker.pw is not None:
+            worker.pw.stop()
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

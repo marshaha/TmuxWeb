@@ -32,6 +32,12 @@ playwright install chromium        # 缺系统库时用 --with-deps（需要 sud
    只接受 workbuddy 域名的 cookie，存进服务器浏览器 profile（0700），
    不落数据库、不记日志。
 
+cookie 不行（被风控/绑定设备）就走真实 Chrome + KasmVNC：`docker/compose.yaml`
+起一个带 KasmVNC 网页桌面的 Chrome 容器，你在 VNC 页面里亲自登录
+（Google 登录在这里是真 Chrome、真桌面，一般能过），插件配置设
+`{"cdp_url": "http://127.0.0.1:9222"}`，worker 通过 CDP 驱动同一个
+Chrome 建任务/对话/上传。VNC 和 CDP 端口只绑本机，不要暴露公网。
+
 备选是截图接管：在同一面板里看服务器浏览器实时画面，点画面即点页面，
 邮箱验证码之类在下方输入框打。登录态过期后页面会提示未登录，
 重新导入一次 cookie 即可。
@@ -57,6 +63,8 @@ playwright install chromium        # 缺系统库时用 --with-deps（需要 sud
 - `base_url`：默认 `https://www.workbuddy.ai/app?locale=zh-CN`，
   只允许 workbuddy.ai / workbuddy.cn 域名。
 - `headed: true`：服务器有桌面时可开有头模式调试。
+- `cdp_url`：控制外部真实 Chrome（见上 KasmVNC 方案），设了就不再自带浏览器。
+- `proxy`：服务器出网要走代理时填，如 `http://127.0.0.1:7890`。
 
 ## 现在能做什么 / 不能做什么（MVP 边界）
 
