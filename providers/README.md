@@ -115,3 +115,39 @@ provider.
 读聊天记录的差异（远端要不要反转行序、模型名在哪）声明在
 `transcript_reader.ADAPTERS` 里，见 `docs/transcript-adapters.md`；
 本目录负责"怎么认这个 agent"，那边负责"怎么把它的记录读出来"，两边有断言绑定。
+
+## Hibernation assessment
+
+An authenticated request to `GET /api/panes/{pane_id}/hibernation` asks the
+server that owns the pane to inspect it. Use the existing pane reference
+encoding, for example `/api/panes/%2538/hibernation` for local tmux pane
+`%38`. The request is read-only. The local registry supplies Claude Code,
+Codex, Kimi and Hermes. OpenCode and Gemini are discovery-only.
+
+`candidate` identifies a verified session with an old, normally completed
+turn and no observed veto. `eligible` additionally requires every guard to
+be known. `reasons` distinguishes active blockers from missing observations.
+The 24-hour window includes activity, visits and the completion timestamp.
+A pending return receipt holds both ends of a delegation awake. Plain native
+TUIs can lack reliable observations of drafts, approvals and child agents.
+Such sessions can be candidates while still requiring an owner check.
+
+Automatic hibernation is enabled on the local server and for SSH-managed Kimi
+nodes (Python 3.9+). It applies to native Kimi sessions started or explicitly restarted-and-resumed by TmuxWeb, including
+standard Bot launches and the full-access flag. Set `TMUX_WEB_AUTO_HIBERNATE=0`
+to disable new supervision and the scheduler. Existing parked sessions can
+still wake. Manually started, managed-protocol, and custom-argument CLIs keep
+their original lifecycle.
+
+Once the 24-hour attention window has elapsed, the node checks at most one
+old pane per minute. It releases only its own child after a clean turn and a
+fully verified idle assessment. Kimi exports a checkable editor and agent
+roster. Missing evidence on other native TUIs keeps them awake. Opening the
+owner Chat reads the saved native session while the original command resumes
+in its original environment. The terminal can also wake the CLI. Input during
+recovery is rejected for retry until the live session and transcript match.
+
+SSH nodes run the same foreground owner using a private, versioned helper.
+The creating controller checks its own visits, pending inputs and outstanding
+delegations. The SSH node checks its native transcript, editor, agent roster,
+PID and terminal attachments again before release.

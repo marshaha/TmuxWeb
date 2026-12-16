@@ -3313,6 +3313,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
     entry.relay={id:view.id,side:view.side,at:Date.now(),call:view.call,previous:view.previous,
       following:view.following,history:view.history,more:view.more,offset:view.offset};
   }
+  // 服务端明确说"这个会话还没有消息"时，手里那份缓存就是别的会话的（窗格编号被
+  // 新窗格沿用、或者刚才配错了会话）：扔掉并清空画面，不能继续顶着显示。
+  const EMPTY_SESSION='this session has no messages yet';
+  function dropStaleTranscript(id){
+    state.transcripts.delete(id);window.TmuxPaneCache?.forgetTranscript?.(id);
+    state.transcriptSig='';state.transcriptMtime=null;state.transcriptSession='';state.hasMore=false;
+    renderTranscriptNow([]);syncEarlierBar();showTranscriptNotice(id,'');
+  }
   function recentTranscript(id){
     const entry=state.transcripts.get(id);
     const pid=state.panes.find(p=>p.id===id)?.pane_pid||'';
@@ -4023,7 +4031,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
         else {refreshSenderLedger();syncProgress();}
       }
     }catch(e){if(read !== transcriptRead || selection!==paneSelection)return;
-      nextDelay=planReadRecovery(e.message);}
+      if(e.message===EMPTY_SESSION && state.selected===id && !relayView && state.transcripts.has(id)){
+        dropStaleTranscript(id);nextDelay=5000;}
+      else nextDelay=planReadRecovery(e.message);}
     finally{
       if (transcriptRead === read) {
         transcriptRead = null;
@@ -4374,6 +4384,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       state.transcriptTimer=setTimeout(()=>refreshTranscript(id),1000);
     }catch(e){
       if(read!==transcriptRead||selection!==paneSelection||view!==relayView||state.selected!==id||state.mode!=='chat')return;
+      if(e.message===EMPTY_SESSION && (cached||state.transcripts.has(id))){dropStaleTranscript(id);cached=null;}
       if(cached){retryTranscript(id,planReadRecovery(e.message),cached);return;}
       if(isAgentPane(id)||launchingAgent(id)||retrying){
         const waiting=e.message==='this session has no messages yet' ||

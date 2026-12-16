@@ -81,6 +81,44 @@ class RemoteScriptShapeTests(unittest.TestCase):
         # 壳的 etime 不能再直接当锚点
         self.assertNotIn('ps -o etime= -p "$pane_pid"', hermes)
 
+    def test_hermes_binds_by_the_terminal_record_before_guessing(self):
+        """ctyun #58：新窗口的会话落库前，按目录/时间猜会配到别的目录的旧对话。"""
+        hermes = SCRIPT.split("# hermes: prefer the per-session jsonl", 1)[1]
+        self.assertIn('sid=$(hermes_terminal_session "$pane" "$started_at")', hermes)
+        self.assertLess(hermes.index("hermes_terminal_session"), hermes.index("sqlite_bin="))
+        # 启动时间在两条读取路径之前就算好：没有 sqlite3 的主机以前拿到的是空值
+        self.assertLess(hermes.index("started_at=$(("), hermes.index("sqlite_bin="))
+        # 跨目录的退路只认本 agent 启动后不久建的会话（两条路径都是）
+        self.assertEqual(hermes.count("+ 120"), 2)
+        self.assertNotIn('"select s.id from sessions s order by abs', hermes)
+
+    def run_terminal_session(self, crumb, started, tty="/dev/pts/7"):
+        body = SCRIPT.split("hermes_terminal_session() {", 1)[1].split("\n}\n", 1)[0]
+        with tempfile.TemporaryDirectory() as home:
+            if crumb is not None:
+                folder = Path(home, ".hermes", "terminal-sessions")
+                folder.mkdir(parents=True)
+                (folder / "tty-dev-pts-7").write_text(crumb)
+            script = ("tmux() { printf '%s\\n' " + repr(tty) + "; }\n"
+                      "hermes_terminal_session() {" + body + "\n}\n"
+                      f"hermes_terminal_session %1 {started}; echo \" rc=$?\"\n")
+            result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False,
+                                    env={"HOME": home, "PATH": os.environ["PATH"]})
+        self.assertEqual(result.stderr, "")
+        return result.stdout.strip()
+
+    def test_the_terminal_record_names_the_session_this_process_opened(self):
+        crumb = '{"session_id": "local-4673554e36f6", "cwd": "/w/taiji", "ts": 1797313963.79}'
+        self.assertEqual(self.run_terminal_session(crumb, 1797313958), "local-4673554e36f6 rc=0")
+
+    def test_a_record_left_by_an_earlier_process_is_not_this_session(self):
+        crumb = '{"session_id": "local-ece4db36fdce", "cwd": "/w/old", "ts": 1794911377.1}'
+        self.assertEqual(self.run_terminal_session(crumb, 1797313958), "rc=2")
+
+    def test_no_record_falls_back_to_the_older_matching(self):
+        self.assertEqual(self.run_terminal_session(None, 1797313958), "rc=1")
+        self.assertEqual(self.run_terminal_session('{"cwd": "/w"}', 1797313958), "rc=1")
+
     def test_hermes_agent_pid_finds_the_cli_and_skips_the_gateway(self):
         helper = SCRIPT.split("hermes_agent_pid() {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("hermes_cli.main", helper)

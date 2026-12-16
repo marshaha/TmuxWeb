@@ -344,6 +344,22 @@ hermes_agent_pid() {  # $1=pane_pid
   done
   return 1
 }
+# Hermes 自己给每个终端记一张条子（~/.hermes/terminal-sessions/tty-…），写着这个
+# 终端当前开着哪个会话。条子比「按目录、按时间猜」可靠：同一目录开几个窗口、
+# 新窗口的会话还没落库，都不会配错。条子必须是这个 agent 进程启动之后写的，
+# 更早的是同一个终端上一个进程留下的。
+# 返回 0=拿到会话；2=有条子但是旧的（agent 刚起，会话还没建好）；1=没有条子。
+hermes_terminal_session() {  # $1=pane $2=agent start (epoch seconds)
+  tty=$(${TMUX_BIN:-tmux} display-message -p -t "$1" '#{pane_tty}' 2>/dev/null)
+  [ -n "$tty" ] || return 1
+  crumb="$HOME/.hermes/terminal-sessions/tty-$(printf '%s' "${tty#/}" | tr '/' '-')"
+  [ -f "$crumb" ] || return 1
+  id=$(sed -n 's/.*"session_id": *"\([0-9A-Za-z_-]\{6,160\}\)".*/\1/p' "$crumb" 2>/dev/null | head -1)
+  ts=$(sed -n 's/.*"ts": *\([0-9]\{1,\}\).*/\1/p' "$crumb" 2>/dev/null | head -1)
+  [ -n "$id" ] && [ -n "$ts" ] || return 1
+  [ "$ts" -ge $(( ${2:-0} - 2 )) ] || return 2
+  printf '%s' "$id"
+}
 # The agent's own argv, for restart-and-resume: the pane root is often a shell,
 # so walk the tree like session_hint, but only the executable (or the script an
 # interpreter runs) names the agent — a shell whose -c string merely mentions
@@ -615,6 +631,27 @@ fi
 # hermes: prefer the per-session jsonl the CLI keeps, else query state.db
 pane_pid=$(${TMUX_BIN:-tmux} display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)
 sid=$(session_hint "$pane_pid") || sid=""
+# 锚点必须是 agent 进程自己的启动时间：pane_pid 是壳，agent 在 pane 里重启后
+# 壳的时间还是 pane 建的那天，"最近启动" 就会配到旧会话。找不到 agent 进程
+# （比如刚退出）才回落到 pane 的启动时间。
+anchor_pid=$(hermes_agent_pid "$pane_pid") || anchor_pid=""
+[ -n "$anchor_pid" ] || anchor_pid=$pane_pid
+# agent 启动的绝对时间：挑会话时用来判断「哪个会话是这个窗口的」
+pane_elapsed=$(ps -o etime= -p "$anchor_pid" 2>/dev/null | tr -d ' ' | awk -F'[-:]' '
+  { if (NF==4) s=$1*86400+$2*3600+$3*60+$4
+    else if (NF==3) s=$1*3600+$2*60+$3
+    else if (NF==2) s=$1*60+$2
+    else s=$1
+    print s }')
+[ -n "$pane_elapsed" ] || pane_elapsed=0
+started_at=$(( $(date +%s) - pane_elapsed ))
+if [ -z "$sid" ]; then
+  sid=$(hermes_terminal_session "$pane" "$started_at"); crumb_state=$?
+  # 条子还是上一个进程的：这个 agent 刚启动、会话还没建好。此时按目录或时间去猜
+  # 只会配到别人的旧对话，宁可先空着等它。
+  [ "$crumb_state" = 2 ] && error "this session has no messages yet" 23
+  [ "$crumb_state" = 0 ] || sid=""
+fi
 if [ -n "$sid" ] && [ -f "$HOME/.hermes/sessions/$sid.jsonl" ]; then
   header "$sid" hermes-jsonl "$HOME/.hermes/sessions/$sid.jsonl"
   tail -c "$payload_bytes" -- "$HOME/.hermes/sessions/$sid.jsonl" 2>/dev/null | emit
@@ -636,20 +673,6 @@ fi
 if [ -n "$sqlite_bin" ] && [ -f "$HOME/.hermes/state.db" ] \
     && "$sqlite_bin" -readonly -json :memory: 'select 1' >/dev/null 2>&1; then
   cwd_sql=$(printf '%s' "$cwd" | sed "s/'/''/g")
-  # 锚点必须是 agent 进程自己的启动时间：pane_pid 是壳，agent 在 pane 里重启后
-  # 壳的时间还是 pane 建的那天，"最近启动" 就会配到旧会话。找不到 agent 进程
-  # （比如刚退出）才回落到 pane 的启动时间。
-  anchor_pid=$(hermes_agent_pid "$pane_pid") || anchor_pid=""
-  [ -n "$anchor_pid" ] || anchor_pid=$pane_pid
-  # agent 启动的绝对时间：挑会话时用来判断「哪个会话是这个窗口的」
-  pane_elapsed=$(ps -o etime= -p "$anchor_pid" 2>/dev/null | tr -d ' ' | awk -F'[-:]' '
-    { if (NF==4) s=$1*86400+$2*3600+$3*60+$4
-      else if (NF==3) s=$1*3600+$2*60+$3
-      else if (NF==2) s=$1*60+$2
-      else s=$1
-      print s }')
-  [ -n "$pane_elapsed" ] || pane_elapsed=0
-  started_at=$(( $(date +%s) - pane_elapsed ))
   if [ -z "$sid" ]; then
     # 同一个 cwd 里常常并存好几个 hermes 会话（每个 pane 一个）。按「最近活跃」挑会让所有
     # pane 都落到同一个会话上——看着就是几个窗口显示一样的对话。改成挑起始时间离本 pane
@@ -658,12 +681,13 @@ if [ -n "$sqlite_bin" ] && [ -f "$HOME/.hermes/state.db" ] \
       "select s.id from sessions s where s.cwd='$cwd_sql' order by abs(coalesce(s.started_at,0) - $started_at) asc limit 1" 2>/dev/null)
     if [ -z "$sid" ]; then
       # 这个 cwd 没记过会话（pane 里换过目录、或者是别的 profile 起的）：退一步按
-      # 「启动时间最接近本 pane」挑，总比整个对话视图空着强
+      # 「启动时间最接近本 pane」挑。只认这个 agent 启动后两分钟内建的会话：不设
+      # 这个窗口，新窗口会话落库前的几秒会配到别的目录的旧对话（定时任务之类）。
       sid=$("$sqlite_bin" -readonly "$HOME/.hermes/state.db" \
-        "select s.id from sessions s order by abs(coalesce(s.started_at,0) - $started_at) asc limit 1" 2>/dev/null)
+        "select s.id from sessions s where coalesce(s.started_at,0) between $started_at - 5 and $started_at + 120 order by abs(coalesce(s.started_at,0) - $started_at) asc limit 1" 2>/dev/null)
     fi
   fi
-  [ -n "$sid" ] || error "no Hermes session for $cwd" 23
+  [ -n "$sid" ] || error "this session has no messages yet" 23
   model=$("$sqlite_bin" -readonly "$HOME/.hermes/state.db" \
     "select coalesce(model,'') from sessions where id='$sid'" 2>/dev/null | head -1)
   # 模型走哪个 provider（config.yaml 的 model.provider），下拉里要显示出来。
@@ -721,14 +745,17 @@ try:
         ).fetchone()
         sid = row["id"] if row else ""
     if not sid:
-        # 这个 cwd 没有会话记录时退一步：挑启动时间离本 pane 最近的，别让对话视图空着
+        # 这个 cwd 没有会话记录时退一步：只认本 agent 启动后两分钟内建的会话，
+        # 否则新窗口会话落库前会配到别的目录的旧对话
         row = con.execute(
-            "select s.id from sessions s order by abs(coalesce(s.started_at,0) - ?) asc limit 1",
-            (pane_start,),
+            "select s.id from sessions s where coalesce(s.started_at,0) between ? - 5 and ? + 120"
+            " order by abs(coalesce(s.started_at,0) - ?) asc limit 1",
+            (pane_start, pane_start, pane_start),
         ).fetchone()
         sid = row["id"] if row else ""
     if not sid:
-        sys.exit(3)
+        sys.stdout.write("TMUXWEB_ERROR%sthis session has no messages yet\n" % sep)
+        sys.exit(23)
     columns = {r[1] for r in con.execute("pragma table_info(messages)")}
     final_field = ", (finish_reason in ('stop','end_turn') and coalesce(tool_calls,'') in ('','null','[]')) as turn_final" if {"finish_reason","tool_calls"} <= columns else ""
     rows = [dict(row) for row in con.execute(

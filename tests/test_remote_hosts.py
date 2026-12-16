@@ -128,7 +128,10 @@ class HermesSessionChoiceTests(unittest.TestCase):
 
     def test_falls_back_when_the_cwd_has_no_session(self):
         # oracle 的 pane 换过目录，cwd 在库里没有会话：不能整条对话空着
-        self.assertIn("select s.id from sessions s order by", self.script)
+        # ……但只认本 agent 启动前后建的会话：不设窗口，新窗口会配到别的目录的旧对话（ctyun #58）
+        self.assertIn("select s.id from sessions s where coalesce(s.started_at,0) between "
+                      "$started_at - 5 and $started_at + 120 order by", self.script)
+        self.assertNotIn("select s.id from sessions s order by", self.script)
         self.assertIn('"$limit" "$started_at" <<\'PYTHON\'', self.script)
 
 
