@@ -97,6 +97,15 @@ class WorkBuddyPluginTests(unittest.TestCase):
         res = self.client.get("/api/workbuddy/tasks/..%2F..%2Fetc")
         self.assertIn(res.status_code, (404, 422))
 
+    def test_cookie_import_round_trip(self):
+        res = self.client.post("/api/workbuddy/login/cookies", headers=PAGE, json={
+            "cookies": [{"name": "session", "value": "x", "domain": ".workbuddy.ai"}]})
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["imported"], 1)
+        res = self.client.post("/api/workbuddy/login/cookies", headers=PAGE,
+                               json={"cookies": []})
+        self.assertEqual(res.status_code, 422)
+
     def test_plugin_page_is_served(self):
         res = self.client.get("/plugin-assets/workbuddy/index.html")
         self.assertEqual(res.status_code, 200)

@@ -69,7 +69,9 @@ class Worker:
                 headless=HEADLESS,
                 executable_path=CHROMIUM_PATH,
                 viewport=VIEWPORT,
-                args=["--no-first-run", "--disable-dev-shm-usage"],
+                args=["--no-first-run", "--disable-dev-shm-usage",
+                      "--disable-blink-features=AutomationControlled"],
+                locale="zh-CN", timezone_id="Asia/Shanghai",
             )
         except Exception as exc:
             raise Fail("browser_launch_failed",
@@ -370,6 +372,39 @@ class Worker:
             page.wait_for_timeout(800)
             return {"stopped": True}
         return {"stopped": False, "note": "页面上没有停止按钮（可能已结束）"}
+
+    def cmd_import_cookies(self, args):
+        """导入用户从自己浏览器导出的 workbuddy cookies，建立登录态。
+
+        Google 登录在自动化浏览器里常被拦（passkey 也走不了），cookie 导入
+        是绕开它的正道：用户在自己 Chrome 里已登录，导出 workbuddy.ai 的
+        cookie 粘到插件页面即可。只接受 WorkBuddy 域名的 cookie。
+        """
+        page = self.ensure_page()
+        cookies = args.get("cookies") or []
+        clean = []
+        for c in cookies:
+            domain = str(c.get("domain") or "").lstrip(".")
+            if not (domain == "workbuddy.ai" or domain.endswith(".workbuddy.ai")
+                    or domain == "workbuddy.cn" or domain.endswith(".workbuddy.cn")):
+                continue
+            item = {"name": str(c["name"]), "value": str(c["value"]),
+                    "domain": "." + domain, "path": str(c.get("path") or "/"),
+                    "httpOnly": bool(c.get("httpOnly")), "secure": bool(c.get("secure", True))}
+            if c.get("expires"):
+                try:
+                    item["expires"] = float(c["expires"])
+                except (TypeError, ValueError):
+                    pass
+            if c.get("sameSite") in ("Strict", "Lax", "None"):
+                item["sameSite"] = c["sameSite"]
+            clean.append(item)
+        if not clean:
+            raise Fail("no_cookies", "没有可用的 workbuddy cookie（检查导出的是 workbuddy.ai 域名）")
+        self.context.add_cookies(clean)
+        page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(2000)
+        return {"imported": len(clean), "logged_in": self.logged_in(page), "url": page.url}
 
     def cmd_netlog(self, args):
         return {"entries": self.netlog[-200:]}

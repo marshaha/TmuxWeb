@@ -63,6 +63,13 @@
         <button id="btn-login-done" class="primary">登录好了</button>
       </div>
       <p class="mut" id="screen-url"></p>
+      <hr style="border:0;border-top:1px solid var(--bd)">
+      <p><b>推荐：导入 cookie 登录。</b>Google 登录在服务器浏览器里常被拦（passkey 也走不了）。
+      在你自己已登录的 Chrome 里装 Cookie-Editor 扩展，打开 workbuddy.ai → Export → 把 JSON 粘到下面。
+      只接受 workbuddy 域名的 cookie，存进服务器浏览器 profile，不落数据库。</p>
+      <textarea id="cookies" placeholder='[{"name":"...","value":"...","domain":".workbuddy.ai",...}]' style="min-height:64px"></textarea>
+      <div class="row"><button id="btn-cookies" class="primary">导入 cookie 并登录</button>
+      <span id="cookie-state" class="mut"></span></div>
     </div>
     <div id="log" class="mut">选一个任务，或新建任务开始。</div>
     <form id="composer">
@@ -229,6 +236,22 @@ async function sendInput(body) {
 $("btn-type").onclick = () => { sendInput({kind: "type", text: $("typebox").value}); $("typebox").value = ""; };
 $("btn-goto").onclick = () => sendInput({kind: "goto"});
 document.querySelectorAll("[data-key]").forEach(b => b.onclick = () => sendInput({kind: "key", key: b.dataset.key}));
+
+$("btn-cookies").onclick = async () => {
+  showErr("");
+  let cookies;
+  try { cookies = JSON.parse($("cookies").value); }
+  catch (e) { showErr(new Error("cookie JSON 解析失败：" + e.message)); return; }
+  if (!Array.isArray(cookies)) cookies = cookies.cookies;
+  try {
+    const r = await api("/api/workbuddy/login/cookies", {method: "POST",
+      headers: {"Content-Type": "application/json", "X-Tmuxweb-Workbuddy": "page"},
+      body: JSON.stringify({cookies})});
+    $("cookie-state").textContent = `导入 ${r.imported} 个，登录状态：${r.logged_in ? "已登录 ✓" : "仍未登录（cookie 可能已过期或不全）"}`;
+    $("cookies").value = "";
+    await refreshStatus(); await refreshTasks();
+  } catch (e) { showErr(e); }
+};
 
 refreshStatus().then(refreshTasks);
 </script>

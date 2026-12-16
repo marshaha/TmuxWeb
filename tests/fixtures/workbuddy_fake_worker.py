@@ -37,6 +37,9 @@ def handle(cmd, args):
                 "messages": [{"role": "assistant", "text": "pineapple-42"}]}
     if cmd == "stop":
         return {"stopped": True}
+    if cmd == "import_cookies":
+        return {"imported": len(args.get("cookies") or []), "logged_in": True,
+                "url": "https://www.workbuddy.ai/app"}
     if cmd == "netlog":
         return {"entries": [{"method": "POST", "host": "www.workbuddy.ai",
                              "path": "/api/fake", "status": 200, "at": 1}]}

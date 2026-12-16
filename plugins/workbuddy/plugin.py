@@ -253,6 +253,15 @@ class WorkBuddy(Plugin):
                 raise HTTPException(422, "无效的输入类型")
             return await run("input", args, timeout=60)
 
+        @ctx.app.post("/api/workbuddy/login/cookies")
+        async def import_cookies(request: Request):
+            write_guard(request)
+            body = await request.json()
+            cookies = body.get("cookies") if isinstance(body, dict) else body
+            if not isinstance(cookies, list) or not cookies or len(cookies) > 200:
+                raise HTTPException(422, "cookies 应为非空数组（Cookie-Editor 导出的 JSON）")
+            return await run("import_cookies", {"cookies": cookies}, timeout=90)
+
         @ctx.app.get("/api/workbuddy/tasks")
         async def tasks(request: Request):
             owner(request)
