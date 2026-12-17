@@ -226,7 +226,6 @@ class Conv:
         self._warm = threading.Event()
         self._warm.set()             # 没在预热就不用等
         self._prep_lock = threading.Lock()
-        self.thinking = None         # thought_level 是否已被本客户端改过
         parts = urllib.parse.urlsplit(link)
         self._host, self._port = parts.hostname, parts.port or 443
         self._path = parts.path or "/"
@@ -404,16 +403,7 @@ class Conv:
         self._warm.clear()
         try:
             self._prepare(model_id)
-            # 思考模式关掉：一句「好」也要先想几秒（实测 disabled 2.3s vs high 3-5s）
-            if self.thinking is None:
-                try:
-                    st = self.rpc("session/set_config_option",
-                                  {"sessionId": self.cid, "configId": "thought_level",
-                                   "value": "disabled"})
-                    if st < 400 or st >= 500:
-                        self.thinking = "disabled"
-                except HttpError:
-                    pass
+            # thought_level 一律不碰：默认就是深度思考（high），由用户在页面上自己控制
         except Exception:  # noqa: BLE001
             pass
         finally:
