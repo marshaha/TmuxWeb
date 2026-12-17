@@ -21,6 +21,8 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import wb_http
+
 PROFILE_DIR = os.environ.get("WB_PROFILE_DIR") or str(Path.home() / ".workbuddy-profile")
 DATA_DIR = Path(os.environ.get("WB_DATA_DIR") or PROFILE_DIR)
 BASE_URL = os.environ.get("WB_BASE_URL") or "https://www.workbuddy.ai/app?locale=zh-CN"
@@ -63,6 +65,91 @@ class Worker:
         self.page = None
         self.netlog = []
         self.registry_path = DATA_DIR / "tasks.json"
+        self.convs = {}
+        self._models = None
+        self._models_at = 0.0
+        self.model_name = self._load_model()
+
+    # ---------------------------------------------------------- 默认模型
+    def _model_file(self):
+        return DATA_DIR / "model.txt"
+
+    def _load_model(self):
+        try:
+            saved = self._model_file().read_text().strip()
+        except OSError:
+            saved = ""
+        return saved or (MODEL.split(" · ")[0].strip() if MODEL else "Deepseek-V4.1-Flash")
+
+    def _save_model(self, name):
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            self._model_file().write_text(name)
+        except OSError:
+            pass
+
+    # ---------------------------------------------------------- 登录态 / cookie
+    def cookie_header(self):
+        """从浏览器上下文现取 workbuddy cookie（浏览器只负责登录和保鲜）。"""
+        self.ensure_page()
+        ctx = self.context
+        cookies = ctx.cookies("https://www.workbuddy.ai") if ctx is not None else []
+        if not any(c.get("name") == "session" and c.get("value") for c in cookies):
+            raise Fail("not_logged_in", "WorkBuddy 未登录（或登录已过期），请在插件页面完成登录")
+        return "; ".join(f"{c.get('name')}={c.get('value')}" for c in cookies if c.get("value"))
+
+    def conv_for(self, task):
+        """task → 常驻 Conv（没有就 session_for + session/load 把历史回放出来）。"""
+        cid = task["id"]
+        conv = self.convs.get(cid)
+        if conv is not None and conv.alive():
+            return conv
+        cookie = self.cookie_header()
+        try:
+            link, token = wb_http.session_for(cookie, cid)
+            conv = wb_http.Conv(cid, link, token)
+            conv.initialize(load=True)
+            conv.wait_loaded(20)
+        except wb_http.HttpError as exc:
+            raise self._fail(exc) from exc
+        self.convs[cid] = conv
+        return conv
+
+    @staticmethod
+    def _fail(exc):
+        if exc.status in (401, 403):
+            return Fail("not_logged_in", exc.message)
+        return Fail("http_error", exc.message)
+
+    def conv_state(self, conv, task):
+        messages, running = conv.state()
+        for row in messages:
+            row.pop("id", None)
+        raw = "\n\n".join(m["text"] for m in messages)[-60000:]
+        return {**task, "messages": messages, "raw_text": raw,
+                "running": running, "logged_in": True}
+
+    def list_models(self, cookie):
+        """模型表缓存 300s。"""
+        now = time.time()
+        if self._models and now - self._models_at < 300:
+            return self._models
+        rows = wb_http.list_models(cookie)
+        rows = [r for r in rows if r["id"] != "quick-answer"]
+        self._models = rows
+        self._models_at = now
+        return rows
+
+    def model_id(self, cookie, name=None):
+        """显示名 → modelId（默认取 WB_MODEL / 配置里的模型）。"""
+        want = (name or self.model_name or "").split(" · ")[0].strip()
+        rows = self.list_models(cookie)
+        for row in rows:
+            if row["name"] == want:
+                return row["id"]
+        if want:
+            raise Fail("model_switch_failed", f"模型列表里没有 {want}")
+        return "deepseek-v4.1-flash"
 
     # ---------------------------------------------------------- 浏览器
     def ensure_page(self):
@@ -164,9 +251,9 @@ class Worker:
         不再靠 get_by_text——那条路会匹配到侧栏/历史里同名的文本。MODEL 可以写成
         "Deepseek-V4.1-Flash" 或带倍率的显示名 "Deepseek-V4.1-Flash · 0.00x"。
         """
-        if not MODEL:
+        if not self.model_name:
             return self.model_label(page)
-        want = MODEL.split(" · ")[0].strip()
+        want = self.model_name.split(" · ")[0].strip()
         current = self.current_model(page) or self.model_label(page)
         if current == want:
             return current
@@ -356,8 +443,18 @@ class Worker:
     # ---------------------------------------------------------- 命令
     def cmd_status(self, args):
         page = self.ensure_page()
-        return {"logged_in": self.logged_in(page), "url": page.url,
-                "model": self.model_label(page),
+        logged_in = False
+        note = ""
+        try:
+            cookie = self.cookie_header()
+            self.list_models(cookie)
+            logged_in = True
+        except Fail as exc:
+            note = exc.message
+        except wb_http.HttpError as exc:
+            note = exc.message
+        return {"logged_in": logged_in, "url": page.url, "model": self.model_name,
+                "note": note,
                 "viewport": {"w": VIEWPORT["width"], "h": VIEWPORT["height"]},
                 "base_url": BASE_URL}
 
@@ -385,12 +482,29 @@ class Worker:
         return {"url": page.url, "logged_in": self.logged_in(page)}
 
     def cmd_tasks(self, args):
-        page = self.ensure_page()
-        self.require_login(page)
         tasks = sorted(self.registry(), key=lambda t: -t.get("updated_at", 0))
         return {"tasks": tasks}
 
     def cmd_create(self, args):
+        files = args.get("files") or []
+        prompt = args.get("prompt") or ""
+        if files:
+            return self.page_create(args)  # 附件还走页面（文件选择器）；纯文字走 HTTP
+        try:
+            cookie = self.cookie_header()
+            model_id = self.model_id(cookie)
+            cid, link, token = wb_http.create_conversation(cookie, prompt, model_id)
+            conv = wb_http.Conv(cid, link, token)
+            conv.initialize(load=True)
+            conv.prompt(prompt, model_id)  # 新对话没有历史，不用等回放
+            self.convs[cid] = conv
+        except wb_http.HttpError as exc:
+            raise self._fail(exc) from exc
+        title = (prompt or "附件任务").strip().splitlines()[0][:60]
+        task = self.register(f"https://www.workbuddy.ai/app/conversation/{cid}", title)
+        return {**self.conv_state(conv, task), "model": self.model_name}
+
+    def page_create(self, args):
         page = self.ensure_page()
         self.require_login(page)
         if page.url.split("?")[0].rstrip("/").endswith("/app") is False \
@@ -418,12 +532,23 @@ class Worker:
 
     def cmd_task(self, args):
         task = self.find_task(args["task_id"])
-        page = self.open_task_page(task)
-        state = self.scrape(page)
-        task = self.register(page.url, task.get("title"))
-        return {**task, **state, "logged_in": True}
+        conv = self.conv_for(task)
+        return self.conv_state(conv, task)
 
     def cmd_send(self, args):
+        task = self.find_task(args["task_id"])
+        files = args.get("files") or []
+        if files:
+            return self.page_send(args)
+        try:
+            cookie = self.cookie_header()
+            conv = self.conv_for(task)
+            conv.prompt(args.get("prompt", ""), self.model_id(cookie))
+        except wb_http.HttpError as exc:
+            raise self._fail(exc) from exc
+        return {**self.conv_state(conv, task), "model": self.model_name}
+
+    def page_send(self, args):
         task = self.find_task(args["task_id"])
         page = self.open_task_page(task)
         model = self.ensure_model(page)
@@ -435,6 +560,10 @@ class Worker:
 
     def cmd_stop(self, args):
         task = self.find_task(args["task_id"])
+        conv = self.convs.get(task["id"])
+        if conv is not None and conv.alive():
+            if conv.cancel():
+                return {"stopped": True}
         page = self.open_task_page(task)
         btn = page.get_by_role("button", name=STOP_BUTTON).first
         if btn.count() and btn.is_visible():
@@ -475,6 +604,8 @@ class Worker:
         if not clean:
             raise Fail("no_cookies", "没有可用的 workbuddy cookie（检查导出的是 workbuddy.ai 域名）")
         self.context.add_cookies(clean)
+        self._models = None
+        self.convs.clear()
         page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(2000)
         return {"imported": len(clean), "logged_in": self.logged_in(page), "url": page.url}
@@ -498,58 +629,27 @@ class Worker:
         return txt.splitlines()[0].strip() if txt else ""
 
     def cmd_models(self, args):
-        page = self.ensure_page()
-        self.require_login(page)
-        current = self.current_model(page)
-        btn = self.model_trigger(page)
-        names = []
-        if btn.count():
-            btn.click(timeout=5000)
-            page.wait_for_timeout(700)
-            names = page.evaluate(
-                """() => [...document.querySelectorAll('.cr-model-selector__item')].map(el => {
-                     const name = el.querySelector('.cr-model-selector__item-name');
-                     const credits = el.querySelector('.cr-model-selector__item-credits');
-                     const badge = el.querySelector('.cr-model-selector__item-badge');
-                     return {name: ((name ? name.innerText : el.innerText) || '').trim().split('\\n')[0].trim(),
-                             credits: ((credits && credits.innerText) || '').trim(),
-                             badge: ((badge && badge.innerText) || '').trim()};
-                   }).filter(x => x.name)""")
-            page.keyboard.press("Escape")
-            page.wait_for_timeout(300)
-        return {"current": current, "models": names}
+        try:
+            rows = self.list_models(self.cookie_header())
+        except wb_http.HttpError as exc:
+            raise self._fail(exc) from exc
+        names = [{"name": r["name"], "credits": r["credits"], "badge": r["badge"]}
+                 for r in rows]
+        return {"current": self.model_name, "models": names}
 
     def cmd_model(self, args):
-        page = self.ensure_page()
-        self.require_login(page)
         want = str(args.get("model") or "").split(" · ")[0].strip()
         if not want:
-            return {"current": self.current_model(page)}
-        before = self.current_model(page)
-        btn = self.model_trigger(page)
-        if not btn.count():
-            raise Fail("model_switch_failed", "页面上没有模型选择按钮")
-        btn.click(timeout=5000)
-        page.wait_for_timeout(700)
-        clicked = page.evaluate(
-            """(want) => {
-                 const items = [...document.querySelectorAll('.cr-model-selector__item')];
-                 const hit = items.find(el => {
-                   const name = el.querySelector('.cr-model-selector__item-name');
-                   return ((name ? name.innerText : el.innerText) || '').trim().split('\\n')[0].trim() === want;
-                 });
-                 if (!hit) return false;
-                 hit.click();
-                 return true;
-               }""", want)
-        page.wait_for_timeout(900)
-        if not clicked:
-            page.keyboard.press("Escape")
+            return {"current": self.model_name}
+        try:
+            rows = self.list_models(self.cookie_header())
+        except wb_http.HttpError as exc:
+            raise self._fail(exc) from exc
+        if not any(r["name"] == want for r in rows):
             raise Fail("model_switch_failed", f"模型列表里没有 {want}")
-        now = self.current_model(page)
-        if now != want:
-            raise Fail("model_switch_failed", f"模型切换失败：想要 {want}，当前显示 {now!r}")
-        return {"current": now, "previous": before, "model": want}
+        before, self.model_name = self.model_name, want
+        self._save_model(want)
+        return {"current": want, "previous": before, "model": want}
 
     def cmd_netlog(self, args):
         return {"entries": self.netlog[-200:]}

@@ -1,7 +1,14 @@
 # WorkBuddy 的 HTTP/ACP 接口（从 Kasm Chrome 抓包整理）
 
-浏览器里看到的“网页对话”，底层是 3 段纯 HTTP，不依赖任何页面 DOM。跑通的原型见
-`wb_headless.py`（只用 urllib；cookie 用 Playwright 从 Kasm Chrome 现取，一次）。
+浏览器里看到的“网页对话”，底层是 3 段纯 HTTP，不依赖任何页面 DOM。
+`wb_http.py` 是落地实现（worker 的 create/send/task/stop/models/model 全走它），
+`wb_headless.py` 是最早的单文件原型。
+
+worker 只在两件事上还开浏览器：从 Chrome 上下文取/保鲜 cookie（`cookie_header`），
+以及附件上传（文件选择器那条路）。所以 Kasm Chrome 保持登录即可，日常对话不再翻页。
+
+* `wb_http.py` — REST + ACP 客户端：新建/获取会话、SSE 事件 + 消息拼接、模型目录。
+* `HEADLESS.md`（本文件）— 端点、请求头、事件字段的记录，防接口变形。
 
 ## 1. 新建对话
 
