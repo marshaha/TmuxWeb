@@ -5900,9 +5900,25 @@ def create_app(
 
     async def hosts_payload(refresh=0, host=""):
         async def with_chats(snapshot):
-            if manager.is_enabled("dsh"):
-                return await manager.loaded["dsh"].with_chat_sessions(snapshot)
-            return snapshot
+            # 每个启用的插件（dsh 的原生对话、workbuddy 的任务…）都可以往主机列表里挂自己的 chat 行：
+            # 插件实现 with_chat_sessions(snapshot) -> snapshot'（可带 chat_hosts）
+            extra = []
+            current = {k: v for k, v in snapshot.items() if k != "chat_hosts"}
+            for name in list(manager.loaded):
+                if not manager.is_enabled(name):
+                    continue
+                hook = getattr(manager.loaded[name], "with_chat_sessions", None)
+                if hook is None:
+                    continue
+                result = await hook(current)
+                if isinstance(result, dict):
+                    extra.extend(result.get("chat_hosts") or [])
+                    current = {k: v for k, v in result.items() if k != "chat_hosts"}
+                else:
+                    current = result
+            if extra:
+                current = dict(current, chat_hosts=extra)
+            return current
 
         cached = hosts_snapshot["value"]
         if host and refresh and cached is not None:

@@ -370,3 +370,40 @@ class WorkBuddy(Plugin):
         ctx.add_mcp_tool("workbuddy_task", "读取一个 WorkBuddy 任务的当前对话与运行状态",
                          {"type": "object", "properties": {"task_id": {"type": "string"}},
                           "required": ["task_id"]}, mcp_task)
+
+
+    # ---------------------------------------------------------- 主机列表行（类 dsh 的 chat 节点）
+    def task_registry(self):
+        """任务注册表：worker 写的数据目录 tasks.json（只读；不存在就当空）。"""
+        try:
+            return json.loads((self.ctx.data_dir / "tasks.json").read_text())
+        except (OSError, ValueError):
+            return []
+
+    async def with_chat_sessions(self, snapshot):
+        """给 /api/hosts 的返回值追加一行 kind=chat 的 WorkBuddy 主机，任务当作 chat_sessions。
+
+        外观和 dsh 插件的 chat_hosts 一致：sidebar 会把它画成一个节点，下面的对话就是
+        registry 里经 TmuxWeb 建过的任务（#编号 由 home_store.ensure_numbers 统一分配）。
+        """
+        if not self.enabled():
+            return snapshot
+        tasks = await asyncio.to_thread(self.task_registry)
+        if not tasks:
+            return snapshot
+        ids = ["workbuddy:" + str(t.get("id")) for t in tasks if t.get("id")]
+        numbers = await asyncio.to_thread(self.ctx.services.home_store.ensure_numbers, ids)
+        sessions = []
+        for t in tasks:
+            tid = str(t.get("id") or "")
+            if not tid:
+                continue
+            ref = "workbuddy:" + tid
+            numbers_row = {"number": numbers[ref]} if numbers.get(ref) else {}
+            sessions.append(dict(
+                id=ref, session="workbuddy", title=t.get("title") or tid, command="workbuddy",
+                provider="workbuddy", target="WorkBuddy", path="", active=False,
+                capabilities={"terminal": False}, **numbers_row))
+        host = dict(id="workbuddy", name="WorkBuddy", kind="chat", status="online",
+                    panes=[], chat_sessions=sessions)
+        return dict(snapshot, chat_hosts=[host])
