@@ -214,8 +214,11 @@ class Conv:
         self.closed = False
         self._lock = threading.Lock()
         self._ready = threading.Event()
+        self._id_lock = threading.Lock()
         self._id = 10
         self._load_id = None
+        self._mode_set = False       # session/set_mode 已生效，不必每条消息重发（每条 RPC ~1.3s）
+        self._model_set = None       # 当前会话上已设置的 modelId
         self._last_event = 0.0
         self._event_count = 0
         threading.Thread(target=self._listen, daemon=True).start()
@@ -292,10 +295,11 @@ class Conv:
 
     # ---------------------------------------------------------------- RPC
     def rpc(self, method, params, timeout=120, load=False):
-        self._id += 1
-        ident = self._id
-        if load:
-            self._load_id = ident
+        with self._id_lock:
+            self._id += 1
+            ident = self._id
+            if load:
+                self._load_id = ident
         body = json.dumps({"jsonrpc": "2.0", "id": ident, "method": method,
                            "params": params}).encode()
         headers = {"authorization": "Bearer " + self.token, "origin": HOST,
@@ -335,16 +339,56 @@ class Conv:
         return False
 
     def set_model(self, model_id):
-        if model_id:
-            self.rpc("session/set_model", {"sessionId": self.cid, "modelId": model_id})
+        if model_id and model_id != self._model_set:
+            st = self.rpc("session/set_model", {"sessionId": self.cid, "modelId": model_id})
+            if st < 400:
+                self._model_set = model_id
+            return st < 400
+        return True
+
+    def _prepare(self, model_id):
+        """set_mode / set_model 各自 ~1.3s；已生效的跳过，两个都要发时并发。"""
+        jobs = []
+        if not self._mode_set:
+            jobs.append(("mode", "session/set_mode",
+                         {"sessionId": self.cid, "modeId": "default"}))
+        if model_id and model_id != self._model_set:
+            jobs.append(("model", "session/set_model",
+                         {"sessionId": self.cid, "modelId": model_id}))
+        if not jobs:
+            return True
+        if len(jobs) == 1:
+            key, method, params = jobs[0]
+            st = self.rpc(method, params)
+            if key == "mode" and st < 400:
+                self._mode_set = True
+            elif key == "model" and st < 400:
+                self._model_set = model_id
+            return True
+        results = {}
+
+        def run(key, method, params):
+            try:
+                results[key] = self.rpc(method, params)
+            except Exception:  # noqa: BLE001
+                results[key] = 500
+
+        threads = [threading.Thread(target=run, args=job, daemon=True) for job in jobs]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        if results.get("mode", 400) < 400:
+            self._mode_set = True
+        if results.get("model", 400) < 400:
+            self._model_set = model_id
+        return True
 
     def prompt(self, text, model_id, blocks=None):
         """发一条消息（立即返回；后续内容看 state()）。blocks = 附件块（resource_link）。"""
         with self._lock:
-            before = len(self.messages)
             self.running = True
-        self.rpc("session/set_mode", {"sessionId": self.cid, "modeId": "default"})
-        self.set_model(model_id)
+        self._prepare(model_id)
         attachment = list(blocks or [])
         content = attachment + [{"type": "text", "text": text}]
         prompt_blocks = attachment + [{"type": "text", "text": text,
@@ -359,14 +403,6 @@ class Conv:
             with self._lock:
                 self.running = False
             raise HttpError(st, f"发送消息失败（HTTP {st}）")
-        # 等这条用户消息落进来（最多 15s），返回时消息数已包含它，
-        # 上层（relay ask）拿到的基线才对得上。
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            with self._lock:
-                if len(self.messages) > before:
-                    break
-            time.sleep(0.15)
         return True
 
     def cancel(self):

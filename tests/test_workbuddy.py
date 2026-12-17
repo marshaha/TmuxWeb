@@ -106,6 +106,21 @@ class WorkBuddyPluginTests(unittest.TestCase):
                                json={"cookies": []})
         self.assertEqual(res.status_code, 422)
 
+    def test_json_message_is_acknowledged_before_the_worker_round_trip(self):
+        token = "upfast0001"
+        res = self.client.put(
+            f"/api/workbuddy/tasks/task-1/uploads/{token}?name=probe.txt&total=18&offset=0",
+            headers={**PAGE, "X-Tmuxweb-Dsh": "chat", "Content-Type": "application/octet-stream"},
+            content=b"magic pineapple-42")
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["receipt"], token)
+        res = self.client.post(
+            "/api/workbuddy/tasks/task-1/messages",
+            headers={**PAGE, "X-Tmuxweb-Dsh": "chat", "Content-Type": "application/json"},
+            json={"id": "m-1", "text": "读附件", "receipts": [token]})
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json(), {"accepted": True, "id": "m-1"})
+
     def test_plugin_page_is_served(self):
         res = self.client.get("/plugin-assets/workbuddy/index.html")
         self.assertEqual(res.status_code, 200)

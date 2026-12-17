@@ -15,9 +15,11 @@ import mimetypes
 import os
 import re
 import sys
+import threading
 import time
 import traceback
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -96,13 +98,13 @@ class Worker:
             raise Fail("not_logged_in", "WorkBuddy 未登录（或登录已过期），请在插件页面完成登录")
         return "; ".join(f"{c.get('name')}={c.get('value')}" for c in cookies if c.get("value"))
 
-    def conv_for(self, task):
+    def conv_for(self, task, cookie=None):
         """task → 常驻 Conv（没有就 session_for + session/load 把历史回放出来）。"""
         cid = task["id"]
         conv = self.convs.get(cid)
         if conv is not None and conv.alive():
             return conv
-        cookie = self.cookie_header()
+        cookie = cookie or self.cookie_header()
         try:
             link, token = wb_http.session_for(cookie, cid)
             conv = wb_http.Conv(cid, link, token)
@@ -324,8 +326,13 @@ class Worker:
         return {"tasks": tasks}
 
     def upload_blocks(self, cookie, files):
-        """把本地附件上传到 WorkBuddy 的 COS，返回 prompt 用的 resource_link 块。"""
-        blocks = []
+        """把本地附件上传到 WorkBuddy 的 COS，返回 prompt 用的 resource_link 块。
+
+        多个文件并发上传（单条链路 ~250-480 KB/s，并发实测 ~1.6x）。
+        """
+        if not files:
+            return []
+        items = []
         for path in files:
             file = Path(path)
             if not file.is_file():
@@ -334,11 +341,34 @@ class Worker:
             if len(data) > 100 * 1024 * 1024:
                 raise Fail("attach_failed", f"附件 {file.name} 超过 100MB")
             mime = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+            items.append((file.name, data, mime))
+
+        def one(item):
+            name, data, mime = item
+            return wb_http.upload_file(cookie, name, data, mime)
+
+        if len(items) == 1:
             try:
-                blocks.append(wb_http.upload_file(cookie, file.name, data, mime))
+                return [one(items[0])]
             except wb_http.HttpError as exc:
                 raise self._fail(exc) from exc
+        try:
+            with ThreadPoolExecutor(max_workers=min(4, len(items))) as pool:
+                return list(pool.map(one, items))
+        except wb_http.HttpError as exc:
+            raise self._fail(exc) from exc
+
+    def blocks_for(self, cookie, args):
+        """附件块 = 调用方预上传好的 blocks（plugin 在收件时已异步传完） + 现传的 files。"""
+        blocks = list(args.get("blocks") or [])
+        files = args.get("files") or []
+        if files:
+            blocks = blocks + self.upload_blocks(cookie, files)
         return blocks
+
+    def cmd_cookie(self, args):
+        """给 plugin 进程的预上传用：现取一份 cookie（不落盘、不回显到日志）。"""
+        return {"cookie": self.cookie_header()}
 
     def cmd_create(self, args):
         files = args.get("files") or []
@@ -346,12 +376,12 @@ class Worker:
         try:
             cookie = self.cookie_header()
             model_id = self.model_id(cookie)
-            blocks = self.upload_blocks(cookie, files)
+            blocks = self.blocks_for(cookie, args)
             title_src = prompt or (Path(files[0]).name if files else "")
             cid, link, token = wb_http.create_conversation(cookie, title_src, model_id)
             conv = wb_http.Conv(cid, link, token)
-            conv.initialize(load=True)
-            conv.prompt(prompt, model_id, blocks=blocks)  # 新对话没有历史，不用等回放
+            # 新对话没有历史：initialize / session/load 都不必等（prompt 里会发 set_mode/set_model）
+            conv.prompt(prompt, model_id, blocks=blocks)
             self.convs[cid] = conv
         except wb_http.HttpError as exc:
             raise self._fail(exc) from exc
@@ -366,11 +396,10 @@ class Worker:
 
     def cmd_send(self, args):
         task = self.find_task(args["task_id"])
-        files = args.get("files") or []
         try:
             cookie = self.cookie_header()
-            blocks = self.upload_blocks(cookie, files)
-            conv = self.conv_for(task)
+            blocks = self.blocks_for(cookie, args)
+            conv = self.conv_for(task, cookie)
             conv.prompt(args.get("prompt", ""), self.model_id(cookie), blocks=blocks)
         except wb_http.HttpError as exc:
             raise self._fail(exc) from exc

@@ -11,6 +11,7 @@ profile 里（0700），不经过 TmuxWeb 的数据库；首次登录和登录�
 """
 import asyncio
 import base64
+import mimetypes
 import json
 import os
 import re
@@ -26,6 +27,11 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from plugin_api import Plugin
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+import wb_http  # noqa: E402  同目录的 headless HTTP 客户端（上传附件到 WorkBuddy COS 用）
 
 DEFAULT_BASE_URL = "https://www.workbuddy.ai/app?locale=zh-CN"
 # 只允许把浏览器指向 WorkBuddy 自己的域名，避免配置被改成任意站点后
@@ -233,6 +239,22 @@ class WorkBuddy(Plugin):
                           "playwright_missing": 503, "timeout": 504}.get(exc.code, 502)
                 raise HTTPException(status, exc.message) from exc
 
+        async def preupload(entry):
+            """收件即上传：把刚落到本地的附件在后台传到 WorkBuddy 的 COS，存成 resource_link 块。
+
+            用户还在打字时上传就已经在跑，点发送只等 ACP 那一次 prompt RPC。
+            """
+            try:
+                cookie = (await run("cookie", timeout=90)).get("cookie") or ""
+                if not cookie:
+                    raise RuntimeError("没有可用的 cookie")
+                data = await asyncio.to_thread(entry["path"].read_bytes)
+                mime = mimetypes.guess_type(entry["name"])[0] or "application/octet-stream"
+                entry["block"] = await asyncio.to_thread(
+                    wb_http.upload_file, cookie, entry["name"], data, mime)
+            except Exception as exc:       # noqa: BLE001 —— 失败就留给 worker 同步重传
+                entry["error"] = str(exc)[:200]
+
         @ctx.app.get("/api/workbuddy/status")
         async def status(request: Request):
             owner(request)
@@ -330,6 +352,10 @@ class WorkBuddy(Plugin):
             paths, batch = await save_uploads(form)
             if not prompt and not paths:
                 raise HTTPException(422, "消息和附件不能都为空")
+            if cmd == "send" and extra.get("task_id"):
+                # 控制台的插件页也走异步：立即确认，后台把上传+prompt 做完
+                asyncio.create_task(deliver(extra["task_id"], prompt, [], paths, batch))
+                return {"accepted": True, "id": extra["task_id"]}
             try:
                 return await run(cmd, {**extra, "prompt": prompt, "files": paths}, timeout=300)
             finally:
@@ -356,19 +382,47 @@ class WorkBuddy(Plugin):
                 write_guard(request)
                 body = await request.json()
                 text = str(body.get("text") or "").strip()
-                files = []
+                entries = []
                 for receipt in (body.get("receipts") or [])[:32]:
-                    path = receipts.pop((task_id, str(receipt)), None)
-                    if path is not None and path.is_file():
-                        files.append(str(path))
-                if not text and not files:
+                    entry = receipts.pop((task_id, str(receipt)), None)
+                    if entry is not None and entry["path"].is_file():
+                        entries.append(entry)
+                if not text and not entries:
                     raise HTTPException(422, "消息和附件不能都为空")
-                await run("send", {"task_id": task_id, "prompt": text, "files": files}, timeout=300)
+                asyncio.create_task(deliver(task_id, text, entries))
                 return {"accepted": True, "id": body.get("id") or ""}
             return await send_form(request, "send", {"task_id": task_id})
 
         uploads = {}
         receipts = {}
+        send_errors = {}
+
+        async def deliver(task_id, text, entries, paths=None, batch=None):
+            """点发送之后的全部重活：等预上传的块 → worker send。异步跑，不阻塞按钮。"""
+            send_errors.pop(task_id, None)
+            sending.add(task_id)
+            try:
+                blocks, files = [], list(paths or [])
+                for entry in entries or []:
+                    future = entry.get("future")
+                    if future is not None and not future.done():
+                        with suppress(Exception):
+                            await asyncio.wait_for(asyncio.shield(future), timeout=300)
+                    block = entry.get("block")
+                    if block:
+                        blocks.append(block)
+                    else:                    # 预上传失败：退回 worker 现传
+                        files.append(str(entry["path"]))
+                await run("send", {"task_id": task_id, "prompt": text,
+                                   "files": files, "blocks": blocks}, timeout=600)
+            except HTTPException as exc:
+                send_errors[task_id] = str(exc.detail)
+            except Exception as exc:         # noqa: BLE001
+                send_errors[task_id] = f"{type(exc).__name__}: {exc}"[:200]
+            finally:
+                sending.discard(task_id)
+                if batch is not None:
+                    shutil.rmtree(batch, ignore_errors=True)
 
         @ctx.app.put("/api/workbuddy/tasks/{task_id}/uploads/{token}")
         async def task_upload(request: Request, task_id: str, token: str, name: str, total: int, offset: int):
@@ -408,7 +462,9 @@ class WorkBuddy(Plugin):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(bytes(entry["buf"]))
             uploads.pop(key, None)
-            receipts[(task_id, token)] = target
+            item = {"path": target, "name": entry["name"], "block": None, "error": ""}
+            item["future"] = asyncio.create_task(preupload(item))
+            receipts[(task_id, token)] = item
             return {"receipt": token}
 
         @ctx.app.get("/api/workbuddy/tasks/{task_id}/events")
@@ -419,6 +475,8 @@ class WorkBuddy(Plugin):
                 raise HTTPException(404, "WorkBuddy 任务不存在")
             return StreamingResponse(stream_task(task_id), media_type="text/event-stream",
                                      headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+        sending = set()
 
         async def stream_task(task_id):
             yield "retry: 5000\n\n"
@@ -442,14 +500,20 @@ class WorkBuddy(Plugin):
                     role = m.get("role") if m.get("role") in ("user", "assistant") else "assistant"
                     msgs.append({"seq": i + 1, "role": role, "time": None,
                                  "text": m.get("text") or "", "files": []})
+                error = send_errors.get(task_id)
+                if error:
+                    msgs.append({"seq": len(msgs) + 1, "role": "activity", "time": None,
+                                 "text": f"发送失败：{error}", "files": [], "failed": True})
                 sig = json.dumps(msgs, ensure_ascii=False)
                 if sig != last_sig:
                     last_sig = sig
                     yield "data: " + json.dumps({"type": "snapshot", "messages": msgs}, ensure_ascii=False) + "\n\n"
-                state = {"type": "state", "running": bool(data.get("running")), "since": None,
-                         "label": "思考中" if data.get("running") else ""}
+                pending = task_id in sending
+                running = bool(data.get("running")) or pending
+                label = "思考中" if data.get("running") else ("发送中…" if pending else "")
+                state = {"type": "state", "running": running, "since": None, "label": label}
                 yield "data: " + json.dumps(state, ensure_ascii=False) + "\n\n"
-                await asyncio.sleep(2.0)
+                await asyncio.sleep(1.0 if running else 2.0)
 
         def model_label(item):
             name = item.get("name") or ""
