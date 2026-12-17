@@ -36,9 +36,17 @@ EXTRA_COOKIE_DOMAINS = {d.strip().lstrip(".") for d in
 _vp = (os.environ.get("WB_VIEWPORT") or "1280x800").lower().split("x")
 VIEWPORT = {"width": int(_vp[0]), "height": int(_vp[1])}
 
-MODEL_BUTTON = re.compile(r"Auto|DeepSeek|Deepseek|GLM|Kimi|MiniMax|Hy\d|GPT|Claude|Gemini")
+MODEL_BUTTON = re.compile(r"Auto|DeepSeek|Deepseek|GLM|Kimi|MiniMax|Hy\d|GPT|Claude|Gemini|Fast")
 STOP_BUTTON = re.compile(r"停止|Stop")
-COMPOSER_HINT = "今天帮你做些什么"
+# 输入框占位文字：中文/英文界面都要认（账号语言是 en-US 时整站都是英文）
+COMPOSER_HINT = re.compile(r"今天帮你做些什么|Ask anything|添加上下文")
+NEW_TASK_TEXT = re.compile(r"新建任务|New task")
+# 未登录时登录/注册页上的文字（中文、英文两套）
+LOGIN_SCREEN_TEXT = re.compile(
+    r"使用 Google (注册|登录)|使用 GitHub (注册|登录)|Sign in with Google|Continue with Google"
+    r"|Sign up with Google|Log in to|注册/登录")
+# 新版会话页的消息节点：用户 .cr-user-content，助手 [data-assistant-content=true]
+MESSAGE_SELECTOR = ".cr-user-content, [data-assistant-content=true]"
 
 
 class Fail(RuntimeError):
@@ -127,10 +135,12 @@ class Worker:
     # ---------------------------------------------------------- 页面状态
     def logged_in(self, page):
         try:
-            if page.get_by_placeholder(re.compile(COMPOSER_HINT)).count():
+            if page.get_by_placeholder(COMPOSER_HINT).count() or page.locator(MESSAGE_SELECTOR).count():
                 return True
-            return page.get_by_text("新建任务", exact=False).count() > 0 \
-                and page.get_by_text("登录", exact=False).count() == 0
+            body = page.inner_text("body")
+            if LOGIN_SCREEN_TEXT.search(body):
+                return False
+            return bool(NEW_TASK_TEXT.search(body))
         except Exception:
             return False
 
@@ -231,12 +241,12 @@ class Worker:
             last = None
             for _ in range(3):
                 try:
-                    page.get_by_role("button", name=re.compile("更多操作")).first.click(timeout=5000)
+                    page.get_by_role("button", name=re.compile(r"更多操作|More actions|More", re.I)).first.click(timeout=5000)
                     page.wait_for_timeout(600)
-                    page.get_by_text("添加文件", exact=False).first.hover(timeout=5000)
+                    page.get_by_text(re.compile(r"添加文件|Add files|Upload files", re.I)).first.hover(timeout=5000)
                     page.wait_for_timeout(600)
                     with page.expect_file_chooser(timeout=8000) as chooser:
-                        page.get_by_text("本地文件", exact=False).first.click(timeout=5000)
+                        page.get_by_text(re.compile(r"本地文件|Local file|From computer|Upload from", re.I)).first.click(timeout=5000)
                     chooser.value.set_files(files)
                     last = None
                     break
@@ -258,13 +268,13 @@ class Worker:
     def fill_and_send(self, page, prompt, files):
         self.attach(page, files)
         if prompt:
-            box = page.get_by_placeholder(re.compile(COMPOSER_HINT)).first
+            box = page.get_by_placeholder(COMPOSER_HINT).first
             if not box.count():
                 box = page.get_by_role("textbox").last
             box.click(timeout=5000)
             page.keyboard.insert_text(prompt)
             page.wait_for_timeout(300)
-        send = page.get_by_role("button", name=re.compile("^发送$|发送")).last
+        send = page.get_by_role("button", name=re.compile(r"^发送$|^Send$|发送|Send", re.I)).last
         send.click(timeout=5000)
         page.wait_for_timeout(1800)
 
@@ -274,18 +284,28 @@ class Worker:
             const r = el.getBoundingClientRect(), s = getComputedStyle(el);
             return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
           };
-          const sel = '[data-message-role],[data-role],[class*="message"],[class*="Message"]';
-          const nodes = [...document.querySelectorAll(sel)].filter(visible);
-          const leaves = nodes.filter(el => !nodes.some(o => o !== el && el.contains(o)));
+          // 新版会话页（2026-12）：用户消息 .cr-user-content，助手消息 [data-assistant-content=true]，按文档顺序
           const messages = [];
-          for (const el of leaves) {
+          for (const el of [...document.querySelectorAll('.cr-user-content, [data-assistant-content=true]')].filter(visible)) {
             const text = (el.innerText || '').trim();
             if (!text || text.length > 20000) continue;
             if (messages.length && messages[messages.length-1].text === text) continue;
-            const role = el.getAttribute('data-message-role') || el.getAttribute('data-role') || '';
-            messages.push({role: /user|human/i.test(role) ? 'user'
-                                : /assistant|ai|bot/i.test(role) ? 'assistant' : 'unknown',
-                           text});
+            messages.push({role: el.matches('.cr-user-content') ? 'user' : 'assistant', text});
+          }
+          if (!messages.length) {
+            // 旧版页面 / 兜底：通用 class 猜测
+            const sel = '[data-message-role],[data-role],[class*="message"],[class*="Message"]';
+            const nodes = [...document.querySelectorAll(sel)].filter(visible);
+            const leaves = nodes.filter(el => !nodes.some(o => o !== el && el.contains(o)));
+            for (const el of leaves) {
+              const text = (el.innerText || '').trim();
+              if (!text || text.length > 20000) continue;
+              if (messages.length && messages[messages.length-1].text === text) continue;
+              const role = el.getAttribute('data-message-role') || el.getAttribute('data-role') || '';
+              messages.push({role: /user|human/i.test(role) ? 'user'
+                                  : /assistant|ai|bot/i.test(role) ? 'assistant' : 'unknown',
+                             text});
+            }
           }
           const main = document.querySelector('main') || document.body;
           const clone = main.cloneNode(true);
@@ -293,9 +313,9 @@ class Worker:
           const raw = (clone.innerText || '').trim().slice(0, 60000);
           const stopVisible = [...document.querySelectorAll('button')].filter(visible)
             .some(b => /停止|Stop/.test(b.innerText || b.getAttribute('aria-label') || ''));
-          const thinking = /正在思考|生成中|思考中/.test(document.body.innerText || '');
+          const thinking = /正在思考|生成中|思考中|Thinking|Generating/.test(document.body.innerText || '');
           return {messages: messages.slice(-100), raw_text: raw,
-                  running: stopVisible || thinking || /已处理\s*\d+s/.test(document.body.innerText || ''),
+                  running: stopVisible || thinking || /(已处理|已完成|Worked for|Completed|Processed)\s*\d+\s*s/.test(document.body.innerText || ''),
                   page_title: document.title};
         }""")
 
@@ -352,7 +372,7 @@ class Worker:
             page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(1200)
         else:
-            new = page.get_by_text("新建任务", exact=False).first
+            new = page.get_by_text(NEW_TASK_TEXT).first
             if new.count():
                 new.click(timeout=5000)
                 page.wait_for_timeout(800)
