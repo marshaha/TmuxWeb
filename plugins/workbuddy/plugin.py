@@ -17,12 +17,13 @@ import re
 import shutil
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 
 from plugin_api import Plugin
 
@@ -198,9 +199,10 @@ class WorkBuddy(Plugin):
         def write_guard(request):
             owner(request)
             origin = request.headers.get("origin")
+            from_console = request.headers.get("x-tmuxweb-dsh") == "chat"   # 控制台 Chat 视图发的写请求
             if (request.headers.get("sec-fetch-site") == "cross-site"
                     or (origin and urlsplit(origin).netloc != request.headers.get("host"))
-                    or request.headers.get("x-tmuxweb-workbuddy") != "page"):
+                    or (request.headers.get("x-tmuxweb-workbuddy") != "page" and not from_console)):
                 raise HTTPException(403, "请从 WorkBuddy 插件页面提交")
 
         async def run(cmd, args=None, timeout=120):
@@ -330,7 +332,122 @@ class WorkBuddy(Plugin):
         async def task_message(request: Request, task_id: str):
             if not TASK_ID.fullmatch(task_id):
                 raise HTTPException(422, "无效的任务 id")
+            ctype = (request.headers.get("content-type") or "").lower()
+            if ctype.startswith("application/json"):
+                write_guard(request)
+                body = await request.json()
+                text = str(body.get("text") or "").strip()
+                if not text:
+                    raise HTTPException(422, "消息不能为空")
+                await run("send", {"task_id": task_id, "prompt": text, "files": []}, timeout=300)
+                return {"accepted": True, "id": body.get("id") or ""}
             return await send_form(request, "send", {"task_id": task_id})
+
+        @ctx.app.get("/api/workbuddy/tasks/{task_id}/events")
+        async def task_events(request: Request, task_id: str):
+            """SSE：和 dsh 的 /events 同构——snapshot{seq,role,time,text,files} + state{running,since,label}。"""
+            owner(request)
+            if not TASK_ID.fullmatch(task_id):
+                raise HTTPException(404, "WorkBuddy 任务不存在")
+            return StreamingResponse(stream_task(task_id), media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+        async def stream_task(task_id):
+            yield "retry: 5000\n\n"
+            last_sig = None
+            while True:
+                if not self.enabled():
+                    yield 'data: {"type":"offline"}\n\n'
+                    return
+                try:
+                    data = await run("task", {"task_id": task_id}, timeout=90)
+                except HTTPException:
+                    yield 'data: {"type":"offline"}\n\n'
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    yield 'data: {"type":"offline"}\n\n'
+                    return
+                msgs = []
+                for i, m in enumerate(data.get("messages") or []):
+                    role = m.get("role") if m.get("role") in ("user", "assistant") else "assistant"
+                    msgs.append({"seq": i + 1, "role": role, "time": None,
+                                 "text": m.get("text") or "", "files": []})
+                sig = json.dumps(msgs, ensure_ascii=False)
+                if sig != last_sig:
+                    last_sig = sig
+                    yield "data: " + json.dumps({"type": "snapshot", "messages": msgs}, ensure_ascii=False) + "\n\n"
+                state = {"type": "state", "running": bool(data.get("running")), "since": None,
+                         "label": "思考中" if data.get("running") else ""}
+                yield "data: " + json.dumps(state, ensure_ascii=False) + "\n\n"
+                await asyncio.sleep(2.0)
+
+        @ctx.app.get("/api/workbuddy/tasks/{task_id}/models")
+        async def task_models(request: Request, task_id: str):
+            owner(request)
+            if not TASK_ID.fullmatch(task_id):
+                raise HTTPException(404, "WorkBuddy 任务不存在")
+            status = await run("status", timeout=60)
+            return {"provider": "workbuddy", "catalog_source": "provider",
+                    "current": status.get("model") or "", "current_provider": "WorkBuddy",
+                    "groups": [], "presets": []}
+
+        @ctx.app.post("/api/workbuddy/tasks/{task_id}/model")
+        async def task_model(request: Request, task_id: str):
+            owner(request)
+            raise HTTPException(501, "WorkBuddy 插件暂不支持切换模型")
+
+        @ctx.app.get("/api/workbuddy/tasks/{task_id}/commands")
+        async def task_commands(request: Request, task_id: str):
+            owner(request)
+            return {"provider": "workbuddy", "commands": [], "skills": []}
+
+        @ctx.app.patch("/api/workbuddy/tasks/{task_id}")
+        async def task_rename(request: Request, task_id: str):
+            write_guard(request)
+            if not TASK_ID.fullmatch(task_id):
+                raise HTTPException(422, "无效的任务 id")
+            body = await request.json()
+            title = str(body.get("title") or "").strip()[:120]
+            if not title:
+                raise HTTPException(422, "标题不能为空")
+
+            def save():
+                path = ctx.data_dir / "tasks.json"
+                try:
+                    rows = json.loads(path.read_text())
+                except (OSError, ValueError):
+                    rows = []
+                for row in rows:
+                    if str(row.get("id")) == task_id:
+                        row["title"] = title
+                        row["updated_at"] = int(time.time())
+                path.write_text(json.dumps(rows, ensure_ascii=False))
+                return rows
+            await asyncio.to_thread(save)
+            return {"id": task_id, "title": title}
+
+        @ctx.app.delete("/api/workbuddy/tasks/{task_id}")
+        async def task_archive(request: Request, task_id: str):
+            write_guard(request)
+            if not TASK_ID.fullmatch(task_id):
+                raise HTTPException(422, "无效的任务 id")
+            stop = request.query_params.get("stop") == "1"
+            if stop:
+                with suppress(Exception):
+                    await run("stop", {"task_id": task_id}, timeout=30)
+
+            def drop():
+                path = ctx.data_dir / "tasks.json"
+                try:
+                    rows = json.loads(path.read_text())
+                except (OSError, ValueError):
+                    rows = []
+                rows = [r for r in rows if str(r.get("id")) != task_id]
+                path.write_text(json.dumps(rows, ensure_ascii=False))
+            await asyncio.to_thread(drop)
+            return {"id": task_id, "archived": True}
 
         @ctx.app.post("/api/workbuddy/tasks/{task_id}/stop")
         async def task_stop(request: Request, task_id: str):

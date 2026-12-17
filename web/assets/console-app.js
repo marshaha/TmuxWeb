@@ -14,8 +14,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const meta=(state.panes||[]).find(item=>item.id===pane);
     return (meta&&meta.path)||'';
   }
-  function dshPane(id){return typeof id==='string' && id.startsWith('dsh:');}
-  const dshEndpoint = id => '/api/dsh/sessions/' + encodeURIComponent(id.slice(4));
+  function dshPane(id){return typeof id==='string' && (id.startsWith('dsh:')||id.startsWith('workbuddy:'));}
+  const dshEndpoint = id => id.startsWith('workbuddy:')
+    ? '/api/workbuddy/tasks/' + encodeURIComponent(id.slice(10))
+    : '/api/dsh/sessions/' + encodeURIComponent(id.slice(4));
   const dshAttempts = new Map();
   let dshStream = null, dshReady = false, directoryRetry;
   // what the open dsh chat is doing, as its own event stream reports it
@@ -114,7 +116,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     composerFiles=window.TmuxFiles.mount({
       strip:$('uploads'),button:$('attach'),picker:$('upload-input'),drop:document.querySelector('.composer'),
       pane:()=>state.selected||'',path:()=>panePathOf(state.selected||''),
-      nativeUpload:pane=>dshPane(pane)?item=>{
+      nativeUpload:pane=>pane.startsWith('dsh:')?item=>{
         item.token ||= randomDshId();
         return {headers:{'X-Tmuxweb-Dsh':'chat'},chunkUrl:(offset,total)=>
           dshEndpoint(pane)+'/uploads/'+item.token+'?'+new URLSearchParams({name:item.name,offset,total})};
