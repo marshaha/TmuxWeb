@@ -451,10 +451,21 @@ class WorkBuddy(Plugin):
                 yield "data: " + json.dumps(state, ensure_ascii=False) + "\n\n"
                 await asyncio.sleep(2.0)
 
+        def model_label(item):
+            name = item.get("name") or ""
+            credits = item.get("credits") or ""
+            badge = item.get("badge") or ""
+            suffix = " · ".join(x for x in (badge, credits) if x)
+            return f"{name} · {suffix}" if suffix else name
+
         def model_payload(found):
+            items = found.get("models") or []
+            names = [model_label(item) if isinstance(item, dict) else str(item) for item in items]
+            current = found.get("current") or ""
+            match = next((n for n in names if n.split(" · ")[0] == current), current)
             return {"provider": "workbuddy", "catalog_source": "provider",
-                    "current": found.get("current") or "", "current_provider": "WorkBuddy",
-                    "groups": [{"provider": "WorkBuddy", "models": found.get("models") or []}],
+                    "current": match, "current_provider": "WorkBuddy",
+                    "groups": [{"provider": "WorkBuddy", "models": names}],
                     "presets": []}
 
         @ctx.app.get("/api/workbuddy/tasks/{task_id}/models")

@@ -158,22 +158,39 @@ class Worker:
         return ""
 
     def ensure_model(self, page):
-        """配置了模型就切过去；切不过去宁可报错，也不拿错模型烧积分。"""
+        """配置了模型就切过去；切不过去宁可报错，也不拿错模型烧积分。
+
+        用和 cmd_model 一样的下拉逻辑（选项名字在 .cr-model-selector__item-name 里），
+        不再靠 get_by_text——那条路会匹配到侧栏/历史里同名的文本。MODEL 可以写成
+        "Deepseek-V4.1-Flash" 或带倍率的显示名 "Deepseek-V4.1-Flash · 0.00x"。
+        """
         if not MODEL:
             return self.model_label(page)
-        current = self.model_label(page)
-        if MODEL in current:
+        want = MODEL.split(" · ")[0].strip()
+        current = self.current_model(page) or self.model_label(page)
+        if current == want:
             return current
-        btn = page.get_by_role("button", name=MODEL_BUTTON).first
+        btn = self.model_trigger(page)
+        if not btn.count():
+            return current
         btn.click(timeout=5000)
-        page.wait_for_timeout(600)
-        item = page.get_by_text(MODEL, exact=False).first
-        item.click(timeout=5000)
-        page.wait_for_timeout(600)
-        current = self.model_label(page)
-        if MODEL not in current:
+        page.wait_for_timeout(700)
+        clicked = page.evaluate(
+            """(want) => {
+                 const items = [...document.querySelectorAll('.cr-model-selector__item')];
+                 const hit = items.find(el => {
+                   const name = el.querySelector('.cr-model-selector__item-name');
+                   return ((name ? name.innerText : el.innerText) || '').trim().split('\\n')[0].trim() === want;
+                 });
+                 if (!hit) return false;
+                 hit.click();
+                 return true;
+               }""", want)
+        page.wait_for_timeout(900)
+        current = self.current_model(page) or self.model_label(page)
+        if not clicked or current != want:
             raise Fail("model_switch_failed",
-                       f"模型切换失败：想要 {MODEL}，当前按钮显示 {current!r}，未发送")
+                       f"模型切换失败：想要 {want}，当前显示 {current!r}，未发送")
         return current
 
     # ---------------------------------------------------------- 任务注册表
@@ -485,8 +502,14 @@ class Worker:
             btn.click(timeout=5000)
             page.wait_for_timeout(700)
             names = page.evaluate(
-                "() => [...document.querySelectorAll('.cr-model-selector__item .cr-model-selector__item-name')]"
-                ".map(e => (e.innerText || '').trim()).filter(Boolean)")
+                """() => [...document.querySelectorAll('.cr-model-selector__item')].map(el => {
+                     const name = el.querySelector('.cr-model-selector__item-name');
+                     const credits = el.querySelector('.cr-model-selector__item-credits');
+                     const badge = el.querySelector('.cr-model-selector__item-badge');
+                     return {name: ((name ? name.innerText : el.innerText) || '').trim().split('\\n')[0].trim(),
+                             credits: ((credits && credits.innerText) || '').trim(),
+                             badge: ((badge && badge.innerText) || '').trim()};
+                   }).filter(x => x.name)""")
             page.keyboard.press("Escape")
             page.wait_for_timeout(300)
         return {"current": current, "models": names}
@@ -494,7 +517,7 @@ class Worker:
     def cmd_model(self, args):
         page = self.ensure_page()
         self.require_login(page)
-        want = str(args.get("model") or "").strip()
+        want = str(args.get("model") or "").split(" · ")[0].strip()
         if not want:
             return {"current": self.current_model(page)}
         before = self.current_model(page)

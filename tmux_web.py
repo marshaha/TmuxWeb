@@ -6133,6 +6133,14 @@ def create_app(
                 raise McpToolError(str(exc)) from exc
         if name == "list_agents":
             peers = await asyncio.to_thread(pane_states_cached, 3.0, 30.0, True)
+            # Chat 会话（dsh / workbuddy）没有终端，但一样有 #编号，也要能被 agent 发现。
+            for pname in ("dsh", "workbuddy"):
+                chat = manager.loaded.get(pname) if manager.is_enabled(pname) else None
+                if chat is not None and hasattr(chat, "peers"):
+                    try:
+                        peers = peers + await chat.peers()
+                    except HTTPException:
+                        pass
             if not arguments.get("include_non_agents", False):
                 peers = [peer for peer in peers if peer.get("provider")]
             return {"agents": [
