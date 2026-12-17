@@ -241,12 +241,16 @@ class Worker:
             last = None
             for _ in range(3):
                 try:
-                    page.get_by_role("button", name=re.compile(r"更多操作|More actions|More", re.I)).first.click(timeout=5000)
+                    more = page.locator(".conversation-input-area").get_by_role(
+                        "button", name=re.compile(r"更多操作|More actions", re.I))
+                    if not more.count():
+                        more = page.get_by_role("button", name=re.compile(r"更多操作|More actions", re.I))
+                    more.first.click(timeout=5000)
                     page.wait_for_timeout(600)
-                    page.get_by_text(re.compile(r"添加文件|Add files|Upload files", re.I)).first.hover(timeout=5000)
+                    page.get_by_text(re.compile(r"添加文件|Add Files|Add files|Upload files", re.I)).first.hover(timeout=5000)
                     page.wait_for_timeout(600)
                     with page.expect_file_chooser(timeout=8000) as chooser:
-                        page.get_by_text(re.compile(r"本地文件|Local file|From computer|Upload from", re.I)).first.click(timeout=5000)
+                        page.get_by_text(re.compile(r"本地文件|Local files|Local file|From computer|Upload from", re.I)).first.click(timeout=5000)
                     chooser.value.set_files(files)
                     last = None
                     break

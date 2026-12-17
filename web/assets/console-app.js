@@ -15,6 +15,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     return (meta&&meta.path)||'';
   }
   function dshPane(id){return typeof id==='string' && (id.startsWith('dsh:')||id.startsWith('workbuddy:'));}
+  function chatLabel(id){return typeof id==='string' && id.startsWith('workbuddy:')?'WorkBuddy':'dsh';}
   const dshEndpoint = id => id.startsWith('workbuddy:')
     ? '/api/workbuddy/tasks/' + encodeURIComponent(id.slice(10))
     : '/api/dsh/sessions/' + encodeURIComponent(id.slice(4));
@@ -36,7 +37,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(dshStream || document.hidden || state.selected!==id)return;
     $('transcript').classList.add('active');
     $('message-shell').hidden=true;
-    $('status-text').textContent='正在连接 dsh…';
+    $('status-text').textContent='正在连接 '+chatLabel(id)+'…';
     const source=new EventSource(dshEndpoint(id)+'/events');
     dshStream=source;
     const rows=new Map();
@@ -55,7 +56,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       }
       while(rows.size>TRANSCRIPT_PAGE_MAX)rows.delete(rows.keys().next().value);
       dshReady=true;
-      $('status-text').textContent=rows.size?'dsh · 实时':'dsh · 暂无消息';
+      $('status-text').textContent=rows.size?chatLabel(id)+' · 实时':chatLabel(id)+' · 暂无消息';
       syncSendButton();
       applyTranscriptUpdate(id,Array.from(rows.values()),state.stick!==false,false);
       showState();
@@ -63,7 +64,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     source.onerror=()=>{
       if(dshStream!==source)return;
       dshReady=false;
-      $('status-text').textContent='dsh 连接中断，正在重连…';
+      $('status-text').textContent=chatLabel(id)+' 连接中断，正在重连…';
       syncSendButton();
     };
   }
@@ -96,7 +97,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         if(input.value===text){input.value='';input.style.height='auto';}
         if(files.length)composerFiles.consume(files);
         if(res.command)setSendState(res.note || ('/'+res.command+(res.ok?' 已执行':' 未成功')),res.ok?'ok':'bad');
-        else setSendState('dsh 已接收','ok');
+        else setSendState(chatLabel(id)+' 已接收','ok');
       }
       dshAttempts.delete(id);
     }catch(error){
@@ -116,7 +117,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     composerFiles=window.TmuxFiles.mount({
       strip:$('uploads'),button:$('attach'),picker:$('upload-input'),drop:document.querySelector('.composer'),
       pane:()=>state.selected||'',path:()=>panePathOf(state.selected||''),
-      nativeUpload:pane=>pane.startsWith('dsh:')?item=>{
+      nativeUpload:pane=>dshPane(pane)?item=>{
         item.token ||= randomDshId();
         return {headers:{'X-Tmuxweb-Dsh':'chat'},chunkUrl:(offset,total)=>
           dshEndpoint(pane)+'/uploads/'+item.token+'?'+new URLSearchParams({name:item.name,offset,total})};
@@ -737,7 +738,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         toast('工作区已移除');
       }else if('dshArchiveChat' in data){
         const id=data.dshArchiveChat;
-        const answer=await fileDialog({title:'归档 dsh 对话',names:[name],danger:true,confirmLabel:'归档',
+        const answer=await fileDialog({title:'归档对话',names:[name],danger:true,confirmLabel:'归档',
           warning:'对话从列表隐藏，记录保留，可在 dsh 里恢复。'});
         if(!answer.ok)return;
         button.disabled=true;
@@ -3481,7 +3482,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(state.selected!==id){closeInputComplete();window.TmuxChatSearch?.close();}closeChatReply();if(state.selected!==id)collapsedTailPane=null;if(state.selected&&state.selected!==id){savePaneUi(state.selected);clearAttachments();}syncAttachments();
     setTimeout(syncAttachments,0);if(window.TmuxRecents){TmuxRecents.touch(id);TmuxRecents.markActive(id);}closeConnections();state.questionNotice=null;state.questionPane=null;state.selected=id;
     $('main').toggleAttribute('data-native-chat',dshPane(id));
-    $('attach').title=dshPane(id)?'添加附件到当前 dsh 对话':'添加附件（存到 pane 目录下的 upload_files）';
+    $('attach').title=dshPane(id)?'添加附件到当前 '+chatLabel(id)+' 对话':'添加附件（存到 pane 目录下的 upload_files）';
     applyViewMode(dshPane(id)?'chat':(relayView && relayView.pane===id ? 'chat' : mode) || openTabs.get(id) || 'chat');
     if(remember){state.wantedPane=null;state.wantedMode=null;rememberPane(id);}
     $('main').toggleAttribute('data-chat-empty',!id);trackWorkspaceTab(fromTab!=='pointer');showOutbound([],[],0);state.stateAt=0;state.transcriptSession=null;state.hibernated=false;refreshPaneStates();state.transcriptProvider='';syncNativeForm();if(window.TmuxPrompt)TmuxPrompt.refresh();state.transcriptMtime=null;state.transcriptSession=null;state.transcriptSig=null;state.transcriptMessages=[];state.transcriptLimit=TRANSCRIPT_PAGE;state.hasMore=false;state.loadingEarlier=false;state.waiting=false;state.waitingSince=null;$('transcript').classList.remove('active');syncProgress();if(state.filesPane&&state.filesPane!==id){state.filesPane=null;state.filesData=null;state.filesPath=null;$('file-list').innerHTML='';showPath('');state.filesPicked.clear();syncFileSelection();$('file-host').textContent='';$('file-host').hidden=true;setFileStatus('');}renderList();term.textContent='';$('transcript-messages').innerHTML='';state.renderedMessages=new Map();$('message-shell').hidden=!id;$('empty').style.display=id?'none':'grid';input.disabled=!id;send.disabled=!id;if($('inspect-interaction'))$('inspect-interaction').disabled=!id;input.value=id?(state.drafts.get(id)||''):'';$('status-dot').className='status-dot';$('status-text').textContent=id?'连接中…':'未连接';if(!id){paintChatTitle();paintChatLanding();$('selected-title').textContent='选择一个会话';document.title='Tmux Chat';$('selected-number').hidden=true;$('selected-sub').textContent='从左侧选择 tmux pane';syncFavButton();const ab=$('agents-button');if(ab)ab.disabled=true;if(window.TmuxAgents)TmuxAgents.close();

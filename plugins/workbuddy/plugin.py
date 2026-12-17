@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from plugin_api import Plugin
 
@@ -337,11 +337,60 @@ class WorkBuddy(Plugin):
                 write_guard(request)
                 body = await request.json()
                 text = str(body.get("text") or "").strip()
-                if not text:
-                    raise HTTPException(422, "消息不能为空")
-                await run("send", {"task_id": task_id, "prompt": text, "files": []}, timeout=300)
+                files = []
+                for receipt in (body.get("receipts") or [])[:32]:
+                    path = receipts.pop((task_id, str(receipt)), None)
+                    if path is not None and path.is_file():
+                        files.append(str(path))
+                if not text and not files:
+                    raise HTTPException(422, "消息和附件不能都为空")
+                await run("send", {"task_id": task_id, "prompt": text, "files": files}, timeout=300)
                 return {"accepted": True, "id": body.get("id") or ""}
             return await send_form(request, "send", {"task_id": task_id})
+
+        uploads = {}
+        receipts = {}
+
+        @ctx.app.put("/api/workbuddy/tasks/{task_id}/uploads/{token}")
+        async def task_upload(request: Request, task_id: str, token: str, name: str, total: int, offset: int):
+            """控制台 Chat 视图的分块附件上传（和 dsh 的 uploads 同样的 409/offset 语义）。"""
+            write_guard(request)
+            if not TASK_ID.fullmatch(task_id) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", token):
+                raise HTTPException(422, "无效的任务 id 或附件 token")
+            if not (name and len(name.encode()) <= 255 and name not in (".", "..")
+                    and all(c not in "/\\" and ord(c) >= 32 and ord(c) != 127 for c in name)):
+                raise HTTPException(422, "无效的附件名")
+            if not 0 <= offset <= total <= 256 * 1024 * 1024:
+                raise HTTPException(413, "附件大小超出范围")
+            key = (task_id, token)
+            entry = uploads.get(key)
+            if entry is None:
+                if offset:
+                    return JSONResponse({"offset": 0}, status_code=409, headers={"X-Upload-Offset": "0"})
+                if len(uploads) >= 64:
+                    raise HTTPException(429, "未完成的上传过多，请稍后重试")
+                entry = uploads[key] = {"name": name, "total": total, "buf": bytearray()}
+            if (entry["name"], entry["total"]) != (name, total):
+                raise HTTPException(422, "附件信息不一致")
+            if offset != len(entry["buf"]):
+                return JSONResponse({"offset": len(entry["buf"])}, status_code=409,
+                                    headers={"X-Upload-Offset": str(len(entry["buf"]))})
+            data = bytearray()
+            async for part in request.stream():
+                data.extend(part)
+            if len(entry["buf"]) + len(data) > total:
+                raise HTTPException(413, "上传块过大")
+            if not data and len(entry["buf"]) < total:
+                raise HTTPException(422, "缺少文件数据")
+            entry["buf"].extend(data)
+            if len(entry["buf"]) < total:
+                return {"offset": len(entry["buf"])}
+            target = ctx.data_dir / "uploads" / uuid4().hex / entry["name"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(bytes(entry["buf"]))
+            uploads.pop(key, None)
+            receipts[(task_id, token)] = target
+            return {"receipt": token}
 
         @ctx.app.get("/api/workbuddy/tasks/{task_id}/events")
         async def task_events(request: Request, task_id: str):
@@ -520,6 +569,7 @@ class WorkBuddy(Plugin):
             sessions.append(dict(
                 id=ref, session="workbuddy", title=t.get("title") or tid, command="workbuddy",
                 provider="workbuddy", target="WorkBuddy", path="", active=False,
+                workspace="任务", workspace_id="tasks",
                 capabilities={"terminal": False}, **numbers_row))
         host = dict(id="workbuddy", name="WorkBuddy", kind="chat", status="online",
                     panes=[], chat_sessions=sessions)
