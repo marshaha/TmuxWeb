@@ -432,20 +432,27 @@ class WorkBuddy(Plugin):
                 yield "data: " + json.dumps(state, ensure_ascii=False) + "\n\n"
                 await asyncio.sleep(2.0)
 
+        def model_payload(found):
+            return {"provider": "workbuddy", "catalog_source": "provider",
+                    "current": found.get("current") or "", "current_provider": "WorkBuddy",
+                    "groups": [{"provider": "WorkBuddy", "models": found.get("models") or []}],
+                    "presets": []}
+
         @ctx.app.get("/api/workbuddy/tasks/{task_id}/models")
         async def task_models(request: Request, task_id: str):
             owner(request)
             if not TASK_ID.fullmatch(task_id):
                 raise HTTPException(404, "WorkBuddy 任务不存在")
-            status = await run("status", timeout=60)
-            return {"provider": "workbuddy", "catalog_source": "provider",
-                    "current": status.get("model") or "", "current_provider": "WorkBuddy",
-                    "groups": [], "presets": []}
+            return model_payload(await run("models", timeout=90))
 
         @ctx.app.post("/api/workbuddy/tasks/{task_id}/model")
         async def task_model(request: Request, task_id: str):
-            owner(request)
-            raise HTTPException(501, "WorkBuddy 插件暂不支持切换模型")
+            write_guard(request)
+            if not TASK_ID.fullmatch(task_id):
+                raise HTTPException(404, "WorkBuddy 任务不存在")
+            body = await request.json()
+            found = await run("model", {"model": str(body.get("model") or "")}, timeout=60)
+            return {**model_payload(await run("models", timeout=90)), "current": found.get("current") or ""}
 
         @ctx.app.get("/api/workbuddy/tasks/{task_id}/commands")
         async def task_commands(request: Request, task_id: str):
@@ -572,5 +579,5 @@ class WorkBuddy(Plugin):
                 workspace="任务", workspace_id="tasks",
                 capabilities={"terminal": False}, **numbers_row))
         host = dict(id="workbuddy", name="WorkBuddy", kind="chat", status="online",
-                    panes=[], chat_sessions=sessions)
+                    chat_label="WorkBuddy", panes=[], chat_sessions=sessions)
         return dict(snapshot, chat_hosts=[host])

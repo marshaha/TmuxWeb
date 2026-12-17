@@ -85,7 +85,7 @@ window.TmuxSidebar = {
     const workspaces = host.dsh_workspaces;
     if (!chats.length && !workspaces?.length) return '';
     const {key,groups} = this.dshGroups(host.id, chats, workspaces);
-    return branch(key,'dsh',chats.length,()=>this.pageRows(key,groups,(group,room)=>
+    return branch(key,host.chat_label||'dsh',chats.length,()=>this.pageRows(key,groups,(group,room)=>
       branch(group.key,group.label,group.chats.length,()=>this.pageRows(group.key,group.chats,leaf,pages,room),
         false,group.managed&&tools?tools.group(group,host):''),
       pages,budget,'windows',group=>expanded(group.key)),true,workspaces&&tools?tools.root(host):'');

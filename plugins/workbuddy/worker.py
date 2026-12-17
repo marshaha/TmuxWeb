@@ -457,6 +457,72 @@ class Worker:
         page.wait_for_timeout(2000)
         return {"imported": len(clean), "logged_in": self.logged_in(page), "url": page.url}
 
+    # ---------------------------------------------------------- 模型选择（原网页的下拉）
+    def model_trigger(self, page):
+        btn = page.locator("button[aria-label^='Select model']").first
+        if not btn.count():
+            btn = page.locator(".cr-model-selector__trigger").first
+        return btn
+
+    def current_model(self, page):
+        btn = self.model_trigger(page)
+        if not btn.count():
+            return ""
+        label = (btn.get_attribute("aria-label") or "").strip()
+        m = re.match(r"Select model:\s*(.+)$", label)
+        if m:
+            return m.group(1).strip()
+        txt = (btn.inner_text() or "").strip()
+        return txt.splitlines()[0].strip() if txt else ""
+
+    def cmd_models(self, args):
+        page = self.ensure_page()
+        self.require_login(page)
+        current = self.current_model(page)
+        btn = self.model_trigger(page)
+        names = []
+        if btn.count():
+            btn.click(timeout=5000)
+            page.wait_for_timeout(700)
+            names = page.evaluate(
+                "() => [...document.querySelectorAll('.cr-model-selector__item .cr-model-selector__item-name')]"
+                ".map(e => (e.innerText || '').trim()).filter(Boolean)")
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(300)
+        return {"current": current, "models": names}
+
+    def cmd_model(self, args):
+        page = self.ensure_page()
+        self.require_login(page)
+        want = str(args.get("model") or "").strip()
+        if not want:
+            return {"current": self.current_model(page)}
+        before = self.current_model(page)
+        btn = self.model_trigger(page)
+        if not btn.count():
+            raise Fail("model_switch_failed", "页面上没有模型选择按钮")
+        btn.click(timeout=5000)
+        page.wait_for_timeout(700)
+        clicked = page.evaluate(
+            """(want) => {
+                 const items = [...document.querySelectorAll('.cr-model-selector__item')];
+                 const hit = items.find(el => {
+                   const name = el.querySelector('.cr-model-selector__item-name');
+                   return ((name ? name.innerText : el.innerText) || '').trim().split('\\n')[0].trim() === want;
+                 });
+                 if (!hit) return false;
+                 hit.click();
+                 return true;
+               }""", want)
+        page.wait_for_timeout(900)
+        if not clicked:
+            page.keyboard.press("Escape")
+            raise Fail("model_switch_failed", f"模型列表里没有 {want}")
+        now = self.current_model(page)
+        if now != want:
+            raise Fail("model_switch_failed", f"模型切换失败：想要 {want}，当前显示 {now!r}")
+        return {"current": now, "previous": before, "model": want}
+
     def cmd_netlog(self, args):
         return {"entries": self.netlog[-200:]}
 

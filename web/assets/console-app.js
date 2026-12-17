@@ -2577,7 +2577,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     openModelMenu(false);
     const pane=state.panes.find(item=>item.id===id);
     const name=pane?.provider||pane?.command||'';
-    $('model-pick-wrap').hidden=!/^(codex|claude|hermes|kimi|dsh)(?:$|[- ])/i.test(name);
+    $('model-pick-wrap').hidden=!/^(codex|claude|hermes|kimi|dsh|workbuddy)(?:$|[- ])/i.test(name);
     $('model-current').textContent='选择模型';
   }
   const modelReads=new Map();
