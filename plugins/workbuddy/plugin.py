@@ -396,11 +396,17 @@ class WorkBuddy(Plugin):
         uploads = {}
         receipts = {}
         send_errors = {}
+        wakers = {}
+
+        def wake(task_id):
+            for ev in list(wakers.get(task_id, ())):
+                ev.set()
 
         async def deliver(task_id, text, entries, paths=None, batch=None):
             """点发送之后的全部重活：等预上传的块 → worker send。异步跑，不阻塞按钮。"""
             send_errors.pop(task_id, None)
             sending.add(task_id)
+            wake(task_id)
             try:
                 blocks, files = [], list(paths or [])
                 for entry in entries or []:
@@ -421,6 +427,7 @@ class WorkBuddy(Plugin):
                 send_errors[task_id] = f"{type(exc).__name__}: {exc}"[:200]
             finally:
                 sending.discard(task_id)
+                wake(task_id)
                 if batch is not None:
                     shutil.rmtree(batch, ignore_errors=True)
 
@@ -481,39 +488,52 @@ class WorkBuddy(Plugin):
         async def stream_task(task_id):
             yield "retry: 5000\n\n"
             last_sig = None
-            while True:
-                if not self.enabled():
-                    yield 'data: {"type":"offline"}\n\n'
-                    return
-                try:
-                    data = await run("task", {"task_id": task_id}, timeout=90)
-                except HTTPException:
-                    yield 'data: {"type":"offline"}\n\n'
-                    return
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    yield 'data: {"type":"offline"}\n\n'
-                    return
-                msgs = []
-                for i, m in enumerate(data.get("messages") or []):
-                    role = m.get("role") if m.get("role") in ("user", "assistant") else "assistant"
-                    msgs.append({"seq": i + 1, "role": role, "time": None,
-                                 "text": m.get("text") or "", "files": []})
-                error = send_errors.get(task_id)
-                if error:
-                    msgs.append({"seq": len(msgs) + 1, "role": "activity", "time": None,
-                                 "text": f"发送失败：{error}", "files": [], "failed": True})
-                sig = json.dumps(msgs, ensure_ascii=False)
-                if sig != last_sig:
-                    last_sig = sig
-                    yield "data: " + json.dumps({"type": "snapshot", "messages": msgs}, ensure_ascii=False) + "\n\n"
-                pending = task_id in sending
-                running = bool(data.get("running")) or pending
-                label = "思考中" if data.get("running") else ("发送中…" if pending else "")
-                state = {"type": "state", "running": running, "since": None, "label": label}
-                yield "data: " + json.dumps(state, ensure_ascii=False) + "\n\n"
-                await asyncio.sleep(1.0 if running else 2.0)
+            tick = asyncio.Event()
+            wakers.setdefault(task_id, set()).add(tick)
+            try:
+                while True:
+                    if not self.enabled():
+                        yield 'data: {"type":"offline"}\n\n'
+                        return
+                    try:
+                        data = await run("task", {"task_id": task_id}, timeout=90)
+                    except HTTPException:
+                        yield 'data: {"type":"offline"}\n\n'
+                        return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        yield 'data: {"type":"offline"}\n\n'
+                        return
+                    msgs = []
+                    for i, m in enumerate(data.get("messages") or []):
+                        role = m.get("role") if m.get("role") in ("user", "assistant") else "assistant"
+                        msgs.append({"seq": i + 1, "role": role, "time": None,
+                                     "text": m.get("text") or "", "files": []})
+                    error = send_errors.get(task_id) or (data.get("send_error") or "")
+                    if error:
+                        msgs.append({"seq": len(msgs) + 1, "role": "activity", "time": None,
+                                     "text": f"发送失败：{error}", "files": [], "failed": True})
+                    sig = json.dumps(msgs, ensure_ascii=False)
+                    if sig != last_sig:
+                        last_sig = sig
+                        yield "data: " + json.dumps({"type": "snapshot", "messages": msgs}, ensure_ascii=False) + "\n\n"
+                    pending = task_id in sending
+                    running = bool(data.get("running")) or pending
+                    label = "思考中" if data.get("running") else ("发送中…" if pending else "")
+                    state = {"type": "state", "running": running, "since": None, "label": label}
+                    yield "data: " + json.dumps(state, ensure_ascii=False) + "\n\n"
+                    if running:
+                        await asyncio.sleep(0.2)
+                    else:
+                        tick.clear()
+                        try:
+                            await asyncio.wait_for(tick.wait(), timeout=2.0)
+                        except asyncio.TimeoutError:
+                            pass
+            finally:
+                with suppress(Exception):
+                    wakers.get(task_id, set()).discard(tick)
 
         def model_label(item):
             name = item.get("name") or ""

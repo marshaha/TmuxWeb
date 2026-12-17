@@ -108,12 +108,20 @@ class Worker:
         try:
             link, token = wb_http.session_for(cookie, cid)
             conv = wb_http.Conv(cid, link, token)
-            conv.initialize(load=True)
+            conv.load()                      # 直接 session/load，省掉 initialize 那趟 RPC
             conv.wait_loaded(20)
         except wb_http.HttpError as exc:
             raise self._fail(exc) from exc
         self.convs[cid] = conv
+        # 建好就开始预热 set_mode/set_model，别让第一条消息等它们
+        threading.Thread(target=self._warm, args=(conv, cookie), daemon=True).start()
         return conv
+
+    def _warm(self, conv, cookie):
+        try:
+            conv.warmup(self.model_id(cookie))
+        except Exception:                  # noqa: BLE001
+            pass
 
     @staticmethod
     def _fail(exc):
@@ -127,7 +135,8 @@ class Worker:
             row.pop("id", None)
         raw = "\n\n".join(m["text"] for m in messages)[-60000:]
         return {**task, "messages": messages, "raw_text": raw,
-                "running": running, "logged_in": True}
+                "running": running, "logged_in": True,
+                "send_error": getattr(conv, "send_error", "")}
 
     def list_models(self, cookie):
         """模型表缓存 300s。"""
@@ -380,9 +389,10 @@ class Worker:
             title_src = prompt or (Path(files[0]).name if files else "")
             cid, link, token = wb_http.create_conversation(cookie, title_src, model_id)
             conv = wb_http.Conv(cid, link, token)
-            # 新对话没有历史：initialize / session/load 都不必等（prompt 里会发 set_mode/set_model）
-            conv.prompt(prompt, model_id, blocks=blocks)
             self.convs[cid] = conv
+            threading.Thread(target=self._warm, args=(conv, cookie), daemon=True).start()
+            # 新对话没有历史：initialize / session/load 都不必等（prompt 线程会等预热完）
+            conv.prompt(prompt, model_id, blocks=blocks, wait=False)
         except wb_http.HttpError as exc:
             raise self._fail(exc) from exc
         title = (title_src or "附件任务").strip().splitlines()[0][:60]
@@ -400,7 +410,7 @@ class Worker:
             cookie = self.cookie_header()
             blocks = self.blocks_for(cookie, args)
             conv = self.conv_for(task, cookie)
-            conv.prompt(args.get("prompt", ""), self.model_id(cookie), blocks=blocks)
+            conv.prompt(args.get("prompt", ""), self.model_id(cookie), blocks=blocks, wait=False)
         except wb_http.HttpError as exc:
             raise self._fail(exc) from exc
         return {**self.conv_state(conv, task), "model": self.model_name}

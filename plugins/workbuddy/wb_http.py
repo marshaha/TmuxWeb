@@ -16,10 +16,12 @@
      isFinalStop=true 表示这一轮结束。
   4. 模型表：/console/enterprises/personal/models（含 credits / 促销 / 档位徽标）。
 """
+import http.client
 import json
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -219,6 +221,17 @@ class Conv:
         self._load_id = None
         self._mode_set = False       # session/set_mode 已生效，不必每条消息重发（每条 RPC ~1.3s）
         self._model_set = None       # 当前会话上已设置的 modelId
+        self.send_error = ""         # 最近一次发送失败的原因（state() 之外的补充信息）
+        self._optimistic = None      # 乐观插入的那条 user 消息（失败时回滚用）
+        self._warm = threading.Event()
+        self._warm.set()             # 没在预热就不用等
+        self._prep_lock = threading.Lock()
+        self.thinking = None         # thought_level 是否已被本客户端改过
+        parts = urllib.parse.urlsplit(link)
+        self._host, self._port = parts.hostname, parts.port or 443
+        self._path = parts.path or "/"
+        self._idle = []              # 复用 HTTPS 连接（每次新建要一趟 TLS ~0.85s）
+        self._idle_lock = threading.Lock()
         self._last_event = 0.0
         self._event_count = 0
         threading.Thread(target=self._listen, daemon=True).start()
@@ -294,6 +307,27 @@ class Conv:
                                                           "failed", "error")
 
     # ---------------------------------------------------------------- RPC
+    def _conn(self, timeout):
+        with self._idle_lock:
+            if self._idle:
+                conn = self._idle.pop()
+                conn.timeout = timeout
+                return conn
+        return http.client.HTTPSConnection(self._host, self._port, timeout=timeout)
+
+    def _drop(self, conn):
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _give_back(self, conn):
+        with self._idle_lock:
+            if len(self._idle) < 4:
+                self._idle.append(conn)
+                return
+        self._drop(conn)
+
     def rpc(self, method, params, timeout=120, load=False):
         with self._id_lock:
             self._id += 1
@@ -307,24 +341,37 @@ class Conv:
                    "accept": "application/json, text/event-stream",
                    "content-type": "application/json", "user-agent": UA,
                    "acp-connection-id": self.connection_id}
-        req = urllib.request.Request(self.link, data=body, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.status
-        except urllib.error.HTTPError as exc:
-            return exc.code
-        except urllib.error.URLError as exc:
-            raise HttpError(0, f"ACP 请求失败（{method}）：{exc}") from exc
+        last = None
+        for attempt in (0, 1):
+            conn = self._conn(timeout)
+            try:
+                conn.request("POST", self._path, body=body, headers=headers)
+                resp = conn.getresponse()
+                status = resp.status
+                resp.read()
+                self._give_back(conn)
+                return status
+            except Exception as exc:  # noqa: BLE001 —— 连接被掐/超时：换一条连接重试
+                self._drop(conn)
+                last = exc
+                if isinstance(exc, TimeoutError):
+                    break
+        raise HttpError(0, f"ACP 请求失败（{method}）：{last}")
 
     def initialize(self, load=True):
         st = self.rpc("initialize", INIT_PARAMS)
-        if st >= 400:
+        if not self._applied(st):
             raise HttpError(st, f"ACP initialize 失败（HTTP {st}）")
         if load:
-            st = self.rpc("session/load", {"sessionId": self.cid, "cwd": "/workspace",
-                                           "mcpServers": []}, load=True)
-            if st >= 400:
-                raise HttpError(st, f"ACP session/load 失败（HTTP {st}）")
+            return self.load()
+        return self
+
+    def load(self):
+        """session/load 回放历史。实测不用先 initialize 也能用（省一次 2-3s 的 RPC）。"""
+        st = self.rpc("session/load", {"sessionId": self.cid, "cwd": "/workspace",
+                                       "mcpServers": []}, load=True)
+        if not self._applied(st):
+            raise HttpError(st, f"ACP session/load 失败（HTTP {st}）")
         return self
 
     def wait_loaded(self, timeout=20, quiet=1.2):
@@ -346,64 +393,149 @@ class Conv:
             return st < 400
         return True
 
+    @staticmethod
+    def _applied(status):
+        """ACP 的 POST 偶尔会被前置网关掐断（Cloudflare 522/525），但动作其实已生效。
+        4xx 才是明确被拒。"""
+        return status is None or status < 400 or status >= 500
+
+    def warmup(self, model_id):
+        """Conv 建好后先把 set_mode / set_model 打掉，别让第一条消息等它们（各 ~1.3-5s）。"""
+        self._warm.clear()
+        try:
+            self._prepare(model_id)
+            # 思考模式关掉：一句「好」也要先想几秒（实测 disabled 2.3s vs high 3-5s）
+            if self.thinking is None:
+                try:
+                    st = self.rpc("session/set_config_option",
+                                  {"sessionId": self.cid, "configId": "thought_level",
+                                   "value": "disabled"})
+                    if st < 400 or st >= 500:
+                        self.thinking = "disabled"
+                except HttpError:
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            self._warm.set()
+
     def _prepare(self, model_id):
         """set_mode / set_model 各自 ~1.3s；已生效的跳过，两个都要发时并发。"""
-        jobs = []
-        if not self._mode_set:
-            jobs.append(("mode", "session/set_mode",
-                         {"sessionId": self.cid, "modeId": "default"}))
-        if model_id and model_id != self._model_set:
-            jobs.append(("model", "session/set_model",
-                         {"sessionId": self.cid, "modelId": model_id}))
-        if not jobs:
-            return True
-        if len(jobs) == 1:
-            key, method, params = jobs[0]
-            st = self.rpc(method, params)
-            if key == "mode" and st < 400:
+        with self._prep_lock:
+            jobs = []
+            if not self._mode_set:
+                jobs.append(("mode", "session/set_mode",
+                             {"sessionId": self.cid, "modeId": "default"}))
+            if model_id and model_id != self._model_set:
+                jobs.append(("model", "session/set_model",
+                             {"sessionId": self.cid, "modelId": model_id}))
+            if not jobs:
+                return True
+
+            def call(method, params):
+                try:
+                    return self.rpc(method, params)
+                except HttpError:
+                    return 0
+
+            if len(jobs) == 1:
+                key, method, params = jobs[0]
+                st = call(method, params)
+                if key == "mode" and self._applied(st):
+                    self._mode_set = True
+                elif key == "model" and self._applied(st):
+                    self._model_set = model_id
+                return True
+            results = {}
+
+            def run(key, method, params):
+                results[key] = call(method, params)
+
+            threads = [threading.Thread(target=run, args=job, daemon=True) for job in jobs]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+            if self._applied(results.get("mode")):
                 self._mode_set = True
-            elif key == "model" and st < 400:
+            if self._applied(results.get("model")):
                 self._model_set = model_id
             return True
-        results = {}
 
-        def run(key, method, params):
-            try:
-                results[key] = self.rpc(method, params)
-            except Exception:  # noqa: BLE001
-                results[key] = 500
+    def prompt(self, text, model_id, blocks=None, wait=True):
+        """发一条消息。wait=False 时把 ACP 请求丢到后台线程，立刻返回（状态看 state()）。
 
-        threads = [threading.Thread(target=run, args=job, daemon=True) for job in jobs]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(30)
-        if results.get("mode", 400) < 400:
-            self._mode_set = True
-        if results.get("model", 400) < 400:
-            self._model_set = model_id
-        return True
-
-    def prompt(self, text, model_id, blocks=None):
-        """发一条消息（立即返回；后续内容看 state()）。blocks = 附件块（resource_link）。"""
+        blocks = 附件块（resource_link）。会先把用户消息乐观写进 messages，
+        这样 UI 在等服务器回显的这几秒里也能立刻看到自己发出去的话。
+        """
         with self._lock:
             self.running = True
-        self._prepare(model_id)
-        attachment = list(blocks or [])
-        content = attachment + [{"type": "text", "text": text}]
-        prompt_blocks = attachment + [{"type": "text", "text": text,
-                                       "_meta": {"codebuddy.ai": {"mode": "craft",
-                                                                  "model": model_id}}}]
-        st = self.rpc("session/prompt", {
-            "sessionId": self.cid,
-            "prompt": prompt_blocks,
-            "_meta": {"codebuddy.ai": {"extra": {"sourceContentBlocks": content}}},
-        })
-        if st >= 400:
+            self.send_error = ""
+            self._optimistic = None
+            if text or blocks:
+                row = {"id": "", "role": "user", "text": text}
+                self.messages.append(row)
+                self._optimistic = row
+        if wait:
+            self._send_prompt(text, model_id, blocks)
+        else:
+            threading.Thread(target=self._run_prompt, args=(text, model_id, blocks),
+                             daemon=True).start()
+        return True
+
+    def _run_prompt(self, text, model_id, blocks):
+        try:
+            self._send_prompt(text, model_id, blocks)
+        except Exception:  # noqa: BLE001 —— 已经在 _send_prompt 里记进 send_error
+            pass
+
+    def _send_prompt(self, text, model_id, blocks):
+        try:
+            self._prepare(model_id)
+            attachment = list(blocks or [])
+            content = attachment + [{"type": "text", "text": text}]
+            prompt_blocks = attachment + [{"type": "text", "text": text,
+                                           "_meta": {"codebuddy.ai": {"mode": "craft",
+                                                                      "model": model_id}}}]
+            payload = {
+                "sessionId": self.cid,
+                "prompt": prompt_blocks,
+                "_meta": {"codebuddy.ai": {"extra": {"sourceContentBlocks": content}}},
+            }
+            before_events = self._event_count
+            before_msgs = len(self.messages)
+            st = 0
+            for attempt in (1, 2):
+                try:
+                    st = self.rpc("session/prompt", payload, timeout=25)
+                except HttpError:
+                    st = 0
+                if 0 < st < 400:
+                    break
+                if 400 <= st < 500:            # 明确被拒，不重试
+                    break
+                # 5xx / 连接被掐：POST 的返回不可信（Cloudflare 522/525 时服务端通常已受理）。
+                # 盯一眼 SSE：事件进来了就算发成功，否则重试一次。
+                deadline = time.time() + 2.0
+                while time.time() < deadline:
+                    if self._event_count > before_events or len(self.messages) > before_msgs:
+                        break
+                    time.sleep(0.1)
+                if self._event_count > before_events or len(self.messages) > before_msgs:
+                    st = 202
+                    break
+            if st == 0 or st >= 400:
+                raise HttpError(st or 502, f"发送消息失败（HTTP {st}）")
+        except Exception as exc:  # noqa: BLE001
+            message = getattr(exc, "message", None) or str(exc)
             with self._lock:
                 self.running = False
-            raise HttpError(st, f"发送消息失败（HTTP {st}）")
-        return True
+                self.send_error = message[:300]
+                if self._optimistic is not None and self._optimistic in self.messages \
+                        and not self._optimistic.get("id"):
+                    self.messages.remove(self._optimistic)
+                self._optimistic = None
+            raise
 
     def cancel(self):
         st = self.rpc("session/cancel", {"sessionId": self.cid})
