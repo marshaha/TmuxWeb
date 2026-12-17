@@ -45,6 +45,52 @@ class HttpError(RuntimeError):
         self.message = message
 
 
+def _alnum(n):
+    alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+    return "".join(__import__("random").choice(alphabet) for _ in range(n))
+
+
+def upload_file(cookie, name, data, mime="application/octet-stream"):
+    """上传一个附件到 WorkBuddy 的 COS，返回可直接塞进 prompt 的 resource_link 块。
+
+    POST /console/as/support/presigned_url {object_keys:[...]} → 带签名的 upload/download URL；
+    PUT upload_url（Content-Type 必带）→ 200；块的结构照页面发出的 sourceContentBlocks 抄。
+    """
+    key = f"uploads/{int(time.time() * 1000)}-{_alnum(8)}-{name}"
+    status, text = request(cookie, "/console/as/support/presigned_url", {"object_keys": [key]})
+    payload = _json(status, text, "获取上传地址")
+    items = payload.get("items") or []
+    if not items:
+        raise HttpError(status, f"没有拿到上传地址：{text[:200]}")
+    item = items[0]
+    req = urllib.request.Request(item["upload_url"], data=data, method="PUT",
+                                 headers={"Content-Type": mime, "user-agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            if resp.status >= 400:
+                raise HttpError(resp.status, f"附件上传失败（HTTP {resp.status}）")
+    except urllib.error.HTTPError as exc:
+        raise HttpError(exc.code, f"附件上传失败（HTTP {exc.code}）") from exc
+    except urllib.error.URLError as exc:
+        raise HttpError(0, f"附件上传失败：{exc}") from exc
+    now = int(time.time() * 1000)
+    return {
+        "type": "resource_link", "uri": item["download_url"], "name": name, "title": name,
+        "mimeType": mime,
+        "_meta": {
+            "blockId": f"block-{now}-{_alnum(7)}", "blockStatus": "completed",
+            "attachmentTransport": "cloud",
+            "displayAsContext": False, "displayAsPhrase": True, "displayText": name,
+            "fileName": name, "filename": name, "originalFilename": name,
+            "icon": "file", "mentionType": "file", "size": len(data),
+            "timestamp": now, "title": name, "type": "file",
+            "codebuddy.ai": {"mode": "craft", "model": "auto",
+                             "attachmentAvailability": "available",
+                             "originalUri": item["download_url"]},
+        },
+    }
+
+
 def request(cookie, path, payload=None, headers=None, timeout=120):
     h = {"cookie": cookie, "user-agent": UA, "accept": "application/json, text/plain, */*",
          "accept-language": "zh-CN,zh;q=0.9,en;q=0.8", "origin": HOST,
@@ -221,9 +267,10 @@ class Conv:
                     self._by_id[mid]["text"] += text
                     return
                 last = self.messages[-1] if self.messages else None
-                # 流式先来一条没有 messageId 的 user chunk，随后历史里又补一条带 id 的同文 —— 认成同一条
-                if (last is not None and not last["id"] and last["role"] == role
-                        and last["text"] == text):
+                if last is not None and not last["id"] and last["role"] == role:
+                    # 流式先来一条没有 messageId 的（附件会被渲染成 @file:///root/uploads/...），
+                    # 随后历史里又补一条带 id 的正式文本 —— 合并成一条，文本以带 id 的为准。
+                    last["text"] = text
                     if mid:
                         last["id"] = mid
                         self._by_id[mid] = last
@@ -291,19 +338,22 @@ class Conv:
         if model_id:
             self.rpc("session/set_model", {"sessionId": self.cid, "modelId": model_id})
 
-    def prompt(self, text, model_id):
-        """发一条消息（立即返回；后续内容看 state()）。返回是否已发出。"""
+    def prompt(self, text, model_id, blocks=None):
+        """发一条消息（立即返回；后续内容看 state()）。blocks = 附件块（resource_link）。"""
         with self._lock:
             before = len(self.messages)
             self.running = True
         self.rpc("session/set_mode", {"sessionId": self.cid, "modeId": "default"})
         self.set_model(model_id)
+        attachment = list(blocks or [])
+        content = attachment + [{"type": "text", "text": text}]
+        prompt_blocks = attachment + [{"type": "text", "text": text,
+                                       "_meta": {"codebuddy.ai": {"mode": "craft",
+                                                                  "model": model_id}}}]
         st = self.rpc("session/prompt", {
             "sessionId": self.cid,
-            "prompt": [{"type": "text", "text": text,
-                        "_meta": {"codebuddy.ai": {"mode": "craft", "model": model_id}}}],
-            "_meta": {"codebuddy.ai": {"extra": {"sourceContentBlocks": [
-                {"type": "text", "text": text}]}}},
+            "prompt": prompt_blocks,
+            "_meta": {"codebuddy.ai": {"extra": {"sourceContentBlocks": content}}},
         })
         if st >= 400:
             with self._lock:

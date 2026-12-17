@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""WorkBuddy 浏览器 worker：常驻子进程，stdin/stdout JSON 行协议。
+"""WorkBuddy worker：常驻子进程，stdin/stdout JSON 行协议。
 
-一个持久化 Chromium profile（登录态在里面）+ 一个页面。所有命令串行执行。
-页面内部 API 尚未摸清之前，操作走 DOM（带明确文字/aria 标签的控件），
-同时把页面发出的请求路径记进 netlog（只记 host+path+方法+状态，不记
-query/header/body），供后续把 DOM 操作换成页面上下文 fetch 时对照。
+对话、任务、模型、附件上传全部走 headless HTTP（wb_http：站内 REST + ACP over SSE）。
+浏览器只保留三件事：从 Chrome 上下文取/保鲜 cookie、screen 截图、input 人工操作。
+所有命令串行执行。
 
 环境变量（plugin.py 注入）：
   WB_PROFILE_DIR / WB_DATA_DIR / WB_BASE_URL / WB_HEADLESS /
@@ -12,6 +11,7 @@ query/header/body），供后续把 DOM 操作换成页面上下文 fetch 时对
 """
 import base64
 import json
+import mimetypes
 import os
 import re
 import sys
@@ -38,8 +38,6 @@ EXTRA_COOKIE_DOMAINS = {d.strip().lstrip(".") for d in
 _vp = (os.environ.get("WB_VIEWPORT") or "1280x800").lower().split("x")
 VIEWPORT = {"width": int(_vp[0]), "height": int(_vp[1])}
 
-MODEL_BUTTON = re.compile(r"Auto|DeepSeek|Deepseek|GLM|Kimi|MiniMax|Hy\d|GPT|Claude|Gemini|Fast")
-STOP_BUTTON = re.compile(r"停止|Stop")
 # 输入框占位文字：中文/英文界面都要认（账号语言是 en-US 时整站都是英文）
 COMPOSER_HINT = re.compile(r"今天帮你做些什么|Ask anything|添加上下文")
 NEW_TASK_TEXT = re.compile(r"新建任务|New task")
@@ -231,55 +229,6 @@ class Worker:
         except Exception:
             return False
 
-    def require_login(self, page):
-        if not self.logged_in(page):
-            raise Fail("not_logged_in", "WorkBuddy 未登录（或登录已过期），请在插件页面完成登录")
-
-    def model_label(self, page):
-        try:
-            btn = page.get_by_role("button", name=MODEL_BUTTON).first
-            if btn.count():
-                return (btn.inner_text(timeout=1000) or "").strip()
-        except Exception:
-            pass
-        return ""
-
-    def ensure_model(self, page):
-        """配置了模型就切过去；切不过去宁可报错，也不拿错模型烧积分。
-
-        用和 cmd_model 一样的下拉逻辑（选项名字在 .cr-model-selector__item-name 里），
-        不再靠 get_by_text——那条路会匹配到侧栏/历史里同名的文本。MODEL 可以写成
-        "Deepseek-V4.1-Flash" 或带倍率的显示名 "Deepseek-V4.1-Flash · 0.00x"。
-        """
-        if not self.model_name:
-            return self.model_label(page)
-        want = self.model_name.split(" · ")[0].strip()
-        current = self.current_model(page) or self.model_label(page)
-        if current == want:
-            return current
-        btn = self.model_trigger(page)
-        if not btn.count():
-            return current
-        btn.click(timeout=5000)
-        page.wait_for_timeout(700)
-        clicked = page.evaluate(
-            """(want) => {
-                 const items = [...document.querySelectorAll('.cr-model-selector__item')];
-                 const hit = items.find(el => {
-                   const name = el.querySelector('.cr-model-selector__item-name');
-                   return ((name ? name.innerText : el.innerText) || '').trim().split('\\n')[0].trim() === want;
-                 });
-                 if (!hit) return false;
-                 hit.click();
-                 return true;
-               }""", want)
-        page.wait_for_timeout(900)
-        current = self.current_model(page) or self.model_label(page)
-        if not clicked or current != want:
-            raise Fail("model_switch_failed",
-                       f"模型切换失败：想要 {want}，当前显示 {current!r}，未发送")
-        return current
-
     # ---------------------------------------------------------- 任务注册表
     def registry(self):
         try:
@@ -329,117 +278,6 @@ class Worker:
                 return task
         raise Fail("unknown_task", f"未知任务 {task_id}（只认经 TmuxWeb 创建/打开过的任务）")
 
-    # ---------------------------------------------------------- 操作
-    def attach(self, page, files):
-        if not files:
-            return
-        for path in files:
-            if not Path(path).is_file():
-                raise Fail("attach_failed", f"附件不存在：{path}")
-        # 先试现成的 file input（菜单打开后通常就有），不行再走菜单 + 文件选择器。
-        inputs = page.locator("input[type=file]")
-        if inputs.count():
-            inputs.first.set_input_files(files)
-        else:
-            # 实测菜单第一次点击偶尔只关菜单不开选择器，重试几次再报错。
-            last = None
-            for _ in range(3):
-                try:
-                    more = page.locator(".conversation-input-area").get_by_role(
-                        "button", name=re.compile(r"更多操作|More actions", re.I))
-                    if not more.count():
-                        more = page.get_by_role("button", name=re.compile(r"更多操作|More actions", re.I))
-                    more.first.click(timeout=5000)
-                    page.wait_for_timeout(600)
-                    page.get_by_text(re.compile(r"添加文件|Add Files|Add files|Upload files", re.I)).first.hover(timeout=5000)
-                    page.wait_for_timeout(600)
-                    with page.expect_file_chooser(timeout=8000) as chooser:
-                        page.get_by_text(re.compile(r"本地文件|Local files|Local file|From computer|Upload from", re.I)).first.click(timeout=5000)
-                    chooser.value.set_files(files)
-                    last = None
-                    break
-                except Exception as exc:
-                    last = exc
-                    page.keyboard.press("Escape")
-                    page.wait_for_timeout(500)
-            if last is not None:
-                raise Fail("attach_failed", f"附件菜单打不开文件选择器：{last}") from last
-        # 等文件名出现在页面上，说明上传卡片建好了；等不到就报错，别把没带附件的消息发出去。
-        for path in files:
-            name = Path(path).name
-            try:
-                page.get_by_text(name, exact=False).first.wait_for(timeout=60000)
-            except Exception as exc:
-                raise Fail("attach_failed", f"附件 {name} 上传后页面上没出现，未发送") from exc
-        page.wait_for_timeout(800)
-
-    def fill_and_send(self, page, prompt, files):
-        self.attach(page, files)
-        if prompt:
-            box = page.get_by_placeholder(COMPOSER_HINT).first
-            if not box.count():
-                box = page.get_by_role("textbox").last
-            box.click(timeout=5000)
-            page.keyboard.insert_text(prompt)
-            page.wait_for_timeout(300)
-        send = page.get_by_role("button", name=re.compile(r"^发送$|^Send$|发送|Send", re.I)).last
-        send.click(timeout=5000)
-        page.wait_for_timeout(1800)
-
-    def scrape(self, page):
-        return page.evaluate(r"""() => {
-          const visible = el => {
-            const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-            return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
-          };
-          // 新版会话页（2026-12）：用户消息 .cr-user-content，助手消息 [data-assistant-content=true]，按文档顺序
-          // 助手消息正文前有页脚行（Completed in 12s / Worked for 3s / 0.76 credits used 等）——剥掉
-          const footer = /^(?:(?:Completed(?:\s+in)?|Worked(?:\s+for)?|Processed(?:\s+in)?|已处理|已完成|思考了|用时)\s*[\d.]+\s*s?|\d+(?:\.\d+)?\s*credits?\s*used|\d+(?:\.\d+)?\s*积分?\s*(?:已用|消耗)?)$/i;
-          const clean = (raw) => (raw || '').split(/\r?\n/)
-            .filter((line) => !footer.test(line.trim())).join('\n').trim();
-          const messages = [];
-          for (const el of [...document.querySelectorAll('.cr-user-content, [data-assistant-content=true]')].filter(visible)) {
-            const assistant = !el.matches('.cr-user-content');
-            const text = assistant ? clean(el.innerText) : (el.innerText || '').trim();
-            if (!text || text.length > 20000) continue;
-            if (messages.length && messages[messages.length-1].text === text) continue;
-            messages.push({role: assistant ? 'assistant' : 'user', text});
-          }
-          if (!messages.length) {
-            // 旧版页面 / 兜底：通用 class 猜测
-            const sel = '[data-message-role],[data-role],[class*="message"],[class*="Message"]';
-            const nodes = [...document.querySelectorAll(sel)].filter(visible);
-            const leaves = nodes.filter(el => !nodes.some(o => o !== el && el.contains(o)));
-            for (const el of leaves) {
-              const text = (el.innerText || '').trim();
-              if (!text || text.length > 20000) continue;
-              if (messages.length && messages[messages.length-1].text === text) continue;
-              const role = el.getAttribute('data-message-role') || el.getAttribute('data-role') || '';
-              messages.push({role: /user|human/i.test(role) ? 'user'
-                                  : /assistant|ai|bot/i.test(role) ? 'assistant' : 'unknown',
-                             text});
-            }
-          }
-          const main = document.querySelector('main') || document.body;
-          const clone = main.cloneNode(true);
-          clone.querySelectorAll('textarea,button,nav,aside,header,script,style,[role=menu],[role=listbox]').forEach(n => n.remove());
-          const raw = (clone.innerText || '').trim().slice(0, 60000);
-          const stopVisible = [...document.querySelectorAll('button')].filter(visible)
-            .some(b => /停止|Stop/.test(b.innerText || b.getAttribute('aria-label') || ''));
-          const thinking = /正在思考|生成中|思考中|Thinking|Generating/.test(document.body.innerText || '');
-          return {messages: messages.slice(-100), raw_text: raw,
-                  running: stopVisible || thinking || /(已处理|已完成|Worked for|Completed|Processed)\s*\d+\s*s/.test(document.body.innerText || ''),
-                  page_title: document.title};
-        }""")
-
-    def open_task_page(self, task):
-        page = self.ensure_page()
-        self.require_login(page)
-        if task.get("url") and page.url != task["url"]:
-            page.goto(task["url"], wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(1200)
-        return page
-
     # ---------------------------------------------------------- 命令
     def cmd_status(self, args):
         page = self.ensure_page()
@@ -485,50 +323,41 @@ class Worker:
         tasks = sorted(self.registry(), key=lambda t: -t.get("updated_at", 0))
         return {"tasks": tasks}
 
+    def upload_blocks(self, cookie, files):
+        """把本地附件上传到 WorkBuddy 的 COS，返回 prompt 用的 resource_link 块。"""
+        blocks = []
+        for path in files:
+            file = Path(path)
+            if not file.is_file():
+                raise Fail("attach_failed", f"附件不存在：{path}")
+            data = file.read_bytes()
+            if len(data) > 100 * 1024 * 1024:
+                raise Fail("attach_failed", f"附件 {file.name} 超过 100MB")
+            mime = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+            try:
+                blocks.append(wb_http.upload_file(cookie, file.name, data, mime))
+            except wb_http.HttpError as exc:
+                raise self._fail(exc) from exc
+        return blocks
+
     def cmd_create(self, args):
         files = args.get("files") or []
         prompt = args.get("prompt") or ""
-        if files:
-            return self.page_create(args)  # 附件还走页面（文件选择器）；纯文字走 HTTP
         try:
             cookie = self.cookie_header()
             model_id = self.model_id(cookie)
-            cid, link, token = wb_http.create_conversation(cookie, prompt, model_id)
+            blocks = self.upload_blocks(cookie, files)
+            title_src = prompt or (Path(files[0]).name if files else "")
+            cid, link, token = wb_http.create_conversation(cookie, title_src, model_id)
             conv = wb_http.Conv(cid, link, token)
             conv.initialize(load=True)
-            conv.prompt(prompt, model_id)  # 新对话没有历史，不用等回放
+            conv.prompt(prompt, model_id, blocks=blocks)  # 新对话没有历史，不用等回放
             self.convs[cid] = conv
         except wb_http.HttpError as exc:
             raise self._fail(exc) from exc
-        title = (prompt or "附件任务").strip().splitlines()[0][:60]
+        title = (title_src or "附件任务").strip().splitlines()[0][:60]
         task = self.register(f"https://www.workbuddy.ai/app/conversation/{cid}", title)
         return {**self.conv_state(conv, task), "model": self.model_name}
-
-    def page_create(self, args):
-        page = self.ensure_page()
-        self.require_login(page)
-        if page.url.split("?")[0].rstrip("/").endswith("/app") is False \
-                or "/app/" in urlsplit(page.url).path:
-            page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(1200)
-        else:
-            new = page.get_by_text(NEW_TASK_TEXT).first
-            if new.count():
-                new.click(timeout=5000)
-                page.wait_for_timeout(800)
-        model = self.ensure_model(page)
-        before = page.url
-        self.fill_and_send(page, args.get("prompt", ""), args.get("files") or [])
-        # 给 SPA 一点时间把 URL 切到任务页；切不过去也登记，url 字段如实记录。
-        for _ in range(60):
-            if "/conversation/" in page.url or page.url != before:
-                break
-            page.wait_for_timeout(500)
-        title = (args.get("prompt") or "附件任务").strip().splitlines()[0][:60]
-        task = self.register(page.url, title)
-        state = self.scrape(page)
-        return {**task, "model": model, "running": state["running"],
-                "messages": state["messages"], "raw_text": state["raw_text"]}
 
     def cmd_task(self, args):
         task = self.find_task(args["task_id"])
@@ -538,39 +367,22 @@ class Worker:
     def cmd_send(self, args):
         task = self.find_task(args["task_id"])
         files = args.get("files") or []
-        if files:
-            return self.page_send(args)
         try:
             cookie = self.cookie_header()
+            blocks = self.upload_blocks(cookie, files)
             conv = self.conv_for(task)
-            conv.prompt(args.get("prompt", ""), self.model_id(cookie))
+            conv.prompt(args.get("prompt", ""), self.model_id(cookie), blocks=blocks)
         except wb_http.HttpError as exc:
             raise self._fail(exc) from exc
         return {**self.conv_state(conv, task), "model": self.model_name}
 
-    def page_send(self, args):
-        task = self.find_task(args["task_id"])
-        page = self.open_task_page(task)
-        model = self.ensure_model(page)
-        self.fill_and_send(page, args.get("prompt", ""), args.get("files") or [])
-        task = self.register(page.url, task.get("title"))
-        state = self.scrape(page)
-        return {**task, "model": model, "running": state["running"],
-                "messages": state["messages"], "raw_text": state["raw_text"]}
-
     def cmd_stop(self, args):
         task = self.find_task(args["task_id"])
-        conv = self.convs.get(task["id"])
-        if conv is not None and conv.alive():
-            if conv.cancel():
-                return {"stopped": True}
-        page = self.open_task_page(task)
-        btn = page.get_by_role("button", name=STOP_BUTTON).first
-        if btn.count() and btn.is_visible():
-            btn.click(timeout=5000)
-            page.wait_for_timeout(800)
-            return {"stopped": True}
-        return {"stopped": False, "note": "页面上没有停止按钮（可能已结束）"}
+        try:
+            conv = self.conv_for(task)
+            return {"stopped": bool(conv.cancel())}
+        except wb_http.HttpError as exc:
+            raise self._fail(exc) from exc
 
     def cmd_import_cookies(self, args):
         """导入用户从自己浏览器导出的 workbuddy cookies，建立登录态。
@@ -609,24 +421,6 @@ class Worker:
         page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(2000)
         return {"imported": len(clean), "logged_in": self.logged_in(page), "url": page.url}
-
-    # ---------------------------------------------------------- 模型选择（原网页的下拉）
-    def model_trigger(self, page):
-        btn = page.locator("button[aria-label^='Select model']").first
-        if not btn.count():
-            btn = page.locator(".cr-model-selector__trigger").first
-        return btn
-
-    def current_model(self, page):
-        btn = self.model_trigger(page)
-        if not btn.count():
-            return ""
-        label = (btn.get_attribute("aria-label") or "").strip()
-        m = re.match(r"Select model:\s*(.+)$", label)
-        if m:
-            return m.group(1).strip()
-        txt = (btn.inner_text() or "").strip()
-        return txt.splitlines()[0].strip() if txt else ""
 
     def cmd_models(self, args):
         try:

@@ -4,11 +4,36 @@
 `wb_http.py` 是落地实现（worker 的 create/send/task/stop/models/model 全走它），
 `wb_headless.py` 是最早的单文件原型。
 
-worker 只在两件事上还开浏览器：从 Chrome 上下文取/保鲜 cookie（`cookie_header`），
-以及附件上传（文件选择器那条路）。所以 Kasm Chrome 保持登录即可，日常对话不再翻页。
+worker 现在只剩两件事用浏览器：从 Chrome 上下文取/保鲜 cookie（`cookie_header`），
+以及 screen/input 这类人工看页面用的功能。对话和附件上传都不再翻页。
 
-* `wb_http.py` — REST + ACP 客户端：新建/获取会话、SSE 事件 + 消息拼接、模型目录。
+* `wb_http.py` — REST + ACP 客户端：新建/获取会话、SSE 事件 + 消息拼接、模型目录、附件上传。
 * `HEADLESS.md`（本文件）— 端点、请求头、事件字段的记录，防接口变形。
+
+## 0. 附件上传（headless，已实测）
+
+    POST /console/as/support/presigned_url
+    {"object_keys": ["uploads/<ms>-<rand>-<name>"]}
+      → data.items[0] = {object_key, upload_url, download_url}
+
+    PUT <upload_url>   Content-Type: <mime>    body = 文件字节   → 200
+
+然后 session/prompt 的 prompt 数组和 _meta.codebuddy.ai.extra.sourceContentBlocks
+里都放一个 resource_link 块（两处都放才被 sandbox 挂上）：
+
+    {"type": "resource_link", "uri": download_url, "name": "<file>", "title": "<file>",
+     "mimeType": "text/plain",
+     "_meta": {"blockId": "block-<ms>-<rand>", "blockStatus": "completed",
+               "attachmentTransport": "cloud",
+               "displayAsContext": false, "displayAsPhrase": true, "displayText": "<file>",
+               "fileName": "<file>", "filename": "<file>", "originalFilename": "<file>",
+               "icon": "file", "mentionType": "file", "size": <bytes>, "timestamp": <ms>,
+               "title": "<file>", "type": "file",
+               "codebuddy.ai": {"mode": "craft", "model": "auto",
+                                "attachmentAvailability": "available",
+                                "originalUri": download_url}}}
+
+模型文件落在 sandbox 的 /root/uploads/ 下（服务端生成路径），读附件直接用。
 
 ## 1. 新建对话
 

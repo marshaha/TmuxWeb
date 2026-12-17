@@ -83,3 +83,47 @@ class ConvEventTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UploadFileTests(unittest.TestCase):
+    def test_upload_returns_resource_link_block(self):
+        import io
+        import json
+        from unittest.mock import patch
+
+        calls = {}
+        presigned = {"code": 0, "data": {"items": [{
+            "object_key": "agentserver/u/uploads/x-a.txt",
+            "upload_url": "https://cos.example/up?sig=1",
+            "download_url": "https://cos.example/dl?sig=2"}]}}
+
+        def fake_request(cookie, path, payload=None, headers=None, timeout=120):
+            calls["path"] = path
+            calls["payload"] = payload
+            return 200, json.dumps(presigned)
+
+        class FakeResp(io.BytesIO):
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def fake_urlopen(req, timeout=None):
+            calls["put"] = (req.full_url, req.data, req.headers.get("Content-type"))
+            return FakeResp(b"")
+
+        with patch.object(wb_http, "request", fake_request), \
+                patch.object(wb_http.urllib.request, "urlopen", fake_urlopen):
+            block = wb_http.upload_file("c=1", "a.txt", b"hello", "text/plain")
+
+        self.assertEqual(calls["path"], "/console/as/support/presigned_url")
+        self.assertEqual(calls["payload"]["object_keys"][0].split("/")[0], "uploads")
+        self.assertTrue(calls["payload"]["object_keys"][0].endswith("-a.txt"))
+        self.assertEqual(calls["put"], ("https://cos.example/up?sig=1", b"hello", "text/plain"))
+        self.assertEqual(block["type"], "resource_link")
+        self.assertEqual(block["uri"], "https://cos.example/dl?sig=2")
+        self.assertEqual(block["name"], "a.txt")
+        self.assertEqual(block["_meta"]["attachmentTransport"], "cloud")
+        self.assertEqual(block["mimeType"], "text/plain")
+        self.assertEqual(block["_meta"]["size"], 5)
+        self.assertEqual(block["_meta"]["codebuddy.ai"]["originalUri"],
+                         "https://cos.example/dl?sig=2")
