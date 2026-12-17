@@ -306,12 +306,17 @@ class Worker:
             return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
           };
           // 新版会话页（2026-12）：用户消息 .cr-user-content，助手消息 [data-assistant-content=true]，按文档顺序
+          // 助手消息正文前有页脚行（Completed in 12s / Worked for 3s / 0.76 credits used 等）——剥掉
+          const footer = /^(?:(?:Completed(?:\s+in)?|Worked(?:\s+for)?|Processed(?:\s+in)?|已处理|已完成|思考了|用时)\s*[\d.]+\s*s?|\d+(?:\.\d+)?\s*credits?\s*used|\d+(?:\.\d+)?\s*积分?\s*(?:已用|消耗)?)$/i;
+          const clean = (raw) => (raw || '').split(/\r?\n/)
+            .filter((line) => !footer.test(line.trim())).join('\n').trim();
           const messages = [];
           for (const el of [...document.querySelectorAll('.cr-user-content, [data-assistant-content=true]')].filter(visible)) {
-            const text = (el.innerText || '').trim();
+            const assistant = !el.matches('.cr-user-content');
+            const text = assistant ? clean(el.innerText) : (el.innerText || '').trim();
             if (!text || text.length > 20000) continue;
             if (messages.length && messages[messages.length-1].text === text) continue;
-            messages.push({role: el.matches('.cr-user-content') ? 'user' : 'assistant', text});
+            messages.push({role: assistant ? 'assistant' : 'user', text});
           }
           if (!messages.length) {
             // 旧版页面 / 兜底：通用 class 猜测
