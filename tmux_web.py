@@ -2901,16 +2901,23 @@ def create_app(
                 return pane
         raise HTTPException(404, "pane is no longer in the child directory")
 
+    CHAT_REF_RE = re.compile(r"(dsh|workbuddy):[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+
     def chat_ref(value) -> bool:
-        """True for a native harness chat (``dsh:<session>``) while its plugin is on."""
-        return (isinstance(value, str) and re.fullmatch(r"dsh:[A-Za-z0-9][A-Za-z0-9_-]{0,127}", value) is not None
-                and manager.is_enabled("dsh") and "dsh" in manager.loaded)
+        """True for a native harness chat (``dsh:<session>`` / ``workbuddy:<task>``) while its plugin is on."""
+        m = CHAT_REF_RE.fullmatch(value) if isinstance(value, str) else None
+        return bool(m and manager.is_enabled(m.group(1)) and m.group(1) in manager.loaded)
+
+    def chat_plugin(ref: str):
+        """The plugin that owns a native-chat reference (``dsh:`` / ``workbuddy:``)."""
+        return manager.loaded[ref.split(":", 1)[0]]
 
     def chat_loop():
-        """Targets are resolved on worker threads; the chat plugin answers on this loop."""
-        plugin = manager.loaded.get("dsh")
-        if plugin is not None:
-            plugin.loop = asyncio.get_running_loop()
+        """Targets are resolved on worker threads; the chat plugins answer on this loop."""
+        for name in ("dsh", "workbuddy"):
+            plugin = manager.loaded.get(name)
+            if plugin is not None:
+                plugin.loop = asyncio.get_running_loop()
 
     def relay_ref(value):
         # Called on a worker. Headless clients do not keep a sidebar snapshot warm.
@@ -2943,7 +2950,7 @@ def create_app(
             return None, outside, dict(id=target, provider="bot", command="bot", title=outside), "external"
         if chat_ref(target):
             # A harness chat has no terminal; its plugin delivers the message through the harness.
-            return manager.loaded["dsh"].relay_target(target)
+            return chat_plugin(target).relay_target(target)
         try:
             host_id, pane_id = split_pane_ref(target)
         except ValueError as exc:
@@ -11866,7 +11873,7 @@ def create_app(
         if payload.agent_only and not (pane.get("provider") or transcript_reader.provider_for_command(pane.get("command"))):
             raise HTTPException(409, "目标已不是 agent 会话，请重新选择")
         if chat_ref(target) and (payload.delegate or payload.return_result or not payload.submit):
-            raise HTTPException(422, "dsh 对话只支持直接发送；需要它的回复时请用 ask_agent")
+            raise HTTPException(422, "对话只支持直接发送；需要它的回复时请用 ask_agent")
         if bot_mailbox.name_of(target):
             if not payload.submit:
                 raise HTTPException(422, "外部机器人没有输入框，只能直接发送")
@@ -11964,7 +11971,7 @@ def create_app(
             async with lock:
                 calls_store.progress(call.id, "submitted")
                 try:
-                    reply = await manager.loaded["dsh"].ask(
+                    reply = await chat_plugin(target).ask(
                         pane_id, f"[TMUXWEB_RELAY{origin}]\n{payload.question.strip()}", payload.timeout)
                 except TimeoutError as exc:
                     calls_store.finish(call.id, status="timeout", error=str(exc))

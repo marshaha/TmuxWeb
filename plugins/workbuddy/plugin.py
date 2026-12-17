@@ -175,6 +175,23 @@ class Worker:
         return self.proc is not None and self.proc.returncode is None
 
 
+class Courier:
+    """What the relay needs from a pane, for a chat that has no terminal: deliver one message."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def send(self, task_id, text, submit=True, pane=None):
+        if not submit:
+            raise ValueError("WorkBuddy 对话没有输入框草稿，只能直接发送")
+        try:
+            self.plugin.from_worker(self.plugin.wb_call("send", {"task_id": task_id, "prompt": text, "files": []},
+                                                        timeout=300), 320)
+        except HTTPException as exc:
+            raise RuntimeError(str(exc.detail)) from exc
+        return True
+
+
 def _check_base_url(ctx):
     url = ctx.config.get("base_url") or DEFAULT_BASE_URL
     parts = urlsplit(url)
@@ -188,6 +205,8 @@ class WorkBuddy(Plugin):
     def setup(self, ctx):
         self.ctx = ctx
         self.worker = Worker(ctx)
+        self.loop = None
+        self.courier = Courier(self)
         self.enabled = lambda: ctx.manager.is_enabled(ctx.name)
         ctx.on_shutdown(lambda: asyncio.ensure_future(self.worker.stop()))
 
@@ -581,3 +600,71 @@ class WorkBuddy(Plugin):
         host = dict(id="workbuddy", name="WorkBuddy", kind="chat", status="online",
                     chat_label="WorkBuddy", panes=[], chat_sessions=sessions)
         return dict(snapshot, chat_hosts=[host])
+
+
+    # ---------------------------------------------------------- 中继（#编号）通路
+    async def wb_call(self, cmd, args=None, timeout=120):
+        """Worker 调用；把 WorkerError 翻译成 HTTPException（relay 通路和 HTTP 路由共用）。"""
+        try:
+            return await self.worker.call(cmd, args, timeout=timeout)
+        except WorkerError as exc:
+            status = {"not_logged_in": 409, "bad_config": 500, "playwright_missing": 503,
+                      "timeout": 504}.get(exc.code, 502)
+            raise HTTPException(status, exc.message) from exc
+
+    def from_worker(self, coroutine, timeout):
+        """Called from a relay worker thread: run the coroutine on the app loop and wait."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            if self.loop is not None:
+                return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result(timeout)
+        coroutine.close()
+        raise HTTPException(503, "WorkBuddy 还没有就绪，请稍后重试")
+
+    async def peers(self):
+        """The tasks as relay peers, so #N addressing and list_agents see them."""
+        if not self.enabled():
+            return []
+        tasks = await asyncio.to_thread(self.task_registry)
+        ids = ["workbuddy:" + str(t.get("id")) for t in tasks if t.get("id")]
+        if not ids:
+            return []
+        numbers = await asyncio.to_thread(self.ctx.services.home_store.ensure_numbers, ids)
+        rows = []
+        for t in tasks:
+            ref = "workbuddy:" + str(t.get("id"))
+            number = numbers.get(ref)
+            if not number:
+                continue
+            rows.append(dict(id=ref, number=number, handle="#%d" % number, host_name="WorkBuddy",
+                             target="WorkBuddy", provider="workbuddy", status="idle", path="",
+                             title=t.get("title") or str(t.get("id"))))
+        return rows
+
+    def relay_target(self, ref):
+        """(transport, task_id, pane, host) for a relay addressed to ``workbuddy:<task>``."""
+        task_id = ref.split(":", 1)[1]
+        tasks = self.task_registry()
+        row = next((t for t in tasks if str(t.get("id")) == task_id), None)
+        if row is None:
+            raise HTTPException(404, "没有这个 WorkBuddy 任务（可能已归档）")
+        pane = dict(id=ref, provider="workbuddy", command="workbuddy",
+                    title=row.get("title") or task_id, active=False)
+        return self.courier, task_id, pane, "WorkBuddy"
+
+    async def ask(self, task_id, text, timeout):
+        """Send one message through the page and return the assistant's reply once the turn ends."""
+        state = await self.wb_call("send", {"task_id": task_id, "prompt": text, "files": []}, timeout=300)
+        started = len(state.get("messages") or [])
+        deadline = time.monotonic() + max(5, timeout)
+        while True:
+            state = await self.wb_call("task", {"task_id": task_id}, timeout=90)
+            messages = state.get("messages") or []
+            if len(messages) > started and not state.get("running"):
+                last = messages[-1]
+                if last.get("role") == "assistant":
+                    return last.get("text") or ""
+            if time.monotonic() >= deadline:
+                raise TimeoutError("WorkBuddy 对话没有在限定时间内答完")
+            await asyncio.sleep(2.0)
