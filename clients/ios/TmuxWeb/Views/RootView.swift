@@ -290,10 +290,13 @@ struct ServerSetupView: View {
 
 /// The one sidebar tree, shared by the 窗格 tab and the session
 /// drawer (web: the same sidebar DOM slides in on mobile).
-/// Embedded mode is the drawer form: inline 切换会话 title instead
-/// of the large TmuxWeb title, no sidebar/jump toolbar buttons,
-/// and tapping a pane calls onSelectEmbedded (swap in place and
-/// close the drawer) instead of pushing / presenting. Search,
+/// Embedded mode is the drawer form: a clean Muse-style column
+/// (own header + search field + segments, NO NavigationStack,
+/// large title, searchable or toolbar of its own — stacking a
+/// second nav bar inside the drawer overlay was the garbled
+/// overlap in the 2026-12-20 screenshot), and tapping a pane
+/// calls onSelectEmbedded (swap in place and close the drawer)
+/// instead of pushing / presenting. Search,
 /// 主机/项目/Bot segments, recents/favorites, workspace tabs and
 /// the 20s poll are the same code in both forms; the drawer only
 /// instantiates this view while presented, so its .task polls
@@ -385,6 +388,10 @@ struct PaneListView: View {
     @State private var importedChats: [ImportedChat] = []
     @State private var showImportShare = false
     @State private var removingImport: ImportedChat?
+    /// Embedded-only presentations (no nav stack to push on):
+    /// bot 管理 / imported-share message page.
+    @State private var showBotsManage = false
+    @State private var presentedImport: ImportedChat?
 
     struct PendingBotChat {
         var key: String
@@ -502,15 +509,8 @@ struct PaneListView: View {
         isEmbedded && paneId == embeddedCurrent?.id
     }
 
-    @ViewBuilder
-    private func currentCheck(_ paneId: String) -> some View {
-        if isCurrent(paneId) {
-            Image(systemName: "checkmark")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(Color.accentColor)
-                .accessibilityLabel("当前窗格")
-        }
-    }
+    // Current pane reads from the accent row wash alone
+    // (Muse-style selection), no checkmark badge.
 
     private func openPaneById(_ paneId: String) {
         openPane(allPanes.first(where: { $0.id == paneId }) ?? Pane(id: paneId))
@@ -533,7 +533,8 @@ struct PaneListView: View {
                 ForEach(GroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
             .pickerStyle(.segmented)
-            Button { setAllExpanded(true) } label: {
+            if !isEmbedded {
+                Button { setAllExpanded(true) } label: {
                 Image(systemName: "chevron.down.circle")
             }
             .accessibilityLabel("展开全部")
@@ -541,10 +542,12 @@ struct PaneListView: View {
                 Image(systemName: "chevron.right.circle")
             }
             .accessibilityLabel("折叠全部")
+            }
         }
-        .padding(.horizontal)
+        .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(Color.twGroupedBackground)
+        .background(isEmbedded ? Color.twSystemBackground
+                    : Color.twGroupedBackground)
         .onChange(of: groupMode) { _, mode in
             UserDefaults.standard.set(mode.rawValue, forKey: "sidebarGroupMode")
         }
@@ -632,8 +635,11 @@ struct PaneListView: View {
             listSections
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(Color.twSystemBackground)
         .environment(\.defaultMinListRowHeight, 30)
         .safeAreaInset(edge: .bottom) {
+            if !isEmbedded {
             HStack {
                 Text("\(hosts.count) hosts · \(allPanes.count) panes")
                     .font(.caption2.monospaced()).foregroundStyle(.tertiary)
@@ -641,35 +647,26 @@ struct PaneListView: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 4)
             .background(.ultraThinMaterial)
+            }
         }
     }
 
     @ToolbarContentBuilder
     private var listToolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .topBarLeading) {
-            if isEmbedded {
-                // Drawer form: no nested drawer / jump
-                // buttons, just 关闭 (jump stays reachable
-                // by searching the number).
-                Button("关闭") {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        onCloseEmbedded?()
-                    }
+            // List page only; the drawer has its own header.
+            Button {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    showSidebar = true
                 }
-            } else {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        showSidebar = true
-                    }
-                } label: {
-                    Image(systemName: "sidebar.left")
-                }
-                .accessibilityLabel("侧边栏")
-                Button { showJump = true } label: {
-                    Image(systemName: "number")
-                }
-                .accessibilityLabel("按编号跳转")
+            } label: {
+                Image(systemName: "sidebar.left")
             }
+            .accessibilityLabel("侧边栏")
+            Button { showJump = true } label: {
+                Image(systemName: "number")
+            }
+            .accessibilityLabel("按编号跳转")
         }
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
@@ -752,14 +749,124 @@ struct PaneListView: View {
         }
     }
 
+    /// Drawer header (Muse-style): close ×, 会话, new session.
+    private var drawerHeader: some View {
+        HStack(spacing: 10) {
+            Button {
+                onCloseEmbedded?()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 30, height: 30)
+                    .background(Color.secondary.opacity(0.14),
+                                in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭侧边栏")
+            Text("会话").font(.headline)
+            Spacer()
+            Button {
+                showNewSession = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 30, height: 30)
+                    .background(Color.secondary.opacity(0.14),
+                                in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("新建会话")
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+    }
+
+    /// Drawer search field bound to the same search state the
+    /// list page drives through .searchable.
+    private var drawerSearchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline).foregroundStyle(.secondary)
+            TextField("编号 / 标题 / 路径", text: $search)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .submitLabel(.search)
+            if !search.isEmpty {
+                Button { search = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 36)
+        .background(Color.secondary.opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 4)
+    }
+
+    /// Drawer column: header + search + segments + tree on a
+    /// solid system background. No NavigationStack, title,
+    /// searchable or toolbar — the drawer cover owns chrome.
+    private var embeddedColumn: some View {
+        VStack(spacing: 0) {
+            drawerHeader
+            drawerSearchField
+            groupBar
+            if !tabs.isEmpty { tabStrip }
+            paneList
+        }
+        .background(Color.twSystemBackground)
+    }
+
+    /// Push targets the list page reaches by navigation are
+    /// presented from the drawer instead (no stack to push on).
+    private func embeddedPresentations<V: View>(_ view: V) -> some View {
+        view
+            .fullScreenCover(item: $openedDSH) { session in
+                NavigationStack {
+                    DSHChatView(api: client, session: session)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("关闭") { openedDSH = nil }
+                            }
+                        }
+                }
+            }
+            .sheet(isPresented: $showBotsManage) {
+                NavigationStack {
+                    BotsView(api: client, hosts: hosts,
+                             onOpenPane: openPaneById)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("关闭") { showBotsManage = false }
+                            }
+                        }
+                }
+            }
+            .sheet(item: $presentedImport) { chat in
+                NavigationStack {
+                    ImportedMessagesView(api: client, chat: chat)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("关闭") { presentedImport = nil }
+                            }
+                        }
+                }
+            }
+    }
+
     private var mainColumn: some View {
         VStack(spacing: 0) {
             groupBar
             if !tabs.isEmpty { tabStrip }
             paneList
         }
-        .navigationTitle(isEmbedded ? "切换会话" : "TmuxWeb")
-        .navigationBarTitleDisplayMode(isEmbedded ? .inline : .automatic)
+        .navigationTitle("TmuxWeb")
         .searchable(text: $search, prompt: "编号 / 标题 / 路径")
         .navigationDestination(for: Pane.self) { pane in
             PaneDetailView(client: client, pane: pane)
@@ -1083,9 +1190,16 @@ struct PaneListView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            presentationsD(presentationsC(
-                presentationsB(presentationsA(mainColumn))))
+        if isEmbedded {
+            // Drawer: no NavigationStack of its own (the cover
+            // provides the panel); presentations still attach.
+            embeddedPresentations(presentationsD(presentationsC(
+                presentationsB(presentationsA(embeddedColumn)))))
+        } else {
+            NavigationStack {
+                presentationsD(presentationsC(
+                    presentationsB(presentationsA(mainColumn))))
+            }
         }
     }
 
@@ -1334,18 +1448,21 @@ struct PaneListView: View {
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(.orange, in: Capsule())
                 }
-                currentCheck(entry.pane)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 12))
         // Pinned group tint (web .recent-pins green wash);
-        // the current-pane accent wins over it.
-        .listRowBackground(isCurrent(entry.pane)
-                           ? Color.accentColor.opacity(0.12)
-                           : (entry.pinned == true
-                              ? Color.green.opacity(0.10) : nil))
+        // the current-pane accent wins over it. Inset rounded
+        // rect, same selection language as pane rows.
+        .listRowBackground(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(isCurrent(entry.pane)
+                      ? Color.accentColor.opacity(0.14)
+                      : (entry.pinned == true
+                         ? Color.green.opacity(0.10) : Color.clear))
+                .padding(.horizontal, 8).padding(.vertical, 1))
         .contextMenu {
             Button {
                 togglePin(entry)
@@ -1502,11 +1619,16 @@ struct PaneListView: View {
                                count: groups.reduce(0) { $0 + $1.group.panes.count },
                                panes: groups.flatMap { $0.group.panes },
                                defaultExpanded: true)
-                    NavigationLink {
-                        BotsView(api: client, hosts: hosts,
-                                 onOpenPane: openPaneById)
-                    } label: {
-                        Text("管理").font(.caption)
+                    if isEmbedded {
+                        Button("管理") { showBotsManage = true }
+                            .font(.caption).buttonStyle(.plain)
+                    } else {
+                        NavigationLink {
+                            BotsView(api: client, hosts: hosts,
+                                     onOpenPane: openPaneById)
+                        } label: {
+                            Text("管理").font(.caption)
+                        }
                     }
                 }
             }
@@ -1869,7 +1991,6 @@ struct PaneListView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("修改分 Chat 名称")
             }
-            currentCheck(pane.id)
         }
         .contentShape(Rectangle())
     }
@@ -2153,25 +2274,38 @@ struct PaneListView: View {
         }
     }
 
+    private func dshChatLabel(_ session: DSHSession) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(session.active == true ? Color.blue
+                      : Color.gray.opacity(0.5))
+                .frame(width: 8, height: 8)
+            if let n = session.number {
+                Text("#\(n)").font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+            Text(session.displayTitle).lineLimit(1)
+            Spacer()
+        }
+        .contentShape(Rectangle())
+    }
+
     @ViewBuilder
     private func dshChatRow(_ session: DSHSession) -> some View {
         HStack(spacing: 6) {
-            NavigationLink {
-                DSHChatView(api: client, session: session)
-            } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(session.active == true ? Color.blue
-                              : Color.gray.opacity(0.5))
-                        .frame(width: 8, height: 8)
-                    if let n = session.number {
-                        Text("#\(n)").font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
+            Group {
+                if isEmbedded {
+                    Button { openedDSH = session } label: {
+                        dshChatLabel(session)
                     }
-                    Text(session.displayTitle).lineLimit(1)
-                    Spacer()
+                    .buttonStyle(.plain)
+                } else {
+                    NavigationLink {
+                        DSHChatView(api: client, session: session)
+                    } label: {
+                        dshChatLabel(session)
+                    }
                 }
-                .contentShape(Rectangle())
             }
             if session.managed == true {
                 Button {
@@ -2312,10 +2446,15 @@ struct PaneListView: View {
         }
         Group {
             if chat.scope == "r" || chat.scope == "w" {
-                NavigationLink {
-                    ImportedMessagesView(api: client, chat: chat)
-                } label: {
-                    label
+                if isEmbedded {
+                    Button { presentedImport = chat } label: { label }
+                        .buttonStyle(.plain)
+                } else {
+                    NavigationLink {
+                        ImportedMessagesView(api: client, chat: chat)
+                    } label: {
+                        label
+                    }
                 }
             } else if let urlText = chat.url, let url = URL(string: urlText) {
                 Link(destination: url) { label }
@@ -2327,10 +2466,16 @@ struct PaneListView: View {
                                   bottom: 3, trailing: 12))
         .contextMenu {
             if chat.scope == "r" || chat.scope == "w" {
-                NavigationLink {
-                    ImportedMessagesView(api: client, chat: chat)
-                } label: {
-                    Label("打开", systemImage: "bubble.left.and.bubble.right")
+                if isEmbedded {
+                    Button { presentedImport = chat } label: {
+                        Label("打开", systemImage: "bubble.left.and.bubble.right")
+                    }
+                } else {
+                    NavigationLink {
+                        ImportedMessagesView(api: client, chat: chat)
+                    } label: {
+                        Label("打开", systemImage: "bubble.left.and.bubble.right")
+                    }
                 }
             }
             if let urlText = chat.url, let url = URL(string: urlText) {
@@ -2453,12 +2598,21 @@ struct PaneListView: View {
         }
     }
 
-    private func paneRowBackground(_ pane: Pane) -> Color? {
-        if isCurrent(pane.id) { return Color.accentColor.opacity(0.12) }
-        if statuses[pane.id]?.needsInput == true {
-            return Color.orange.opacity(0.10)
+    /// Selection / needs-input wash as an inset rounded rect
+    /// (Muse-style), not a full-bleed row fill.
+    @ViewBuilder
+    private func paneRowBackground(_ pane: Pane) -> some View {
+        if isCurrent(pane.id) {
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color.accentColor.opacity(0.14))
+                .padding(.horizontal, 8).padding(.vertical, 1)
+        } else if statuses[pane.id]?.needsInput == true {
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color.orange.opacity(0.10))
+                .padding(.horizontal, 8).padding(.vertical, 1)
+        } else {
+            Color.clear
         }
-        return nil
     }
 
     private func paneLinkLabel(_ pane: Pane) -> some View {
@@ -2466,7 +2620,8 @@ struct PaneListView: View {
             VStack(alignment: .leading, spacing: 2) {
                 PaneRow(pane: pane, status: statuses[pane.id],
                         titleOverride: paneTitle(pane),
-                        isFavorite: favoriteIds.contains(pane.id))
+                        isFavorite: favoriteIds.contains(pane.id),
+                        compact: isEmbedded)
                 if let hit = contentHits[pane.id],
                    let snippet = hit.snippet {
                     HStack(alignment: .top, spacing: 4) {
@@ -2486,16 +2641,19 @@ struct PaneListView: View {
                     .accessibilityLabel("未读")
             }
             if isEmbedded {
-                // Child tap gesture wins over the row's tap
-                // gesture; a nested Button could double-fire
-                // with it (star + open).
-                Image(systemName: favoriteIds.contains(pane.id) ? "star.fill" : "star")
-                    .foregroundStyle(favoriteIds.contains(pane.id) ? .yellow : .secondary)
-                    .font(.caption)
-                    .contentShape(Rectangle())
-                    .onTapGesture { toggleFavorite(pane) }
-                    .accessibilityLabel(favoriteIds.contains(pane.id) ? "取消收藏" : "收藏")
-                    .accessibilityAddTraits(.isButton)
+                // Drawer rows stay clean: the star only shows
+                // on favorites (toggle via long-press menu);
+                // tap gesture, not a Button, so it cannot
+                // double-fire with the row's open gesture.
+                if favoriteIds.contains(pane.id) {
+                    Image(systemName: "star.fill")
+                        .foregroundStyle(.yellow)
+                        .font(.caption)
+                        .contentShape(Rectangle())
+                        .onTapGesture { toggleFavorite(pane) }
+                        .accessibilityLabel("取消收藏")
+                        .accessibilityAddTraits(.isButton)
+                }
             } else {
                 Button {
                     toggleFavorite(pane)
@@ -2507,7 +2665,6 @@ struct PaneListView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(favoriteIds.contains(pane.id) ? "取消收藏" : "收藏")
             }
-            currentCheck(pane.id)
         }
     }
 
@@ -3113,8 +3270,46 @@ struct PaneRow: View {
     /// multi-pane shows "pane <index> · <command>".
     var targetLabel: String?
     var isFavorite = false
+    /// Drawer form: Muse-style two lines — status dot, title,
+    /// one meta line (#number · target). No badge stack.
+    var compact = false
 
     var body: some View {
+        if compact {
+            HStack(spacing: 8) {
+                Circle().fill(statusColor).frame(width: 8, height: 8)
+                    .accessibilityLabel(statusLabel)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(titleOverride ?? pane.displayTitle)
+                        .font(.subheadline).lineLimit(1)
+                    Text(compactMeta)
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 4)
+                if status?.needsInput == true {
+                    Text("等你").font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(.orange, in: Capsule())
+                }
+            }
+            .padding(.vertical, 3)
+        } else {
+            fullBody
+        }
+    }
+
+    private var compactMeta: String {
+        var parts: [String] = []
+        if let n = pane.number { parts.append("#\(n)") }
+        let target = targetLabel ?? defaultTarget
+        if !target.isEmpty { parts.append(target) }
+        if let path = pane.path, !path.isEmpty { parts.append(path) }
+        return parts.joined(separator: " · ")
+    }
+
+    private var fullBody: some View {
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 6) {
                 Circle()
@@ -3542,38 +3737,74 @@ struct SessionSwitcherView: View {
 }
 
 extension View {
-    /// Left slide-in sidebar: 85% width panel over a dimmed
-    /// scrim; tapping the scrim closes. Replaces the old
-    /// bottom-sheet session switcher.
+    /// Left slide-in sidebar, Muse-style: an 86% solid panel
+    /// over a dimmed scrim, tapping the scrim closes.
+    ///
+    /// Presented as a fullScreenCover with a clear background,
+    /// NOT an overlay: the overlay form lived inside the
+    /// navigation stack, so it could not cover the nav/tab
+    /// bars, the underlying large title and search field showed
+    /// through the translucent panel edges, and both nav bars
+    /// rendered on top of each other (2026-12-20 screenshot).
+    /// The cover sits above everything, blocks interaction
+    /// with the page behind, and the panel geometry is plain
+    /// GeometryReader fractions — no containerRelativeFrame.
     func sessionDrawer<Content: View>(
         isPresented: Binding<Bool>,
         @ViewBuilder content: @escaping () -> Content
     ) -> some View {
-        overlay {
-            if isPresented.wrappedValue {
-                ZStack(alignment: .leading) {
-                    Color.black.opacity(0.35)
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                isPresented.wrappedValue = false
-                            }
-                        }
-                    content()
-                        .containerRelativeFrame(.horizontal) { width, _ in
-                            width * 0.85
-                        }
-                        .frame(maxHeight: .infinity)
-                        .background(Color.twSystemBackground)
-                        .shadow(color: .black.opacity(0.25),
-                                radius: 16, x: 4)
-                        .transition(.move(edge: .leading))
-                }
-                .ignoresSafeArea()
-            }
+        fullScreenCover(isPresented: isPresented) {
+            SessionDrawerCover(isPresented: isPresented,
+                               content: content)
+                .presentationBackground(.clear)
+                .transaction { $0.disablesAnimations = true }
         }
-        .animation(.easeInOut(duration: 0.25),
-                   value: isPresented.wrappedValue)
+    }
+}
+
+/// Drawer panel + scrim with its own slide animation (the
+/// cover's own presentation animation is disabled above).
+/// Selecting a pane (or the header ×, routed through the
+/// owner's onCloseEmbedded) flips isPresented and the cover
+/// dismisses immediately; scrim tap animates out first.
+private struct SessionDrawerCover<Content: View>: View {
+    @Binding var isPresented: Bool
+    let content: () -> Content
+    @State private var shown = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let panelWidth = geo.size.width * 0.86
+            ZStack(alignment: .leading) {
+                Color.black.opacity(shown ? 0.4 : 0)
+                    .ignoresSafeArea()
+                    .onTapGesture { close() }
+                content()
+                    .frame(width: panelWidth)
+                    .frame(maxHeight: .infinity)
+                    .safeAreaPadding(.top, geo.safeAreaInsets.top)
+                    .safeAreaPadding(.bottom, geo.safeAreaInsets.bottom)
+                    .background(Color.twSystemBackground)
+                    .clipShape(UnevenRoundedRectangle(
+                        topLeadingRadius: 0, bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 20,
+                        topTrailingRadius: 20))
+                    .shadow(color: .black.opacity(0.3),
+                            radius: 18, x: 6)
+                    .offset(x: shown ? 0 : -(panelWidth + 24))
+            }
+            .ignoresSafeArea()
+        }
+        .onAppear {
+            withAnimation(.easeOut(duration: 0.28)) { shown = true }
+        }
+    }
+
+    private func close() {
+        withAnimation(.easeIn(duration: 0.22)) { shown = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+            isPresented = false
+        }
     }
 }
 
