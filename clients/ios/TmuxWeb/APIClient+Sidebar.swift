@@ -25,11 +25,6 @@ extension APIClient {
             method: "POST", jsonBody: body))
     }
 
-    func renameWindow(paneId: String, name: String) async throws {
-        try await twSendVoid(try twRequest(
-            "/api/panes/\(Self.encodePaneId(paneId))/rename",
-            method: "POST", jsonBody: ["name": name]))
-    }
 
     func recentList(limit: Int = 20) async throws -> [HomeRecent] {
         struct Resp: Decodable { var recent: [HomeRecent]? }
