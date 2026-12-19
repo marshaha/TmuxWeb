@@ -7,3 +7,6 @@ cryptography>=42,<47
 PyYAML>=6,<7
 tomli-w>=1,<2
 python-dotenv>=1,<2
+# APNs push transport (HTTP/2). Optional at runtime: without it the
+# push sender logs and no-ops; listed so fresh installs get push.
+httpx[http2]>=0.27,<1
