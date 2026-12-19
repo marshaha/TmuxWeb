@@ -51,6 +51,9 @@ struct Host: Decodable, Identifiable, Hashable {
     var panes: [Pane]?
     /// dsh structured chats ride on the owner host row.
     var chatSessions: [DSHSession]?
+    /// dsh workspaces in the harness's own order; empty ones stay
+    /// listed in the sidebar tree (web dshGroups).
+    var dshWorkspaces: [DSHWorkspace]?
 
     var displayName: String { name ?? id }
     var isOnline: Bool { status == nil || status == "online" }
@@ -70,6 +73,7 @@ struct Host: Decodable, Identifiable, Hashable {
         case id, name, kind, status, stale, error, panes
         case listingState = "listing_state"
         case chatSessions = "chat_sessions"
+        case dshWorkspaces = "dsh_workspaces"
     }
 
     init(from decoder: Decoder) throws {
@@ -83,6 +87,7 @@ struct Host: Decodable, Identifiable, Hashable {
         error = c.flexibleString(forKey: .error)
         panes = try? c.decode([Pane].self, forKey: .panes)
         chatSessions = try? c.decode([DSHSession].self, forKey: .chatSessions)
+        dshWorkspaces = try? c.decode([DSHWorkspace].self, forKey: .dshWorkspaces)
     }
 }
 

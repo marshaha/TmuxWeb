@@ -128,15 +128,20 @@ extension APIClient {
 
     /// Create a bot (botName set, botId empty) or a new chat on an
     /// existing bot (botId set). Returns the created session/panes.
+    /// Pass chatId to reuse an id from a failed attempt (web
+    /// sidebar-bots keeps it on the button): the server treats a
+    /// repeated chat_id as the same chat, so a retry after a lost
+    /// response does not create a duplicate. Nil mints a fresh id.
     func createBotChat(host: String, botId: String = "", botName: String = "",
                        agent: String, name: String,
+                       chatId: String? = nil,
                        inheritSkills: Bool = true,
                        inheritMcp: Bool = true) async throws -> BotSessionResult {
         var body: [String: Any] = [
             "host": host,
             "name": name,
             "agent": agent,
-            "chat_id": Self.newChatId(),
+            "chat_id": chatId ?? Self.newChatId(),
             "inherit_skills": inheritSkills,
             "inherit_mcp": inheritMcp,
             "create_dir": true,

@@ -25,6 +25,7 @@ struct MainTabView: View {
     @State private var openedPane: Pane?
     @State private var selectedTab = 0
     @State private var shareSlug: String?
+    @State private var importShareURL: String?
     @State private var needsBadge = 0
     @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
     @AppStorage("appLayout") private var layoutRaw = AppLayout.auto.rawValue
@@ -61,6 +62,12 @@ struct MainTabView: View {
                         }
                     }
             }
+        }
+        .sheet(isPresented: Binding(
+            get: { importShareURL != nil },
+            set: { if !$0 { importShareURL = nil } })) {
+            ImportChatFormView(api: client,
+                               initialURL: importShareURL ?? "") {}
         }
         .onChange(of: model.pendingDeepLink) { _, link in
             if let link { consume(link) }
@@ -184,6 +191,9 @@ struct MainTabView: View {
             open(paneId)
         case .share(let slug):
             shareSlug = slug
+        case .importShare(let url):
+            selectedTab = 1
+            importShareURL = url
         case .needs:
             selectedTab = 3
         }
@@ -278,9 +288,28 @@ struct ServerSetupView: View {
     }
 }
 
+/// The one sidebar tree, shared by the 窗格 tab and the session
+/// drawer (web: the same sidebar DOM slides in on mobile).
+/// Embedded mode is the drawer form: inline 切换会话 title instead
+/// of the large TmuxWeb title, no sidebar/jump toolbar buttons,
+/// and tapping a pane calls onSelectEmbedded (swap in place and
+/// close the drawer) instead of pushing / presenting. Search,
+/// 主机/项目/Bot segments, recents/favorites, workspace tabs and
+/// the 20s poll are the same code in both forms; the drawer only
+/// instantiates this view while presented, so its .task polls
+/// start on open (immediate load) and cancel on close.
 struct PaneListView: View {
     @Environment(AppModel.self) private var model
     let client: APIClient
+    /// Drawer only: the pane currently on screen behind the
+    /// drawer; highlighted with a checkmark in the tree and as
+    /// the active workspace tab.
+    var embeddedCurrent: Pane? = nil
+    /// Drawer only: pane tap handler. Non-nil selects embedded
+    /// mode.
+    var onSelectEmbedded: ((Pane) -> Void)? = nil
+    /// Drawer only: the 关闭 toolbar button.
+    var onCloseEmbedded: (() -> Void)? = nil
     /// Cold start: paint the cached hosts list (6h TTL) immediately;
     /// the first poll replaces it and re-saves the raw body.
     @State private var hosts: [Host] = OfflineCache.cachedHosts() ?? []
@@ -310,6 +339,7 @@ struct PaneListView: View {
     @State private var recentRenameText = ""
     @State private var newProjectText = ""
     @State private var showNewProject = false
+    @State private var editingProject: ProjectEditorTarget?
     @State private var previewPane: Pane?
     @State private var projects = PaneProjects()
     @State private var favoriteIds: Set<String> = []
@@ -328,6 +358,45 @@ struct PaneListView: View {
     @State private var contentProgress: PaneContentProgress?
     @State private var showSidebar = false
     @State private var recentsExpanded = false
+    /// Extra rows granted per tree section by 展开更多 taps
+    /// (row-budget paging, web treePage). Session-only, like
+    /// web's treePages map; expand/collapse memory is separate
+    /// (sidebarExpanded) and untouched by paging.
+    @State private var treeLimits: [String: Int] = [:]
+    /// New bot chat retry state (web sidebar-bots newChat: the
+    /// plus button keeps its chat_id in dataset across a failed
+    /// attempt, so a retry after a lost response reuses the id
+    /// and the server dedupes instead of creating a second
+    /// chat). Single slot: cleared on success, and replaced
+    /// (fresh id) when a different bot is tapped.
+    @State private var pendingBotChat: PendingBotChat?
+    @State private var botChatFailure: BotChatFailure?
+    @State private var creatingBotChats: Set<String> = []
+    /// DSH sidebar management (web dshManage): one prompt /
+    /// confirmation at a time, mirroring the web dialogs.
+    @State private var dshNewWorkspacePath: String?
+    @State private var dshRenameWorkspace: DSHWorkspace?
+    @State private var dshRenameText = ""
+    @State private var dshRemoveWorkspace: DSHWorkspaceGroup?
+    @State private var dshRenameChat: DSHSession?
+    @State private var dshArchiveChat: DSHSession?
+    @State private var dshStopArchiveChat: DSHSession?
+    @State private var openedDSH: DSHSession?
+    @State private var importedChats: [ImportedChat] = []
+    @State private var showImportShare = false
+    @State private var removingImport: ImportedChat?
+
+    struct PendingBotChat {
+        var key: String
+        var chatId: String
+    }
+
+    struct BotChatFailure {
+        var key: String
+        var host: Host
+        var group: BotGroup
+        var message: String
+    }
 
     enum GroupMode: String, CaseIterable { case host = "主机", project = "项目", bot = "Bot" }
     struct BotActivityTarget: Identifiable {
@@ -343,6 +412,106 @@ struct PaneListView: View {
 
     private var allPanes: [Pane] { hosts.flatMap { $0.panes ?? [] } }
 
+    private var isEmbedded: Bool { onSelectEmbedded != nil }
+
+    private var isSearching: Bool {
+        !search.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// Workspace-tab highlight (web .workspace-tab[aria-current]):
+    /// the drawer's current pane, else the most recently opened
+    /// tab (recordTab moves the opened pane to the end).
+    private var activeTabId: String? { embeddedCurrent?.id ?? tabs.last }
+
+    // MARK: - row-budget paging (web treePage, 120-row budget)
+    //
+    // Web divides a global 120-row budget down the tree and pages
+    // each level. Mobile equivalent, kept simple: when the tree
+    // would render over budget, every expanded section caps at
+    // 30 rows and grows by 30 per 展开更多 tap. Searching never
+    // truncates (web force-expands search hits). The estimate
+    // counts pane rows plus the duplicated favorites/recents
+    // rows; section headers ride along uncounted, so the real
+    // row count can exceed 120 somewhat — the cap is a render
+    // bound, not an exact budget.
+
+    private var overRowBudget: Bool {
+        // Recents render pinned rows in full plus at most 8
+        // unpinned (web MAX_ROWS), unless expanded.
+        let pinned = recents.filter { $0.pinned == true }.count
+        let recentRows = recentsExpanded ? recents.count
+            : pinned + min(recents.count - pinned, 8)
+        return allPanes.count + favoriteIds.count + recentRows > 120
+    }
+
+    /// Recent alias per pane (web TmuxRecents.nameFor: the pin
+    /// label, else the favorite title the server sends along).
+    private var recentAliases: [String: String] {
+        var aliases: [String: String] = [:]
+        for entry in recents {
+            let label = (entry.label ?? "").trimmingCharacters(in: .whitespaces)
+            let title = (entry.title ?? "").trimmingCharacters(in: .whitespaces)
+            let alias = label.isEmpty ? title : label
+            if !alias.isEmpty { aliases[entry.pane] = alias }
+        }
+        return aliases
+    }
+
+    /// Pane row title (web paneDisplayName): custom_name, else
+    /// the recent alias, else title, else window_name. Used by
+    /// the tree, favorites and the workspace tab strip alike.
+    private func paneTitle(_ pane: Pane) -> String {
+        if let custom = pane.customName, !custom.isEmpty { return custom }
+        if let alias = recentAliases[pane.id] { return alias }
+        if let title = pane.title, !title.isEmpty { return title }
+        return pane.windowName ?? pane.session ?? pane.id
+    }
+
+    /// Rows of a section to render now.
+    private func cappedCount(key: String, total: Int) -> Int {
+        guard !isSearching, overRowBudget else { return total }
+        return min(total, 30 + (treeLimits[key] ?? 0))
+    }
+
+    @ViewBuilder
+    private func moreRowsButton(key: String, total: Int, shown: Int,
+                                leading: CGFloat = 12) -> some View {
+        if shown < total {
+            Button {
+                treeLimits[key, default: 0] += 30
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                    Text("展开更多（还有 \(total - shown)）")
+                }
+                .font(.caption)
+                .foregroundStyle(Color.accentColor)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .listRowInsets(EdgeInsets(top: 3, leading: leading,
+                                      bottom: 3, trailing: 12))
+        }
+    }
+
+    /// Drawer current-pane marker (web .pane.selected): accent
+    /// row background + checkmark. Only embedded mode has a
+    /// current pane; the list page has no selection concept.
+    private func isCurrent(_ paneId: String) -> Bool {
+        isEmbedded && paneId == embeddedCurrent?.id
+    }
+
+    @ViewBuilder
+    private func currentCheck(_ paneId: String) -> some View {
+        if isCurrent(paneId) {
+            Image(systemName: "checkmark")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(Color.accentColor)
+                .accessibilityLabel("当前窗格")
+        }
+    }
+
     private func openPaneById(_ paneId: String) {
         openPane(allPanes.first(where: { $0.id == paneId }) ?? Pane(id: paneId))
     }
@@ -350,7 +519,12 @@ struct PaneListView: View {
     private func openPane(_ pane: Pane) {
         markSeen(pane.id)
         recordTab(pane.id)
-        gridPane = pane
+        if let onSelectEmbedded {
+            // Drawer: swap in place; the owner closes the drawer.
+            onSelectEmbedded(pane)
+        } else {
+            gridPane = pane
+        }
     }
 
     private var groupBar: some View {
@@ -378,6 +552,27 @@ struct PaneListView: View {
 
     private var paneList: some View {
         List {
+            if let failure = botChatFailure {
+                HStack(spacing: 8) {
+                    Text(failure.message).foregroundStyle(.red)
+                    Spacer()
+                    Button("重试") {
+                        newBotChat(host: failure.host, group: failure.group)
+                    }
+                    .disabled(creatingBotChats.contains(failure.key))
+                    Button {
+                        // Dismissing keeps the pending chat_id:
+                        // tapping ＋ on the same bot still retries
+                        // with the same id.
+                        botChatFailure = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭提示")
+                }
+            }
             if let error {
                 Text(error).foregroundStyle(.red)
             }
@@ -396,7 +591,16 @@ struct PaneListView: View {
                 }
             }
             if !search.trimmingCharacters(in: .whitespaces).isEmpty {
-                Text("命中 \(filteredPanes.count) 个")
+                // Web counts imported-share hits in the same total.
+                let importHits = groupMode == .host
+                    ? importedChats.filter { chat in
+                        PaneContentSearch.terms(from: search).allSatisfy {
+                            (chat.displayName + " " + (chat.url ?? ""))
+                                .lowercased().contains($0)
+                        }
+                    }.count
+                    : 0
+                Text("命中 \(filteredPanes.count + importHits) 个")
                     .font(.caption).foregroundStyle(.secondary)
                     .listRowInsets(EdgeInsets(top: 2, leading: 12,
                                               bottom: 2, trailing: 12))
@@ -411,6 +615,7 @@ struct PaneListView: View {
                 favoritesSection
                 if groupMode == .host {
                     hostSections
+                    importedSection
                 } else {
                     projectSections
                 }
@@ -436,26 +641,41 @@ struct PaneListView: View {
                 if !tabs.isEmpty { tabStrip }
                 paneList
             }
-            .navigationTitle("TmuxWeb")
+            .navigationTitle(isEmbedded ? "切换会话" : "TmuxWeb")
+            .navigationBarTitleDisplayMode(isEmbedded ? .inline : .automatic)
             .searchable(text: $search, prompt: "编号 / 标题 / 路径")
             .navigationDestination(for: Pane.self) { pane in
                 PaneDetailView(client: client, pane: pane)
                     .onAppear { markSeen(pane.id); recordTab(pane.id) }
             }
+            .navigationDestination(item: $openedDSH) { session in
+                DSHChatView(api: client, session: session)
+            }
             .toolbar {
                 ToolbarItemGroup(placement: .topBarLeading) {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            showSidebar = true
+                    if isEmbedded {
+                        // Drawer form: no nested drawer / jump
+                        // buttons, just 关闭 (jump stays reachable
+                        // by searching the number).
+                        Button("关闭") {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                onCloseEmbedded?()
+                            }
                         }
-                    } label: {
-                        Image(systemName: "sidebar.left")
+                    } else {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                showSidebar = true
+                            }
+                        } label: {
+                            Image(systemName: "sidebar.left")
+                        }
+                        .accessibilityLabel("侧边栏")
+                        Button { showJump = true } label: {
+                            Image(systemName: "number")
+                        }
+                        .accessibilityLabel("按编号跳转")
                     }
-                    .accessibilityLabel("侧边栏")
-                    Button { showJump = true } label: {
-                        Image(systemName: "number")
-                    }
-                    .accessibilityLabel("按编号跳转")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
@@ -513,7 +733,10 @@ struct PaneListView: View {
                         }
                         NavigationLink {
                             GridWorkspaceView(client: client, panes: allPanes) { pane in
-                                gridPane = pane
+                                // openPane, not gridPane directly:
+                                // embedded (drawer) must swap via
+                                // onSelectEmbedded, not present.
+                                openPane(pane)
                             }
                         } label: {
                             Label("网格工作区", systemImage: "rectangle.split.2x2")
@@ -581,6 +804,177 @@ struct PaneListView: View {
                 TextField("项目名", text: $newProjectText)
                 Button("取消", role: .cancel) { newProjectText = "" }
                 Button("创建") { createProject() }
+            }
+            .sheet(item: $editingProject) { target in
+                ProjectMembersEditorView(
+                    api: client, name: target.name, panes: allPanes,
+                    projects: projects,
+                    titleFor: { paneTitle($0) }) {
+                    Task {
+                        if let p = try? await client.paneProjects() {
+                            projects = p
+                        }
+                    }
+                }
+            }
+            .alert("添加 dsh 工作区", isPresented: Binding(
+                get: { dshNewWorkspacePath != nil },
+                set: { if !$0 { dshNewWorkspacePath = nil } })) {
+                TextField("服务器上的文件夹路径",
+                          text: Binding(
+                            get: { dshNewWorkspacePath ?? "" },
+                            set: { dshNewWorkspacePath = $0 }))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("取消", role: .cancel) { dshNewWorkspacePath = nil }
+                Button("添加") {
+                    let path = (dshNewWorkspacePath ?? "")
+                        .trimmingCharacters(in: .whitespaces)
+                    dshNewWorkspacePath = nil
+                    if !path.isEmpty {
+                        Task {
+                            do {
+                                try await client.dshCreateWorkspace(path: path)
+                                await load(refresh: true)
+                            } catch {
+                                self.error = "dsh 操作失败：\(error.localizedDescription)"
+                            }
+                        }
+                    }
+                }
+            } message: {
+                Text("dsh 所在服务器上的文件夹路径。文件夹不存在时会创建。")
+            }
+            .alert("改工作区名", isPresented: Binding(
+                get: { dshRenameWorkspace != nil },
+                set: { if !$0 { dshRenameWorkspace = nil } })) {
+                TextField("新名称（最长 120 字）", text: $dshRenameText)
+                Button("取消", role: .cancel) { dshRenameWorkspace = nil }
+                Button("改名") {
+                    if let ws = dshRenameWorkspace {
+                        let title = dshRenameText
+                            .trimmingCharacters(in: .whitespaces)
+                        dshRenameWorkspace = nil
+                        if !title.isEmpty {
+                            Task {
+                                do {
+                                    try await client.dshRenameWorkspace(
+                                        id: ws.id, title: title)
+                                    await load(refresh: true)
+                                } catch {
+                                    self.error = "dsh 操作失败：\(error.localizedDescription)"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .alert("改对话名", isPresented: Binding(
+                get: { dshRenameChat != nil },
+                set: { if !$0 { dshRenameChat = nil } })) {
+                TextField("新名称（最长 120 字）", text: $dshRenameText)
+                Button("取消", role: .cancel) { dshRenameChat = nil }
+                Button("改名") {
+                    if let chat = dshRenameChat {
+                        let title = dshRenameText
+                            .trimmingCharacters(in: .whitespaces)
+                        dshRenameChat = nil
+                        if !title.isEmpty {
+                            Task {
+                                do {
+                                    try await client.dshRenameSession(
+                                        sid: chat.sid, title: title)
+                                    await load(refresh: true)
+                                } catch {
+                                    self.error = "dsh 操作失败：\(error.localizedDescription)"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .confirmationDialog("移除 dsh 工作区",
+                                isPresented: Binding(
+                                    get: { dshRemoveWorkspace != nil },
+                                    set: { if !$0 { dshRemoveWorkspace = nil } }),
+                                titleVisibility: .visible) {
+                Button("移除", role: .destructive) {
+                    if let group = dshRemoveWorkspace {
+                        dshRemoveWorkspace = nil
+                        Task {
+                            do {
+                                try await client.dshDeleteWorkspace(id: group.id)
+                                await load(refresh: true)
+                            } catch {
+                                self.error = "dsh 操作失败：\(error.localizedDescription)"
+                            }
+                        }
+                    }
+                }
+                Button("取消", role: .cancel) { dshRemoveWorkspace = nil }
+            } message: {
+                let count = dshRemoveWorkspace?.chats.count ?? 0
+                Text("「\(dshRemoveWorkspace?.label ?? "")」只从列表移除：文件夹、文件和对话记录都会保留。"
+                     + (count > 0 ? "其中 \(count) 个对话会回到「未指定工作区」。" : ""))
+            }
+            .confirmationDialog("归档 dsh 对话",
+                                isPresented: Binding(
+                                    get: { dshArchiveChat != nil },
+                                    set: { if !$0 { dshArchiveChat = nil } }),
+                                titleVisibility: .visible) {
+                Button("归档", role: .destructive) {
+                    if let chat = dshArchiveChat {
+                        dshArchiveChat = nil
+                        dshArchive(chat, stop: false)
+                    }
+                }
+                Button("取消", role: .cancel) { dshArchiveChat = nil }
+            } message: {
+                Text("「\(dshArchiveChat?.displayTitle ?? "")」从列表隐藏，记录保留，可在 dsh 里恢复。")
+            }
+            .confirmationDialog("对话还在运行",
+                                isPresented: Binding(
+                                    get: { dshStopArchiveChat != nil },
+                                    set: { if !$0 { dshStopArchiveChat = nil } }),
+                                titleVisibility: .visible) {
+                Button("停止并归档", role: .destructive) {
+                    if let chat = dshStopArchiveChat {
+                        dshStopArchiveChat = nil
+                        dshArchive(chat, stop: true)
+                    }
+                }
+                Button("取消", role: .cancel) { dshStopArchiveChat = nil }
+            } message: {
+                Text("这个对话有正在进行的任务。归档会先停止它。")
+            }
+            .sheet(isPresented: $showImportShare) {
+                ImportChatFormView(api: client) {
+                    if let imported = try? await client.importedChats() {
+                        importedChats = imported.chats ?? []
+                    }
+                }
+            }
+            .confirmationDialog("移除「\(removingImport?.displayName ?? "")」？",
+                                isPresented: Binding(
+                                    get: { removingImport != nil },
+                                    set: { if !$0 { removingImport = nil } }),
+                                titleVisibility: .visible) {
+                Button("移除", role: .destructive) {
+                    if let chat = removingImport {
+                        removingImport = nil
+                        Task {
+                            do {
+                                try await client.deleteImportedChat(id: chat.id)
+                                importedChats.removeAll { $0.id == chat.id }
+                            } catch {
+                                self.error = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+                Button("取消", role: .cancel) { removingImport = nil }
+            } message: {
+                Text("只移除本机保存的导入记录，不影响原分享。")
             }
             .sheet(item: $previewPane) { pane in
                 NavigationStack {
@@ -658,16 +1052,7 @@ struct PaneListView: View {
             .task { await pollStatuses() }
             .task { await loadAux() }
             .task(id: groupMode) {
-                if !search.trimmingCharacters(in: .whitespaces).isEmpty {
-                Text("命中 \(filteredPanes.count) 个")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .listRowInsets(EdgeInsets(top: 2, leading: 12,
-                                              bottom: 2, trailing: 12))
-                if filteredPanes.isEmpty && contentProgress?.finished != false {
-                    Text("没有匹配的会话").foregroundStyle(.secondary)
-                }
-            }
-            if groupMode == .bot { await loadBotCatalog() }
+                if groupMode == .bot { await loadBotCatalog() }
             }
             .sheet(item: $botActivity) { target in
                 BotActivityView(client: client, host: target.host,
@@ -678,10 +1063,18 @@ struct PaneListView: View {
                 }
             }
             .task(id: search) { await sidebarContentSearch() }
+            .onChange(of: search) { _, _ in
+                // Web clears treePages when the query changes.
+                treeLimits = [:]
+            }
             .sessionDrawer(isPresented: $showSidebar) {
-                SessionSwitcherView(client: client, current: nil,
-                                    panes: allPanes,
-                                    onClose: { showSidebar = false }) { pane in
+                // Same tree, embedded; current = most recently
+                // opened pane so it highlights with a checkmark.
+                SessionSwitcherView(
+                    client: client,
+                    current: allPanes.first(where: { $0.id == tabs.last }),
+                    panes: allPanes,
+                    onClose: { showSidebar = false }) { pane in
                     showSidebar = false
                     openPane(pane)
                 }
@@ -692,10 +1085,14 @@ struct PaneListView: View {
     // MARK: - workspace tabs strip
 
     private var tabStrip: some View {
+        ScrollViewReader { proxy in
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(tabs, id: \.self) { paneId in
                     let pane = allPanes.first(where: { $0.id == paneId })
+                    // Web .workspace-tab[aria-current]: accent
+                    // marker + full-ink label on the active tab.
+                    let isActive = paneId == activeTabId
                     HStack(spacing: 4) {
                         Button {
                             openPaneById(paneId)
@@ -704,14 +1101,18 @@ struct PaneListView: View {
                                 if let n = pane?.number {
                                     Text("#\(n)").font(.caption2.monospaced())
                                 }
-                                Text(pane?.displayTitle ?? paneId)
-                                    .font(.caption).lineLimit(1)
+                                Text(pane.map { paneTitle($0) } ?? paneId)
+                                    .font(.caption.weight(isActive ? .semibold : .regular))
+                                    .lineLimit(1)
                                 if isUnread(paneId) {
                                     Circle().fill(.blue).frame(width: 6, height: 6)
                                 }
                             }
+                            .foregroundStyle(isActive ? Color.accentColor
+                                             : Color.primary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(isActive ? .isSelected : [])
                         Button {
                             removeTab(paneId)
                         } label: {
@@ -722,7 +1123,14 @@ struct PaneListView: View {
                         .accessibilityLabel("关闭标签")
                     }
                     .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(.quaternary, in: Capsule())
+                    .background(isActive ? Color.accentColor.opacity(0.16)
+                                : Color.secondary.opacity(0.12),
+                                in: Capsule())
+                    .overlay {
+                        Capsule().stroke(isActive ? Color.accentColor
+                                         : Color.clear, lineWidth: 1)
+                    }
+                    .id(paneId)
                     .contextMenu {
                         Button {
                             closeTabs(keeping: paneId, side: .left)
@@ -760,6 +1168,21 @@ struct PaneListView: View {
             .padding(.horizontal)
             .padding(.vertical, 4)
         }
+        .onAppear {
+            // Keep the active tab in view (drawer opens on the
+            // current pane's tab, which may sit off-screen).
+            if let activeTabId, tabs.contains(activeTabId) {
+                proxy.scrollTo(activeTabId, anchor: .center)
+            }
+        }
+        .onChange(of: activeTabId) { _, newValue in
+            if let newValue, tabs.contains(newValue) {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    proxy.scrollTo(newValue, anchor: .center)
+                }
+            }
+        }
+        }
     }
 
     private enum TabCloseSide { case left, right, others }
@@ -783,14 +1206,25 @@ struct PaneListView: View {
     @ViewBuilder
     private var recentsSection: some View {
         if !recents.isEmpty {
+            // Web recents block: pinned rows first in their own
+            // tinted group (all of them), then plain recents
+            // capped at 8 (MAX_ROWS) until expanded.
+            let pinned = recents.filter { $0.pinned == true }
+            let rest = recents.filter { $0.pinned != true }
             Section {
                 if isExpanded("recents", default: true) {
-                    // Web recents block caps at 8 rows.
-                    ForEach(recentsExpanded ? recents
-                            : Array(recents.prefix(8))) { entry in
+                    ForEach(pinned) { entry in recentRow(entry) }
+                    if !pinned.isEmpty && !rest.isEmpty {
+                        Divider()
+                            .listRowInsets(EdgeInsets(top: 2, leading: 12,
+                                                      bottom: 2, trailing: 12))
+                            .listRowSeparator(.hidden)
+                    }
+                    ForEach(recentsExpanded ? rest
+                            : Array(rest.prefix(8))) { entry in
                         recentRow(entry)
                     }
-                    if recents.count > 8 {
+                    if rest.count > 8 {
                         Button(recentsExpanded ? "收起" : "展开全部 \(recents.count) 条") {
                             recentsExpanded.toggle()
                         }
@@ -828,23 +1262,38 @@ struct PaneListView: View {
                     Text("#\(n)").font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
                 Text(entry.displayTitle == entry.pane
-                     ? (pane?.displayTitle ?? entry.pane) : entry.displayTitle)
+                     ? (pane.map { paneTitle($0) } ?? entry.pane)
+                     : entry.displayTitle)
+                    .fontWeight(entry.pinned == true ? .semibold : .regular)
                     .lineLimit(1)
                 if entry.favorite == true || favoriteIds.contains(entry.pane) {
                     Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow)
                 }
                 Spacer()
+                // Web shows the relative visit time on plain
+                // rows only (pinned rows carry no timestamp).
+                if entry.pinned != true,
+                   let when = Self.relativeTime(entry.visitedAt) {
+                    Text(when).font(.caption2).foregroundStyle(.tertiary)
+                }
                 if statuses[entry.pane]?.needsInput == true {
                     Text("待作答").font(.caption2.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(.orange, in: Capsule())
                 }
+                currentCheck(entry.pane)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 12))
+        // Pinned group tint (web .recent-pins green wash);
+        // the current-pane accent wins over it.
+        .listRowBackground(isCurrent(entry.pane)
+                           ? Color.accentColor.opacity(0.12)
+                           : (entry.pinned == true
+                              ? Color.green.opacity(0.10) : nil))
         .contextMenu {
             Button {
                 togglePin(entry)
@@ -877,6 +1326,19 @@ struct PaneListView: View {
         }
     }
 
+    /// Web recents relativeTime: 刚刚 / N 分钟 / N 小时 / N 天.
+    /// Nil (no label) for a missing stamp or a visit in the
+    /// future / this very second, matching web's empty string.
+    private static func relativeTime(_ visitedAt: Double?) -> String? {
+        guard let visitedAt, visitedAt > 0 else { return nil }
+        let seconds = max(0, Int((Date().timeIntervalSince1970 - visitedAt).rounded()))
+        if seconds == 0 { return nil }
+        if seconds < 60 { return "刚刚" }
+        if seconds < 3600 { return "\(seconds / 60) 分钟" }
+        if seconds < 86400 { return "\(seconds / 3600) 小时" }
+        return "\(seconds / 86400) 天"
+    }
+
     @ViewBuilder
     private func statusDot(_ paneId: String) -> some View {
         let st = statuses[paneId]
@@ -907,8 +1369,9 @@ struct PaneListView: View {
     }
 
     private func clearRecents() {
-        let entries = recents
-        recents = []
+        // Web 清空 drops plain recents only; pinned rows stay.
+        let entries = recents.filter { $0.pinned != true }
+        recents = recents.filter { $0.pinned == true }
         Task {
             for entry in entries {
                 try? await client.deleteRecent(paneId: entry.pane)
@@ -922,7 +1385,10 @@ struct PaneListView: View {
         if !favs.isEmpty {
             Section {
                 if isExpanded("favorites", default: true) {
-                    ForEach(favs) { pane in paneLink(pane) }
+                    let shown = cappedCount(key: "favorites", total: favs.count)
+                    ForEach(Array(favs.prefix(shown))) { pane in paneLink(pane) }
+                    moreRowsButton(key: "favorites", total: favs.count,
+                                   shown: shown)
                 }
             } header: {
                 collapseHeader(key: "favorites", title: "收藏", count: favs.count,
@@ -963,9 +1429,15 @@ struct PaneListView: View {
         if !groups.isEmpty {
             Section {
                 if isExpanded("bots", default: true) {
-                    ForEach(Array(groups.enumerated()), id: \.offset) { _, entry in
+                    // Bot chats inside each group already page
+                    // 8/+24; this caps the group rows themselves.
+                    let shown = cappedCount(key: "bots", total: groups.count)
+                    ForEach(Array(groups.prefix(shown).enumerated()),
+                            id: \.offset) { _, entry in
                         botRow(host: entry.host, group: entry.group)
                     }
+                    moreRowsButton(key: "bots", total: groups.count,
+                                   shown: shown)
                 }
             } header: {
                 HStack {
@@ -986,16 +1458,24 @@ struct PaneListView: View {
 
     @ViewBuilder
     private var hostSections: some View {
-        ForEach(hosts) { host in
+        let shownHosts = cappedCount(key: "hosts", total: hosts.count)
+        ForEach(Array(hosts.prefix(shownHosts))) { host in
             let panes = filteredPanes(in: host)
-            let dsh = host.chatSessions ?? []
-            if !panes.isEmpty || (!dsh.isEmpty && search.isEmpty) {
+            let dsh = filteredDSHSessions(host)
+            let hasDSH = !dsh.isEmpty
+                || (!isSearching && !(host.dshWorkspaces ?? []).isEmpty)
+            if !panes.isEmpty || hasDSH {
                 Section {
                     if isExpanded("host:\(host.id)", default: host.isOnline) {
-                        ForEach(sessionGroups(panes), id: \.name) { group in
+                        let groups = sessionGroups(panes)
+                        let shown = cappedCount(key: "host:\(host.id)",
+                                                total: groups.count)
+                        ForEach(Array(groups.prefix(shown)), id: \.name) { group in
                             sessionRow(host: host, group: group)
                         }
-                        if !dsh.isEmpty && search.isEmpty {
+                        moreRowsButton(key: "host:\(host.id)",
+                                       total: groups.count, shown: shown)
+                        if hasDSH {
                             dshGroup(host: host, sessions: dsh)
                         }
                     }
@@ -1040,6 +1520,7 @@ struct PaneListView: View {
                 }
             }
         }
+        moreRowsButton(key: "hosts", total: hosts.count, shown: shownHosts)
     }
 
     @ViewBuilder
@@ -1096,13 +1577,17 @@ struct PaneListView: View {
             }
         }
         if isExpanded(key, default: true) {
-            ForEach(windowGroups(group.panes), id: \.key) { win in
+            let windows = windowGroups(group.panes)
+            let shown = cappedCount(key: key, total: windows.count)
+            ForEach(Array(windows.prefix(shown)), id: \.key) { win in
                 if win.panes.count == 1, let pane = win.panes.first {
                     paneLink(pane).padding(.leading, 10)
                 } else {
                     windowRow(host: host, session: group.name, win: win)
                 }
             }
+            moreRowsButton(key: key, total: windows.count, shown: shown,
+                           leading: 22)
         }
     }
 
@@ -1147,9 +1632,12 @@ struct PaneListView: View {
             }
         }
         if isExpanded(key, default: true) {
-            ForEach(win.panes) { pane in
+            let shown = cappedCount(key: key, total: win.panes.count)
+            ForEach(Array(win.panes.prefix(shown))) { pane in
                 paneLink(pane).padding(.leading, 21)
             }
+            moreRowsButton(key: key, total: win.panes.count, shown: shown,
+                           leading: 33)
         }
     }
 
@@ -1263,6 +1751,7 @@ struct PaneListView: View {
                                 in: RoundedRectangle(cornerRadius: 7))
             }
             .buttonStyle(.plain)
+            .disabled(creatingBotChats.contains(host.id + "/" + group.botId))
             .accessibilityLabel("为 \(group.label) 新建 Chat")
         }
         .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
@@ -1288,21 +1777,31 @@ struct PaneListView: View {
         }
     }
 
-    private func botChatLink(_ pane: Pane) -> some View {
-        NavigationLink(value: pane) {
-            HStack(spacing: 6) {
-                statusDot(pane.id)
-                Text(botChatTitle(pane)).font(.subheadline).lineLimit(1)
-                Spacer()
-                if statuses[pane.id]?.needsInput == true {
-                    Text("等你").font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(.orange, in: Capsule())
-                }
-                if isUnread(pane.id) {
-                    Circle().fill(.blue).frame(width: 8, height: 8)
-                }
+    private func botChatLabel(_ pane: Pane) -> some View {
+        HStack(spacing: 6) {
+            statusDot(pane.id)
+            Text(botChatTitle(pane)).font(.subheadline).lineLimit(1)
+            Spacer()
+            if statuses[pane.id]?.needsInput == true {
+                Text("等你").font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(.orange, in: Capsule())
+            }
+            if isUnread(pane.id) {
+                Circle().fill(.blue).frame(width: 8, height: 8)
+            }
+            if isEmbedded {
+                Image(systemName: "pencil")
+                    .font(.caption2).foregroundStyle(.tertiary)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        renameText = pane.customName ?? ""
+                        renamePane = pane
+                    }
+                    .accessibilityLabel("修改分 Chat 名称")
+                    .accessibilityAddTraits(.isButton)
+            } else {
                 Button {
                     renameText = pane.customName ?? ""
                     renamePane = pane
@@ -1313,9 +1812,24 @@ struct PaneListView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("修改分 Chat 名称")
             }
-            .contentShape(Rectangle())
+            currentCheck(pane.id)
+        }
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func botChatLink(_ pane: Pane) -> some View {
+        Group {
+            if isEmbedded {
+                botChatLabel(pane)
+                    .onTapGesture { openPane(pane) }
+                    .accessibilityAddTraits(.isButton)
+            } else {
+                NavigationLink(value: pane) { botChatLabel(pane) }
+            }
         }
         .listRowInsets(EdgeInsets(top: 3, leading: 46, bottom: 3, trailing: 12))
+        .listRowBackground(paneRowBackground(pane))
         .contextMenu { paneMenu(pane) }
         .task { await loadBotTopic(pane) }
     }
@@ -1341,65 +1855,458 @@ struct PaneListView: View {
     }
 
     private func newBotChat(host: Host, group: BotGroup) {
+        let key = host.id + "/" + group.botId
+        guard !creatingBotChats.contains(key) else { return }
+        // First attempt mints the chat_id; a retry of the same
+        // bot reuses it (server dedupes), tapping a different
+        // bot drops the pending id and mints a fresh one.
+        if pendingBotChat?.key != key {
+            pendingBotChat = PendingBotChat(key: key,
+                                            chatId: APIClient.newChatId())
+            if botChatFailure?.key != key { botChatFailure = nil }
+        }
+        guard let chatId = pendingBotChat?.chatId else { return }
+        creatingBotChats.insert(key)
         Task {
+            defer { creatingBotChats.remove(key) }
             do {
                 let result = try await client.createBotChat(
                     host: host.id, botId: group.botId,
                     agent: group.agent ?? group.panes.first?.provider ?? "",
-                    name: "chat")
+                    name: "chat", chatId: chatId)
+                guard let paneId = result.paneId else {
+                    // Web treats a pane-less response as a failed
+                    // attempt and keeps the chat_id for the retry.
+                    if pendingBotChat?.key == key {
+                        botChatFailure = BotChatFailure(
+                            key: key, host: host, group: group,
+                            message: "尚未收到窗格信息，请重试")
+                    }
+                    return
+                }
+                if pendingBotChat?.key == key { pendingBotChat = nil }
+                if botChatFailure?.key == key { botChatFailure = nil }
                 await load(refresh: true)
-                if let paneId = result.paneId { openPaneById(paneId) }
+                openPaneById(paneId)
             } catch {
-                self.error = error.localizedDescription
+                if pendingBotChat?.key == key {
+                    botChatFailure = BotChatFailure(
+                        key: key, host: host, group: group,
+                        message: error.localizedDescription)
+                }
             }
+        }
+    }
+
+    /// One dsh workspace group in the sidebar tree (web
+    /// TmuxSidebar.dshGroups): harness workspaces first in
+    /// server order and listed while empty, then chats whose
+    /// workspace is unmanaged grouped by workspace_id / label.
+    struct DSHWorkspaceGroup: Identifiable {
+        var key: String
+        var label: String
+        var id: String
+        var path: String?
+        var managed: Bool
+        var chats: [DSHSession]
+    }
+
+    private func dshGroups(host: Host, sessions: [DSHSession]) -> [DSHWorkspaceGroup] {
+        let root = "dsh-groups:\(host.id)"
+        var order: [String] = []
+        var byId: [String: DSHWorkspaceGroup] = [:]
+        var labels: [String: Int] = [:]
+        for ws in host.dshWorkspaces ?? [] {
+            let label = ws.title ?? ws.path ?? ws.id
+            if byId[ws.id] == nil { order.append(ws.id) }
+            byId[ws.id] = DSHWorkspaceGroup(
+                key: root + "/" + ws.id, label: label, id: ws.id,
+                path: ws.path, managed: true, chats: [])
+            labels[label, default: 0] += 1
+        }
+        for chat in sessions {
+            let label = chat.workspace ?? "未指定工作区"
+            let id = chat.workspaceId ?? label
+            if byId[id] == nil {
+                order.append(id)
+                byId[id] = DSHWorkspaceGroup(
+                    key: root + "/" + id, label: label, id: id,
+                    path: nil, managed: false, chats: [])
+                labels[label, default: 0] += 1
+            }
+            byId[id]?.chats.append(chat)
+        }
+        return order.compactMap { byId[$0] }.map { group in
+            var group = group
+            if (labels[group.label] ?? 0) > 1 {
+                group.label += " · " + String(group.id.prefix(6))
+            }
+            return group
+        }
+    }
+
+    /// Search filter for dsh chats (web filters them as panes);
+    /// empty workspace groups only list outside search.
+    private func filteredDSHSessions(_ host: Host) -> [DSHSession] {
+        let sessions = host.chatSessions ?? []
+        let terms = PaneContentSearch.terms(from: search)
+        if terms.isEmpty { return sessions }
+        return sessions.filter { session in
+            let hay = [session.displayTitle, session.workspace ?? "",
+                       session.provider ?? "",
+                       session.number.map { "#\($0)" } ?? ""]
+                .joined(separator: " ").lowercased()
+            return terms.allSatisfy { hay.contains($0) }
         }
     }
 
     @ViewBuilder
     private func dshGroup(host: Host, sessions: [DSHSession]) -> some View {
-        let key = "dsh:\(host.id)"
-        Button {
-            toggle(key, default: true)
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: isExpanded(key, default: true)
-                      ? "chevron.down" : "chevron.right")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .frame(width: 12)
-                Image(systemName: "bubble.left.and.bubble.right")
-                    .font(.caption).foregroundStyle(.secondary)
-                Text("结构化聊天").font(.subheadline.weight(.medium))
-                Spacer()
-                Text("\(sessions.count)").font(.caption).foregroundStyle(.secondary)
+        let key = "dsh-groups:\(host.id)"
+        let groups = dshGroups(host: host, sessions: sessions)
+            .filter { !isSearching || !$0.chats.isEmpty }
+        HStack(spacing: 6) {
+            Button {
+                toggle(key, default: true)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded(key, default: true)
+                          ? "chevron.down" : "chevron.right")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("dsh").font(.subheadline.weight(.medium))
+                    Spacer()
+                    Text("\(sessions.count)").font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Button {
+                // Web prefills the parent of a known workspace path.
+                let near = (host.dshWorkspaces ?? [])
+                    .compactMap { $0.path }
+                    .first { $0.hasPrefix("/") } ?? ""
+                if let slash = near.lastIndex(of: "/") {
+                    dshNewWorkspacePath = String(near[...slash])
+                } else {
+                    dshNewWorkspacePath = "/"
+                }
+            } label: {
+                Image(systemName: "plus").font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("添加 dsh 工作区")
+        }
+        if isExpanded(key, default: true) {
+            let shown = cappedCount(key: key, total: groups.count)
+            ForEach(Array(groups.prefix(shown))) { group in
+                dshWorkspaceRow(host: host, group: group)
+            }
+            moreRowsButton(key: key, total: groups.count, shown: shown,
+                           leading: 30)
+        }
+    }
+
+    @ViewBuilder
+    private func dshWorkspaceRow(host: Host,
+                                 group: DSHWorkspaceGroup) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                toggle(group.key, default: true)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded(group.key, default: true)
+                          ? "chevron.down" : "chevron.right")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    Image(systemName: "folder")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(group.label).font(.subheadline).lineLimit(1)
+                    Spacer()
+                    Text("\(group.chats.count)").font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if group.managed {
+                Button {
+                    dshRenameText = group.label
+                    dshRenameWorkspace = DSHWorkspace(id: group.id,
+                                                      title: group.label,
+                                                      path: group.path)
+                } label: {
+                    Image(systemName: "pencil").font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("改工作区名")
+                Button {
+                    dshRemoveWorkspace = group
+                } label: {
+                    Image(systemName: "trash").font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("移除工作区")
+                Button {
+                    dshNewChat(workspaceId: group.id)
+                } label: {
+                    Image(systemName: "plus").font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("在此工作区新建对话")
             }
         }
-        .buttonStyle(.plain)
-        if isExpanded(key, default: true) {
-            ForEach(sessions) { session in
-                NavigationLink {
-                    DSHChatView(api: client, session: session)
+        .padding(.leading, 18)
+        .contextMenu {
+            if group.managed {
+                Button {
+                    dshNewChat(workspaceId: group.id)
                 } label: {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(session.active == true ? Color.blue : Color.gray.opacity(0.5))
-                            .frame(width: 8, height: 8)
-                        if let n = session.number {
-                            Text("#\(n)").font(.caption.monospaced()).foregroundStyle(.secondary)
-                        }
-                        Text(session.displayTitle).lineLimit(1)
-                        if let ws = session.workspace {
-                            Text(ws).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    }
+                    Label("新建对话", systemImage: "plus")
                 }
-                .padding(.leading, 18)
+                Button {
+                    dshRenameText = group.label
+                    dshRenameWorkspace = DSHWorkspace(id: group.id,
+                                                      title: group.label,
+                                                      path: group.path)
+                } label: {
+                    Label("改工作区名", systemImage: "pencil")
+                }
+                Button(role: .destructive) {
+                    dshRemoveWorkspace = group
+                } label: {
+                    Label("移除工作区", systemImage: "trash")
+                }
+            }
+        }
+        if isExpanded(group.key, default: true) {
+            let shown = cappedCount(key: group.key, total: group.chats.count)
+            ForEach(Array(group.chats.prefix(shown))) { session in
+                dshChatRow(session)
+            }
+            moreRowsButton(key: group.key, total: group.chats.count,
+                           shown: shown, leading: 48)
+        }
+    }
+
+    @ViewBuilder
+    private func dshChatRow(_ session: DSHSession) -> some View {
+        HStack(spacing: 6) {
+            NavigationLink {
+                DSHChatView(api: client, session: session)
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(session.active == true ? Color.blue
+                              : Color.gray.opacity(0.5))
+                        .frame(width: 8, height: 8)
+                    if let n = session.number {
+                        Text("#\(n)").font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(session.displayTitle).lineLimit(1)
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            if session.managed == true {
+                Button {
+                    dshRenameText = session.displayTitle
+                    dshRenameChat = session
+                } label: {
+                    Image(systemName: "pencil").font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("改对话名")
+                Button {
+                    dshArchiveChat = session
+                } label: {
+                    Image(systemName: "trash").font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("归档对话")
+            }
+        }
+        .padding(.leading, 36)
+        .contextMenu {
+            if session.managed == true {
+                Button {
+                    dshRenameText = session.displayTitle
+                    dshRenameChat = session
+                } label: {
+                    Label("改对话名", systemImage: "pencil")
+                }
+                Button(role: .destructive) {
+                    dshArchiveChat = session
+                } label: {
+                    Label("归档对话", systemImage: "archivebox")
+                }
+            }
+        }
+    }
+
+    private func dshNewChat(workspaceId: String) {
+        Task {
+            do {
+                let sid = try await client.dshCreateSession(
+                    workspaceId: workspaceId)
+                await load(refresh: true)
+                // Web opens the fresh chat right away.
+                if let sid, !sid.isEmpty {
+                    openedDSH = DSHSession(id: "dsh:" + sid, title: "新对话",
+                                           workspaceId: workspaceId,
+                                           managed: true)
+                }
+            } catch {
+                self.error = "dsh 操作失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func dshArchive(_ session: DSHSession, stop: Bool) {
+        Task {
+            do {
+                try await client.dshArchiveSession(sid: session.sid, stop: stop)
+                await load(refresh: true)
+            } catch {
+                // 423: still running — web asks before stopping.
+                if case let APIError.http(code, _) = error, code == 423, !stop {
+                    dshStopArchiveChat = session
+                } else {
+                    self.error = "dsh 操作失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    /// Imported shares in the tree (web: 导入的分享 under the host
+    /// tree, host view only, search-filtered by name + url, rows
+    /// are plain links). Relay imports (scope r/w) open the
+    /// in-app message page instead of the browser; removal and
+    /// the import entry live here too (web keeps those on the
+    /// hosts page). Shown even when empty so the paste-import
+    /// entry is discoverable — web hides the empty section.
+    @ViewBuilder
+    private var importedSection: some View {
+        let terms = PaneContentSearch.terms(from: search)
+        let chats = importedChats.filter { chat in
+            terms.allSatisfy {
+                (chat.displayName + " " + (chat.url ?? ""))
+                    .lowercased().contains($0)
+            }
+        }
+        if !isSearching || !chats.isEmpty {
+            Section {
+                if isExpanded("imported-chats", default: true) {
+                    if chats.isEmpty {
+                        Text("暂无导入的分享，点 + 粘贴链接导入")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    let shown = cappedCount(key: "imported-chats",
+                                            total: chats.count)
+                    ForEach(Array(chats.prefix(shown))) { chat in
+                        importedRow(chat)
+                    }
+                    moreRowsButton(key: "imported-chats",
+                                   total: chats.count, shown: shown)
+                }
+            } header: {
+                HStack(spacing: 6) {
+                    collapseHeader(key: "imported-chats", title: "导入的分享",
+                                   count: chats.count, panes: [],
+                                   defaultExpanded: true)
+                    Button {
+                        showImportShare = true
+                    } label: {
+                        Image(systemName: "plus").font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("导入分享")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func importedRow(_ chat: ImportedChat) -> some View {
+        let label = HStack(spacing: 6) {
+            Image(systemName: "link").font(.caption)
+                .foregroundStyle(.secondary)
+            Text(chat.displayName).lineLimit(1)
+            Spacer()
+            Text(chat.isWritable ? "可发言"
+                 : (chat.scope == "r" ? "只读" : "浏览器"))
+                .font(.caption2)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(chat.isWritable ? Color.green.opacity(0.18)
+                            : Color.secondary.opacity(0.18),
+                            in: Capsule())
+                .foregroundStyle(chat.isWritable ? Color.green
+                                 : Color.secondary)
+        }
+        Group {
+            if chat.scope == "r" || chat.scope == "w" {
+                NavigationLink {
+                    ImportedMessagesView(api: client, chat: chat)
+                } label: {
+                    label
+                }
+            } else if let urlText = chat.url, let url = URL(string: urlText) {
+                Link(destination: url) { label }
+            } else {
+                label
+            }
+        }
+        .listRowInsets(EdgeInsets(top: 3, leading: 12,
+                                  bottom: 3, trailing: 12))
+        .contextMenu {
+            if chat.scope == "r" || chat.scope == "w" {
+                NavigationLink {
+                    ImportedMessagesView(api: client, chat: chat)
+                } label: {
+                    Label("打开", systemImage: "bubble.left.and.bubble.right")
+                }
+            }
+            if let urlText = chat.url, let url = URL(string: urlText) {
+                Link(destination: url) {
+                    Label("在浏览器打开", systemImage: "safari")
+                }
+            }
+            Button {
+                showImportShare = true
+            } label: {
+                Label("导入分享…", systemImage: "plus")
+            }
+            Button(role: .destructive) {
+                removingImport = chat
+            } label: {
+                Label("移除", systemImage: "trash")
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                removingImport = chat
+            } label: {
+                Label("移除", systemImage: "trash")
             }
         }
     }
 
     @ViewBuilder
     private var projectSections: some View {
-        ForEach(projects.names, id: \.self) { name in
+        let shownProjects = cappedCount(key: "projects",
+                                        total: projects.names.count)
+        ForEach(Array(projects.names.prefix(shownProjects)),
+                id: \.self) { name in
             let panes = sortedNeedsFirst(
                 filteredPanes.filter { !$0.isBot && projects.projects(of: $0.id).contains(name) })
             Section {
@@ -1407,18 +2314,32 @@ struct PaneListView: View {
                     if panes.isEmpty {
                         Text("空项目").font(.caption).foregroundStyle(.secondary)
                     }
-                    ForEach(panes) { pane in paneLink(pane) }
+                    let shown = cappedCount(key: "project:\(name)",
+                                            total: panes.count)
+                    ForEach(Array(panes.prefix(shown))) { pane in
+                        paneLink(pane)
+                    }
+                    moreRowsButton(key: "project:\(name)",
+                                   total: panes.count, shown: shown)
                 }
             } header: {
                 projectHeader(name: name, panes: panes)
             }
         }
+        moreRowsButton(key: "projects", total: projects.names.count,
+                       shown: shownProjects)
         let ungrouped = sortedNeedsFirst(
             filteredPanes.filter { !$0.isBot && projects.projects(of: $0.id).isEmpty })
         if !ungrouped.isEmpty {
             Section {
                 if isExpanded("project:__none", default: true) {
-                    ForEach(ungrouped) { pane in paneLink(pane) }
+                    let shown = cappedCount(key: "project:__none",
+                                            total: ungrouped.count)
+                    ForEach(Array(ungrouped.prefix(shown))) { pane in
+                        paneLink(pane)
+                    }
+                    moreRowsButton(key: "project:__none",
+                                   total: ungrouped.count, shown: shown)
                 }
             } header: {
                 collapseHeader(key: "project:__none", title: "未分组",
@@ -1457,33 +2378,68 @@ struct PaneListView: View {
                 .foregroundStyle(.blue)
                 .buttonStyle(.plain)
             }
+            Button {
+                editingProject = ProjectEditorTarget(name: name)
+            } label: {
+                Image(systemName: "person.2").font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("管理 \(name) 的成员")
+        }
+        .contextMenu {
+            Button {
+                editingProject = ProjectEditorTarget(name: name)
+            } label: {
+                Label("管理成员 / 改名 / 删除", systemImage: "person.2")
+            }
         }
     }
 
-    private func paneLink(_ pane: Pane) -> some View {
-        NavigationLink(value: pane) {
-            HStack(spacing: 6) {
-                VStack(alignment: .leading, spacing: 2) {
-                    PaneRow(pane: pane, status: statuses[pane.id],
-                            isFavorite: favoriteIds.contains(pane.id))
-                    if let hit = contentHits[pane.id],
-                       let snippet = hit.snippet {
-                        HStack(alignment: .top, spacing: 4) {
-                            Text(hit.sourceLabel)
-                                .font(.caption2)
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(.quaternary, in: Capsule())
-                            HighlightedSnippet(
-                                snippet: snippet,
-                                terms: PaneContentSearch.terms(from: search))
-                        }
+    private func paneRowBackground(_ pane: Pane) -> Color? {
+        if isCurrent(pane.id) { return Color.accentColor.opacity(0.12) }
+        if statuses[pane.id]?.needsInput == true {
+            return Color.orange.opacity(0.10)
+        }
+        return nil
+    }
+
+    private func paneLinkLabel(_ pane: Pane) -> some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 2) {
+                PaneRow(pane: pane, status: statuses[pane.id],
+                        titleOverride: paneTitle(pane),
+                        isFavorite: favoriteIds.contains(pane.id))
+                if let hit = contentHits[pane.id],
+                   let snippet = hit.snippet {
+                    HStack(alignment: .top, spacing: 4) {
+                        Text(hit.sourceLabel)
+                            .font(.caption2)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(.quaternary, in: Capsule())
+                        HighlightedSnippet(
+                            snippet: snippet,
+                            terms: PaneContentSearch.terms(from: search))
                     }
                 }
-                Spacer()
-                if isUnread(pane.id) {
-                    Circle().fill(.blue).frame(width: 8, height: 8)
-                        .accessibilityLabel("未读")
-                }
+            }
+            Spacer()
+            if isUnread(pane.id) {
+                Circle().fill(.blue).frame(width: 8, height: 8)
+                    .accessibilityLabel("未读")
+            }
+            if isEmbedded {
+                // Child tap gesture wins over the row's tap
+                // gesture; a nested Button could double-fire
+                // with it (star + open).
+                Image(systemName: favoriteIds.contains(pane.id) ? "star.fill" : "star")
+                    .foregroundStyle(favoriteIds.contains(pane.id) ? .yellow : .secondary)
+                    .font(.caption)
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleFavorite(pane) }
+                    .accessibilityLabel(favoriteIds.contains(pane.id) ? "取消收藏" : "收藏")
+                    .accessibilityAddTraits(.isButton)
+            } else {
                 Button {
                     toggleFavorite(pane)
                 } label: {
@@ -1494,10 +2450,27 @@ struct PaneListView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(favoriteIds.contains(pane.id) ? "取消收藏" : "收藏")
             }
+            currentCheck(pane.id)
+        }
+    }
+
+    @ViewBuilder
+    private func paneLink(_ pane: Pane) -> some View {
+        Group {
+            if isEmbedded {
+                // Tap swaps in place via onSelectEmbedded; a
+                // gesture (not a Button) keeps the nested star
+                // button tappable.
+                paneLinkLabel(pane)
+                    .contentShape(Rectangle())
+                    .onTapGesture { openPane(pane) }
+                    .accessibilityAddTraits(.isButton)
+            } else {
+                NavigationLink(value: pane) { paneLinkLabel(pane) }
+            }
         }
         .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
-        .listRowBackground(statuses[pane.id]?.needsInput == true
-                           ? Color.orange.opacity(0.10) : nil)
+        .listRowBackground(paneRowBackground(pane))
         .contextMenu { paneMenu(pane) }
     }
 
@@ -1901,10 +2874,15 @@ struct PaneListView: View {
     // MARK: - loading
 
     private func setAllExpanded(_ value: Bool) {
-        var keys: [String] = ["favorites", "recents", "project:__none"]
+        var keys: [String] = ["favorites", "recents", "bots",
+                              "project:__none", "imported-chats"]
         for host in hosts {
             keys.append("host:\(host.id)")
-            keys.append("dsh:\(host.id)")
+            keys.append("dsh-groups:\(host.id)")
+            for group in dshGroups(host: host,
+                                   sessions: host.chatSessions ?? []) {
+                keys.append(group.key)
+            }
             let panes = host.panes ?? []
             for group in sessionGroups(panes) {
                 keys.append("session:\(host.id)/\(group.name)")
@@ -1912,7 +2890,7 @@ struct PaneListView: View {
                     keys.append("window:\(host.id)/\(group.name)/\(win.key)")
                 }
             }
-            for group in botGroups(panes) {
+            for group in botGroups(host: host, panes: panes) {
                 keys.append("bot:\(host.id)/\(group.botId)")
             }
         }
@@ -1979,6 +2957,9 @@ struct PaneListView: View {
     private func loadAux() async {
         await loadBotCatalog()
         if let p = try? await client.paneProjects() { projects = p }
+        if let imported = try? await client.importedChats() {
+            importedChats = imported.chats ?? []
+        }
         if let r = try? await client.recentList() { recents = r }
         struct FavList: Decodable { var favorites: [String]? }
         if let favs: FavList = try? await client.twSend(
@@ -1995,6 +2976,15 @@ struct PaneListView: View {
     }
 
     private func load(refresh: Bool = false) async {
+        // Drawer and list page are two instances of this view;
+        // persisted expand/group/tab state is the shared source,
+        // re-read each sweep so a change in one form shows in
+        // the other within one poll cycle.
+        expanded = PaneListView.loadExpanded()
+        tabs = UserDefaults.standard.stringArray(forKey: "workspaceTabs") ?? tabs
+        let savedMode = GroupMode(
+            rawValue: UserDefaults.standard.string(forKey: "sidebarGroupMode") ?? "") ?? .host
+        if savedMode != groupMode { groupMode = savedMode }
         do {
             hosts = try await client.hostsRefreshingCache(refresh: refresh)
             needsCount = (try? await client.needsYouCount()) ?? needsCount
@@ -2059,7 +3049,9 @@ struct PanePreviewView: View {
 struct PaneRow: View {
     let pane: Pane
     var status: PaneStatus?
-    var topicOverride: String?
+    /// Title resolved by the sidebar (custom > recent alias >
+    /// title > window_name); nil falls back to displayTitle.
+    var titleOverride: String?
     /// Web pane-target: single-pane window shows "window: name",
     /// multi-pane shows "pane <index> · <command>".
     var targetLabel: String?
@@ -2093,7 +3085,7 @@ struct PaneRow: View {
                 Circle().fill(statusColor).frame(width: 7, height: 7)
                     .accessibilityLabel(statusLabel)
             }
-            Text(topicOverride ?? pane.displayTitle)
+            Text(titleOverride ?? pane.displayTitle)
                 .font(.subheadline).lineLimit(1)
                 .padding(.leading, 13)
             if let path = pane.path, !path.isEmpty {
@@ -2465,120 +3457,32 @@ struct PaneDetailView: View {
 }
 
 /// Session sidebar — the web session tab in mobile form,
-/// presented as a left drawer (see sessionDrawer).
-/// Compact pane list (favorites + recents pinned first, then all),
-/// status dot + number, search; tap swaps the pane in place.
+/// presented as a left drawer (see sessionDrawer). This is the
+/// same tree as the 窗格 tab (PaneListView embedded mode), not a
+/// separate flat list: search, 主机/项目/Bot segments,
+/// recents/favorites and workspace tabs all come from there,
+/// the current pane highlights with a checkmark, and tapping a
+/// pane calls onSelect so the owner swaps in place and closes
+/// the drawer. The drawer only instantiates this view while
+/// presented, so PaneListView's polls (immediate load, then
+/// 20s hosts / 9s statuses, same cadence as the list page)
+/// start on open and cancel on close.
 struct SessionSwitcherView: View {
     let client: APIClient
     let current: Pane?
+    /// Kept for call-site compatibility; the embedded tree loads
+    /// its own hosts (OfflineCache paints first, poll refreshes),
+    /// so the caller's pane snapshot is no longer rendered.
     let panes: [Pane]
     var onClose: (() -> Void)?
     let onSelect: (Pane) -> Void
 
-    @State private var query = ""
-    @State private var recents: [HomeRecent] = []
-    @State private var statuses: [String: PaneStatus] = [:]
-    @State private var allPanes: [Pane] = []
-    @State private var showTree = false
-    @Environment(\.dismiss) private var dismiss
-
-    private var pool: [Pane] { allPanes.isEmpty ? panes : allPanes }
-
-    private func matches(_ pane: Pane) -> Bool {
-        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return true }
-        return pane.displayTitle.lowercased().contains(q)
-            || (pane.number.map { "#\($0)" } ?? "").contains(q)
-            || (pane.session ?? "").lowercased().contains(q)
-            || (pane.path ?? "").lowercased().contains(q)
-    }
-
-    /// Favorites/pinned first (recent order), then other recents,
-    /// then the rest by number. Deduped, current pane included.
-    private var ordered: [Pane] {
-        let byId = Dictionary(pool.map { ($0.id, $0) },
-                              uniquingKeysWith: { first, _ in first })
-        var seen = Set<String>()
-        var out: [Pane] = []
-        func push(_ pane: Pane?) {
-            guard let pane, !seen.contains(pane.id) else { return }
-            seen.insert(pane.id)
-            out.append(pane)
-        }
-        for entry in recents where entry.favorite == true || entry.pinned == true {
-            push(byId[entry.pane])
-        }
-        for entry in recents { push(byId[entry.pane]) }
-        for pane in pool.sorted(by: { ($0.number ?? .max) < ($1.number ?? .max) }) {
-            push(pane)
-        }
-        if let current { push(byId[current.id] ?? current) }
-        return out.filter(matches)
-    }
-
     var body: some View {
-        NavigationStack {
-            List {
-                ForEach(ordered) { pane in
-                    Button { onSelect(pane) } label: {
-                        HStack(spacing: 8) {
-                            PaneRow(pane: pane, status: statuses[pane.id],
-                            isFavorite: favoriteIds.contains(pane.id))
-                            Spacer()
-                            if pane.id == current?.id {
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(Color.accentColor)
-                                    .font(.caption.weight(.bold))
-                            }
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .listRowBackground(pane.id == current?.id
-                                       ? Color.accentColor.opacity(0.12) : nil)
-                }
-            }
-            .listStyle(.plain)
-            .environment(\.defaultMinListRowHeight, 30)
-            .searchable(text: $query, prompt: "编号 / 标题 / 路径")
-            .navigationTitle("切换会话")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("关闭") {
-                        if let onClose {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                onClose()
-                            }
-                        } else {
-                            dismiss()
-                        }
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showTree = true } label: {
-                        Label("完整窗格树", systemImage: "list.bullet.indent")
-                    }
-                    .font(.caption)
-                }
-            }
-            .sheet(isPresented: $showTree) {
-                PaneListView(client: client)
-            }
-            .task {
-                recents = (try? await client.recentList(limit: 30)) ?? []
-                if let list = try? await client.paneStatuses() {
-                    statuses = Dictionary(list.map { ($0.id, $0) },
-                                          uniquingKeysWith: { first, _ in first })
-                }
-                if let hosts = try? await client.hosts(refresh: false) {
-                    allPanes = hosts.flatMap { $0.panes ?? [] }
-                }
-            }
-        }
+        PaneListView(client: client, embeddedCurrent: current,
+                     onSelectEmbedded: onSelect,
+                     onCloseEmbedded: onClose)
     }
 }
-
 
 extension View {
     /// Left slide-in sidebar: 85% width panel over a dimmed

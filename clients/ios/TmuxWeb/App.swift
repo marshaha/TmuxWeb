@@ -17,10 +17,12 @@ struct TmuxWebApp: App {
 /// tmuxweb:// deep links:
 ///   tmuxweb://pane/<percent-encoded pane id>
 ///   tmuxweb://share/<slug>
+///   tmuxweb://import?url=<percent-encoded share url>
 ///   tmuxweb://needs
 enum DeepLink: Equatable {
     case pane(String)
     case share(String)
+    case importShare(String)
     case needs
 
     init?(url: URL) {
@@ -36,6 +38,15 @@ enum DeepLink: Equatable {
         case "share":
             guard !rest.isEmpty else { return nil }
             self = .share(rest)
+        case "import":
+            // ?url=<encoded> preferred; a percent-encoded url as
+            // the path also works (rest is already decoded once).
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first { $0.name == "url" }?.value ?? ""
+            let target = query.isEmpty ? rest : query
+            guard target.hasPrefix("http://") || target.hasPrefix("https://")
+            else { return nil }
+            self = .importShare(target)
         case "needs":
             self = .needs
         default:

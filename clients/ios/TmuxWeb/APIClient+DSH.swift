@@ -17,6 +17,14 @@ struct DSHSession: Decodable, Identifiable, Hashable {
     var managed: Bool?
     var number: Int?
 
+    init(id: String, title: String? = nil, workspaceId: String? = nil,
+         managed: Bool? = nil) {
+        self.id = id
+        self.title = title
+        self.workspaceId = workspaceId
+        self.managed = managed
+    }
+
     var sid: String { id.hasPrefix("dsh:") ? String(id.dropFirst(4)) : id }
     var displayTitle: String {
         if let title, !title.isEmpty { return title }
@@ -45,6 +53,12 @@ struct DSHWorkspace: Decodable, Identifiable, Hashable {
     var id: String
     var title: String?
     var path: String?
+
+    init(id: String, title: String? = nil, path: String? = nil) {
+        self.id = id
+        self.title = title
+        self.path = path
+    }
 
     enum CodingKeys: String, CodingKey { case id, title, path }
     init(from decoder: Decoder) throws {
@@ -188,8 +202,28 @@ extension APIClient {
         try await twSendVoid(req)
     }
 
-    func dshCreateSession(workspaceId: String) async throws {
-        try await dshWrite("/api/dsh/workspaces/\(workspaceId)/sessions", method: "POST")
+    /// Returns the new session id (server: {session, pane:"dsh:<sid>"}),
+    /// so callers can open the chat immediately like web does.
+    func dshCreateSession(workspaceId: String) async throws -> String? {
+        struct Made: Decodable {
+            var session: String?
+            var pane: String?
+            enum CodingKeys: String, CodingKey { case session, pane }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                session = c.flexibleString(forKey: .session)
+                pane = c.flexibleString(forKey: .pane)
+            }
+        }
+        var req = try twRequest("/api/dsh/workspaces/\(workspaceId)/sessions",
+                                method: "POST")
+        req.setValue("chat", forHTTPHeaderField: "X-Tmuxweb-Dsh")
+        let made: Made = try await twSend(req)
+        if let session = made.session, !session.isEmpty { return session }
+        if let pane = made.pane, pane.hasPrefix("dsh:") {
+            return String(pane.dropFirst(4))
+        }
+        return nil
     }
 
     func dshCreateWorkspace(path: String) async throws {

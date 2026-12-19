@@ -8,6 +8,13 @@ struct DSHListView: View {
     @State private var loaded = false
     @State private var newWorkspacePath = ""
     @State private var showNewWorkspace = false
+    @State private var renameWorkspace: DSHWorkspace?
+    @State private var renameChat: DSHSession?
+    @State private var renameText = ""
+    @State private var removeWorkspace: Group?
+    @State private var archiveChat: DSHSession?
+    @State private var stopArchiveChat: DSHSession?
+    @State private var openedChat: DSHSession?
 
     var body: some View {
         List {
@@ -20,8 +27,9 @@ struct DSHListView: View {
                                            ? "dsh 目录加载中，稍后下拉刷新"
                                            : "服务端未启用 dsh 插件或暂无会话"))
             }
-            ForEach(grouped, id: \.workspace) { group in
-                Section(group.workspace) {
+            ForEach(grouped, id: \.id) { group in
+                Section {
+
                     ForEach(group.sessions) { session in
                         NavigationLink {
                             DSHChatView(api: api, session: session)
@@ -38,20 +46,58 @@ struct DSHListView: View {
                             }
                         }
                         .contextMenu {
-                            Button("归档", role: .destructive) { archive(session) }
+                            if session.managed == true {
+                                Button {
+                                    renameText = session.displayTitle
+                                    renameChat = session
+                                } label: {
+                                    Label("改对话名", systemImage: "pencil")
+                                }
+                                Button(role: .destructive) {
+                                    archiveChat = session
+                                } label: {
+                                    Label("归档", systemImage: "archivebox")
+                                }
+                            }
                         }
                     }
-                    if let wid = group.workspaceId, !wid.isEmpty {
+                    if group.managed, let wid = group.workspaceId, !wid.isEmpty {
                         Button {
                             createSession(workspaceId: wid)
                         } label: {
                             Label("新建对话", systemImage: "plus")
                         }
                     }
+                } header: {
+                    HStack {
+                        Text(group.workspace)
+                        Spacer()
+                        if group.managed {
+                            Button {
+                                renameText = group.workspace
+                                renameWorkspace = DSHWorkspace(
+                                    id: group.id, title: group.workspace)
+                            } label: {
+                                Image(systemName: "pencil").font(.caption2)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("改工作区名")
+                            Button {
+                                removeWorkspace = group
+                            } label: {
+                                Image(systemName: "trash").font(.caption2)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除工作区")
+                        }
+                    }
                 }
             }
         }
         .navigationTitle("dsh 对话")
+        .navigationDestination(item: $openedChat) { session in
+            DSHChatView(api: api, session: session)
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { showNewWorkspace = true } label: {
@@ -64,36 +110,152 @@ struct DSHListView: View {
             Button("创建") { createWorkspace() }
             Button("取消", role: .cancel) {}
         }
+        .alert("改工作区名", isPresented: Binding(
+            get: { renameWorkspace != nil },
+            set: { if !$0 { renameWorkspace = nil } })) {
+            TextField("新名称（最长 120 字）", text: $renameText)
+            Button("取消", role: .cancel) { renameWorkspace = nil }
+            Button("改名") {
+                if let ws = renameWorkspace {
+                    let title = renameText.trimmingCharacters(in: .whitespaces)
+                    renameWorkspace = nil
+                    if !title.isEmpty {
+                        Task {
+                            do {
+                                try await api.dshRenameWorkspace(id: ws.id,
+                                                                 title: title)
+                                await load()
+                            } catch {
+                                self.error = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .alert("改对话名", isPresented: Binding(
+            get: { renameChat != nil },
+            set: { if !$0 { renameChat = nil } })) {
+            TextField("新名称（最长 120 字）", text: $renameText)
+            Button("取消", role: .cancel) { renameChat = nil }
+            Button("改名") {
+                if let chat = renameChat {
+                    let title = renameText.trimmingCharacters(in: .whitespaces)
+                    renameChat = nil
+                    if !title.isEmpty {
+                        Task {
+                            do {
+                                try await api.dshRenameSession(sid: chat.sid,
+                                                               title: title)
+                                await load()
+                            } catch {
+                                self.error = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .confirmationDialog("移除 dsh 工作区",
+                            isPresented: Binding(
+                                get: { removeWorkspace != nil },
+                                set: { if !$0 { removeWorkspace = nil } }),
+                            titleVisibility: .visible) {
+            Button("移除", role: .destructive) {
+                if let group = removeWorkspace {
+                    removeWorkspace = nil
+                    Task {
+                        do {
+                            try await api.dshDeleteWorkspace(id: group.id)
+                            await load()
+                        } catch {
+                            self.error = error.localizedDescription
+                        }
+                    }
+                }
+            }
+            Button("取消", role: .cancel) { removeWorkspace = nil }
+        } message: {
+            let count = removeWorkspace?.sessions.count ?? 0
+            Text("只从列表移除：文件夹、文件和对话记录都会保留。"
+                 + (count > 0 ? "其中 \(count) 个对话会回到「未指定工作区」。" : ""))
+        }
+        .confirmationDialog("归档 dsh 对话",
+                            isPresented: Binding(
+                                get: { archiveChat != nil },
+                                set: { if !$0 { archiveChat = nil } }),
+                            titleVisibility: .visible) {
+            Button("归档", role: .destructive) {
+                if let chat = archiveChat {
+                    archiveChat = nil
+                    archive(chat)
+                }
+            }
+            Button("取消", role: .cancel) { archiveChat = nil }
+        } message: {
+            Text("对话从列表隐藏，记录保留，可在 dsh 里恢复。")
+        }
+        .confirmationDialog("对话还在运行",
+                            isPresented: Binding(
+                                get: { stopArchiveChat != nil },
+                                set: { if !$0 { stopArchiveChat = nil } }),
+                            titleVisibility: .visible) {
+            Button("停止并归档", role: .destructive) {
+                if let chat = stopArchiveChat {
+                    stopArchiveChat = nil
+                    archive(chat, stop: true)
+                }
+            }
+            Button("取消", role: .cancel) { stopArchiveChat = nil }
+        } message: {
+            Text("这个对话有正在进行的任务。归档会先停止它。")
+        }
         .refreshable { await load() }
         .task { await load() }
     }
 
     private struct Group {
+        var id: String
         var workspace: String
         var workspaceId: String?
+        var managed: Bool
         var sessions: [DSHSession]
     }
 
+    /// Web dshGroups: harness workspaces first in server order
+    /// (listed while empty), then unmanaged chats by
+    /// workspace_id / label; duplicate labels get an id suffix.
     private var grouped: [Group] {
         var order: [String] = []
         var map: [String: Group] = [:]
-        for session in directory.sessions {
-            let key = session.workspace ?? "未指定工作区"
-            if map[key] == nil {
-                order.append(key)
-                map[key] = Group(workspace: key, workspaceId: session.workspaceId, sessions: [])
-            }
-            map[key]?.sessions.append(session)
-        }
-        // Workspaces with no chats yet still get a section to add one.
+        var labels: [String: Int] = [:]
         for ws in directory.workspaces {
-            let key = ws.title ?? ws.path ?? ws.id
-            if map[key] == nil {
-                order.append(key)
-                map[key] = Group(workspace: key, workspaceId: ws.id, sessions: [])
-            }
+            let label = ws.title ?? ws.path ?? ws.id
+            if map[ws.id] == nil { order.append(ws.id) }
+            map[ws.id] = Group(id: ws.id, workspace: label,
+                               workspaceId: ws.id, managed: true,
+                               sessions: [])
+            labels[label, default: 0] += 1
         }
-        return order.compactMap { map[$0] }
+        for session in directory.sessions {
+            let label = session.workspace ?? "未指定工作区"
+            let id = session.workspaceId ?? label
+            if map[id] == nil {
+                order.append(id)
+                map[id] = Group(id: id, workspace: label,
+                                workspaceId: session.workspaceId,
+                                managed: false, sessions: [])
+                labels[label, default: 0] += 1
+            }
+            map[id]?.sessions.append(session)
+        }
+        return order.compactMap { map[$0] }.map { group in
+            var group = group
+            if (labels[group.workspace] ?? 0) > 1 {
+                group.workspace += " · " + String(group.id.prefix(6))
+            }
+            return group
+        }
     }
 
     private func load() async {
@@ -106,13 +268,17 @@ struct DSHListView: View {
         loaded = true
     }
 
-    private func archive(_ session: DSHSession) {
+    private func archive(_ session: DSHSession, stop: Bool = false) {
         Task {
             do {
-                try await api.dshArchiveSession(sid: session.sid)
+                try await api.dshArchiveSession(sid: session.sid, stop: stop)
                 await load()
             } catch {
-                self.error = error.localizedDescription
+                if case let APIError.http(code, _) = error, code == 423, !stop {
+                    stopArchiveChat = session
+                } else {
+                    self.error = error.localizedDescription
+                }
             }
         }
     }
@@ -120,8 +286,14 @@ struct DSHListView: View {
     private func createSession(workspaceId: String) {
         Task {
             do {
-                try await api.dshCreateSession(workspaceId: workspaceId)
+                let sid = try await api.dshCreateSession(
+                    workspaceId: workspaceId)
                 await load()
+                if let sid, !sid.isEmpty {
+                    openedChat = DSHSession(id: "dsh:" + sid, title: "新对话",
+                                            workspaceId: workspaceId,
+                                            managed: true)
+                }
             } catch {
                 self.error = error.localizedDescription
             }

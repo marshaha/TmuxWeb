@@ -126,8 +126,10 @@ private struct ImportedChatRow: View {
 
 // MARK: - import form + verification
 
-private struct ImportChatFormView: View {
+struct ImportChatFormView: View {
     let api: APIClient
+    /// Prefilled share link (deep link import); paste stays editable.
+    var initialURL: String = ""
     var onImported: () async -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -191,6 +193,9 @@ private struct ImportChatFormView: View {
             }
             .navigationTitle("导入分享")
             .navigationBarTitleDisplayMode(.inline)
+            .task {
+                if url.isEmpty { url = initialURL }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
@@ -386,7 +391,7 @@ private struct ImportVerifyWebView: UIViewRepresentable {
 
 // MARK: - messages
 
-private struct ImportedMessagesView: View {
+struct ImportedMessagesView: View {
     let api: APIClient
     let chat: ImportedChat
 
