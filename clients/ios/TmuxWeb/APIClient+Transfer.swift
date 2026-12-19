@@ -227,7 +227,7 @@ extension APIClient {
         guard var comps = URLComponents(url: origin, resolvingAgainstBaseURL: false) else {
             throw APIError.badURL
         }
-        comps.path = path
+        comps.percentEncodedPath = path
         comps.queryItems = [URLQueryItem(name: "t", value: token)] + extraQuery
         guard let url = comps.url else { throw APIError.badURL }
         var req = URLRequest(url: url)

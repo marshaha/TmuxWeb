@@ -15,7 +15,7 @@ extension APIClient {
         guard var comps = URLComponents(url: config.baseURL, resolvingAgainstBaseURL: false) else {
             throw APIError.badURL
         }
-        comps.path = path
+        comps.percentEncodedPath = path
         comps.queryItems = query.isEmpty ? nil : query
         guard let url = comps.url else { throw APIError.badURL }
         return url

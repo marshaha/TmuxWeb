@@ -37,7 +37,7 @@ final class APIClient {
         guard var comps = URLComponents(url: config.baseURL, resolvingAgainstBaseURL: false) else {
             throw APIError.badURL
         }
-        comps.path = path
+        comps.percentEncodedPath = path
         comps.queryItems = query.isEmpty ? nil : query
         guard let url = comps.url else { throw APIError.badURL }
         return url
@@ -255,7 +255,7 @@ final class APIClient {
     func terminalSocket(pane: Pane, cols: Int, rows: Int) throws -> URLSessionWebSocketTask {
         var comps = URLComponents(url: config.baseURL, resolvingAgainstBaseURL: false)
         comps?.scheme = (config.baseURL.scheme == "https") ? "wss" : "ws"
-        comps?.path = "/ws/terminal/\(pane.encodedId)"
+        comps?.percentEncodedPath = "/ws/terminal/\(pane.encodedId)"
         comps?.queryItems = [URLQueryItem(name: "cols", value: String(cols)),
                             URLQueryItem(name: "rows", value: String(rows))]
         guard let url = comps?.url else { throw APIError.badURL }
