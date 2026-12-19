@@ -8,8 +8,11 @@ options:
 packages:
   SwiftTerm:
     url: https://github.com/migueldeicaza/SwiftTerm
-    # Pinned to 1.x: upstream 2.0 changed the API; adapt deliberately.
-    from: 1.0.0
+    # Exact pin: >=1.11 ships SwiftTermBuildInfoPlugin, which fails
+    # plugin-trust validation in CI (xcodebuild exit 65). Unpin after
+    # adding -skipPackagePluginValidation to the workflow, and adapt
+    # to the 2.0 API deliberately rather than by drift.
+    exactVersion: 1.10.1
 targets:
   TmuxWeb:
     type: application

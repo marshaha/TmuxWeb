@@ -33,4 +33,5 @@ jobs:
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath DerivedData \
             CODE_SIGNING_ALLOWED=NO \
+            -skipPackagePluginValidation \
             build
