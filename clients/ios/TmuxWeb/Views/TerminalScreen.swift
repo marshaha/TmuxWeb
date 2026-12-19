@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftTerm
+import UIKit
 
 /// Native terminal: SwiftTerm renders, /ws/terminal carries bytes.
 /// Server → client is binary PTY output; client → server is JSON
@@ -15,11 +16,14 @@ struct TerminalScreen: View {
     let client: APIClient
     let pane: Pane
     @State private var bridge = TerminalBridge()
+    /// Key row only exists while the keyboard is up; without it
+    /// the terminal gets the full height (tap terminal to type).
+    @State private var keyboardVisible = false
 
     var body: some View {
         VStack(spacing: 0) {
             TerminalRepresentable(bridge: bridge)
-            extraKeys
+            if keyboardVisible { extraKeys }
         }
         .background(Color.black)
         .overlay(alignment: .top) {
@@ -29,6 +33,14 @@ struct TerminalScreen: View {
                     .background(.thinMaterial, in: Capsule())
                     .padding(.top, 6)
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardWillShowNotification)) { _ in
+            keyboardVisible = true
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardVisible = false
         }
         .onAppear { bridge.connect(client: client, pane: pane) }
         .onDisappear { bridge.disconnect() }

@@ -1803,7 +1803,9 @@ struct PaneRow: View {
 
 struct PaneDetailView: View {
     let client: APIClient
-    let pane: Pane
+    /// The pane on screen; the session switcher swaps it in place
+    /// instead of popping back to the list (web tab, mobile form).
+    @State private var currentPane: Pane
     @State private var tab: Tab
     @State private var showFiles = false
     @State private var showModels = false
@@ -1813,46 +1815,106 @@ struct PaneDetailView: View {
     @State private var showHandoff = false
     @State private var showDiffReview = false
     @State private var showAgents = false
+    @State private var showSwitcher = false
     @State private var detailPanes: [Pane] = []
+    @State private var chatTool: ChatToolRequest?
+    @Environment(\.horizontalSizeClass) private var sizeClass
 
     enum Tab { case chat, terminal }
 
+    /// Compact width = immersive: no tab bar, no segmented row,
+    /// chrome collapses to back + title + one … menu, tools come
+    /// out by gesture. Regular width (workbench/iPad) is unchanged.
+    private var immersive: Bool { sizeClass == .compact }
+
     init(client: APIClient, pane: Pane) {
         self.client = client
-        self.pane = pane
+        _currentPane = State(initialValue: pane)
         _tab = State(initialValue: pane.hasChat ? .chat : .terminal)
     }
 
     var body: some View {
         Group {
             switch tab {
-            case .chat: ChatView(client: client, pane: pane)
-            case .terminal: TerminalScreen(client: client, pane: pane)
+            case .chat:
+                ChatView(client: client, pane: currentPane,
+                         immersive: immersive, toolRequest: $chatTool)
+            case .terminal:
+                TerminalScreen(client: client, pane: currentPane)
             }
         }
-        .navigationTitle(pane.displayTitle)
+        // Rebuild chat/terminal state wholesale on switcher swap.
+        .id(currentPane.id)
+        .navigationTitle(currentPane.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
-        // The Chat/终端 switch gets its own row below the nav bar.
-        // As a .principal toolbar item it shared the bar with the
-        // back button and the trailing icons, and on iOS 26's glass
-        // bar they overlapped each other.
+        .toolbar(immersive ? .hidden : .visible, for: .tabBar)
+        // Regular width keeps the segmented row (its own row below
+        // the nav bar; as .principal it overlapped on iOS 26).
+        // Immersive drops it for the floating pill + swipe.
         .safeAreaInset(edge: .top, spacing: 0) {
-            Picker("", selection: $tab) {
-                Text("Chat").tag(Tab.chat)
-                Text("终端").tag(Tab.terminal)
+            if !immersive {
+                Picker("", selection: $tab) {
+                    Text("Chat").tag(Tab.chat)
+                    Text("终端").tag(Tab.terminal)
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 280)
+                .disabled(!currentPane.hasChat && tab == .terminal)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+                .background(.bar)
+                .overlay(alignment: .bottom) { Divider() }
             }
-            .pickerStyle(.segmented)
-            .frame(maxWidth: 280)
-            .disabled(!pane.hasChat && tab == .terminal)
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal)
-            .padding(.vertical, 8)
-            .background(.bar)
-            .overlay(alignment: .bottom) { Divider() }
         }
+        .overlay(alignment: .bottomTrailing) {
+            if immersive { modePill }
+        }
+        .overlay(alignment: .leading) {
+            if immersive { edgeDrawerHandle }
+        }
+        .simultaneousGesture(immersive ? modeSwipe : nil)
         .toolbar {
+            if immersive {
+                // Tappable title = session switcher (long-press too).
+                ToolbarItem(placement: .principal) {
+                    Button { showSwitcher = true } label: {
+                        HStack(spacing: 4) {
+                            if let n = currentPane.number {
+                                Text("#\(n)").font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(currentPane.displayTitle)
+                                .font(.headline)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: 220)
+                    }
+                    .buttonStyle(.plain)
+                    .simultaneousGesture(
+                        LongPressGesture(minimumDuration: 0.4)
+                            .onEnded { _ in showSwitcher = true })
+                    .accessibilityLabel("切换会话")
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
+                    if tab == .chat {
+                        Button { chatTool = ChatToolRequest(action: .search) } label: {
+                            Label("在对话中搜索", systemImage: "magnifyingglass")
+                        }
+                        Button { chatTool = ChatToolRequest(action: .outline) } label: {
+                            Label("用户轮次大纲", systemImage: "list.bullet.indent")
+                        }
+                        Button { chatTool = ChatToolRequest(action: .answer) } label: {
+                            Label("检查待作答提问", systemImage: "questionmark.bubble")
+                        }
+                        Divider()
+                    }
                     Button { showFiles = true } label: {
                         Label("文件", systemImage: "folder")
                     }
@@ -1877,71 +1939,184 @@ struct PaneDetailView: View {
                     Button { showAgents = true } label: {
                         Label("Agent 调用", systemImage: "point.3.connected.trianglepath.dotted")
                     }
+                    if immersive {
+                        Divider()
+                        Button { showSwitcher = true } label: {
+                            Label("切换会话", systemImage: "rectangle.stack")
+                        }
+                    }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
+                .accessibilityLabel("工具")
             }
+        }
+        .sheet(isPresented: $showSwitcher) {
+            SessionSwitcherView(client: client, current: currentPane,
+                                panes: detailPanes) { pane in
+                switchTo(pane)
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showFiles) {
             NavigationStack {
-                FilesView(client: client, pane: pane)
+                FilesView(client: client, pane: currentPane)
                     .navigationTitle("文件")
                     .toolbar { closeButton { showFiles = false } }
             }
         }
         .sheet(isPresented: $showModels) {
             NavigationStack {
-                ModelPickerView(client: client, pane: pane)
+                ModelPickerView(client: client, pane: currentPane)
                     .navigationTitle("模型")
                     .toolbar { closeButton { showModels = false } }
             }
         }
         .sheet(isPresented: $showShares) {
             NavigationStack {
-                SharesView(api: client, paneId: pane.id)
+                SharesView(api: client, paneId: currentPane.id)
                     .navigationTitle("分享链接")
                     .toolbar { closeButton { showShares = false } }
             }
         }
         .sheet(isPresented: $showActions) {
             NavigationStack {
-                PaneActionsView(api: client, pane: pane) { showActions = false }
+                PaneActionsView(api: client, pane: currentPane) { showActions = false }
                     .navigationTitle("窗格管理")
                     .toolbar { closeButton { showActions = false } }
             }
         }
         .sheet(isPresented: $showGit) {
             NavigationStack {
-                GitView(client: client, pane: pane)
+                GitView(client: client, pane: currentPane)
                     .navigationTitle("Git")
                     .toolbar { closeButton { showGit = false } }
             }
         }
         .sheet(isPresented: $showHandoff) {
             NavigationStack {
-                HandoffView(api: client, sourcePane: pane, panes: detailPanes)
+                HandoffView(api: client, sourcePane: currentPane, panes: detailPanes)
                     .navigationTitle("交接会话")
                     .toolbar { closeButton { showHandoff = false } }
             }
         }
         .sheet(isPresented: $showDiffReview) {
             NavigationStack {
-                DiffReviewView(client: client, pane: pane, panes: detailPanes)
+                DiffReviewView(client: client, pane: currentPane, panes: detailPanes)
                     .navigationTitle("Diff 审查")
                     .toolbar { closeButton { showDiffReview = false } }
             }
         }
         .sheet(isPresented: $showAgents) {
             NavigationStack {
-                AgentsView(api: client, paneId: pane.id)
+                AgentsView(api: client, paneId: currentPane.id)
                     .navigationTitle("Agent 调用")
                     .toolbar { closeButton { showAgents = false } }
             }
         }
         .task {
+            try? await client.reportRecent(pane: currentPane.id)
+            if let hosts = try? await client.hosts(refresh: false) {
+                detailPanes = hosts.flatMap { $0.panes ?? [] }
+            }
+        }
+    }
+
+    /// Floating Chat|终端 pill, bottom-trailing above the
+    /// composer / key row. Semi-transparent so content shows
+    /// through; replaces the old segmented row in immersive mode.
+    private var modePill: some View {
+        HStack(spacing: 2) {
+            pillButton("Chat", .chat, enabled: currentPane.hasChat)
+            pillButton("终端", .terminal, enabled: true)
+        }
+        .padding(3)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(.quaternary))
+        .shadow(radius: 4, y: 1)
+        .padding(.trailing, 12)
+        .padding(.bottom, tab == .chat ? 68 : 56)
+    }
+
+    private func pillButton(_ title: String, _ target: Tab,
+                            enabled: Bool) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) { tab = target }
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .foregroundStyle(tab == target
+                                 ? Color.white : Color.primary.opacity(0.75))
+                .background(tab == target
+                            ? Color.accentColor : Color.clear,
+                            in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
+    }
+
+    /// Left-edge 20pt strip: rightward drag opens the session
+    /// drawer. The strip is narrow and the drag must travel, so
+    /// the system back gesture (which starts at the very edge
+    /// and pops on release) and message text selection keep
+    /// working; title tap / long-press is the fallback.
+    private var edgeDrawerHandle: some View {
+        Color.clear
+            .frame(width: 20)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 24)
+                    .onEnded { value in
+                        if value.translation.width > 48,
+                           abs(value.translation.height) < 60 {
+                            showSwitcher = true
+                        }
+                    })
+            .accessibilityHidden(true)
+    }
+
+    /// Horizontal swipe switches Chat/终端: left → terminal,
+    /// right → chat. Simultaneous so vertical scrolling and
+    /// long-press menus are untouched; requires a clearly
+    /// horizontal, long travel, and rightward swipes must not
+    /// start in the back-gesture edge strip.
+    private var modeSwipe: some Gesture {
+        DragGesture(minimumDistance: 48)
+            .onEnded { value in
+                let dx = value.translation.width
+                let dy = value.translation.height
+                guard abs(dx) > 84, abs(dy) < 52,
+                      abs(dx) > abs(dy) * 1.8 else { return }
+                if dx < 0, tab == .chat {
+                    withAnimation(.easeInOut(duration: 0.18)) { tab = .terminal }
+                } else if dx > 0, tab == .terminal,
+                          value.startLocation.x > 28,
+                          currentPane.hasChat {
+                    withAnimation(.easeInOut(duration: 0.18)) { tab = .chat }
+                }
+            }
+    }
+
+    private func switchTo(_ pane: Pane) {
+        showSwitcher = false
+        guard pane.id != currentPane.id else { return }
+        currentPane = pane
+        if !pane.hasChat { tab = .terminal }
+        Task {
             try? await client.reportRecent(pane: pane.id)
             if let hosts = try? await client.hosts(refresh: false) {
                 detailPanes = hosts.flatMap { $0.panes ?? [] }
+                // Refresh the swapped-in pane's capabilities etc.
+                if let fresh = detailPanes.first(where: { $0.id == pane.id }),
+                   currentPane.id == pane.id,
+                   fresh.hasChat != pane.hasChat {
+                    currentPane = fresh
+                    if !fresh.hasChat { tab = .terminal }
+                }
             }
         }
     }
@@ -1950,6 +2125,109 @@ struct PaneDetailView: View {
     private func closeButton(_ action: @escaping () -> Void) -> some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
             Button("关闭", action: action)
+        }
+    }
+}
+
+/// Session switcher drawer — the web session tab in mobile form.
+/// Compact pane list (favorites + recents pinned first, then all),
+/// status dot + number, search; tap swaps the pane in place.
+struct SessionSwitcherView: View {
+    let client: APIClient
+    let current: Pane
+    let panes: [Pane]
+    let onSelect: (Pane) -> Void
+
+    @State private var query = ""
+    @State private var recents: [HomeRecent] = []
+    @State private var statuses: [String: PaneStatus] = [:]
+    @State private var allPanes: [Pane] = []
+    @State private var showTree = false
+    @Environment(\.dismiss) private var dismiss
+
+    private var pool: [Pane] { allPanes.isEmpty ? panes : allPanes }
+
+    private func matches(_ pane: Pane) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !q.isEmpty else { return true }
+        return pane.displayTitle.lowercased().contains(q)
+            || (pane.number.map { "#\($0)" } ?? "").contains(q)
+            || (pane.session ?? "").lowercased().contains(q)
+            || (pane.path ?? "").lowercased().contains(q)
+    }
+
+    /// Favorites/pinned first (recent order), then other recents,
+    /// then the rest by number. Deduped, current pane included.
+    private var ordered: [Pane] {
+        let byId = Dictionary(pool.map { ($0.id, $0) },
+                              uniquingKeysWith: { first, _ in first })
+        var seen = Set<String>()
+        var out: [Pane] = []
+        func push(_ pane: Pane?) {
+            guard let pane, !seen.contains(pane.id) else { return }
+            seen.insert(pane.id)
+            out.append(pane)
+        }
+        for entry in recents where entry.favorite == true || entry.pinned == true {
+            push(byId[entry.pane])
+        }
+        for entry in recents { push(byId[entry.pane]) }
+        for pane in pool.sorted(by: { ($0.number ?? .max) < ($1.number ?? .max) }) {
+            push(pane)
+        }
+        push(byId[current.id] ?? current)
+        return out.filter(matches)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(ordered) { pane in
+                    Button { onSelect(pane) } label: {
+                        HStack(spacing: 8) {
+                            PaneRow(pane: pane, status: statuses[pane.id])
+                            Spacer()
+                            if pane.id == current.id {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(Color.accentColor)
+                                    .font(.caption.weight(.bold))
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .listRowBackground(pane.id == current.id
+                                       ? Color.accentColor.opacity(0.12) : nil)
+                }
+            }
+            .listStyle(.plain)
+            .searchable(text: $query, prompt: "编号 / 标题 / 路径")
+            .navigationTitle("切换会话")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showTree = true } label: {
+                        Label("完整窗格树", systemImage: "list.bullet.indent")
+                    }
+                    .font(.caption)
+                }
+            }
+            .sheet(isPresented: $showTree) {
+                PaneListView(client: client)
+            }
+            .task {
+                recents = (try? await client.recentList(limit: 30)) ?? []
+                if let list = try? await client.paneStatuses() {
+                    statuses = Dictionary(list.map { ($0.id, $0) },
+                                          uniquingKeysWith: { first, _ in first })
+                }
+                if let hosts = try? await client.hosts(refresh: false) {
+                    allPanes = hosts.flatMap { $0.panes ?? [] }
+                }
+            }
         }
     }
 }

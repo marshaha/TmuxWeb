@@ -3,17 +3,32 @@ import PhotosUI
 import UniformTypeIdentifiers
 import UIKit
 
+/// Tools the immersive PaneDetail … menu forwards into Chat.
+enum ChatToolAction { case search, outline, answer, models }
+
+struct ChatToolRequest: Equatable {
+    let id = UUID()
+    let action: ChatToolAction
+}
+
 struct ChatView: View {
     let client: APIClient
     let pane: Pane
+    /// Compact-width immersive mode: no own toolbar (tools live in
+    /// PaneDetail's single … menu) and no model chip row.
+    var immersive = false
+    @Binding var toolRequest: ChatToolRequest?
 
     /// Cold start: seed the last cached transcript tail (7d TTL) so
     /// the chat paints before the first long-poll returns. The poll
     /// starts with no signature, so the server answers in full and
     /// replaces this wholesale.
-    init(client: APIClient, pane: Pane) {
+    init(client: APIClient, pane: Pane, immersive: Bool = false,
+         toolRequest: Binding<ChatToolRequest?> = .constant(nil)) {
         self.client = client
         self.pane = pane
+        self.immersive = immersive
+        _toolRequest = toolRequest
         let cached = OfflineCache.cachedTranscript(paneId: pane.id)
         _messages = State(initialValue: cached?.messages ?? [])
         _hasMore = State(initialValue: cached?.hasMore ?? false)
@@ -38,6 +53,8 @@ struct ChatView: View {
     // Composer attachments (uploaded at send time).
     @State private var attachments: [PendingAttachment] = []
     @State private var showFileImporter = false
+    @State private var showPhotoPicker = false
+    @State private var showComposerTools = false
     @State private var photoItems: [PhotosPickerItem] = []
 
     // Skills / quick phrases / @-delegation.
@@ -204,7 +221,8 @@ struct ChatView: View {
                 if !attachments.isEmpty { attachmentBar }
                 if let delegateTarget { delegateBar(delegateTarget) }
                 if showQuick { quickBar }
-                modelChip
+                if showComposerTools { composerToolsRow }
+                if !immersive { modelChip }
                 composer
             }
         }
@@ -212,6 +230,7 @@ struct ChatView: View {
         // merges with PaneDetailView's … menu, and three loose icons
         // plus that menu overlapped the title/back button on iOS 26.
         .toolbar {
+            if !immersive {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button { showSearch.toggle() } label: {
                     Image(systemName: "magnifyingglass")
@@ -228,6 +247,17 @@ struct ChatView: View {
                     Image(systemName: "list.bullet")
                 }
                 .accessibilityLabel("对话工具")
+            }
+            }
+        }
+        .onChange(of: toolRequest) { _, request in
+            guard let request else { return }
+            toolRequest = nil
+            switch request.action {
+            case .search: showSearch = true
+            case .outline: showOutline = true
+            case .answer: showAnswer = true
+            case .models: showModels = true
             }
         }
         .sheet(isPresented: $showAnswer) {
@@ -249,6 +279,8 @@ struct ChatView: View {
                 }
             }
         }
+        .photosPicker(isPresented: $showPhotoPicker,
+                      selection: $photoItems, matching: .images)
         .fileImporter(isPresented: $showFileImporter,
                       allowedContentTypes: [.item],
                       allowsMultipleSelection: true) { result in
@@ -600,29 +632,72 @@ struct ChatView: View {
 
     // MARK: - Composer & send
 
+    /// Expanded tool row behind the composer's + button: model,
+    /// quick phrases, skills/delegation shortcuts, interrupt.
+    private var composerToolsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button { showModels = true } label: {
+                    Label(chipText, systemImage: "cpu").lineLimit(1)
+                }
+                Button { showQuick.toggle() } label: {
+                    Label("快捷语", systemImage: "text.bubble")
+                }
+                Button {
+                    draft = "/"
+                    composerFocused = true
+                } label: {
+                    Label("/ 命令", systemImage: "slash.circle")
+                }
+                Button {
+                    draft = "@"
+                    composerFocused = true
+                } label: {
+                    Label("@ 委派", systemImage: "arrowshape.turn.up.right")
+                }
+                Button(role: .destructive) {
+                    Task { try? await client.interrupt(pane: pane) }
+                } label: {
+                    Label("中断当前回合", systemImage: "stop.circle")
+                }
+            }
+            .font(.caption)
+            .buttonStyle(.bordered)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+        }
+        .background(.bar)
+    }
+
+    /// Immersive composer: one row — + (attachments/tools),
+    /// input, send/stop.
     private var composer: some View {
         HStack(alignment: .bottom, spacing: 8) {
             Menu {
                 Button { showFileImporter = true } label: {
                     Label("选文件", systemImage: "doc")
                 }
+                Button { showPhotoPicker = true } label: {
+                    Label("选图片", systemImage: "photo")
+                }
                 if pasteboardHasImage {
                     Button { pasteImage() } label: {
                         Label("粘贴图片", systemImage: "doc.on.clipboard")
                     }
                 }
+                Divider()
+                Button { showComposerTools.toggle() } label: {
+                    Label(showComposerTools ? "收起工具行" : "模型 / 快捷语 / 命令",
+                          systemImage: "slider.horizontal.3")
+                }
+                Button { showModels = true } label: {
+                    Label("模型 · \(chipText)", systemImage: "cpu")
+                }
             } label: {
-                Image(systemName: "plus.circle")
+                Image(systemName: "plus.circle.fill")
+                    .font(.title3)
             }
-            .accessibilityLabel("添加附件")
-            PhotosPicker(selection: $photoItems, matching: .images) {
-                Image(systemName: "photo")
-            }
-            .accessibilityLabel("选图片")
-            Button { showQuick.toggle() } label: {
-                Image(systemName: "text.bubble")
-            }
-            .accessibilityLabel("快捷语")
+            .accessibilityLabel("附件与工具")
             TextField(delegateTarget == nil
                       ? "发消息到 #\(pane.number.map(String.init) ?? pane.id)…（@ 委派，/ 命令）"
                       : "委派任务内容…",
@@ -655,12 +730,6 @@ struct ChatView: View {
                 .accessibilityLabel("停止当前回合")
             } else {
                 Button {
-                    Task { try? await client.interrupt(pane: pane) }
-                } label: {
-                    Image(systemName: "stop.circle")
-                }
-                .accessibilityLabel("中断当前回合")
-                Button {
                     send()
                 } label: {
                     if sending {
@@ -670,9 +739,11 @@ struct ChatView: View {
                     }
                 }
                 .disabled(!canSend)
+                .accessibilityLabel("发送")
             }
         }
-        .padding(10)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
         .background(.bar)
     }
 
