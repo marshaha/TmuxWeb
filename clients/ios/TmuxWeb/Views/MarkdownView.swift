@@ -23,20 +23,20 @@ blockView(block)
 @ViewBuilder
 private func blockView(_ block: MarkdownBlock) -> some View {
 switch block {
-case.heading(let level, let content):
+case .heading(let level, let content):
 Text(InlineMarkdown.attributed(content))
 .font(headingFont(level))
 .textSelection(.enabled)
-.padding(.top, level <= 2? 4: 2)
-case.paragraph(let content):
+.padding(.top, level <= 2 ? 4 : 2)
+case .paragraph(let content):
 Text(InlineMarkdown.attributed(content))
 .textSelection(.enabled)
 .frame(maxWidth:.infinity, alignment:.leading)
-case.code(let language, let code):
+case .code(let language, let code):
 CodeBlockView(language: language, code: code)
-case.table(let header, let rows):
+case .table(let header, let rows):
 TableBlockView(header: header, rows: rows)
-case.listItem(let marker, let content, let indent):
+case .listItem(let marker, let content, let indent):
 HStack(alignment:.top, spacing: 6) {
 Text(marker)
 .font(.body.monospaced())
@@ -46,7 +46,7 @@ Text(InlineMarkdown.attributed(content))
 .frame(maxWidth:.infinity, alignment:.leading)
 }
 .padding(.leading, CGFloat(indent) * 16)
-case.quote(let content):
+case .quote(let content):
 HStack(alignment:.top, spacing: 8) {
 Rectangle()
 .fill(Color.secondary.opacity(0.4))
@@ -56,7 +56,7 @@ Text(InlineMarkdown.attributed(content))
 .textSelection(.enabled)
 .frame(maxWidth:.infinity, alignment:.leading)
 }
-case.rule:
+case .rule:
 Divider()
 }
 }
@@ -87,8 +87,8 @@ Button {
 UIPasteboard.general.string = code
 copied = true
 } label: {
-Label(copied? "已复制": "复制",
-systemImage: copied? "checkmark": "doc.on.doc")
+Label(copied ? "已复制" : "复制",
+systemImage: copied ? "checkmark" : "doc.on.doc")
 .font(.caption2)
 }
 }
@@ -136,11 +136,11 @@ RoundedRectangle(cornerRadius: 6)
 
 private func cellView(_ cell: String, header: Bool) -> some View {
 Text(InlineMarkdown.attributed(cell))
-.font(header?.caption.weight(.semibold):.caption)
+.font(header ? .caption.weight(.semibold) : .caption)
 .padding(.horizontal, 8)
 .padding(.vertical, 4)
 .frame(maxWidth:.infinity, alignment:.leading)
-.background(header? Color.secondary.opacity(0.12): Color.clear)
+.background(header ? Color.secondary.opacity(0.12) : Color.clear)
 .overlay {
 Rectangle().strokeBorder(Color.secondary.opacity(0.15))
 }
@@ -174,7 +174,7 @@ if i + 1 < chars.count,
 // Opening marker right after CJK punctuation, or
 // closing marker right before it: pad outside.
 let prev = out.last
-let next: Character? = i + 2 < chars.count? chars[i + 2]: nil
+let next: Character? = i + 2 < chars.count ? chars[i + 2] : nil
 if let prev, isCJKPunctuation(prev) {
 out.append("\u{200B}")
 }
@@ -216,7 +216,7 @@ var paragraph: [String] = []
 func flushParagraph() {
 let joined = paragraph.joined(separator: "\n")
 .trimmingCharacters(in:.whitespacesAndNewlines)
-if!joined.isEmpty { blocks.append(.paragraph(joined))}
+if !joined.isEmpty { blocks.append(.paragraph(joined))}
 paragraph = []
 }
 
@@ -237,7 +237,7 @@ code.append(lines[i])
 i += 1
 }
 i += 1 // closing fence (or EOF)
-blocks.append(.code(language: lang.isEmpty? nil: lang,
+blocks.append(.code(language: lang.isEmpty ? nil : lang,
 code: code.joined(separator: "\n")))
 continue
 }
@@ -310,7 +310,7 @@ paragraph.append(line)
 i += 1
 }
 flushParagraph()
-return blocks.isEmpty? [.paragraph(text)]: blocks
+return blocks.isEmpty ? [.paragraph(text)] : blocks
 }
 
 private static func parseHeading(_ trimmed: String) -> MarkdownBlock? {
@@ -342,7 +342,7 @@ return.listItem(marker: bullet, content: content, indent: indent)
 }
 // Ordered: "1. " / "2) "
 let digits = trimmed.prefix(while: { $0.isNumber})
-if!digits.isEmpty, digits.count <= 3 {
+if !digits.isEmpty, digits.count <= 3 {
 let rest = trimmed.dropFirst(digits.count)
 if rest.hasPrefix(". ") || rest.hasPrefix(") ") {
 return.listItem(marker: "\(digits).",
