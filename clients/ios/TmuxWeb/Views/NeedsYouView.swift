@@ -93,7 +93,7 @@ struct NeedsYouView: View {
         .navigationTitle("待处理")
         .refreshable { await loadAll() }
         .task { await loadAll(markOpened: true) }
-        .sheet(item: $openedPane) { opened in
+        .fullScreenCover(item: $openedPane) { opened in
             NavigationStack {
                 PaneDetailView(client: client, pane: Pane(id: opened.paneId))
                     .toolbar {

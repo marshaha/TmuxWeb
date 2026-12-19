@@ -79,7 +79,7 @@ struct MainTabView: View {
             }
             await pollWidgetData()
         }
-        .sheet(item: $openedPane) { pane in
+        .fullScreenCover(item: $openedPane) { pane in
             NavigationStack {
                 PaneDetailView(client: client, pane: pane)
                     .toolbar {
@@ -322,7 +322,7 @@ struct PaneListView: View {
     @State private var contentHits: [String: PaneContentHit] = [:]
     @State private var contentProgress: PaneContentProgress?
 
-    enum GroupMode: String, CaseIterable { case host = "主机", project = "项目" }
+    enum GroupMode: String, CaseIterable { case host = "主机", project = "项目", bot = "Bot" }
     enum SheetKind: String, Identifiable {
         case files, git, models, shares
         var id: String { rawValue }
@@ -381,13 +381,16 @@ struct PaneListView: View {
                     }
                 }
             }
-            if search.isEmpty { recentsSection }
-            favoritesSection
-            botSection
-            if groupMode == .host {
-                hostSections
+            if groupMode == .bot {
+                botSection
             } else {
-                projectSections
+                if search.isEmpty { recentsSection }
+                favoritesSection
+                if groupMode == .host {
+                    hostSections
+                } else {
+                    projectSections
+                }
             }
         }
         .listStyle(.sidebar)
@@ -580,7 +583,7 @@ struct PaneListView: View {
                     }
                 }
             }
-            .sheet(item: $gridPane) { pane in
+            .fullScreenCover(item: $gridPane) { pane in
                 NavigationStack {
                     PaneDetailView(client: client, pane: pane)
                         .toolbar {
@@ -804,6 +807,12 @@ struct PaneListView: View {
     private var botSection: some View {
         let groups: [(host: Host, group: BotGroup)] = hosts.flatMap { host in
             botGroups(filteredPanes(in: host)).map { (host: host, group: $0) }
+        }
+        if groups.isEmpty && groupMode == .bot {
+            Section {
+                Text(search.isEmpty ? "暂无 Bot 会话" : "没有匹配的 Bot 会话")
+                    .foregroundStyle(.secondary)
+            }
         }
         if !groups.isEmpty {
             Section {
@@ -1867,9 +1876,6 @@ struct PaneDetailView: View {
                 .overlay(alignment: .bottom) { Divider() }
             }
         }
-        .overlay(alignment: .bottomTrailing) {
-            if immersive { modePill }
-        }
         .overlay(alignment: .leading) {
             if immersive { edgeDrawerHandle }
         }
@@ -1878,6 +1884,7 @@ struct PaneDetailView: View {
             if immersive {
                 // Tappable title = session switcher (long-press too).
                 ToolbarItem(placement: .principal) {
+                    HStack(spacing: 8) {
                     Button { showSwitcher = true } label: {
                         HStack(spacing: 4) {
                             if let n = currentPane.number {
@@ -1892,13 +1899,15 @@ struct PaneDetailView: View {
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.secondary)
                         }
-                        .frame(maxWidth: 220)
+                        .frame(maxWidth: 140)
                     }
                     .buttonStyle(.plain)
                     .simultaneousGesture(
                         LongPressGesture(minimumDuration: 0.4)
                             .onEnded { _ in showSwitcher = true })
                     .accessibilityLabel("切换会话")
+                    modeSwitch
+                    }
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -2023,20 +2032,16 @@ struct PaneDetailView: View {
         }
     }
 
-    /// Floating Chat|终端 pill, bottom-trailing above the
-    /// composer / key row. Semi-transparent so content shows
-    /// through; replaces the old segmented row in immersive mode.
-    private var modePill: some View {
+    /// Compact Chat|终端 switch beside the title in the nav bar
+    /// (immersive mode; replaces the floating pill).
+    private var modeSwitch: some View {
         HStack(spacing: 2) {
             pillButton("Chat", .chat, enabled: currentPane.hasChat)
             pillButton("终端", .terminal, enabled: true)
         }
-        .padding(3)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.quaternary))
-        .shadow(radius: 4, y: 1)
-        .padding(.trailing, 12)
-        .padding(.bottom, tab == .chat ? 68 : 56)
+        .padding(2)
+        .background(.quaternary.opacity(0.6), in: Capsule())
+        .fixedSize()
     }
 
     private func pillButton(_ title: String, _ target: Tab,
@@ -2046,7 +2051,7 @@ struct PaneDetailView: View {
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
-                .padding(.horizontal, 12).padding(.vertical, 6)
+                .padding(.horizontal, 9).padding(.vertical, 4)
                 .foregroundStyle(tab == target
                                  ? Color.white : Color.primary.opacity(0.75))
                 .background(tab == target
