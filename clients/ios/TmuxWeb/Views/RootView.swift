@@ -1029,23 +1029,7 @@ struct PaneListView: View {
                 }
             }
             .sheet(item: $sheetKind) { kind in
-                if let pane = sheetPane {
-                    NavigationStack {
-                        Group {
-                            switch kind {
-                            case .files: FilesView(client: client, pane: pane)
-                            case .git: GitView(client: client, pane: pane)
-                            case .models: ModelPickerView(client: client, pane: pane)
-                            case .shares: SharesView(api: client, paneId: pane.id)
-                            }
-                        }
-                        .toolbar {
-                            ToolbarItem(placement: .topBarLeading) {
-                                Button("关闭") { sheetKind = nil }
-                            }
-                        }
-                    }
-                }
+                sheetContent(kind)
             }
             .refreshable { await load(refresh: true) }
             .task { await poll() }
@@ -1055,12 +1039,7 @@ struct PaneListView: View {
                 if groupMode == .bot { await loadBotCatalog() }
             }
             .sheet(item: $botActivity) { target in
-                BotActivityView(client: client, host: target.host,
-                                group: target.group, statuses: statuses,
-                                topics: botTopics) { pane in
-                    botActivity = nil
-                    openPane(pane)
-                }
+                botActivityContent(target)
             }
             .task(id: search) { await sidebarContentSearch() }
             .onChange(of: search) { _, _ in
@@ -1068,17 +1047,53 @@ struct PaneListView: View {
                 treeLimits = [:]
             }
             .sessionDrawer(isPresented: $showSidebar) {
-                // Same tree, embedded; current = most recently
-                // opened pane so it highlights with a checkmark.
-                SessionSwitcherView(
-                    client: client,
-                    current: allPanes.first(where: { $0.id == tabs.last }),
-                    panes: allPanes,
-                    onClose: { showSidebar = false }) { pane in
-                    showSidebar = false
-                    openPane(pane)
+                sidebarContent
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sheetContent(_ kind: SheetKind) -> some View {
+        if let pane = sheetPane {
+            NavigationStack {
+                Group {
+                    switch kind {
+                    case .files: FilesView(client: client, pane: pane)
+                    case .git: GitView(client: client, pane: pane)
+                    case .models: ModelPickerView(client: client, pane: pane)
+                    case .shares: SharesView(api: client, paneId: pane.id)
+                    }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("关闭") { sheetKind = nil }
+                    }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func botActivityContent(_ target: BotActivityTarget) -> some View {
+        BotActivityView(client: client, host: target.host,
+                        group: target.group, statuses: statuses,
+                        topics: botTopics) { pane in
+            botActivity = nil
+            openPane(pane)
+        }
+    }
+
+    @ViewBuilder
+    private var sidebarContent: some View {
+        // Same tree, embedded; current = most recently
+        // opened pane so it highlights with a checkmark.
+        SessionSwitcherView(
+            client: client,
+            current: allPanes.first(where: { $0.id == tabs.last }),
+            panes: allPanes,
+            onClose: { showSidebar = false }) { pane in
+            showSidebar = false
+            openPane(pane)
         }
     }
 
@@ -1401,25 +1416,30 @@ struct PaneListView: View {
     /// grouping modes and regardless of host expand state — they
     /// used to hide inside a collapsed host section (or vanish
     /// into 未分组 in project mode).
-    @ViewBuilder
-    private var botSection: some View {
-        var groups: [(host: Host, group: BotGroup)] = hosts.flatMap { host in
-            botGroups(host: host, panes: filteredPanes(in: host)).map { (host: host, group: $0) }
-        }
-        // Catalog bots with no chats yet still list (web panel
-        // renders from the catalog, not from panes).
-        if search.isEmpty {
-            let known = Set(groups.map { $0.host.id + "/" + $0.group.botId })
-            for host in hosts {
-                for (key, info) in botCatalog where key.hasPrefix(host.id + "/")
-                    && !known.contains(key) {
-                    groups.append((host: host, group: BotGroup(
-                        botId: info.id, label: info.displayName,
-                        agent: info.agent, panes: [],
-                        needsCount: 0, busyCount: 0)))
-                }
+    private var botSectionGroups: [(host: Host, group: BotGroup)] {
+    var groups: [(host: Host, group: BotGroup)] = hosts.flatMap { host in
+        botGroups(host: host, panes: filteredPanes(in: host)).map { (host: host, group: $0) }
+    }
+    // Catalog bots with no chats yet still list (web panel
+    // renders from the catalog, not from panes).
+    if search.isEmpty {
+        let known = Set(groups.map { $0.host.id + "/" + $0.group.botId })
+        for host in hosts {
+            for (key, info) in botCatalog where key.hasPrefix(host.id + "/")
+                && !known.contains(key) {
+                groups.append((host: host, group: BotGroup(
+                    botId: info.id, label: info.displayName,
+                    agent: info.agent, panes: [],
+                    needsCount: 0, busyCount: 0)))
             }
         }
+    }
+        return groups
+    }
+
+    @ViewBuilder
+    private var botSection: some View {
+        let groups: [(host: Host, group: BotGroup)] = botSectionGroups
         if groups.isEmpty && groupMode == .bot {
             Section {
                 Text(search.isEmpty ? "暂无 Bot 会话" : "没有匹配的 Bot 会话")

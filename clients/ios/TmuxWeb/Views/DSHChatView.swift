@@ -28,70 +28,7 @@ struct DSHListView: View {
                                            : "服务端未启用 dsh 插件或暂无会话"))
             }
             ForEach(grouped, id: \.id) { group in
-                Section {
-
-                    ForEach(group.sessions) { session in
-                        NavigationLink {
-                            DSHChatView(api: api, session: session)
-                        } label: {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(session.active == true ? Color.blue : Color.gray.opacity(0.5))
-                                    .frame(width: 8, height: 8)
-                                if let n = session.number {
-                                    Text("#\(n)").font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Text(session.displayTitle).lineLimit(1)
-                            }
-                        }
-                        .contextMenu {
-                            if session.managed == true {
-                                Button {
-                                    renameText = session.displayTitle
-                                    renameChat = session
-                                } label: {
-                                    Label("改对话名", systemImage: "pencil")
-                                }
-                                Button(role: .destructive) {
-                                    archiveChat = session
-                                } label: {
-                                    Label("归档", systemImage: "archivebox")
-                                }
-                            }
-                        }
-                    }
-                    if group.managed, let wid = group.workspaceId, !wid.isEmpty {
-                        Button {
-                            createSession(workspaceId: wid)
-                        } label: {
-                            Label("新建对话", systemImage: "plus")
-                        }
-                    }
-                } header: {
-                    HStack {
-                        Text(group.workspace)
-                        Spacer()
-                        if group.managed {
-                            Button {
-                                renameText = group.workspace
-                                renameWorkspace = DSHWorkspace(
-                                    id: group.id, title: group.workspace)
-                            } label: {
-                                Image(systemName: "pencil").font(.caption2)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("改工作区名")
-                            Button {
-                                removeWorkspace = group
-                            } label: {
-                                Image(systemName: "trash").font(.caption2)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("移除工作区")
-                        }
-                    }
-                }
+                groupSection(group)
             }
         }
         .navigationTitle("dsh 对话")
@@ -212,6 +149,78 @@ struct DSHListView: View {
         }
         .refreshable { await load() }
         .task { await load() }
+    }
+
+    private func dotColor(_ session: DSHSession) -> Color {
+        session.active == true ? Color.blue : Color.gray.opacity(0.5)
+    }
+
+    @ViewBuilder
+    private func groupSection(_ group: Group) -> some View {
+    Section {
+
+        ForEach(group.sessions) { session in
+            NavigationLink {
+                DSHChatView(api: api, session: session)
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(dotColor(session))
+                        .frame(width: 8, height: 8)
+                    if let n = session.number {
+                        Text("#\(n)").font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(session.displayTitle).lineLimit(1)
+                }
+            }
+            .contextMenu {
+                if session.managed == true {
+                    Button {
+                        renameText = session.displayTitle
+                        renameChat = session
+                    } label: {
+                        Label("改对话名", systemImage: "pencil")
+                    }
+                    Button(role: .destructive) {
+                        archiveChat = session
+                    } label: {
+                        Label("归档", systemImage: "archivebox")
+                    }
+                }
+            }
+        }
+        if group.managed, let wid = group.workspaceId, !wid.isEmpty {
+            Button {
+                createSession(workspaceId: wid)
+            } label: {
+                Label("新建对话", systemImage: "plus")
+            }
+        }
+    } header: {
+        HStack {
+            Text(group.workspace)
+            Spacer()
+            if group.managed {
+                Button {
+                    renameText = group.workspace
+                    renameWorkspace = DSHWorkspace(
+                        id: group.id, title: group.workspace)
+                } label: {
+                    Image(systemName: "pencil").font(.caption2)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("改工作区名")
+                Button {
+                    removeWorkspace = group
+                } label: {
+                    Image(systemName: "trash").font(.caption2)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("移除工作区")
+            }
+        }
+    }
     }
 
     private struct Group {
