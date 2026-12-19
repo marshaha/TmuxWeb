@@ -46,12 +46,44 @@
   .seg{align-items:stretch}
 }
 @media(min-width:761px){article>.row-actions{max-width:100%}}
+.field[hidden],.toggle-line[hidden]{display:none}
+.field,.grid>*{min-width:0}
+.key-choice{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.key-choice select{flex:1 1 12rem;min-width:0;text-overflow:ellipsis}
+.key-choice button{flex:none;padding:0 12px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--accent);cursor:pointer}
+.key-choice button,.key-choice select,.identity-field :is(select,input){min-height:48px}
+.identity-field small,.key-field small{font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.dlg-head{gap:10px}.dlg-head h2{flex:none}.dlg-head .meta{min-width:0}
+.status{overflow-wrap:anywhere}
+.connection-status{margin:5px 0;line-height:1.5;font-variant-numeric:tabular-nums}
+.connection-status strong{color:var(--ink)}
+.connection-status .online{color:var(--green)}
+.connection-status .failed,.history-list .failed{color:var(--red)}
+.connection-details>summary{padding:5px 0;color:var(--ink)}
+.history-tools{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-top:9px}
+.history-tools button{color:var(--ink);min-height:38px;height:auto;max-width:100%;white-space:normal}
+.history-list{list-style:none;padding:0;margin:6px 0;max-height:19rem;overflow:auto;overscroll-behavior:contain}
+.history-list li{padding:8px 0;border-top:1px solid var(--line);line-height:1.6;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.history-list strong{color:var(--ink)}
+.history-list time{display:block}
 </style><link rel="stylesheet" href="/assets/theme.css">
 <script src="/assets/theme.js"></script>
 </head><body><header class="top"><strong>服务器管理</strong><a href="/" id="back-link">← 返回控制台</a></header><main class="wrap" aria-label="服务器管理">
 <details class="panel" id="server-panel">
 <summary><svg class="source-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="8" rx="2"/><rect x="3" y="13" width="18" height="8" rx="2"/><path d="M6 7h2m-2 10h2"/></svg><span>SSH / WS 服务器</span><span class="section-count" id="host-count"></span></summary>
-<div class="panel-body"><p class="hint">远端无需安装本服务，只需 SSH、tmux 和已有的 AI CLI。凭据在 localhost 加密保存。</p><form id="form"><div class="grid"><label class="field name">显示名称<input id="name" required placeholder="build-box"></label><label class="field host-row">主机/IP<input id="hostname" required placeholder="10.0.0.8"></label><label class="field">端口<input id="port" type="number" value="22" min="1" max="65535"></label><label class="field">用户名<input id="username" required placeholder="ubuntu"></label><label class="field">登录方式<select id="auth-type"><option value="key">私钥</option><option value="password">密码</option><option value="agent">本机密钥（SSH Agent）</option></select></label><label class="field">连接方式<select id="transport"><option value="ssh">SSH</option><option value="agent">WS</option></select></label><label class="field full">跳板机<select id="jump-host"><option value="">直连（不经过跳板机）</option></select><input id="jump-spec" placeholder="或直接填 user@host:port（不保存为独立主机时用，复用本机凭据）"></label><label class="field full"><span id="credential-label">密码或 OpenSSH 私钥</span><span class="secret"><input id="credential-password" type="password" autocomplete="new-password" spellcheck="false" placeholder="SSH 密码" hidden><textarea id="credential-key" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea><span class="hint" id="credential-hint" hidden>直接使用本机 ~/.ssh 里的默认私钥或 ssh-agent 登录，前提是该公钥已在远端 ~/.ssh/authorized_keys 中；服务进程需要能读到 SSH_AUTH_SOCK。</span><button type="button" class="eye" id="toggle-secret" aria-label="显示密码" title="显示密码"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.6-6.5 9.5-6.5S21.5 12 21.5 12s-3.6 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3.2"/></svg></button></span></label><label class="toggle-line"><input type="checkbox" id="show-secret"><span>显示凭据内容（密码/私钥）</span></label><label class="toggle-line"><input type="checkbox" id="skip-verify"><span>不校验连接直接保存（密码或密钥有误也能先存下来，稍后再改）</span></label></div><p class="hint" id="transport-hint" hidden>保存主机后，在列表中安装 WS 客户端。它会从远端通过 WebSocket 连接到 TmuxWeb。</p><p class="fp-note" id="fp-note" hidden>主机指纹 <span class="fp" id="fp-value"></span><span class="hint">（首次连接自动记录；之后指纹变化会拒绝连接）</span></p><div class="status" id="status"></div><div class="actions"><button type="button" id="test">测试联通</button><button class="primary" id="save">添加主机</button></div></form>
+<div class="panel-body"><p class="hint">远端无需安装本服务，只需 SSH、tmux 和已有的 AI CLI。凭据在 localhost 加密保存。</p><form id="form"><div class="grid"><label class="field name">显示名称<input id="name" required placeholder="build-box"></label><label class="field host-row">主机/IP<input id="hostname" required placeholder="10.0.0.8"></label><label class="field">端口<input id="port" type="number" value="22" min="1" max="65535"></label><label class="field">用户名<input id="username" required placeholder="ubuntu"></label><label class="field">登录方式<select id="auth-type"><option value="key">私钥</option><option value="password">密码</option><option value="agent">本机密钥（SSH Agent）</option></select></label><label class="field">连接方式<select id="transport"><option value="ssh">SSH</option><option value="agent">WS</option></select></label><label class="field full">跳板机<select id="jump-host"><option value="">直连（不经过跳板机）</option></select><input id="jump-spec" placeholder="或直接填 user@host:port（不保存为独立主机时用，复用本机凭据）"></label><div class="field full identity-field" id="identity-field" hidden>
+<label for="identity-select">本机登录密钥</label>
+<select id="identity-select" aria-describedby="credential-hint"><option value="">自动选择</option></select>
+<input id="identity-file" hidden maxlength="255" placeholder="例如 id_work" aria-label="密钥文件名" autocapitalize="none" autocomplete="off" spellcheck="false">
+<small id="credential-hint">自动使用服务账号的默认密钥或 SSH Agent。指定 ~/.ssh 下的文件时只用这把密钥，忽略 SSH 配置文件。</small>
+</div>
+<label class="field full"><span id="credential-label">密码或 OpenSSH 私钥</span><span class="secret"><input id="credential-password" type="password" autocomplete="new-password" spellcheck="false" placeholder="SSH 密码" hidden><textarea id="credential-key" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea><button type="button" class="eye" id="toggle-secret" aria-label="显示密码" title="显示密码"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.6-6.5 9.5-6.5S21.5 12 21.5 12s-3.6 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3.2"/></svg></button></span></label><label class="toggle-line"><input type="checkbox" id="show-secret"><span>显示凭据内容（密码/私钥）</span></label><div class="field full key-field">
+<label for="host-key">服务器主机密钥</label>
+<div class="key-choice"><select id="host-key" aria-describedby="fp-note"></select>
+<button type="button" id="scan">读取密钥</button></div>
+<small id="fp-note" role="status"></small>
+</div>
+<label class="toggle-line"><input type="checkbox" id="skip-verify"><span>不校验连接直接保存（密码或密钥有误也能先存下来，稍后再改）</span></label></div><p class="hint" id="transport-hint" hidden>保存主机后，在列表中安装 WS 客户端。它会从远端通过 WebSocket 连接到 TmuxWeb。</p><div class="status" id="status" role="status"></div><div class="actions"><button type="button" id="test">测试联通</button><button class="primary" id="save">添加主机</button></div></form>
 <div class="list" id="list"></div></div>
 </details>
 <details class="panel" id="node-panel">
@@ -66,14 +98,26 @@
 <p class="hint">分享设置了密码时，导入会打开原分享页验证。需要 MCP 对话时，可复制原页的 Relay 导入链接。</p>
 <div role="status" id="import-chat-status"></div><div id="import-chat-list"></div></div>
 </details>
-</main><dialog id="edit-dialog"><form method="dialog" id="edit-form"><div class="dlg-head"><h2>编辑主机</h2><span class="meta" id="edit-fingerprint"></span></div><div class="dlg-body"><div class="grid"><label class="field name">显示名称<input id="edit-name" required maxlength="64"></label><label class="field host-row">主机/IP<input id="edit-hostname" required maxlength="255"></label><label class="field">端口<input id="edit-port" type="number" min="1" max="65535" required></label><label class="field">用户名<input id="edit-username" required maxlength="64"></label><label class="field">登录方式<select id="edit-auth-type"><option value="key">私钥</option><option value="password">密码</option><option value="agent">本机密钥（SSH Agent）</option></select></label><label class="field">连接方式<select id="edit-transport"><option value="ssh">SSH</option><option value="agent">WS</option></select></label><label class="field full">跳板机<select id="edit-jump-host"><option value="">直连（不经过跳板机）</option></select><input id="edit-jump-spec" placeholder="或直接填 user@host:port"></label><label class="field full"><span id="edit-credential-label">密码或 OpenSSH 私钥</span><span class="secret"><input id="edit-credential-password" type="password" autocomplete="new-password" spellcheck="false"><textarea id="edit-credential-key" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea><button type="button" class="eye" id="edit-toggle-secret" aria-label="显示密码" title="显示密码"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.6-6.5 9.5-6.5S21.5 12 21.5 12s-3.6 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3.2"/></svg></button></span><span class="dlg-note" id="edit-credential-hint">留空表示不修改已保存的凭据。</span></label><label class="toggle-line"><input type="checkbox" id="edit-show-secret"><span>显示凭据内容（密码/私钥）</span></label><label class="toggle-line"><input type="checkbox" id="edit-skip-verify"><span>不校验连接直接保存（密码或密钥有误也能先存下来，稍后再改）</span></label></div><p class="dlg-note" id="edit-note"></p><div class="status" id="edit-status"></div></div><div class="dlg-actions"><button type="button" id="edit-cancel">取消</button><button type="button" class="primary" id="edit-save">保存</button></div></form></dialog><script>(()=>{const $=id=>document.getElementById(id);
+</main><dialog id="edit-dialog"><form method="dialog" id="edit-form"><div class="dlg-head"><h2>编辑主机</h2><span class="meta" id="edit-fingerprint"></span></div><div class="dlg-body"><div class="grid"><label class="field name">显示名称<input id="edit-name" required maxlength="64"></label><label class="field host-row">主机/IP<input id="edit-hostname" required maxlength="255"></label><label class="field">端口<input id="edit-port" type="number" min="1" max="65535" required></label><label class="field">用户名<input id="edit-username" required maxlength="64"></label><label class="field">登录方式<select id="edit-auth-type"><option value="key">私钥</option><option value="password">密码</option><option value="agent">本机密钥（SSH Agent）</option></select></label><label class="field">连接方式<select id="edit-transport"><option value="ssh">SSH</option><option value="agent">WS</option></select></label><label class="field full">跳板机<select id="edit-jump-host"><option value="">直连（不经过跳板机）</option></select><input id="edit-jump-spec" placeholder="或直接填 user@host:port"></label><div class="field full identity-field" id="edit-identity-field" hidden>
+<label for="edit-identity-select">本机登录密钥</label>
+<select id="edit-identity-select" aria-describedby="edit-credential-hint"><option value="">自动选择</option></select>
+<input id="edit-identity-file" hidden maxlength="255" placeholder="例如 id_work" aria-label="密钥文件名" autocapitalize="none" autocomplete="off" spellcheck="false">
+<small id="edit-credential-hint">自动使用服务账号的默认密钥或 SSH Agent。指定 ~/.ssh 下的文件时只用这把密钥，忽略 SSH 配置文件。</small>
+</div>
+<label class="field full"><span id="edit-credential-label">密码或 OpenSSH 私钥</span><span class="secret"><input id="edit-credential-password" type="password" autocomplete="new-password" spellcheck="false"><textarea id="edit-credential-key" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea><button type="button" class="eye" id="edit-toggle-secret" aria-label="显示密码" title="显示密码"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.6-6.5 9.5-6.5S21.5 12 21.5 12s-3.6 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3.2"/></svg></button></span></label><label class="toggle-line"><input type="checkbox" id="edit-show-secret"><span>显示凭据内容（密码/私钥）</span></label><div class="field full key-field">
+<label for="edit-host-key">服务器主机密钥</label>
+<div class="key-choice"><select id="edit-host-key" aria-describedby="edit-fp-note"></select>
+<button type="button" id="edit-scan">读取密钥</button></div>
+<small id="edit-fp-note" role="status"></small>
+</div>
+<label class="toggle-line"><input type="checkbox" id="edit-skip-verify"><span>不校验连接直接保存（密码或密钥有误也能先存下来，稍后再改）</span></label></div><p class="dlg-note" id="edit-note"></p><div class="status" id="edit-status" role="status"></div></div><div class="dlg-actions"><button type="button" id="edit-cancel">取消</button><button type="button" class="primary" id="edit-save">保存</button></div></form></dialog><script>(()=>{const $=id=>document.getElementById(id);
   // 从设置进来的，返回就该回设置（而不是把人扔回对话）
   try{
     const from=new URLSearchParams(location.search).get('from');
     const back=$('back-link');
     if(from==='settings'&&back){back.href='/?settings=1';back.textContent='← 返回设置';}
     else if(from&&back){back.href='/';back.textContent='← 返回控制台';}
-  }catch{}let scanned=null;function detailText(detail){if(Array.isArray(detail))return detail.map(item=>`${(item.loc||[]).slice(1).join('.')||'字段'}：${item.msg}`).join('；');return detail||'请求失败'}async function api(url,opts={}){const r=await fetch(url,opts);if(r.status===401){location='/login';throw new Error('登录失效')}if(!r.ok){let d={};try{d=await r.json()}catch{}throw new Error(detailText(d.detail)||`HTTP ${r.status}`)}return r.json()}function esc(value){return String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+  }catch{}function detailText(detail){if(Array.isArray(detail))return detail.map(item=>`${(item.loc||[]).slice(1).join('.')||'字段'}：${item.msg}`).join('；');return detail||'请求失败'}async function api(url,opts={}){const r=await fetch(url,opts);if(r.status===401){location='/login';throw new Error('登录失效')}if(!r.ok){let d={};try{d=await r.json()}catch{}throw new Error(detailText(d.detail)||`HTTP ${r.status}`)}return r.json()}function esc(value){return String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
   function transportOf(h){return h&&h.transport==='agent'?'agent':'ssh';}
   function transportLabel(h){return transportOf(h)==='agent'?'WS':'SSH';}
   function formatTime(ts){const d=new Date(Number(ts)*1000);const p=n=>String(n).padStart(2,'0');return p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());}
@@ -276,20 +320,203 @@ async function handleChildAction(action,id,to){
   }catch(error){out.textContent=error.message}
 }
 
-async function load(){const d=await api('/api/remote-hosts',{cache:'no-store'});hosts=d.hosts;$('host-count').textContent=hosts.length;fillJumpSelects();$('list').innerHTML=d.hosts.length?d.hosts.map((h,i)=>`<article class="host"><div class="host-main"><div class="host-title"><svg class="source-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="8" rx="2"/><rect x="3" y="13" width="18" height="8" rx="2"/><path d="M6 7h2m-2 10h2"/></svg>${esc(h.name)} <span class="transport-badge ${transportOf(h)}">${transportLabel(h)}</span></div><div class="meta">${esc(h.username)}@${esc(h.hostname)}:${Number(h.port)} · ${h.auth_type==='key'?'私钥':(h.auth_type==='agent'?'本机密钥':'密码')}</div><details class="connection-details"><summary>连接详情</summary><div class="meta">${h.fingerprint?esc(h.fingerprint):'<span class="pending-fp">指纹待首次连通时记录</span>'}${h.jump_path?` · 经由 ${esc(h.jump_path)}`:''}${h.tmux_path?` · tmux: ${esc(h.tmux_path)}`:' · tmux 路径待首次连通时记录'}</div></details><div class="meta agent-line"><span class="${h.agent_online?'agent-online':''}">${esc(agentStatusText(h))}</span>${lastTransportText(h)?` · ${esc(lastTransportText(h))}`:''}</div></div><div class="row-actions"><span class="seg"><button data-transport="ssh" data-id="${esc(h.id)}" class="${transportOf(h)==='ssh'?'active':''}" ${transportOf(h)==='ssh'?'disabled':''} aria-pressed="${transportOf(h)==='ssh'}">SSH</button><button data-transport="agent" data-id="${esc(h.id)}" class="${transportOf(h)==='agent'?'active':''}" ${transportOf(h)==='agent'?'disabled':''} aria-pressed="${transportOf(h)==='agent'}">WS</button></span>${transportOf(h)==='agent'?`<button data-install-agent="${esc(h.id)}">${agentInstallLabel(h)}</button><button data-manual-install="${esc(h.id)}">手动安装</button>`:''}<button data-move="up" data-id="${esc(h.id)}" title="上移" ${i===0?'disabled':''}>↑</button><button data-move="down" data-id="${esc(h.id)}" title="下移" ${i===d.hosts.length-1?'disabled':''}>↓</button><button data-edit="${esc(h.id)}">编辑</button><button data-delete="${esc(h.id)}" class="danger">删除</button></div>${transportOf(h)==='agent'?`<div class="manual-install" data-manual-panel="${esc(h.id)}" hidden><textarea readonly rows="3" data-manual-cmd="${esc(h.id)}" placeholder="点「手动安装」获取一次性 token 后，这里显示安装命令。"></textarea><div class="row-actions"><button data-copy-manual="${esc(h.id)}">复制命令</button></div><span class="meta">只走 Tailscale 内网；token 仅显示一次供复制，不会记入日志。</span></div>`:''}</article>`).join(''):'<div class="host meta">还没有远程主机。</div>'}function authMode(){return $('auth-type').value;}
+function checkedTime(ts){
+  if(!ts)return '暂无';
+  const date=new Date(ts*1000);
+  return (date.getMonth()+1)+'/'+date.getDate()+' '+formatTime(ts);
+}
+function observationLabel(row){
+  if(row.stage==='ok')return '在线 · '+row.panes+' 个 pane';
+  const phase={setup:'连接准备',ws:'WS',jump:'跳板机',tcp:'TCP',ssh:'SSH 会话',list:'读取列表'};
+  const status=row.status==='offline'?'不可达':row.listing==='cached'?'列表缓存':'列表不可用';
+  return status+' · '+(phase[row.stage]||'连接')+' · '+row.reason;
+}
+function routeLabel(row){
+  if(row.route==='ws')return 'WS';
+  const auth={agent:'本机密钥',key:'私钥',password:'密码'};
+  return 'SSH'+(auth[row.auth]?' · '+auth[row.auth]:'');
+}
+function connectionStatus(h){
+  const row=h.connection;
+  if(!row)return h.agent_online?'WS 已连接 · 列表待检测':'待检测';
+  const stale=Date.now()/1000-row.at>90;
+  const cls=stale?'':row.stage==='ok'?'online':'failed';
+  const fallback=transportOf(h)==='agent'&&row.route==='ssh'?' · SSH 回退':'';
+  return `<strong class="${cls}">${stale?'上次检测 · ':''}${esc(observationLabel(row))}</strong>${fallback} · ${esc(row.total_ms)} ms · ${checkedTime(row.at)}`;
+}
+function historyItem(row){
+  const metrics=[['tcp_ms','TCP'],['jump_ms','跳板'],['ssh_ms','SSH 就绪'],['list_ms','列表']];
+  const times=metrics.filter(([key])=>row[key]!=null).map(([key,name])=>name+' '+row[key]+' ms');
+  const range=row.count>1?checkedTime(row.since)+' – '+checkedTime(row.at)+' · '+row.count+' 次':checkedTime(row.at);
+  return `<li><time>${esc(range)}</time><strong class="${row.stage==='ok'?'':'failed'}">${esc(observationLabel(row))}</strong>
+    · ${esc(routeLabel(row))}<div>${esc([...times,'合计 '+row.total_ms+' ms'].join(' · '))}</div></li>`;
+}
+function applyConnection(card,h){
+  card.querySelector('.connection-status').innerHTML=connectionStatus(h);
+  const ws=card.querySelector('.ws-state');
+  if(ws){
+    ws.textContent='WS 客户端 '+agentStatusText(h);
+    ws.classList.toggle('agent-online',!!h.agent_online);
+    card.querySelector('.transport-note').textContent=lastTransportText(h)?' · '+lastTransportText(h):'';
+  }
+}
+async function showHistory(details,refresh){
+  const id=details.dataset.history, button=details.querySelector('button');
+  const info=details.querySelector('.history-info'), list=details.querySelector('ol');
+  if(button.disabled)return;
+  button.disabled=true;
+  info.textContent=refresh?'正在检测…':'正在读取…';
+  try{
+    const d=await api('/api/remote-hosts/'+encodeURIComponent(id)+'/history'+(refresh?'?refresh=1':''),{cache:'no-store'});
+    const rows=d.history||[];
+    const host=hosts.find(h=>h.id===id);
+    if(!details.isConnected||!host)return;
+    if(rows.length&&(!host.connection||rows[0].at>=host.connection.at)){
+      host.connection=rows[0];
+      applyConnection(details.closest('article'),host);
+    }
+    info.textContent=rows.length?'最近成功 '+checkedTime(rows[0].last_success):'尚无检测记录';
+    list.innerHTML=rows.map(historyItem).join('');
+  }catch(error){info.textContent=error.message;}
+  finally{button.disabled=false;}
+}
+$('list').addEventListener('toggle',event=>{
+  const details=event.target;
+  if(details.matches('details[data-history]')&&details.open)showHistory(details,false);
+},true);
+let observing=false;
+async function refreshConnections(){
+  if(observing||document.hidden||!$('server-panel').open||!hosts.length)return;
+  observing=true;
+  try{
+    const d=await api('/api/remote-hosts?observe=1',{cache:'no-store'});
+    for(const h of d.hosts){
+      const host=hosts.find(item=>item.id===h.id);
+      const card=$('list').querySelector('[data-host="'+CSS.escape(h.id)+'"]');
+      if(!host||!card||host.transport!==h.transport||host.connection?.at>h.connection?.at)continue;
+      Object.assign(host,h);
+      applyConnection(card,host);
+    }
+  }catch(error){$('status').textContent='状态更新失败 · '+error.message;}
+  finally{observing=false;}
+}
+$('server-panel').addEventListener('toggle',refreshConnections);
+document.addEventListener('visibilitychange',refreshConnections);
+setInterval(refreshConnections,45000);
+async function load(){const d=await api('/api/remote-hosts',{cache:'no-store'});hosts=d.hosts;$('host-count').textContent=hosts.length;fillJumpSelects();$('list').innerHTML=d.hosts.length?d.hosts.map((h,i)=>`<article class="host" data-host="${esc(h.id)}"><div class="host-main"><div class="host-title"><svg class="source-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="8" rx="2"/><rect x="3" y="13" width="18" height="8" rx="2"/><path d="M6 7h2m-2 10h2"/></svg>${esc(h.name)} <span class="transport-badge ${transportOf(h)}">${transportLabel(h)}</span></div><div class="meta">${esc(h.username)}@${esc(h.hostname)}:${Number(h.port)} · ${h.auth_type==='key'?'私钥':(h.auth_type==='agent'?'本机密钥'+(h.identity_file?' · '+esc(h.identity_file):''):'密码')}</div><div class="meta connection-status">${connectionStatus(h)}</div>
+<details class="connection-details" data-history="${esc(h.id)}"><summary>连接详情与历史</summary><div class="meta">${h.fingerprint?esc(h.fingerprint):'<span class="pending-fp">指纹待首次连通时记录</span>'}${h.jump_path?` · 经由 ${esc(h.jump_path)}`:''}${h.tmux_path?` · tmux: ${esc(h.tmux_path)}`:' · tmux 路径待首次连通时记录'}</div>
+<div class="history-tools"><span class="history-info" role="status"></span><button type="button" data-recheck>重新检测</button></div>
+<ol class="history-list"></ol><div class="meta">连续相同结果合并，耗时为最近一次。SSH 就绪含登录或连接复用。</div></details>
+${transportOf(h)==='agent'?`<div class="meta agent-line"><span class="ws-state ${h.agent_online?'agent-online':''}">WS 客户端 ${esc(agentStatusText(h))}</span><span class="transport-note">${lastTransportText(h)?` · ${esc(lastTransportText(h))}`:''}</span></div>`:''}</div><div class="row-actions"><span class="seg"><button data-transport="ssh" data-id="${esc(h.id)}" class="${transportOf(h)==='ssh'?'active':''}" ${transportOf(h)==='ssh'?'disabled':''} aria-pressed="${transportOf(h)==='ssh'}">SSH</button><button data-transport="agent" data-id="${esc(h.id)}" class="${transportOf(h)==='agent'?'active':''}" ${transportOf(h)==='agent'?'disabled':''} aria-pressed="${transportOf(h)==='agent'}">WS</button></span>${transportOf(h)==='agent'?`<button data-install-agent="${esc(h.id)}">${agentInstallLabel(h)}</button><button data-manual-install="${esc(h.id)}">手动安装</button>`:''}<button data-move="up" data-id="${esc(h.id)}" title="上移" ${i===0?'disabled':''}>↑</button><button data-move="down" data-id="${esc(h.id)}" title="下移" ${i===d.hosts.length-1?'disabled':''}>↓</button><button data-edit="${esc(h.id)}">编辑</button><button data-delete="${esc(h.id)}" class="danger">删除</button></div>${transportOf(h)==='agent'?`<div class="manual-install" data-manual-panel="${esc(h.id)}" hidden><textarea readonly rows="3" data-manual-cmd="${esc(h.id)}" placeholder="点「手动安装」获取一次性 token 后，这里显示安装命令。"></textarea><div class="row-actions"><button data-copy-manual="${esc(h.id)}">复制命令</button></div><span class="meta">只走 Tailscale 内网；token 仅显示一次供复制，不会记入日志。</span></div>`:''}</article>`).join(''):'<div class="host meta">还没有远程主机。</div>';refreshConnections()}function authMode(){return $('auth-type').value;}
 function credentialField(){const mode=authMode();if(mode==='password')return $('credential-password');if(mode==='key')return $('credential-key');return null;}
-function syncAuthType(){const mode=authMode();const password=mode==='password';const key=mode==='key';const agent=mode==='agent';$('credential-password').hidden=!password;$('credential-key').hidden=!key;$('credential-label').hidden=agent;$('credential-hint').hidden=!agent;$('credential-label').textContent=password?'SSH 密码':'OpenSSH 私钥';$('credential-password').required=password;$('credential-key').required=key;$('toggle-secret').style.display=password?'grid':'none';}
-  function syncTransportHint(){const hint=$('transport-hint');if(hint)hint.hidden=$('transport').value!=='agent';}
-function data(){const field=credentialField();const fields={name:$('name'),hostname:$('hostname'),port:$('port'),username:$('username'),authType:$('auth-type'),transport:$('transport')};if(Object.values(fields).some(item=>!item)||(authMode()!=='agent'&&!field))throw new Error('页面资源版本不一致，请刷新后重试');fields.credential=field?field.value:'';return{name:fields.name.value.trim(),hostname:fields.hostname.value.trim(),port:Number(fields.port.value),username:fields.username.value.trim(),auth_type:fields.authType.value,transport:fields.transport.value,credential:fields.credential,jump_host_id:($('jump-spec')&&$('jump-spec').value.trim())?'':(($('jump-host')||{}).value||''),jump_spec:($('jump-spec')&&$('jump-spec').value.trim())||''}}// The host key is pinned on first contact (TOFU) instead of asking the user to
-// tick a box: the fingerprint is recorded, shown, and any later change is refused.
-let scannedFor='';
-async function ensureScanned(quiet){const current=data();const key=`${current.hostname}:${current.port}`;
-  if(scanned&&scannedFor===key)return scanned;
-  if(!quiet)$('status').textContent='读取 SSH 主机指纹…';
-  scanned=await api('/api/remote-hosts/scan-key',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({hostname:current.hostname,port:current.port})});
-  scannedFor=key;$('fp-value').textContent=`${scanned.algorithm} ${scanned.fingerprint}`;$('fp-note').hidden=false;
-  return scanned;}
+function identityPicker(prefix){
+  const get=id=>$(prefix+id);
+  const select=get('identity-select'), file=get('identity-file');
+  const custom=':custom';
+  const manual=new Option('其他文件名…',custom);
+  select.add(manual);
+  select.onchange=()=>{file.hidden=select.value!==custom;if(!file.hidden)file.focus();};
+  function set(value){
+    if(value&&![...select.options].some(o=>o.value===value))select.add(new Option(value,value),manual);
+    select.value=value||'';
+    file.hidden=true;
+    file.value='';
+  }
+  async function sync(){
+    const mode=get('auth-type').value, agent=mode==='agent', password=mode==='password';
+    get('credential-label').closest('label').hidden=agent;
+    get('show-secret').closest('label').hidden=agent;
+    get('credential-password').hidden=!password;
+    get('credential-key').hidden=mode!=='key';
+    get('credential-password').required=!prefix&&password;
+    get('credential-key').required=!prefix&&mode==='key';
+    get('credential-label').textContent=(password?'SSH 密码':'OpenSSH 私钥')+(prefix?'（留空不修改）':'');
+    get('toggle-secret').style.display=password?'grid':'none';
+    get('identity-field').hidden=!agent;
+    if(!agent)return;
+    try{
+      const {files}=await api('/api/remote-hosts/identities',{cache:'no-store'});
+      for(const name of files){
+        if(![...select.options].some(o=>o.value===name))select.add(new Option(name,name),manual);
+      }
+    }catch{get('credential-hint').textContent='无法列出密钥，可选「其他文件名」填写 ~/.ssh 下的文件名。';}
+  }
+  function value(){
+    if(get('auth-type').value!=='agent')return '';
+    if(select.value!==custom)return select.value;
+    if(!file.value.trim()){file.focus();throw new Error('请填写密钥文件名，或改用自动选择');}
+    return file.value.trim();
+  }
+  return {set,sync,value};
+}
+const addIdentity=identityPicker(''), editIdentity=identityPicker('edit-');
+const syncAuthType=addIdentity.sync, syncEditAuth=editIdentity.sync;
+function syncTransportHint(){const hint=$('transport-hint');if(hint)hint.hidden=$('transport').value!=='agent';}
+function data(){const field=credentialField();const fields={name:$('name'),hostname:$('hostname'),port:$('port'),username:$('username'),authType:$('auth-type'),transport:$('transport')};if(Object.values(fields).some(item=>!item)||(authMode()!=='agent'&&!field))throw new Error('页面资源版本不一致，请刷新后重试');fields.credential=field?field.value:'';return{name:fields.name.value.trim(),hostname:fields.hostname.value.trim(),port:Number(fields.port.value),username:fields.username.value.trim(),auth_type:fields.authType.value,identity_file:addIdentity.value(),transport:fields.transport.value,credential:fields.credential,jump_host_id:($('jump-spec')&&$('jump-spec').value.trim())?'':(($('jump-host')||{}).value||''),jump_spec:($('jump-spec')&&$('jump-spec').value.trim())||''}}
+function serverKeyPicker(prefix){
+  const get=id=>$(prefix+id), select=get('host-key'), scan=get('scan'), note=get('fp-note');
+  const address=()=>JSON.stringify({hostname:get('hostname').value.trim(),port:Number(get('port').value)});
+  let saved, choices, generation=0;
+  const sameAddress=()=>saved&&saved.hostname===get('hostname').value.trim()&&Number(saved.port)===Number(get('port').value);
+  const pinned=()=>sameAddress()&&saved.fingerprint;
+  function describe(){
+    const key=choices.get(select.value);
+    note.textContent=key?key.fingerprint:(pinned()?saved.fingerprint:'可先读取并核对指纹。自动选择优先使用 Ed25519。');
+  }
+  function clear(){
+    generation++;
+    choices=new Map();
+    select.replaceChildren(new Option(pinned()?'保留已保存的密钥':'自动选择',''));
+    scan.disabled=false;
+    describe();
+  }
+  function reset(host){saved=host;clear();}
+  for(const id of ['hostname','port'])get(id).addEventListener('input',clear);
+  select.onchange=()=>{describe();get('status').textContent='';};
+  async function ensureScanned(explicit=false,skip=false){
+    if(!explicit&&select.value)return choices.get(select.value);
+    if(!explicit&&pinned())return null;
+    if(!get('hostname').value.trim())throw new Error('请先填写主机名或 IP');
+    if(scan.disabled)throw new Error('正在读取服务器密钥，请稍候');
+    const ticket=++generation, body=address();
+    scan.disabled=true;
+    let result;
+    try{
+      result=await api('/api/remote-hosts/scan-key',{method:'POST',headers:{'Content-Type':'application/json'},body});
+    }catch(error){
+      if(ticket!==generation||address()!==body)throw new Error('地址已变更，请重试');
+      if(skip&&!saved?.fingerprint)return {host_key:'',fingerprint:''};
+      throw error;
+    }finally{if(ticket===generation)scan.disabled=false;}
+    if(ticket!==generation||address()!==body)throw new Error('地址已变更，请重试');
+    const previous=select.value;
+    const priorKey=choices.get(previous);
+    choices=new Map((result.keys||[result]).map(key=>[key.fingerprint,key]));
+    select.replaceChildren();
+    if(pinned())select.add(new Option('保留已保存的密钥',''));
+    for(const [fingerprint,key] of choices){
+      select.add(new Option(key.algorithm+' · '+fingerprint.slice(7,17)+'…',fingerprint));
+    }
+    if(priorKey&&!choices.has(previous)){
+      choices.set(previous,priorKey);
+      select.add(new Option('原密钥（未匹配）',previous));
+      select.value=previous;
+      describe();
+      throw new Error('服务器密钥已变化，仍保留原选择。请核对指纹后再切换。');
+    }
+    if(previous)select.value=previous;
+    describe();
+    return choices.get(select.value);
+  }
+  scan.onclick=async()=>{
+    get('status').textContent='正在读取服务器密钥…';
+    try{await ensureScanned(true);get('status').textContent='';}
+    catch(error){get('status').textContent=error.message;}
+  };
+  reset();
+  return {reset,ensureScanned};
+}
+const addKeys=serverKeyPicker(''),editKeys=serverKeyPicker('edit-');
 function applySecret(show,passwordId,keyId){const password=$(passwordId),key=$(keyId);
   if(password&&password.type!==undefined)password.type=show?'text':'password';
   if(key)key.classList.toggle('masked',!show);}
@@ -307,24 +534,43 @@ $('toggle-secret').onclick=()=>{const field=$('credential-password');const hidde
 syncAuthType();syncTransportHint();applySecret(false,'credential-password','credential-key');
 if($('jump-spec'))$('jump-spec').oninput=syncJumpInputs;
 if($('jump-host'))$('jump-host').onchange=()=>{if($('jump-spec')&&$('jump-host').value)$('jump-spec').value='';};
-$('test').onclick=async()=>{$('test').disabled=true;$('save').disabled=true;
-  $('status').textContent='正在测试 SSH 登录和远程 tmux…';
-  try{const scanning=await ensureScanned(true);const payload={...data(),host_key:scanning.host_key,fingerprint:scanning.fingerprint,confirm_fingerprint:scanning.fingerprint};const result=await api('/api/remote-hosts/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});$('status').textContent=`联通成功：SSH 正常，发现 ${result.pane_count} 个 pane，session：${result.sessions.join(', ')||'无'}`;$('save').disabled=false;}catch(error){$('status').textContent=`联通失败：${error.message}`}finally{$('test').disabled=false}};$('form').onsubmit=async e=>{e.preventDefault();const skipVerify=$('skip-verify').checked;
-  $('status').textContent=skipVerify?'正在读取主机指纹…':'正在测试 SSH 并读取 tmux…';
-  try{let scanning=null;
-    try{scanning=await ensureScanned(true);}catch(error){
-      if(!skipVerify)throw error;
-      scanning={host_key:'',fingerprint:''};
-      $('status').textContent='读取指纹失败，将在首次连通时自动记录。';}
-    const payload={...data(),host_key:scanning.host_key,fingerprint:scanning.fingerprint,confirm_fingerprint:scanning.fingerprint,verify:!skipVerify};await api('/api/remote-hosts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});$('status').textContent=skipVerify?'已保存（未校验连接），修正凭据后可在列表里点「测试」确认。':'添加成功，主机将出现在左侧树中。';e.target.reset();$('port').value=22;syncTransportHint();$('show-secret').checked=false;$('skip-verify').checked=false;applySecret(false,'credential-password','credential-key');$('fp-note').hidden=true;$('test').disabled=false;$('save').disabled=false;scanned=null;scannedFor='';syncAuthType();load()}catch(error){$('status').textContent=`添加失败：${error.message}`}};let editing=null;let hosts=[];function editCredentialField(){const mode=$('edit-auth-type').value;if(mode==='password')return $('edit-credential-password');if(mode==='key')return $('edit-credential-key');return null}function syncEditAuth(){const mode=$('edit-auth-type').value;const password=mode==='password';const key=mode==='key';const agent=mode==='agent';$('edit-credential-password').hidden=!password;$('edit-credential-key').hidden=!key;$('edit-credential-label').hidden=agent;$('edit-credential-hint').hidden=agent;$('edit-credential-label').textContent=password?'SSH 密码（留空不修改）':'OpenSSH 私钥（留空不修改）';$('edit-toggle-secret').style.display=password?'grid':'none';$('edit-credential-password').required=false;$('edit-credential-key').required=false}
+async function submitHost(test){
+  if($('test').disabled||$('save').disabled)return;
+  $('test').disabled=$('save').disabled=true;
+  const skipVerify=!test&&$('skip-verify').checked;
+  $('status').textContent=skipVerify?'正在保存…':'正在测试 SSH 连接…';
+  try{
+    const payload=data();
+    const key=await addKeys.ensureScanned(false,skipVerify);
+    Object.assign(payload,{host_key:key.host_key,fingerprint:key.fingerprint,confirm_fingerprint:key.fingerprint,verify:!skipVerify});
+    const result=await api('/api/remote-hosts'+(test?'/test':''),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    if(test){
+      $('status').textContent='联通成功：SSH 正常，发现 '+result.pane_count+' 个 pane，session：'+(result.sessions.join(', ')||'无');
+      return;
+    }
+    $('status').textContent=skipVerify?'已保存（未校验连接）。':'添加成功，主机将出现在左侧树中。';
+    $('form').reset();
+    addIdentity.set('');
+    addKeys.reset();
+    syncTransportHint();
+    applySecret(false,'credential-password','credential-key');
+    syncAuthType();
+    load();
+  }catch(error){$('status').textContent=(test?'联通失败：':'添加失败：')+error.message;}
+  finally{$('test').disabled=$('save').disabled=false;}
+}
+$('test').onclick=()=>submitHost(true);
+$('form').onsubmit=e=>{e.preventDefault();submitHost(false);};
+let editing=null, hosts=[];
+function editCredentialField(){const mode=$('edit-auth-type').value;if(mode==='password')return $('edit-credential-password');if(mode==='key')return $('edit-credential-key');return null}
 function openEdit(id){const h=hosts.find(item=>item.id===id);if(!h)return;editing={...h};$('edit-name').value=h.name;$('edit-hostname').value=h.hostname;$('edit-port').value=h.port;$('edit-username').value=h.username;$('edit-auth-type').value=h.auth_type;$('edit-transport').value=transportOf(h);fillJumpSelects();if($('edit-jump-host'))$('edit-jump-host').value=h.jump_host_id||'';if($('edit-jump-spec'))$('edit-jump-spec').value=h.jump_spec||'';$('edit-credential-password').value='';$('edit-credential-key').value='';
-$('edit-show-secret').checked=false;$('edit-skip-verify').checked=false;applySecret(false,'edit-credential-password','edit-credential-key');$('edit-fingerprint').textContent=h.fingerprint;$('edit-note').textContent='';$('edit-status').textContent='';syncEditAuth();$('edit-dialog').showModal()}
-async function saveEdit(){const host=editing;if(!host)return;const mode=$('edit-auth-type').value;const field=editCredentialField();const payload={name:$('edit-name').value.trim(),hostname:$('edit-hostname').value.trim(),port:Number($('edit-port').value),username:$('edit-username').value.trim(),auth_type:mode,transport:$('edit-transport').value,jump_host_id:($('edit-jump-spec')&&$('edit-jump-spec').value.trim())?'':(($('edit-jump-host')||{}).value||''),jump_spec:($('edit-jump-spec')&&$('edit-jump-spec').value.trim())||''};const secret=field?field.value:'';if(secret)payload.credential=secret;const moved=payload.hostname!==host.hostname||payload.port!==Number(host.port);const skipVerify=$('edit-skip-verify').checked;
+$('edit-show-secret').checked=false;$('edit-skip-verify').checked=false;applySecret(false,'edit-credential-password','edit-credential-key');$('edit-fingerprint').textContent=h.fingerprint;$('edit-note').textContent='';$('edit-status').textContent='';editIdentity.set(h.identity_file);editKeys.reset(h);syncEditAuth();$('edit-dialog').showModal()}
+async function saveEdit(){const host=editing;if(!host||$('edit-save').disabled)return;const mode=$('edit-auth-type').value;const field=editCredentialField();const payload={name:$('edit-name').value.trim(),hostname:$('edit-hostname').value.trim(),port:Number($('edit-port').value),username:$('edit-username').value.trim(),auth_type:mode,transport:$('edit-transport').value,jump_host_id:($('edit-jump-spec')&&$('edit-jump-spec').value.trim())?'':(($('edit-jump-host')||{}).value||''),jump_spec:($('edit-jump-spec')&&$('edit-jump-spec').value.trim())||''};const secret=field?field.value:'';if(secret)payload.credential=secret;const moved=payload.hostname!==host.hostname||payload.port!==Number(host.port);const skipVerify=$('edit-skip-verify').checked;
 $('edit-save').disabled=true;$('edit-status').textContent=moved?'主机变了，正在重新确认指纹…':(skipVerify?'正在保存（不校验连接）…':'正在保存并测试连接…');
-try{if(moved||!host.host_key){let scanning=null;
-    try{scanning=await api('/api/remote-hosts/scan-key',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hostname:payload.hostname,port:payload.port})});}
-    catch(error){if(!skipVerify)throw error;scanning={host_key:'',fingerprint:''};$('edit-status').textContent='读取指纹失败，将在首次连通时自动记录。';}
-    payload.host_key=scanning.host_key;payload.fingerprint=scanning.fingerprint}else{payload.host_key=host.host_key;payload.fingerprint=host.fingerprint}
+try{
+    payload.identity_file=editIdentity.value();
+    const key=await editKeys.ensureScanned(false,skipVerify);
+    if(key){payload.host_key=key.host_key;payload.fingerprint=key.fingerprint;}
 payload.verify=!skipVerify;
 await api(`/api/remote-hosts/${host.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});$('edit-dialog').close();await load();$('status').textContent=skipVerify?'已保存（未校验连接）。':'已保存。'}catch(error){$('edit-status').textContent=`保存失败：${error.message}（改动已回滚）`}finally{$('edit-save').disabled=false}}
 $('edit-cancel').onclick=()=>$('edit-dialog').close();$('edit-save').onclick=saveEdit;$('edit-auth-type').onchange=syncEditAuth;$('edit-toggle-secret').onclick=()=>{const field=$('edit-credential-password');const shown=field.type==='text';field.type=shown?'password':'text';const box=$('edit-show-secret');if(box){box.checked=!shown;applySecret(!shown,'edit-credential-password','edit-credential-key');}$('edit-toggle-secret').setAttribute('aria-pressed',String(!shown))};$('edit-form').onsubmit=e=>{e.preventDefault();saveEdit()};
@@ -333,4 +579,4 @@ async function switchTransport(id,transport){const h=hosts.find(item=>item.id===
 async function installAgent(id){const btn=document.querySelector('[data-install-agent="'+CSS.escape(id)+'"]');if(btn)btn.disabled=true;$('status').textContent='正在经 SSH 安装 WS 客户端…';try{const d=await api('/api/hosts/'+id+'/agent-install',{method:'POST'});await load();$('status').textContent=d&&d.status==='installed'?'已下发安装，等待 WS 连接建立。':'安装请求已发送。';}catch(error){$('status').textContent='WS 客户端安装失败：'+error.message;await load();}}
 async function showManualInstall(id){const panel=document.querySelector('[data-manual-panel="'+CSS.escape(id)+'"]');const box=panel?panel.querySelector('textarea'):null;if(!panel||!box)return;const btn=document.querySelector('[data-manual-install="'+CSS.escape(id)+'"]');if(btn)btn.disabled=true;try{const d=await api('/api/hosts/'+id+'/agent-token',{method:'POST'});box.value=manualInstallCommand(d.server,d.program_url,d.token);panel.hidden=false;box.focus();box.select();}catch(error){$('status').textContent='获取安装 token 失败：'+error.message;}finally{if(btn)btn.disabled=false;}}
 async function copyManualCommand(id){const box=document.querySelector('[data-manual-cmd="'+CSS.escape(id)+'"]');if(!box||!box.value)return;const btn=document.querySelector('[data-copy-manual="'+CSS.escape(id)+'"]');try{await navigator.clipboard.writeText(box.value);}catch{box.focus();box.select();document.execCommand('copy');}if(btn){btn.textContent='已复制';setTimeout(()=>{btn.textContent='复制命令';},1500);}}
-$('list').onclick=async e=>{const sw=e.target.closest('[data-transport]');if(sw){switchTransport(sw.dataset.id,sw.dataset.transport);return}const inst=e.target.closest('[data-install-agent]');if(inst){installAgent(inst.dataset.installAgent);return}const man=e.target.closest('[data-manual-install]');if(man){showManualInstall(man.dataset.manualInstall);return}const cp=e.target.closest('[data-copy-manual]');if(cp){copyManualCommand(cp.dataset.copyManual);return}const edit=e.target.closest('[data-edit]');if(edit){openEdit(edit.dataset.edit);return}const move=e.target.closest('[data-move]');if(move){moveHost(move.dataset.id,move.dataset.move);return}const b=e.target.closest('[data-delete]');if(b&&confirm('删除这台远程主机及其本地凭据？')){await api(`/api/remote-hosts/${b.dataset.delete}`,{method:'DELETE'});load()}};loadChildNodes().catch(()=>{});load().catch(e=>$('status').textContent=e.message);$("child-add").onclick=()=>addChildNode();$("child-list").onclick=async e=>{const b=e.target.closest("[data-child]");if(b){await handleChildAction(b.dataset.child,b.dataset.id,b.dataset.to)}};})();</script></body></html>
+$('list').onclick=async e=>{if(e.target.closest('[data-recheck]')){showHistory(e.target.closest('details'),true);return;}const sw=e.target.closest('[data-transport]');if(sw){switchTransport(sw.dataset.id,sw.dataset.transport);return}const inst=e.target.closest('[data-install-agent]');if(inst){installAgent(inst.dataset.installAgent);return}const man=e.target.closest('[data-manual-install]');if(man){showManualInstall(man.dataset.manualInstall);return}const cp=e.target.closest('[data-copy-manual]');if(cp){copyManualCommand(cp.dataset.copyManual);return}const edit=e.target.closest('[data-edit]');if(edit){openEdit(edit.dataset.edit);return}const move=e.target.closest('[data-move]');if(move){moveHost(move.dataset.id,move.dataset.move);return}const b=e.target.closest('[data-delete]');if(b&&confirm('删除这台远程主机及其本地凭据？')){await api(`/api/remote-hosts/${b.dataset.delete}`,{method:'DELETE'});load()}};loadChildNodes().catch(()=>{});load().catch(e=>$('status').textContent=e.message);$("child-add").onclick=()=>addChildNode();$("child-list").onclick=async e=>{const b=e.target.closest("[data-child]");if(b){await handleChildAction(b.dataset.child,b.dataset.id,b.dataset.to)}};})();</script></body></html>

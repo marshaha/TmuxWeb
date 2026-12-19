@@ -26,41 +26,28 @@ struct MainTabView: View {
     @State private var selectedTab = 0
     @State private var shareSlug: String?
     @State private var needsBadge = 0
+    @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
+    @AppStorage("appLayout") private var layoutRaw = AppLayout.auto.rawValue
+
+    private var theme: AppTheme { AppTheme(rawValue: themeRaw) ?? .warm }
 
     var body: some View {
-        TabView(selection: $selectedTab) {
-            NavigationStack {
-                HomeView(api: client, onOpenPane: open)
-                    .navigationTitle("主页")
+        GeometryReader { geo in
+            let layout = AppLayout.effective(width: geo.size.width,
+                                             theme: theme)
+            Group {
+                if layout == .workbench {
+                    workbenchSplit
+                } else {
+                    tabShell(compact: layout == .compact)
+                }
             }
-            .tabItem { Label("主页", systemImage: "house") }
-            .tag(0)
-
-            PaneListView(client: client)
-                .tabItem { Label("窗格", systemImage: "rectangle.stack") }
-            .tag(1)
-
-            NavigationStack {
-                SearchView(api: client, onOpenPane: open)
-                    .navigationTitle("搜索")
+            .onChange(of: layout) { _, newLayout in
+                // Compact hides home/search; don't strand selection.
+                if newLayout == .compact && (selectedTab == 0 || selectedTab == 2) {
+                    selectedTab = 1
+                }
             }
-            .tabItem { Label("搜索", systemImage: "magnifyingglass") }
-            .tag(2)
-
-            NavigationStack {
-                NeedsYouView(client: client)
-                    .navigationTitle("待处理")
-            }
-            .tabItem { Label("待处理", systemImage: "bell") }
-            .tag(3)
-            .badge(needsBadge)
-
-            NavigationStack {
-                SettingsView(api: client, onSignOut: { model.signOut() })
-                    .navigationTitle("设置")
-            }
-            .tabItem { Label("设置", systemImage: "gearshape") }
-            .tag(4)
         }
         .sheet(isPresented: Binding(
             get: { shareSlug != nil },
@@ -100,6 +87,92 @@ struct MainTabView: View {
                             Button("关闭") { openedPane = nil }
                         }
                     }
+            }
+        }
+    }
+
+    private struct TabSpec: Identifiable {
+        let tag: Int
+        let title: String
+        let icon: String
+        var id: Int { tag }
+    }
+
+    private var allTabs: [TabSpec] {
+        [TabSpec(tag: 0, title: "主页", icon: "house"),
+         TabSpec(tag: 1, title: "窗格", icon: "rectangle.stack"),
+         TabSpec(tag: 2, title: "搜索", icon: "magnifyingglass"),
+         TabSpec(tag: 3, title: "待处理", icon: "bell"),
+         TabSpec(tag: 4, title: "设置", icon: "gearshape")]
+    }
+
+    /// Compact (narrow): secondary home/search entries fold away,
+    /// like web compact moving top-bar buttons into 更多. Pane-list
+    /// search remains available in the 窗格 tab.
+    private func tabShell(compact: Bool) -> some View {
+        TabView(selection: $selectedTab) {
+            ForEach(allTabs.filter { !compact || ($0.tag != 0 && $0.tag != 2) }) { tab in
+                tabContent(tab.tag)
+                    .tabItem { Label(tab.title, systemImage: tab.icon) }
+                    .tag(tab.tag)
+                    .badge(tab.tag == 3 ? needsBadge : 0)
+            }
+        }
+    }
+
+    /// Workbench (wide): sidebar + detail split instead of tab bar.
+    private var workbenchSplit: some View {
+        NavigationSplitView {
+            List(allTabs) { tab in
+                Button {
+                    selectedTab = tab.tag
+                } label: {
+                    HStack {
+                        Label(tab.title, systemImage: tab.icon)
+                        Spacer()
+                        if tab.tag == 3 && needsBadge > 0 {
+                            Text("\(needsBadge)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(.red, in: Capsule())
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .listRowBackground(selectedTab == tab.tag
+                                   ? Color.accentColor.opacity(0.15) : nil)
+            }
+            .navigationTitle("TmuxWeb")
+        } detail: {
+            tabContent(selectedTab)
+        }
+    }
+
+    @ViewBuilder
+    private func tabContent(_ tag: Int) -> some View {
+        switch tag {
+        case 1:
+            PaneListView(client: client)
+        case 2:
+            NavigationStack {
+                SearchView(api: client, onOpenPane: open)
+                    .navigationTitle("搜索")
+            }
+        case 3:
+            NavigationStack {
+                NeedsYouView(client: client)
+                    .navigationTitle("待处理")
+            }
+        case 4:
+            NavigationStack {
+                SettingsView(api: client, onSignOut: { model.signOut() })
+                    .navigationTitle("设置")
+            }
+        default:
+            NavigationStack {
+                HomeView(api: client, onOpenPane: open)
+                    .navigationTitle("主页")
             }
         }
     }
@@ -728,8 +801,10 @@ struct PaneListView: View {
                         collapseHeader(key: "host:\(host.id)", title: host.displayName,
                                        count: panes.count, panes: panes,
                                        defaultExpanded: host.isOnline)
-                        if !host.isOnline {
-                            Text("离线").font(.caption).foregroundStyle(.orange)
+                        if let badge = host.statusBadge {
+                            Text(badge).font(.caption)
+                                .foregroundStyle(host.isOnline
+                                                 ? Color.secondary : Color.orange)
                         }
                         Spacer()
                         Button {

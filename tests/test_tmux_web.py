@@ -206,7 +206,7 @@ class FakeRemoteStore:
         host, credential = self.hosts[host_id]
         updated = dict(host)
         for key in ("name", "hostname", "port", "username", "auth_type", "host_key", "fingerprint",
-                    "jump_host_id", "transport"):
+                    "jump_host_id", "transport", "identity_file"):
             if changes.get(key) is not None:
                 updated[key] = changes[key]
         if updated.get("transport") not in (None, "ssh", "agent"):
@@ -695,6 +695,30 @@ class TmuxWebTests(unittest.TestCase):
         self.assertEqual(host["panes"][0]["session"], "codex")
         self.assertEqual(host["panes"][0]["window_name"], "editor")
 
+    def test_named_ssh_identity_for_test_save_edit_and_rollback(self):
+        endpoint = "/api/remote-hosts"
+        self.assertEqual(self.client.get(endpoint + "/identities").status_code, 401)
+        self.login()
+        with patch("tmux_web.local_identity_files", return_value=["id_work", "id_home"]):
+            choices = self.client.get(endpoint + "/identities")
+        self.assertEqual(choices.json()["files"], ["id_work", "id_home"])
+        self.assertEqual(choices.headers["cache-control"], "no-store")
+        key = "example.test ssh-ed25519 BAUG"
+        fp = host_key_fingerprint(key)
+        payload = dict(name="test", hostname="example.test", username="user", auth_type="agent",
+                       identity_file="id_work", host_key=key, fingerprint=fp, confirm_fingerprint=fp)
+        with patch.object(FakeSSHRunner, "check", autospec=True, return_value="TMUX_REMOTE_OK") as check:
+            self.assertEqual(self.client.post(endpoint + "/test", json=payload).status_code, 200)
+            self.assertEqual(check.call_args.args[0].host["identity_file"], "id_work")
+        host = self.client.post(endpoint, json=payload).json()
+        url = endpoint + "/" + host["id"]
+        self.assertEqual(self.client.get(endpoint).json()["hosts"][0]["identity_file"], "id_work")
+        self.assertEqual(self.client.get("/api/settings/export").json()["hosts"][0]["identity_file"], "id_work")
+        with patch.object(FakeSSHRunner, "check", side_effect=RuntimeError("unreachable")):
+            self.assertEqual(self.client.put(url, json={"identity_file": "id_home"}).status_code, 424)
+        self.assertEqual(self.client.get(endpoint).json()["hosts"][0]["identity_file"], "id_work")
+        self.assertEqual(self.client.put(url, json={"identity_file": ""}).json()["identity_file"], "")
+
     def test_edits_a_remote_host_without_touching_the_secret(self):
         self.login()
         host_key = "10.0.0.8 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDoNcEyBJB6EHylGUOrjANaF/n45q3A0l+Kg3QGMCbo2"
@@ -1133,6 +1157,26 @@ class TmuxWebTests(unittest.TestCase):
         self.assertEqual((restored["status"], restored["listing_state"]), ("online", "fresh"))
         self.assertNotIn("error", restored)
         self.assertFalse(restored.get("stale"))
+        history_url = f"/api/remote-hosts/{host_id}/history"
+        events = client.get(history_url).json()["history"]
+        self.assertEqual([e["stage"] for e in events], ["ok", "tcp", "list", "ok"])
+        self.assertEqual(events[1]["status"], "offline")
+        self.assertEqual(events[2]["listing"], "cached")
+        self.assertEqual(events[2]["reason"], "超时")
+        self.assertEqual(events[2]["last_success"], events[3]["at"])
+        self.assertIn("tcp_ms", events[0])
+        self.assertIn("list_ms", events[0])
+        self.assertNotIn("secret", str(events))
+        summary = client.get("/api/remote-hosts?observe=1").json()["hosts"][0]
+        self.assertFalse(summary["agent_online"])
+        self.assertEqual(summary["connection"], events[0])
+        self.assertEqual(FlakyRunner.calls, 3)
+        events = client.get(history_url + "?refresh=1").json()["history"]
+        self.assertEqual(events[0]["count"], 2)
+        self.assertEqual(FlakyRunner.calls, 4)
+        self.assertEqual(client.get("/api/remote-hosts/missing/history").status_code, 404)
+        client.cookies.clear()
+        self.assertEqual(client.get(history_url).status_code, 401)
 
     def test_adds_remote_host_and_routes_remote_pane_operations(self):
         self.login()

@@ -42,7 +42,11 @@ struct Host: Decodable, Identifiable, Hashable {
     let id: String
     var name: String?
     var kind: String?
+    /// Reachability only; pane-list freshness is listingState.
+    /// An SSH host with no WS client still reports online here.
     var status: String?
+    var listingState: String?   // fresh | cached | unavailable
+    var stale: Bool?
     var error: String?
     var panes: [Pane]?
     /// dsh structured chats ride on the owner host row.
@@ -50,9 +54,21 @@ struct Host: Decodable, Identifiable, Hashable {
 
     var displayName: String { name ?? id }
     var isOnline: Bool { status == nil || status == "online" }
+    /// Sidebar badge separating connectivity from listing state:
+    /// nil when online with a fresh list (the quiet common case).
+    var statusBadge: String? {
+        switch (isOnline, listingState) {
+        case (true, "cached"): return "列表缓存"
+        case (true, "unavailable"): return "列表不可用"
+        case (false, "cached"): return "不可达 · 列表缓存"
+        case (false, _): return "不可达"
+        default: return nil
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, kind, status, error, panes
+        case id, name, kind, status, stale, error, panes
+        case listingState = "listing_state"
         case chatSessions = "chat_sessions"
     }
 
@@ -62,6 +78,8 @@ struct Host: Decodable, Identifiable, Hashable {
         name = c.flexibleString(forKey: .name)
         kind = c.flexibleString(forKey: .kind)
         status = c.flexibleString(forKey: .status)
+        listingState = c.flexibleString(forKey: .listingState)
+        stale = c.flexibleBool(forKey: .stale)
         error = c.flexibleString(forKey: .error)
         panes = try? c.decode([Pane].self, forKey: .panes)
         chatSessions = try? c.decode([DSHSession].self, forKey: .chatSessions)

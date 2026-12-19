@@ -3,12 +3,9 @@ import SwiftUI
 /// The nine web console themes (web/assets/theme.js), mapped to
 /// native accent + color scheme. The choice is stored locally and
 /// synced to the server via PUT /api/prefs {"theme": name} so the
-/// web console and other devices follow.
-///
-/// Integration note: SettingsView applies tint/scheme to itself.
-/// To theme the whole app, apply in App.swift / RootView:
-///   RootView().modifier(AppThemeModifier())
-/// (left to the integrator; App.swift is outside this batch).
+/// web console and other devices follow. Names, labels, hints and
+/// page/accent colors match theme.js THEMES exactly; momo/studio
+/// also carry a recommended layout there (compact/workbench).
 enum AppTheme: String, CaseIterable, Identifiable {
     case orca
     case warm
@@ -38,15 +35,24 @@ enum AppTheme: String, CaseIterable, Identifiable {
 
     var hint: String {
         switch self {
-        case .orca: return "深色工作区"
+        case .orca: return "深色工作区 · 会话分页与文件分栏"
         case .warm: return "随系统切换浅色与深色"
         case .chatgpt: return "白底 + 绿色强调"
         case .claude: return "米白 + 陶土橙"
         case .github: return "白底 + 蓝色强调"
         case .claudeCode: return "深色终端 + 橙色强调"
         case .night: return "中性深灰 + 蓝色强调"
-        case .momo: return "淡紫底 · 软圆气泡"
-        case .studio: return "深青顶栏 · 商务"
+        case .momo: return "淡紫底 · 软圆气泡与小兔"
+        case .studio: return "深青顶栏 · 轻量会话排版"
+        }
+    }
+
+    /// theme.js `layout` field: only momo/studio recommend one.
+    var recommendedLayout: AppLayout {
+        switch self {
+        case .momo: return .compact
+        case .studio: return .workbench
+        default: return .classic
         }
     }
 
@@ -97,6 +103,52 @@ enum AppTheme: String, CaseIterable, Identifiable {
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: "appTheme")
         }
+    }
+}
+
+/// Console layout (web theme.js getLayout): auto follows the
+/// theme's recommendation; compact is narrow-only and workbench
+/// wide-only, otherwise classic — same fallback as web (760pt).
+/// Stored locally in "appLayout" and synced via /api/prefs.
+enum AppLayout: String, CaseIterable, Identifiable {
+    case auto
+    case classic
+    case compact
+    case workbench
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "自动"
+        case .classic: return "经典"
+        case .compact: return "紧凑"
+        case .workbench: return "工作台"
+        }
+    }
+
+    static var stored: AppLayout {
+        get {
+            let raw = UserDefaults.standard.string(forKey: "appLayout") ?? ""
+            return AppLayout(rawValue: raw) ?? .auto
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: "appLayout")
+        }
+    }
+
+    /// Effective layout for a window width, mirroring theme.js:
+    /// requested = auto ? theme recommendation : preference;
+    /// compact on wide / workbench on narrow falls back to classic.
+    static func effective(width: CGFloat, theme: AppTheme) -> AppLayout {
+        let preferred = stored
+        let requested = preferred == .auto ? theme.recommendedLayout : preferred
+        let narrow = width <= 760
+        if (requested == .compact && !narrow)
+            || (requested == .workbench && narrow) {
+            return .classic
+        }
+        return requested
     }
 }
 

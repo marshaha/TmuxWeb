@@ -23,7 +23,7 @@ import time
 import terminal_selection
 import providers
 from terminal_selection import cursor_frame_args
-from tmuxweb import agent_status
+from tmuxweb import agent_status, host_history
 from tmuxweb import agent_catalog, hibernation, sleep_bundle, sleep_owner
 import tempfile
 import shlex
@@ -1086,15 +1086,37 @@ def head_bytes_cmd(count: int) -> str:
 
 
 def ssh_mux_path(host: dict) -> Path:
-    token = hashlib.sha256(
-        f"{host.get('hostname')}\0{host.get('port')}\0{host.get('username')}".encode()
-    ).hexdigest()[:16]
+    # A connection authenticated with the old key cannot verify a new selection.
+    route = [host, *(host.get("jump_chain") or [])]
+    fields = ("hostname", "port", "username", "auth_type", "identity_file", "host_key")
+    token = hashlib.sha256(json.dumps([[hop.get(k) for k in fields] for hop in route]).encode()).hexdigest()[:16]
     return ssh_mux_dir() / f"{host.get('id', 'unknown')}-{token}.sock"
 
 
 def multiplex_failure(stderr: str) -> bool:
     lowered = (stderr or "").lower()
     return "control socket" in lowered or "multiplex" in lowered or "controlpath" in lowered
+
+
+def identity_name(value: str) -> str:
+    """Only a filename under the service account's .ssh, never an SSH expression."""
+    name = value.strip().removeprefix("~/.ssh/")
+    if not re.fullmatch(r"[\w][\w.@+-]{0,254}", name):
+        raise ValueError("本机密钥请填写 ~/.ssh 下的文件名，如 id_ed25519")
+    return name
+
+
+def local_identity_files() -> list[str]:
+    """Suggest key filenames without opening files or listing unrelated SSH data."""
+    try:
+        names = {p.name for p in (Path.home() / ".ssh").iterdir()
+                 if not p.is_symlink() and p.is_file()}
+    except FileNotFoundError:
+        return []
+    return sorted(name for name in names
+                  if re.fullmatch(r"[\w][\w.@+-]{0,254}", name)
+                  and not name.endswith((".pub", "-cert"))
+                  and (name + ".pub" in names or name.startswith("id_") or name.endswith((".pem", ".key"))))
 
 
 def validate_private_key_text(value: str) -> None:
@@ -1124,12 +1146,20 @@ def scan_host_key(hostname: str, port: int = 22, timeout: int = 8) -> dict:
         ["ssh-keyscan", "-T", str(timeout), "-p", str(port), "-t", "ed25519,ecdsa,rsa", hostname],
         capture_output=True, text=True, timeout=timeout + 2, check=False,
     )
-    lines = [line for line in completed.stdout.splitlines() if line and not line.startswith("#")]
-    if not lines:
+    keys = {}
+    for line in completed.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[0].startswith("#"):
+            continue
+        try:
+            fingerprint = host_key_fingerprint(line)
+        except ValueError:
+            continue
+        keys.setdefault(fingerprint, {"host_key": line, "fingerprint": fingerprint, "algorithm": parts[1]})
+    if not keys:
         raise RuntimeError(completed.stderr.strip() or "no SSH host key returned")
-    preferred = next((line for line in lines if " ssh-ed25519 " in line), lines[0])
-    return {"host_key": preferred, "fingerprint": host_key_fingerprint(preferred),
-            "algorithm": preferred.split()[1]}
+    choices = sorted(keys.values(), key=lambda key: key["algorithm"] != "ssh-ed25519")
+    return {**choices[0], "keys": choices}  # old clients still see the preferred key
 
 
 def pane_ref(host_id: str, pane_id: str) -> str:
@@ -1252,6 +1282,8 @@ class RemoteHostStore:
                 )
             """)
             columns = {row[1] for row in self.connection.execute("PRAGMA table_info(remote_hosts)")}
+            if "identity_file" not in columns:
+                self.connection.execute("ALTER TABLE remote_hosts ADD COLUMN identity_file TEXT NOT NULL DEFAULT ''")
             if "transport" not in columns:  # databases from before the agent transport
                 self.connection.execute(
                     "ALTER TABLE remote_hosts ADD COLUMN transport TEXT NOT NULL DEFAULT 'ssh'"
@@ -1360,10 +1392,11 @@ class RemoteHostStore:
     def add_host(self, *, name: str, hostname: str, port: int, username: str,
                  auth_type: str, credential: str, host_key: str, fingerprint: str,
                  jump_host_id: str = "", jump_spec: str = "", tmux_path: str = "",
-                 transport: str = "ssh") -> dict:
+                 transport: str = "ssh", identity_file: str = "") -> dict:
         if auth_type not in AUTH_TYPES:
             raise ValueError("invalid auth type")
         transport = self._validate_transport(transport)
+        identity_file = identity_name(identity_file) if auth_type == "agent" and identity_file else ""
         if auth_type in {"password", "key"} and not credential:
             raise ValueError("this auth type needs a credential")
         if auth_type == "agent":
@@ -1386,11 +1419,11 @@ class RemoteHostStore:
             self.connection.execute(
                 "INSERT INTO remote_hosts (id, name, hostname, port, username, auth_type, credential,"
                 " host_key, fingerprint, created_at, enabled, position, jump_host_id, jump_spec, tmux_path,"
-                " transport)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)",
+                " transport, identity_file)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?)",
                 (host_id, name, hostname, int(port), username, auth_type, encrypted,
                  host_key, fingerprint, time.time(), position, jump_host_id, jump_spec, tmux_path or "",
-                 transport),
+                 transport, identity_file),
             )
         return self.get_host(host_id)
 
@@ -1416,13 +1449,15 @@ class RemoteHostStore:
                     credential: str | None = None, host_key: str | None = None,
                     fingerprint: str | None = None, jump_host_id: str | None = None,
                     jump_spec: str | None = None, tmux_path: str | None = None,
-                    transport: str | None = None) -> dict:
+                    transport: str | None = None, identity_file: str | None = None) -> dict:
         """Edit a stored host. ``credential=None`` keeps the saved secret."""
         current = self.get_host(host_id, include_credential=True)
         auth = auth_type or current["auth_type"]
         if auth not in AUTH_TYPES:
             raise ValueError("invalid auth type")
         secret = current["credential"] if credential is None else credential
+        if identity_file is None:
+            identity_file = current["identity_file"]
         if auth == "agent":
             secret = ""
         if auth in {"password", "key"} and not secret:
@@ -1435,6 +1470,7 @@ class RemoteHostStore:
             "port": int(port or current["port"]),
             "username": (username or current["username"]).strip(),
             "auth_type": auth,
+            "identity_file": identity_name(identity_file) if auth == "agent" and identity_file else "",
             "credential": self.fernet.encrypt(secret.encode()),
             "host_key": (host_key or current["host_key"]),
             "fingerprint": (fingerprint or current["fingerprint"]),
@@ -1456,12 +1492,12 @@ class RemoteHostStore:
             self.connection.execute(
                 "UPDATE remote_hosts SET name=?, hostname=?, port=?, username=?, auth_type=?,"
                 " credential=?, host_key=?, fingerprint=?, jump_host_id=?, jump_spec=?, tmux_path=?,"
-                " transport=?"
+                " transport=?, identity_file=?"
                 " WHERE id=?",
                 (fields["name"], fields["hostname"], fields["port"], fields["username"],
                  fields["auth_type"], fields["credential"], fields["host_key"], fields["fingerprint"],
                  fields["jump_host_id"], fields["jump_spec"], fields["tmux_path"],
-                 fields["transport"], host_id),
+                 fields["transport"], fields["identity_file"], host_id),
             )
         return self.get_host(host_id)
 
@@ -1565,6 +1601,7 @@ class RemoteHostStore:
                 # a bastion typed inline trusts the same key/password as the target
                 "auth_type": host.get("auth_type") or "agent",
                 "credential": host.get("credential") or "",
+                "identity_file": host.get("identity_file") or "",
                 "host_key": "",
                 "inline": True,
             }]
@@ -1607,6 +1644,7 @@ class SSHRunner:
     def __init__(self, host: dict):
         self.host = host
         self.used_transports: set[str] = set()
+        self.list_timings = None
         # the status sweep sets a short value: it would rather report "unknown"
         # than let one slow host stall the whole sweep
         self.capture_timeout: int | None = None
@@ -1656,6 +1694,8 @@ class SSHRunner:
             "-o", "LogLevel=ERROR",
         ]
         if identity_file:
+            if jump.get("identity_file"):
+                options += ["-F", "none"]  # do not append IdentityFile entries from ssh_config
             options += ["-o", "BatchMode=yes", "-o", "PreferredAuthentications=publickey",
                         "-o", "PasswordAuthentication=no", "-o", "IdentitiesOnly=yes",
                         "-i", identity_file]
@@ -1703,6 +1743,8 @@ class SSHRunner:
                 "-o", "ControlPersist=%d" % control_persist_seconds(),
             ]
         if identity_file:
+            if self.host.get("identity_file"):
+                command += ["-F", "none"]
             command += ["-o", "BatchMode=yes", "-o", "PreferredAuthentications=publickey",
                         "-o", "PasswordAuthentication=no", "-o", "IdentitiesOnly=yes", "-i", identity_file]
         elif self.host.get("auth_type") == "password":
@@ -1794,7 +1836,13 @@ class SSHRunner:
         """Write this hop's key or password file; return (identity_file, password_file)."""
         identity_file = None
         password_file = None
-        if host.get("auth_type") == "key":
+        if host.get("auth_type") == "agent" and host.get("identity_file"):
+            name = identity_name(host["identity_file"])
+            path = Path.home() / ".ssh" / name
+            if path.is_symlink() or not path.is_file():
+                raise RuntimeError(f"本机密钥 ~/.ssh/{name} 不存在或不是普通文件")
+            identity_file = str(path)
+        elif host.get("auth_type") == "key":
             identity = directory / f"{prefix}identity"
             identity.write_text(host.get("credential") or "")
             identity.chmod(0o600)
@@ -1858,8 +1906,14 @@ class SSHRunner:
                 os.write(write_fd, self.host["credential"].encode() + b"\n")
                 os.close(write_fd)
             try:
-                completed = subprocess.run(command, input=input_bytes, capture_output=True, timeout=timeout,
-                                           check=False, env=environment, pass_fds=pass_fds, start_new_session=True)
+                def execute(argv):
+                    if self.list_timings is not None and remote_command.startswith(host_history.PRELUDE):
+                        return host_history.timed_ssh(argv, self.list_timings, timeout=timeout,
+                                                      env=environment, pass_fds=pass_fds)
+                    return subprocess.run(argv, input=input_bytes, capture_output=True, timeout=timeout,
+                                          check=False, env=environment, pass_fds=pass_fds, start_new_session=True)
+
+                completed = execute(command)
                 if completed.returncode != 0 and multiplex_failure(completed.stderr.decode(errors="replace")):
                     # A stale or unusable ControlMaster socket must never make a
                     # pane unreachable: retry once on a direct connection.
@@ -1867,9 +1921,7 @@ class SSHRunner:
                         remote_command, known_hosts=str(known_hosts), identity_file=identity_file,
                         multiplex=False, tmux_bin=tmux_bin, host_key_pinned=pinned, jump_proxy=jump_proxy,
                     )
-                    completed = subprocess.run(direct, input=input_bytes, capture_output=True, timeout=timeout,
-                                               check=False, env=environment, pass_fds=pass_fds,
-                                               start_new_session=True)
+                    completed = execute(direct)
                 if completed.returncode == 0 and not pinned and self.on_host_key:
                     self._remember_host_key(known_hosts)
                 return completed
@@ -2043,7 +2095,7 @@ class SSHRunner:
         # 一次 SSH 同时取 pane 列表和进程表：进程表用来认出「被 shell 包着启动」的
         # agent（tmux 报的前台命令是 zsh，实际里面跑着 codex）。
         return (
-            f"${{TMUX_BIN:-tmux}} list-panes -a -F {shlex.quote(fmt)}; "
+            f"${{TMUX_BIN:-tmux}} list-panes -a -F {shlex.quote(fmt)} || exit $?; "
             f"printf '\\n{PROCESS_TABLE_MARK}\\n'; ps -A -o pid=,ppid=,args= 2>/dev/null || true"
         )
 
@@ -2075,10 +2127,17 @@ class SSHRunner:
         return pane
 
     def list_panes(self, timeout: int = 15) -> list[dict]:
-        completed = self.run(self._list_panes_command(), timeout=timeout)
+        command = self._list_panes_command()
+        if self.list_timings is not None:
+            command = host_history.PRELUDE + command
+        completed = self.run(command, timeout=timeout)
         if completed.returncode != 0:
-            raise RuntimeError(completed.stderr.decode(errors="replace").strip() or "remote tmux failed")
-        return self._parse_list_output(completed.stdout.decode(errors="replace"))
+            detail = completed.stderr.decode(errors="replace").strip()
+            if completed.returncode == 1 and ("no server running on" in detail or
+                    ("error connecting to" in detail and "No such file or directory" in detail)):
+                return []
+            raise RuntimeError(detail or "remote tmux failed")
+        return self._parse_list_output(completed.stdout.removeprefix(host_history.MARKER).decode(errors="replace"))
 
     def set_pane_name(self, pane_id: str, name: str) -> dict:
         """Name this pane (tmux user option ``@tmuxweb_name``); empty clears it."""

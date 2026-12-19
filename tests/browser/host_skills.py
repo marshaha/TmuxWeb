@@ -1,23 +1,98 @@
 """The host card reports the installed revision on desktop and phone."""
 from pathlib import Path
+import time
 from urllib.parse import urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 HTML = (Path(__file__).resolve().parents[2] / "web/hosts.html").read_text()
 HOST = {"id":"m", "name":"macmini", "hostname":"macmini-build-server.internal.example", "username":"tester", "port":22,
         "fingerprint":"SHA256:"+"x"*44,"tmux_path":"/work/tmux/bin/tmux","transport":"agent","agent_online":True, "skill_sync":{"count":12,"version":"abcdef01"*8,"ok":False}}
+KEYS = [dict(algorithm=alg, host_key=f"fixture {alg} key{i}", fingerprint="SHA256:"+str(i)*43)
+        for i, alg in enumerate(("ssh-ed25519", "ssh-rsa", "ssh-rsa"))]
+
+
+def check_keys(page, requests):
+    page.fill("#name", "build")
+    page.fill("#hostname", "fixture")
+    page.fill("#username", "worker")
+    page.select_option("#auth-type", "agent")
+    page.select_option("#identity-select", "id_work")
+    page.click("#scan")
+    page.select_option("#host-key", KEYS[2]["fingerprint"])
+    expect(page.locator("#fp-note")).to_have_text(KEYS[2]["fingerprint"])
+    assert len(requests) == 1
+    page.click("#test")
+    expect(page.locator("#status")).to_contain_text("联通成功")
+    page.click("#save")
+    expect(page.locator("#status")).to_contain_text("添加成功")
+    assert len(requests) == 3
+    for payload in requests[1:]:
+        assert payload["identity_file"] == "id_work"
+        assert payload["fingerprint"] == payload["confirm_fingerprint"] == KEYS[2]["fingerprint"]
+        assert payload["host_key"] == KEYS[2]["host_key"]
+    expect(page.locator("#host-key")).to_have_value("")
+    page.click("[data-edit=m]")
+    expect(page.locator("#edit-identity-select")).to_have_value("id_work")
+    page.select_option("#edit-identity-select", ":custom")
+    page.fill("#edit-identity-file", "other.pem")
+    assert page.evaluate("""() => document.documentElement.scrollWidth<=innerWidth &&
+        [...document.querySelectorAll('.key-field,.identity-field,.key-choice button,.key-choice select,.identity-field select,.dlg-head')]
+        .filter(e=>e.offsetWidth).every(e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth)""")
+    page.click("#edit-save")
+    expect(page.locator("#edit-dialog")).to_be_hidden()
+    assert len(requests) == 4 and "host_key" not in requests[-1]
+    assert requests[-1]["identity_file"] == "other.pem"
+    page.click("[data-edit=m]")
+    page.click("#edit-scan")
+    page.select_option("#edit-host-key", KEYS[1]["fingerprint"])
+    page.fill("#edit-port", "2222")
+    expect(page.locator("#edit-host-key")).to_have_value("")
+    page.click("#edit-scan")
+    page.select_option("#edit-host-key", KEYS[1]["fingerprint"])
+    page.click("#edit-save")
+    expect(page.locator("#edit-dialog")).to_be_hidden()
+    assert requests[-1]["host_key"] == KEYS[1]["host_key"]
+    assert requests[-1]["port"] == 2222
+    page.fill("#name", "auto")
+    page.fill("#hostname", "fixture")
+    page.fill("#username", "operator")
+    page.select_option("#auth-type", "agent")
+    page.check("#skip-verify")
+    page.click("#save")
+    expect(page.locator("#status")).to_contain_text("未校验连接")
+    assert requests[-1]["verify"] is False and requests[-1]["identity_file"] == ""
+    assert requests[-1]["fingerprint"] == KEYS[0]["fingerprint"]
 
 def main():
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         for width in (1440,1180,1024,900,834,768,390):
             page = browser.new_page(viewport={"width":width, "height":850})
+            requests = []
+            now = time.time()
+            good = dict(at=now, last_success=now, stage="ok", status="online", route="ssh", auth="agent",
+                        total_ms=126, tcp_ms=1, ssh_ms=15, list_ms=110, panes=3, count=1)
+            failed = dict(good, at=now-10, last_success=now-60, since=now-45, count=2,
+                          stage="list", listing="cached", reason="超时", list_ms=8000, total_ms=8016)
+            page.set_default_timeout(5000)
             def route(r):
                 path = urlsplit(r.request.url).path
                 if path == "/hosts":
                     return r.fulfill(content_type="text/html",body=HTML)
+                if path == "/api/remote-hosts/identities":
+                    return r.fulfill(json={"files":["id_home","id_work"]})
+                if path.startswith("/api/remote-hosts") and r.request.method in ("POST","PUT"):
+                    requests.append(r.request.post_data_json)
+                    if path.endswith("/scan-key"):
+                        return r.fulfill(json={**KEYS[0],"keys":KEYS})
+                    return r.fulfill(json={"sessions":[],"pane_count":0})
                 if path == "/api/remote-hosts":
-                    return r.fulfill(json={"hosts":[HOST]})
+                    return r.fulfill(json={"hosts":[
+                        dict(HOST,auth_type="agent",identity_file="id_work",agent_online=False,connection=good),
+                        dict(HOST,id="nas",name="NAS",transport="ssh",agent_online=False,connection=good)]})
+                if path.endswith("/history"):
+                    return r.fulfill(json={"history":[dict(good,at=now+1),failed] if "refresh=1" not in r.request.url
+                                           else [dict(failed,at=now+2),good]})
                 if path == "/api/fed/nodes":
                     return r.fulfill(json={"nodes":[{"id":"child","label":"测试子节点","prefix":"remote",
                         "base_url":"https://peer.internal.example","fallback_url":"http://100.64.0.24:8787"}]})
@@ -35,18 +110,23 @@ def main():
             server = page.locator("#server-panel > summary")
             server.focus()
             page.keyboard.press("Enter")
-            expect(page.locator("#list article")).to_be_visible()
+            expect(page.locator("#list article")).to_have_count(2)
             node = page.locator("#node-panel > summary")
             node.click()
             page.locator("#child-name").fill("test-node")
             node.focus()
             page.keyboard.press("Space")
             expect(page.locator("#child-name")).to_be_hidden()
-            expect(page.locator("#list article")).to_be_visible()
+            expect(page.locator("#list article").first).to_be_visible()
             node.click()
             expect(page.locator("#child-name")).to_have_value("test-node")
-            expect(page.locator("#host-count")).to_have_text("1")
-            card = page.locator("#list article")
+            expect(page.locator("#host-count")).to_have_text("2")
+            card = page.locator("#list article").first
+            nas = page.locator('[data-host="nas"]')
+            expect(nas).to_contain_text("在线 · 3 个 pane")
+            expect(nas).not_to_contain_text("离线")
+            expect(card).to_contain_text("SSH 回退")
+            expect(card).to_contain_text("WS 客户端 ○离线")
             expect(card).to_contain_text("12 个 Skill · abcdef01 · 同步失败")
             assert card.evaluate("""el => {
                 const r=el.getBoundingClientRect();
@@ -55,10 +135,19 @@ def main():
                   .every(e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=r.right);
             }""")
             details=card.locator(".connection-details")
-            expect(details.locator(".meta")).to_be_hidden()
+            expect(details.locator(".meta").first).to_be_hidden()
             details.locator("summary").click()
-            expect(details.locator(".meta")).to_contain_text(HOST["fingerprint"])
-            for record in (card, page.locator("#child-list article")):
+            expect(details.locator(".meta").first).to_contain_text(HOST["fingerprint"])
+            expect(details.locator("li").first).to_contain_text("SSH 就绪 15 ms")
+            expect(details.locator("li").last).to_contain_text("读取列表 · 超时")
+            expect(details.locator(".history-info")).to_contain_text("最近成功")
+            nas.locator("summary").focus()
+            page.keyboard.press("Space")
+            expect(nas.locator("li")).to_have_count(2)
+            nas.locator("[data-recheck]").click()
+            expect(nas.locator(".connection-status")).to_contain_text("列表缓存")
+            expect(details).to_have_attribute("open", "")
+            for record in (card, nas, page.locator("#child-list article")):
                 assert record.evaluate("""el=>{
                     const box=el.getBoundingClientRect();
                     const info=el.querySelector('.host-main').getBoundingClientRect();
@@ -68,6 +157,7 @@ def main():
                        && [...el.querySelectorAll('button')].every(b=>b.scrollWidth<=b.clientWidth+1
                               && b.getBoundingClientRect().right<=box.right);
                 }""")
+            check_keys(page, requests)
             page.close()
             print(f"{width} px pass",flush=True)
         browser.close()

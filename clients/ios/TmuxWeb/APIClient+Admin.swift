@@ -3,7 +3,7 @@ import Foundation
 // Batch E API surface: remote hosts, federation, plugins, tunnel,
 // external bots, harness versions. Endpoints verified against
 // tmux_web.py / plugin_api.py:
-//   /api/remote-hosts[/scan-key|/test|/{id}|/reorder]
+//   /api/remote-hosts[/identities|/scan-key|/test|/{id}[/history]|/reorder]
 //   /api/fed/nodes[/{id}/probe], /api/fed/policy, /api/fed/tokens[/{id}]
 //   /api/plugins[/{name}/enable|disable]   (plugin_api.py)
 //   /api/tunnel[/start|/stop]
@@ -21,6 +21,95 @@ private func adminEncode(_ segment: String) -> String {
 
 // MARK: - Remote hosts
 
+/// One host-directory observation (tmuxweb/host_history.py). The
+/// list endpoint embeds the newest as `connection`; the history
+/// endpoint returns up to 48, newest first, consecutive identical
+/// results coalesced (`since`/`count`). Connectivity (`status`),
+/// pane-list state (`listing`) and the WS client (`agent_online`
+/// on the row) are three separate signals since 0.94.0 — an SSH
+/// host without a WS client is not offline.
+struct HostConnection: Decodable, Identifiable {
+    var at: Double?
+    var status: String?          // online | offline (reachability)
+    var listing: String?         // fresh | cached | unavailable
+    var route: String?           // ssh | ws
+    var auth: String?            // agent | key | password (ssh route)
+    var stage: String?           // ok | setup | ws | jump | tcp | ssh | list
+    var reason: String?
+    var totalMs: Int?
+    var panes: Int?
+    var since: Double?
+    var count: Int?
+    var lastSuccess: Double?
+    var tcpMs: Int?
+    var jumpMs: Int?
+    var wsMs: Int?
+    var sshMs: Int?
+    var listMs: Int?
+
+    var id: Double { at ?? 0 }
+    var isOk: Bool { stage == "ok" }
+    var isStale: Bool {
+        guard let at else { return true }
+        return Date().timeIntervalSince1970 - at > 90
+    }
+
+    /// Mirrors web/hosts.html observationLabel().
+    var observationLabel: String {
+        if stage == "ok" { return "在线 · \(panes ?? 0) 个 pane" }
+        let phase = ["setup": "连接准备", "ws": "WS", "jump": "跳板机",
+                     "tcp": "TCP", "ssh": "SSH 会话", "list": "读取列表"][stage ?? ""]
+            ?? "连接"
+        let state = status == "offline" ? "不可达"
+            : (listing == "cached" ? "列表缓存" : "列表不可用")
+        let why = (reason?.isEmpty == false) ? " · \(reason!)" : ""
+        return "\(state) · \(phase)\(why)"
+    }
+
+    var routeLabel: String {
+        if route == "ws" { return "WS" }
+        let authLabel = ["agent": "本机密钥", "key": "私钥",
+                         "password": "密码"][auth ?? ""]
+        return "SSH" + (authLabel.map { " · \($0)" } ?? "")
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case at, status, listing, route, auth, stage, reason, panes
+        case since, count
+        case totalMs = "total_ms"
+        case lastSuccess = "last_success"
+        case tcpMs = "tcp_ms"
+        case jumpMs = "jump_ms"
+        case wsMs = "ws_ms"
+        case sshMs = "ssh_ms"
+        case listMs = "list_ms"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        at = c.flexibleDouble(forKey: .at)
+        status = c.flexibleString(forKey: .status)
+        listing = c.flexibleString(forKey: .listing)
+        route = c.flexibleString(forKey: .route)
+        auth = c.flexibleString(forKey: .auth)
+        stage = c.flexibleString(forKey: .stage)
+        reason = c.flexibleString(forKey: .reason)
+        totalMs = c.flexibleInt(forKey: .totalMs)
+        panes = c.flexibleInt(forKey: .panes)
+        since = c.flexibleDouble(forKey: .since)
+        count = c.flexibleInt(forKey: .count)
+        lastSuccess = c.flexibleDouble(forKey: .lastSuccess)
+        tcpMs = c.flexibleInt(forKey: .tcpMs)
+        jumpMs = c.flexibleInt(forKey: .jumpMs)
+        wsMs = c.flexibleInt(forKey: .wsMs)
+        sshMs = c.flexibleInt(forKey: .sshMs)
+        listMs = c.flexibleInt(forKey: .listMs)
+    }
+}
+
+private struct HostHistoryResponse: Decodable { var history: [HostConnection]? }
+private struct IdentitiesResponse: Decodable { var files: [String]? }
+
 struct RemoteHostRow: Decodable, Identifiable {
     var id: String
     var name: String?
@@ -36,14 +125,18 @@ struct RemoteHostRow: Decodable, Identifiable {
     var jumpSpec: String?
     var tmuxPath: String?
     var transport: String?
+    var identityFile: String?
     var agentOnline: Bool?
     var agentLastSeen: Double?
     var jumpPath: String?
+    /// Newest directory observation; nil until first probe.
+    var connection: HostConnection?
 
     enum CodingKeys: String, CodingKey {
         case id, name, hostname, port, username, fingerprint, enabled
-        case position, transport
+        case position, transport, connection
         case authType = "auth_type"
+        case identityFile = "identity_file"
         case createdAt = "created_at"
         case jumpHostId = "jump_host_id"
         case jumpSpec = "jump_spec"
@@ -69,20 +162,57 @@ struct RemoteHostRow: Decodable, Identifiable {
         jumpSpec = c.flexibleString(forKey: .jumpSpec)
         tmuxPath = c.flexibleString(forKey: .tmuxPath)
         transport = c.flexibleString(forKey: .transport)
+        identityFile = c.flexibleString(forKey: .identityFile)
         agentOnline = c.flexibleBool(forKey: .agentOnline)
         agentLastSeen = c.flexibleDouble(forKey: .agentLastSeen)
         jumpPath = c.flexibleString(forKey: .jumpPath)
+        connection = try? c.decode(HostConnection.self, forKey: .connection)
     }
 }
 
 private struct RemoteHostsResponse: Decodable { var hosts: [RemoteHostRow]? }
 
+/// One scanned SSH host key. scan-key returns every algorithm the
+/// server offers in `keys` (ed25519 first) plus the preferred one
+/// flattened at top level for old clients.
+struct HostKeyChoice: Decodable, Identifiable, Hashable {
+    var hostKey: String?
+    var fingerprint: String?
+    var algorithm: String?
+    var id: String { fingerprint ?? hostKey ?? UUID().uuidString }
+    /// "ssh-ed25519 · SHA256:abc123…" picker label, as on web.
+    var label: String {
+        let fp = fingerprint ?? ""
+        let short = fp.hasPrefix("SHA256:")
+            ? String(fp.dropFirst(7).prefix(10)) + "…" : fp
+        return "\(algorithm ?? "密钥") · \(short)"
+    }
+    enum CodingKeys: String, CodingKey {
+        case fingerprint, algorithm
+        case hostKey = "host_key"
+    }
+    init(hostKey: String? = nil, fingerprint: String? = nil,
+         algorithm: String? = nil) {
+        self.hostKey = hostKey
+        self.fingerprint = fingerprint
+        self.algorithm = algorithm
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hostKey = c.flexibleString(forKey: .hostKey)
+        fingerprint = c.flexibleString(forKey: .fingerprint)
+        algorithm = c.flexibleString(forKey: .algorithm)
+    }
+}
+
 struct HostKeyScan: Decodable {
     var hostKey: String?
     var fingerprint: String?
     var algorithm: String?
+    var keys: [HostKeyChoice]
     enum CodingKeys: String, CodingKey {
-        case fingerprint, algorithm
+        case fingerprint, algorithm, keys
         case hostKey = "host_key"
     }
     init(from decoder: Decoder) throws {
@@ -90,6 +220,13 @@ struct HostKeyScan: Decodable {
         hostKey = c.flexibleString(forKey: .hostKey)
         fingerprint = c.flexibleString(forKey: .fingerprint)
         algorithm = c.flexibleString(forKey: .algorithm)
+        keys = (try? c.decode([HostKeyChoice].self, forKey: .keys)) ?? []
+        if keys.isEmpty, hostKey != nil || fingerprint != nil {
+            // Pre-0.93 server: only the single flattened key.
+            keys = [HostKeyChoice(hostKey: hostKey,
+                                  fingerprint: fingerprint,
+                                  algorithm: algorithm)]
+        }
     }
 }
 
@@ -121,26 +258,33 @@ struct RemoteHostForm {
     var port = 22
     var username = ""
     var authType = "password"          // password | key | agent
+    /// ~/.ssh filename on the server, only for authType "agent"
+    /// (本机密钥); "" = auto-select. Sent on create/test/update.
+    var identityFile = ""
     var credential = ""
     var hostKey = ""
     var fingerprint = ""
     var confirmFingerprint = ""
     var transport = "ssh"              // ssh | agent
+    var verify = true
 
     func body(includeCredential: Bool) -> [String: Any] {
         var b: [String: Any] = [
             "name": name, "hostname": hostname, "port": port,
             "username": username, "auth_type": authType,
             "transport": transport,
+            "identity_file": authType == "agent" ? identityFile : "",
+            "verify": verify,
         ]
         if includeCredential || !credential.isEmpty {
             b["credential"] = credential
         }
+        // Empty host_key/fingerprint on update means "keep the
+        // pinned key" server-side; only send a fresh scan choice.
         if !hostKey.isEmpty || !fingerprint.isEmpty {
             b["host_key"] = hostKey
             b["fingerprint"] = fingerprint
             b["confirm_fingerprint"] = confirmFingerprint
-            b["verify"] = true
         }
         return b
     }
@@ -428,9 +572,29 @@ private struct HarnessesResponse: Decodable { var items: [HarnessRow]? }
 extension APIClient {
 
     // Remote hosts
-    func remoteHosts() async throws -> [RemoteHostRow] {
-        let r: RemoteHostsResponse = try await twSend(twRequest("/api/remote-hosts"))
+    func remoteHosts(observe: Bool = false) async throws -> [RemoteHostRow] {
+        let r: RemoteHostsResponse = try await twSend(twRequest(
+            "/api/remote-hosts",
+            query: observe ? [URLQueryItem(name: "observe", value: "1")] : []))
         return r.hosts ?? []
+    }
+
+    /// Login-key filenames under the service account's ~/.ssh
+    /// (suggestions only; a custom filename is also accepted).
+    func remoteIdentities() async throws -> [String] {
+        let r: IdentitiesResponse = try await twSend(
+            twRequest("/api/remote-hosts/identities"))
+        return r.files ?? []
+    }
+
+    /// Connection history, newest first. refresh=true re-probes
+    /// this one host before answering (单独重新检测).
+    func remoteHostHistory(id: String,
+                           refresh: Bool = false) async throws -> [HostConnection] {
+        let r: HostHistoryResponse = try await twSend(twRequest(
+            "/api/remote-hosts/\(adminEncode(id))/history",
+            query: refresh ? [URLQueryItem(name: "refresh", value: "1")] : []))
+        return r.history ?? []
     }
 
     func scanHostKey(hostname: String, port: Int) async throws -> HostKeyScan {

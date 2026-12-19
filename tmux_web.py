@@ -77,7 +77,7 @@ from tmuxweb import compression
 from tmuxweb import bot_mailbox
 import agent_prompts
 import terminal_selection
-from tmuxweb import needs_you_inbox
+from tmuxweb import host_history, needs_you_inbox
 import push_devices
 import relay
 import transcript_reader
@@ -86,7 +86,7 @@ from tmuxweb import tunnel as tunnel_mod
 from tmuxweb import transfer_tickets
 from remote_hosts import (AUTH_TYPES, FIELD_SEPARATOR, cursor_frame_args, prompt_region_lines, RemoteHostStore, RemoteTerminalSession, SSHRunner,
                            UploadOffsetMismatch, HARNESS_TITLE_FORMAT, pane_name_args,
-                          host_key_fingerprint, normalize_session_name, normalize_window_name,
+                          host_key_fingerprint, identity_name, local_identity_files, normalize_session_name, normalize_window_name,
                           pane_ref, scan_host_key, split_pane_ref,
                           validate_private_key_text, script_report)
 
@@ -1982,6 +1982,7 @@ class RemoteHostCreateRequest(BaseModel):
     port: int = Field(default=22, ge=1, le=65535)
     username: str = Field(min_length=1, max_length=64)
     auth_type: str
+    identity_file: str = Field(default="", max_length=262)
     credential: str = Field(default="", max_length=100_000)
     # empty when the host was saved without a reachable scan: the key is pinned
     # on the first successful connection (trust on first use)
@@ -2008,6 +2009,7 @@ class RemoteHostUpdateRequest(BaseModel):
     port: int | None = Field(default=None, ge=1, le=65535)
     username: str | None = Field(default=None, min_length=1, max_length=64)
     auth_type: str | None = None
+    identity_file: str | None = Field(default=None, max_length=262)
     credential: str | None = Field(default=None, max_length=100_000)
     verify: bool | None = None
     host_key: str | None = Field(default=None, min_length=20, max_length=20_000)
@@ -2512,6 +2514,7 @@ def create_app(
         os.environ.get("TMUX_WEB_HOST_KEY", str(BASE_DIR / ".remote_hosts.key")),
     )
     make_remote_runner = remote_runner_factory or SSHRunner
+    observations = host_history.HostHistory(getattr(remote_hosts, "db_path", None))
     # 联邦：fed_nodes = 我们拉谁的 pane；fed_tokens = 我们发出去的令牌
     fed_db = os.environ.get("TMUX_WEB_FED_DB", str(BASE_DIR / "federation.db"))
     # 测试进程里默认用内存库：federation.db 装的是用户真实接入的子节点，一次测试跑不该
@@ -3957,7 +3960,7 @@ def create_app(
         response is marked no-store so a shared machine does not keep plaintext secrets in cache.
         """
         require_auth(request)
-        fields = ("name", "hostname", "port", "username", "auth_type", "credential", "host_key",
+        fields = ("name", "hostname", "port", "username", "auth_type", "identity_file", "credential", "host_key",
                   "fingerprint", "jump_host_id", "jump_spec", "tmux_path", "position", "enabled")
         hosts = []
         names = {}
@@ -5805,6 +5808,10 @@ def create_app(
                if k not in ("panes", "status", "error", "stale", "listing_state")}
         host_id, kind = row["id"], row["kind"]
         reachable = False
+        started = time.monotonic()
+        timings = {}
+        stage, reason = "setup", ""
+        runner, saved = None, {}
         try:
             if kind == "local":
                 panes = [pane_metadata(pane) for pane in tmux.list_panes()]
@@ -5819,20 +5826,50 @@ def create_app(
                     reachable = True
                 panes = [pane | {"prefix": row["prefix"]} for pane in runner.list_panes()]
             else:
-                runner = runner_for(remote_hosts.get_host(host_id, include_credential=True))
+                saved = remote_hosts.get_host(host_id, include_credential=True)
+                runner = runner_for(saved)
+                if hasattr(runner, "list_timings"):
+                    runner.list_timings = timings
                 if hasattr(runner, "ping"):
-                    runner.ping(timeout=float(os.environ.get("TMUX_WEB_HOSTS_PING_TIMEOUT", "3")))
+                    ws = saved.get("transport") == "agent" and agent_status_provider and (
+                        agent_status_provider(host_id) or {}).get("agent_online")
+                    stage = "ws" if ws else ("jump" if getattr(runner, "jump_chain", None) else "tcp")
+                    ping_start = time.monotonic()
+                    try:
+                        runner.ping(timeout=float(os.environ.get("TMUX_WEB_HOSTS_PING_TIMEOUT", "3")))
+                    finally:
+                        timings[stage + "_ms"] = host_history.elapsed(ping_start)
                     reachable = True
                 timeout = int(os.environ.get("TMUX_WEB_HOSTS_LIST_TIMEOUT", "8"))
-                panes = [pane_metadata(pane) for pane in runner.list_panes(timeout=timeout)]
+                stage = "list"
+                list_start = time.monotonic()
+                try:
+                    panes = [pane_metadata(pane) for pane in runner.list_panes(timeout=timeout)]
+                finally:
+                    duration = host_history.elapsed(list_start)
+                    timings["list_ms"] = max(0, duration - timings.get("ssh_ms", 0))
         except Exception as exc:  # Report a transport failure on its own host row.
+            reason = host_history.reason_for(exc)
+            if stage == "list" and "ssh_ms" not in timings and "ssh" in getattr(runner, "used_transports", ()):
+                stage = "ssh"
+                timings["ssh_ms"] = timings.pop("list_ms")
             known = previous.get("listing_state") in ("fresh", "cached") or bool(previous.get("panes"))
             row.update(status="online" if reachable else "offline", error=str(exc),
                        panes=previous.get("panes", []), listing_state="cached" if known else "unavailable")
             if known:
                 row["stale"] = True
         else:
+            stage = "ok"
             row.update(status="online", panes=panes, listing_state="fresh", panes_observed_at=time.time())
+        if kind == "ssh" and saved:
+            used = getattr(runner, "used_transports", ())
+            route = "ssh" if "ssh" in used else "ws" if "agent" in used or "ws_ms" in timings else "ssh"
+            observations.record(host_id, {
+                "at": time.time(), "status": row["status"], "listing": row["listing_state"],
+                "route": route, "auth": saved.get("auth_type", "") if route == "ssh" else "",
+                "stage": stage, "reason": reason, "total_ms": host_history.elapsed(started),
+                "panes": len(row["panes"]), **timings,
+            })
         return row
 
     def host_probe(public: dict, previous: dict) -> asyncio.Task:
@@ -7639,6 +7676,12 @@ def create_app(
         require_auth(request)
         return await kill_session_impl(name, host)
 
+    @app.get("/api/remote-hosts/identities")
+    async def remote_identities(request: Request):
+        require_auth(request)
+        return JSONResponse({"files": await asyncio.to_thread(local_identity_files)},
+                            headers={"Cache-Control": "no-store"})
+
     @app.post("/api/remote-hosts/scan-key")
     async def scan_remote_key(request: Request):
         require_auth(request)
@@ -7683,7 +7726,7 @@ def create_app(
                 name=payload.name, hostname=payload.hostname, port=payload.port, username=payload.username,
                 auth_type=payload.auth_type, credential=payload.credential, host_key=payload.host_key,
                 fingerprint=payload.fingerprint, jump_host_id=payload.jump_host_id,
-                jump_spec=payload.jump_spec, transport=payload.transport,
+                jump_spec=payload.jump_spec, transport=payload.transport, identity_file=payload.identity_file,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -7725,9 +7768,16 @@ def create_app(
             "id": "0000000000000000", "name": payload.name, "hostname": payload.hostname,
             "port": payload.port, "username": payload.username, "auth_type": payload.auth_type,
             "credential": payload.credential, "host_key": payload.host_key,
+            "jump_host_id": payload.jump_host_id, "jump_spec": payload.jump_spec,
             "fingerprint": payload.fingerprint, "enabled": True,
         }
+        if payload.auth_type == "agent" and payload.identity_file:
+            try:
+                temporary_host["identity_file"] = identity_name(payload.identity_file)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
         try:
+            temporary_host["jump_chain"] = remote_hosts.jump_chain(temporary_host, limit=jump_max_depth)
             runner = make_remote_runner(temporary_host)
             # check + list_panes 曾经各按自己的超时串行等：两台跳板机都慢时一次
             # 验证能拖 27s 以上，Cloudflare 100s 上限内再叠加别的慢步骤就 502。
@@ -7769,6 +7819,7 @@ def create_app(
                 host_id,
                 name=payload.name, hostname=payload.hostname, port=payload.port,
                 username=payload.username, auth_type=payload.auth_type,
+                identity_file=payload.identity_file,
                 credential=payload.credential, host_key=host_key, fingerprint=fingerprint,
                 jump_host_id=payload.jump_host_id, jump_spec=payload.jump_spec,
                 transport=payload.transport,
@@ -7786,6 +7837,7 @@ def create_app(
             remote_hosts.update_host(
                 host_id, name=previous["name"], hostname=previous["hostname"], port=previous["port"],
                 username=previous["username"], auth_type=previous["auth_type"],
+                identity_file=previous.get("identity_file", ""),
                 credential=previous["credential"], host_key=previous["host_key"],
                 fingerprint=previous["fingerprint"], jump_host_id=previous.get("jump_host_id", ""),
                 jump_spec=previous.get("jump_spec", ""), tmux_path=previous.get("tmux_path", ""),
@@ -7803,20 +7855,47 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"hosts": hosts}
 
+    async def observe_one(host):
+        host_id = host["id"]
+        cached = hosts_snapshot["value"]
+        if cached is None or await refresh_one_host(host_id, cached) is None:
+            # A cold settings page doesn't need a full federation sweep.
+            await asyncio.shield(host_probe({"kind": "ssh", "id": host_id, "name": host["name"]}, {}))
+
+    @app.get("/api/remote-hosts/{host_id}/history")
+    async def remote_host_history(request: Request, host_id: str, refresh: bool = False):
+        require_auth(request)
+        try:
+            host = remote_hosts.get_host(host_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="remote host not found") from None
+        if refresh:
+            await observe_one(host)
+        return {"history": await asyncio.to_thread(observations.read, host_id)}
+
     @app.get("/api/remote-hosts")
-    async def list_remote_hosts(request: Request):
+    async def list_remote_hosts(request: Request, observe: bool = False):
         require_auth(request)
         stored = remote_hosts.list_hosts()
+        summaries = await asyncio.to_thread(observations.summaries)
+        if observe:
+            cutoff = time.time() - max(30, hosts_snapshot["ttl"])
+            expired = [h for h in stored if h.get("enabled", True)
+                       and summaries.get(h["id"], {}).get("at", 0) < cutoff]
+            if expired:
+                await asyncio.gather(*(observe_one(h) for h in expired))
+                summaries = await asyncio.to_thread(observations.summaries)
         names = {host["id"]: host.get("name") or host["id"] for host in stored}
         result = []
         for host in stored:
             item = {key: host.get(key, "") for key in (
                 "id", "name", "hostname", "port", "username", "auth_type", "fingerprint", "created_at",
-                "enabled", "position", "jump_host_id", "jump_spec", "tmux_path", "transport",
+                "enabled", "position", "jump_host_id", "jump_spec", "tmux_path", "transport", "identity_file",
             )}
             item["transport"] = item.get("transport") or "ssh"   # hosts stored before the column existed
             status = agent_status_provider(host["id"]) if agent_status_provider else {}
             item["agent_online"] = bool(status.get("agent_online", False))
+            item["connection"] = summaries.get(host["id"])
             item["agent_last_seen"] = status.get("agent_last_seen")
             if status.get("skill_sync"):
                 item["skill_sync"] = status["skill_sync"]
@@ -7837,6 +7916,10 @@ def create_app(
         require_auth(request)
         if not remote_hosts.delete_host(host_id):
             raise HTTPException(status_code=404, detail="remote host not found")
+        pending = host_probes.get(host_id)
+        if pending:
+            await asyncio.shield(pending)
+        await asyncio.to_thread(observations.remove, host_id)
         return {"status": "deleted", "id": host_id}
 
     @app.get("/api/panes/{pane_id}/capture")

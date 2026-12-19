@@ -110,28 +110,36 @@ private struct RemoteHostsAdminView: View {
             ForEach(hosts) { host in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
+                        // Dot = directory observation, not WS client:
+                        // an SSH host without a WS client is not offline.
                         Circle()
-                            .fill(host.agentOnline == true ? Color.green
-                                  : (host.enabled == false ? Color.gray : Color.blue))
+                            .fill(connectionDotColor(host))
                             .frame(width: 8, height: 8)
                         Text(host.name ?? host.id).fontWeight(.medium)
                         if host.enabled == false {
                             Text("已停用").font(.caption2).foregroundStyle(.secondary)
                         }
                         if let t = host.transport {
-                            Text(t).font(.caption2)
+                            Text(t == "agent" ? "WS" : "SSH").font(.caption2)
                                 .padding(.horizontal, 5).padding(.vertical, 1)
                                 .background(.quaternary, in: Capsule())
                         }
                     }
-                    Text("\(host.username ?? "")@\(host.hostname ?? ""):\(host.port ?? 22) · \(host.authType ?? "")")
+                    Text("\(host.username ?? "")@\(host.hostname ?? ""):\(host.port ?? 22) · \(authLabel(host))")
                         .font(.caption).foregroundStyle(.secondary)
-                    if let fp = host.fingerprint, !fp.isEmpty {
-                        Text(fp).font(.caption2.monospaced())
-                            .foregroundStyle(.secondary).lineLimit(1)
+                    connectionLine(host)
+                    if host.transport == "agent" {
+                        Text("WS 客户端 \(agentStatusText(host))")
+                            .font(.caption2)
+                            .foregroundStyle(host.agentOnline == true
+                                             ? Color.green : Color.secondary)
                     }
-                    if let path = host.jumpPath, !path.isEmpty {
-                        Text("跳板：\(path)").font(.caption2).foregroundStyle(.secondary)
+                    HostHistoryDisclosure(api: api, host: host) { fresh in
+                        if let i = hosts.firstIndex(where: { $0.id == host.id }),
+                           let newest = fresh.first,
+                           (hosts[i].connection?.at ?? 0) <= (newest.at ?? 0) {
+                            hosts[i].connection = newest
+                        }
                     }
                 }
                 .swipeActions(edge: .trailing) {
@@ -183,8 +191,168 @@ private struct RemoteHostsAdminView: View {
     }
 
     private func load() async {
-        do { hosts = try await api.remoteHosts(); error = nil }
+        do { hosts = try await api.remoteHosts(observe: true); error = nil }
         catch { self.error = error.localizedDescription }
+    }
+
+    private func connectionDotColor(_ host: RemoteHostRow) -> Color {
+        if host.enabled == false { return .gray }
+        guard let row = host.connection else { return .gray }
+        if row.isStale { return .gray }
+        return row.isOk ? .green : .red
+    }
+
+    private func authLabel(_ host: RemoteHostRow) -> String {
+        switch host.authType {
+        case "key": return "私钥"
+        case "agent":
+            if let f = host.identityFile, !f.isEmpty {
+                return "本机密钥 · \(f)"
+            }
+            return "本机密钥"
+        default: return "密码"
+        }
+    }
+
+    /// Connectivity + listing state, mirroring web connectionStatus().
+    @ViewBuilder
+    private func connectionLine(_ host: RemoteHostRow) -> some View {
+        if let row = host.connection {
+            let fallback = host.transport == "agent" && row.route == "ssh"
+                ? " · SSH 回退" : ""
+            let stale = row.isStale ? "上次检测 · " : ""
+            Text("\(stale)\(row.observationLabel)\(fallback) · \(row.totalMs ?? 0) ms · \(checkedTime(row.at))")
+                .font(.caption)
+                .foregroundStyle(row.isStale ? Color.secondary
+                                 : (row.isOk ? Color.green : Color.red))
+        } else {
+            Text(host.agentOnline == true ? "WS 已连接 · 列表待检测" : "待检测")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func agentStatusText(_ host: RemoteHostRow) -> String {
+        if host.agentOnline == true { return "●在线" }
+        if let seen = host.agentLastSeen, seen > 0 {
+            return "○离线 · 最后见到 \(checkedTime(seen))"
+        }
+        return "○离线 · 未连接过"
+    }
+}
+
+/// "M/d HH:mm" like web checkedTime(); 暂无 when unknown.
+private func checkedTime(_ ts: Double?) -> String {
+    guard let ts, ts > 0 else { return "暂无" }
+    let date = Date(timeIntervalSince1970: ts)
+    let f = DateFormatter()
+    f.dateFormat = "M/d HH:mm"
+    return f.string(from: date)
+}
+
+/// 连接详情与历史: fingerprint/jump/tmux, recheck button, and the
+/// coalesced observation history (lazy-loaded on first expand).
+private struct HostHistoryDisclosure: View {
+    let api: APIClient
+    let host: RemoteHostRow
+    var onHistory: ([HostConnection]) -> Void
+    @State private var expanded = false
+    @State private var rows: [HostConnection] = []
+    @State private var info: String?
+    @State private var busy = false
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(detailLine)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    if let info {
+                        Text(info).font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("重新检测") { Task { await load(refresh: true) } }
+                        .font(.caption)
+                        .disabled(busy)
+                }
+                ForEach(rows) { row in
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(rangeLabel(row))
+                            .font(.caption2).foregroundStyle(.secondary)
+                        Text("\(row.observationLabel) · \(row.routeLabel)")
+                            .font(.caption)
+                            .foregroundStyle(row.isOk ? Color.primary : Color.red)
+                        Text(timingsLabel(row))
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                    Divider()
+                }
+                Text("连续相同结果合并，耗时为最近一次。SSH 就绪含登录或连接复用。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding(.top, 4)
+        } label: {
+            Text("连接详情与历史").font(.caption)
+        }
+        .onChange(of: expanded) { _, open in
+            if open && rows.isEmpty && !busy {
+                Task { await load(refresh: false) }
+            }
+        }
+    }
+
+    private var detailLine: String {
+        var parts: [String] = []
+        if let fp = host.fingerprint, !fp.isEmpty {
+            parts.append(fp)
+        } else {
+            parts.append("指纹待首次连通时记录")
+        }
+        if let path = host.jumpPath, !path.isEmpty {
+            parts.append("经由 \(path)")
+        }
+        if let tmux = host.tmuxPath, !tmux.isEmpty {
+            parts.append("tmux: \(tmux)")
+        } else {
+            parts.append("tmux 路径待首次连通时记录")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func rangeLabel(_ row: HostConnection) -> String {
+        if let count = row.count, count > 1 {
+            return "\(checkedTime(row.since)) – \(checkedTime(row.at)) · \(count) 次"
+        }
+        return checkedTime(row.at)
+    }
+
+    private func timingsLabel(_ row: HostConnection) -> String {
+        var parts: [String] = []
+        if let v = row.tcpMs { parts.append("TCP \(v) ms") }
+        if let v = row.jumpMs { parts.append("跳板 \(v) ms") }
+        if let v = row.wsMs { parts.append("WS \(v) ms") }
+        if let v = row.sshMs { parts.append("SSH 就绪 \(v) ms") }
+        if let v = row.listMs { parts.append("列表 \(v) ms") }
+        parts.append("合计 \(row.totalMs ?? 0) ms")
+        return parts.joined(separator: " · ")
+    }
+
+    private func load(refresh: Bool) async {
+        if busy { return }
+        busy = true
+        info = refresh ? "正在检测…" : "正在读取…"
+        do {
+            rows = try await api.remoteHostHistory(id: host.id,
+                                                   refresh: refresh)
+            onHistory(rows)
+            info = rows.isEmpty
+                ? "尚无检测记录"
+                : "最近成功 \(checkedTime(rows.first?.lastSuccess))"
+        } catch {
+            info = error.localizedDescription
+        }
+        busy = false
     }
 }
 
@@ -197,6 +365,16 @@ private struct RemoteHostFormView: View {
     @State private var portText = "22"
     @State private var status: String?
     @State private var busy = false
+    // Login-key picker (authType == "agent"): server ~/.ssh filenames
+    // plus a custom-name escape hatch, mirroring web identityPicker().
+    @State private var identityFiles: [String] = []
+    @State private var identityChoice = ""       // "" auto | filename | ":custom"
+    @State private var identityCustom = ""
+    // Host-key picker: scanned choices by fingerprint; "" means
+    // auto-select (create) or keep the pinned key (edit, same address).
+    @State private var keyChoices: [HostKeyChoice] = []
+    @State private var keyChoice = ""
+    @State private var scannedAddress = ""
 
     var body: some View {
         NavigationStack {
@@ -215,35 +393,54 @@ private struct RemoteHostFormView: View {
                     Picker("方式", selection: $form.authType) {
                         Text("密码").tag("password")
                         Text("私钥").tag("key")
-                        Text("SSH agent").tag("agent")
+                        Text("本机密钥（SSH Agent）").tag("agent")
                     }
-                    if form.authType != "agent" {
-                        if form.authType == "key" {
-                            TextEditor(text: $form.credential)
-                                .font(.footnote.monospaced())
-                                .frame(minHeight: 90)
-                        } else {
-                            SecureField(existing == nil ? "密码" : "密码（留空不改）",
-                                        text: $form.credential)
+                    if form.authType == "agent" {
+                        Picker("本机登录密钥", selection: $identityChoice) {
+                            Text("自动选择").tag("")
+                            ForEach(identityOptions, id: \.self) { name in
+                                Text(name).tag(name)
+                            }
+                            Text("其他文件名…").tag(":custom")
                         }
+                        if identityChoice == ":custom" {
+                            TextField("密钥文件名，如 id_work",
+                                      text: $identityCustom)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                        }
+                        Text("服务端账号 ~/.ssh 下的密钥；自动选择时由 SSH 按默认顺序尝试。")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    } else if form.authType == "key" {
+                        TextEditor(text: $form.credential)
+                            .font(.footnote.monospaced())
+                            .frame(minHeight: 90)
+                    } else {
+                        SecureField(existing == nil ? "密码" : "密码（留空不改）",
+                                    text: $form.credential)
                     }
                     Picker("传输", selection: $form.transport) {
                         Text("SSH").tag("ssh")
-                        Text("Agent").tag("agent")
+                        Text("WS").tag("agent")
                     }
                 }
                 Section("主机密钥") {
-                    Button("扫描主机密钥") { scan() }
-                        .disabled(busy || form.hostname.isEmpty)
-                    if !form.fingerprint.isEmpty {
-                        Text(form.fingerprint)
-                            .font(.caption.monospaced())
-                            .textSelection(.enabled)
-                        TextField("再次输入指纹确认", text: $form.confirmFingerprint)
-                            .font(.caption.monospaced())
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
+                    Picker("服务器密钥", selection: $keyChoice) {
+                        Text(pinned ? "保留已保存的密钥" : "自动选择").tag("")
+                        ForEach(keyChoices) { key in
+                            Text(key.label).tag(key.fingerprint ?? "")
+                        }
                     }
+                    .onChange(of: keyChoice) { _, _ in applyKeyChoice() }
+                    Button("读取密钥") { Task { await scan(explicit: true) } }
+                        .disabled(busy || form.hostname.isEmpty)
+                    Text(keyNote)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Toggle("跳过连接校验保存", isOn: Binding(
+                        get: { !form.verify },
+                        set: { form.verify = !$0 }))
                 }
                 if let status {
                     Section { Text(status).font(.footnote) }
@@ -271,8 +468,13 @@ private struct RemoteHostFormView: View {
                     form.username = h.username ?? ""
                     form.authType = h.authType ?? "password"
                     form.transport = h.transport ?? "ssh"
+                    form.identityFile = h.identityFile ?? ""
+                    identityChoice = form.identityFile
                 }
             }
+            .task { await loadIdentities() }
+            .onChange(of: form.hostname) { _, _ in addressChanged() }
+            .onChange(of: portText) { _, _ in addressChanged() }
         }
     }
 
@@ -281,41 +483,161 @@ private struct RemoteHostFormView: View {
             && Int(portText) != nil
     }
 
+    /// Editing the same address with a stored fingerprint: saving
+    /// without a fresh scan keeps the pinned key (name/auth-only
+    /// edits included), exactly like web serverKeyPicker.pinned().
+    private var pinned: Bool {
+        guard let h = existing, let fp = h.fingerprint, !fp.isEmpty
+        else { return false }
+        return (h.hostname ?? "") == form.hostname.trimmingCharacters(in: .whitespaces)
+            && (h.port ?? 22) == (Int(portText) ?? 22)
+    }
+
+    private var keyNote: String {
+        if !form.fingerprint.isEmpty { return form.fingerprint }
+        if pinned { return existing?.fingerprint ?? "" }
+        return "可先读取并核对指纹。自动选择优先使用 Ed25519。"
+    }
+
+    private var identityOptions: [String] {
+        var names = identityFiles
+        let current = existing?.identityFile ?? ""
+        if !current.isEmpty && !names.contains(current) {
+            names.append(current)
+        }
+        return names
+    }
+
     private func syncPort() { form.port = Int(portText) ?? 22 }
 
-    private func scan() {
+    private func addressChanged() {
+        // Scanned keys belong to the old address; drop them. A pinned
+        // key only survives while the address is unchanged.
+        if scannedAddress != addressKey {
+            keyChoices = []
+            keyChoice = ""
+            form.hostKey = ""
+            form.fingerprint = ""
+            form.confirmFingerprint = ""
+        }
+    }
+
+    private var addressKey: String {
+        "\(form.hostname.trimmingCharacters(in: .whitespaces)):\(Int(portText) ?? 22)"
+    }
+
+    private func loadIdentities() async {
+        if let files = try? await api.remoteIdentities() {
+            identityFiles = files
+        }
+    }
+
+    /// Resolve the identity picker into form.identityFile.
+    /// Returns false (with status set) on an empty custom name.
+    private func syncIdentity() -> Bool {
+        if form.authType != "agent" {
+            form.identityFile = ""
+            return true
+        }
+        if identityChoice == ":custom" {
+            let name = identityCustom.trimmingCharacters(in: .whitespaces)
+            if name.isEmpty {
+                status = "请填写密钥文件名，或改用自动选择"
+                return false
+            }
+            form.identityFile = name
+        } else {
+            form.identityFile = identityChoice
+        }
+        return true
+    }
+
+    private func applyKeyChoice() {
+        if let key = keyChoices.first(where: { $0.fingerprint == keyChoice }) {
+            form.hostKey = key.hostKey ?? ""
+            form.fingerprint = key.fingerprint ?? ""
+            form.confirmFingerprint = key.fingerprint ?? ""
+        } else {
+            form.hostKey = ""
+            form.fingerprint = ""
+            form.confirmFingerprint = ""
+        }
+    }
+
+    /// Scan and populate the picker. Explicit scans always re-read;
+    /// implicit (test/save) scans keep an existing choice and skip
+    /// entirely when a pinned key covers this address.
+    @discardableResult
+    private func scan(explicit: Bool) async -> Bool {
         syncPort()
+        if !explicit && !keyChoice.isEmpty { return true }
+        if !explicit && pinned { return true }
+        if form.hostname.isEmpty {
+            status = "请先填写主机名或 IP"
+            return false
+        }
         busy = true
-        Task {
-            do {
-                let r = try await api.scanHostKey(hostname: form.hostname,
-                                                  port: form.port)
-                form.hostKey = r.hostKey ?? ""
-                form.fingerprint = r.fingerprint ?? ""
-                status = "已扫描（\(r.algorithm ?? "")），请核对指纹后再次输入确认。"
-            } catch { status = error.localizedDescription }
-            busy = false
+        defer { busy = false }
+        do {
+            let r = try await api.scanHostKey(
+                hostname: form.hostname.trimmingCharacters(in: .whitespaces),
+                port: form.port)
+            let previous = keyChoice
+            let priorKey = keyChoices.first(where: { $0.fingerprint == previous })
+            keyChoices = r.keys
+            scannedAddress = addressKey
+            if !previous.isEmpty
+                && !keyChoices.contains(where: { $0.fingerprint == previous }) {
+                if let priorKey { keyChoices.append(priorKey) }
+                keyChoice = previous
+                applyKeyChoice()
+                status = "服务器密钥已变化，仍保留原选择。请核对指纹后再切换。"
+                return false
+            }
+            if keyChoice.isEmpty && !pinned {
+                // Auto-select = server-preferred (ed25519 first).
+                keyChoice = r.fingerprint ?? keyChoices.first?.fingerprint ?? ""
+            }
+            applyKeyChoice()
+            if explicit { status = nil }
+            return true
+        } catch {
+            if !form.verify && (existing?.fingerprint ?? "").isEmpty {
+                // Skip-verify save without a reachable scan: the key
+                // is pinned on first successful connection (TOFU).
+                form.hostKey = ""
+                form.fingerprint = ""
+                form.confirmFingerprint = ""
+                return true
+            }
+            status = error.localizedDescription
+            return false
         }
     }
 
     private func test() {
         syncPort()
-        busy = true
+        guard syncIdentity() else { return }
         Task {
+            guard await scan(explicit: false) else { return }
+            busy = true
             do {
                 let r = try await api.testRemoteHost(form)
-                status = "SSH \(r.sshOk == true ? "通" : "不通") · tmux \(r.tmuxOk == true ? "通" : "不通") · \(r.paneCount ?? 0) 个窗格"
+                status = "联通成功：SSH 正常，发现 \(r.paneCount ?? 0) 个窗格"
                     + ((r.sessions?.isEmpty == false)
-                       ? " · 会话：" + (r.sessions ?? []).joined(separator: ", ") : "")
-            } catch { status = error.localizedDescription }
+                       ? "，session：" + (r.sessions ?? []).joined(separator: ", ")
+                       : "")
+            } catch { status = "联通失败：" + error.localizedDescription }
             busy = false
         }
     }
 
     private func save() {
         syncPort()
-        busy = true
+        guard syncIdentity() else { return }
         Task {
+            guard await scan(explicit: false) else { return }
+            busy = true
             do {
                 if let h = existing {
                     try await api.updateRemoteHost(id: h.id, form)

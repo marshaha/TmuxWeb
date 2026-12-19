@@ -16,6 +16,7 @@ def relay_status(text):
 from pathlib import Path
 
 import remote_hosts
+from tmuxweb import host_history
 import transcript_reader
 
 from remote_hosts import (PROCESS_TABLE_MARK, FIELD_SEPARATOR, REMOTE_LIST_SCRIPT,
@@ -170,6 +171,94 @@ class RemoteTranscriptEncodingTests(unittest.TestCase):
 
 
 class RemoteHostTests(unittest.TestCase):
+    def test_history_survives_reload_merges_runs_and_limits_storage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "hosts.db"
+            history = host_history.HostHistory(path)
+            sample = dict(status="online", listing="fresh", stage="ok", auth="password", route="ssh", at=100)
+            history.record("a", sample)
+            history.record("a", dict(sample, at=121))
+            reason = host_history.reason_for(RuntimeError("alice@foo: Permission denied (secret)"))
+            self.assertNotIn("secret", reason)
+            history.record("a", dict(sample, at=131, reason=reason, stage="ssh", listing="cached"))
+            recent, previous = host_history.HostHistory(path).read("a")
+            self.assertEqual(previous["count"], 2)
+            self.assertEqual(recent["last_success"], 121)
+            for n in range(60):
+                history.record("a", dict(sample, at=200 + n * 600))
+            self.assertEqual(len(history.read("a")), host_history.LIMIT)
+            history.remove("a")
+            self.assertEqual(host_history.HostHistory(path).read("a"), [])
+
+    def test_ssh_timings_split_at_remote_shell_without_second_login(self):
+        def probe(script, timings):
+            return host_history.timed_ssh(["sh", "-c", script], timings, timeout=1,
+                                          env=os.environ.copy(), pass_fds=())
+        times = {}
+        result = probe("echo welcome >&2; echo TMUXWEB_LIST_READY; echo pane", times)
+        self.assertEqual(result.stdout, b"pane\n")
+        self.assertIn("ssh_ms", times)
+        result = probe("echo denied >&2; exit 255", times)
+        self.assertNotIn("ssh_ms", times)
+        self.assertEqual(result.returncode, 255)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            probe("echo TMUXWEB_LIST_READY; exec sleep 3", times)
+        self.assertIn("ssh_ms", times)
+
+    def test_tmux_listing_error_is_not_hidden_by_the_process_table(self):
+        runner = SSHRunner(FAKE_SSH_HOST)
+        runner.list_timings = {}
+        def run(command, **kwargs):
+            return subprocess.run(["sh", "-c", command], env={"TMUX_BIN": "/bin/false"}, capture_output=True)
+        runner.run = run
+        with self.assertRaisesRegex(RuntimeError, "tmux failed"):
+            runner.list_panes()
+
+    def test_multiple_server_keys_keep_preferred_and_distinct_fingerprints(self):
+        output = "# server\nh ssh-rsa AQID\nh ssh-ed25519 BAUG\nh ssh-rsa AQID\nh ssh-rsa BwgJ\n"
+        with patch("remote_hosts.subprocess.run", return_value=mock.Mock(stdout=output)) as run:
+            result = remote_hosts.scan_host_key("h")
+        run.assert_called_once()
+        self.assertEqual(result["host_key"], "h ssh-ed25519 BAUG")
+        self.assertEqual([k["algorithm"] for k in result["keys"]], ["ssh-ed25519", "ssh-rsa", "ssh-rsa"])
+        self.assertEqual(len({k["fingerprint"] for k in result["keys"]}), 3)
+
+    def test_named_identity_and_jump_use_only_the_selected_file(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)):
+            base = Path(directory)
+            keys = base / ".ssh"
+            keys.mkdir()
+            for name in ("id_work", "other", "other.pub", "config", "known_hosts"):
+                (keys / name).touch()
+            (keys / "id_link").symlink_to(keys / "other")
+            self.assertEqual(remote_hosts.local_identity_files(), ["id_work", "other"])
+            store = RemoteHostStore(base / "hosts.db", base / "key")
+            host = store.add_host(name="test", hostname="h", port=22, username="u", auth_type="agent",
+                                  credential="", host_key="", fingerprint="", identity_file="~/.ssh/id_work",
+                                  jump_spec="u@jump:22")
+            host = store.update_host(host["id"], name="renamed")
+            self.assertEqual(host["identity_file"], "id_work")
+            host["jump_chain"] = store.jump_chain(host)
+            runner = SSHRunner(host)
+            proxy, _ = runner.build_jump_proxy(base)
+            identity, _ = runner._prepare_auth(host, base, "")
+            command, _ = runner.command("true", identity_file=identity, multiplex=False)
+            self.assertEqual(command[command.index("-i")+1], str(keys / "id_work"))
+            self.assertIn("IdentitiesOnly=yes", command)
+            self.assertIn(str(keys / "id_work"), proxy)
+            self.assertIn("IdentitiesOnly=yes", proxy)
+            with patch("remote_hosts.ssh_mux_dir", return_value=base):
+                self.assertNotEqual(ssh_mux_path(host), ssh_mux_path(dict(host, identity_file="other")))
+            for name in ("../other", "/tmp/id", "id_%h", "~/.ssh/../key"):
+                with self.assertRaises(ValueError):
+                    store.update_host(host["id"], identity_file=name)
+            for name in ("id_link", "missing"):
+                with self.assertRaises(RuntimeError):
+                    runner._prepare_auth(dict(host, identity_file=name), base, "")
+            self.assertEqual(store.update_host(host["id"], identity_file="")["identity_file"], "")
+            store.update_host(host["id"], identity_file="other")
+            self.assertEqual(store.update_host(host["id"], auth_type="password", credential="pass")["identity_file"], "")
+
     def test_agent_auth_uses_the_local_keys_without_a_credential(self):
         with tempfile.TemporaryDirectory() as directory:
             store = RemoteHostStore(Path(directory) / "hosts.db", Path(directory) / "key")

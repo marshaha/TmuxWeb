@@ -343,7 +343,8 @@ class VersionParseTests(unittest.TestCase):
     """The hello version gate: what counts as old, current, or future."""
 
     def test_parse_agent_version(self):
-        import plugin as agent_plugin
+        # Other transports also contribute a plugin.py to sys.path during discovery.
+        from plugins.agent import plugin as agent_plugin
 
         self.assertEqual(agent_plugin._parse_agent_version("1.2.0"), (1, 2))
         self.assertEqual(agent_plugin._parse_agent_version("1.2"), (1, 2))

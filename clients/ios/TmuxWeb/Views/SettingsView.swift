@@ -70,10 +70,20 @@ struct SettingsView: View {
                 Text("与 Web 控制台共用同一偏好，切换会同步到服务器（/api/prefs）。")
             }
             Section("布局与偏好") {
-                prefPicker("布局", key: "layout", choices: [
-                    ("auto", "自动"), ("classic", "经典"),
-                    ("compact", "紧凑"), ("workbench", "工作台"),
-                ])
+                Picker("布局", selection: Binding(
+                    get: { prefs["layout"] ?? AppLayout.stored.rawValue },
+                    set: { value in
+                        prefs["layout"] = value
+                        AppLayout.stored = AppLayout(rawValue: value) ?? .auto
+                        syncPrefs(["layout": value])
+                    })) {
+                    ForEach(AppLayout.allCases) { layout in
+                        Text(layout.label).tag(layout.rawValue)
+                    }
+                }
+                .disabled(!prefsLoaded)
+                Text("自动跟随主题（绒紫→紧凑、松墨→工作台）。紧凑在窄屏收起主页/搜索入口；工作台在宽屏改侧栏分栏。窄屏专用布局在宽屏自动退回经典，反之亦然。")
+                    .font(.caption2).foregroundStyle(.secondary)
                 prefPicker("侧栏", key: "sidebar", choices: [
                     ("pane", "显示"), ("none", "隐藏"),
                 ])
@@ -264,6 +274,10 @@ struct SettingsView: View {
             if let serverTheme = fetched["theme"],
                AppTheme(rawValue: serverTheme) != nil {
                 themeRaw = serverTheme
+            }
+            if let serverLayout = fetched["layout"],
+               let layout = AppLayout(rawValue: serverLayout) {
+                AppLayout.stored = layout
             }
         }
         if let current = try? await api.version() {
