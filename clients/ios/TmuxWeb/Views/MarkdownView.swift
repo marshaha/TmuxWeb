@@ -79,7 +79,7 @@ let code: String
 var body: some View {
 VStack(alignment:.leading, spacing: 0) {
 HStack {
-Text(language?? "code")
+Text(language ?? "code")
 .font(.caption2.monospaced())
 .foregroundStyle(.secondary)
 Spacer()
