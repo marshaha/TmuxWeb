@@ -20,6 +20,30 @@ enum OfflineCache {
     static let transcriptTTL: TimeInterval = 7 * 24 * 60 * 60
     static let skillsTTL: TimeInterval = 7 * 24 * 60 * 60
     static let modelsTTL: TimeInterval = 7 * 24 * 60 * 60
+    /// Sidebar aux data (projects / recents / favorites / tabs /
+    /// bot catalog): stale paint only, refreshed in background.
+    static let sidebarTTL: TimeInterval = 7 * 24 * 60 * 60
+
+    /// Per-server namespace, set by APIClient init from the
+    /// configured baseURL. Every key is prefixed with it, so
+    /// switching servers never paints another server's sidebar
+    /// (clearAll on logout/switch stays as a second guard).
+    private static var serverScope = ""
+
+    static func setScope(baseURL: URL) {
+        // FNV-1a over the absolute string: stable across launches,
+        // no CryptoKit dependency for a filename namespace.
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in baseURL.absoluteString.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        serverScope = String(hash, radix: 16)
+    }
+
+    private static func scoped(_ key: String) -> String {
+        serverScope.isEmpty ? key : serverScope + ":" + key
+    }
 
     /// Transcript messages kept per pane (tail only).
     static let transcriptMessageLimit = 40
@@ -33,7 +57,10 @@ enum OfflineCache {
 
     /// Store `data` under `key`, replacing any previous entry.
     static func save(_ data: Data, key: String) {
-        guard let url = fileURL(forKey: key) else { return }
+        // Write throttle: identical payload (the common poll
+        // outcome) skips the disk write entirely.
+        if readEnvelope(key: key)?.payload == data { return }
+        guard let url = fileURL(forKey: scoped(key)) else { return }
         let envelope = Envelope(savedAt: Date().timeIntervalSince1970,
                                 payload: data)
         guard let encoded = try? JSONEncoder().encode(envelope) else { return }
@@ -64,7 +91,7 @@ enum OfflineCache {
     }
 
     static func remove(key: String) {
-        guard let url = fileURL(forKey: key) else { return }
+        guard let url = fileURL(forKey: scoped(key)) else { return }
         try? FileManager.default.removeItem(at: url)
     }
 
@@ -154,10 +181,124 @@ enum OfflineCache {
         return try? JSONDecoder().decode(ModelCatalog.self, from: data)
     }
 
+
+    // MARK: - sidebar aux (projects / recents / favorites / tabs)
+
+    static let projectsKey = "paneProjects"
+    static let recentsKey = "recents"
+    static let favoritesKey = "favorites"
+    static let tabsKey = "workspaceTabs"
+    static let botCatalogKey = "botCatalog"
+
+    static func saveProjectsData(_ data: Data) {
+        save(data, key: projectsKey)
+    }
+
+    static func cachedProjects() -> PaneProjects? {
+        guard let data = load(key: projectsKey, maxAge: sidebarTTL) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(PaneProjects.self, from: data)
+    }
+
+    static func saveRecentsData(_ data: Data) {
+        save(data, key: recentsKey)
+    }
+
+    static func cachedRecents() -> [HomeRecent]? {
+        struct Resp: Decodable { var recent: [HomeRecent]? }
+        guard let data = load(key: recentsKey, maxAge: sidebarTTL) else {
+            return nil
+        }
+        return (try? JSONDecoder().decode(Resp.self, from: data))?.recent
+    }
+
+    static func saveFavoritesData(_ data: Data) {
+        save(data, key: favoritesKey)
+    }
+
+    /// Local favorite toggle: persist without a server round-trip.
+    static func saveFavorites(_ ids: Set<String>) {
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: ["favorites": Array(ids).sorted()]) else { return }
+        save(data, key: favoritesKey)
+    }
+
+    static func cachedFavorites() -> Set<String>? {
+        struct Resp: Decodable { var favorites: [String]? }
+        guard let data = load(key: favoritesKey, maxAge: sidebarTTL) else {
+            return nil
+        }
+        return (try? JSONDecoder().decode(Resp.self, from: data))?
+            .favorites.map { Set($0) }
+    }
+
+    static func saveTabsData(_ data: Data) {
+        save(data, key: tabsKey)
+    }
+
+    /// Local tab open/close: persist without a server round-trip.
+    static func saveTabs(_ tabs: [String]) {
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: ["tabs": tabs]) else { return }
+        save(data, key: tabsKey)
+    }
+
+    static func cachedTabs() -> [String]? {
+        struct Resp: Decodable { var tabs: [String]? }
+        guard let data = load(key: tabsKey, maxAge: sidebarTTL) else {
+            return nil
+        }
+        return (try? JSONDecoder().decode(Resp.self, from: data))?.tabs
+    }
+
+    /// Bot catalog is fetched per host; entries merge into one
+    /// combined {hostId: <agents response>} object so first paint
+    /// needs a single read. Hosts absent from the latest sweep
+    /// keep their last entry (stale paint, refreshed on poll).
+    static func saveBotCatalogData(host: String, data: Data) {
+        guard let fresh = (try? JSONSerialization.jsonObject(with: data))
+                as? [String: Any] else { return }
+        var combined: [String: Any] = [:]
+        if let existing = load(key: botCatalogKey, maxAge: sidebarTTL),
+           let parsed = (try? JSONSerialization.jsonObject(with: existing))
+               as? [String: Any] {
+            combined = parsed
+        }
+        combined[host] = fresh
+        guard let merged = try? JSONSerialization.data(
+            withJSONObject: combined) else { return }
+        save(merged, key: botCatalogKey)
+    }
+
+    /// "hostId/botId" -> BotInfo, the shape PaneListView keeps.
+    static func cachedBotCatalog() -> [String: BotInfo] {
+        guard let data = load(key: botCatalogKey, maxAge: sidebarTTL),
+              let combined = (try? JSONSerialization.jsonObject(with: data))
+                  as? [String: Any] else { return [:] }
+        var catalog: [String: BotInfo] = [:]
+        for (host, value) in combined {
+            guard let hostData = try? JSONSerialization.data(
+                    withJSONObject: value),
+                  let agents = try? JSONDecoder().decode(
+                    HostAgents.self, from: hostData) else { continue }
+            for bot in agents.bots {
+                catalog[host + "/" + bot.id] = bot
+            }
+        }
+        return catalog
+    }
+
+    /// Newest sidebar cache stamp, for the 离线缓存 label.
+    static func sidebarSavedAt() -> Date? {
+        [hostsKey, projectsKey, recentsKey, favoritesKey, tabsKey,
+         botCatalogKey].compactMap { savedAt(key: $0) }.max()
+    }
+
     // MARK: - files
 
     private static func readEnvelope(key: String) -> Envelope? {
-        guard let url = fileURL(forKey: key),
+        guard let url = fileURL(forKey: scoped(key)),
               let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(Envelope.self, from: data)
     }

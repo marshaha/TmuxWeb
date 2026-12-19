@@ -118,7 +118,10 @@ extension APIClient {
     }
 
     func hostAgents(host: String) async throws -> HostAgents {
-        try await extSend(try extRequest("/api/hosts/\(segment(host))/agents"))
+        let data = try await extSendData(
+            try extRequest("/api/hosts/\(segment(host))/agents"))
+        OfflineCache.saveBotCatalogData(host: host, data: data)
+        return try JSONDecoder().decode(HostAgents.self, from: data)
     }
 
     /// 24-hex client-generated chat id (bot_home.ID shape).

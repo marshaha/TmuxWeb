@@ -28,9 +28,12 @@ extension APIClient {
 
     func recentList(limit: Int = 20) async throws -> [HomeRecent] {
         struct Resp: Decodable { var recent: [HomeRecent]? }
-        let resp: Resp = try await twSend(try twRequest(
+        let data = try await extSendData(try extRequest(
             "/api/home/recent", query: [URLQueryItem(name: "limit", value: "\(limit)")]))
-        return resp.recent ?? []
+        // Only the full-size list is the sidebar cache; small
+        // limit probes (widget) must not shrink it.
+        if limit >= 20 { OfflineCache.saveRecentsData(data) }
+        return (try JSONDecoder().decode(Resp.self, from: data)).recent ?? []
     }
 
     func deleteRecent(paneId: String) async throws {

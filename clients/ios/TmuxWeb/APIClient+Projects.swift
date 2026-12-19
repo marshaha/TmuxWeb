@@ -35,7 +35,9 @@ struct PaneProjects: Decodable {
 
 extension APIClient {
     func paneProjects() async throws -> PaneProjects {
-        try await twSend(try twRequest("/api/pane-projects"))
+        let data = try await extSendData(try extRequest("/api/pane-projects"))
+        OfflineCache.saveProjectsData(data)
+        return try JSONDecoder().decode(PaneProjects.self, from: data)
     }
 
     func createProject(_ name: String) async throws {

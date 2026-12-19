@@ -316,6 +316,11 @@ struct PaneListView: View {
     /// Cold start: paint the cached hosts list (6h TTL) immediately;
     /// the first poll replaces it and re-saves the raw body.
     @State private var hosts: [Host] = OfflineCache.cachedHosts() ?? []
+    /// True while the tree is painting cached sidebar data that
+    /// no successful refresh has replaced yet (cold start /
+    /// offline). Cleared by the first successful hosts load.
+    @State private var showingCachedData =
+        OfflineCache.sidebarSavedAt() != nil
     @State private var statuses: [String: PaneStatus] = [:]
     @State private var needsCount = 0
     @State private var error: String?
@@ -324,13 +329,13 @@ struct PaneListView: View {
     @State private var gridPane: Pane?
     @State private var groupMode: GroupMode =
         GroupMode(rawValue: UserDefaults.standard.string(forKey: "sidebarGroupMode") ?? "") ?? .host
-    @State private var recents: [HomeRecent] = []
+    @State private var recents: [HomeRecent] = OfflineCache.cachedRecents() ?? []
     @State private var botTopics: [String: String] = [:]
     @State private var botLimits: [String: Int] = [:]
     /// Bot catalog from /api/hosts/{host}/agents (web sidebar-bots):
     /// friendly name + agent per bot id. Pane payloads only carry
     /// bot_chat="<botId>/<chatId>" and a raw bot-xxx session name.
-    @State private var botCatalog: [String: BotInfo] = [:]
+    @State private var botCatalog: [String: BotInfo] = OfflineCache.cachedBotCatalog()
     @State private var botActivity: BotActivityTarget?
     @State private var sessionRename: (host: String, session: String)?
     @State private var sessionRenameText = ""
@@ -344,10 +349,11 @@ struct PaneListView: View {
     @State private var showNewProject = false
     @State private var editingProject: ProjectEditorTarget?
     @State private var previewPane: Pane?
-    @State private var projects = PaneProjects()
-    @State private var favoriteIds: Set<String> = []
+    @State private var projects = OfflineCache.cachedProjects() ?? PaneProjects()
+    @State private var favoriteIds: Set<String> = OfflineCache.cachedFavorites() ?? []
     @State private var expanded: Set<String> = PaneListView.loadExpanded()
-    @State private var tabs: [String] = UserDefaults.standard.stringArray(forKey: "workspaceTabs") ?? []
+    @State private var tabs: [String] = OfflineCache.cachedTabs()
+        ?? UserDefaults.standard.stringArray(forKey: "workspaceTabs") ?? []
     @State private var lastSeenCompletion: [String: Int] =
         (UserDefaults.standard.dictionary(forKey: "lastSeenCompletion") as? [String: Int]) ?? [:]
     @State private var sheetPane: Pane?
@@ -497,8 +503,8 @@ struct PaneListView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .listRowInsets(EdgeInsets(top: 3, leading: leading,
-                                      bottom: 3, trailing: 12))
+            .listRowInsets(EdgeInsets(top: 2, leading: leading,
+                                      bottom: 2, trailing: 12))
         }
     }
 
@@ -545,7 +551,7 @@ struct PaneListView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.vertical, 4)
         .background(isEmbedded ? Color.twSystemBackground
                     : Color.twGroupedBackground)
         .onChange(of: groupMode) { _, mode in
@@ -555,6 +561,19 @@ struct PaneListView: View {
 
     @ViewBuilder
     private var listHeaderRows: some View {
+        if showingCachedData, !hosts.isEmpty {
+            HStack(spacing: 4) {
+                Image(systemName: "clock.arrow.circlepath")
+                Text(OfflineCache.sidebarSavedAt().map {
+                    "离线缓存 · \($0.formatted(date: .omitted, time: .shortened))"
+                } ?? "离线缓存")
+                Spacer()
+            }
+            .font(.caption2).foregroundStyle(.tertiary)
+            .listRowInsets(EdgeInsets(top: 2, leading: 12,
+                                      bottom: 2, trailing: 12))
+            .listRowSeparator(.hidden)
+        }
         if let failure = botChatFailure {
             HStack(spacing: 8) {
                 Text(failure.message).foregroundStyle(.red)
@@ -637,7 +656,10 @@ struct PaneListView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(Color.twSystemBackground)
-        .environment(\.defaultMinListRowHeight, 30)
+        .environment(\.defaultMinListRowHeight, 28)
+        // Web-density tree: collapsed section headers stack
+        // tight instead of plain-list default section gaps.
+        .listSectionSpacing(2)
         .safeAreaInset(edge: .bottom) {
             if !isEmbedded {
             HStack {
@@ -778,8 +800,8 @@ struct PaneListView: View {
             .accessibilityLabel("新建会话")
         }
         .padding(.horizontal, 12)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
+        .padding(.top, 6)
+        .padding(.bottom, 4)
     }
 
     /// Drawer search field bound to the same search state the
@@ -802,7 +824,7 @@ struct PaneListView: View {
             }
         }
         .padding(.horizontal, 10)
-        .frame(height: 36)
+        .frame(height: 32)
         .background(Color.secondary.opacity(0.12),
                     in: RoundedRectangle(cornerRadius: 10))
         .padding(.horizontal, 12)
@@ -1288,7 +1310,7 @@ struct PaneListView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("关闭标签")
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(isActive ? Color.accentColor.opacity(0.16)
                                 : Color.secondary.opacity(0.12),
                                 in: Capsule())
@@ -1325,14 +1347,14 @@ struct PaneListView: View {
                 } label: {
                     Image(systemName: "plus")
                         .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 8).padding(.vertical, 5)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(.quaternary, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("新建会话")
             }
-            .padding(.horizontal)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 2)
         }
         .onAppear {
             // Keep the active tab in view (drawer opens on the
@@ -1364,6 +1386,7 @@ struct PaneListView: View {
         guard !removed.isEmpty else { return }
         tabs.removeAll { removed.contains($0) }
         UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
+        OfflineCache.saveTabs(tabs)
         syncTabs(remove: removed)
     }
 
@@ -1452,7 +1475,7 @@ struct PaneListView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 12))
+        .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
         // Pinned group tint (web .recent-pins green wash);
         // the current-pane accent wins over it. Inset rounded
         // rect, same selection language as pane rows.
@@ -1741,6 +1764,7 @@ struct PaneListView: View {
             }
         }
         .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
         .contextMenu {
             Button {
                 sessionRenameText = group.name
@@ -1801,7 +1825,7 @@ struct PaneListView: View {
             }
         }
         .buttonStyle(.plain)
-        .padding(.leading, 13)
+        .listRowInsets(EdgeInsets(top: 2, leading: 25, bottom: 2, trailing: 12))
         .contextMenu {
             Button {
                 windowRenameText = win.name
@@ -1933,7 +1957,7 @@ struct PaneListView: View {
             .disabled(creatingBotChats.contains(host.id + "/" + group.botId))
             .accessibilityLabel("为 \(group.label) 新建 Chat")
         }
-        .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
+        .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
         if isExpanded(key, default: true) {
             // Web: 8 chats initially, +24 per "再显示" tap.
             let limit = botLimits[key] ?? 8
@@ -2006,7 +2030,7 @@ struct PaneListView: View {
                 NavigationLink(value: pane) { botChatLabel(pane) }
             }
         }
-        .listRowInsets(EdgeInsets(top: 3, leading: 46, bottom: 3, trailing: 12))
+        .listRowInsets(EdgeInsets(top: 2, leading: 46, bottom: 2, trailing: 12))
         .listRowBackground(paneRowBackground(pane))
         .contextMenu { paneMenu(pane) }
         .task { await loadBotTopic(pane) }
@@ -2462,8 +2486,8 @@ struct PaneListView: View {
                 label
             }
         }
-        .listRowInsets(EdgeInsets(top: 3, leading: 12,
-                                  bottom: 3, trailing: 12))
+        .listRowInsets(EdgeInsets(top: 2, leading: 12,
+                                  bottom: 2, trailing: 12))
         .contextMenu {
             if chat.scope == "r" || chat.scope == "w" {
                 if isEmbedded {
@@ -2763,6 +2787,7 @@ struct PaneListView: View {
                     .foregroundStyle(.tertiary)
             }
             .contentShape(Rectangle())
+            .frame(minHeight: 28)
         }
         .buttonStyle(.plain)
     }
@@ -2919,12 +2944,14 @@ struct PaneListView: View {
     private func toggleFavorite(_ pane: Pane) {
         let was = favoriteIds.contains(pane.id)
         if was { favoriteIds.remove(pane.id) } else { favoriteIds.insert(pane.id) }
+        OfflineCache.saveFavorites(favoriteIds)
         Task {
             do {
                 if was { try await client.removeFavorite(pane: pane.id) }
                 else { try await client.addFavorite(pane: pane.id) }
             } catch {
                 if was { favoriteIds.insert(pane.id) } else { favoriteIds.remove(pane.id) }
+                OfflineCache.saveFavorites(favoriteIds)
                 self.error = error.localizedDescription
             }
         }
@@ -2949,12 +2976,14 @@ struct PaneListView: View {
         tabs.append(paneId)
         if tabs.count > 10 { tabs.removeFirst(tabs.count - 10) }
         UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
+        OfflineCache.saveTabs(tabs)
         syncTabs(visit: paneId)
     }
 
     private func removeTab(_ paneId: String) {
         tabs.removeAll { $0 == paneId }
         UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
+        OfflineCache.saveTabs(tabs)
         syncTabs(remove: [paneId])
     }
 
@@ -3176,16 +3205,21 @@ struct PaneListView: View {
         }
         if let r = try? await client.recentList() { recents = r }
         struct FavList: Decodable { var favorites: [String]? }
-        if let favs: FavList = try? await client.twSend(
-            try client.twRequest("/api/home/favorites")) {
+        if let data = try? await client.extSendData(
+            try client.extRequest("/api/home/favorites")),
+           let favs = try? JSONDecoder().decode(FavList.self, from: data) {
+            OfflineCache.saveFavoritesData(data)
             favoriteIds = Set(favs.favorites ?? [])
         }
         struct TabsResponse: Decodable { var tabs: [String]? }
-        if let remote: TabsResponse = try? await client.twSend(
-            try client.twRequest("/api/workspace/tabs")),
+        if let data = try? await client.extSendData(
+            try client.extRequest("/api/workspace/tabs")),
+           let remote = try? JSONDecoder().decode(TabsResponse.self, from: data),
            let remoteTabs = remote.tabs, !remoteTabs.isEmpty {
             tabs = Array(remoteTabs.suffix(10))
             UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
+        OfflineCache.saveTabs(tabs)
+            OfflineCache.saveTabs(tabs)
         }
     }
 
@@ -3202,10 +3236,13 @@ struct PaneListView: View {
         do {
             hosts = try await client.hostsRefreshingCache(refresh: refresh)
             needsCount = (try? await client.needsYouCount()) ?? needsCount
+            showingCachedData = false
             error = nil
         } catch APIError.unauthorized {
             model.signOut()
         } catch {
+            // Refresh failed: whatever is on screen is cache.
+            if !hosts.isEmpty { showingCachedData = true }
             self.error = error.localizedDescription
         }
     }
@@ -3294,7 +3331,7 @@ struct PaneRow: View {
                         .background(.orange, in: Capsule())
                 }
             }
-            .padding(.vertical, 3)
+            .padding(.vertical, 2)
         } else {
             fullBody
         }
@@ -3861,8 +3898,8 @@ struct BotActivityView: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .listRowInsets(EdgeInsets(top: 3, leading: 12,
-                                                          bottom: 3, trailing: 12))
+                                .listRowInsets(EdgeInsets(top: 2, leading: 12,
+                                                          bottom: 2, trailing: 12))
                             }
                             if panes.count > 16 {
                                 HStack {

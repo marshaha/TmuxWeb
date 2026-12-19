@@ -23,6 +23,7 @@ final class APIClient {
 
     init(config: ServerConfig) {
         self.config = config
+        OfflineCache.setScope(baseURL: config.baseURL)
         let cfg = URLSessionConfiguration.default
         cfg.httpCookieStorage = .shared
         cfg.httpShouldSetCookies = true
