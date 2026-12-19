@@ -148,6 +148,16 @@ final class TerminalBridge: NSObject, TerminalViewDelegate {
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
     func scrolled(source: TerminalView, position: Double) {}
     func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+    func clipboardCopy(source: TerminalView, content: Data) {
+        if let text = String(data: content, encoding: .utf8) {
+            UIPasteboard.general.string = text
+        }
+    }
+    func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
+        if let url = URL(string: link) { UIApplication.shared.open(url) }
+    }
+    func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {}
+    func bell(source: TerminalView) {}
 }
 
 struct TerminalRepresentable: UIViewRepresentable {

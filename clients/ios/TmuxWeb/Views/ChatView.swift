@@ -57,7 +57,7 @@ struct ChatView: View {
             } label: {
                 Image(systemName: "stop.circle")
             }
-            .help("中断当前回合")
+            .accessibilityLabel("中断当前回合")
             Button {
                 send()
             } label: {

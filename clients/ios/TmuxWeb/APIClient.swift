@@ -72,7 +72,8 @@ final class APIClient {
         guard let http = response as? HTTPURLResponse else { return }
         if http.statusCode == 401 { throw APIError.unauthorized }
         guard (200..<300).contains(http.statusCode) else {
-            let detail = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["detail"] as? String
+            let object = try? JSONSerialization.jsonObject(with: data)
+            let detail = (object as? [String: Any])?["detail"] as? String
             throw APIError.http(http.statusCode, detail ?? "")
         }
     }
@@ -101,7 +102,8 @@ final class APIClient {
 
     func version() async throws -> String {
         struct V: Decodable { var version: String? }
-        return try await send(try request("/api/version")).version ?? "?"
+        let resp: V = try await send(try request("/api/version"))
+        return resp.version ?? "?"
     }
 
     // MARK: - panes & chat
