@@ -144,6 +144,13 @@ struct PaneListView: View {
     @State private var error: String?
     @State private var search = ""
     @State private var showNewSession = false
+    @State private var gridPane: Pane?
+
+    private var allPanes: [Pane] { hosts.flatMap { $0.panes ?? [] } }
+
+    private func openPaneById(_ paneId: String) {
+        gridPane = allPanes.first(where: { $0.id == paneId }) ?? Pane(id: paneId)
+    }
 
     var body: some View {
         NavigationStack {
@@ -191,6 +198,33 @@ struct PaneListView: View {
                         } label: {
                             Label("待处理", systemImage: "bell")
                         }
+                        NavigationLink {
+                            BotsView(api: client, hosts: hosts, onOpenPane: openPaneById)
+                        } label: {
+                            Label("Bots", systemImage: "person.2")
+                        }
+                        NavigationLink {
+                            GridView(client: client, panes: allPanes) { pane in
+                                gridPane = pane
+                            }
+                        } label: {
+                            Label("网格", systemImage: "square.grid.2x2")
+                        }
+                        NavigationLink {
+                            ProjectsView(api: client, panes: allPanes, onOpenPane: openPaneById)
+                        } label: {
+                            Label("项目", systemImage: "folder.badge.gearshape")
+                        }
+                        NavigationLink {
+                            DSHListView(api: client)
+                        } label: {
+                            Label("结构化聊天", systemImage: "bubble.left.and.bubble.right")
+                        }
+                        NavigationLink {
+                            AdminView(api: client)
+                        } label: {
+                            Label("主机与系统", systemImage: "server.rack")
+                        }
                     } label: {
                         Image(systemName: "ellipsis.circle")
                             .badge(needsCount)
@@ -209,6 +243,16 @@ struct PaneListView: View {
                             Button("取消") { showNewSession = false }
                         }
                     }
+                }
+            }
+            .sheet(item: $gridPane) { pane in
+                NavigationStack {
+                    PaneDetailView(client: client, pane: pane)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("关闭") { gridPane = nil }
+                            }
+                        }
                 }
             }
             .refreshable { await load(refresh: true) }
@@ -323,6 +367,7 @@ struct PaneDetailView: View {
     @State private var showModels = false
     @State private var showShares = false
     @State private var showActions = false
+    @State private var showGit = false
 
     enum Tab { case chat, terminal }
 
@@ -365,6 +410,9 @@ struct PaneDetailView: View {
                     Button { showActions = true } label: {
                         Label("窗格管理", systemImage: "slider.horizontal.3")
                     }
+                    Button { showGit = true } label: {
+                        Label("Git", systemImage: "arrow.triangle.branch")
+                    }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -396,6 +444,13 @@ struct PaneDetailView: View {
                 PaneActionsView(api: client, pane: pane) { showActions = false }
                     .navigationTitle("窗格管理")
                     .toolbar { closeButton { showActions = false } }
+            }
+        }
+        .sheet(isPresented: $showGit) {
+            NavigationStack {
+                GitView(client: client, pane: pane)
+                    .navigationTitle("Git")
+                    .toolbar { closeButton { showGit = false } }
             }
         }
         .task { try? await client.reportRecent(pane: pane.id) }
