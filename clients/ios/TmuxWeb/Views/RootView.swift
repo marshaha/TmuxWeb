@@ -550,76 +550,86 @@ struct PaneListView: View {
         }
     }
 
-    private var paneList: some View {
-        List {
-            if let failure = botChatFailure {
-                HStack(spacing: 8) {
-                    Text(failure.message).foregroundStyle(.red)
-                    Spacer()
-                    Button("重试") {
-                        newBotChat(host: failure.host, group: failure.group)
-                    }
-                    .disabled(creatingBotChats.contains(failure.key))
-                    Button {
-                        // Dismissing keeps the pending chat_id:
-                        // tapping ＋ on the same bot still retries
-                        // with the same id.
-                        botChatFailure = nil
-                    } label: {
-                        Image(systemName: "xmark")
+    @ViewBuilder
+    private var listHeaderRows: some View {
+        if let failure = botChatFailure {
+            HStack(spacing: 8) {
+                Text(failure.message).foregroundStyle(.red)
+                Spacer()
+                Button("重试") {
+                    newBotChat(host: failure.host, group: failure.group)
+                }
+                .disabled(creatingBotChats.contains(failure.key))
+                Button {
+                    // Dismissing keeps the pending chat_id:
+                    // tapping ＋ on the same bot still retries
+                    // with the same id.
+                    botChatFailure = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭提示")
+            }
+        }
+        if let error {
+            Text(error).foregroundStyle(.red)
+        }
+        if let progress = contentProgress,
+           !search.trimmingCharacters(in: .whitespaces).isEmpty {
+            HStack(spacing: 8) {
+                if !progress.finished { ProgressView() }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("\(progress.stage) · 正文 \(progress.done)/\(progress.total)")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if !progress.routeSummary.isEmpty {
+                        Text(progress.routeSummary)
                             .font(.caption2).foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("关闭提示")
                 }
             }
-            if let error {
-                Text(error).foregroundStyle(.red)
-            }
-            if let progress = contentProgress,
-               !search.trimmingCharacters(in: .whitespaces).isEmpty {
-                HStack(spacing: 8) {
-                    if !progress.finished { ProgressView() }
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("\(progress.stage) · 正文 \(progress.done)/\(progress.total)")
-                            .font(.caption).foregroundStyle(.secondary)
-                        if !progress.routeSummary.isEmpty {
-                            Text(progress.routeSummary)
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
+        }
+        if !search.trimmingCharacters(in: .whitespaces).isEmpty {
+            // Web counts imported-share hits in the same total.
+            let importHits = groupMode == .host
+                ? importedChats.filter { chat in
+                    PaneContentSearch.terms(from: search).allSatisfy {
+                        (chat.displayName + " " + (chat.url ?? ""))
+                            .lowercased().contains($0)
                     }
-                }
+                }.count
+                : 0
+            Text("命中 \(filteredPanes.count + importHits) 个")
+                .font(.caption).foregroundStyle(.secondary)
+                .listRowInsets(EdgeInsets(top: 2, leading: 12,
+                                          bottom: 2, trailing: 12))
+            if filteredPanes.isEmpty && contentProgress?.finished != false {
+                Text("没有匹配的会话").foregroundStyle(.secondary)
             }
-            if !search.trimmingCharacters(in: .whitespaces).isEmpty {
-                // Web counts imported-share hits in the same total.
-                let importHits = groupMode == .host
-                    ? importedChats.filter { chat in
-                        PaneContentSearch.terms(from: search).allSatisfy {
-                            (chat.displayName + " " + (chat.url ?? ""))
-                                .lowercased().contains($0)
-                        }
-                    }.count
-                    : 0
-                Text("命中 \(filteredPanes.count + importHits) 个")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .listRowInsets(EdgeInsets(top: 2, leading: 12,
-                                              bottom: 2, trailing: 12))
-                if filteredPanes.isEmpty && contentProgress?.finished != false {
-                    Text("没有匹配的会话").foregroundStyle(.secondary)
-                }
-            }
-            if groupMode == .bot {
-                botSection
+        }
+    }
+
+    @ViewBuilder
+    private var listSections: some View {
+        if groupMode == .bot {
+            botSection
+        } else {
+            if search.isEmpty { recentsSection }
+            favoritesSection
+            if groupMode == .host {
+                hostSections
+                importedSection
             } else {
-                if search.isEmpty { recentsSection }
-                favoritesSection
-                if groupMode == .host {
-                    hostSections
-                    importedSection
-                } else {
-                    projectSections
-                }
+                projectSections
             }
+        }
+    }
+
+    private var paneList: some View {
+        List {
+            listHeaderRows
+            listSections
         }
         .listStyle(.plain)
         .environment(\.defaultMinListRowHeight, 30)
@@ -634,129 +644,138 @@ struct PaneListView: View {
         }
     }
 
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                groupBar
-                if !tabs.isEmpty { tabStrip }
-                paneList
-            }
-            .navigationTitle(isEmbedded ? "切换会话" : "TmuxWeb")
-            .navigationBarTitleDisplayMode(isEmbedded ? .inline : .automatic)
-            .searchable(text: $search, prompt: "编号 / 标题 / 路径")
-            .navigationDestination(for: Pane.self) { pane in
-                PaneDetailView(client: client, pane: pane)
-                    .onAppear { markSeen(pane.id); recordTab(pane.id) }
-            }
-            .navigationDestination(item: $openedDSH) { session in
-                DSHChatView(api: client, session: session)
-            }
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarLeading) {
-                    if isEmbedded {
-                        // Drawer form: no nested drawer / jump
-                        // buttons, just 关闭 (jump stays reachable
-                        // by searching the number).
-                        Button("关闭") {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                onCloseEmbedded?()
-                            }
-                        }
-                    } else {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                showSidebar = true
-                            }
-                        } label: {
-                            Image(systemName: "sidebar.left")
-                        }
-                        .accessibilityLabel("侧边栏")
-                        Button { showJump = true } label: {
-                            Image(systemName: "number")
-                        }
-                        .accessibilityLabel("按编号跳转")
+    @ToolbarContentBuilder
+    private var listToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .topBarLeading) {
+            if isEmbedded {
+                // Drawer form: no nested drawer / jump
+                // buttons, just 关闭 (jump stays reachable
+                // by searching the number).
+                Button("关闭") {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        onCloseEmbedded?()
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            showNewSession = true
-                        } label: {
-                            Label("新建会话", systemImage: "plus")
-                        }
-                        NavigationLink {
-                            SharesView(api: client)
-                        } label: {
-                            Label("分享链接", systemImage: "link")
-                        }
-                        NavigationLink {
-                            NeedsYouView(client: client)
-                        } label: {
-                            Label("待处理", systemImage: "bell")
-                        }
-                        NavigationLink {
-                            BotsView(api: client, hosts: hosts, onOpenPane: openPaneById)
-                        } label: {
-                            Label("Bots", systemImage: "person.2")
-                        }
-                        NavigationLink {
-                            GridView(client: client, panes: allPanes) { pane in
-                                openPane(pane)
-                            }
-                        } label: {
-                            Label("网格", systemImage: "square.grid.2x2")
-                        }
-                        NavigationLink {
-                            ProjectsView(api: client, panes: allPanes, onOpenPane: openPaneById)
-                        } label: {
-                            Label("项目", systemImage: "folder.badge.gearshape")
-                        }
-                        NavigationLink {
-                            DSHListView(api: client)
-                        } label: {
-                            Label("结构化聊天", systemImage: "bubble.left.and.bubble.right")
-                        }
-                        NavigationLink {
-                            AdminView(api: client)
-                        } label: {
-                            Label("主机与系统", systemImage: "server.rack")
-                        }
-                        NavigationLink {
-                            AdminDeepView(api: client)
-                        } label: {
-                            Label("系统深度", systemImage: "wrench.and.screwdriver")
-                        }
-                        NavigationLink {
-                            ImportedChatsView(api: client)
-                        } label: {
-                            Label("导入的分享", systemImage: "square.and.arrow.down")
-                        }
-                        NavigationLink {
-                            GridWorkspaceView(client: client, panes: allPanes) { pane in
-                                // openPane, not gridPane directly:
-                                // embedded (drawer) must swap via
-                                // onSelectEmbedded, not present.
-                                openPane(pane)
-                            }
-                        } label: {
-                            Label("网格工作区", systemImage: "rectangle.split.2x2")
-                        }
-                        NavigationLink {
-                            AgentsView(api: client, paneId: nil)
-                        } label: {
-                            Label("Agent 调用", systemImage: "arrow.triangle.branch")
-                        }
-                        NavigationLink {
-                            ShareGuestView(serverURL: client.config.baseURL)
-                        } label: {
-                            Label("打开分享链接", systemImage: "link.badge.plus")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .badge(needsCount)
+            } else {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        showSidebar = true
                     }
+                } label: {
+                    Image(systemName: "sidebar.left")
                 }
+                .accessibilityLabel("侧边栏")
+                Button { showJump = true } label: {
+                    Image(systemName: "number")
+                }
+                .accessibilityLabel("按编号跳转")
             }
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Menu {
+                Button {
+                    showNewSession = true
+                } label: {
+                    Label("新建会话", systemImage: "plus")
+                }
+                NavigationLink {
+                    SharesView(api: client)
+                } label: {
+                    Label("分享链接", systemImage: "link")
+                }
+                NavigationLink {
+                    NeedsYouView(client: client)
+                } label: {
+                    Label("待处理", systemImage: "bell")
+                }
+                NavigationLink {
+                    BotsView(api: client, hosts: hosts, onOpenPane: openPaneById)
+                } label: {
+                    Label("Bots", systemImage: "person.2")
+                }
+                NavigationLink {
+                    GridView(client: client, panes: allPanes) { pane in
+                        openPane(pane)
+                    }
+                } label: {
+                    Label("网格", systemImage: "square.grid.2x2")
+                }
+                NavigationLink {
+                    ProjectsView(api: client, panes: allPanes, onOpenPane: openPaneById)
+                } label: {
+                    Label("项目", systemImage: "folder.badge.gearshape")
+                }
+                NavigationLink {
+                    DSHListView(api: client)
+                } label: {
+                    Label("结构化聊天", systemImage: "bubble.left.and.bubble.right")
+                }
+                NavigationLink {
+                    AdminView(api: client)
+                } label: {
+                    Label("主机与系统", systemImage: "server.rack")
+                }
+                NavigationLink {
+                    AdminDeepView(api: client)
+                } label: {
+                    Label("系统深度", systemImage: "wrench.and.screwdriver")
+                }
+                NavigationLink {
+                    ImportedChatsView(api: client)
+                } label: {
+                    Label("导入的分享", systemImage: "square.and.arrow.down")
+                }
+                NavigationLink {
+                    GridWorkspaceView(client: client, panes: allPanes) { pane in
+                        // openPane, not gridPane directly:
+                        // embedded (drawer) must swap via
+                        // onSelectEmbedded, not present.
+                        openPane(pane)
+                    }
+                } label: {
+                    Label("网格工作区", systemImage: "rectangle.split.2x2")
+                }
+                NavigationLink {
+                    AgentsView(api: client, paneId: nil)
+                } label: {
+                    Label("Agent 调用", systemImage: "arrow.triangle.branch")
+                }
+                NavigationLink {
+                    ShareGuestView(serverURL: client.config.baseURL)
+                } label: {
+                    Label("打开分享链接", systemImage: "link.badge.plus")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .badge(needsCount)
+            }
+        }
+    }
+
+    private var mainColumn: some View {
+        VStack(spacing: 0) {
+            groupBar
+            if !tabs.isEmpty { tabStrip }
+            paneList
+        }
+        .navigationTitle(isEmbedded ? "切换会话" : "TmuxWeb")
+        .navigationBarTitleDisplayMode(isEmbedded ? .inline : .automatic)
+        .searchable(text: $search, prompt: "编号 / 标题 / 路径")
+        .navigationDestination(for: Pane.self) { pane in
+            PaneDetailView(client: client, pane: pane)
+                .onAppear { markSeen(pane.id); recordTab(pane.id) }
+        }
+        .navigationDestination(item: $openedDSH) { session in
+            DSHChatView(api: client, session: session)
+        }
+        .toolbar { listToolbar }
+    }
+
+    // Modifier chain split into generic wrappers: each chunk
+    // type-checks as its own expression (the full chain on one
+    // expression timed out the solver).
+    private func presentationsA<V: View>(_ view: V) -> some View {
+        view
             .alert("按编号跳转", isPresented: $showJump) {
                 TextField("编号，如 12", text: $jumpText)
                     .keyboardType(.numberPad)
@@ -817,6 +836,10 @@ struct PaneListView: View {
                     }
                 }
             }
+    }
+
+    private func presentationsB<V: View>(_ view: V) -> some View {
+        view
             .alert("添加 dsh 工作区", isPresented: Binding(
                 get: { dshNewWorkspacePath != nil },
                 set: { if !$0 { dshNewWorkspacePath = nil } })) {
@@ -947,6 +970,10 @@ struct PaneListView: View {
             } message: {
                 Text("这个对话有正在进行的任务。归档会先停止它。")
             }
+    }
+
+    private func presentationsC<V: View>(_ view: V) -> some View {
+        view
             .sheet(isPresented: $showImportShare) {
                 ImportChatFormView(api: client) {
                     if let imported = try? await client.importedChats() {
@@ -1031,6 +1058,10 @@ struct PaneListView: View {
             .sheet(item: $sheetKind) { kind in
                 sheetContent(kind)
             }
+    }
+
+    private func presentationsD<V: View>(_ view: V) -> some View {
+        view
             .refreshable { await load(refresh: true) }
             .task { await poll() }
             .task { await pollStatuses() }
@@ -1049,6 +1080,12 @@ struct PaneListView: View {
             .sessionDrawer(isPresented: $showSidebar) {
                 sidebarContent
             }
+    }
+
+    var body: some View {
+        NavigationStack {
+            presentationsD(presentationsC(
+                presentationsB(presentationsA(mainColumn))))
         }
     }
 
