@@ -1,0 +1,174 @@
+import Foundation
+
+enum APIError: LocalizedError {
+    case unauthorized
+    case http(Int, String)
+    case badURL
+
+    var errorDescription: String? {
+        switch self {
+        case .unauthorized: return "凭据失效，请重新配置服务器"
+        case .http(let code, let detail): return "服务器返回 \(code)：\(detail)"
+        case .badURL: return "服务器地址无效"
+        }
+    }
+}
+
+/// REST + WebSocket client for one TmuxWeb server.
+/// See clients/CONTRACT.md. Token auth for REST; a minted session
+/// cookie (POST /api/session) or the login cookie for WebSockets.
+final class APIClient {
+    let config: ServerConfig
+    private let session: URLSession
+
+    init(config: ServerConfig) {
+        self.config = config
+        let cfg = URLSessionConfiguration.default
+        cfg.httpCookieStorage = .shared
+        cfg.httpShouldSetCookies = true
+        // Long-poll transcript holds up to 25s server-side.
+        cfg.timeoutIntervalForRequest = 40
+        session = URLSession(configuration: cfg)
+    }
+
+    // MARK: - plumbing
+
+    private func url(_ path: String, query: [URLQueryItem] = []) throws -> URL {
+        guard var comps = URLComponents(url: config.baseURL, resolvingAgainstBaseURL: false) else {
+            throw APIError.badURL
+        }
+        comps.path = path
+        comps.queryItems = query.isEmpty ? nil : query
+        guard let url = comps.url else { throw APIError.badURL }
+        return url
+    }
+
+    private func request(_ path: String, method: String = "GET",
+                         query: [URLQueryItem] = [], jsonBody: [String: Any]? = nil) throws -> URLRequest {
+        var req = URLRequest(url: try url(path, query: query))
+        req.httpMethod = method
+        if config.usesToken {
+            req.setValue("Bearer \(config.credential)", forHTTPHeaderField: "Authorization")
+        }
+        if let jsonBody {
+            req.httpBody = try JSONSerialization.data(withJSONObject: jsonBody)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return req
+    }
+
+    private func send<T: Decodable>(_ req: URLRequest) async throws -> T {
+        let (data, response) = try await session.data(for: req)
+        try check(response, data: data)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private func sendVoid(_ req: URLRequest) async throws {
+        let (data, response) = try await session.data(for: req)
+        try check(response, data: data)
+    }
+
+    private func check(_ response: URLResponse, data: Data) throws {
+        guard let http = response as? HTTPURLResponse else { return }
+        if http.statusCode == 401 { throw APIError.unauthorized }
+        guard (200..<300).contains(http.statusCode) else {
+            let detail = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["detail"] as? String
+            throw APIError.http(http.statusCode, detail ?? "")
+        }
+    }
+
+    // MARK: - auth
+
+    /// Password path: POST /login (form), cookie lands in shared storage.
+    /// Token path: POST /api/session mints the WS cookie. Either way,
+    /// after this call WebSockets can connect.
+    func establishSession() async throws {
+        if config.usesToken {
+            try await sendVoid(try request("/api/session", method: "POST"))
+        } else {
+            var req = URLRequest(url: try url("/login"))
+            req.httpMethod = "POST"
+            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            let password = config.credential.addingPercentEncoding(
+                withAllowedCharacters: .alphanumerics) ?? config.credential
+            req.httpBody = Data("password=\(password)&next=/".utf8)
+            let (data, response) = try await session.data(for: req)
+            // Success is a 303 to / which URLSession follows to the
+            // console page (200 HTML). Wrong password is 401.
+            try check(response, data: data)
+        }
+    }
+
+    func version() async throws -> String {
+        struct V: Decodable { var version: String? }
+        return try await send(try request("/api/version")).version ?? "?"
+    }
+
+    // MARK: - panes & chat
+
+    func hosts(refresh: Bool = false) async throws -> [Host] {
+        let q = refresh ? [URLQueryItem(name: "refresh", value: "1")] : []
+        let resp: HostsResponse = try await send(try request("/api/hosts", query: q))
+        return resp.hosts
+    }
+
+    func transcript(pane: Pane, signature: String?, since: String?,
+                    wait: Int = 20) async throws -> TranscriptResponse {
+        var q = [URLQueryItem(name: "limit", value: "200"),
+                 URLQueryItem(name: "wait", value: String(wait))]
+        if let signature { q.append(URLQueryItem(name: "sig", value: signature)) }
+        if let since { q.append(URLQueryItem(name: "since", value: since)) }
+        return try await send(try request("/api/panes/\(pane.encodedId)/transcript", query: q))
+    }
+
+    func sendInput(pane: Pane, text: String) async throws -> InputResponse {
+        try await send(try request("/api/panes/\(pane.encodedId)/input", method: "POST",
+                                   jsonBody: ["text": text, "submit": true]))
+    }
+
+    func interrupt(pane: Pane) async throws {
+        try await sendVoid(try request("/api/panes/\(pane.encodedId)/interrupt", method: "POST"))
+    }
+
+    func sendKey(pane: Pane, key: String) async throws {
+        try await sendVoid(try request("/api/panes/\(pane.encodedId)/key", method: "POST",
+                                       jsonBody: ["key": key]))
+    }
+
+    func prompt(pane: Pane) async throws -> PromptResponse {
+        try await send(try request("/api/panes/\(pane.encodedId)/prompt",
+                                   query: [URLQueryItem(name: "inspect", value: "1")]))
+    }
+
+    func choose(pane: Pane, index: Int?, key: String?, revision: String) async throws {
+        var body: [String: Any] = ["revision": revision]
+        if let index { body["index"] = index }
+        if let key { body["key"] = key }
+        try await sendVoid(try request("/api/panes/\(pane.encodedId)/prompt/choose",
+                                       method: "POST", jsonBody: body))
+    }
+
+    // MARK: - needs-you
+
+    func needsYou() async throws -> [NeedsYouItem] {
+        let resp: NeedsYouResponse = try await send(try request("/api/needs-you/inbox"))
+        return resp.items
+    }
+
+    func needsYouCount() async throws -> Int {
+        let resp: NeedsYouCount = try await send(try request("/api/needs-you/inbox/count"))
+        return resp.count
+    }
+
+    // MARK: - terminal
+
+    func terminalSocket(pane: Pane, cols: Int, rows: Int) throws -> URLSessionWebSocketTask {
+        var comps = URLComponents(url: config.baseURL, resolvingAgainstBaseURL: false)
+        comps?.scheme = (config.baseURL.scheme == "https") ? "wss" : "ws"
+        comps?.path = "/ws/terminal/\(pane.encodedId)"
+        comps?.queryItems = [URLQueryItem(name: "cols", value: String(cols)),
+                            URLQueryItem(name: "rows", value: String(rows))]
+        guard let url = comps?.url else { throw APIError.badURL }
+        return session.webSocketTask(with: url)
+    }
+}
