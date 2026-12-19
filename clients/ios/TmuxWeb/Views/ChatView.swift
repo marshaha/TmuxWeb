@@ -208,20 +208,26 @@ struct ChatView: View {
                 composer
             }
         }
+        // Keep the trailing bar to two items: this view's toolbar
+        // merges with PaneDetailView's … menu, and three loose icons
+        // plus that menu overlapped the title/back button on iOS 26.
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button { showSearch.toggle() } label: {
                     Image(systemName: "magnifyingglass")
                 }
                 .accessibilityLabel("在对话中搜索")
-                Button { showOutline = true } label: {
-                    Image(systemName: "list.bullet.indent")
+                Menu {
+                    Button { showOutline = true } label: {
+                        Label("用户轮次大纲", systemImage: "list.bullet.indent")
+                    }
+                    Button { showAnswer = true } label: {
+                        Label("检查待作答提问", systemImage: "questionmark.bubble")
+                    }
+                } label: {
+                    Image(systemName: "list.bullet")
                 }
-                .accessibilityLabel("用户轮次大纲")
-                Button { showAnswer = true } label: {
-                    Image(systemName: "questionmark.bubble")
-                }
-                .accessibilityLabel("检查待作答提问")
+                .accessibilityLabel("对话工具")
             }
         }
         .sheet(isPresented: $showAnswer) {

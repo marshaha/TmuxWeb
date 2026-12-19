@@ -111,34 +111,36 @@ struct FilesView: View {
                 } else {
                     Button("选择") { selecting = true }
                 }
-                Button {
-                    showHidden.toggle()
-                    Task { await load(path: listing?.path) }
-                } label: {
-                    Image(systemName: showHidden ? "eye" : "eye.slash")
-                }
-                .accessibilityLabel(showHidden ? "隐藏隐藏文件" : "显示隐藏文件")
-                Button {
-                    importing = true
-                } label: {
-                    Image(systemName: "square.and.arrow.up")
-                }
-                .accessibilityLabel("上传文件到当前目录")
-                .disabled(listing == nil || busy)
-                Button {
-                    Task { await load(path: listing?.path) }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .accessibilityLabel("刷新")
+                // One menu instead of four loose icons: with the
+                // leading 关闭 and the title they crowded the
+                // iOS 26 glass bar the same way Chat's toolbar did.
                 Menu {
+                    Button {
+                        showHidden.toggle()
+                        Task { await load(path: listing?.path) }
+                    } label: {
+                        Label(showHidden ? "隐藏隐藏文件" : "显示隐藏文件",
+                              systemImage: showHidden ? "eye.slash" : "eye")
+                    }
+                    Button {
+                        importing = true
+                    } label: {
+                        Label("上传文件到当前目录", systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(listing == nil || busy)
+                    Button {
+                        Task { await load(path: listing?.path) }
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                    }
+                    Divider()
                     Toggle("直连传输", isOn: $transferEnabled)
                     Text("下载/打包/上传优先走局域网或 Tailscale 直连源站，失败自动回落。")
                         .font(.caption)
                 } label: {
-                    Image(systemName: "bolt.horizontal.circle")
+                    Image(systemName: "ellipsis.circle")
                 }
-                .accessibilityLabel("传输设置")
+                .accessibilityLabel("文件工具")
             }
         }
         .overlay(alignment: .bottom) {

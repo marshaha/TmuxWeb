@@ -1809,16 +1809,25 @@ struct PaneDetailView: View {
         }
         .navigationTitle(pane.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                Picker("", selection: $tab) {
-                    Text("Chat").tag(Tab.chat)
-                    Text("终端").tag(Tab.terminal)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 160)
-                .disabled(!pane.hasChat && tab == .terminal)
+        // The Chat/终端 switch gets its own row below the nav bar.
+        // As a .principal toolbar item it shared the bar with the
+        // back button and the trailing icons, and on iOS 26's glass
+        // bar they overlapped each other.
+        .safeAreaInset(edge: .top, spacing: 0) {
+            Picker("", selection: $tab) {
+                Text("Chat").tag(Tab.chat)
+                Text("终端").tag(Tab.terminal)
             }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 280)
+            .disabled(!pane.hasChat && tab == .terminal)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .background(.bar)
+            .overlay(alignment: .bottom) { Divider() }
+        }
+        .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button { showFiles = true } label: {
