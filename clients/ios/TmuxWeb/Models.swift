@@ -105,6 +105,7 @@ struct Pane: Decodable, Identifiable, Hashable {
     var path: String?
     var provider: String?
     var botChat: String?
+    var active: Bool?
     var capabilities: Capabilities?
 
     struct Capabilities: Decodable, Hashable {
@@ -132,7 +133,7 @@ struct Pane: Decodable, Identifiable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, number, session, window, index, title, command, path, provider, capabilities
+        case id, number, session, window, index, title, command, path, provider, capabilities, active
         case hostId = "host_id"
         case hostName = "host_name"
         case windowName = "window_name"
@@ -158,6 +159,7 @@ struct Pane: Decodable, Identifiable, Hashable {
         path = c.flexibleString(forKey: .path)
         provider = c.flexibleString(forKey: .provider)
         botChat = c.flexibleString(forKey: .botChat)
+        active = c.flexibleBool(forKey: .active)
         capabilities = try? c.decode(Capabilities.self, forKey: .capabilities)
     }
 
