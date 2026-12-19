@@ -2704,6 +2704,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(value.startsWith('//'))return value;
     let path=value;
     if(/^file:\/\//i.test(path))path=path.slice(7).replace(/^localhost/i,'');
+    // Codex 的沙箱链接 sandbox:/mnt/data/x.html 就是主机上的绝对路径（之前当相对路径拼到 cwd 上，预览/下载全 500）
+    if(/^sandbox:/i.test(path))path=path.replace(/^sandbox:\/*/i,'/');
     // marked percent-encodes hrefs, so undo that before touching the filesystem
     try{if(/%[0-9A-Fa-f]{2}/.test(path))path=decodeURIComponent(path);}catch(_error){}
     // editors link to "file.md:3685": keep the file, drop the line/column suffix

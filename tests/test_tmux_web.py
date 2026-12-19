@@ -5554,6 +5554,9 @@ class TmuxWebTests(unittest.TestCase):
         self.assertIn("/files/raw?path=", page)
         self.assertIn("function rewriteLocalLinks(", page)
         self.assertIn("rewriteLocalLinks(holder)", page)
+        # Codex 的 sandbox:/mnt/data/x.html 是主机绝对路径，不能当相对路径拼到 cwd 上
+        self.assertIn("sandbox:", page)
+        self.assertIn("path.replace(/^sandbox:", page)
 
     def test_uploads_a_file_into_the_current_directory(self):
         self.login()
