@@ -62,7 +62,7 @@ final class AppModel {
         if let config = ServerConfig.load() {
             client = APIClient(config: config)
         }
-        PushManager.shared.attach(client: client)
+        Task { @MainActor in PushManager.shared.attach(client: client) }
     }
 
     func configure(_ config: ServerConfig) async throws {
@@ -76,7 +76,7 @@ final class AppModel {
         }
         config.save()
         client = candidate
-        PushManager.shared.attach(client: candidate)
+        await PushManager.shared.attach(client: candidate)
     }
 
     func signOut() {
@@ -85,6 +85,6 @@ final class AppModel {
         TransferOriginCache.shared.forget()
         client = nil
         serverVersion = nil
-        PushManager.shared.attach(client: nil)
+        Task { @MainActor in PushManager.shared.attach(client: nil) }
     }
 }
