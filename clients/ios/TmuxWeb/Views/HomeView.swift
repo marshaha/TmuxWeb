@@ -1,0 +1,338 @@
+import SwiftUI
+
+/// Home tab: stats, favorites, recent panes, note cards.
+/// Opening a pane is the integrator's job via `onOpenPane`
+/// (pane id string, host-scoped like `%12` / `host~%12`).
+struct HomeView: View {
+    let api: APIClient
+    var onOpenPane: (String) -> Void
+
+    @State private var home: HomeResponse?
+    @State private var error: String?
+    @State private var showingNewCard = false
+
+    var body: some View {
+        List {
+            if let error {
+                Text(error).foregroundStyle(.red)
+            }
+            if let stats = home?.stats {
+                Section {
+                    HStack(spacing: 16) {
+                        statItem("pane", stats.panes)
+                        statItem("忙碌", stats.busy)
+                        statItem("空闲", stats.idle)
+                        statItem("收藏", stats.favorites)
+                        statItem("卡片", stats.cards)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            favoritesSection
+            recentSection
+            cardsSection
+        }
+        .navigationTitle("主页")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showingNewCard = true
+                } label: {
+                    Label("新建卡片", systemImage: "plus")
+                }
+            }
+        }
+        .sheet(isPresented: $showingNewCard) {
+            NewCardView(api: api) { await load() }
+        }
+        .refreshable { await load() }
+        .task { await load() }
+    }
+
+    private func statItem(_ label: String, _ value: Int?) -> some View {
+        VStack(spacing: 2) {
+            Text(value.map(String.init) ?? "–")
+                .font(.headline.monospacedDigit())
+            Text(label).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var favoritesSection: some View {
+        let favorites = home?.favorites ?? []
+        Section("收藏") {
+            if favorites.isEmpty {
+                Text("暂无收藏").foregroundStyle(.secondary)
+            }
+            ForEach(favorites) { fav in
+                Button {
+                    open(fav.pane)
+                } label: {
+                    FavoriteRow(favorite: fav)
+                }
+                .buttonStyle(.plain)
+                .swipeActions(edge: .trailing) {
+                    Button(role: .destructive) {
+                        Task { await removeFavorite(fav) }
+                    } label: {
+                        Label("取消收藏", systemImage: "star.slash")
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var recentSection: some View {
+        let recent = home?.recent ?? []
+        Section("最近") {
+            if recent.isEmpty {
+                Text("暂无最近访问").foregroundStyle(.secondary)
+            }
+            ForEach(recent) { item in
+                Button {
+                    open(item.pane)
+                } label: {
+                    HStack(spacing: 6) {
+                        if item.pinned == true {
+                            Image(systemName: "pin.fill")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                        if let n = item.number {
+                            Text("#\(n)").font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(item.displayTitle).lineLimit(1)
+                        Spacer()
+                        if item.favorite == true {
+                            Image(systemName: "star.fill")
+                                .font(.caption).foregroundStyle(.yellow)
+                        }
+                        if let visited = item.visitedAt {
+                            Text(Self.relativeTime(visited))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .swipeActions(edge: .leading) {
+                    Button {
+                        Task { await togglePin(item) }
+                    } label: {
+                        Label(item.pinned == true ? "取消置顶" : "置顶",
+                              systemImage: item.pinned == true ? "pin.slash" : "pin")
+                    }
+                    .tint(.orange)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var cardsSection: some View {
+        let cards = home?.cards ?? []
+        Section("卡片") {
+            if cards.isEmpty {
+                Text("暂无卡片").foregroundStyle(.secondary)
+            }
+            ForEach(cards) { card in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(card.title ?? "无标题").font(.headline).lineLimit(1)
+                        if let kind = card.kind, !kind.isEmpty {
+                            Text(kind)
+                                .font(.caption2)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(.quaternary, in: Capsule())
+                        }
+                        Spacer()
+                        if let paneId = card.paneId, !paneId.isEmpty {
+                            Button("打开") { open(paneId) }
+                                .font(.caption)
+                        }
+                    }
+                    if let body = card.body, !body.isEmpty {
+                        Text(body).font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(4)
+                    }
+                }
+                .swipeActions(edge: .trailing) {
+                    Button(role: .destructive) {
+                        Task { await deleteCard(card) }
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - actions
+
+    private func open(_ paneId: String) {
+        // Report the visit so 最近 stays fresh; don't block opening.
+        Task { try? await api.reportRecent(pane: paneId) }
+        onOpenPane(paneId)
+    }
+
+    private func load() async {
+        do {
+            home = try await api.home()
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func removeFavorite(_ fav: HomeFavorite) async {
+        do {
+            try await api.removeFavorite(pane: fav.pane)
+            await load()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func togglePin(_ item: HomeRecent) async {
+        do {
+            try await api.pinRecent(pane: item.pane,
+                                    label: item.label ?? item.title ?? "",
+                                    pinned: !(item.pinned ?? false))
+            await load()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func deleteCard(_ card: HomeCard) async {
+        do {
+            try await api.deleteCard(id: card.id)
+            await load()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    static func relativeTime(_ epoch: Double) -> String {
+        let date = Date(timeIntervalSince1970: epoch)
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.unitsStyle = .abbreviated
+        return formatter.localizedString(for: date, relativeTo: Date())
+    }
+}
+
+private struct FavoriteRow: View {
+    let favorite: HomeFavorite
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 8, height: 8)
+                Text(favorite.displayTitle).lineLimit(1)
+                if let provider = favorite.provider {
+                    Text(provider)
+                        .font(.caption2)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(.quaternary, in: Capsule())
+                }
+                if favorite.waiting == true {
+                    Text("等待输入")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+                Spacer()
+                if let host = favorite.host, !host.isEmpty {
+                    Text(host).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if let preview = favorite.preview?.text, !preview.isEmpty {
+                Text(preview)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(2)
+            } else if let path = favorite.path {
+                Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+    }
+
+    private var statusColor: Color {
+        if favorite.waiting == true { return .orange }
+        switch favorite.status {
+        case "busy", "running", "working": return .green
+        case "idle": return .gray
+        case "offline", "dead", "missing": return .red
+        default: return .gray
+        }
+    }
+}
+
+private struct NewCardView: View {
+    let api: APIClient
+    var onCreated: () async -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var title = ""
+    @State private var bodyText = ""
+    @State private var pane = ""
+    @State private var kind = "note"
+    @State private var error: String?
+    @State private var busy = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("卡片") {
+                    TextField("标题", text: $title)
+                    TextField("内容", text: $bodyText, axis: .vertical)
+                        .lineLimit(3...8)
+                    TextField("关联 pane（可选，如 %12）", text: $pane)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Picker("类型", selection: $kind) {
+                        Text("笔记").tag("note")
+                        Text("任务").tag("task")
+                        Text("链接").tag("link")
+                    }
+                }
+                if let error {
+                    Section { Text(error).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("新建卡片")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(busy ? "创建中…" : "创建") { create() }
+                        .disabled(busy || title.trimmingCharacters(
+                            in: .whitespaces).isEmpty)
+                }
+            }
+        }
+    }
+
+    private func create() {
+        busy = true
+        error = nil
+        Task {
+            do {
+                let trimmedPane = pane.trimmingCharacters(in: .whitespaces)
+                try await api.createCard(
+                    title: title, body: bodyText,
+                    pane: trimmedPane.isEmpty ? nil : trimmedPane,
+                    kind: kind)
+                await onCreated()
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
+            busy = false
+        }
+    }
+}

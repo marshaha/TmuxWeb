@@ -21,6 +21,21 @@ extension KeyedDecodingContainer {
         if let s = try? decode(String.self, forKey: key) { return Int(s) }
         return nil
     }
+
+    func flexibleBool(forKey key: Key) -> Bool? {
+        if let b = try? decode(Bool.self, forKey: key) { return b }
+        if let n = try? decode(Int.self, forKey: key) { return n != 0 }
+        if let s = try? decode(String.self, forKey: key) {
+            return ["true", "1", "yes"].contains(s.lowercased())
+        }
+        return nil
+    }
+
+    func flexibleDouble(forKey key: Key) -> Double? {
+        if let d = try? decode(Double.self, forKey: key) { return d }
+        if let s = try? decode(String.self, forKey: key) { return Double(s) }
+        return nil
+    }
 }
 
 struct Host: Decodable, Identifiable, Hashable {
@@ -59,12 +74,23 @@ struct Pane: Decodable, Identifiable, Hashable {
         var transcript: Bool?
         var terminal: Bool?
         var relay: Bool?
-        var nativeForm: Bool?
+        /// "owner" | "terminal" | "view" — only the owner may answer
+        /// a native form in-app; the others must use the terminal.
+        var nativeForm: String?
         var share: Bool?
 
         enum CodingKeys: String, CodingKey {
             case transcript, terminal, relay, share
             case nativeForm = "native_form"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            transcript = c.flexibleBool(forKey: .transcript)
+            terminal = c.flexibleBool(forKey: .terminal)
+            relay = c.flexibleBool(forKey: .relay)
+            nativeForm = c.flexibleString(forKey: .nativeForm)
+            share = c.flexibleBool(forKey: .share)
         }
     }
 
@@ -116,8 +142,19 @@ struct ChatMessage: Decodable, Identifiable, Hashable {
     var role: String?
     var text: String?
     var timestamp: String?
+    var kind: String?
+    var turnFinal: Bool?
+    var failed: Bool?
 
-    enum CodingKeys: String, CodingKey { case id, role, text, timestamp }
+    enum CodingKeys: String, CodingKey {
+        case id, role, text, timestamp, kind, failed
+        case turnFinal = "turn_final"
+    }
+
+    /// status / interaction rows are system notices, not speech.
+    var isSystemNotice: Bool {
+        role == "status" || role == "interaction"
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -133,6 +170,9 @@ struct ChatMessage: Decodable, Identifiable, Hashable {
         role = c.flexibleString(forKey: .role)
         text = c.flexibleString(forKey: .text)
         timestamp = c.flexibleString(forKey: .timestamp)
+        kind = c.flexibleString(forKey: .kind)
+        turnFinal = c.flexibleBool(forKey: .turnFinal)
+        failed = c.flexibleBool(forKey: .failed)
     }
 }
 
@@ -184,9 +224,239 @@ struct NeedsYouCount: Decodable {
     var unread: Int?
 }
 
+// MARK: - pane status sweep
+
+struct PaneStatus: Decodable {
+    var id: String
+    var provider: String?
+    /// "busy" | "idle" | "unknown"
+    var status: String?
+    var statusSource: String?
+    var needsInput: Bool?
+    var prompt: Prompt?
+    var title: String?
+    var completionId: Int?
+    var finishedAt: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case id, provider, status, prompt, title
+        case statusSource = "status_source"
+        case needsInput = "needs_input"
+        case completionId = "completion_id"
+        case finishedAt = "finished_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.flexibleString(forKey: .id) ?? ""
+        provider = c.flexibleString(forKey: .provider)
+        status = c.flexibleString(forKey: .status)
+        statusSource = c.flexibleString(forKey: .statusSource)
+        needsInput = c.flexibleBool(forKey: .needsInput)
+        prompt = try? c.decode(Prompt.self, forKey: .prompt)
+        title = c.flexibleString(forKey: .title)
+        completionId = c.flexibleInt(forKey: .completionId)
+        finishedAt = c.flexibleDouble(forKey: .finishedAt)
+    }
+
+    var isBusy: Bool { status == "busy" }
+    var wantsAnswer: Bool { needsInput == true || prompt != nil }
+}
+
+struct PaneStatusResponse: Decodable {
+    var observedAt: Double?
+    var panes: [PaneStatus]?
+
+    enum CodingKeys: String, CodingKey {
+        case panes
+        case observedAt = "observed_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        observedAt = c.flexibleDouble(forKey: .observedAt)
+        panes = try? c.decode([PaneStatus].self, forKey: .panes)
+    }
+}
+
+// MARK: - prompt menu (screen-scraped)
+
+struct PromptOption: Decodable {
+    var label: String?
+    var index: Int?
+    var selected: Bool?
+    var description: String?
+    var checked: Bool?
+    var recommended: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case label, index, selected, description, checked, recommended
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        label = c.flexibleString(forKey: .label)
+        index = c.flexibleInt(forKey: .index)
+        selected = c.flexibleBool(forKey: .selected)
+        description = c.flexibleString(forKey: .description)
+        checked = c.flexibleBool(forKey: .checked)
+        recommended = c.flexibleBool(forKey: .recommended)
+    }
+}
+
+struct Prompt: Decodable {
+    var kind: String?
+    var title: String?
+    var hint: String?
+    var options: [PromptOption]?
+    var selected: Int?
+    var revision: String?
+    var source: String?
+    var readOnly: Bool?
+    var verified: Bool?
+    var descriptions: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case kind, title, hint, options, selected, revision, source, verified, descriptions
+        case readOnly = "read_only"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = c.flexibleString(forKey: .kind)
+        title = c.flexibleString(forKey: .title)
+        hint = c.flexibleString(forKey: .hint)
+        options = try? c.decode([PromptOption].self, forKey: .options)
+        selected = c.flexibleInt(forKey: .selected)
+        revision = c.flexibleString(forKey: .revision)
+        source = c.flexibleString(forKey: .source)
+        readOnly = c.flexibleBool(forKey: .readOnly)
+        verified = c.flexibleBool(forKey: .verified)
+        descriptions = try? c.decode([String].self, forKey: .descriptions)
+    }
+
+    /// Only verified menus from known structured sources may be
+    /// answered by tapping; everything else is terminal-only, the
+    /// screen scrape is not trusted enough to send keys blind.
+    var isAnswerable: Bool {
+        verified == true && readOnly == false
+            && (source == "hermes_clarify" || source == "codex_command_approval")
+    }
+}
+
 struct PromptResponse: Decodable {
     var pane: String?
-    // The menu payload shape varies by provider; the raw JSON is kept
-    // for the answer UI, `screen` is the fallback rendering.
+    var prompt: Prompt?
+    /// Screen tail, the fallback rendering when no menu is parsed.
     var screen: [String]?
+}
+
+// MARK: - native form (structured questions)
+
+struct NativeFormQuestion: Decodable, Identifiable {
+    var id: String
+    var title: String?
+    var description: String?
+    var choices: [String]
+    var multi: Bool
+    var other: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, description, choices, multi, other
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.flexibleString(forKey: .id) ?? UUID().uuidString
+        title = c.flexibleString(forKey: .title)
+        description = c.flexibleString(forKey: .description)
+        choices = (try? c.decode([String].self, forKey: .choices)) ?? []
+        multi = c.flexibleBool(forKey: .multi) ?? false
+        other = c.flexibleBool(forKey: .other) ?? false
+    }
+}
+
+struct NativeForm: Decodable {
+    var provider: String?
+    var kind: String?
+    var revision: String?
+    var questions: [NativeFormQuestion]
+    var approvalType: String?
+    var requestId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case provider, kind, revision, questions
+        case approvalType = "approval_type"
+        case requestId = "request_id"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = c.flexibleString(forKey: .provider)
+        kind = c.flexibleString(forKey: .kind)
+        revision = c.flexibleString(forKey: .revision)
+        questions = (try? c.decode([NativeFormQuestion].self, forKey: .questions)) ?? []
+        approvalType = c.flexibleString(forKey: .approvalType)
+        requestId = c.flexibleString(forKey: .requestId)
+    }
+}
+
+struct NativeFormResponse: Decodable {
+    /// "open" while a form waits; "closed" / "unavailable" otherwise.
+    var status: String?
+    var form: NativeForm?
+    var forms: [NativeForm]?
+
+    var allForms: [NativeForm] {
+        if let forms, !forms.isEmpty { return forms }
+        if let form { return [form] }
+        return []
+    }
+}
+
+struct StatusResponse: Decodable {
+    var status: String?
+}
+
+// MARK: - message queue
+
+struct QueueItem: Decodable, Identifiable {
+    var id: String
+    var pane: String?
+    var text: String?
+    var submit: Bool?
+    /// "queue" (wait for turn end) | "steer" (interrupt + send now)
+    var mode: String?
+    var state: String?
+    var attempts: Int?
+    var created: Double?
+    var updated: Double?
+    var error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, pane, text, submit, mode, state, attempts, created, updated, error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.flexibleString(forKey: .id) ?? UUID().uuidString
+        pane = c.flexibleString(forKey: .pane)
+        text = c.flexibleString(forKey: .text)
+        submit = c.flexibleBool(forKey: .submit)
+        mode = c.flexibleString(forKey: .mode)
+        state = c.flexibleString(forKey: .state)
+        attempts = c.flexibleInt(forKey: .attempts)
+        created = c.flexibleDouble(forKey: .created)
+        updated = c.flexibleDouble(forKey: .updated)
+        error = c.flexibleString(forKey: .error)
+    }
+
+    var encodedId: String {
+        id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id
+    }
+}
+
+struct QueueResponse: Decodable {
+    var pane: String?
+    var items: [QueueItem]?
 }

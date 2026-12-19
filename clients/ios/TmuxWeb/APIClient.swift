@@ -151,9 +151,16 @@ final class APIClient {
                                        jsonBody: ["key": key]))
     }
 
+    /// Cheap status sweep for the whole sidebar (busy / needs-input /
+    /// pending prompt per pane); the server answers from its cache.
+    func paneStatuses() async throws -> [PaneStatus] {
+        let resp: PaneStatusResponse = try await send(try request("/api/panes/status"))
+        return resp.panes ?? []
+    }
+
     func prompt(pane: Pane) async throws -> PromptResponse {
         try await send(try request("/api/panes/\(pane.encodedId)/prompt",
-                                   query: [URLQueryItem(name: "inspect", value: "1")]))
+                                   query: [URLQueryItem(name: "inspect", value: "true")]))
     }
 
     func choose(pane: Pane, index: Int?, key: String?, revision: String) async throws {
@@ -162,6 +169,51 @@ final class APIClient {
         if let key { body["key"] = key }
         try await sendVoid(try request("/api/panes/\(pane.encodedId)/prompt/choose",
                                        method: "POST", jsonBody: body))
+    }
+
+    // MARK: - native form
+
+    func nativeForm(pane: Pane) async throws -> NativeFormResponse {
+        try await send(try request("/api/panes/\(pane.encodedId)/native-form"))
+    }
+
+    /// answers: question id -> (chosen choice indices, free-text "other")
+    func submitNativeForm(pane: Pane, revision: String,
+                          answers: [String: (indices: [Int], other: String?)]) async throws -> String? {
+        var encoded: [String: Any] = [:]
+        for (qid, answer) in answers {
+            var entry: [String: Any] = ["indices": answer.indices]
+            if let other = answer.other, !other.isEmpty { entry["other"] = other }
+            encoded[qid] = entry
+        }
+        let resp: StatusResponse = try await send(try request(
+            "/api/panes/\(pane.encodedId)/native-form", method: "POST",
+            jsonBody: ["revision": revision, "answers": encoded]))
+        return resp.status
+    }
+
+    // MARK: - queue
+
+    func queue(pane: Pane) async throws -> [QueueItem] {
+        let resp: QueueResponse = try await send(try request("/api/panes/\(pane.encodedId)/queue"))
+        return resp.items ?? []
+    }
+
+    func enqueue(pane: Pane, text: String) async throws {
+        try await sendVoid(try request("/api/panes/\(pane.encodedId)/queue", method: "POST",
+                                       jsonBody: ["text": text, "submit": true, "mode": "queue"]))
+    }
+
+    func deleteQueueItem(pane: Pane, item: QueueItem) async throws {
+        try await sendVoid(try request(
+            "/api/panes/\(pane.encodedId)/queue/\(item.encodedId)", method: "DELETE"))
+    }
+
+    /// Flip a queued message to "interrupt and send now".
+    func steerQueueItem(pane: Pane, item: QueueItem) async throws {
+        try await sendVoid(try request(
+            "/api/panes/\(pane.encodedId)/queue/\(item.encodedId)/mode", method: "POST",
+            jsonBody: ["text": "", "mode": "steer"]))
     }
 
     // MARK: - needs-you

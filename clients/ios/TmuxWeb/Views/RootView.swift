@@ -5,9 +5,71 @@ struct RootView: View {
 
     var body: some View {
         if let client = model.client {
-            PaneListView(client: client)
+            MainTabView(client: client)
         } else {
             ServerSetupView()
+        }
+    }
+}
+
+/// Web console parity shell: home board, pane list, global search,
+/// needs-you inbox, settings. Opening a pane from home/search
+/// resolves the full Pane (capabilities etc.) from /api/hosts,
+/// falling back to a bare id pane when the host sweep misses it.
+struct MainTabView: View {
+    @Environment(AppModel.self) private var model
+    let client: APIClient
+    @State private var openedPane: Pane?
+
+    var body: some View {
+        TabView {
+            NavigationStack {
+                HomeView(api: client, onOpenPane: open)
+                    .navigationTitle("主页")
+            }
+            .tabItem { Label("主页", systemImage: "house") }
+
+            PaneListView(client: client)
+                .tabItem { Label("窗格", systemImage: "rectangle.stack") }
+
+            NavigationStack {
+                SearchView(api: client, onOpenPane: open)
+                    .navigationTitle("搜索")
+            }
+            .tabItem { Label("搜索", systemImage: "magnifyingglass") }
+
+            NavigationStack {
+                NeedsYouView(client: client)
+                    .navigationTitle("待处理")
+            }
+            .tabItem { Label("待处理", systemImage: "bell") }
+
+            NavigationStack {
+                SettingsView(api: client, onSignOut: { model.signOut() })
+                    .navigationTitle("设置")
+            }
+            .tabItem { Label("设置", systemImage: "gearshape") }
+        }
+        .sheet(item: $openedPane) { pane in
+            NavigationStack {
+                PaneDetailView(client: client, pane: pane)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("关闭") { openedPane = nil }
+                        }
+                    }
+            }
+        }
+    }
+
+    private func open(_ paneId: String) {
+        Task {
+            if let hosts = try? await client.hosts(refresh: false),
+               let pane = hosts.flatMap({ $0.panes ?? [] }).first(where: { $0.id == paneId }) {
+                openedPane = pane
+            } else {
+                openedPane = Pane(id: paneId)
+            }
         }
     }
 }
@@ -77,9 +139,11 @@ struct PaneListView: View {
     @Environment(AppModel.self) private var model
     let client: APIClient
     @State private var hosts: [Host] = []
+    @State private var statuses: [String: PaneStatus] = [:]
     @State private var needsCount = 0
     @State private var error: String?
     @State private var search = ""
+    @State private var showNewSession = false
 
     var body: some View {
         NavigationStack {
@@ -91,7 +155,7 @@ struct PaneListView: View {
                     Section {
                         ForEach(host.panes ?? []) { pane in
                             NavigationLink(value: pane) {
-                                PaneRow(pane: pane)
+                                PaneRow(pane: pane, status: statuses[pane.id])
                             }
                         }
                     } header: {
@@ -111,26 +175,45 @@ struct PaneListView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    NavigationLink {
-                        NeedsYouView(client: client)
+                    Menu {
+                        Button {
+                            showNewSession = true
+                        } label: {
+                            Label("新建会话", systemImage: "plus")
+                        }
+                        NavigationLink {
+                            SharesView(api: client)
+                        } label: {
+                            Label("分享链接", systemImage: "link")
+                        }
+                        NavigationLink {
+                            NeedsYouView(client: client)
+                        } label: {
+                            Label("待处理", systemImage: "bell")
+                        }
                     } label: {
-                        Label("待处理", systemImage: "bell")
+                        Image(systemName: "ellipsis.circle")
                             .badge(needsCount)
                     }
                 }
-                ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                        if let v = model.serverVersion {
-                            Text("服务器 \(v)")
+            }
+            .sheet(isPresented: $showNewSession) {
+                NavigationStack {
+                    NewSessionView(api: client, hosts: hosts) { _ in
+                        showNewSession = false
+                        Task { await load(refresh: true) }
+                    }
+                    .navigationTitle("新建会话")
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("取消") { showNewSession = false }
                         }
-                        Button("退出登录", role: .destructive) { model.signOut() }
-                    } label: {
-                        Image(systemName: "gearshape")
                     }
                 }
             }
             .refreshable { await load(refresh: true) }
             .task { await poll() }
+            .task { await pollStatuses() }
         }
     }
 
@@ -170,14 +253,31 @@ struct PaneListView: View {
             await load()
         }
     }
+
+    /// Status sweep is cache-backed server-side, so 9s is cheap and
+    /// keeps busy / needs-input dots fresher than the 20s host sweep.
+    private func pollStatuses() async {
+        while !Task.isCancelled {
+            if let rows = try? await client.paneStatuses() {
+                statuses = Dictionary(rows.map { ($0.id, $0) },
+                                      uniquingKeysWith: { _, last in last })
+            }
+            try? await Task.sleep(for: .seconds(9))
+        }
+    }
 }
 
 struct PaneRow: View {
     let pane: Pane
+    var status: PaneStatus?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 8, height: 8)
+                    .accessibilityLabel(statusLabel)
                 if let n = pane.number {
                     Text("#\(n)").font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
@@ -188,11 +288,30 @@ struct PaneRow: View {
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(.quaternary, in: Capsule())
                 }
+                if status?.needsInput == true {
+                    Text("待作答")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(.orange, in: Capsule())
+                }
             }
             if let path = pane.path {
                 Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         }
+    }
+
+    private var statusColor: Color {
+        if status?.needsInput == true { return .orange }
+        if status?.isBusy == true { return .blue }
+        return .gray.opacity(0.5)
+    }
+
+    private var statusLabel: String {
+        if status?.needsInput == true { return "待作答" }
+        if status?.isBusy == true { return "忙碌" }
+        return "空闲"
     }
 }
 
@@ -200,6 +319,10 @@ struct PaneDetailView: View {
     let client: APIClient
     let pane: Pane
     @State private var tab: Tab
+    @State private var showFiles = false
+    @State private var showModels = false
+    @State private var showShares = false
+    @State private var showActions = false
 
     enum Tab { case chat, terminal }
 
@@ -228,6 +351,60 @@ struct PaneDetailView: View {
                 .frame(width: 160)
                 .disabled(!pane.hasChat && tab == .terminal)
             }
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button { showFiles = true } label: {
+                        Label("文件", systemImage: "folder")
+                    }
+                    Button { showModels = true } label: {
+                        Label("模型", systemImage: "cpu")
+                    }
+                    Button { showShares = true } label: {
+                        Label("分享", systemImage: "link")
+                    }
+                    Button { showActions = true } label: {
+                        Label("窗格管理", systemImage: "slider.horizontal.3")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+            }
+        }
+        .sheet(isPresented: $showFiles) {
+            NavigationStack {
+                FilesView(client: client, pane: pane)
+                    .navigationTitle("文件")
+                    .toolbar { closeButton { showFiles = false } }
+            }
+        }
+        .sheet(isPresented: $showModels) {
+            NavigationStack {
+                ModelPickerView(client: client, pane: pane)
+                    .navigationTitle("模型")
+                    .toolbar { closeButton { showModels = false } }
+            }
+        }
+        .sheet(isPresented: $showShares) {
+            NavigationStack {
+                SharesView(api: client, paneId: pane.id)
+                    .navigationTitle("分享链接")
+                    .toolbar { closeButton { showShares = false } }
+            }
+        }
+        .sheet(isPresented: $showActions) {
+            NavigationStack {
+                PaneActionsView(api: client, pane: pane) { showActions = false }
+                    .navigationTitle("窗格管理")
+                    .toolbar { closeButton { showActions = false } }
+            }
+        }
+        .task { try? await client.reportRecent(pane: pane.id) }
+    }
+
+    @ToolbarContentBuilder
+    private func closeButton(_ action: @escaping () -> Void) -> some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Button("关闭", action: action)
         }
     }
 }
