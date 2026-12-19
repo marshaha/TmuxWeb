@@ -580,6 +580,7 @@
           const body = {
             name: (host.name || host.hostname).slice(0, 64), hostname: host.hostname, port: host.port || 22,
             username: host.username, auth_type: host.auth_type || 'agent', credential: host.credential || '',
+            identity_file: host.identity_file || '',
             host_key: host.host_key || '', fingerprint: host.fingerprint || '',
             jump_spec: host.jump_spec || '', verify: false,
           };
