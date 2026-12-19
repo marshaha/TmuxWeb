@@ -27,7 +27,7 @@ jobs:
             -project TmuxWeb.xcodeproj \
             -scheme TmuxWeb \
             -configuration Release \
-            -destination 'generic/platform=iOS' \ 
+            -destination 'generic/platform=iOS' \
             -derivedDataPath DerivedData \
             CODE_SIGNING_ALLOWED=NO \
             -skipPackagePluginValidation \
