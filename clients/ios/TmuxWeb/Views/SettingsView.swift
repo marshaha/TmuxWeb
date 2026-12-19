@@ -52,6 +52,17 @@ struct SettingsView: View {
                 }
             }
             Section {
+                Toggle("needs-you 推送", isOn: Binding(
+                    get: { PushManager.shared.isEnabled },
+                    set: { PushManager.shared.isEnabled = $0 }))
+                LabeledContent("状态", value: PushManager.shared.statusText)
+            } header: {
+                Text("推送通知")
+            } footer: {
+                Text("窗格等你回答时推送，点击通知直达该窗格。需要带推送权限的签名构建（TestFlight/开发者证书），侧载重签通常收不到。")
+            }
+            .task { await PushManager.shared.refreshStatus() }
+            Section {
                 themePicker
             } header: {
                 Text("主题")

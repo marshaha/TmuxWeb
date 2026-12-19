@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.92.6
+
+- 新增 APNs 推送服务端：`POST/DELETE /api/devices/push-token` 注册/注销 iOS 设备、`GET /api/devices` 脱敏列表；needs-you 新条目创建时向已注册设备发推送（标题+摘要，payload 带 pane_id 供点击深链）。配置走环境变量 `APNS_KEY_PATH/APNS_KEY_ID/APNS_TEAM_ID/APNS_BUNDLE_ID/APNS_ENV`，未配置时发送器只记日志不发，注册接口照常可用；410/坏 token 自动清理。传输依赖 `httpx[http2]`（已加入 requirements，缺失时降级 no-op）。本条随 iOS 客户端 PR 分支提交，尚未部署到生产节点。
+
 ## 0.92.5
 
 - 远端主机上新建的 Hermes，Chat 不再显示别的会话的内容。此前新窗口的会话登记前的几秒里，读取会"退一步"挑到别的目录的旧对话（比如定时任务），在没有 `sqlite3` 命令的主机上甚至会挑到最早的一条；现在按 Hermes 自己记录的"这个终端开着哪个会话"精确匹配，会话还没建好时显示"等待首条消息"。

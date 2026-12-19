@@ -7,6 +7,19 @@ struct ModelPickerView: View {
     let pane: Pane
     var onSwitched: ((ModelSwitchResult) -> Void)? = nil
 
+    /// First paint from the cached catalog (7d TTL); load() then
+    /// refreshes and re-saves. Current-model marks may be stale
+    /// until the refresh lands.
+    init(client: APIClient, pane: Pane,
+         onSwitched: ((ModelSwitchResult) -> Void)? = nil) {
+        self.client = client
+        self.pane = pane
+        self.onSwitched = onSwitched
+        let cached = OfflineCache.cachedModels(paneId: pane.id)
+        _catalog = State(initialValue: cached)
+        _loading = State(initialValue: cached == nil)
+    }
+
     @Environment(\.dismiss) private var dismiss
     @State private var catalog: ModelCatalog?
     @State private var loading = true
@@ -139,7 +152,7 @@ struct ModelPickerView: View {
         loading = true
         defer { loading = false }
         do {
-            catalog = try await client.modelCatalog(pane: pane)
+            catalog = try await client.modelCatalogCaching(pane: pane)
             error = nil
         } catch let apiError as APIError {
             // 422 = pane is not an agent with a model picker.

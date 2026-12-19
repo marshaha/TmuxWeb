@@ -23,35 +23,74 @@ struct MainTabView: View {
     @Environment(AppModel.self) private var model
     let client: APIClient
     @State private var openedPane: Pane?
+    @State private var selectedTab = 0
+    @State private var shareSlug: String?
+    @State private var needsBadge = 0
 
     var body: some View {
-        TabView {
+        TabView(selection: $selectedTab) {
             NavigationStack {
                 HomeView(api: client, onOpenPane: open)
                     .navigationTitle("主页")
             }
             .tabItem { Label("主页", systemImage: "house") }
+            .tag(0)
 
             PaneListView(client: client)
                 .tabItem { Label("窗格", systemImage: "rectangle.stack") }
+            .tag(1)
 
             NavigationStack {
                 SearchView(api: client, onOpenPane: open)
                     .navigationTitle("搜索")
             }
             .tabItem { Label("搜索", systemImage: "magnifyingglass") }
+            .tag(2)
 
             NavigationStack {
                 NeedsYouView(client: client)
                     .navigationTitle("待处理")
             }
             .tabItem { Label("待处理", systemImage: "bell") }
+            .tag(3)
+            .badge(needsBadge)
 
             NavigationStack {
                 SettingsView(api: client, onSignOut: { model.signOut() })
                     .navigationTitle("设置")
             }
             .tabItem { Label("设置", systemImage: "gearshape") }
+            .tag(4)
+        }
+        .sheet(isPresented: Binding(
+            get: { shareSlug != nil },
+            set: { if !$0 { shareSlug = nil } })) {
+            NavigationStack {
+                ShareGuestView(serverURL: client.config.baseURL,
+                               initialSlug: shareSlug)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("关闭") { shareSlug = nil }
+                        }
+                    }
+            }
+        }
+        .onChange(of: model.pendingDeepLink) { _, link in
+            if let link { consume(link) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openPaneFromPush)) { note in
+            if let paneId = note.userInfo?["pane_id"] as? String {
+                PushManager.shared.pendingPaneId = nil
+                open(paneId)
+            }
+        }
+        .task {
+            if let link = model.pendingDeepLink { consume(link) }
+            if let paneId = PushManager.shared.pendingPaneId {
+                PushManager.shared.pendingPaneId = nil
+                open(paneId)
+            }
+            await pollWidgetData()
         }
         .sheet(item: $openedPane) { pane in
             NavigationStack {
@@ -62,6 +101,34 @@ struct MainTabView: View {
                         }
                     }
             }
+        }
+    }
+
+    private func consume(_ link: DeepLink) {
+        model.pendingDeepLink = nil
+        switch link {
+        case .pane(let paneId):
+            open(paneId)
+        case .share(let slug):
+            shareSlug = slug
+        case .needs:
+            selectedTab = 3
+        }
+    }
+
+    /// Keep the home-screen widget fresh: needs-you count +
+    /// most recent pane, via the App Group defaults.
+    private func pollWidgetData() async {
+        while !Task.isCancelled {
+            if let count = try? await client.needsYouCount() {
+                needsBadge = count
+                let recent = (try? await client.recentList(limit: 1))?.first
+                AppGroup.writeWidgetData(
+                    needsCount: count,
+                    recentTitle: recent?.label ?? recent?.title,
+                    recentPaneId: recent?.pane)
+            }
+            try? await Task.sleep(for: .seconds(30))
         }
     }
 
@@ -141,7 +208,9 @@ struct ServerSetupView: View {
 struct PaneListView: View {
     @Environment(AppModel.self) private var model
     let client: APIClient
-    @State private var hosts: [Host] = []
+    /// Cold start: paint the cached hosts list (6h TTL) immediately;
+    /// the first poll replaces it and re-saves the raw body.
+    @State private var hosts: [Host] = OfflineCache.cachedHosts() ?? []
     @State private var statuses: [String: PaneStatus] = [:]
     @State private var needsCount = 0
     @State private var error: String?
@@ -1458,7 +1527,7 @@ struct PaneListView: View {
 
     private func load(refresh: Bool = false) async {
         do {
-            hosts = try await client.hosts(refresh: refresh)
+            hosts = try await client.hostsRefreshingCache(refresh: refresh)
             needsCount = (try? await client.needsYouCount()) ?? needsCount
             error = nil
         } catch APIError.unauthorized {

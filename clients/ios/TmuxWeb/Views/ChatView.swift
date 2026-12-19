@@ -7,6 +7,21 @@ struct ChatView: View {
     let client: APIClient
     let pane: Pane
 
+    /// Cold start: seed the last cached transcript tail (7d TTL) so
+    /// the chat paints before the first long-poll returns. The poll
+    /// starts with no signature, so the server answers in full and
+    /// replaces this wholesale.
+    init(client: APIClient, pane: Pane) {
+        self.client = client
+        self.pane = pane
+        let cached = OfflineCache.cachedTranscript(paneId: pane.id)
+        _messages = State(initialValue: cached?.messages ?? [])
+        _hasMore = State(initialValue: cached?.hasMore ?? false)
+        _providerName = State(initialValue: cached?.provider)
+        _modelName = State(initialValue: cached?.model)
+        _skills = State(initialValue: OfflineCache.cachedSkills(paneId: pane.id)?.allSuggestions ?? [])
+    }
+
     @State private var messages: [ChatMessage] = []
     @State private var signature: String?
     @State private var waiting = false
@@ -382,7 +397,14 @@ struct ChatView: View {
     private func maybeLoadSuggestions() {
         if (draft.hasPrefix("/") || draft.hasPrefix("$")), !skillsLoaded {
             skillsLoaded = true
-            Task { skills = await client.skillSuggestions(pane: pane) }
+            // Cached suggestions already seeded the list; refresh
+            // in the background and keep the cache on failure.
+            Task {
+                if let fresh = try? await client.skillSuggestionsRefreshingCache(pane: pane),
+                   !fresh.isEmpty {
+                    skills = fresh
+                }
+            }
         }
         if draft.hasPrefix("@"), delegatePanes.isEmpty {
             Task {
@@ -842,7 +864,7 @@ struct ChatView: View {
         let anchor = messages.first?.id
         limit = min(500, limit * 2)
         signature = nil
-        if let resp = try? await client.transcript(
+        if let resp = try? await client.transcriptCaching(
             pane: pane, signature: nil, since: nil, wait: 0, limit: limit),
            let full = resp.messages {
             messages = full
@@ -1025,7 +1047,7 @@ struct ChatView: View {
     private func pollLoop() async {
         while !Task.isCancelled {
             do {
-                let resp = try await client.transcript(
+                let resp = try await client.transcriptCaching(
                     pane: pane, signature: signature,
                     since: messages.last?.id, wait: 20, limit: limit)
                 signature = resp.signature ?? signature

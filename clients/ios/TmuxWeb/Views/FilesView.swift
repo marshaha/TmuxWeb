@@ -27,6 +27,9 @@ struct FilesView: View {
     @State private var selected: Set<String> = []
     @State private var batchDeleteConfirm = false
     @State private var uploadStatus: String?
+    /// Direct-origin transfer switch (APIClient.transferEnabled
+    /// reads the same key); default on, falls back silently.
+    @AppStorage("transferEnabled") private var transferEnabled = true
 
     private struct ShareItem: Identifiable {
         let url: URL
@@ -128,6 +131,14 @@ struct FilesView: View {
                     Image(systemName: "arrow.clockwise")
                 }
                 .accessibilityLabel("刷新")
+                Menu {
+                    Toggle("直连传输", isOn: $transferEnabled)
+                    Text("下载/打包/上传优先走局域网或 Tailscale 直连源站，失败自动回落。")
+                        .font(.caption)
+                } label: {
+                    Image(systemName: "bolt.horizontal.circle")
+                }
+                .accessibilityLabel("传输设置")
             }
         }
         .overlay(alignment: .bottom) {
@@ -148,6 +159,9 @@ struct FilesView: View {
             } else if busy {
                 ProgressView().padding(.bottom, 12)
             }
+        }
+        .onChange(of: transferEnabled) { _, enabled in
+            if !enabled { TransferOriginCache.shared.forget() }
         }
         .task { await load(path: initialPath) }
         .refreshable { await load(path: listing?.path) }
@@ -336,7 +350,7 @@ struct FilesView: View {
         busy = true
         defer { busy = false }
         do {
-            let url = try await client.zipFiles(
+            let url = try await client.zipFilesTransferFirst(
                 pane: pane, paths: Array(selected), base: base)
             error = nil
             shareItem = ShareItem(url: url)
@@ -354,7 +368,7 @@ struct FilesView: View {
         for (index, url) in urls.enumerated() {
             uploadStatus = "上传 \(index + 1)/\(urls.count) \(url.lastPathComponent)"
             do {
-                _ = try await client.uploadFile(pane: pane, fileURL: url, directory: directory)
+                _ = try await client.uploadFileTransferFirst(pane: pane, fileURL: url, directory: directory)
             } catch {
                 failures.append(url.lastPathComponent)
             }
@@ -367,7 +381,7 @@ struct FilesView: View {
         busy = true
         defer { busy = false }
         do {
-            let url = try await client.downloadFile(pane: pane, entry: entry)
+            let url = try await client.downloadFileTransferFirst(pane: pane, entry: entry)
             error = nil
             shareItem = ShareItem(url: url)
         } catch {
@@ -523,7 +537,7 @@ struct FilePreviewView: View {
             if isVideo {
                 // Download then play locally; remote auth headers do
                 // not reach AVPlayer reliably.
-                videoURL = try await client.downloadFile(pane: pane, entry: entry)
+                videoURL = try await client.downloadFileTransferFirst(pane: pane, entry: entry)
                 return
             }
             if entry.isImage {
@@ -542,7 +556,7 @@ struct FilePreviewView: View {
                 if isHTML { html = decoded }
                 return
             }
-            shareURL = try await client.downloadFile(pane: pane, entry: entry)
+            shareURL = try await client.downloadFileTransferFirst(pane: pane, entry: entry)
         } catch {
             self.error = error.localizedDescription
         }
@@ -550,7 +564,7 @@ struct FilePreviewView: View {
 
     private func downloadForShare() async {
         do {
-            shareURL = try await client.downloadFile(pane: pane, entry: entry)
+            shareURL = try await client.downloadFileTransferFirst(pane: pane, entry: entry)
         } catch {
             self.error = error.localizedDescription
         }

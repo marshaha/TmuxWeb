@@ -78,6 +78,7 @@ from tmuxweb import bot_mailbox
 import agent_prompts
 import terminal_selection
 from tmuxweb import needs_you_inbox
+import push_devices
 import relay
 import transcript_reader
 import hermes_forms
@@ -1567,6 +1568,12 @@ class HarnessUpgrade(BaseModel):
     version: str = Field(max_length=80)
 
 
+class PushTokenRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+    platform: str = Field(default="ios", pattern=r"^ios$")
+    bundle_id: str = Field(default="", max_length=200)
+
+
 class HandoffRequest(BaseModel):
     source: str = Field(min_length=1, max_length=160)
     target: str = Field(min_length=1, max_length=160)
@@ -2423,6 +2430,8 @@ def create_app(
     events_db: str | None = None,
     home_db: str | None = None,
     needs_you_inbox_db: str | None = None,
+    push_db: str | None = None,
+    push_sender=None,
     remote_store=None,
     remote_runner_factory=None,
     fed_store=None,
@@ -2572,6 +2581,14 @@ def create_app(
         or str(BASE_DIR / "needs_you_inbox.db"))
     # "正在等"是活着的扫描得出的结论：进程一死就再没人能清它。不收拾的话这些行会
     # 一直挂着 —— 实测见过 135 条 open 对 0 个真正在等的 pane，铃铛就成了狼来了。
+    # APNs push registry (native iOS client): own sqlite file next to
+    # the inbox; sender is a logged no-op until APNS_* env is set
+    # (see push_devices.py). Tests may inject a sender with a fake
+    # transport.
+    push_store = push_devices.PushDeviceStore(
+        push_db or os.environ.get("TMUX_WEB_PUSH_DB")
+        or str(BASE_DIR / "push_devices.db"))
+    push_notifier = push_sender or push_devices.APNsSender(push_store)
     try:
         orphaned = inbox_store.resolve_open("restarted")
         if orphaned:
@@ -3031,11 +3048,24 @@ def create_app(
                     continue
                 if tail and key in inbox_lit and key not in inbox_screen:
                     continue  # Only the native watcher can clear its own request.
+                before_record = (inbox_lit.get(key) or {}).get("record_id")
                 try:
                     needs_you_inbox.sync_lighting(inbox_store, inbox_lit, [state])
                 except (sqlite3.Error, ValueError):
                     LOGGER.warning("needs-you inbox sync failed", exc_info=True)
                     continue
+                after_record = (inbox_lit.get(key) or {}).get("record_id")
+                if prompt and after_record and after_record != before_record:
+                    # New needs-you lighting: wake registered phones.
+                    # Fire-and-forget thread — APNs latency must not
+                    # stall the sweep; the inbox row is the record.
+                    title = str(state.get("title") or prompt.get("title") or "")
+                    summary = needs_you_inbox.menu_summary(prompt)
+                    threading.Thread(
+                        target=push_notifier.notify_needs_you,
+                        kwargs={"title": title, "summary": summary,
+                                "pane_id": key},
+                        daemon=True).start()
                 inbox_observed[key] = max(started, inbox_observed.get(key, 0))
                 if screen:
                     inbox_screen.add(key)
@@ -11362,6 +11392,35 @@ def create_app(
         if item is None:
             raise HTTPException(status_code=404, detail="inbox item not found")
         return item
+
+    # APNs device registry for the native iOS client. Registration
+    # works before APNS_* env is configured (sender no-ops), so the
+    # phone can enroll first and start receiving once the operator
+    # adds the .p8 key.
+    @app.post("/api/devices/push-token")
+    async def register_push_token(request: Request, payload: PushTokenRequest):
+        require_auth(request)
+        try:
+            device = await asyncio.to_thread(
+                push_store.register, token=payload.token,
+                platform=payload.platform, bundle_id=payload.bundle_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"ok": True, "platform": device["platform"],
+                "bundle_id": device["bundle_id"],
+                "push_configured": push_notifier.enabled}
+
+    @app.delete("/api/devices/push-token")
+    async def unregister_push_token(request: Request, payload: PushTokenRequest):
+        require_auth(request)
+        removed = await asyncio.to_thread(push_store.unregister, payload.token)
+        return {"ok": True, "removed": removed}
+
+    @app.get("/api/devices")
+    async def list_push_devices(request: Request):
+        require_auth(request)
+        return {"devices": await asyncio.to_thread(push_store.list_devices),
+                "push_configured": push_notifier.enabled}
 
     async def create_file_review(payload):
         target = resolve_pane_ref(payload.target)

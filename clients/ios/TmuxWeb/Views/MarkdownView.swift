@@ -81,14 +81,28 @@ private struct CodeBlockView: View {
 let language: String?
 let code: String
 @State private var copied = false
+@State private var showSource = false
+@State private var mermaidFailed = false
+
+private var isMermaid: Bool { language == "mermaid" }
+private var showDiagram: Bool { isMermaid && !showSource && !mermaidFailed }
 
 var body: some View {
 VStack(alignment:.leading, spacing: 0) {
 HStack {
-Text(language == "mermaid" ? "mermaid 图表（源码，未渲染）" : (language ?? "code"))
+Text(isMermaid ? (mermaidFailed ? "mermaid 图表（渲染失败，显示源码）" : "mermaid 图表") : (language ?? "code"))
 .font(.caption2.monospaced())
 .foregroundStyle(.secondary)
 Spacer()
+if isMermaid && !mermaidFailed {
+Button {
+showSource.toggle()
+} label: {
+Label(showSource ? "图表" : "源码",
+systemImage: showSource ? "chart.bar" : "chevron.left.forwardslash.chevron.right")
+.font(.caption2)
+}
+}
 Button {
 UIPasteboard.general.string = code
 copied = true
@@ -100,12 +114,18 @@ systemImage: copied ? "checkmark" : "doc.on.doc")
 }
 .padding(.horizontal, 8)
 .padding(.vertical, 4)
+if showDiagram {
+MermaidView(code: code, failed: $mermaidFailed)
+.padding(.horizontal, 8)
+.padding(.bottom, 8)
+} else {
 ScrollView(.horizontal, showsIndicators: false) {
 Text(CodeHighlighter.highlighted(code, language: language))
 .font(.caption.monospaced())
 .textSelection(.enabled)
 .padding(.horizontal, 8)
 .padding(.bottom, 8)
+}
 }
 }
 .background(Color.secondary.opacity(0.1),

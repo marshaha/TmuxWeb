@@ -21,6 +21,9 @@ targets:
       - TmuxWeb
     dependencies:
       - package: SwiftTerm
+      - target: TmuxWebWidget
+    entitlements:
+      path: TmuxWeb/TmuxWeb.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: xyz.122990.tmuxweb
@@ -42,5 +45,32 @@ targets:
       path: TmuxWeb/Info.plist
       properties:
         CFBundleDisplayName: TmuxWeb
+        CFBundleURLTypes:
+          - CFBundleURLName: xyz.122990.tmuxweb
+            CFBundleURLSchemes:
+              - tmuxweb
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+  TmuxWebWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - TmuxWebWidget
+      # Shared App Group defaults helper, compiled into both targets
+      - path: TmuxWeb/AppGroup.swift
+    entitlements:
+      path: TmuxWebWidget/TmuxWebWidget.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: xyz.122990.tmuxweb.widget
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: true
+    info:
+      path: TmuxWebWidget/Info.plist
+      properties:
+        CFBundleDisplayName: TmuxWeb
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension

@@ -13,6 +13,9 @@ import SwiftUI
 
 struct ShareGuestView: View {
     let serverURL: URL
+    /// Deep-link entry (tmuxweb://share/<slug>): prefill and
+    /// connect immediately instead of showing the entry form.
+    var initialSlug: String? = nil
 
     @State private var slugInput: String = ""
     @State private var password: String = ""
@@ -58,6 +61,12 @@ struct ShareGuestView: View {
         }
         .navigationTitle(meta?.title ?? "分享")
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            if let initialSlug, meta == nil, activeSlug == nil {
+                slugInput = initialSlug
+                await connect()
+            }
+        }
         .toolbar {
             if meta != nil {
                 ToolbarItem(placement: .topBarTrailing) {
