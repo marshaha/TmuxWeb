@@ -388,8 +388,8 @@ struct ShareGuestClient {
                                         resolvingAgainstBaseURL: false) else {
             throw ShareGuestError(status: nil, message: "服务器地址无效")
         }
-        comps.percentEncodedPath = "/share/\(encodedSlug)\(suffix)"
-        comps.queryItems = query.isEmpty ? nil : query
+        comps.percentEncodedPath = "/share/\(encodedSlug)\(suffix)".preservingEscapesEncodedPath
+        comps.percentEncodedQuery = query.encodedQueryString
         guard let url = comps.url else {
             throw ShareGuestError(status: nil, message: "服务器地址无效")
         }

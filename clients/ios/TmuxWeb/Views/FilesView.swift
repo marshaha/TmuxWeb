@@ -167,8 +167,8 @@ struct FilesView: View {
         }
         .task { await load(path: initialPath) }
         .refreshable { await load(path: listing?.path) }
-        .sheet(item: $previewEntry) { entry in
-            FilePreviewView(client: client, pane: pane, entry: entry)
+        .navigationDestination(item: $previewEntry) { entry in
+            FilePreviewView(client: client, pane: pane, entry: entry, embedded: true)
         }
         .sheet(item: $shareItem) { item in
             VStack(spacing: 16) {
@@ -400,6 +400,8 @@ struct FilePreviewView: View {
     let client: APIClient
     let pane: Pane
     let entry: FileEntry
+    /// Pushed inside FilesView's NavigationStack (no own stack/close).
+    var embedded = false
 
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
@@ -425,7 +427,17 @@ struct FilePreviewView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        Group {
+            if embedded {
+                content
+            } else {
+                NavigationStack { content }
+            }
+        }
+        .task { await loadPreview() }
+    }
+
+    private var content: some View {
             Group {
                 if loading {
                     ProgressView()
@@ -480,8 +492,10 @@ struct FilePreviewView: View {
             .navigationTitle(entry.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("关闭") { dismiss() }
+                if !embedded {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("关闭") { dismiss() }
+                    }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if isMarkdown || isHTML {
@@ -504,8 +518,6 @@ struct FilePreviewView: View {
                     }
                 }
             }
-        }
-        .task { await loadPreview() }
     }
 
     /// Markdown relative image: resolve against the md file's

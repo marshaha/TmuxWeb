@@ -37,8 +37,8 @@ final class APIClient {
         guard var comps = URLComponents(url: config.baseURL, resolvingAgainstBaseURL: false) else {
             throw APIError.badURL
         }
-        comps.percentEncodedPath = path
-        comps.queryItems = query.isEmpty ? nil : query
+        comps.percentEncodedPath = path.preservingEscapesEncodedPath
+        comps.percentEncodedQuery = query.encodedQueryString
         guard let url = comps.url else { throw APIError.badURL }
         return url
     }
@@ -255,10 +255,33 @@ final class APIClient {
     func terminalSocket(pane: Pane, cols: Int, rows: Int) throws -> URLSessionWebSocketTask {
         var comps = URLComponents(url: config.baseURL, resolvingAgainstBaseURL: false)
         comps?.scheme = (config.baseURL.scheme == "https") ? "wss" : "ws"
-        comps?.percentEncodedPath = "/ws/terminal/\(pane.encodedId)"
+        comps?.percentEncodedPath = "/ws/terminal/\(pane.encodedId)".preservingEscapesEncodedPath
         comps?.queryItems = [URLQueryItem(name: "cols", value: String(cols)),
                             URLQueryItem(name: "rows", value: String(rows))]
         guard let url = comps?.url else { throw APIError.badURL }
         return session.webSocketTask(with: url)
+    }
+}
+
+extension Array where Element == URLQueryItem {
+    /// percentEncodedQuery value with `+` escaped: URLComponents
+    /// leaves `+` raw in query values, and servers decode it as a
+    /// space — file paths containing `+` would 404.
+    var encodedQueryString: String? {
+        guard !isEmpty else { return nil }
+        var comps = URLComponents()
+        comps.queryItems = self
+        return comps.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+    }
+}
+
+extension String {
+    /// Encode a URL path that already contains percent-escapes
+    /// (encoded pane ids) without double-encoding them, while still
+    /// encoding raw spaces / non-ASCII in other segments (file paths).
+    var preservingEscapesEncodedPath: String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.insert(charactersIn: "%")
+        return addingPercentEncoding(withAllowedCharacters: allowed) ?? self
     }
 }

@@ -153,12 +153,25 @@ private struct PathDispatchSheets: ViewModifier {
     @Binding var dispatch: PathDispatch
 
     func body(content: Content) -> some View {
+        // Single sheet: two .sheet modifiers on one view conflict
+        // in SwiftUI and one of them silently never presents.
+        // FilesView needs a NavigationStack or its toolbar
+        // (upload/select/menu) and preview push do not exist.
         content
-            .sheet(item: directoryBinding) { item in
-                FilesView(client: client, pane: pane, initialPath: item.path)
-            }
-            .sheet(item: $dispatch.fileEntry) { entry in
-                FilePreviewView(client: client, pane: pane, entry: entry)
+            .sheet(item: sheetBinding) { item in
+                switch item {
+                case .directory(let path):
+                    NavigationStack {
+                        FilesView(client: client, pane: pane, initialPath: path)
+                            .toolbar {
+                                ToolbarItem(placement: .topBarLeading) {
+                                    Button("关闭") { dispatch.directoryPath = nil }
+                                }
+                            }
+                    }
+                case .file(let entry):
+                    FilePreviewView(client: client, pane: pane, entry: entry)
+                }
             }
             .alert("无法打开", isPresented: errorPresented) {
                 Button("好", role: .cancel) { dispatch.error = nil }
@@ -167,15 +180,30 @@ private struct PathDispatchSheets: ViewModifier {
             }
     }
 
-    private struct DirectoryItem: Identifiable {
-        let path: String
-        var id: String { path }
+    private enum SheetItem: Identifiable {
+        case directory(String)
+        case file(FileEntry)
+        var id: String {
+            switch self {
+            case .directory(let path): return "dir:" + path
+            case .file(let entry): return "file:" + entry.path
+            }
+        }
     }
 
-    private var directoryBinding: Binding<DirectoryItem?> {
+    private var sheetBinding: Binding<SheetItem?> {
         Binding(
-            get: { dispatch.directoryPath.map(DirectoryItem.init) },
-            set: { dispatch.directoryPath = $0?.path })
+            get: {
+                if let path = dispatch.directoryPath { return .directory(path) }
+                if let entry = dispatch.fileEntry { return .file(entry) }
+                return nil
+            },
+            set: { item in
+                if item == nil {
+                    dispatch.directoryPath = nil
+                    dispatch.fileEntry = nil
+                }
+            })
     }
 
     private var errorPresented: Binding<Bool> {

@@ -94,7 +94,16 @@ struct TerminalScreen: View {
 /// SwiftTerm ships its own inputAccessoryView key bar; ours above
 /// replaces it, so suppress the built-in one.
 final class TmuxTerminalView: TerminalView {
-    override var inputAccessoryView: UIView? { nil }
+    // inputAccessoryView is a mutable stored property on
+    // TerminalView (not open for override); clear it after init.
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        inputAccessoryView = nil
+    }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        inputAccessoryView = nil
+    }
 }
 
 @Observable

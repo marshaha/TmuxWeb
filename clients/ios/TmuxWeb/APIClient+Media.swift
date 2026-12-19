@@ -97,7 +97,7 @@ extension APIClient {
     func mediaProxyURL(for remote: URL) -> URL? {
         var comps = URLComponents(url: config.baseURL, resolvingAgainstBaseURL: false)
         comps?.path = "/api/media/proxy"
-        comps?.queryItems = [URLQueryItem(name: "url", value: remote.absoluteString)]
+        comps?.percentEncodedQuery = [URLQueryItem(name: "url", value: remote.absoluteString)].encodedQueryString
         return comps?.url
     }
 }
