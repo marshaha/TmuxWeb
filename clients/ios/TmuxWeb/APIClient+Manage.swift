@@ -55,20 +55,74 @@ extension APIClient {
         return resp.shares ?? []
     }
 
+    /// POST /api/shares → 201. Server requires slug (3–48 chars,
+    /// ^[a-z0-9][a-z0-9-]{2,47}$) and expires_in seconds
+    /// (300 … 90 days); the returned url is relative (/share/<slug>)
+    /// and is absolutized against the server base URL here.
+    @discardableResult
     func createShare(paneId: String, slug: String, password: String,
-                     expiresIn: String, allowInput: Bool,
-                     allowModelSwitch: Bool, allowTerminal: Bool) async throws {
+                     expiresInSeconds: Int, allowInput: Bool,
+                     allowModelSwitch: Bool,
+                     allowTerminal: Bool) async throws -> CreatedShare {
         var body: [String: Any] = [
             "pane_id": paneId,
+            "slug": slug,
+            "expires_in": expiresInSeconds,
             "allow_input": allowInput,
             "allow_model_switch": allowModelSwitch,
             "allow_terminal": allowTerminal,
         ]
-        if !slug.isEmpty { body["slug"] = slug }
         if !password.isEmpty { body["password"] = password }
-        if !expiresIn.isEmpty { body["expires_in"] = expiresIn }
-        try await twSendVoid(try twRequest("/api/shares", method: "POST",
-                                           jsonBody: body))
+        var created: CreatedShare = try await twSend(
+            try twRequest("/api/shares", method: "POST", jsonBody: body))
+        created.absoluteURL = absoluteShareURL(created.url, slug: created.slug)
+        return created
+    }
+
+    /// Share urls come back relative; make them openable/copyable.
+    func absoluteShareURL(_ url: String?, slug: String?) -> String? {
+        let path = url ?? slug.map { "/share/\($0)" }
+        guard let path, !path.isEmpty else { return nil }
+        if path.hasPrefix("http://") || path.hasPrefix("https://") {
+            return path
+        }
+        var base = config.baseURL.absoluteString
+        while base.hasSuffix("/") { base.removeLast() }
+        return base + (path.hasPrefix("/") ? path : "/" + path)
+    }
+
+    /// PUT /api/shares/{id}/permissions — all three flags required.
+    func updateSharePermissions(id: String, allowInput: Bool,
+                                allowModelSwitch: Bool,
+                                allowTerminal: Bool) async throws {
+        let encoded = id.addingPercentEncoding(
+            withAllowedCharacters: .alphanumerics) ?? id
+        try await twSendVoid(try twRequest(
+            "/api/shares/\(encoded)/permissions", method: "PUT",
+            jsonBody: [
+                "allow_input": allowInput,
+                "allow_model_switch": allowModelSwitch,
+                "allow_terminal": allowTerminal,
+            ]))
+    }
+
+    /// POST /api/shares/{id}/extend {seconds} (300 … 90 days).
+    /// Extends from max(now, expires_at); stopped shares 409.
+    func extendShare(id: String, seconds: Int) async throws {
+        let encoded = id.addingPercentEncoding(
+            withAllowedCharacters: .alphanumerics) ?? id
+        try await twSendVoid(try twRequest(
+            "/api/shares/\(encoded)/extend", method: "POST",
+            jsonBody: ["seconds": seconds]))
+    }
+
+    /// PUT /api/shares/{id}/password — empty password removes it.
+    func setSharePassword(id: String, password: String) async throws {
+        let encoded = id.addingPercentEncoding(
+            withAllowedCharacters: .alphanumerics) ?? id
+        try await twSendVoid(try twRequest(
+            "/api/shares/\(encoded)/password", method: "PUT",
+            jsonBody: ["password": password]))
     }
 
     func stopShare(id: String) async throws {
@@ -89,6 +143,60 @@ extension APIClient {
 
     func settings() async throws -> ServerSettings {
         try await twSend(try twRequest("/api/settings"))
+    }
+
+    /// GET /api/prefs → {prefs:{theme,layout,sidebar,preview,
+    /// prompt_card,transfer,manual_inspect}} (all string values).
+    func prefs() async throws -> [String: String] {
+        let resp: PrefsResponse = try await twSend(try twRequest("/api/prefs"))
+        return resp.prefs ?? [:]
+    }
+
+    /// PUT /api/prefs — partial update; server validates keys and
+    /// enum values (layout/sidebar/preview/transfer/manual_inspect).
+    /// Returns the full saved prefs.
+    @discardableResult
+    func updatePrefs(_ changes: [String: String]) async throws -> [String: String] {
+        let resp: PrefsResponse = try await twSend(try twRequest(
+            "/api/prefs", method: "PUT", jsonBody: changes))
+        return resp.prefs ?? [:]
+    }
+
+    /// POST /api/settings/password {current, next}. New password
+    /// must be ≥6 chars and differ; other devices' sessions die,
+    /// this one is re-cookied by the response.
+    func changePassword(current: String, next: String) async throws {
+        try await twSendVoid(try twRequest(
+            "/api/settings/password", method: "POST",
+            jsonBody: ["current": current, "next": next]))
+    }
+
+    /// GET /api/settings/export — raw JSON (hosts incl. credentials
+    /// + favorites board). The web console encrypts before saving;
+    /// here we only hand the text to the share sheet with a warning.
+    /// Encrypted import is intentionally not implemented on iOS.
+    func exportSettingsJSON() async throws -> String {
+        let req = try twRequest("/api/settings/export")
+        // URLSession.shared shares HTTPCookieStorage.shared, and the
+        // Bearer header (token mode) is already on the request.
+        let (data, response) = try await URLSession.shared.data(for: req)
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 401 { throw APIError.unauthorized }
+            guard (200..<300).contains(http.statusCode) else {
+                let object = try? JSONSerialization.jsonObject(with: data)
+                let detail = (object as? [String: Any])?["detail"] as? String
+                throw APIError.http(http.statusCode, detail ?? "")
+            }
+        }
+        // Pretty-print for readability; fall back to raw text.
+        if let object = try? JSONSerialization.jsonObject(with: data),
+           let pretty = try? JSONSerialization.data(
+               withJSONObject: object,
+               options: [.prettyPrinted, .sortedKeys]),
+           let text = String(data: pretty, encoding: .utf8) {
+            return text
+        }
+        return String(data: data, encoding: .utf8) ?? ""
     }
 
     /// POST /logout. Best-effort: local credential clearing is the
@@ -160,6 +268,37 @@ struct SharesResponse: Decodable {
     var shares: [ShareItem]?
 }
 
+/// POST /api/shares 201 body. `absoluteURL` is filled in by
+/// APIClient.createShare (server returns a relative url).
+struct CreatedShare: Decodable {
+    var id: String?
+    var slug: String?
+    var url: String?
+    var expiresAt: String?
+    var passwordProtected: Bool?
+    var absoluteURL: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, slug, url
+        case expiresAt = "expires_at"
+        case passwordProtected = "password_protected"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.flexibleString(forKey: .id)
+        slug = c.flexibleString(forKey: .slug)
+        url = c.flexibleString(forKey: .url)
+        expiresAt = c.flexibleString(forKey: .expiresAt)
+        passwordProtected = c.flexibleBool(forKey: .passwordProtected)
+        absoluteURL = nil
+    }
+}
+
+struct PrefsResponse: Decodable {
+    var prefs: [String: String]?
+}
+
 struct ShareItem: Decodable, Identifiable, Hashable {
     var id: String
     var slug: String?
@@ -209,6 +348,21 @@ struct ShareItem: Decodable, Identifiable, Hashable {
         if revoked == true { return false }
         if let status { return status == "active" || status == "online" }
         return true
+    }
+
+    /// Server status: active | expired | stopped.
+    var statusKind: String {
+        if revoked == true { return "stopped" }
+        return status ?? "active"
+    }
+
+    var statusLabel: String {
+        switch statusKind {
+        case "active", "online": return "有效"
+        case "expired": return "已过期"
+        case "stopped": return "已停用"
+        default: return statusKind
+        }
     }
 
     var displayTitle: String {

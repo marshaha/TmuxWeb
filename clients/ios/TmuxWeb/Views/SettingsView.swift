@@ -1,20 +1,47 @@
 import SwiftUI
+import UIKit
 
-/// Server info + sign out. Sign-out POSTs /logout (best effort)
-/// then calls `onSignOut` so the integrator clears local
-/// credentials (AppModel.signOut) even if the POST fails.
+/// Server info, theme/layout prefs (synced via /api/prefs),
+/// password change, settings export, version-update banner,
+/// sign out. Sign-out POSTs /logout (best effort) then calls
+/// `onSignOut` so the integrator clears local credentials
+/// (AppModel.signOut) even if the POST fails.
 struct SettingsView: View {
     let api: APIClient
     var onSignOut: () -> Void
 
+    @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
     @State private var settings: ServerSettings?
     @State private var version: String?
+    @State private var baselineVersion: String?
+    @State private var updateAvailable = false
+    @State private var prefs: [String: String] = [:]
+    @State private var prefsLoaded = false
     @State private var error: String?
+    @State private var notice: String?
     @State private var confirmingSignOut = false
+    @State private var showingChangePassword = false
+    @State private var exportText: String?
+    @State private var exporting = false
     @State private var busy = false
+
+    private var theme: AppTheme {
+        AppTheme(rawValue: themeRaw) ?? .warm
+    }
 
     var body: some View {
         Form {
+            if updateAvailable {
+                Section {
+                    Label("服务器已更新到 \(version ?? "新版本")，请刷新或重连",
+                          systemImage: "arrow.down.circle.fill")
+                        .foregroundStyle(.orange)
+                    Button("知道了") {
+                        baselineVersion = version
+                        updateAvailable = false
+                    }
+                }
+            }
             Section("服务器") {
                 LabeledContent("地址", value: api.config.baseURL.absoluteString)
                 LabeledContent("凭据类型",
@@ -22,6 +49,38 @@ struct SettingsView: View {
                 LabeledContent("版本", value: version ?? "…")
                 if let release = settings?.release {
                     LabeledContent("Release", value: release)
+                }
+            }
+            Section {
+                themePicker
+            } header: {
+                Text("主题")
+            } footer: {
+                Text("与 Web 控制台共用同一偏好，切换会同步到服务器（/api/prefs）。")
+            }
+            Section("布局与偏好") {
+                prefPicker("布局", key: "layout", choices: [
+                    ("auto", "自动"), ("classic", "经典"),
+                    ("compact", "紧凑"), ("workbench", "工作台"),
+                ])
+                prefPicker("侧栏", key: "sidebar", choices: [
+                    ("pane", "显示"), ("none", "隐藏"),
+                ])
+                prefPicker("悬停预览延迟", key: "preview", choices: [
+                    ("off", "关闭"), ("1", "1 秒"),
+                    ("2", "2 秒"), ("3", "3 秒"),
+                ])
+                prefPicker("文件直连传输", key: "transfer", choices: [
+                    ("off", "关闭"), ("on", "开启"),
+                ])
+                prefPicker("手动检查提问", key: "manual_inspect", choices: [
+                    ("off", "关闭"), ("on", "开启"),
+                ])
+                if !prefsLoaded {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("偏好加载中…").foregroundStyle(.secondary)
+                    }
                 }
             }
             Section("服务端配置") {
@@ -42,6 +101,34 @@ struct SettingsView: View {
                     }
                 }
             }
+            Section("账号与数据") {
+                Button("修改登录密码") { showingChangePassword = true }
+                Button(exporting ? "导出中…" : "导出设置 JSON") {
+                    exportSettings()
+                }
+                .disabled(exporting)
+                if let exportText {
+                    Text(exportText)
+                        .font(.caption2.monospaced())
+                        .lineLimit(8)
+                        .textSelection(.enabled)
+                    ShareLink(item: exportText) {
+                        Label("分享导出 JSON…",
+                              systemImage: "square.and.arrow.up")
+                    }
+                    Button {
+                        UIPasteboard.general.string = exportText
+                        notice = "导出 JSON 已复制"
+                    } label: {
+                        Label("复制导出 JSON", systemImage: "doc.on.doc")
+                    }
+                }
+            } footer: {
+                Text("导出包含主机凭据明文，请妥善保管。Web 端导出时会先加密；加密导入在 iOS 上暂未实现，请在 Web 控制台导入。")
+            }
+            if let notice {
+                Section { Text(notice).foregroundStyle(.green) }
+            }
             if let error {
                 Section { Text(error).foregroundStyle(.red) }
             }
@@ -57,15 +144,99 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("设置")
+        .appThemed()
         .confirmationDialog("退出登录？",
                             isPresented: $confirmingSignOut,
                             titleVisibility: .visible) {
             Button("退出登录", role: .destructive) { signOut() }
             Button("取消", role: .cancel) {}
         }
+        .sheet(isPresented: $showingChangePassword) {
+            ChangePasswordView(api: api) {
+                notice = "密码已修改，其他设备需重新登录"
+            }
+        }
         .refreshable { await load() }
         .task { await load() }
+        .task { await pollVersion() }
     }
+
+    // MARK: - theme
+
+    private var themePicker: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)],
+                  spacing: 10) {
+            ForEach(AppTheme.allCases) { candidate in
+                Button {
+                    selectTheme(candidate)
+                } label: {
+                    VStack(spacing: 6) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(candidate.pageColor)
+                            Circle()
+                                .fill(candidate.accentColor)
+                                .frame(width: 22, height: 22)
+                        }
+                        .frame(height: 44)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(candidate == theme
+                                            ? candidate.accentColor
+                                            : Color.secondary.opacity(0.3),
+                                        lineWidth: candidate == theme ? 2.5 : 1)
+                        }
+                        Text(candidate.label)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(candidate.hint)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func selectTheme(_ candidate: AppTheme) {
+        themeRaw = candidate.rawValue
+        prefs["theme"] = candidate.rawValue
+        syncPrefs(["theme": candidate.rawValue])
+    }
+
+    // MARK: - prefs
+
+    private func prefPicker(_ title: String, key: String,
+                            choices: [(String, String)]) -> some View {
+        Picker(title, selection: Binding(
+            get: { prefs[key] ?? choices.first?.0 ?? "" },
+            set: { value in
+                prefs[key] = value
+                syncPrefs([key: value])
+            })) {
+            ForEach(choices, id: \.0) { choice in
+                Text(choice.1).tag(choice.0)
+            }
+        }
+        .disabled(!prefsLoaded)
+    }
+
+    private func syncPrefs(_ changes: [String: String]) {
+        Task {
+            do {
+                prefs = try await api.updatePrefs(changes)
+                error = nil
+            } catch {
+                self.error = "偏好同步失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - load / version poll / export / sign out
 
     private func load() async {
         do {
@@ -74,7 +245,51 @@ struct SettingsView: View {
         } catch {
             self.error = error.localizedDescription
         }
-        version = try? await api.version()
+        if let fetched = try? await api.prefs() {
+            prefs = fetched
+            prefsLoaded = true
+            // Server theme wins on load (another device may have set it).
+            if let serverTheme = fetched["theme"],
+               AppTheme(rawValue: serverTheme) != nil {
+                themeRaw = serverTheme
+            }
+        }
+        if let current = try? await api.version() {
+            version = current
+            if baselineVersion == nil {
+                baselineVersion = current
+            }
+        }
+    }
+
+    /// Poll /api/version like the web console; a change against the
+    /// baseline seen at load means the server was redeployed.
+    private func pollVersion() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(60))
+            if Task.isCancelled { return }
+            guard let current = try? await api.version() else { continue }
+            version = current
+            if let baseline = baselineVersion, current != baseline {
+                updateAvailable = true
+            } else if baselineVersion == nil {
+                baselineVersion = current
+            }
+        }
+    }
+
+    private func exportSettings() {
+        exporting = true
+        error = nil
+        Task {
+            do {
+                exportText = try await api.exportSettingsJSON()
+                notice = "导出完成（包含凭据明文，注意保管）"
+            } catch {
+                self.error = error.localizedDescription
+            }
+            exporting = false
+        }
     }
 
     private func signOut() {
@@ -85,6 +300,78 @@ struct SettingsView: View {
             try? await api.logout()
             busy = false
             onSignOut()
+        }
+    }
+}
+
+private struct ChangePasswordView: View {
+    let api: APIClient
+    var onChanged: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var current = ""
+    @State private var next = ""
+    @State private var confirm = ""
+    @State private var error: String?
+    @State private var busy = false
+
+    private var valid: Bool {
+        !current.isEmpty && next.count >= 6 && next == confirm
+            && next != current
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    SecureField("当前密码", text: $current)
+                    SecureField("新密码（至少 6 位）", text: $next)
+                    SecureField("再次输入新密码", text: $confirm)
+                } footer: {
+                    Text("修改后其他设备的登录会话失效，本机保持登录。")
+                }
+                if !next.isEmpty && next.count < 6 {
+                    Section {
+                        Text("新密码至少 6 位")
+                            .font(.caption).foregroundStyle(.red)
+                    }
+                }
+                if !confirm.isEmpty && next != confirm {
+                    Section {
+                        Text("两次输入的新密码不一致")
+                            .font(.caption).foregroundStyle(.red)
+                    }
+                }
+                if let error {
+                    Section { Text(error).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("修改登录密码")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(busy ? "修改中…" : "修改") { change() }
+                        .disabled(busy || !valid)
+                }
+            }
+        }
+    }
+
+    private func change() {
+        busy = true
+        error = nil
+        Task {
+            do {
+                try await api.changePassword(current: current, next: next)
+                onChanged()
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
+            busy = false
         }
     }
 }

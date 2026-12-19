@@ -1,11 +1,15 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import WebKit
+import PDFKit
 
 /// File browser for one pane: navigate from the pane's cwd, preview
 /// text/images, download/share, rename, delete, upload.
 struct FilesView: View {
     let client: APIClient
     let pane: Pane
+    /// Start directory (path-link dispatch); nil = pane cwd.
+    var initialPath: String? = nil
 
     @State private var listing: FileListing?
     @State private var showHidden = false
@@ -18,6 +22,11 @@ struct FilesView: View {
     @State private var deleteEntry: FileEntry?
     @State private var shareItem: ShareItem?
     @State private var importing = false
+    @State private var pathText = ""
+    @State private var selecting = false
+    @State private var selected: Set<String> = []
+    @State private var batchDeleteConfirm = false
+    @State private var uploadStatus: String?
 
     private struct ShareItem: Identifiable {
         let url: URL
@@ -26,6 +35,35 @@ struct FilesView: View {
 
     var body: some View {
         List {
+            Section {
+                HStack(spacing: 8) {
+                    TextField("路径", text: $pathText)
+                        .font(.caption.monospaced())
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .submitLabel(.go)
+                        .onSubmit { Task { await load(path: pathText) } }
+                    Button("跳转") { Task { await load(path: pathText) } }
+                        .font(.caption)
+                        .disabled(pathText.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            if selecting, let listing {
+                Section {
+                    HStack {
+                        Text("已选 \(selected.count) 项").font(.caption)
+                        Spacer()
+                        Button(selected.count == listing.entries.count ? "取消全选" : "全选") {
+                            if selected.count == listing.entries.count {
+                                selected = []
+                            } else {
+                                selected = Set(listing.entries.map(\.path))
+                            }
+                        }
+                        .font(.caption)
+                    }
+                }
+            }
             if let listing {
                 if let parent = listing.parent {
                     Button {
@@ -52,6 +90,24 @@ struct FilesView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                if selecting {
+                    Button {
+                        Task { await zipSelected() }
+                    } label: { Image(systemName: "archivebox") }
+                    .accessibilityLabel("打包 zip")
+                    .disabled(selected.isEmpty || busy)
+                    Button(role: .destructive) {
+                        batchDeleteConfirm = true
+                    } label: { Image(systemName: "trash") }
+                    .accessibilityLabel("批量删除")
+                    .disabled(selected.isEmpty || busy)
+                    Button("完成") {
+                        selecting = false
+                        selected = []
+                    }
+                } else {
+                    Button("选择") { selecting = true }
+                }
                 Button {
                     showHidden.toggle()
                     Task { await load(path: listing?.path) }
@@ -81,11 +137,19 @@ struct FilesView: View {
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(.red.opacity(0.85), in: Capsule())
                     .padding(.bottom, 12)
+            } else if let uploadStatus {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(uploadStatus).font(.caption)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(.thinMaterial, in: Capsule())
+                .padding(.bottom, 12)
             } else if busy {
                 ProgressView().padding(.bottom, 12)
             }
         }
-        .task { await load(path: nil) }
+        .task { await load(path: initialPath) }
         .refreshable { await load(path: listing?.path) }
         .sheet(item: $previewEntry) { entry in
             FilePreviewView(client: client, pane: pane, entry: entry)
@@ -132,16 +196,26 @@ struct FilesView: View {
             }
             Button("取消", role: .cancel) { deleteEntry = nil }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.item],
-                      allowsMultipleSelection: false) { result in
-            switch result {
-            case .success(let urls):
-                guard let url = urls.first, let dir = listing?.path else { return }
+        .confirmationDialog("删除选中的 \(selected.count) 项？",
+                            isPresented: $batchDeleteConfirm, titleVisibility: .visible) {
+            Button("递归删除", role: .destructive) {
+                let paths = Array(selected)
                 Task {
                     await perform {
-                        _ = try await client.uploadFile(pane: pane, fileURL: url, directory: dir)
+                        try await client.deleteFiles(pane: pane, paths: paths, recursive: true)
                     }
+                    selected = []
+                    selecting = false
                 }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.item],
+                      allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls):
+                guard !urls.isEmpty, let dir = listing?.path else { return }
+                Task { await uploadMany(urls, directory: dir) }
             case .failure(let err):
                 error = err.localizedDescription
             }
@@ -159,15 +233,27 @@ struct FilesView: View {
     @ViewBuilder
     private func row(_ entry: FileEntry) -> some View {
         Button {
-            if entry.isDirectory {
+            if selecting {
+                if selected.contains(entry.path) {
+                    selected.remove(entry.path)
+                } else {
+                    selected.insert(entry.path)
+                }
+            } else if entry.isDirectory {
                 Task { await load(path: entry.path) }
-            } else if entry.isImage || entry.isTextLike {
+            } else if entry.isImage || entry.isTextLike
+                        || ["pdf", "html", "htm", "mp4", "mov", "m4v"].contains(entry.fileExtension) {
                 previewEntry = entry
             } else {
                 Task { await download(entry) }
             }
         } label: {
             HStack(spacing: 10) {
+                if selecting {
+                    Image(systemName: selected.contains(entry.path)
+                          ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(selected.contains(entry.path) ? .blue : .secondary)
+                }
                 Image(systemName: iconName(entry))
                     .foregroundStyle(entry.isDirectory ? .blue : .secondary)
                     .frame(width: 22)
@@ -225,6 +311,7 @@ struct FilesView: View {
         defer { loading = false }
         do {
             listing = try await client.listFiles(pane: pane, path: path, hidden: showHidden)
+            pathText = listing?.path ?? pathText
             error = nil
         } catch {
             self.error = error.localizedDescription
@@ -244,6 +331,38 @@ struct FilesView: View {
         }
     }
 
+    private func zipSelected() async {
+        guard let base = listing?.path else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let url = try await client.zipFiles(
+                pane: pane, paths: Array(selected), base: base)
+            error = nil
+            shareItem = ShareItem(url: url)
+            selecting = false
+            selected = []
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func uploadMany(_ urls: [URL], directory: String) async {
+        busy = true
+        defer { busy = false; uploadStatus = nil }
+        var failures: [String] = []
+        for (index, url) in urls.enumerated() {
+            uploadStatus = "上传 \(index + 1)/\(urls.count) \(url.lastPathComponent)"
+            do {
+                _ = try await client.uploadFile(pane: pane, fileURL: url, directory: directory)
+            } catch {
+                failures.append(url.lastPathComponent)
+            }
+        }
+        error = failures.isEmpty ? nil : "上传失败：\(failures.joined(separator: ", "))"
+        await load(path: listing?.path)
+    }
+
     private func download(_ entry: FileEntry) async {
         busy = true
         defer { busy = false }
@@ -257,8 +376,10 @@ struct FilesView: View {
     }
 }
 
-/// Inline preview: image via authenticated download, text truncated
-/// at 128 KiB with a notice, anything else offers download/share.
+/// Inline preview: image (pinch zoom), markdown rendered/source,
+/// HTML in a sandboxed WKWebView, PDF via PDFKit, video via
+/// AVPlayer, text via a 128 KiB Range read. Anything else offers
+/// download/share.
 struct FilePreviewView: View {
     let client: APIClient
     let pane: Pane
@@ -267,12 +388,25 @@ struct FilePreviewView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
     @State private var text: String?
+    @State private var html: String?
+    @State private var pdfDocument: PDFDocument?
+    @State private var videoURL: URL?
+    @State private var showSource = false
     @State private var truncated = false
     @State private var shareURL: URL?
     @State private var error: String?
     @State private var loading = true
 
     private static let textLimit = 128 * 1024
+    private var isMarkdown: Bool {
+        ["md", "markdown"].contains(entry.fileExtension)
+    }
+    private var isHTML: Bool {
+        ["html", "htm"].contains(entry.fileExtension)
+    }
+    private var isVideo: Bool {
+        ["mp4", "mov", "m4v", "webm"].contains(entry.fileExtension)
+    }
 
     var body: some View {
         NavigationStack {
@@ -280,11 +414,14 @@ struct FilePreviewView: View {
                 if loading {
                     ProgressView()
                 } else if let image {
-                    ScrollView([.vertical, .horizontal]) {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                    }
+                    ImageViewerView(image: image)
+                } else if let pdfDocument {
+                    PDFKitView(document: pdfDocument)
+                } else if let videoURL {
+                    VideoCardView(client: client, url: videoURL, title: entry.name)
+                        .padding()
+                } else if let html, !showSource {
+                    SandboxedHTMLView(html: html)
                 } else if let text {
                     VStack(spacing: 0) {
                         if truncated {
@@ -295,11 +432,18 @@ struct FilePreviewView: View {
                                 .background(.orange.opacity(0.12))
                         }
                         ScrollView {
-                            Text(text)
-                                .font(.system(.footnote, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if isMarkdown && !showSource {
+                                MarkdownView(text: text) { path in
+                                    await resolveMarkdownImage(path)
+                                }
                                 .padding()
+                            } else {
+                                Text(text)
+                                    .font(.system(.footnote, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding()
+                            }
                         }
                     }
                 } else {
@@ -323,7 +467,13 @@ struct FilePreviewView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { dismiss() }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if isMarkdown || isHTML {
+                        Button(showSource ? "渲染" : "源码") {
+                            showSource.toggle()
+                        }
+                        .font(.caption)
+                    }
                     if let shareURL {
                         ShareLink(item: shareURL) {
                             Image(systemName: "square.and.arrow.up")
@@ -342,20 +492,54 @@ struct FilePreviewView: View {
         .task { await loadPreview() }
     }
 
+    /// Markdown relative image: resolve against the md file's
+    /// directory, fetch bytes authenticated.
+    private func resolveMarkdownImage(_ path: String) async -> UIImage? {
+        let resolved: String
+        if path.hasPrefix("/") {
+            resolved = path
+        } else {
+            let dir = (entry.path as NSString).deletingLastPathComponent
+            resolved = dir + "/" + path
+        }
+        guard let data = try? await client.rawFileData(pane: pane, path: resolved) else {
+            return nil
+        }
+        return UIImage(data: data)
+    }
+
     private func loadPreview() async {
         defer { loading = false }
         do {
-            let data = try await client.rawFileData(pane: pane, path: entry.path)
-            if entry.isImage, let img = UIImage(data: data) {
-                image = img
+            if entry.fileExtension == "pdf" {
+                let data = try await client.rawFileData(pane: pane, path: entry.path)
+                if let doc = PDFDocument(data: data) {
+                    pdfDocument = doc
+                } else {
+                    error = "PDF 无法打开"
+                }
                 return
             }
-            if entry.isTextLike || entry.isImage {
-                truncated = data.count > Self.textLimit
-                let slice: Data = truncated ? Data(data.prefix(Self.textLimit)) : data
-                // Lossy UTF-8: a cut multi-byte sequence at the limit
-                // must not blank the whole preview.
-                text = String(decoding: slice, as: UTF8.self)
+            if isVideo {
+                // Download then play locally; remote auth headers do
+                // not reach AVPlayer reliably.
+                videoURL = try await client.downloadFile(pane: pane, entry: entry)
+                return
+            }
+            if entry.isImage {
+                let data = try await client.rawFileData(pane: pane, path: entry.path)
+                if let img = UIImage(data: data) {
+                    image = img
+                    return
+                }
+            }
+            if entry.isTextLike || isHTML || entry.isImage {
+                let (data, cut) = try await client.rawFilePrefix(
+                    pane: pane, path: entry.path, limit: Self.textLimit)
+                truncated = cut
+                let decoded = String(decoding: data, as: UTF8.self)
+                text = decoded
+                if isHTML { html = decoded }
                 return
             }
             shareURL = try await client.downloadFile(pane: pane, entry: entry)
@@ -370,5 +554,36 @@ struct FilePreviewView: View {
         } catch {
             self.error = error.localizedDescription
         }
+    }
+}
+
+/// Sandboxed HTML: JavaScript disabled, no base URL so relative
+/// subresources and network loads do not resolve.
+private struct SandboxedHTMLView: UIViewRepresentable {
+    let html: String
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.loadHTMLString(html, baseURL: nil)
+        return view
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+private struct PDFKitView: UIViewRepresentable {
+    let document: PDFDocument
+
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.document = document
+        view.autoScales = true
+        return view
+    }
+
+    func updateUIView(_ uiView: PDFView, context: Context) {
+        uiView.document = document
     }
 }

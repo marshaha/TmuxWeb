@@ -122,15 +122,17 @@ final class APIClient {
 
     // MARK: - panes & chat
 
-    func hosts(refresh: Bool = false) async throws -> [Host] {
-        let q = refresh ? [URLQueryItem(name: "refresh", value: "1")] : []
+    func hosts(refresh: Bool = false, host: String? = nil) async throws -> [Host] {
+        var q: [URLQueryItem] = []
+        if refresh { q.append(URLQueryItem(name: "refresh", value: "1")) }
+        if let host, !host.isEmpty { q.append(URLQueryItem(name: "host", value: host)) }
         let resp: HostsResponse = try await send(try request("/api/hosts", query: q))
         return resp.hosts
     }
 
     func transcript(pane: Pane, signature: String?, since: String?,
-                    wait: Int = 20) async throws -> TranscriptResponse {
-        var q = [URLQueryItem(name: "limit", value: "200"),
+                    wait: Int = 20, limit: Int = 200) async throws -> TranscriptResponse {
+        var q = [URLQueryItem(name: "limit", value: String(limit)),
                  URLQueryItem(name: "wait", value: String(wait))]
         if let signature { q.append(URLQueryItem(name: "sig", value: signature)) }
         if let since { q.append(URLQueryItem(name: "since", value: since)) }
@@ -195,8 +197,28 @@ final class APIClient {
     // MARK: - queue
 
     func queue(pane: Pane) async throws -> [QueueItem] {
-        let resp: QueueResponse = try await send(try request("/api/panes/\(pane.encodedId)/queue"))
-        return resp.items ?? []
+        try await queueFull(pane: pane).items ?? []
+    }
+
+    /// Queue plus Kimi's native screen queue when present.
+    func queueFull(pane: Pane) async throws -> QueueResponse {
+        try await send(try request("/api/panes/\(pane.encodedId)/queue"))
+    }
+
+    /// Kimi Ctrl+S: send its native queue into the running turn.
+    func steerNativeQueue(pane: Pane) async throws {
+        try await sendVoid(try request(
+            "/api/panes/\(pane.encodedId)/queue/native/steer", method: "POST"))
+    }
+
+    /// Live terminal tail with ANSI colour (busy progress view).
+    func tail(pane: Pane, lines: Int = 12) async throws -> String {
+        struct Tail: Decodable { var text: String?; var ansi: String? }
+        let resp: Tail = try await send(try request(
+            "/api/panes/\(pane.encodedId)/tail",
+            query: [URLQueryItem(name: "lines", value: String(lines)),
+                    URLQueryItem(name: "color", value: "1")]))
+        return resp.ansi ?? resp.text ?? ""
     }
 
     func enqueue(pane: Pane, text: String) async throws {

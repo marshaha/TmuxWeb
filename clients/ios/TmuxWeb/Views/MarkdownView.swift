@@ -10,6 +10,10 @@ import UIKit
 /// anything unrecognized renders as a paragraph, never dropped.
 struct MarkdownView: View {
 let text: String
+/// Resolves a local (relative/absolute) image path to bytes via
+/// the server; nil renders a placeholder. http(s) images load
+/// directly and never hit the resolver.
+var imageResolver: ((String) async -> UIImage?)? = nil
 
 var body: some View {
 VStack(alignment:.leading, spacing: 6) {
@@ -34,6 +38,8 @@ Text(InlineMarkdown.attributed(content))
 .frame(maxWidth:.infinity, alignment:.leading)
 case .code(let language, let code):
 CodeBlockView(language: language, code: code)
+case .image(let alt, let source):
+MarkdownImageView(alt: alt, source: source, resolver: imageResolver)
 case .table(let header, let rows):
 TableBlockView(header: header, rows: rows)
 case .listItem(let marker, let content, let indent):
@@ -79,7 +85,7 @@ let code: String
 var body: some View {
 VStack(alignment:.leading, spacing: 0) {
 HStack {
-Text(language ?? "code")
+Text(language == "mermaid" ? "mermaid 图表（源码，未渲染）" : (language ?? "code"))
 .font(.caption2.monospaced())
 .foregroundStyle(.secondary)
 Spacer()
@@ -95,7 +101,7 @@ systemImage: copied ? "checkmark" : "doc.on.doc")
 .padding(.horizontal, 8)
 .padding(.vertical, 4)
 ScrollView(.horizontal, showsIndicators: false) {
-Text(code)
+Text(CodeHighlighter.highlighted(code, language: language))
 .font(.caption.monospaced())
 .textSelection(.enabled)
 .padding(.horizontal, 8)
@@ -110,8 +116,20 @@ in: RoundedRectangle(cornerRadius: 8))
 private struct TableBlockView: View {
 let header: [String]
 let rows: [[String]]
+@State private var copied = false
 
 var body: some View {
+VStack(alignment:.trailing, spacing: 4) {
+Button {
+let tsv = ([header] + rows).map { $0.joined(separator: "\t") }
+.joined(separator: "\n")
+UIPasteboard.general.string = tsv
+copied = true
+} label: {
+Label(copied ? "已复制" : "复制 TSV",
+systemImage: copied ? "checkmark" : "doc.on.doc")
+.font(.caption2)
+}
 ScrollView(.horizontal, showsIndicators: false) {
 Grid(alignment:.leading, horizontalSpacing: 0, verticalSpacing: 0) {
 GridRow {
@@ -130,6 +148,7 @@ cellView(cell, header: false)
 .overlay {
 RoundedRectangle(cornerRadius: 6)
 .strokeBorder(Color.secondary.opacity(0.3))
+}
 }
 }
 }
@@ -205,6 +224,7 @@ case code(language: String?, code: String)
 case table(header: [String], rows: [[String]])
 case listItem(marker: String, content: String, indent: Int)
 case quote(String)
+case image(alt: String, source: String)
 case rule
 
 static func parse(_ text: String) -> [MarkdownBlock] {
@@ -261,6 +281,14 @@ blocks.append(.table(header: header, rows: rows))
 continue
 }
 
+// Standalone image line: ![alt](src)
+if let image = parseImageLine(trimmed) {
+flushParagraph()
+blocks.append(image)
+i += 1
+continue
+}
+
 if trimmed.isEmpty {
 flushParagraph()
 i += 1
@@ -313,6 +341,20 @@ flushParagraph()
 return blocks.isEmpty ? [.paragraph(text)] : blocks
 }
 
+private static func parseImageLine(_ trimmed: String) -> MarkdownBlock? {
+guard trimmed.hasPrefix("!["), trimmed.hasSuffix(")") else { return nil }
+guard let close = trimmed.range(of: "](") else { return nil }
+let alt = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 2)..<close.lowerBound])
+var source = String(trimmed[close.upperBound..<trimmed.index(before: trimmed.endIndex)])
+// Drop optional "title" part: ![alt](src "title")
+if let space = source.firstIndex(of: " ") {
+source = String(source[..<space])
+}
+source = source.trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+guard !source.isEmpty else { return nil }
+return .image(alt: alt, source: source)
+}
+
 private static func parseHeading(_ trimmed: String) -> MarkdownBlock? {
 var level = 0
 for c in trimmed {
@@ -333,7 +375,7 @@ for marker in ["- ", "* ", "+ "] where trimmed.hasPrefix(marker) {
 var content = String(trimmed.dropFirst(2))
 var bullet = "•"
 // Task list checkboxes.
-if content.hasPrefix("[] ") {
+if content.hasPrefix("[ ] ") {
 bullet = "☐"; content = String(content.dropFirst(4))
 } else if content.hasPrefix("[x] ") || content.hasPrefix("[X] ") {
 bullet = "☑"; content = String(content.dropFirst(4))
@@ -365,5 +407,137 @@ if s.hasPrefix("|") { s = String(s.dropFirst())}
 if s.hasSuffix("|") { s = String(s.dropLast())}
 return s.components(separatedBy: "|")
 .map { $0.trimmingCharacters(in:.whitespaces)}
+}
+}
+
+
+// MARK: - Markdown image
+
+private struct MarkdownImageView: View {
+let alt: String
+let source: String
+var resolver: ((String) async -> UIImage?)? = nil
+@State private var localImage: UIImage?
+@State private var failed = false
+
+var body: some View {
+Group {
+if source.hasPrefix("http://") || source.hasPrefix("https://"),
+let url = URL(string: source) {
+AsyncImage(url: url) { phase in
+switch phase {
+case .success(let image):
+image.resizable().scaledToFit()
+case .failure:
+placeholder
+default:
+ProgressView().frame(maxWidth:.infinity, minHeight: 80)
+}
+}
+} else if let localImage {
+Image(uiImage: localImage).resizable().scaledToFit()
+} else if failed {
+placeholder
+} else {
+ProgressView().frame(maxWidth:.infinity, minHeight: 80)
+}
+}
+.frame(maxWidth:.infinity, alignment:.leading)
+.task {
+guard !source.hasPrefix("http://"), !source.hasPrefix("https://") else { return }
+if let resolver, let image = await resolver(source) {
+localImage = image
+} else {
+failed = true
+}
+}
+}
+
+private var placeholder: some View {
+Label(alt.isEmpty ? source : alt, systemImage: "photo")
+.font(.caption)
+.foregroundStyle(.secondary)
+.padding(8)
+.frame(maxWidth:.infinity, alignment:.leading)
+.background(Color.secondary.opacity(0.1),
+in: RoundedRectangle(cornerRadius: 8))
+}
+}
+
+// MARK: - Simple code highlighting
+
+/// Lightweight tokenizer: comments, strings, numbers and a shared
+/// keyword set get colors; everything else stays primary. Not a
+/// real parser — good enough for chat code blocks.
+enum CodeHighlighter {
+private static let keywords: Set<String> = [
+"func", "let", "var", "if", "else", "for", "while", "return",
+"class", "struct", "enum", "import", "from", "def", "async",
+"await", "try", "catch", "throw", "throws", "guard", "switch",
+"case", "break", "continue", "in", "of", "new", "public",
+"private", "static", "const", "fn", "impl", "match", "pub",
+"void", "int", "bool", "true", "false", "nil", "null", "None",
+"True", "False", "self", "this", "extends", "interface",
+"package", "go", "defer", "select", "type", "where",
+]
+
+static func highlighted(_ code: String, language: String?) -> AttributedString {
+var result = AttributedString()
+for (index, line) in code.components(separatedBy: "\n").enumerated() {
+if index > 0 { result += AttributedString("\n") }
+result += highlightedLine(line)
+}
+return result
+}
+
+private static func highlightedLine(_ line: String) -> AttributedString {
+var result = AttributedString()
+let chars = Array(line)
+var i = 0
+func append(_ text: String, color: Color?) {
+var part = AttributedString(text)
+if let color { part.foregroundColor = color }
+result += part
+}
+while i < chars.count {
+let c = chars[i]
+// Line comments: // or # (not inside strings, handled by order)
+if (c == "/" && i + 1 < chars.count && chars[i + 1] == "/") || c == "#" {
+append(String(chars[i...]), color: .secondary)
+return result
+}
+// Strings
+if c == "\"" || c == "'" || c == "`" {
+var j = i + 1
+while j < chars.count && chars[j] != c {
+if chars[j] == "\\" { j += 1 }
+j += 1
+}
+let end = min(j + 1, chars.count)
+append(String(chars[i..<end]), color: .orange)
+i = end
+continue
+}
+// Numbers
+if c.isNumber {
+var j = i
+while j < chars.count && (chars[j].isNumber || chars[j] == "." || chars[j] == "_") { j += 1 }
+append(String(chars[i..<j]), color: .purple)
+i = j
+continue
+}
+// Identifiers / keywords
+if c.isLetter || c == "_" {
+var j = i
+while j < chars.count && (chars[j].isLetter || chars[j].isNumber || chars[j] == "_") { j += 1 }
+let word = String(chars[i..<j])
+append(word, color: keywords.contains(word) ? .blue : nil)
+i = j
+continue
+}
+append(String(c), color: nil)
+i += 1
+}
+return result
 }
 }

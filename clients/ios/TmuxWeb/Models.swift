@@ -45,9 +45,27 @@ struct Host: Decodable, Identifiable, Hashable {
     var status: String?
     var error: String?
     var panes: [Pane]?
+    /// dsh structured chats ride on the owner host row.
+    var chatSessions: [DSHSession]?
 
     var displayName: String { name ?? id }
     var isOnline: Bool { status == nil || status == "online" }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, kind, status, error, panes
+        case chatSessions = "chat_sessions"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.flexibleString(forKey: .id) ?? ""
+        name = c.flexibleString(forKey: .name)
+        kind = c.flexibleString(forKey: .kind)
+        status = c.flexibleString(forKey: .status)
+        error = c.flexibleString(forKey: .error)
+        panes = try? c.decode([Pane].self, forKey: .panes)
+        chatSessions = try? c.decode([DSHSession].self, forKey: .chatSessions)
+    }
 }
 
 struct HostsResponse: Decodable {
@@ -68,6 +86,7 @@ struct Pane: Decodable, Identifiable, Hashable {
     var command: String?
     var path: String?
     var provider: String?
+    var botChat: String?
     var capabilities: Capabilities?
 
     struct Capabilities: Decodable, Hashable {
@@ -100,6 +119,7 @@ struct Pane: Decodable, Identifiable, Hashable {
         case hostName = "host_name"
         case windowName = "window_name"
         case customName = "custom_name"
+        case botChat = "bot_chat"
     }
 
     init(id: String) { self.id = id }
@@ -119,6 +139,7 @@ struct Pane: Decodable, Identifiable, Hashable {
         command = c.flexibleString(forKey: .command)
         path = c.flexibleString(forKey: .path)
         provider = c.flexibleString(forKey: .provider)
+        botChat = c.flexibleString(forKey: .botChat)
         capabilities = try? c.decode(Capabilities.self, forKey: .capabilities)
     }
 
@@ -127,6 +148,8 @@ struct Pane: Decodable, Identifiable, Hashable {
         if let title, !title.isEmpty { return title }
         return windowName ?? session ?? id
     }
+
+    var isBot: Bool { botChat != nil && !(botChat ?? "").isEmpty }
 
     var hasChat: Bool { capabilities?.transcript ?? (provider != nil) }
 
@@ -176,6 +199,37 @@ struct ChatMessage: Decodable, Identifiable, Hashable {
     }
 }
 
+/// Background Enter-retry state for a pasted-but-not-submitted
+/// message (tmux_web.py BackgroundResend.status).
+struct ResendState: Decodable {
+    /// "retrying" | "submitted" | "failed" | "superseded"
+    var status: String?
+    var presses: Int?
+    var reason: String?
+
+    enum CodingKeys: String, CodingKey { case status, presses, reason }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        status = c.flexibleString(forKey: .status)
+        presses = c.flexibleInt(forKey: .presses)
+        reason = c.flexibleString(forKey: .reason)
+    }
+}
+
+struct OpenQuestion: Decodable, Identifiable {
+    var id: String
+    var text: String?
+
+    enum CodingKeys: String, CodingKey { case id, text }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.flexibleString(forKey: .id) ?? UUID().uuidString
+        text = c.flexibleString(forKey: .text)
+    }
+}
+
 struct TranscriptResponse: Decodable {
     var messages: [ChatMessage]?
     var signature: String?
@@ -185,12 +239,37 @@ struct TranscriptResponse: Decodable {
     var hasMore: Bool?
     var sessionId: String?
     var longPoll: Bool?
+    var provider: String?
+    var model: String?
+    /// Turn start; ISO string or epoch depending on provider.
+    var waitingSince: String?
+    var resend: ResendState?
+    var openQuestions: [OpenQuestion]?
 
     enum CodingKeys: String, CodingKey {
-        case messages, signature, unchanged, incremental, waiting
+        case messages, signature, unchanged, incremental, waiting, provider, model, resend
         case hasMore = "has_more"
         case sessionId = "session_id"
         case longPoll = "long_poll"
+        case waitingSince = "waiting_since"
+        case openQuestions = "open_questions"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        messages = try? c.decode([ChatMessage].self, forKey: .messages)
+        signature = c.flexibleString(forKey: .signature)
+        unchanged = c.flexibleBool(forKey: .unchanged)
+        incremental = c.flexibleBool(forKey: .incremental)
+        waiting = c.flexibleBool(forKey: .waiting)
+        hasMore = c.flexibleBool(forKey: .hasMore)
+        sessionId = c.flexibleString(forKey: .sessionId)
+        longPoll = c.flexibleBool(forKey: .longPoll)
+        provider = c.flexibleString(forKey: .provider)
+        model = c.flexibleString(forKey: .model)
+        waitingSince = c.flexibleString(forKey: .waitingSince)
+        resend = try? c.decode(ResendState.self, forKey: .resend)
+        openQuestions = try? c.decode([OpenQuestion].self, forKey: .openQuestions)
     }
 }
 
@@ -288,9 +367,16 @@ struct PromptOption: Decodable {
     var description: String?
     var checked: Bool?
     var recommended: Bool?
+    var opensInput: Bool?
+    var nativeOnly: Bool?
+    var meta: String?
+    var key: String?
+    var number: String?
 
     enum CodingKeys: String, CodingKey {
-        case label, index, selected, description, checked, recommended
+        case label, index, selected, description, checked, recommended, meta, key, number
+        case opensInput = "opens_input"
+        case nativeOnly = "native_only"
     }
 
     init(from decoder: Decoder) throws {
@@ -301,6 +387,39 @@ struct PromptOption: Decodable {
         description = c.flexibleString(forKey: .description)
         checked = c.flexibleBool(forKey: .checked)
         recommended = c.flexibleBool(forKey: .recommended)
+        opensInput = c.flexibleBool(forKey: .opensInput)
+        nativeOnly = c.flexibleBool(forKey: .nativeOnly)
+        meta = c.flexibleString(forKey: .meta)
+        key = c.flexibleString(forKey: .key)
+        number = c.flexibleString(forKey: .number)
+    }
+}
+
+/// Cursor-menu navigation ticket (terminal-selection). Present when
+/// the menu can be positioned precisely instead of key-stepped.
+struct PromptNavigation: Decodable {
+    var identity: String?
+    var snapshot: String?
+    var state: String?
+    var checked: [Bool]?
+    var locked: [Int]?
+    var submit: Int?
+    var confirmCache: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case identity, snapshot, state, checked, locked, submit
+        case confirmCache = "confirm_cache"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        identity = c.flexibleString(forKey: .identity)
+        snapshot = c.flexibleString(forKey: .snapshot)
+        state = c.flexibleString(forKey: .state)
+        checked = try? c.decode([Bool].self, forKey: .checked)
+        locked = try? c.decode([Int].self, forKey: .locked)
+        submit = c.flexibleInt(forKey: .submit)
+        confirmCache = c.flexibleBool(forKey: .confirmCache)
     }
 }
 
@@ -315,10 +434,21 @@ struct Prompt: Decodable {
     var readOnly: Bool?
     var verified: Bool?
     var descriptions: [String]?
+    var questionCount: Int?
+    var checked: [Bool]?
+    var choices: [String]?
+    var cursor: Bool?
+    var more: Bool?
+    var summary: String?
+    var blockingReason: String?
+    var navigation: PromptNavigation?
 
     enum CodingKeys: String, CodingKey {
-        case kind, title, hint, options, selected, revision, source, verified, descriptions
+        case kind, title, hint, options, selected, revision, source, verified
+        case descriptions, checked, choices, cursor, more, summary, navigation
         case readOnly = "read_only"
+        case questionCount = "question_count"
+        case blockingReason = "blocking_reason"
     }
 
     init(from decoder: Decoder) throws {
@@ -333,6 +463,14 @@ struct Prompt: Decodable {
         readOnly = c.flexibleBool(forKey: .readOnly)
         verified = c.flexibleBool(forKey: .verified)
         descriptions = try? c.decode([String].self, forKey: .descriptions)
+        questionCount = c.flexibleInt(forKey: .questionCount)
+        checked = try? c.decode([Bool].self, forKey: .checked)
+        choices = try? c.decode([String].self, forKey: .choices)
+        cursor = c.flexibleBool(forKey: .cursor)
+        more = c.flexibleBool(forKey: .more)
+        summary = c.flexibleString(forKey: .summary)
+        blockingReason = c.flexibleString(forKey: .blockingReason)
+        navigation = try? c.decode(PromptNavigation.self, forKey: .navigation)
     }
 
     /// Only verified menus from known structured sources may be
@@ -456,7 +594,31 @@ struct QueueItem: Decodable, Identifiable {
     }
 }
 
+/// Kimi's own screen queue (providers/kimi_screen.native_queue).
+struct NativeQueue: Decodable {
+    var items: [String]
+    var steer: Bool
+
+    enum CodingKeys: String, CodingKey { case items, steer }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = (try? c.decode([String].self, forKey: .items)) ?? []
+        steer = c.flexibleBool(forKey: .steer) ?? false
+    }
+}
+
 struct QueueResponse: Decodable {
     var pane: String?
     var items: [QueueItem]?
+    var native: NativeQueue?
+
+    enum CodingKeys: String, CodingKey { case pane, items, native }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pane = c.flexibleString(forKey: .pane)
+        items = try? c.decode([QueueItem].self, forKey: .items)
+        native = try? c.decode(NativeQueue.self, forKey: .native)
+    }
 }
