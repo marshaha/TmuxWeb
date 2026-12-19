@@ -3,6 +3,25 @@ import Foundation
 // Tolerant models for the contract in clients/CONTRACT.md.
 // The server adds fields freely; every field here is optional unless
 // the contract guarantees it, and unknown fields are ignored.
+// Several server fields are stringly-typed (tmux format output) or
+// mixed across providers (timestamps), so decoding accepts both
+// string and number forms — a single type mismatch must not take
+// down the whole payload.
+
+extension KeyedDecodingContainer {
+    func flexibleString(forKey key: Key) -> String? {
+        if let s = try? decode(String.self, forKey: key) { return s }
+        if let n = try? decode(Int.self, forKey: key) { return String(n) }
+        if let d = try? decode(Double.self, forKey: key) { return String(d) }
+        return nil
+    }
+
+    func flexibleInt(forKey key: Key) -> Int? {
+        if let n = try? decode(Int.self, forKey: key) { return n }
+        if let s = try? decode(String.self, forKey: key) { return Int(s) }
+        return nil
+    }
+}
 
 struct Host: Decodable, Identifiable, Hashable {
     let id: String
@@ -28,7 +47,7 @@ struct Pane: Decodable, Identifiable, Hashable {
     var session: String?
     var window: String?
     var windowName: String?
-    var index: Int?
+    var index: String?
     var title: String?
     var customName: String?
     var command: String?
@@ -58,6 +77,24 @@ struct Pane: Decodable, Identifiable, Hashable {
     }
 
     init(id: String) { self.id = id }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.flexibleString(forKey: .id) ?? ""
+        number = c.flexibleInt(forKey: .number)
+        hostId = c.flexibleString(forKey: .hostId)
+        hostName = c.flexibleString(forKey: .hostName)
+        session = c.flexibleString(forKey: .session)
+        window = c.flexibleString(forKey: .window)
+        windowName = c.flexibleString(forKey: .windowName)
+        index = c.flexibleString(forKey: .index)
+        title = c.flexibleString(forKey: .title)
+        customName = c.flexibleString(forKey: .customName)
+        command = c.flexibleString(forKey: .command)
+        path = c.flexibleString(forKey: .path)
+        provider = c.flexibleString(forKey: .provider)
+        capabilities = try? c.decode(Capabilities.self, forKey: .capabilities)
+    }
 
     var displayTitle: String {
         if let customName, !customName.isEmpty { return customName }
@@ -93,9 +130,9 @@ struct ChatMessage: Decodable, Identifiable, Hashable {
         } else {
             id = UUID().uuidString
         }
-        role = try? c.decode(String.self, forKey: .role)
-        text = try? c.decode(String.self, forKey: .text)
-        timestamp = try? c.decode(String.self, forKey: .timestamp)
+        role = c.flexibleString(forKey: .role)
+        text = c.flexibleString(forKey: .text)
+        timestamp = c.flexibleString(forKey: .timestamp)
     }
 }
 

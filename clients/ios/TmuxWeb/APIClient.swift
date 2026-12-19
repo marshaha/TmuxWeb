@@ -60,7 +60,21 @@ final class APIClient {
     private func send<T: Decodable>(_ req: URLRequest) async throws -> T {
         let (data, response) = try await session.data(for: req)
         try check(response, data: data)
-        return try JSONDecoder().decode(T.self, from: data)
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch let error as DecodingError {
+            // Surface the failing key path instead of the generic
+            // "data couldn't be read" — field drift is expected.
+            let path = req.url?.path ?? "?"
+            switch error {
+            case .typeMismatch(_, let ctx), .valueNotFound(_, let ctx),
+                 .keyNotFound(_, let ctx), .dataCorrupted(let ctx):
+                let keys = ctx.codingPath.map(\.stringValue).joined(separator: ".")
+                throw APIError.http(0, "\(path) 解码失败 \(keys): \(ctx.debugDescription)")
+            @unknown default:
+                throw APIError.http(0, "\(path) 解码失败: \(error.localizedDescription)")
+            }
+        }
     }
 
     private func sendVoid(_ req: URLRequest) async throws {
