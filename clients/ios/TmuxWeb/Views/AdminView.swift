@@ -574,7 +574,7 @@ private struct FedTokenFormView: View {
                         Text("永久").tag(0)
                     }
                 }
-                Section("权限范围") {
+                Section {
                     ForEach(allScopes, id: \.self) { scope in
                         Toggle(scope, isOn: Binding(
                             get: { scopes.contains(scope) },
@@ -583,6 +583,8 @@ private struct FedTokenFormView: View {
                                 else { scopes.remove(scope) }
                             }))
                     }
+                } header: {
+                    Text("权限范围")
                 } footer: {
                     Text("超出本机开放政策的范围会被服务端拒绝，先在政策区打开对应开关。")
                 }
