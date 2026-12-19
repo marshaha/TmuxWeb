@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -24,14 +24,32 @@ jobs:
       - name: Generate project
         working-directory: clients/ios
         run: xcodegen generate
-      - name: Build (iOS Simulator, unsigned)
+      - name: Build (iOS device, unsigned)
         working-directory: clients/ios
         run: |
           xcodebuild \
             -project TmuxWeb.xcodeproj \
             -scheme TmuxWeb \
-            -destination 'generic/platform=iOS Simulator' \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
             -derivedDataPath DerivedData \
             CODE_SIGNING_ALLOWED=NO \
             -skipPackagePluginValidation \
             build
+      - name: Package unsigned IPA
+        working-directory: clients/ios
+        run: |
+          mkdir -p Payload
+          cp -R DerivedData/Build/Products/Release-iphoneos/TmuxWeb.app Payload/
+          zip -qr TmuxWeb-unsigned.ipa Payload
+          ls -lh TmuxWeb-unsigned.ipa
+      - name: Publish to ios-ci prerelease
+        working-directory: clients/ios
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view ios-ci >/dev/null 2>&1 || \
+            gh release create ios-ci --prerelease \
+              --title "iOS CI build (unsigned)" \
+              --notes "Unsigned IPA from CI. Re-sign with AltStore/Sideloadly or install via TrollStore."
+          gh release upload ios-ci TmuxWeb-unsigned.ipa --clobber
