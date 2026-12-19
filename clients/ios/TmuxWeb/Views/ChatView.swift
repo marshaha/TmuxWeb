@@ -82,6 +82,12 @@ struct ChatView: View {
     // Native (Kimi screen) queue.
     @State private var nativeQueue: NativeQueue?
 
+    // Relay sender ledger woven into the timeline.
+    @State private var relayCalls: [RelayCall] = []
+    @State private var relayRevision = ""
+    @State private var transcriptSessionId: String?
+    @State private var relayLedgerKey = ""
+
     @FocusState private var composerFocused: Bool
     @State private var pasteboardHasImage = false
 
@@ -102,11 +108,17 @@ struct ChatView: View {
                             .disabled(loadingEarlier)
                             .frame(maxWidth: .infinity)
                         }
-                        ForEach(messages) { message in
-                            MessageRow(client: client, pane: pane, message: message,
-                                       highlighted: isSearchHit(message),
-                                       onEdit: { draft = $0 })
-                                .id(message.id)
+                        ForEach(RelayTimeline.build(messages: messages, calls: relayCalls)) { item in
+                            switch item {
+                            case .message(let message):
+                                MessageRow(client: client, pane: pane, message: message,
+                                           highlighted: isSearchHit(message),
+                                           onEdit: { draft = $0 })
+                                    .id(message.id)
+                            case .relay(let call):
+                                RelayLedgerCard(client: client, pane: pane, call: call)
+                                    .id(item.id)
+                            }
                         }
                         ForEach(optimistic) { bubble in
                             OptimisticRow(bubble: bubble) {
@@ -253,6 +265,7 @@ struct ChatView: View {
             }
         }
         .task { await pollLoop() }
+        .task { await pollRelayLedger() }
         .task { await pollQueue() }
         .task { await pollAnswerState() }
         .task { await pollTail() }
@@ -1041,6 +1054,31 @@ struct ChatView: View {
         return iso.date(from: raw)
     }
 
+    /// Sender ledger refresh at the web cadence (9s). The key
+    /// mirrors web refreshSenderLedger: pane + session + first
+    /// visible timestamp + has_more; a changed key resets the
+    /// revision so the server resends the full call list.
+    private func pollRelayLedger() async {
+        while !Task.isCancelled {
+            if let session = transcriptSessionId, !session.isEmpty {
+                let first = messages.first { $0.timestamp != nil }
+                    .flatMap { RelayTimeline.epoch($0.timestamp) } ?? 0
+                let key = "\(pane.id)|\(session)|\(first)|\(hasMore)"
+                if key != relayLedgerKey {
+                    relayLedgerKey = key
+                    relayRevision = ""
+                }
+                if let result = try? await client.relayHistory(
+                    pane: pane, session: session, first: first,
+                    hasMore: hasMore, revision: relayRevision) {
+                    if let revision = result.revision { relayRevision = revision }
+                    if let calls = result.calls { relayCalls = calls }
+                }
+            }
+            try? await Task.sleep(for: .seconds(9))
+        }
+    }
+
     /// Long-poll loop per CONTRACT.md: sig + since + wait.
     /// Unchanged stubs cost a few dozen bytes; incremental responses
     /// append; anything else replaces the list.
@@ -1051,6 +1089,7 @@ struct ChatView: View {
                     pane: pane, signature: signature,
                     since: messages.last?.id, wait: 20, limit: limit)
                 signature = resp.signature ?? signature
+                if let sessionId = resp.sessionId { transcriptSessionId = sessionId }
                 waiting = resp.waiting ?? waiting
                 if let hasMore = resp.hasMore { self.hasMore = hasMore }
                 if let provider = resp.provider { providerName = provider }
@@ -1127,7 +1166,9 @@ struct MessageRow: View {
     var onEdit: ((String) -> Void)?
 
     var body: some View {
-        if message.role == "activity" || message.role == "audit" {
+        if let wire = RelayWire.parse(message) {
+            RelayWireRow(wire: wire)
+        } else if message.role == "activity" || message.role == "audit" {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: message.role == "audit" ? "checkmark.shield" : "bolt")
                     .font(.caption2)

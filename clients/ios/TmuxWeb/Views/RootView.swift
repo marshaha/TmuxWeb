@@ -319,6 +319,8 @@ struct PaneListView: View {
     @State private var closeCandidate: Pane?
     @State private var jumpText = ""
     @State private var showJump = false
+    @State private var contentHits: [String: PaneContentHit] = [:]
+    @State private var contentProgress: PaneContentProgress?
 
     enum GroupMode: String, CaseIterable { case host = "主机", project = "项目" }
     enum SheetKind: String, Identifiable {
@@ -364,6 +366,20 @@ struct PaneListView: View {
         List {
             if let error {
                 Text(error).foregroundStyle(.red)
+            }
+            if let progress = contentProgress,
+               !search.trimmingCharacters(in: .whitespaces).isEmpty {
+                HStack(spacing: 8) {
+                    if !progress.finished { ProgressView() }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("\(progress.stage) · 正文 \(progress.done)/\(progress.total)")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if !progress.routeSummary.isEmpty {
+                            Text(progress.routeSummary)
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
             if search.isEmpty { recentsSection }
             favoritesSection
@@ -596,6 +612,7 @@ struct PaneListView: View {
             .task { await poll() }
             .task { await pollStatuses() }
             .task { await loadAux() }
+            .task(id: search) { await sidebarContentSearch() }
         }
     }
 
@@ -1137,7 +1154,21 @@ struct PaneListView: View {
     private func paneLink(_ pane: Pane) -> some View {
         NavigationLink(value: pane) {
             HStack(spacing: 6) {
-                PaneRow(pane: pane, status: statuses[pane.id])
+                VStack(alignment: .leading, spacing: 2) {
+                    PaneRow(pane: pane, status: statuses[pane.id])
+                    if let hit = contentHits[pane.id],
+                       let snippet = hit.snippet {
+                        HStack(alignment: .top, spacing: 4) {
+                            Text(hit.sourceLabel)
+                                .font(.caption2)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(.quaternary, in: Capsule())
+                            HighlightedSnippet(
+                                snippet: snippet,
+                                terms: PaneContentSearch.terms(from: search))
+                        }
+                    }
+                }
                 Spacer()
                 if isUnread(pane.id) {
                     Circle().fill(.blue).frame(width: 8, height: 8)
@@ -1310,17 +1341,48 @@ struct PaneListView: View {
     }
 
     private func matchesSearch(_ pane: Pane) -> Bool {
-        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return true }
-        // Pure-number (or #number) search matches the pane number
-        // exactly first — the web sidebar's quick-jump semantics.
-        let digits = q.hasPrefix("#") ? String(q.dropFirst()) : q
-        if !digits.isEmpty, digits.allSatisfy({ $0.isNumber }) {
-            return pane.number == Int(digits)
+        let terms = PaneContentSearch.terms(from: search)
+        guard !terms.isEmpty else { return true }
+        // Pure-number search matches the pane number exactly —
+        // the web sidebar's quick-jump semantics.
+        if terms.count == 1 {
+            let digits = terms[0].hasPrefix("#")
+                ? String(terms[0].dropFirst()) : terms[0]
+            if !digits.isEmpty, digits.allSatisfy({ $0.isNumber }) {
+                return pane.number == Int(digits)
+            }
         }
-        return [pane.displayTitle, pane.path ?? "", pane.provider ?? "",
-                pane.session ?? "", pane.number.map { "#\($0)" } ?? ""]
-            .contains { $0.lowercased().contains(q) }
+        // Multi-term AND over metadata (web paneMatchesSearch),
+        // or a pane-content hit from the 正文 search below.
+        if contentHits[pane.id] != nil { return true }
+        let host = hosts.first { $0.id == pane.hostId }
+            ?? hosts.first { ($0.panes ?? []).contains { $0.id == pane.id } }
+        guard let host else { return false }
+        return PaneContentSearch.metadataMatches(pane: pane, host: host, terms: terms)
+    }
+
+    /// Sidebar 正文 search: 400ms debounce, stale runs cancelled
+    /// by .task(id:), hits merge into matchesSearch and force
+    /// their groups open via isExpanded's search override.
+    private func sidebarContentSearch() async {
+        let q = search.trimmingCharacters(in: .whitespaces)
+        let terms = PaneContentSearch.terms(from: q)
+        guard !terms.isEmpty else {
+            contentHits = [:]
+            contentProgress = nil
+            return
+        }
+        try? await Task.sleep(for: .milliseconds(400))
+        if Task.isCancelled { return }
+        contentHits = [:]
+        contentProgress = nil
+        let candidates = PaneContentSearch.candidates(hosts: hosts, terms: terms)
+        guard !candidates.isEmpty else { return }
+        await client.runPaneContentSearch(candidates: candidates) { progress, hits in
+            guard q == search.trimmingCharacters(in: .whitespaces) else { return }
+            contentProgress = progress
+            contentHits = hits
+        }
     }
 
     // MARK: - expand state (persisted)

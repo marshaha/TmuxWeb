@@ -7,7 +7,7 @@ import Foundation
 //   /api/fed/nodes[/{id}/probe], /api/fed/policy, /api/fed/tokens[/{id}]
 //   /api/plugins[/{name}/enable|disable]   (plugin_api.py)
 //   /api/tunnel[/start|/stop]
-//   /api/ext-bots[/{name}[/notify-test]]
+//   /api/ext-bots[/{name}[/notify-test|/renotify]]
 //   /api/hosts/{host}/harnesses
 // One-time secrets (fed token plaintext, ext-bot token/secret) only
 // ever appear in the create response; callers must show them at once.
@@ -479,6 +479,8 @@ struct ExtBotRow: Decodable, Identifiable {
     var created: Double?
     var seen: Double?
     var notifyEmail: String?
+    var notifyError: String?
+    var notified: Double?
     var waiting: Int?
     var number: Int?
     /// One-time secrets — only in the create response.
@@ -488,9 +490,10 @@ struct ExtBotRow: Decodable, Identifiable {
     var id: String { name }
 
     enum CodingKeys: String, CodingKey {
-        case name, created, seen, waiting, number, token, base
+        case name, created, seen, waiting, number, token, base, notified
         case webhookUrl = "webhook_url"
         case notifyEmail = "notify_email"
+        case notifyError = "notify_error"
         case webhookSecret = "webhook_secret"
     }
 
@@ -501,11 +504,37 @@ struct ExtBotRow: Decodable, Identifiable {
         created = c.flexibleDouble(forKey: .created)
         seen = c.flexibleDouble(forKey: .seen)
         notifyEmail = c.flexibleString(forKey: .notifyEmail)
+        notifyError = c.flexibleString(forKey: .notifyError)
+        notified = c.flexibleDouble(forKey: .notified)
         waiting = c.flexibleInt(forKey: .waiting)
         number = c.flexibleInt(forKey: .number)
         token = c.flexibleString(forKey: .token)
         webhookSecret = c.flexibleString(forKey: .webhookSecret)
         base = c.flexibleString(forKey: .base)
+    }
+}
+
+/// notify-test / renotify success body:
+/// `{sent, to, id, notification_id?, accepted}` (accepted is a UTC stamp).
+struct ExtBotNoticeResult: Decodable {
+    var sent: Bool?
+    var to: String?
+    var id: String?
+    var notificationId: String?
+    var accepted: String?
+
+    enum CodingKeys: String, CodingKey {
+        case sent, to, id, accepted
+        case notificationId = "notification_id"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sent = c.flexibleBool(forKey: .sent)
+        to = c.flexibleString(forKey: .to)
+        id = c.flexibleString(forKey: .id)
+        notificationId = c.flexibleString(forKey: .notificationId)
+        accepted = c.flexibleString(forKey: .accepted)
     }
 }
 
@@ -718,6 +747,14 @@ extension APIClient {
     func notifyTestExtBot(name: String) async throws {
         try await twSendVoid(twRequest(
             "/api/ext-bots/\(adminEncode(name))/notify-test",
+            method: "POST", jsonBody: [:]))
+    }
+
+    /// Resend the latest request notice unchanged (same request and
+    /// notification id), to check a bot woken twice works on it once.
+    func renotifyExtBot(name: String) async throws -> ExtBotNoticeResult {
+        try await twSend(twRequest(
+            "/api/ext-bots/\(adminEncode(name))/renotify",
             method: "POST", jsonBody: [:]))
     }
 

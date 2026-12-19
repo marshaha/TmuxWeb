@@ -11,6 +11,9 @@ struct SearchView: View {
     @State private var result: SearchResponse?
     @State private var loadingMessages = false
     @State private var error: String?
+    @State private var contentHits: [String: PaneContentHit] = [:]
+    @State private var contentProgress: PaneContentProgress?
+    @State private var contentPanes: [String: Pane] = [:]
 
     var body: some View {
         List {
@@ -25,7 +28,10 @@ struct SearchView: View {
                 sessionsSection(result)
                 panesSection(result)
                 messagesSection(result)
-                if isEmpty(result) && !loadingMessages {
+                contentSection
+                if isEmpty(result) && !loadingMessages
+                    && contentHits.isEmpty
+                    && (contentProgress?.finished ?? true) {
                     Text("无结果").foregroundStyle(.secondary)
                 }
             }
@@ -166,6 +172,73 @@ struct SearchView: View {
         }
     }
 
+    /// Pane-content hits from /api/search/pane-content: every pane
+    /// whose metadata misses a term is read (cache first, then by
+    /// route), web-sidebar style, with live progress.
+    @ViewBuilder
+    private var contentSection: some View {
+        let hits = contentHits.values.sorted {
+            (contentPanes[$0.pane]?.number ?? 0)
+                > (contentPanes[$1.pane]?.number ?? 0)
+        }
+        if contentProgress != nil || !hits.isEmpty {
+            Section("对话内容") {
+                if let progress = contentProgress, !progress.finished {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("\(progress.stage) · 正文 \(progress.done)/\(progress.total)")
+                                .font(.caption).foregroundStyle(.secondary)
+                            if !progress.routeSummary.isEmpty {
+                                Text(progress.routeSummary)
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                ForEach(hits) { hit in
+                    Button {
+                        open(hit.pane)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                if let pane = contentPanes[hit.pane] {
+                                    if let n = pane.number {
+                                        Text("#\(n)").font(.caption.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(pane.displayTitle).lineLimit(1)
+                                } else {
+                                    Text(hit.pane).lineLimit(1)
+                                }
+                                Text(hit.sourceLabel)
+                                    .font(.caption2)
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(.quaternary, in: Capsule())
+                                Spacer()
+                                if let host = contentPanes[hit.pane]?.hostName {
+                                    Text(host).font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if let snippet = hit.snippet {
+                                HighlightedSnippet(
+                                    snippet: snippet,
+                                    terms: PaneContentSearch.terms(from: query))
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+                if let progress = contentProgress, progress.finished,
+                   progress.unread > 0 {
+                    Text("\(progress.unread) 个 pane 无法读取")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
     private func open(_ paneId: String) {
         Task { try? await api.reportRecent(pane: paneId) }
         onOpenPane(paneId)
@@ -180,10 +253,15 @@ struct SearchView: View {
             result = nil
             error = nil
             loadingMessages = false
+            contentHits = [:]
+            contentProgress = nil
             return
         }
         try? await Task.sleep(for: .milliseconds(300))
         if Task.isCancelled { return }
+        contentHits = [:]
+        contentProgress = nil
+        async let content: Void = contentSearch(q)
         do {
             let fast = try await api.search(query: q, includeMessages: false)
             if Task.isCancelled || q != query.trimmingCharacters(in: .whitespaces) {
@@ -208,5 +286,31 @@ struct SearchView: View {
             }
         }
         loadingMessages = false
+        await content
+    }
+
+    private func contentSearch(_ q: String) async {
+        let terms = PaneContentSearch.terms(from: q)
+        guard !terms.isEmpty,
+              let hosts = try? await api.hosts(refresh: false) else { return }
+        if Task.isCancelled || q != query.trimmingCharacters(in: .whitespaces) {
+            return
+        }
+        contentPanes = Dictionary(
+            hosts.flatMap { host in
+                (host.panes ?? []).map { pane -> (String, Pane) in
+                    var copy = pane
+                    if copy.hostName == nil { copy.hostName = host.displayName }
+                    return (pane.id, copy)
+                }
+            },
+            uniquingKeysWith: { first, _ in first })
+        let candidates = PaneContentSearch.candidates(hosts: hosts, terms: terms)
+        guard !candidates.isEmpty else { return }
+        await api.runPaneContentSearch(candidates: candidates) { progress, hits in
+            guard q == query.trimmingCharacters(in: .whitespaces) else { return }
+            contentProgress = progress
+            contentHits = hits
+        }
     }
 }

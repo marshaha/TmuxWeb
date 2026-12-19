@@ -1078,6 +1078,7 @@ private struct ExtBotsAdminView: View {
     @State private var creating = false
     @State private var secret: [(label: String, value: String)]?
     @State private var notice: String?
+    @State private var renotifying: String?
 
     var body: some View {
         List {
@@ -1100,7 +1101,16 @@ private struct ExtBotsAdminView: View {
                             }
                         }
                         if let email = bot.notifyEmail, !email.isEmpty {
-                            Text(email).font(.caption).foregroundStyle(.secondary)
+                            Text("邮件通知：\(email)")
+                                .font(.caption).foregroundStyle(.secondary)
+                            if let notifyError = bot.notifyError, !notifyError.isEmpty {
+                                Text(notifyError).font(.caption2).foregroundStyle(.red)
+                            } else if let notified = bot.notified, notified > 0 {
+                                Text("上次发出：\(Date(timeIntervalSince1970: notified).formatted())")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text("未设邮件通知").font(.caption).foregroundStyle(.secondary)
                         }
                         if let seen = bot.seen, seen > 0 {
                             Text("最近活跃 \(Date(timeIntervalSince1970: seen).formatted())")
@@ -1120,9 +1130,20 @@ private struct ExtBotsAdminView: View {
                                 do {
                                     try await api.notifyTestExtBot(name: bot.name)
                                     notice = "已向 \(bot.name) 发送测试通知邮件。"
-                                } catch { notice = error.localizedDescription }
+                                } catch { notice = "测试失败：\(error.localizedDescription)" }
                             }
                         } label: { Label("测试通知", systemImage: "envelope") }
+                        if bot.notifyEmail?.isEmpty == false,
+                           (bot.notified ?? 0) > 0 {
+                            Button {
+                                renotify(bot)
+                            } label: {
+                                Label(renotifying == bot.name ? "重发中…" : "重发上次通知",
+                                      systemImage: "arrow.uturn.backward")
+                            }
+                            .disabled(renotifying != nil)
+                            .tint(.orange)
+                        }
                     }
                 }
                 Button { creating = true } label: {
@@ -1167,6 +1188,26 @@ private struct ExtBotsAdminView: View {
     private func load() async {
         do { data = try await api.extBots(); error = nil }
         catch { self.error = error.localizedDescription }
+    }
+
+    private func renotify(_ bot: ExtBotRow) {
+        renotifying = bot.name
+        Task {
+            do {
+                let sent = try await api.renotifyExtBot(name: bot.name)
+                if let id = sent.id, let accepted = sent.accepted {
+                    notice = "已重发请求 \(id) 的通知（\(accepted) UTC 被发信服务器接受）"
+                } else if let id = sent.id {
+                    notice = "已重发请求 \(id) 的通知。"
+                } else {
+                    notice = "已重发 \(bot.name) 的上次通知。"
+                }
+                await load()
+            } catch {
+                notice = "重发失败：\(error.localizedDescription)"
+            }
+            renotifying = nil
+        }
     }
 }
 
