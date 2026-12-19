@@ -1,11 +1,14 @@
 import SwiftUI
 
 /// The nine web console themes (web/assets/theme.js), mapped to
-/// native accent + color scheme. The choice is stored locally and
-/// synced to the server via PUT /api/prefs {"theme": name} so the
-/// web console and other devices follow. Names, labels, hints and
-/// page/accent colors match theme.js THEMES exactly; momo/studio
-/// also carry a recommended layout there (compact/workbench).
+/// iOS-native styling: a theme only picks the accent color and
+/// the light/dark preference — surfaces, labels, separators and
+/// bars always use iOS semantic colors and materials, never the
+/// web page colors (whole-page web tinting reads as a web page
+/// on iOS). The choice is stored locally and synced to the
+/// server via PUT /api/prefs {"theme": name} so the web console
+/// and other devices follow. Names/labels match theme.js THEMES;
+/// momo/studio also carry a recommended layout there.
 enum AppTheme: String, CaseIterable, Identifiable {
     case orca
     case warm
@@ -33,17 +36,18 @@ enum AppTheme: String, CaseIterable, Identifiable {
         }
     }
 
+    /// iOS rendering of the theme: scheme + accent only.
     var hint: String {
         switch self {
-        case .orca: return "深色工作区 · 会话分页与文件分栏"
+        case .orca: return "深色 · 浅蓝强调"
         case .warm: return "随系统切换浅色与深色"
-        case .chatgpt: return "白底 + 绿色强调"
-        case .claude: return "米白 + 陶土橙"
-        case .github: return "白底 + 蓝色强调"
-        case .claudeCode: return "深色终端 + 橙色强调"
-        case .night: return "中性深灰 + 蓝色强调"
-        case .momo: return "淡紫底 · 软圆气泡与小兔"
-        case .studio: return "深青顶栏 · 轻量会话排版"
+        case .chatgpt: return "浅色 · 绿色强调"
+        case .claude: return "浅色 · 陶土橙强调"
+        case .github: return "浅色 · 蓝色强调"
+        case .claudeCode: return "深色 · 橙色强调"
+        case .night: return "深色 · 蓝色强调"
+        case .momo: return "浅色 · 紫色强调"
+        case .studio: return "浅色 · 深青强调"
         }
     }
 
@@ -56,22 +60,9 @@ enum AppTheme: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Page background from theme.js (swatch display).
-    var pageColor: Color {
-        switch self {
-        case .orca: return Color(hex: 0x202020)
-        case .warm: return Color(hex: 0xF2F2F7)
-        case .chatgpt: return Color(hex: 0xFFFFFF)
-        case .claude: return Color(hex: 0xFAF9F5)
-        case .github: return Color(hex: 0xFFFFFF)
-        case .claudeCode: return Color(hex: 0x1A1917)
-        case .night: return Color(hex: 0x15161A)
-        case .momo: return Color(hex: 0xF8F4FF)
-        case .studio: return Color(hex: 0xFFFFFF)
-        }
-    }
-
-    /// Accent from theme.js — used as the app tint.
+    /// Accent from theme.js — the app tint and the user chat
+    /// bubble fill. This is the only web color that reaches the
+    /// interface; everything else is iOS semantic.
     var accentColor: Color {
         switch self {
         case .orca: return Color(hex: 0x9EBEFF)
@@ -152,6 +143,26 @@ enum AppLayout: String, CaseIterable, Identifiable {
     }
 }
 
+/// iOS semantic colors. Use these for every surface/label instead
+/// of fixed or theme page colors, so light/dark (theme preference
+/// or system) adapts automatically.
+extension Color {
+    static var twSystemBackground: Color { Color(uiColor: .systemBackground) }
+    static var twSecondaryBackground: Color {
+        Color(uiColor: .secondarySystemBackground)
+    }
+    static var twGroupedBackground: Color {
+        Color(uiColor: .systemGroupedBackground)
+    }
+    static var twSecondaryGroupedBackground: Color {
+        Color(uiColor: .secondarySystemGroupedBackground)
+    }
+    static var twTertiaryFill: Color { Color(uiColor: .tertiarySystemFill) }
+    static var twSeparator: Color { Color(uiColor: .separator) }
+    static var twLabel: Color { Color(uiColor: .label) }
+    static var twSecondaryLabel: Color { Color(uiColor: .secondaryLabel) }
+}
+
 extension Color {
     init(hex: UInt32) {
         self.init(
@@ -172,6 +183,9 @@ struct AppThemeModifier: ViewModifier {
         content
             .tint(theme.accentColor)
             .preferredColorScheme(theme.colorScheme)
+            // Native translucent bars everywhere, like system apps.
+            .toolbarBackground(.ultraThinMaterial,
+                               for: .navigationBar, .tabBar)
     }
 }
 

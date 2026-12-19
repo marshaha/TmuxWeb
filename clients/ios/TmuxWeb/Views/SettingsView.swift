@@ -193,12 +193,24 @@ struct SettingsView: View {
                     selectTheme(candidate)
                 } label: {
                     VStack(spacing: 6) {
+                        // iOS preview: semantic surface, assistant
+                        // bubble gray, user bubble in theme accent.
                         ZStack {
                             RoundedRectangle(cornerRadius: 10)
-                                .fill(candidate.pageColor)
-                            Circle()
-                                .fill(candidate.accentColor)
-                                .frame(width: 22, height: 22)
+                                .fill(Color.twSecondaryBackground)
+                            VStack(spacing: 4) {
+                                Capsule()
+                                    .fill(Color.twTertiaryFill)
+                                    .frame(width: 34, height: 12)
+                                    .frame(maxWidth: .infinity,
+                                           alignment: .leading)
+                                Capsule()
+                                    .fill(candidate.accentColor)
+                                    .frame(width: 34, height: 12)
+                                    .frame(maxWidth: .infinity,
+                                           alignment: .trailing)
+                            }
+                            .padding(.horizontal, 10)
                         }
                         .frame(height: 44)
                         .overlay {

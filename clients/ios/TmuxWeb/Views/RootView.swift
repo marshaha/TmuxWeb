@@ -321,6 +321,7 @@ struct PaneListView: View {
     @State private var showJump = false
     @State private var contentHits: [String: PaneContentHit] = [:]
     @State private var contentProgress: PaneContentProgress?
+    @State private var showSidebar = false
 
     enum GroupMode: String, CaseIterable { case host = "主机", project = "项目", bot = "Bot" }
     enum SheetKind: String, Identifiable {
@@ -357,6 +358,7 @@ struct PaneListView: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 6)
+        .background(Color.twGroupedBackground)
         .onChange(of: groupMode) { _, mode in
             UserDefaults.standard.set(mode.rawValue, forKey: "sidebarGroupMode")
         }
@@ -393,7 +395,7 @@ struct PaneListView: View {
                 }
             }
         }
-        .listStyle(.sidebar)
+        .listStyle(.insetGrouped)
     }
 
     var body: some View {
@@ -410,7 +412,15 @@ struct PaneListView: View {
                     .onAppear { markSeen(pane.id); recordTab(pane.id) }
             }
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarLeading) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            showSidebar = true
+                        }
+                    } label: {
+                        Image(systemName: "sidebar.left")
+                    }
+                    .accessibilityLabel("侧边栏")
                     Button { showJump = true } label: {
                         Image(systemName: "number")
                     }
@@ -617,6 +627,14 @@ struct PaneListView: View {
             .task { await pollStatuses() }
             .task { await loadAux() }
             .task(id: search) { await sidebarContentSearch() }
+            .sessionDrawer(isPresented: $showSidebar) {
+                SessionSwitcherView(client: client, current: nil,
+                                    panes: allPanes,
+                                    onClose: { showSidebar = false }) { pane in
+                    showSidebar = false
+                    openPane(pane)
+                }
+            }
         }
     }
 
@@ -1872,7 +1890,7 @@ struct PaneDetailView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal)
                 .padding(.vertical, 8)
-                .background(.bar)
+                .background(.ultraThinMaterial)
                 .overlay(alignment: .bottom) { Divider() }
             }
         }
@@ -1881,11 +1899,21 @@ struct PaneDetailView: View {
         }
         .simultaneousGesture(immersive ? modeSwipe : nil)
         .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        showSwitcher = true
+                    }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                }
+                .accessibilityLabel("侧边栏")
+            }
             if immersive {
                 // Tappable title = session switcher (long-press too).
                 ToolbarItem(placement: .principal) {
                     HStack(spacing: 8) {
-                    Button { showSwitcher = true } label: {
+                    Button { withAnimation(.easeInOut(duration: 0.25)) { showSwitcher = true } } label: {
                         HStack(spacing: 4) {
                             if let n = currentPane.number {
                                 Text("#\(n)").font(.caption.monospaced())
@@ -1899,12 +1927,12 @@ struct PaneDetailView: View {
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.secondary)
                         }
-                        .frame(maxWidth: 140)
+                        .frame(maxWidth: 110)
                     }
                     .buttonStyle(.plain)
                     .simultaneousGesture(
                         LongPressGesture(minimumDuration: 0.4)
-                            .onEnded { _ in showSwitcher = true })
+                            .onEnded { _ in withAnimation(.easeInOut(duration: 0.25)) { showSwitcher = true } })
                     .accessibilityLabel("切换会话")
                     modeSwitch
                     }
@@ -1950,7 +1978,7 @@ struct PaneDetailView: View {
                     }
                     if immersive {
                         Divider()
-                        Button { showSwitcher = true } label: {
+                        Button { withAnimation(.easeInOut(duration: 0.25)) { showSwitcher = true } } label: {
                             Label("切换会话", systemImage: "rectangle.stack")
                         }
                     }
@@ -1960,13 +1988,12 @@ struct PaneDetailView: View {
                 .accessibilityLabel("工具")
             }
         }
-        .sheet(isPresented: $showSwitcher) {
+        .sessionDrawer(isPresented: $showSwitcher) {
             SessionSwitcherView(client: client, current: currentPane,
-                                panes: detailPanes) { pane in
+                                panes: detailPanes,
+                                onClose: { showSwitcher = false }) { pane in
                 switchTo(pane)
             }
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showFiles) {
             NavigationStack {
@@ -2078,7 +2105,9 @@ struct PaneDetailView: View {
                     .onEnded { value in
                         if value.translation.width > 48,
                            abs(value.translation.height) < 60 {
-                            showSwitcher = true
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                showSwitcher = true
+                            }
                         }
                     })
             .accessibilityHidden(true)
@@ -2107,7 +2136,7 @@ struct PaneDetailView: View {
     }
 
     private func switchTo(_ pane: Pane) {
-        showSwitcher = false
+        withAnimation(.easeInOut(duration: 0.25)) { showSwitcher = false }
         guard pane.id != currentPane.id else { return }
         currentPane = pane
         if !pane.hasChat { tab = .terminal }
@@ -2134,13 +2163,15 @@ struct PaneDetailView: View {
     }
 }
 
-/// Session switcher drawer — the web session tab in mobile form.
+/// Session sidebar — the web session tab in mobile form,
+/// presented as a left drawer (see sessionDrawer).
 /// Compact pane list (favorites + recents pinned first, then all),
 /// status dot + number, search; tap swaps the pane in place.
 struct SessionSwitcherView: View {
     let client: APIClient
-    let current: Pane
+    let current: Pane?
     let panes: [Pane]
+    var onClose: (() -> Void)?
     let onSelect: (Pane) -> Void
 
     @State private var query = ""
@@ -2180,7 +2211,7 @@ struct SessionSwitcherView: View {
         for pane in pool.sorted(by: { ($0.number ?? .max) < ($1.number ?? .max) }) {
             push(pane)
         }
-        push(byId[current.id] ?? current)
+        if let current { push(byId[current.id] ?? current) }
         return out.filter(matches)
     }
 
@@ -2192,7 +2223,7 @@ struct SessionSwitcherView: View {
                         HStack(spacing: 8) {
                             PaneRow(pane: pane, status: statuses[pane.id])
                             Spacer()
-                            if pane.id == current.id {
+                            if pane.id == current?.id {
                                 Image(systemName: "checkmark")
                                     .foregroundStyle(Color.accentColor)
                                     .font(.caption.weight(.bold))
@@ -2201,17 +2232,25 @@ struct SessionSwitcherView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .listRowBackground(pane.id == current.id
+                    .listRowBackground(pane.id == current?.id
                                        ? Color.accentColor.opacity(0.12) : nil)
                 }
             }
-            .listStyle(.plain)
+            .listStyle(.insetGrouped)
             .searchable(text: $query, prompt: "编号 / 标题 / 路径")
             .navigationTitle("切换会话")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("关闭") { dismiss() }
+                    Button("关闭") {
+                        if let onClose {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                onClose()
+                            }
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showTree = true } label: {
@@ -2234,5 +2273,42 @@ struct SessionSwitcherView: View {
                 }
             }
         }
+    }
+}
+
+
+extension View {
+    /// Left slide-in sidebar: 85% width panel over a dimmed
+    /// scrim; tapping the scrim closes. Replaces the old
+    /// bottom-sheet session switcher.
+    func sessionDrawer<Content: View>(
+        isPresented: Binding<Bool>,
+        @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        overlay {
+            if isPresented.wrappedValue {
+                ZStack(alignment: .leading) {
+                    Color.black.opacity(0.35)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                isPresented.wrappedValue = false
+                            }
+                        }
+                    content()
+                        .containerRelativeFrame(.horizontal) { width, _ in
+                            width * 0.85
+                        }
+                        .frame(maxHeight: .infinity)
+                        .background(Color.twSystemBackground)
+                        .shadow(color: .black.opacity(0.25),
+                                radius: 16, x: 4)
+                        .transition(.move(edge: .leading))
+                }
+                .ignoresSafeArea()
+            }
+        }
+        .animation(.easeInOut(duration: 0.25),
+                   value: isPresented.wrappedValue)
     }
 }

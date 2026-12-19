@@ -88,7 +88,7 @@ struct NeedsYouView: View {
                 case .results: resultsSections
                 }
             }
-            .listStyle(.plain)
+            .listStyle(.insetGrouped)
         }
         .navigationTitle("待处理")
         .refreshable { await loadAll() }

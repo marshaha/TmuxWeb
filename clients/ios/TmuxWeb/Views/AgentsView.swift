@@ -61,7 +61,7 @@ struct AgentsView: View {
                     }
                 }
             }
-            .listStyle(.plain)
+            .listStyle(.insetGrouped)
         }
         .navigationTitle(paneId == nil ? "子 Agent" : "子 Agent · \(paneId ?? "")")
         .navigationBarTitleDisplayMode(.inline)

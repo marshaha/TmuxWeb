@@ -199,7 +199,7 @@ struct ChatView: View {
                               systemImage: "arrow.down.circle.fill")
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 12).padding(.vertical, 7)
-                            .background(.bar, in: Capsule())
+                            .background(.ultraThinMaterial, in: Capsule())
                             .shadow(radius: 3)
                     }
                     .padding(12)
@@ -226,6 +226,7 @@ struct ChatView: View {
                 composer
             }
         }
+        .background(Color.twSystemBackground)
         // Keep the trailing bar to two items: this view's toolbar
         // merges with PaneDetailView's … menu, and three loose icons
         // plus that menu overlapped the title/back button on iOS 26.
@@ -351,7 +352,7 @@ struct ChatView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(.bar)
+        .background(.ultraThinMaterial)
     }
 
     private func jumpSearch(by delta: Int, proxy: ScrollViewProxy) {
@@ -416,7 +417,7 @@ struct ChatView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                 }
-                .background(.bar)
+                .background(.ultraThinMaterial)
             }
         } else if draft.hasPrefix("/") || draft.hasPrefix("$") {
             let query = String(draft.dropFirst()).lowercased()
@@ -440,7 +441,7 @@ struct ChatView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                 }
-                .background(.bar)
+                .background(.ultraThinMaterial)
             }
         }
     }
@@ -496,7 +497,7 @@ struct ChatView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
         }
-        .background(.bar)
+        .background(.ultraThinMaterial)
     }
 
     // MARK: - Attachments
@@ -542,7 +543,7 @@ struct ChatView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
         }
-        .background(.bar)
+        .background(.ultraThinMaterial)
     }
 
     private func addPhotos(_ items: [PhotosPickerItem]) async {
@@ -666,7 +667,7 @@ struct ChatView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
         }
-        .background(.bar)
+        .background(.ultraThinMaterial)
     }
 
     /// Immersive composer: one row — + (attachments/tools),
@@ -703,7 +704,15 @@ struct ChatView: View {
                       : "委派任务内容…",
                       text: $draft, axis: .vertical)
                 .lineLimit(1...5)
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(.plain)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Color.twSecondaryBackground,
+                            in: RoundedRectangle(cornerRadius: 18))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 18)
+                        .strokeBorder(Color.twSeparator, lineWidth: 0.5)
+                }
                 .focused($composerFocused)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
@@ -744,7 +753,7 @@ struct ChatView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(.bar)
+        .background(.ultraThinMaterial)
     }
 
     private var canSend: Bool {
@@ -1287,37 +1296,57 @@ struct MessageRow: View {
                 Spacer()
             }
         } else {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(roleLabel)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(roleColor)
-                    if message.failed == true {
-                        Label("失败", systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.red)
+            // iMessage-style bubbles: user right in theme accent
+            // with white text, assistant/tool left on semantic
+            // secondary background. No web page tinting.
+            HStack(alignment: .bottom, spacing: 0) {
+                if isUser { Spacer(minLength: 40) }
+                VStack(alignment: isUser ? .trailing : .leading,
+                       spacing: 3) {
+                    if !isUser || message.failed == true {
+                        HStack(spacing: 6) {
+                            if !isUser {
+                                Text(roleLabel)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            if message.failed == true {
+                                Label("失败",
+                                      systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.red)
+                            }
+                        }
                     }
-                    Spacer()
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !attachmentNames.isEmpty {
+                            attachmentChips
+                        }
+                        if !bodyText.isEmpty {
+                            MarkdownView(text: bodyText)
+                        }
+                    }
+                    .foregroundStyle(isUser ? Color.white : Color.twLabel)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(isUser ? Color.accentColor
+                                       : Color.twSecondaryBackground,
+                                in: RoundedRectangle(cornerRadius: 18))
+                    .overlay {
+                        if highlighted {
+                            RoundedRectangle(cornerRadius: 18)
+                                .strokeBorder(Color.yellow, lineWidth: 2)
+                        } else if message.failed == true {
+                            RoundedRectangle(cornerRadius: 18)
+                                .strokeBorder(Color.red.opacity(0.5))
+                        }
+                    }
                     timestampLabel
+                    if message.turnFinal == true {
+                        Divider().padding(.top, 4)
+                    }
                 }
-                if !attachmentNames.isEmpty {
-                    attachmentChips
-                }
-                if !bodyText.isEmpty {
-                    MarkdownView(text: bodyText)
-                }
-                if message.turnFinal == true {
-                    Divider().padding(.top, 4)
-                }
-            }
-            .padding(10)
-            .background(highlighted ? Color.yellow.opacity(0.25) : background,
-                        in: RoundedRectangle(cornerRadius: 10))
-            .overlay {
-                if message.failed == true {
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Color.red.opacity(0.5))
-                }
+                if !isUser { Spacer(minLength: 40) }
             }
             .contextMenu {
                 Button {
@@ -1399,13 +1428,7 @@ struct MessageRow: View {
         }
     }
 
-    private var roleColor: Color {
-        message.role == "user" ? .blue : .secondary
-    }
-
-    private var background: Color {
-        message.role == "user" ? Color.blue.opacity(0.08) : Color.secondary.opacity(0.06)
-    }
+    private var isUser: Bool { message.role == "user" }
 }
 
 struct AttachmentChip: View {
@@ -1466,28 +1489,33 @@ struct OptimisticRow: View {
     var onResend: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                Text("你").font(.caption2.weight(.semibold)).foregroundStyle(.blue)
-                statusLabel
-                Spacer()
-                Text(bubble.createdAt, format: .dateTime.hour().minute())
-                    .font(.caption2.monospaced()).foregroundStyle(.tertiary)
-            }
-            if !bubble.text.isEmpty {
-                MarkdownView(text: bubble.text)
-            }
-            if case .failed = bubble.state {
-                Button("重发", action: onResend)
-                    .font(.caption.weight(.semibold))
-            }
-        }
-        .padding(10)
-        .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-        .overlay {
-            if case .failed = bubble.state {
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(Color.red.opacity(0.5))
+        // Same iMessage bubble as a landed user message.
+        HStack(alignment: .bottom, spacing: 0) {
+            Spacer(minLength: 40)
+            VStack(alignment: .trailing, spacing: 3) {
+                if !bubble.text.isEmpty {
+                    MarkdownView(text: bubble.text)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.accentColor,
+                                    in: RoundedRectangle(cornerRadius: 18))
+                        .overlay {
+                            if case .failed = bubble.state {
+                                RoundedRectangle(cornerRadius: 18)
+                                    .strokeBorder(Color.red.opacity(0.5))
+                            }
+                        }
+                }
+                HStack(spacing: 6) {
+                    statusLabel
+                    Text(bubble.createdAt, format: .dateTime.hour().minute())
+                        .font(.caption2.monospaced()).foregroundStyle(.tertiary)
+                    if case .failed = bubble.state {
+                        Button("重发", action: onResend)
+                            .font(.caption.weight(.semibold))
+                    }
+                }
             }
         }
         .opacity(isPending ? 0.75 : 1)

@@ -128,7 +128,7 @@ Text(CodeHighlighter.highlighted(code, language: language))
 }
 }
 }
-.background(Color.secondary.opacity(0.1),
+.background(Color.twTertiaryFill,
 in: RoundedRectangle(cornerRadius: 8))
 }
 }
@@ -479,7 +479,7 @@ Label(alt.isEmpty ? source : alt, systemImage: "photo")
 .foregroundStyle(.secondary)
 .padding(8)
 .frame(maxWidth:.infinity, alignment:.leading)
-.background(Color.secondary.opacity(0.1),
+.background(Color.twTertiaryFill,
 in: RoundedRectangle(cornerRadius: 8))
 }
 }
