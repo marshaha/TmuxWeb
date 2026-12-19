@@ -5,6 +5,12 @@ import SwiftTerm
 /// Server → client is binary PTY output; client → server is JSON
 /// {"type":"input"|"resize"} (CONTRACT.md). Cookie auth, minted by
 /// APIClient.establishSession() before this screen appears.
+///
+/// Orca-style mobile terminal: one slim key row (SwiftTerm's own
+/// accessory bar is disabled — two stacked bars ate half the
+/// screen), and resize reports are deduped + debounced so the
+/// keyboard animation doesn't make tmux redraw at every frame
+/// (that was the overlapping-glyph mess on device).
 struct TerminalScreen: View {
     let client: APIClient
     let pane: Pane
@@ -15,6 +21,7 @@ struct TerminalScreen: View {
             TerminalRepresentable(bridge: bridge)
             extraKeys
         }
+        .background(Color.black)
         .overlay(alignment: .top) {
             if let status = bridge.status {
                 Text(status).font(.caption)
@@ -27,22 +34,40 @@ struct TerminalScreen: View {
         .onDisappear { bridge.disconnect() }
     }
 
-    /// Keys the iOS keyboard lacks; sent as raw input bytes.
+    /// Single Orca-style key row: esc, sticky ctrl, tab, symbols
+    /// the iOS keyboard buries, arrows, dismiss keyboard.
     private var extraKeys: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                keyButton("Esc", "\u{1B}")
-                keyButton("Tab", "\t")
-                keyButton("Ctrl-C", "\u{03}")
-                keyButton("Ctrl-D", "\u{04}")
-                keyButton("↑", "\u{1B}[A")
-                keyButton("↓", "\u{1B}[B")
+                keyButton("esc", "\u{1B}")
+                Button("ctrl") { bridge.ctrlArmed.toggle() }
+                    .buttonStyle(.bordered)
+                    .tint(bridge.ctrlArmed ? .orange : nil)
+                    .font(.caption.monospaced())
+                keyButton("tab", "\t")
+                keyButton("~", "~")
+                keyButton("|", "|")
+                keyButton("/", "/")
+                keyButton("-", "-")
+                keyButton("^C", "\u{03}")
+                keyButton("^D", "\u{04}")
                 keyButton("←", "\u{1B}[D")
+                keyButton("↓", "\u{1B}[B")
+                keyButton("↑", "\u{1B}[A")
                 keyButton("→", "\u{1B}[C")
                 keyButton("PgUp", "\u{1B}[5~")
                 keyButton("PgDn", "\u{1B}[6~")
+                Button {
+                    bridge.terminalView?.resignFirstResponder()
+                } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                }
+                .buttonStyle(.bordered)
+                .font(.caption)
+                .accessibilityLabel("收起键盘")
             }
-            .padding(8)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
         }
         .background(.bar)
     }
@@ -54,26 +79,46 @@ struct TerminalScreen: View {
     }
 }
 
+/// SwiftTerm ships its own inputAccessoryView key bar; ours above
+/// replaces it, so suppress the built-in one.
+final class TmuxTerminalView: TerminalView {
+    override var inputAccessoryView: UIView? { nil }
+}
+
 @Observable
 final class TerminalBridge: NSObject, TerminalViewDelegate {
     var status: String? = "连接中…"
+    var ctrlArmed = false
     weak var terminalView: TerminalView?
     private var socket: URLSessionWebSocketTask?
     private var client: APIClient?
     private var pane: Pane?
     private var cols = 80
     private var rows = 24
+    private var sentCols = 0
+    private var sentRows = 0
     private var closed = false
+    private var resizeWork: DispatchWorkItem?
+    private var layoutSettled = false
 
     func connect(client: APIClient, pane: Pane) {
         self.client = client
         self.pane = pane
         closed = false
-        openSocket()
+        // Wait for the first stable layout before opening the
+        // socket, so the server's first PTY size is the real one
+        // (opening at 80x24 then resizing mid-paint garbles).
+        // Fallback: open anyway after 800ms.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self, !self.closed, self.socket == nil else { return }
+            self.layoutSettled = true
+            self.openSocket()
+        }
     }
 
     func disconnect() {
         closed = true
+        resizeWork?.cancel()
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
     }
@@ -86,6 +131,8 @@ final class TerminalBridge: NSObject, TerminalViewDelegate {
             status = error.localizedDescription
             return
         }
+        sentCols = cols
+        sentRows = rows
         socket?.resume()
         status = nil
         receiveLoop()
@@ -126,22 +173,53 @@ final class TerminalBridge: NSObject, TerminalViewDelegate {
     }
 
     private func sendResize() {
+        guard cols != sentCols || rows != sentRows else { return }
+        sentCols = cols
+        sentRows = rows
         let payload: [String: Any] = ["type": "resize", "cols": cols, "rows": rows]
         guard let json = try? JSONSerialization.data(withJSONObject: payload),
               let text = String(data: json, encoding: .utf8) else { return }
         socket?.send(.string(text)) { _ in }
     }
 
+    /// Debounce: keyboard show/hide animates the frame through
+    /// many intermediate row counts; only the settled size goes
+    /// to the server, once.
+    private func scheduleResize() {
+        resizeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.closed else { return }
+            if !self.layoutSettled {
+                self.layoutSettled = true
+                if self.socket == nil { self.openSocket(); return }
+            }
+            self.sendResize()
+        }
+        resizeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
     // MARK: TerminalViewDelegate (SwiftTerm 1.x)
 
     func send(source: TerminalView, data: ArraySlice<UInt8>) {
-        sendInput(String(decoding: data, as: UTF8.self))
+        var bytes = [UInt8](data)
+        if ctrlArmed, bytes.count == 1 {
+            // Sticky ctrl: a-z / [ \ ] ^ _ → control codes.
+            let b = bytes[0]
+            if (0x61...0x7A).contains(b) || (0x41...0x5A).contains(b)
+                || (0x5B...0x5F).contains(b) {
+                bytes = [b & 0x1F]
+            }
+            ctrlArmed = false
+        }
+        sendInput(String(decoding: bytes, as: UTF8.self))
     }
 
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+        guard newCols > 0, newRows > 0 else { return }
         cols = newCols
         rows = newRows
-        sendResize()
+        scheduleResize()
     }
 
     func setTerminalTitle(source: TerminalView, title: String) {}
@@ -164,8 +242,14 @@ struct TerminalRepresentable: UIViewRepresentable {
     let bridge: TerminalBridge
 
     func makeUIView(context: Context) -> TerminalView {
-        let view = TerminalView(frame: .zero)
+        let view = TmuxTerminalView(frame: .zero)
         view.terminalDelegate = bridge
+        // Explicit monospaced font with system CJK fallback;
+        // SwiftTerm measures cell size from this font, so CJK
+        // double-width cells stay aligned.
+        view.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        view.nativeBackgroundColor = .black
+        view.nativeForegroundColor = .white
         bridge.terminalView = view
         return view
     }

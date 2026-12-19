@@ -383,6 +383,7 @@ struct PaneListView: View {
             }
             if search.isEmpty { recentsSection }
             favoritesSection
+            botSection
             if groupMode == .host {
                 hostSections
             } else {
@@ -795,6 +796,31 @@ struct PaneListView: View {
         }
     }
 
+    /// Bot chats always get their own top-level section, in both
+    /// grouping modes and regardless of host expand state — they
+    /// used to hide inside a collapsed host section (or vanish
+    /// into 未分组 in project mode).
+    @ViewBuilder
+    private var botSection: some View {
+        let groups: [(host: Host, group: BotGroup)] = hosts.flatMap { host in
+            botGroups(filteredPanes(in: host)).map { (host: host, group: $0) }
+        }
+        if !groups.isEmpty {
+            Section {
+                if isExpanded("bots", default: true) {
+                    ForEach(Array(groups.enumerated()), id: \.offset) { _, entry in
+                        botRow(host: entry.host, group: entry.group)
+                    }
+                }
+            } header: {
+                collapseHeader(key: "bots", title: "Bot",
+                               count: groups.reduce(0) { $0 + $1.group.panes.count },
+                               panes: groups.flatMap { $0.group.panes },
+                               defaultExpanded: true)
+            }
+        }
+    }
+
     @ViewBuilder
     private var hostSections: some View {
         ForEach(hosts) { host in
@@ -805,9 +831,6 @@ struct PaneListView: View {
                     if isExpanded("host:\(host.id)", default: host.isOnline) {
                         ForEach(sessionGroups(panes), id: \.name) { group in
                             sessionRow(host: host, group: group)
-                        }
-                        ForEach(botGroups(panes), id: \.botId) { group in
-                            botRow(host: host, group: group)
                         }
                         if !dsh.isEmpty && search.isEmpty {
                             dshGroup(host: host, sessions: dsh)
@@ -1092,7 +1115,7 @@ struct PaneListView: View {
     private var projectSections: some View {
         ForEach(projects.names, id: \.self) { name in
             let panes = sortedNeedsFirst(
-                filteredPanes.filter { projects.projects(of: $0.id).contains(name) })
+                filteredPanes.filter { !$0.isBot && projects.projects(of: $0.id).contains(name) })
             Section {
                 if isExpanded("project:\(name)", default: true) {
                     if panes.isEmpty {
@@ -1105,7 +1128,7 @@ struct PaneListView: View {
             }
         }
         let ungrouped = sortedNeedsFirst(
-            filteredPanes.filter { projects.projects(of: $0.id).isEmpty })
+            filteredPanes.filter { !$0.isBot && projects.projects(of: $0.id).isEmpty })
         if !ungrouped.isEmpty {
             Section {
                 if isExpanded("project:__none", default: true) {
