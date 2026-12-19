@@ -5,8 +5,13 @@ Swift + SwiftUI（iOS 17+），终端用 SwiftTerm。契约见
 
 ## 构建
 
-需要 Mac + Xcode 15+（本仓库的 Linux 环境无法编译 iOS，
-以下步骤未在 CI 验证）：
+CI：`ci/ios.yml` 是 GitHub Actions workflow（macos runner、
+模拟器目标、免签名编译）。Muse 的 GitHub App 没有 workflows
+写权限，推不到 `.github/workflows/`；把该文件移到
+`.github/workflows/ios.yml` 即激活，之后改 `clients/ios/**`
+自动编译。
+
+本地需要 Mac + Xcode 15+：
 
 ```sh
 brew install xcodegen
