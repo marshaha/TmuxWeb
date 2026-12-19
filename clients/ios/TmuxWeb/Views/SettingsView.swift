@@ -101,7 +101,8 @@ struct SettingsView: View {
                     }
                 }
             }
-            Section("账号与数据") {
+            Section {
+                Text("账号与数据").font(.headline)
                 Button("修改登录密码") { showingChangePassword = true }
                 Button(exporting ? "导出中…" : "导出设置 JSON") {
                     exportSettings()

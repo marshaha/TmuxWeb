@@ -54,7 +54,7 @@ struct PathLinkText: View {
                       let raw = url.absoluteString
                         .dropFirst("twpath://".count)
                         .removingPercentEncoding else { return .systemAction }
-                Task { await dispatch.open(client: client, pane: pane, path: String(raw)) }
+                Task { @MainActor in var d = dispatch; await d.open(client: client, pane: pane, path: String(raw)); dispatch = d }
                 return .handled
             })
             .pathDispatchSheets(client: client, pane: pane, dispatch: $dispatch)
@@ -97,7 +97,7 @@ struct RelatedFilesView: View {
             DisclosureGroup(isExpanded: $expanded) {
                 ForEach(paths, id: \.self) { path in
                     Button {
-                        Task { await dispatch.open(client: client, pane: pane, path: path) }
+                        Task { @MainActor in var d = dispatch; await d.open(client: client, pane: pane, path: path); dispatch = d }
                     } label: {
                         Label(path, systemImage: "doc")
                             .font(.caption.monospaced())

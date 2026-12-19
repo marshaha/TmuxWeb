@@ -196,42 +196,50 @@ struct PaneListView: View {
         gridPane = pane
     }
 
+    private var groupBar: some View {
+        HStack(spacing: 8) {
+            Picker("分组", selection: $groupMode) {
+                ForEach(GroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            Button { setAllExpanded(true) } label: {
+                Image(systemName: "chevron.down.circle")
+            }
+            .accessibilityLabel("展开全部")
+            Button { setAllExpanded(false) } label: {
+                Image(systemName: "chevron.right.circle")
+            }
+            .accessibilityLabel("折叠全部")
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 6)
+        .onChange(of: groupMode) { _, mode in
+            UserDefaults.standard.set(mode.rawValue, forKey: "sidebarGroupMode")
+        }
+    }
+
+    private var paneList: some View {
+        List {
+            if let error {
+                Text(error).foregroundStyle(.red)
+            }
+            if search.isEmpty { recentsSection }
+            favoritesSection
+            if groupMode == .host {
+                hostSections
+            } else {
+                projectSections
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Picker("分组", selection: $groupMode) {
-                        ForEach(GroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    Button { setAllExpanded(true) } label: {
-                        Image(systemName: "chevron.down.circle")
-                    }
-                    .accessibilityLabel("展开全部")
-                    Button { setAllExpanded(false) } label: {
-                        Image(systemName: "chevron.right.circle")
-                    }
-                    .accessibilityLabel("折叠全部")
-                }
-                .padding(.horizontal)
-                .padding(.vertical, 6)
-                .onChange(of: groupMode) { _, mode in
-                    UserDefaults.standard.set(mode.rawValue, forKey: "sidebarGroupMode")
-                }
+                groupBar
                 if !tabs.isEmpty { tabStrip }
-                List {
-                    if let error {
-                        Text(error).foregroundStyle(.red)
-                    }
-                    if search.isEmpty { recentsSection }
-                    favoritesSection
-                    if groupMode == .host {
-                        hostSections
-                    } else {
-                        projectSections
-                    }
-                }
-                .listStyle(.sidebar)
+                paneList
             }
             .navigationTitle("TmuxWeb")
             .searchable(text: $search, prompt: "编号 / 标题 / 路径")
