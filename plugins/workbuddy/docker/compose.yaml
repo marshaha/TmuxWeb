@@ -1,0 +1,25 @@
+# KasmVNC + 真实 Chrome：用户在 VNC 网页里亲自登录 WorkBuddy（Google 也行，
+# 这是真 Chrome、真桌面），TmuxWeb worker 通过 CDP 驱动同一个 Chrome。
+# 用法：改掉 VNC 密码后 `docker compose up -d`，浏览器打开 https://<服务器>:3001
+# 登录 WorkBuddy；插件配置里设 {"cdp_url": "http://127.0.0.1:9222"}。
+# 安全：3001 和 9222 都只绑本机/内网，不要暴露公网；9222 谁连上谁能控制浏览器。
+# 起完先验：curl http://127.0.0.1:9222/json/version 有返回才算 CDP 通。
+services:
+  chrome:
+    image: lscr.io/linuxserver/chrome:latest
+    container_name: workbuddy-chrome
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Asia/Shanghai
+      - CUSTOM_USER=workbuddy
+      - PASSWORD=change-me-please
+      # 让 Chrome 带 CDP 调试端口启动（仅容器内/宿主本机可达）
+      - CHROME_CLI=--remote-debugging-address=0.0.0.0 --remote-debugging-port=9222 https://www.workbuddy.ai/app?locale=zh-CN
+    volumes:
+      - ./chrome-profile:/config
+    ports:
+      - "127.0.0.1:3001:3001"   # KasmVNC 网页（经 TmuxWeb 同机反代或 SSH 隧道访问）
+      - "127.0.0.1:9222:9222"   # CDP，仅本机
+    shm_size: "1gb"
+    restart: unless-stopped
