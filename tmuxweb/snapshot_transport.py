@@ -18,6 +18,8 @@ with tempfile.TemporaryDirectory() as folder:
 
 
 def run(runner, payload):
+    if runner is not None and payload["action"] in ("configure","restore"):
+        payload = dict(payload, controller=runner.host["id"])
     args = ["-I", "-c", _BOOTSTRAP, json.dumps(payload, separators=(",", ":"))]
     body = archive(True)[1]
     if runner is None:

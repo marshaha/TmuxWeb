@@ -40,7 +40,7 @@ class Snapshots(unittest.TestCase):
             snap.tick()
             for _ in range(15):
                 snap.tick()
-            restore.assert_called_once_with(snap.load(cfg["latest"]), [], auto=True)
+            restore.assert_called_once_with(snap.load(cfg["latest"]), [], auto=True, controller="")
             self.assertEqual(len(snap.documents()), 14)
             self.assertEqual(snap.policy()["before_boot"], cfg["latest"])
             self.assertEqual(snap.load(manual["id"])["label"], "keep")

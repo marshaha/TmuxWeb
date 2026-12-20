@@ -107,7 +107,7 @@ def main():
                                state="blocked", managed=True, checked=now, reasons=["kimi_no_session"])
                     return r.fulfill(json=dict(enabled=True, running=True, idle_seconds=86400, managed=1,
                         last_scan=now, asleep=0, panes=[row,dict(row,number=3,managed=False,state="unsupported",
-                        provider="hermes",reasons=[])], events=[dict(row,at=now,state="parking",rss_kib=102400)]))
+                        provider="hermes",reasons=[]),dict(row,number=8,managed=False,state="unmanaged",provider="hermes",reasons=[])], events=[dict(row,at=now,state="parking",rss_kib=102400)]))
                 if path.endswith("/hibernation"):
                     return r.fulfill(json=dict(managed=True,eligible=False,reasons=["draft","children_unknown"]))
                 if path == "/api/remote-hosts/identities":
@@ -191,7 +191,7 @@ def main():
             sleep = page.locator("#sleep-panel")
             sleep.locator("summary").first.focus()
             page.keyboard.press("Enter")
-            expect(page.locator("#sleep-status")).to_contain_text("托管 1/2")
+            expect(page.locator("#sleep-status")).to_contain_text("托管 1/3")
             expect(page.locator("#sleep-managed")).to_contain_text("Kimi 尚未生成会话 ID")
             sleep.get_by_role("button",name="诊断 #608").click()
             expect(page.locator("#sleep-managed")).to_contain_text("有未发送草稿、后台任务未知")
@@ -199,6 +199,7 @@ def main():
             page.locator("#sleep-other-label").click()
             expect(page.locator("#sleep-events")).to_contain_text("100 MiB")
             expect(page.locator("#sleep-other")).to_contain_text("暂不支持")
+            expect(page.locator("#sleep-other")).to_contain_text("重启续聊")
             page.locator("#sleep-refresh").click()
             assert sleep.evaluate("""el=>[el,...el.querySelectorAll('button,li,summary,strong')].every(e=>
                 e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth+1)""")

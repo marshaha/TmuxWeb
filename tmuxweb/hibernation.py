@@ -46,11 +46,16 @@ LAUNCH_OPTIONS = {
 RESUME_OPTIONS = {"claude": ("--resume", "-r"), "codex": ("resume",), "kimi": ("--session", "-S")}
 
 
-def supports_launch(command, harnesses=("kimi", "claude", "codex")):
+def supports_launch(command, harnesses=("kimi", "claude", "codex", "hermes")):
     name = Path(command[0]).name if command else ""
     if not enabled() or name not in harnesses:
         return False
     args = list(command[1:])
+    if name == "hermes":
+        if args[:1] == ["--yolo"]:
+            args = args[1:]
+        return not args or (len(args) == 2 and args[0] in ("--resume", "-r")
+                            and SESSION_ID.fullmatch(args[1]) is not None)
     if name == "kimi":
         if args[:1] == ["--auto"]:
             args = args[1:]

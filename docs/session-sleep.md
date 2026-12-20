@@ -9,6 +9,7 @@ typing in the pane, starts the agent again on the same conversation.
 
 | Agent | Where it sleeps | Wake command |
 | --- | --- | --- |
+| Hermes | this node, SSH and WS hosts, child nodes | `hermes --resume <id>` |
 | Kimi | this node, SSH hosts, child nodes | `kimi --session <id>` |
 | Claude Code | this node and child nodes | `claude --resume <id>` |
 | Codex | this node and child nodes | `codex resume <id>` |
@@ -17,7 +18,17 @@ Only a session started or restarted from TmuxWeb is covered, because the
 agent has to run under the sleep supervisor (`tmuxweb/sleep_owner.py`). A
 pane the supervisor owns carries the tmux option `@tmuxweb_sleep`. A session
 started by hand in a terminal never sleeps. Restart it from TmuxWeb to bring
-it under supervision.
+it under supervision. An existing Hermes process stays untouched until an
+explicit restart and resume. New Hermes sessions restored from a snapshot
+also run under supervision. Remote scheduled restores use the controller
+recorded when the schedule was installed. Reapply an older schedule to
+install the updated runner.
+
+Hermes supports the standard user data directory and plain interactive
+launches, including `--yolo` and one explicit `--resume` or `-r` ID. Bot
+profiles, custom homes and gateway processes stay outside this workflow.
+The supervisor signals only its own foreground CLI and leaves the shared
+gateway running.
 
 A launch is supervised only when waking can reproduce it by adding the resume
 arguments: the plain command, known flags, and at most one resume ID. A start
@@ -47,6 +58,7 @@ How the last three are read differs by agent:
 | --- | --- | --- | --- |
 | Claude Code | `~/.claude/sessions/<pid>.json`, matched to the process by its start time. It follows `/clear` and `/resume`. | the same record: only `idle` passes (`busy` is a turn, `shell` a background shell) | the prompt box between the two rules holds only `❯` |
 | Codex | the newest session file of the folder, when the end of its last reply is on screen and no other Codex pane shares the folder | children other than Codex's own helpers and its configured tool servers; the text "background terminal" on screen | the `›` row is empty or shows only the dim hint |
+| Hermes | the foreground process, terminal breadcrumb written after launch, working directory and original SQLite session must agree | the final turn, active leases including parents, compression, delegated work and child processes are checked again before exit | the cursor is in a framed editor with an italic idle example from the installed Hermes locale files |
 | Kimi | the session named on the welcome panel or by the managed client | the session's task roster | the input row is empty |
 
 The viewing record is saved next to the home database as
@@ -81,7 +93,10 @@ minute. Refreshing the report does not start a sleep cycle or visit a Chat.
 A marker alone is an unconfirmed checkpoint. Only a supervisor reporting
 `asleep` counts as confirmed. An older SSH supervisor can withhold the exact
 reason or phase until a managed restart. A missing Kimi session ID leaves
-the CLI running. Hermes lacks verified draft and background-task evidence.
+the CLI running. For Hermes, `hermes_text_only` means that recent messages matched
+a conversation but the terminal binding could not be confirmed. The
+process keeps running. Unrecognized terminal themes and unavailable
+database tables also block automatic sleep.
 
 The controller keeps the latest 256 observed transitions in
 `sleep-history.json` beside the home database (mode 0600). Events contain the
@@ -91,5 +106,5 @@ The report shows the most recent check separately from the last transition.
 
 Set `TMUX_WEB_HIBERNATE_HOURS` to 2, 6, 12 or 24 at service start. The default
 and invalid-value fallback are 24. This interval applies to completion,
-activity, views and initial observation. New SSH Kimi supervisors use the
+activity, views and initial observation. New remote Kimi and Hermes supervisors use the
 controller's interval. Older archives keep their 24-hour safeguard.

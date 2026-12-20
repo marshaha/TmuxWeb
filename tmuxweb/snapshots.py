@@ -18,7 +18,7 @@ import tempfile
 import time
 
 import providers
-from tmuxweb import snapshot_identity as native, sleep_owner
+from tmuxweb import snapshot_identity as native, sleep_owner, hibernation
 
 ROOT = Path.home() / ".local/share/tmuxweb/snapshots"
 ID = re.compile("[0-9]{13}-[0-9a-f]{10}")
@@ -320,7 +320,37 @@ def plan(doc, auto=False):
     return groups
 
 
-def launch(row):
+def hermes_owner(controller):
+    """Use a persistent, versioned owner, even from a temporary Web runner."""
+    import hashlib
+    import pkgutil
+    from tmuxweb import sleep_bundle
+
+    if getattr(sys.modules[__name__].__loader__, "archive", None):
+        data = pkgutil.get_data("tmuxweb", "owner.pyz")
+    else:
+        data = sleep_bundle.archive()[1]
+    folder = Path.home() / ".local/share/tmuxweb/sleep"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(
+        not folder.is_symlink() and folder.stat().st_uid == os.getuid() and not folder.stat().st_mode & 0o077,
+        "请检查休眠目录权限",
+    )
+    path = folder / (hashlib.sha256(data).hexdigest() + ".pyz")
+    if not path.is_file() or path.is_symlink() or path.read_bytes() != data:
+        write(path, data)
+    return [
+        sys.executable,
+        "-I",
+        str(path),
+        "own",
+        controller,
+        "hermes",
+        json.dumps(providers.get("hermes").resume_template),
+    ]
+
+
+def launch(row, controller=""):
     agent = row["agent"]
     if agent in ("shell", "ssh"):
         return []
@@ -328,10 +358,15 @@ def launch(row):
     binary = shutil.which(agent)
     require(bool(binary), "CLI 不可用")
     # Use tmux's multiple-argument form (execvp), never a saved shell command.
-    return [binary, *providers.get(agent).resume_argv(row["sid"])]
+    command = [binary, *providers.get(agent).resume_argv(row["sid"])]
+    if agent == "hermes" and hibernation.supports_launch(command):
+        # Fixed wrapper preserves the pane and CLI diagnostics on a failed startup.
+        keep = '"$@"; code=$?; printf "\nHermes exited (%s)\n" "$code"; exec "${SHELL:-/bin/sh}"'
+        return ["/bin/sh", "-c", keep, "tmuxweb-resume", *hermes_owner(controller), *command]
+    return command
 
 
-def recreate(group):
+def recreate(group, controller=""):
     from itertools import groupby
 
     session = active = None
@@ -365,7 +400,7 @@ def recreate(group):
                 "-c",
                 row["cwd"],
                 "--",
-                *launch(row),
+                *launch(row, controller),
             )
             owner, win, num, pane = result.split()
             if not i:
@@ -394,7 +429,7 @@ def recreate(group):
     return mapping
 
 
-def restore(doc, selected, auto=False):
+def restore(doc, selected, auto=False, controller=""):
     result = []
     used = set()
     for group in plan(doc, auto):
@@ -410,7 +445,7 @@ def restore(doc, selected, auto=False):
             continue
         used.update(ids)
         try:
-            mapping = recreate(group)
+            mapping = recreate(group, controller)
             result.append(dict(name=name, status="created", mapping=mapping))
         except ERRORS:
             result.append(dict(name=name, status="failed", detail="创建未完成，请核对已创建的窗口"))
@@ -522,7 +557,7 @@ def tick():
             if key:
                 doc = load(key)
                 if doc["boot"] != current:
-                    cfg["restored"] = restore(doc, [], auto=True)
+                    cfg["restored"] = restore(doc, [], auto=True, controller=cfg.get("controller", ""))
         write(ROOT / "policy.json", cfg)
         return cfg
     saved = save(auto=True)
@@ -556,7 +591,11 @@ def action(payload):
     require(payload.get("confirm") is True, "请先确认操作")
     if op == "restore":
         require(payload.get("sessions"), "请选择会话")
-        return {"results": restore(load(payload["id"]), payload["sessions"])}
+        return {
+            "results": restore(
+                load(payload["id"]), payload["sessions"], controller=payload.get("controller", "")
+            )
+        }
     if op == "delete":
         key = payload["id"]
         cfg = policy()
@@ -576,7 +615,12 @@ def action(payload):
             require(cfg["boot"], "无法确认系统启动标识")
             initial = save(auto=True)
             require(initial.get("id"), "没有可定时保存的会话")
-            cfg.update(latest=initial["id"], last_save=initial["at"], tmux=sleep_owner.tmux_program())
+            cfg.update(
+                latest=initial["id"],
+                last_save=initial["at"],
+                tmux=sleep_owner.tmux_program(),
+                controller=payload.get("controller", ""),
+            )
         # A failed installation must leave the worker inert.
         write(ROOT / "policy.json", dict(interval=0, recover=False))
         scheduler(minutes)

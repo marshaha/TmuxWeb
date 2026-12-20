@@ -18,7 +18,7 @@ SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{7,95}")
 LIMIT = 2048
 
 
-RESUME_OPTIONS = {"claude": ("--resume", "-r"), "codex": ("resume",), "kimi": ("--session", "-S")}
+RESUME_OPTIONS = {"claude": ("--resume", "-r"), "codex": ("resume",), "kimi": ("--session", "-S"), "hermes": ("--resume", "-r")}
 
 
 def without_resume(provider, command):
@@ -116,6 +116,9 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
             os.tcsetpgrp(0, os.getpgrp())
             signal.signal(signal.SIGTTOU, signal.SIG_DFL)
     previous_ttou = signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    started = time.time()
+    standard_home = (not os.environ.get("HERMES_HOME") or
+                     Path(os.environ["HERMES_HOME"]).resolve() == (Path.home()/".hermes").resolve())
     child = subprocess.Popen(command, preexec_fn=foreground_group)
     phase, session, wake_requested = "awake", "", False
     saved_tty = None
@@ -128,7 +131,7 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
             saved_tty = None
 
     def wake():
-        nonlocal child, phase, wake_requested, retry_at
+        nonlocal child, phase, wake_requested, retry_at, started
         if time.monotonic() < retry_at:
             return
         restore()
@@ -140,6 +143,7 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
             # A native /resume may have switched away from the original launch ID.
             # Replace its existing resume argument instead of sending two IDs.
             launch = [*without_resume(provider, command), *suffix]
+            started = time.time()
             child = subprocess.Popen(launch, preexec_fn=foreground_group)
         except OSError as exc:
             print(f"自动唤醒失败：{exc}", flush=True)
@@ -147,6 +151,25 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
             retry_at = time.monotonic() + 10
             return
         phase, wake_requested = "restoring", False
+
+    def status():
+        return dict(phase=phase, session=session, child=child.pid, provider=provider,
+                    standard_home=standard_home, started=started)
+
+    def hermes_can_park(sid):
+        if provider != "hermes":
+            return True
+        # Recheck native facts inside the owner just before publishing a checkpoint.
+        # A callback from an old controller cannot evict a new conversation.
+        if __package__ in (None, "") and str(Path(__file__).resolve().parents[1]) not in sys.path:
+            sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+        from tmuxweb import hermes_sleep
+        def tmux(*args):
+            return subprocess.check_output([tmux_program(), *args], text=True, timeout=2).rstrip("\n")
+        current = dict(id=pane,pane_pid=tmux("display-message","-p","-t",pane,"#{pane_pid}"))
+        facts = hermes_sleep.inspect(current,status(),tmux)
+        return (facts.get("session")==sid and facts.get("children") is False
+                and 0 < (facts.get("completed") or 0) <= time.time()-7200)
 
     # A completed child wakes select without polling every idle CLI.
     reader, writer = socket.socketpair()
@@ -214,12 +237,17 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
                             sid = msg.get("session")
                             if (msg.get("child") == child.pid and isinstance(sid, str)
                                     and SESSION.fullmatch(sid) and time.monotonic() >= hold_until
+                                    and hermes_can_park(sid) and child.poll() is None
                                     and can_park(msg.get("activity"))):
                                 # Publish the exact identity before stopping. A simultaneous visit
                                 # sees either the live child or a wakeable checkpoint.
                                 update(sid)
                                 session, phase = sid, "parking"
-                                os.killpg(child.pid, signal.SIGTERM)
+                                if provider == "hermes":
+                                    # Never signal the shared gateway or other group members.
+                                    child.terminate()
+                                else:
+                                    os.killpg(child.pid, signal.SIGTERM)
                         if msg.get("action") == "wake" and msg.get("session") == session:
                             if phase == "parking":
                                 wake_requested = True
@@ -229,8 +257,7 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
                                 and child.pid == msg.get("child") and child.poll() is None):
                             update("")
                             phase = "awake"
-                        conn.sendall(json.dumps(dict(phase=phase, session=session, child=child.pid,
-                                                     provider=provider)).encode() + b"\n")
+                        conn.sendall(json.dumps(status()).encode() + b"\n")
                     except (ValueError, OSError, subprocess.SubprocessError):
                         continue
         finally:

@@ -259,7 +259,9 @@ def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None, e
     if state != "idle":
         raise RestartResumeError(
             "the agent is %s; restart-and-resume only runs while it is idle" % state)
-    command = [provider, *providers.get(provider).resume_argv(session_id)]
+    flags = ["--yolo"] if (provider=="hermes" and info.get("hermes_owner")
+                            and info.get("argv")==["hermes","--yolo"]) else []
+    command = [provider, *flags, *providers.get(provider).resume_argv(session_id)]
     pane = dict(pane, pane_pid=old_pid)
     if info.get("hermes_owner") and transport.restart_info(pane_id, pane=pane) != info:
         raise RestartResumeError("Hermes 前台进程或会话已变化，已保留进程")

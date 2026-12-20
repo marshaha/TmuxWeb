@@ -167,9 +167,9 @@ class NativeSleepOwnerTests(unittest.TestCase):
     def test_launch_admission_and_pending_input(self):
         from unittest import mock
         import tmux_web
-        for command in (["kimi"], ["/bin/kimi", "--auto"], ["kimi", "--session", "session-abc123"]):
+        for command in (["hermes"], ["hermes","--yolo"], ["hermes","--resume","local-12345678"], ["kimi"], ["/bin/kimi", "--auto"], ["kimi", "--session", "session-abc123"]):
             self.assertTrue(h.supports_launch(command))
-        for command in (["kimi", "acp"], ["kimi", "--print"], ["kimi", "--session", "-x"], ["hermes"]):
+        for command in (["kimi", "acp"], ["kimi", "--print"], ["kimi", "--session", "-x"], ["hermes","gateway"], ["hermes","--profile","bot"], ["hermes","--resume","--bad"]):
             self.assertFalse(h.supports_launch(command))
         # Claude Code and Codex are supervised when waking can simply add the resume arguments.
         for command in (["claude"], ["/bin/claude", "--dangerously-skip-permissions", "--model", "opus"],
@@ -185,9 +185,9 @@ class NativeSleepOwnerTests(unittest.TestCase):
                         ["codex", "resume", "01a246de-3fa2-75a0-b6fe-7d7490781344", "--include-non-interactive"],
                         ["codex", "write a test"]):
             self.assertFalse(h.supports_launch(command), command)
-        # A host reached over SSH certifies Kimi only.
-        self.assertFalse(h.supports_launch(["claude"], ("kimi",)))
-        self.assertTrue(h.supports_launch(["kimi"], ("kimi",)))
+        # The remote probe only supports Kimi and Hermes.
+        self.assertFalse(h.supports_launch(["claude"], ("kimi","hermes")))
+        self.assertTrue(h.supports_launch(["kimi"], ("kimi","hermes")))
         with mock.patch.dict(os.environ, {"TMUX_WEB_AUTO_HIBERNATE":"0"}):
             self.assertFalse(h.supports_launch(["kimi"]))
         backend = tmux_web.TmuxBackend()

@@ -72,7 +72,7 @@ from tmuxweb import agent_status
 from tmuxweb import agent_catalog
 from tmuxweb import agent_models, search_query
 import agent_skills
-from tmuxweb import pane_restart, harness_maintenance, hibernation, sleep_owner, sleep_history
+from tmuxweb import pane_restart, harness_maintenance, hibernation, sleep_owner, sleep_history, hermes_sleep
 from tmuxweb import compression
 from tmuxweb import bot_mailbox
 import agent_prompts
@@ -658,7 +658,7 @@ class TmuxBackend:
         if directory:
             args += ["-c", directory]
         if command:
-            supervisor = self.sleep_supervisor(command)
+            supervisor = [] if bot and bot["agent"]=="hermes" else self.sleep_supervisor(command)
             args += [agent_catalog.session_shell(command, keep_open, bot["agent"] if bot else trust_agent, directory,
                                                  supervisor=supervisor)]
         try:
@@ -811,8 +811,7 @@ class TmuxBackend:
             panes.append(pane)
         table = local_process_table()
         for pane in panes:
-            pane["provider"] = (pane["sleep_owner"] if pane.get("sleep_session") else
-                                transcript_reader.provider_for_pane(pane, table))
+            pane["provider"] = pane.get("sleep_owner") or transcript_reader.provider_for_pane(pane, table)
         return panes
 
     def validate_pane(self, pane_id: str) -> dict:
@@ -902,7 +901,7 @@ class TmuxBackend:
             raise pane_restart.RestartResumeError("当前 harness 与 Bot 不匹配")
         options = {"environment": bot_home.environment(bound[0]), "cwd": str(bound[1])} if bound else {}
         command = pane_restart.guarded_respawn(pane_id, pane["pane_pid"], argv, agent_catalog.probe_local(),
-                                               supervisor=self.sleep_supervisor(argv), **options)
+                                               supervisor=[] if bound and argv[0]=="hermes" else self.sleep_supervisor(argv), **options)
         if self._run(*command).strip():
             raise pane_restart.RestartResumeError("窗格进程已变化，请刷新")
         invalidate_process_table()
@@ -1156,6 +1155,10 @@ class TmuxBackend:
                 raise TmuxError("休眠会话身份已变化")
             if reply.get("phase") == "restoring":
                 provider, sid = pane["sleep_owner"], pane["sleep_session"]
+                if provider == "hermes":
+                    if hermes_sleep.verified_ready(pane, reply, lambda *args: self._run(*args, timeout=3), sid):
+                        return sleep_owner.exchange(pane,"ready",session=sid,child=reply["child"])
+                    return reply
                 info = self.restart_info(pane["id"], pane=pane)
                 if provider == "kimi":
                     screen = self._run("capture-pane", "-pJ", "-t", pane["id"], timeout=3)
@@ -2840,6 +2843,7 @@ def create_app(
             reply = transport.wake_sleeping(pane)
             phase = reply.get("phase") if isinstance(reply, dict) else None
             sleep_log.record(pane, phase if phase in ("awake", "restoring", "parking") else "wake_failed")
+            return phase
         except Exception:
             sleep_log.record(pane, "wake_failed")
             raise
@@ -2852,7 +2856,14 @@ def create_app(
             return
         async def wake():
             try:
-                await asyncio.to_thread(wake_observed, pane, transport)
+                phase = await asyncio.to_thread(wake_observed, pane, transport)
+                if pane.get("sleep_owner") == "hermes":
+                    # Verify readiness even if the browser is long-polling unchanged history.
+                    for delay in (0.5, 1, 2, 4, 8):
+                        if phase not in ("parking", "restoring"):
+                            break
+                        await asyncio.sleep(delay)
+                        phase = await asyncio.to_thread(wake_observed, pane, transport)
             except (ValueError, OSError, RuntimeError, TmuxError):
                 LOGGER.warning("unable to wake pane %s", pane["id"], exc_info=True)
             finally:
@@ -9456,7 +9467,21 @@ def create_app(
         session = completed = attached = draft = children = None
         failure = None
         spec = providers.get(provider)
-        if spec:
+        if provider=="hermes" and pane.get("sleep_owner")=="hermes":
+            try:
+                owner = sleep_owner.exchange(pane,"status")
+                sample = tmux._run("display-message","-p","-t",actual,
+                                   "#{pane_pid} #{session_attached}",timeout=2).strip().split()
+                if len(sample)==2 and sample[0]==str(pane.get("pane_pid")) and sample[1].isdigit():
+                    attached = bool(int(sample[1]))
+                facts = hermes_sleep.inspect(pane, owner, lambda *args: tmux._run(*args, timeout=3))
+                session,completed = facts.get("session"),facts.get("completed")
+                children,draft = facts.get("children"),facts.get("draft")
+                waiting = waiting or facts.get("waiting")
+                failure = facts.get("reason")
+            except (OSError,TmuxError,ValueError,subprocess.SubprocessError):
+                failure = "probe_failed"
+        elif spec:
             try:
                 sample = tmux._run("display-message", "-p", "-t", actual,
                                    "#{pane_pid} #{session_attached}", timeout=2).strip().split()
@@ -12534,7 +12559,8 @@ def create_app(
                 if time.monotonic() >= next_remote_scan:
                     next_remote_scan = time.monotonic() + 900
                     hosts = [h for h in await asyncio.to_thread(remote_hosts.list_hosts)
-                             if h.get("transport", "ssh") == "ssh"]
+                             if h.get("transport", "ssh") == "ssh" or
+                             (agent_status_provider and agent_status_provider(h["id"]).get("agent_online"))]
                     if hosts:
                         host = hosts[host_index % len(hosts)]
                         host_index += 1

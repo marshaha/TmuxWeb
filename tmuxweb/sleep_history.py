@@ -10,7 +10,7 @@ import time
 
 LIMIT = 256
 PHASES = {"parking", "asleep", "restoring", "awake"}
-REMOTE_REASONS = {"idle_window", "attached", "waiting", "session_unverified", "kimi_no_session",
+REMOTE_REASONS = {"hermes_text_only", "probe_failed", "idle_window", "attached", "waiting", "session_unverified", "kimi_no_session",
                   "transcript_unavailable", "completion_or_activity_unverified", "children",
                   "children_unknown", "draft", "draft_unknown", "owner_refused"}
 
@@ -107,7 +107,7 @@ def describe(pane, previous, *, now, enabled, active, idle_seconds):
     if same:
         row["checked"] = previous["at"]
     if not owner:
-        state = "unmanaged" if provider in ("codex", "claude", "kimi") else "unsupported"
+        state = "unmanaged" if provider in ("codex", "claude", "kimi", "hermes") else "unsupported"
     elif same and previous["at"] >= pane.get("observed_at", float("inf")) and previous["state"] in PHASES | {"wake_failed"}:
         # A wake/park can finish between two inventory snapshots.
         state = previous["state"]

@@ -510,6 +510,7 @@ ${esc(s.sessions)} 会话 · ${esc(s.panes)} 窗格 · ${esc(s.bound)} 个对话
   }
 })();
 const sleepLabels={
+  hermes_text_only:'仅匹配到聊天内容，未确认当前 Hermes 进程',
   unmanaged:'未托管',unsupported:'暂不支持',disabled:'已关闭',warming:'尚未观察满空闲期',
   pending:'等待轮询',idle_window:'空闲时间不足',checkpoint:'已保存，等待确认',activity_unknown:'活动时间未知',
   blocked:'保留运行',error:'检查失败',parking:'正在休眠',asleep:'已休眠',restoring:'正在恢复',awake:'已恢复',
@@ -536,6 +537,7 @@ function sleepItem(row,history){
   }else{
     if(row.idle!=null)parts.unshift('窗格空闲 '+(row.idle<3600?Math.floor(row.idle/60)+' 分钟':Math.floor(row.idle/3600)+' 小时'));
     if(row.checked)parts.push('检查于 '+checkedTime(row.checked));
+    if(row.provider==='hermes'&&row.state==='unmanaged')parts.push('标准会话可在空闲时通过「重启续聊」接入托管');
   }
   note.textContent=parts.filter(Boolean).join(' · ');
   const line=document.createElement('div');
@@ -570,7 +572,7 @@ async function refreshSleep(){
     const d=await api('/api/hibernation',{cache:'no-store'});
     $('sleep-count').textContent=d.asleep+' 已休眠';
     status.textContent=(!d.enabled?'已关闭':d.running?'已开启':'检查进程未运行')+' · '+d.idle_seconds/3600+' 小时 · 托管 '+d.managed+'/'+d.panes.length;
-    const info=['本机及本机托管的 SSH 会话','最近扫描 '+checkedTime(d.last_scan)];
+    const info=['本机及本机托管的 SSH / WS 会话','最近扫描 '+checkedTime(d.last_scan)];
     if(d.last_error)info.push('最近异常 '+checkedTime(d.last_error));
     if(d.storage_error)info.push('诊断记录存取失败');
     $('sleep-scan').textContent=info.join(' · ');

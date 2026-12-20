@@ -9,7 +9,7 @@ import time
 
 import terminal_selection
 import transcript_reader as tr
-from tmuxweb import hibernation as h, pane_restart, sleep_owner
+from tmuxweb import hibernation as h, pane_restart, sleep_owner, hermes_sleep
 
 
 def inspect(pane, sid, cwd, screen, table):
@@ -59,9 +59,11 @@ def main():
         raise ValueError("pane changed")
     _, attached, activity, marker, cwd = fields
     provider, _, saved = marker.partition("/")
-    if provider != "kimi":
+    if provider not in ("kimi","hermes"):
         raise ValueError("unmanaged pane")
     owner = sleep_owner.exchange(pane,"status")
+    if owner.get("provider") != provider:
+        raise ValueError("different owner")
     if action == "read":
         saved = saved or owner.get("session")
         if not saved or saved != args[0] or owner["session"] != saved:
@@ -73,10 +75,14 @@ def main():
     elif action in ("wake","input","input-guard"):
         answer = sleep_owner.exchange(pane, "input" if action == "input-guard" else action, session=saved)
         if saved and answer.get("phase") == "restoring":
-            screen = tmux("capture-pane","-J","-p","-t",pane_id)
-            native, _ = pane_restart.kimi_welcome(screen, cwd, allow_short_path=True)
-            if (native == saved and h.visible_draft(provider, screen) is False
-                    and tr.read_transcript(provider,cwd,"",1,hint=saved).get("session_id") == saved):
+            if provider=="hermes":
+                ready=hermes_sleep.verified_ready(pane,answer,tmux,saved)
+            else:
+                screen = tmux("capture-pane","-J","-p","-t",pane_id)
+                native, _ = pane_restart.kimi_welcome(screen, cwd, allow_short_path=True)
+                ready=(native == saved and h.visible_draft(provider, screen) is False
+                       and tr.read_transcript(provider,cwd,"",1,hint=saved).get("session_id") == saved)
+            if ready:
                 answer = sleep_owner.exchange(pane,"ready",session=saved,child=answer["child"])
     elif action == "park":
         if not args or args[0] != tmux("show-option", "-pqv", "-t", pane_id, "@tmuxweb_sleep_controller"):
@@ -84,13 +90,17 @@ def main():
         idle = h.idle_window(args[1] if len(args) > 1 else "24")
         answer = dict(owner, reason="attached" if attached != "0" else "idle_window")
         if owner["phase"] == "awake" and not saved and attached == "0" and 0 < int(activity) < time.time()-idle:
-            screen = tmux("capture-pane","-J","-p","-t",pane_id,"-S","-5000")
-            sid, _ = pane_restart.kimi_welcome(screen, cwd, allow_short_path=True)
-            output = subprocess.check_output(["ps","-A","-o","pid=,ppid=,args="], text=True, timeout=3)
-            table = tr.parse_process_table(output)
-            facts = inspect(pane,sid,cwd,screen,table)
-            verdict = h.assess("kimi", now=time.time(), idle_seconds=idle, completed=facts.get("completed"),
-                    session=facts.get("session"), last_activity=int(activity), last_visit=0, waiting=False,
+            if provider=="hermes":
+                facts = hermes_sleep.inspect(pane,owner,tmux)
+                sid = facts.get("session")
+            else:
+                screen = tmux("capture-pane","-J","-p","-t",pane_id,"-S","-5000")
+                sid, _ = pane_restart.kimi_welcome(screen, cwd, allow_short_path=True)
+                output = subprocess.check_output(["ps","-A","-o","pid=,ppid=,args="], text=True, timeout=3)
+                table = tr.parse_process_table(output)
+                facts = inspect(pane,sid,cwd,screen,table)
+            verdict = h.assess(provider, now=time.time(), idle_seconds=idle, completed=facts.get("completed"),
+                    session=facts.get("session"), last_activity=int(activity), last_visit=0, waiting=facts.get("waiting",False),
                     queued=False, delegated=False, attached=False, foreground=False,
                     children=facts.get("children"), draft=facts.get("draft"))
             if verdict["eligible"]:

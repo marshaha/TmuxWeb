@@ -1806,12 +1806,20 @@ class RemoteNewWindowShellTests(unittest.TestCase):
         runner = SSHRunner(dict(FAKE_SSH_HOST))
         sent = []
 
-        def run(command, **_):
+        sha, bundle = remote_hosts.sleep_bundle.archive()
+
+        def run(command, **kwargs):
             sent.append(command)
+            if len(sent) == 1:
+                self.assertEqual(kwargs["input_bytes"], bundle)
+                self.assertIn(sha, command)
+                return subprocess.CompletedProcess([], 0, f"/tmp/test/{sha}.pyz\n".encode(), b"")
             return subprocess.CompletedProcess([], 0, b"%7\n", b"")
         with patch.object(runner, "run", side_effect=run):
             created = runner.create_session("hermes", "", ["/opt/bin/hermes"], in_session=session)
-        return created, sent[0]
+        self.assertEqual(len(sent), 2)
+        self.assertIn(f"/tmp/test/{sha}.pyz own {runner.host['id']} hermes", sent[1])
+        return created, sent[1]
 
     def test_the_session_target_reaches_tmux_from_zsh(self):
         for session in ("tofel", "my work", "it's"):

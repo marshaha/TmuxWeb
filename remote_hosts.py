@@ -1222,10 +1222,10 @@ def parse_tmux_panes(raw: str, host_id: str, separator: str = FIELD_SEPARATOR) -
             **({"script_signal": fields[14]} if len(fields) >= 15 and script_report(fields[14], pane_pid) else {}),
             **({"custom_name": fields[15].strip()} if len(fields) >= 16 and fields[15].strip() else {}),
         })
-        if len(fields) == 19 and fields[16].startswith("kimi/") and re.fullmatch(r"[0-9a-f]{64}", fields[17]):
-            sid = fields[16][5:]
+        if len(fields) == 19 and fields[16].startswith(("kimi/","hermes/")) and re.fullmatch(r"[0-9a-f]{64}", fields[17]):
+            provider, sid = fields[16].split("/",1)
             if not sid or sleep_owner.SESSION.fullmatch(sid):
-                panes[-1].update(sleep_owner="kimi", sleep_build=fields[17],
+                panes[-1].update(sleep_owner=provider, sleep_build=fields[17],
                                  sleep_controller=fields[18])
                 if sid:
                     panes[-1]["sleep_session"] = sid
@@ -2104,8 +2104,7 @@ class SSHRunner:
         panes = parse_tmux_panes(pane_text, self.host["id"])
         table = transcript_reader.parse_process_table(process_text)
         for pane in panes:
-            pane["provider"] = (pane.get("sleep_owner") if pane.get("sleep_session") else
-                                transcript_reader.provider_for_pane(pane, table))
+            pane["provider"] = pane.get("sleep_owner") or transcript_reader.provider_for_pane(pane, table)
         return panes
 
     def chat_pane(self, pane_id: str) -> dict:
@@ -2303,12 +2302,12 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         return agent_models.codex_catalog(state.get("primary"), runner=self)
 
     def sleep_supervisor(self, command):
-        # The host-side probe certifies Kimi only; other harnesses sleep on the node that runs them.
-        if hibernation.supports_launch(command, ("kimi",)):
+        if hibernation.supports_launch(command, ("kimi", "hermes")):
+            provider = Path(command[0]).name
             archive = sleep_bundle.install(self)
             if archive:
-                return ["python3", "-I", archive, "own", self.host["id"], "kimi",
-                        json.dumps(providers.get("kimi").resume_template)]
+                return ["python3", "-I", archive, "own", self.host["id"], provider,
+                        json.dumps(providers.get(provider).resume_template)]
         return []
 
     def wake_sleeping(self, pane):
