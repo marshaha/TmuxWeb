@@ -116,7 +116,7 @@ struct ChatView: View {
                 if showSearch { searchBar(proxy: proxy) }
                 ZStack(alignment: .bottomTrailing) {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
+                    LazyVStack(alignment: .leading, spacing: 16) {
                         if hasMore {
                             Button(loadingEarlier ? "加载中…" : "加载更早消息") {
                                 Task { await loadEarlier(proxy: proxy) }
@@ -169,7 +169,8 @@ struct ChatView: View {
                             .onAppear { atBottom = true; unseenCount = 0 }
                             .onDisappear { atBottom = false }
                     }
-                    .padding()
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
                 }
                 .onChange(of: messages.count) { _, newCount in
                     if atBottom {
@@ -679,7 +680,7 @@ struct ChatView: View {
     /// Immersive composer: one row — + (attachments/tools),
     /// input, send/stop.
     private var composer: some View {
-        HStack(alignment: .bottom, spacing: 8) {
+        HStack(alignment: .bottom, spacing: 4) {
             Menu {
                 Button { showFileImporter = true } label: {
                     Label("选文件", systemImage: "doc")
@@ -701,8 +702,10 @@ struct ChatView: View {
                     Label("模型 · \(chipText)", systemImage: "cpu")
                 }
             } label: {
-                Image(systemName: "plus.circle.fill")
-                    .font(.title3)
+                Image(systemName: "plus")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 32, height: 32)
             }
             .accessibilityLabel("附件与工具")
             TextField(delegateTarget == nil
@@ -711,14 +714,8 @@ struct ChatView: View {
                       text: $draft, axis: .vertical)
                 .lineLimit(1...5)
                 .textFieldStyle(.plain)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(Color.twSecondaryBackground,
-                            in: RoundedRectangle(cornerRadius: 18))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 18)
-                        .strokeBorder(Color.twSeparator, lineWidth: 0.5)
-                }
+                .font(.system(size: 15.5))
+                .padding(.vertical, 6)
                 .focused($composerFocused)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
@@ -739,8 +736,11 @@ struct ChatView: View {
                 Button {
                     Task { try? await client.interrupt(pane: pane) }
                 } label: {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.title2).foregroundStyle(.red)
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 32)
+                        .background(Color.red, in: Circle())
                 }
                 .accessibilityLabel("停止当前回合")
             } else {
@@ -750,16 +750,30 @@ struct ChatView: View {
                     if sending {
                         ProgressView().controlSize(.small)
                     } else {
-                        Image(systemName: "arrow.up.circle.fill").font(.title2)
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .background(canSend ? Color.accentColor : Color.secondary.opacity(0.35),
+                                        in: Circle())
                     }
                 }
                 .disabled(!canSend)
                 .accessibilityLabel("发送")
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial)
+        .padding(.leading, 6)
+        .padding(.trailing, 6)
+        .padding(.vertical, 6)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
+        .overlay {
+            RoundedRectangle(cornerRadius: 24)
+                .strokeBorder(Color.twSeparator, lineWidth: 0.5)
+        }
+        .shadow(color: .black.opacity(0.08), radius: 10, y: 2)
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 6)
     }
 
     private var canSend: Bool {
@@ -1302,57 +1316,44 @@ struct MessageRow: View {
                 Spacer()
             }
         } else {
-            // iMessage-style bubbles: user right in theme accent
-            // with white text, assistant/tool left on semantic
-            // secondary background. No web page tinting.
-            HStack(alignment: .bottom, spacing: 0) {
-                if isUser { Spacer(minLength: 40) }
-                VStack(alignment: isUser ? .trailing : .leading,
-                       spacing: 3) {
-                    if !isUser || message.failed == true {
-                        HStack(spacing: 6) {
-                            if !isUser {
-                                Text(roleLabel)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                            }
-                            if message.failed == true {
-                                Label("失败",
-                                      systemImage: "exclamationmark.triangle.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(.red)
-                            }
+            // Muse style: assistant/tool plain full-width text,
+            // user right-aligned soft bubble.
+            Group {
+                if isUser {
+                    HStack(alignment: .bottom, spacing: 0) {
+                        Spacer(minLength: 56)
+                        VStack(alignment: .trailing, spacing: 3) {
+                            userBubble
+                            if message.failed == true { failedLabel }
+                            timestampLabel
                         }
                     }
-                    VStack(alignment: .leading, spacing: 6) {
-                        if !attachmentNames.isEmpty {
-                            attachmentChips
+                } else {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if message.role == "tool" || message.failed == true {
+                            HStack(spacing: 6) {
+                                if message.role == "tool" {
+                                    Text(roleLabel)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                if message.failed == true { failedLabel }
+                            }
                         }
                         if !bodyText.isEmpty {
                             MarkdownView(text: bodyText)
+                                .foregroundStyle(Color.twLabel)
+                                .padding(highlighted ? 8 : 0)
+                                .background(highlighted ? Color.yellow.opacity(0.14) : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        timestampLabel
+                        if message.turnFinal == true {
+                            Divider().padding(.top, 6)
                         }
                     }
-                    .foregroundStyle(isUser ? Color.white : Color.twLabel)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(isUser ? Color.accentColor
-                                       : Color.twSecondaryBackground,
-                                in: RoundedRectangle(cornerRadius: 18))
-                    .overlay {
-                        if highlighted {
-                            RoundedRectangle(cornerRadius: 18)
-                                .strokeBorder(Color.yellow, lineWidth: 2)
-                        } else if message.failed == true {
-                            RoundedRectangle(cornerRadius: 18)
-                                .strokeBorder(Color.red.opacity(0.5))
-                        }
-                    }
-                    timestampLabel
-                    if message.turnFinal == true {
-                        Divider().padding(.top, 4)
-                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if !isUser { Spacer(minLength: 40) }
             }
             .contextMenu {
                 Button {
@@ -1367,6 +1368,37 @@ struct MessageRow: View {
                         Label("编辑重发", systemImage: "pencil")
                     }
                 }
+            }
+        }
+    }
+
+    private var failedLabel: some View {
+        Label("失败", systemImage: "exclamationmark.triangle.fill")
+            .font(.caption2)
+            .foregroundStyle(.red)
+    }
+
+    private var userBubble: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !attachmentNames.isEmpty {
+                attachmentChips
+            }
+            if !bodyText.isEmpty {
+                MarkdownView(text: bodyText)
+            }
+        }
+        .foregroundStyle(Color.twLabel)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(Color.twSecondaryBackground,
+                    in: RoundedRectangle(cornerRadius: 20))
+        .overlay {
+            if highlighted {
+                RoundedRectangle(cornerRadius: 20)
+                    .strokeBorder(Color.yellow, lineWidth: 2)
+            } else if message.failed == true {
+                RoundedRectangle(cornerRadius: 20)
+                    .strokeBorder(Color.red.opacity(0.5))
             }
         }
     }
@@ -1497,18 +1529,18 @@ struct OptimisticRow: View {
     var body: some View {
         // Same iMessage bubble as a landed user message.
         HStack(alignment: .bottom, spacing: 0) {
-            Spacer(minLength: 40)
+            Spacer(minLength: 56)
             VStack(alignment: .trailing, spacing: 3) {
                 if !bubble.text.isEmpty {
                     MarkdownView(text: bubble.text)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color.accentColor,
-                                    in: RoundedRectangle(cornerRadius: 18))
+                        .foregroundStyle(Color.twLabel)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(Color.twSecondaryBackground,
+                                    in: RoundedRectangle(cornerRadius: 20))
                         .overlay {
                             if case .failed = bubble.state {
-                                RoundedRectangle(cornerRadius: 18)
+                                RoundedRectangle(cornerRadius: 20)
                                     .strokeBorder(Color.red.opacity(0.5))
                             }
                         }

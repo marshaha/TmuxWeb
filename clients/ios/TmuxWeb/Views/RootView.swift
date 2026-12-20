@@ -3449,13 +3449,14 @@ struct PaneDetailView: View {
                     }
                 } label: {
                     Image(systemName: "sidebar.left")
+                        .font(.system(size: 15))
                 }
                 .accessibilityLabel("侧边栏")
             }
             if immersive {
                 // Tappable title = session switcher (long-press too).
                 ToolbarItem(placement: .principal) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                     Button { withAnimation(.easeInOut(duration: 0.25)) { showSwitcher = true } } label: {
                         HStack(spacing: 4) {
                             if let n = currentPane.number {
@@ -3463,14 +3464,14 @@ struct PaneDetailView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Text(currentPane.displayTitle)
-                                .font(.headline)
+                                .font(.subheadline.weight(.semibold))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                             Image(systemName: "chevron.down")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.secondary)
                         }
-                        .frame(maxWidth: 110)
+                        .frame(maxWidth: 92)
                     }
                     .buttonStyle(.plain)
                     .simultaneousGesture(
@@ -3526,7 +3527,8 @@ struct PaneDetailView: View {
                         }
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle")
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .semibold))
                 }
                 .accessibilityLabel("工具")
             }
@@ -3620,8 +3622,8 @@ struct PaneDetailView: View {
             withAnimation(.easeInOut(duration: 0.18)) { tab = target }
         } label: {
             Text(title)
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 9).padding(.vertical, 4)
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 8).padding(.vertical, 3)
                 .foregroundStyle(tab == target
                                  ? Color.white : Color.primary.opacity(0.75))
                 .background(tab == target

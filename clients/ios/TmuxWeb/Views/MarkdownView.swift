@@ -16,12 +16,14 @@ let text: String
 var imageResolver: ((String) async -> UIImage?)? = nil
 
 var body: some View {
-VStack(alignment:.leading, spacing: 6) {
+VStack(alignment:.leading, spacing: 5) {
 ForEach(Array(MarkdownBlock.parse(text).enumerated()), id: \.offset) { _, block in
 blockView(block)
 }
 }
 .frame(maxWidth:.infinity, alignment:.leading)
+.font(.system(size: 15.5))
+.lineSpacing(3)
 }
 
 @ViewBuilder
@@ -45,7 +47,7 @@ TableBlockView(header: header, rows: rows)
 case .listItem(let marker, let content, let indent):
 HStack(alignment:.top, spacing: 6) {
 Text(marker)
-.font(.body.monospaced())
+.font(.system(size: 14).monospaced())
 .foregroundStyle(.secondary)
 Text(InlineMarkdown.attributed(content))
 .textSelection(.enabled)
@@ -69,8 +71,8 @@ Divider()
 
 private func headingFont(_ level: Int) -> Font {
 switch level {
-case 1: return.title3.weight(.bold)
-case 2: return.headline
+case 1: return.title3.weight(.semibold)
+case 2: return.system(size: 17, weight: .semibold)
 case 3: return.subheadline.weight(.semibold)
 default: return.body.weight(.semibold)
 }
