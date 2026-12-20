@@ -63,6 +63,21 @@ def exchange(pane, action, *, session="", child=0, activity=None):
             return json.loads(stream.readline(LIMIT))
 
 
+def confirm_asleep(pane, session):
+    """Briefly sample an accepted park locally, including inside the SSH probe."""
+    for delay in (.05, .1, .2):
+        time.sleep(delay)
+        try:
+            status = exchange(pane, "status")
+        except (ValueError, OSError):
+            return False
+        if status.get("session") != session:
+            return False
+        if status.get("phase") != "parking":
+            return status.get("phase") == "asleep"
+    return False
+
+
 def supervise(command, resume, pane, root_pid, provider, *, update, can_park):
     path = endpoint(root_pid)
     path.parent.mkdir(mode=0o700, exist_ok=True)

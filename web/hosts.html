@@ -66,6 +66,14 @@
 .history-list li{padding:8px 0;border-top:1px solid var(--line);line-height:1.6;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .history-list strong{color:var(--ink)}
 .history-list time{display:block}
+#sleep-panel .hint{margin:5px 0 10px;line-height:1.6}
+#sleep-panel .history-list{font-size:13px;color:var(--muted)}
+#sleep-panel .panel-body summary{cursor:pointer;padding:12px 0;font-size:14px}
+#sleep-panel .panel-body details{border-top:1px solid var(--line)}
+.sleep-line{display:flex;align-items:center;gap:8px;justify-content:space-between;overflow-wrap:anywhere}
+.sleep-line strong{min-width:0}
+.sleep-line button{flex:none;min-height:36px;padding:6px 12px;background:var(--card);border:1px solid var(--line);color:var(--ink);border-radius:10px;font-size:13px;cursor:pointer}
+.sleep-line button:disabled{opacity:.55}
 </style><link rel="stylesheet" href="/assets/theme.css">
 <script src="/assets/theme.js"></script>
 </head><body><header class="top"><strong>服务器管理</strong><a href="/" id="back-link">← 返回控制台</a></header><main class="wrap" aria-label="服务器管理">
@@ -98,6 +106,19 @@
 <p class="hint">分享设置了密码时，导入会打开原分享页验证。需要 MCP 对话时，可复制原页的 Relay 导入链接。</p>
 <div role="status" id="import-chat-status"></div><div id="import-chat-list"></div></div>
 </details>
+<details class="panel" id="sleep-panel">
+<summary><svg class="source-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M21 14A9.5 9.5 0 0 1 10 3a9.5 9.5 0 1 0 11 11Z"/></svg><span>会话休眠</span><span class="section-count" id="sleep-count"></span></summary>
+<div class="panel-body">
+<div class="sleep-line"><strong id="sleep-status" role="status">正在读取…</strong><button type="button" id="sleep-refresh">刷新</button></div>
+<p class="hint" id="sleep-scan"></p>
+<ol class="history-list" id="sleep-managed" aria-label="已托管会话"></ol>
+<details><summary id="sleep-other-label">未托管会话</summary>
+<p class="hint">在 TmuxWeb 新建或使用「重启续聊」可接入支持的启动方式。Hermes 暂时无法核实草稿与后台任务，保留运行。</p>
+<ol class="history-list" id="sleep-other" aria-label="未托管会话"></ol></details>
+<details><summary>休眠与唤醒记录</summary>
+<p class="hint">仅显示状态变化，最近 256 条。休眠前 RSS 是进程组占用的估计值，包含共享内存。</p>
+<ol class="history-list" id="sleep-events" aria-label="休眠与唤醒记录"></ol></details>
+</div></details>
 </main><dialog id="edit-dialog"><form method="dialog" id="edit-form"><div class="dlg-head"><h2>编辑主机</h2><span class="meta" id="edit-fingerprint"></span></div><div class="dlg-body"><div class="grid"><label class="field name">显示名称<input id="edit-name" required maxlength="64"></label><label class="field host-row">主机/IP<input id="edit-hostname" required maxlength="255"></label><label class="field">端口<input id="edit-port" type="number" min="1" max="65535" required></label><label class="field">用户名<input id="edit-username" required maxlength="64"></label><label class="field">登录方式<select id="edit-auth-type"><option value="key">私钥</option><option value="password">密码</option><option value="agent">本机密钥（SSH Agent）</option></select></label><label class="field">连接方式<select id="edit-transport"><option value="ssh">SSH</option><option value="agent">WS</option></select></label><label class="field full">跳板机<select id="edit-jump-host"><option value="">直连（不经过跳板机）</option></select><input id="edit-jump-spec" placeholder="或直接填 user@host:port"></label><div class="field full identity-field" id="edit-identity-field" hidden>
 <label for="edit-identity-select">本机登录密钥</label>
 <select id="edit-identity-select" aria-describedby="edit-credential-hint"><option value="">自动选择</option></select>
@@ -325,6 +346,83 @@ function checkedTime(ts){
   const date=new Date(ts*1000);
   return (date.getMonth()+1)+'/'+date.getDate()+' '+formatTime(ts);
 }
+const sleepLabels={
+  unmanaged:'未托管',unsupported:'暂不支持',disabled:'已关闭',warming:'尚未观察满空闲期',
+  pending:'等待轮询',idle_window:'空闲时间不足',checkpoint:'已保存，等待确认',activity_unknown:'活动时间未知',
+  blocked:'保留运行',error:'检查失败',parking:'正在休眠',asleep:'已休眠',restoring:'正在恢复',awake:'已恢复',
+  wake_failed:'唤醒失败',foreground:'近期查看过 Chat',foreground_unknown:'查看历史不足',attached:'终端已连接',
+  attached_unknown:'连接状态未知',waiting:'有待答请求',waiting_unknown:'待答状态未知',queued:'有排队消息',
+  delegated:'有未完成委派',children:'有后台任务',children_unknown:'后台任务未知',draft:'有未发送草稿',
+  draft_unknown:'草稿状态未知',session_unverified:'无法核实原会话',kimi_no_session:'Kimi 尚未生成会话 ID',
+  completion_or_activity_unverified:'无法确认上一轮正常结束或活动时间',transcript_unavailable:'原会话记录不可读',
+  pane_changed:'窗格进程已变更',unsupported_harness:'暂不支持',owner_unavailable:'无法连接托管进程',
+  owner_refused:'托管进程未放行',remote_unverified:'远端未确认休眠条件',unsupported_transport:'当前连接不支持',
+  probe_failed:'读取状态失败',restarting:'正在重启'
+};
+function sleepReasons(reasons){
+  return (reasons||[]).map(key=>sleepLabels[key]||key).join('、');
+}
+function sleepItem(row,history){
+  const li=document.createElement('li'), title=document.createElement('strong'), note=document.createElement('div');
+  const host=row.host==='localhost'?'':(hosts.find(h=>h.id===row.host)?.name||row.host)+' ';
+  title.textContent=host+(row.number?'#'+row.number:row.id)+' · '+row.provider+' · '+(sleepLabels[row.state]||row.state);
+  let parts=[sleepReasons(row.reasons)];
+  if(history){
+    parts.unshift(checkedTime(row.at));
+    if(row.rss_kib)parts.push('休眠前 RSS 约 '+Math.round(row.rss_kib/1024)+' MiB');
+  }else{
+    if(row.idle!=null)parts.unshift('窗格空闲 '+(row.idle<3600?Math.floor(row.idle/60)+' 分钟':Math.floor(row.idle/3600)+' 小时'));
+    if(row.checked)parts.push('检查于 '+checkedTime(row.checked));
+  }
+  note.textContent=parts.filter(Boolean).join(' · ');
+  const line=document.createElement('div');
+  line.className='sleep-line';
+  line.append(title);
+  li.append(line,note);
+  if(!history&&row.host==='localhost'&&row.managed&&['pending','blocked','error','foreground','idle_window','warming'].includes(row.state)){
+    const check=document.createElement('button'), result=document.createElement('div');
+    check.type='button';
+    check.textContent='诊断';
+    check.setAttribute('aria-label','诊断 '+(row.number?'#'+row.number:row.id));
+    result.setAttribute('role','status');
+    line.append(check);
+    li.append(result);
+    check.onclick=async()=>{
+      check.disabled=true;
+      result.textContent='正在检查…';
+      try{
+        const verdict=await api('/api/panes/'+encodeURIComponent(row.id)+'/hibernation',{cache:'no-store'});
+        result.textContent='本次检查 · '+(!verdict.managed?'已退出托管':verdict.eligible?'符合休眠条件':sleepReasons(verdict.reasons));
+      }catch(e){result.textContent=e.message;}
+      finally{check.disabled=false;}
+    };
+  }
+  return li;
+}
+async function refreshSleep(){
+  const btn=$('sleep-refresh'),status=$('sleep-status');
+  if(btn.disabled||!$('sleep-panel').open)return;
+  btn.disabled=true;
+  try{
+    const d=await api('/api/hibernation',{cache:'no-store'});
+    $('sleep-count').textContent=d.asleep+' 已休眠';
+    status.textContent=(!d.enabled?'已关闭':d.running?'已开启':'检查进程未运行')+' · '+d.idle_seconds/3600+' 小时 · 托管 '+d.managed+'/'+d.panes.length;
+    const info=['本机及本机托管的 SSH 会话','最近扫描 '+checkedTime(d.last_scan)];
+    if(d.last_error)info.push('最近异常 '+checkedTime(d.last_error));
+    if(d.storage_error)info.push('诊断记录存取失败');
+    $('sleep-scan').textContent=info.join(' · ');
+    $('sleep-other-label').textContent='未托管会话（'+(d.panes.length-d.managed)+'）';
+    for(const [id,rows,empty] of [['sleep-managed',d.panes.filter(r=>r.managed),'暂无托管会话'],
+        ['sleep-other',d.panes.filter(r=>!r.managed),'暂无未托管会话'],['sleep-events',d.events,'暂无状态变化']]){
+      const list=$(id);
+      list.replaceChildren(...rows.map(row=>sleepItem(row,id==='sleep-events')));
+      if(!rows.length)list.textContent=empty;
+    }
+  }catch(e){status.textContent='读取失败 · '+e.message;}
+  finally{btn.disabled=false;}
+}
+$('sleep-panel').addEventListener('toggle',refreshSleep);
+$('sleep-refresh').addEventListener('click',refreshSleep);
 function observationLabel(row){
   if(row.stage==='ok')return '在线 · '+row.panes+' 个 pane';
   const phase={setup:'连接准备',ws:'WS',jump:'跳板机',tcp:'TCP',ssh:'SSH 会话',list:'读取列表'};

@@ -25,6 +25,8 @@ venv
 *.sqlite
 *.sqlite3
 tmux-panes.json
+sleep-attention.json
+sleep-history.json
 cookies.txt
 *.cookies
 

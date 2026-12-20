@@ -2315,7 +2315,7 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         return sleep_bundle.invoke(self, pane, "wake")
 
     def park_idle(self, pane):
-        return sleep_bundle.invoke(self, pane, "park", self.host["id"])
+        return sleep_bundle.invoke(self, pane, "park", self.host["id"], hibernation.IDLE_SECONDS // 3600)
 
     def transcript(self, pane_id: str, limit: int = 200, refresh: bool = False, pane: dict | None = None) -> dict:
         """Pull a remote transcript's bytes and parse them here, like scp + local parse.

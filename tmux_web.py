@@ -72,7 +72,7 @@ from tmuxweb import agent_status
 from tmuxweb import agent_catalog
 from tmuxweb import agent_models
 import agent_skills
-from tmuxweb import pane_restart, harness_maintenance, hibernation, sleep_owner
+from tmuxweb import pane_restart, harness_maintenance, hibernation, sleep_owner, sleep_history
 from tmuxweb import compression
 from tmuxweb import bot_mailbox
 import agent_prompts
@@ -1157,10 +1157,11 @@ class TmuxBackend:
                 provider, sid = pane["sleep_owner"], pane["sleep_session"]
                 info = self.restart_info(pane["id"], pane=pane)
                 if provider == "kimi":
-                    live, _ = pane_restart.kimi_welcome(self._run("capture-pane", "-pJ", "-t", pane["id"], timeout=3), pane.get("path"))
+                    screen = self._run("capture-pane", "-pJ", "-t", pane["id"], timeout=3)
+                    live, _ = pane_restart.kimi_welcome(screen, pane.get("path"), allow_short_path=True)
                 else:
                     live = info.get("session_id")
-                composer = True
+                composer = provider != "kimi" or hibernation.visible_draft(provider, screen) is False
                 if provider in ("claude", "codex"):
                     # A start-up prompt (an update offer, a trust question) takes keys before
                     # the conversation does. Input is released once the empty composer shows.
@@ -1171,13 +1172,16 @@ class TmuxBackend:
                         and str(info.get("pane_pid")) == str(pane["pane_pid"])):
                     # Use the live discovery path too, independently of the saved ID.
                     current = dict(pane)
-                    current.pop("sleep_session")
+                    # Kimi's native welcome has just independently confirmed the UUID.
+                    # Its normal title/cwd fallback could find a more recent sibling.
+                    if provider != "kimi":
+                        current.pop("sleep_session")
                     try:
                         if self.transcript(pane["id"], 1, pane=current).get("session_id") == sid:
-                            sleep_owner.exchange(pane, "ready", session=sid, child=reply["child"])
+                            reply = sleep_owner.exchange(pane, "ready", session=sid, child=reply["child"])
                     except (OSError, ValueError, TmuxError):
                         pass
-            return True
+            return reply
         return False
 
     def send_key(self, pane_id: str, key: str, pane: dict | None = None) -> None:
@@ -2801,7 +2805,21 @@ def create_app(
     chat_attention = hibernation.Attention(path=None if backend is not None or home_db else Path(
         os.environ.get("TMUX_WEB_HOME_DB") or BASE_DIR / "home.db").with_name("sleep-attention.json"))
 
+    sleep_log = sleep_history.SleepHistory(chat_attention.path.with_name("sleep-history.json")
+                                           if chat_attention.path else None)
+    sleep_inventory = {}
     sleep_wakes = {}
+
+    def wake_observed(pane, transport):
+        try:
+            reply = transport.wake_sleeping(pane)
+            phase = reply.get("phase") if isinstance(reply, dict) else None
+            sleep_log.record(pane, phase if phase in ("awake", "restoring", "parking") else "wake_failed")
+        except Exception:
+            sleep_log.record(pane, "wake_failed")
+            raise
+        finally:
+            sleep_log.save()
 
     def wake_for_chat(pane, transport):
         pid = (pane["id"], pane.get("pane_pid"))
@@ -2809,8 +2827,8 @@ def create_app(
             return
         async def wake():
             try:
-                await asyncio.to_thread(transport.wake_sleeping, pane)
-            except (ValueError, OSError, TmuxError):
+                await asyncio.to_thread(wake_observed, pane, transport)
+            except (ValueError, OSError, RuntimeError, TmuxError):
                 LOGGER.warning("unable to wake pane %s", pane["id"], exc_info=True)
             finally:
                 sleep_wakes.pop(pid, None)
@@ -9384,6 +9402,7 @@ def create_app(
         delegated = calls_store.unsettled_for(ref)
         waiting = True if inbox_store.has_open_request(ref) else None
         session = completed = attached = draft = children = None
+        failure = None
         spec = providers.get(provider)
         if spec:
             try:
@@ -9392,10 +9411,29 @@ def create_app(
                 same_pid = len(sample) == 2 and sample[0] == str(pane.get("pane_pid"))
                 if same_pid and sample[1].isdigit():
                     attached = bool(int(sample[1]))
-                data = tmux.transcript(actual, 2, refresh=True, pane=pane)
-                info = tmux.restart_info(actual, pane=dict(pane, provider=provider))
                 screen = tmux.capture(actual, 120, pane=pane)
-                styled, live, table = "", None, None
+                styled = (tmux.capture_ansi(actual, pane=pane, visible_only=True)
+                          if provider in ("claude", "codex") and hasattr(tmux, "capture_ansi") else "")
+                draft = hibernation.visible_draft(provider, screen, styled)
+                info = tmux.restart_info(actual, pane=dict(pane, provider=provider))
+                live, table = None, None
+                source, identity_screen = pane, screen
+                if provider == "kimi":
+                    if pane.get("sleep_owner") and "Welcome to Kimi Code!" not in screen:
+                        identity_screen = tmux.capture(actual, 5000, pane=pane)
+                    sid = hibernation.kimi_identity(info, pane, identity_screen)
+                    if sid:
+                        source = dict(pane, sleep_owner=provider, sleep_session=sid)
+                    else:
+                        failure = ("kimi_no_session" if sid == "" and not info.get("session_id")
+                                   and re.search(r"(?m)^ *│ +Session: +│ *$", identity_screen)
+                                   else "session_unverified")
+                data = {}
+                if not failure:
+                    try:
+                        data = tmux.transcript(actual, 2, refresh=True, pane=source)
+                    except (OSError, TmuxError, RuntimeError, ValueError, subprocess.SubprocessError):
+                        failure = "transcript_unavailable"
                 if provider in ("claude", "codex"):
                     # Their start arguments do not follow "/clear", "/new" or "/resume",
                     # so the conversation is taken from what the live process reports.
@@ -9403,8 +9441,6 @@ def create_app(
                     agent_pid = hibernation.agent_process(pane.get("pane_pid"), provider, table)
                     bound = bot_home.binding(pane)
                     harness_home = bot_home.directory(bound[0]["id"]) if bound else Path.home()
-                    if hasattr(tmux, "capture_ansi"):
-                        styled = tmux.capture_ansi(actual, pane=pane, visible_only=True)
                     if provider == "claude":
                         registry = hibernation.claude_registry(harness_home, agent_pid)
                         if registry:
@@ -9413,6 +9449,7 @@ def create_app(
                             if data.get("session_id") != registry["session"]:
                                 data = tmux.transcript(actual, 2, pane=dict(pane, sleep_owner=provider,
                                                                             sleep_session=registry["session"]))
+                                failure = None
                     elif agent_pid:
                         live = hibernation.codex_children(agent_pid, table, harness_home, styled)
                         named = info.get("session_id")
@@ -9424,10 +9461,7 @@ def create_app(
                                 and named in (None, "", data.get("session_id"))
                                 and hibernation.reply_on_screen(data.get("messages") or [], screen)):
                             info = dict(info, live_session=data.get("session_id"))
-                draft = hibernation.visible_draft(provider, screen, styled)
-                session = hibernation.live_session(provider, info, data, pane, screen)
-                if not session and provider == "kimi" and not info.get("session_id") and pane.get("sleep_owner"):
-                    session = hibernation.live_session(provider, info, data, pane, tmux._run("capture-pane", "-pJ", "-t", actual, "-S", "-5000", timeout=3))
+                session = hibernation.live_session(provider, info, data, pane, identity_screen)
                 notices = tmux.needs_input_many([dict(_pane_needs_input_descriptor(pane), provider=provider)])
                 notice = notices.get(actual, {})
                 if (notice.get("waiting") or notice.get("notices") or
@@ -9449,15 +9483,56 @@ def create_app(
                         completed = hibernation.last_clean_completion(provider, data.get("path"))
                 if tmux.pane_pid(actual) != str(pane.get("pane_pid")):
                     session = completed = attached = None
+                    failure = "pane_changed"
             except (OSError, TmuxError, RuntimeError, ValueError, subprocess.SubprocessError):
                 session = completed = None
+                failure = failure or "probe_failed"
         # Direct native clients do not export a complete draft / live-subagent census.
         # Missing owner telemetry must remain distinguishable from an empty roster.
         result = hibernation.assess(provider, now=now, completed=completed,
             last_activity=pane.get("activity"), last_visit=recent, waiting=waiting,
             queued=queued, delegated=delegated, session=session, attached=attached,
             foreground=chat_attention.active(ref), children=children, draft=draft)
+        result["managed"] = bool(pane.get("sleep_owner"))
+        if failure and failure not in result["reasons"]:
+            result["reasons"].insert(0, failure)
+            result.update(eligible=False, candidate=False, status="blocked")
         return result, pane, session
+
+    def sleep_report():
+        now = time.time()
+        enabled = hibernation.enabled()
+        report = sleep_log.snapshot()
+        latest = report.pop("latest")
+        numbers = home.pane_numbers()
+        inventory = sleep_inventory.copy()
+        panes = list(inventory.get("panes", ()))
+        if not inventory or now - inventory["at"] > 180:
+            panes = tmux.list_panes()
+        rows = []
+        for pane in panes:
+            ref = pane["id"]
+            if not (pane.get("provider") or pane.get("sleep_owner")):
+                continue
+            row = sleep_history.describe(pane, latest.get(ref), now=now, enabled=enabled,
+                    active=chat_attention.active(ref), idle_seconds=hibernation.IDLE_SECONDS)
+            rows.append(row)
+        for row in rows + report["events"]:
+            row["number"] = numbers.get(row["id"])
+            row["host"] = row["id"].split("~")[0] if "~" in row["id"] else "localhost"
+            row.pop("pid", None)
+        worker = getattr(app.state, "sleep_worker", None)
+        return dict(report, enabled=enabled, running=bool(worker and not worker.done()),
+                    idle_seconds=hibernation.IDLE_SECONDS, panes=rows,
+                    managed=sum(row["managed"] for row in rows),
+                    asleep=sum(row["state"] == "asleep" for row in rows))
+
+    @app.get("/api/hibernation")
+    async def sleep_diagnostics(request: Request):
+        require_auth(request)
+        if request.scope.get("tmuxweb.share"):
+            raise HTTPException(403, "仅服务器管理员可查看休眠记录")
+        return await asyncio.to_thread(sleep_report)
 
     @app.get("/api/panes/{pane_id}/hibernation")
     async def hibernation_assessment(request: Request, pane_id: str):
@@ -12420,13 +12495,8 @@ def create_app(
             await asyncio.sleep(60)
             try:
                 await asyncio.to_thread(chat_attention.save)
-                # No decision is eligible during the attention lease after a restart.
-                if chat_attention.clock() - chat_attention.start < hibernation.IDLE_SECONDS:
-                    continue
-                try:
-                    panes = await asyncio.to_thread(tmux.list_panes)
-                except TmuxError:
-                    panes = []
+                observed_at = time.time()
+                panes = list(await asyncio.to_thread(tmux.list_panes))
                 # Reuse the host directory's most recent listing; offline SSH hosts
                 # never consume an assessment slot or cause a background reconnect.
                 snapshot = hosts_snapshot.get("value") or {}
@@ -12446,7 +12516,7 @@ def create_app(
                             if not saved.get("host_key"):
                                 return []
                             return [p for p in runner_for(saved).list_panes()
-                                    if p.get("sleep_controller") == host["id"] and not p.get("sleep_session")]
+                                    if p.get("sleep_controller") == host["id"]]
                         remote_candidates.pop(host["id"], None)
                         try:
                             remote_candidates[host["id"]] = await asyncio.to_thread(discover)
@@ -12455,6 +12525,15 @@ def create_app(
                 known = {p["id"] for p in panes}
                 for rows in remote_candidates.values():
                     panes.extend(p for p in rows if p["id"] not in known)
+                # Keep only the inventory needed by the read-only report. Never cache the session ID.
+                sleep_inventory.update(at=time.time(), panes=[
+                    dict(id=p["id"], observed_at=observed_at, provider=p.get("provider"), pane_pid=p.get("pane_pid"),
+                         activity=p.get("activity"), sleep_owner=p.get("sleep_owner"),
+                         sleep_session=bool(p.get("sleep_session"))) for p in panes])
+                sleep_log.last_scan = time.time()
+                await asyncio.to_thread(observe_checkpoints, panes)
+                if chat_attention.clock() - chat_attention.start < hibernation.IDLE_SECONDS:
+                    continue
                 eligible_age = time.time() - hibernation.IDLE_SECONDS
                 candidates = [p for p in panes if p.get("sleep_owner") and not p.get("sleep_session")
                               and 0 < p.get("activity", 0) <= eligible_age]
@@ -12469,37 +12548,91 @@ def create_app(
                 async with hibernation_slots:
                     await asyncio.to_thread(try_auto_sleep, pane)
             except Exception:
+                sleep_log.last_error = time.time()
                 LOGGER.exception("automatic hibernation check failed")
+            finally:
+                await asyncio.to_thread(sleep_log.save)
+
+    def observe_checkpoints(panes):
+        # A checkpoint is published BEFORE the child exits. Only the owner can confirm release.
+        latest = sleep_log.snapshot()["latest"]
+        for pane in panes:
+            if not pane.get("sleep_owner") or pane.get("host_id") not in (None, "localhost"):
+                continue
+            previous = latest.get(pane["id"], {})
+            if not pane.get("sleep_session") and (previous.get("pid") != str(pane.get("pane_pid"))
+                    or previous.get("state") not in ("parking", "asleep", "restoring", "wake_failed")):
+                continue
+            try:
+                owner = sleep_owner.exchange(pane, "status")
+                if owner.get("provider") == pane["sleep_owner"] and owner.get("phase") in sleep_history.PHASES:
+                    sleep_log.record(pane, owner["phase"])
+            except (ValueError, OSError):
+                sleep_log.record(pane, "error", ["owner_unavailable"])
+
+    def sleep_veto(ref):
+        if ref in restarting_panes:
+            return "restarting"
+        if chat_attention.active(ref) is not False:
+            return "foreground"
+        if (home.last_visit(ref) or 0) > time.time() - hibernation.IDLE_SECONDS:
+            return "idle_window"
+        if inbox_store.has_open_request(ref):
+            return "waiting"
+        if calls_store.unsettled_for(ref):
+            return "delegated"
+        if any(item.state in ("pending", "sending") for item in queue_store.list(ref)):
+            return "queued"
 
     def try_auto_sleep(pane):
         ref = pane["id"]
-        if pane.get("host_id") not in (None, "localhost"):
-            if ((home.last_visit(ref) or 0) > time.time() - hibernation.IDLE_SECONDS or chat_attention.active(ref) is not False
-                    or inbox_store.has_open_request(ref) or calls_store.unsettled_for(ref)
-                    or any(item.state in ("pending", "sending") for item in queue_store.list(ref))):
+        def blocked(*reasons):
+            sleep_log.record(pane, "blocked", reasons)
+        try:
+            veto = sleep_veto(ref)
+            if veto:
+                return blocked(veto)
+            if pane.get("host_id") not in (None, "localhost"):
+                transport, _ = pane_transport(ref)
+                if not hasattr(transport, "park_idle"):
+                    return blocked("unsupported_transport")
+                result = transport.park_idle(pane)
+                phase = result.get("phase")
+                if phase not in ("parking", "asleep", "restoring"):
+                    reason = result.get("reason")
+                    return blocked(reason if reason in sleep_history.REMOTE_REASONS else "remote_unverified")
+                sleep_log.record(pane, phase)
+                if phase == "parking" and result.get("confirmed_asleep") is True:
+                    sleep_log.record(pane, "asleep")
+                if sleep_veto(ref) and result.get("session"):
+                    wake_observed(dict(pane, sleep_session=result["session"]), transport)
                 return
-            transport, _ = pane_transport(ref)
-            if not hasattr(transport, "park_idle"):
-                return
-            result = transport.park_idle(pane)
-            if result.get("phase") == "parking" and chat_attention.active(ref) is not False:
-                transport.wake_sleeping(dict(pane, sleep_session=result["session"]))
-            return
-        owner = sleep_owner.exchange(pane, "status")
-        if owner.get("phase") != "awake" or owner.get("provider") != pane.get("sleep_owner"):
-            return
-        verdict, current, session = inspect_hibernation(ref, ref)
-        if (not verdict["eligible"] or str(current.get("pane_pid")) != str(pane["pane_pid"])
-                or verdict["provider"] != owner["provider"] or chat_attention.active(ref) is not False
-                or inbox_store.has_open_request(ref) or calls_store.unsettled_for(ref)
-                or any(item.state in ("pending", "sending") for item in queue_store.list(ref))):
-            return
-        reply = sleep_owner.exchange(current, "park", session=session, child=owner["child"],
-                                     activity=current.get("activity"))
-        if reply.get("phase") == "parking":
+            owner = sleep_owner.exchange(pane, "status")
+            if owner.get("phase") != "awake" or owner.get("provider") != pane.get("sleep_owner"):
+                return blocked("owner_unavailable")
+            verdict, current, session = inspect_hibernation(ref, ref)
+            if (str(current.get("pane_pid")) != str(pane["pane_pid"]) or current.get("sleep_owner") != owner["provider"]
+                    or verdict["provider"] != owner["provider"]):
+                return blocked("pane_changed")
+            if not verdict["eligible"]:
+                return blocked(*verdict["reasons"])
+            rss = sleep_history.rss_kib(owner["child"])
+            veto = sleep_veto(ref)
+            if veto:
+                return blocked(veto)
+            reply = sleep_owner.exchange(current, "park", session=session, child=owner["child"],
+                                         activity=current.get("activity"))
+            if reply.get("phase") != "parking":
+                return blocked("owner_refused")
+            sleep_log.record(current, "parking", rss=rss)
             LOGGER.info("parking idle %s pane %s", owner["provider"], ref)
-            if chat_attention.active(ref) is not False:
-                sleep_owner.exchange(current, "wake", session=session)
+            if sleep_veto(ref):
+                wake_observed(dict(current, sleep_session=session), tmux)
+            elif sleep_owner.confirm_asleep(current, session):
+                sleep_log.record(current, "asleep")
+        except Exception:
+            sleep_log.record(pane, "error", ["probe_failed"])
+            raise
 
     async def start_queue_worker():
         """重启时先把手里的 sending 放回 pending（那次发送没送达），再开循环。"""
@@ -12525,6 +12658,7 @@ def create_app(
             sleeper.cancel()
             await asyncio.gather(sleeper, return_exceptions=True)
         await asyncio.to_thread(chat_attention.save, force=True)
+        await asyncio.to_thread(sleep_log.save)
         scoped_worker = getattr(app.state, "scoped_receipt_worker", None)
         if scoped_worker:
             scoped_worker.cancel()

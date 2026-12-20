@@ -14,7 +14,13 @@ import providers
 import transcript_reader
 from tmuxweb import pane_restart
 
-IDLE_SECONDS = 86400
+
+def idle_window(value):
+    return int(value) * 3600 if str(value) in ("2", "6", "12", "24") else 86400
+
+
+IDLE_SECONDS = idle_window(os.environ.get("TMUX_WEB_HIBERNATE_HOURS"))
+RETENTION = 86400
 # Bound work even for a multi-GB conversation. If the final record is larger,
 # we cannot certify it from this sample.
 TAIL_LIMIT = 65536
@@ -33,7 +39,7 @@ LAUNCH_OPTIONS = {
                 "--chrome", "--no-chrome", "--strict-mcp-config"},
                {"--model", "--permission-mode", "--effort", "--settings", "--append-system-prompt", "--agent"}),
     "codex": ({"--yolo", "--dangerously-bypass-approvals-and-sandbox", "--full-auto", "--search", "--oss",
-               "--no-alt-screen"},
+               "--no-alt-screen", "--no-daemon"},
               {"-m", "--model", "-s", "--sandbox", "-a", "--ask-for-approval", "-c", "--config", "-p", "--profile",
                "-C", "--cd"}),
 }
@@ -124,6 +130,17 @@ def last_clean_completion(provider, path):
     return None
 
 
+def kimi_identity(info, pane, screen):
+    """A newer, blank or contradictory welcome must veto an old --session argument."""
+    named = info.get("session_id")
+    native, _ = pane_restart.kimi_welcome(screen, pane.get("path"), allow_short_path=True)
+    if native is None:
+        return named or None
+    if named and native != named:
+        return ""
+    return native
+
+
 def live_session(provider, info, transcript, pane, screen):
     session = transcript.get("session_id")
     if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{7,95}", session):
@@ -140,8 +157,8 @@ def live_session(provider, info, transcript, pane, screen):
         # A resume argument only says how the process started. "/clear", "/new" and
         # "/resume" move it to another conversation, so these two need live proof.
         native = info.get("live_session")
-    if not native and provider == "kimi":
-        native, _ = pane_restart.kimi_welcome(screen, pane.get("path"))
+    if provider == "kimi":
+        native = kimi_identity(info, pane, screen)
     if info.get("hermes_owner") and info.get("hermes_transcript_id") != session:
         return None
     return session if native == session else None
@@ -389,7 +406,7 @@ class Attention:
                         and len(seen) <= capacity
                         and all(isinstance(k, str) and type(v) in (int, float) for k, v in seen.items())):
                     self.start = start
-                    self.seen = {key: min(at, now) for key, at in seen.items() if now - at < IDLE_SECONDS}
+                    self.seen = {key: min(at, now) for key, at in seen.items() if now - at < RETENTION}
             except (OSError, ValueError, KeyError, TypeError):
                 pass
 
@@ -416,7 +433,7 @@ class Attention:
         now = self.clock()
         with self.lock:
             if len(self.seen) >= self.capacity and pane not in self.seen:
-                self.seen = {key: at for key, at in self.seen.items() if now - at < IDLE_SECONDS}
+                self.seen = {key: at for key, at in self.seen.items() if now - at < RETENTION}
                 if len(self.seen) >= self.capacity:
                     self.seen.clear()
                     self.start = now

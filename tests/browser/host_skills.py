@@ -79,6 +79,14 @@ def main():
                 path = urlsplit(r.request.url).path
                 if path == "/hosts":
                     return r.fulfill(content_type="text/html",body=HTML)
+                if path == "/api/hibernation":
+                    row = dict(id="%4", number=608, host="localhost", provider="kimi", idle=210000,
+                               state="blocked", managed=True, checked=now, reasons=["kimi_no_session"])
+                    return r.fulfill(json=dict(enabled=True, running=True, idle_seconds=86400, managed=1,
+                        last_scan=now, asleep=0, panes=[row,dict(row,number=3,managed=False,state="unsupported",
+                        provider="hermes",reasons=[])], events=[dict(row,at=now,state="parking",rss_kib=102400)]))
+                if path.endswith("/hibernation"):
+                    return r.fulfill(json=dict(managed=True,eligible=False,reasons=["draft","children_unknown"]))
                 if path == "/api/remote-hosts/identities":
                     return r.fulfill(json={"files":["id_home","id_work"]})
                 if path.startswith("/api/remote-hosts") and r.request.method in ("POST","PUT"):
@@ -102,7 +110,7 @@ def main():
             expect(page).to_have_title("服务器管理 · Tmux Chat")
             expect(page.locator("main details[open]")).to_have_count(0)
             sections = page.locator("main > details > summary")
-            expect(sections).to_have_count(3)
+            expect(sections).to_have_count(4)
             for summary in sections.all():
                 expect(summary).to_be_visible()
                 assert summary.evaluate("""e=>e.clientHeight>=44 && e.scrollWidth<=e.clientWidth+1
@@ -157,6 +165,20 @@ def main():
                        && [...el.querySelectorAll('button')].every(b=>b.scrollWidth<=b.clientWidth+1
                               && b.getBoundingClientRect().right<=box.right);
                 }""")
+            sleep = page.locator("#sleep-panel")
+            sleep.locator("summary").first.focus()
+            page.keyboard.press("Enter")
+            expect(page.locator("#sleep-status")).to_contain_text("托管 1/2")
+            expect(page.locator("#sleep-managed")).to_contain_text("Kimi 尚未生成会话 ID")
+            sleep.get_by_role("button",name="诊断 #608").click()
+            expect(page.locator("#sleep-managed")).to_contain_text("有未发送草稿、后台任务未知")
+            sleep.locator("details > summary").last.click()
+            page.locator("#sleep-other-label").click()
+            expect(page.locator("#sleep-events")).to_contain_text("100 MiB")
+            expect(page.locator("#sleep-other")).to_contain_text("暂不支持")
+            page.locator("#sleep-refresh").click()
+            assert sleep.evaluate("""el=>[el,...el.querySelectorAll('button,li,summary,strong')].every(e=>
+                e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth+1)""")
             check_keys(page, requests)
             page.close()
             print(f"{width} px pass",flush=True)

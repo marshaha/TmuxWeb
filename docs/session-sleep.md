@@ -71,3 +71,25 @@ another 24 hours. A node with no record yet waits one full day first.
 `GET /api/panes/{pane}/hibernation` returns the verdict and the reasons that
 hold it back, for example `idle_window`, `foreground`, `draft`,
 `children_unknown`, `session_unverified`.
+
+## Controller diagnostics
+
+Open **服务器管理 → 会话休眠** or read the authenticated `GET /api/hibernation`.
+This lists local harnesses and discovered SSH panes managed by this controller.
+Each federated node makes its own decisions. The inventory refreshes every
+minute. Refreshing the report does not start a sleep cycle or visit a Chat.
+A marker alone is an unconfirmed checkpoint. Only a supervisor reporting
+`asleep` counts as confirmed. An older SSH supervisor can withhold the exact
+reason or phase until a managed restart. A missing Kimi session ID leaves
+the CLI running. Hermes lacks verified draft and background-task evidence.
+
+The controller keeps the latest 256 observed transitions in
+`sleep-history.json` beside the home database (mode 0600). Events contain the
+pane reference, process generation, harness, time, phase, reason codes and
+optional process-group RSS before parking. Shared pages can inflate RSS.
+The report shows the most recent check separately from the last transition.
+
+Set `TMUX_WEB_HIBERNATE_HOURS` to 2, 6, 12 or 24 at service start. The default
+and invalid-value fallback are 24. This interval applies to completion,
+activity, views and initial observation. New SSH Kimi supervisors use the
+controller's interval. Older archives keep their 24-hour safeguard.
