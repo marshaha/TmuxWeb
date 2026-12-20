@@ -37,12 +37,13 @@ struct HomeView: View {
         .navigationTitle("主页")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            twCompactItem(placement: .topBarTrailing) {
                 Button {
                     showingNewCard = true
                 } label: {
-                    Label("新建卡片", systemImage: "plus")
+                    CompactBarIcon(systemName: "plus")
                 }
+                .accessibilityLabel("新建卡片")
             }
         }
         .sheet(isPresented: $showingNewCard) {

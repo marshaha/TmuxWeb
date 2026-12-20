@@ -89,11 +89,6 @@ struct MainTabView: View {
         .fullScreenCover(item: $openedPane) { pane in
             NavigationStack {
                 PaneDetailView(client: client, pane: pane)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("关闭") { openedPane = nil }
-                        }
-                    }
             }
         }
     }
@@ -723,22 +718,25 @@ struct PaneListView: View {
 
     @ToolbarContentBuilder
     private var listToolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .topBarLeading) {
+        twCompactItem(placement: .topBarLeading) {
             // List page only; the drawer has its own header.
-            Button {
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    showSidebar = true
+            HStack(spacing: 0) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        showSidebar = true
+                    }
+                } label: {
+                    CompactBarIcon(systemName: "sidebar.left",
+                                   secondary: true)
                 }
-            } label: {
-                Image(systemName: "sidebar.left")
+                .accessibilityLabel("侧边栏")
+                Button { showJump = true } label: {
+                    CompactBarIcon(systemName: "number", secondary: true)
+                }
+                .accessibilityLabel("按编号跳转")
             }
-            .accessibilityLabel("侧边栏")
-            Button { showJump = true } label: {
-                Image(systemName: "number")
-            }
-            .accessibilityLabel("按编号跳转")
         }
-        ToolbarItem(placement: .topBarTrailing) {
+        twCompactItem(placement: .topBarTrailing) {
             Menu {
                 Button {
                     showNewSession = true
@@ -827,7 +825,7 @@ struct PaneListView: View {
                     Label("打开分享链接", systemImage: "link.badge.plus")
                 }
             } label: {
-                Image(systemName: "ellipsis.circle")
+                CompactBarIcon(systemName: "ellipsis")
                     .badge(needsCount)
             }
         }
@@ -1209,11 +1207,6 @@ struct PaneListView: View {
             .fullScreenCover(item: $gridPane) { pane in
                 NavigationStack {
                     PaneDetailView(client: client, pane: pane)
-                        .toolbar {
-                            ToolbarItem(placement: .topBarLeading) {
-                                Button("关闭") { gridPane = nil }
-                            }
-                        }
                 }
             }
             .sheet(item: $sheetKind) { kind in
@@ -3389,6 +3382,7 @@ struct PaneDetailView: View {
     @State private var detailPanes: [Pane] = []
     @State private var chatTool: ChatToolRequest?
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dismiss) private var dismiss
 
     enum Tab { case chat, terminal }
 
@@ -3417,6 +3411,7 @@ struct PaneDetailView: View {
         .id(currentPane.id)
         .navigationTitle(currentPane.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
         .toolbar(immersive ? .hidden : .visible, for: .tabBar)
         // Regular width keeps the segmented row (its own row below
         // the nav bar; as .principal it overlapped on iOS 26).
@@ -3442,20 +3437,26 @@ struct PaneDetailView: View {
         }
         .simultaneousGesture(immersive ? modeSwipe : nil)
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        showSwitcher = true
+            twCompactItem(placement: .topBarLeading) {
+                HStack(spacing: 0) {
+                    Button { dismiss() } label: {
+                        CompactBarIcon(systemName: "chevron.left")
                     }
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 15))
+                    .accessibilityLabel("返回")
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            showSwitcher = true
+                        }
+                    } label: {
+                        CompactBarIcon(systemName: "sidebar.left",
+                                       secondary: true)
+                    }
+                    .accessibilityLabel("侧边栏")
                 }
-                .accessibilityLabel("侧边栏")
             }
             if immersive {
                 // Tappable title = session switcher (long-press too).
-                ToolbarItem(placement: .principal) {
+                twCompactItem(placement: .principal) {
                     HStack(spacing: 6) {
                     Button { withAnimation(.easeInOut(duration: 0.25)) { showSwitcher = true } } label: {
                         HStack(spacing: 4) {
@@ -3482,7 +3483,7 @@ struct PaneDetailView: View {
                     }
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            twCompactItem(placement: .topBarTrailing) {
                 Menu {
                     if tab == .chat {
                         Button { chatTool = ChatToolRequest(action: .search) } label: {
@@ -3527,8 +3528,7 @@ struct PaneDetailView: View {
                         }
                     }
                 } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 15, weight: .semibold))
+                    CompactBarIcon(systemName: "ellipsis")
                 }
                 .accessibilityLabel("工具")
             }

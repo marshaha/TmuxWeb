@@ -96,11 +96,6 @@ struct NeedsYouView: View {
         .fullScreenCover(item: $openedPane) { opened in
             NavigationStack {
                 PaneDetailView(client: client, pane: Pane(id: opened.paneId))
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("关闭") { openedPane = nil }
-                        }
-                    }
             }
         }
         .sheet(item: $reportingTask) { task in

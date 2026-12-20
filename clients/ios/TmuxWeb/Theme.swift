@@ -194,3 +194,33 @@ extension View {
         modifier(AppThemeModifier())
     }
 }
+
+/// Muse-style compact top-bar icon: 16pt glyph in a 36pt hit
+/// target, no glass disc. Pair with twCompactItem so iOS 26
+/// does not wrap it in the big shared toolbar background.
+struct CompactBarIcon: View {
+    let systemName: String
+    var secondary = false
+    var body: some View {
+        Image(systemName: systemName)
+            .font(.system(size: 16, weight: .medium))
+            .foregroundStyle(secondary ? Color.secondary : Color.primary)
+            .frame(width: 36, height: 36)
+            .contentShape(Rectangle())
+    }
+}
+
+/// Toolbar item without the iOS 26 shared glass background
+/// (the oversized discs); plain small icons like Muse.
+@ToolbarContentBuilder
+func twCompactItem<Content: View>(
+    placement: ToolbarItemPlacement,
+    @ViewBuilder content: () -> Content
+) -> some ToolbarContent {
+    if #available(iOS 26.0, *) {
+        ToolbarItem(placement: placement) { content() }
+            .sharedBackgroundVisibility(.hidden)
+    } else {
+        ToolbarItem(placement: placement) { content() }
+    }
+}
