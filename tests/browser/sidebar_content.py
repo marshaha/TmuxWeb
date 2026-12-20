@@ -111,9 +111,12 @@ def main():
             expect(count).to_have_text("命中 1 个")
             expect(progress).to_contain_text("浏览器缓存命中 1")
             assert not cache_checks and not batches
+            field.fill("#369 bro*cached")
+            expect(page.locator(".pane-search-snippet mark")).to_have_count(2)
+            assert not cache_checks and not batches
             field.fill("unrelated")
             field.fill("mcphub")
-            hit = page.locator('button[data-pane="%442"]')
+            hit = page.locator('#sidebar button.pane[data-pane="%442"]')
             expect(count).to_have_text("命中 1 个", timeout=20000)
             expect(hit).to_be_visible()
             snippet = hit.locator(".pane-search-snippet")
@@ -130,6 +133,10 @@ def main():
             field.fill("#369 mcphub")
             expect(count).to_have_text("命中 1 个")
             assert batches[-1] == ["%442"]
+            field.fill("#369 MCP*<img>")
+            expect(snippet.locator("mark")).to_have_count(2)
+            assert snippet.locator("img").count()==0
+            assert snippet.evaluate("el=>el.scrollWidth<=el.clientWidth+1")
             if width == 390:
                 fail_one_batch = True
                 field.fill("MCPHUB")

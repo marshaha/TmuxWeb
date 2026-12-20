@@ -70,7 +70,7 @@ from html import escape as html_escape
 from cryptography.fernet import Fernet, InvalidToken
 from tmuxweb import agent_status
 from tmuxweb import agent_catalog
-from tmuxweb import agent_models
+from tmuxweb import agent_models, search_query
 import agent_skills
 from tmuxweb import pane_restart, harness_maintenance, hibernation, sleep_owner, sleep_history
 from tmuxweb import compression
@@ -253,6 +253,7 @@ CONSOLE_BUNDLE_SOURCES = (
 
 SIDEBAR_ASSETS = {kind: (WEB_DIR / "assets" / f"sidebar-toolbar.{kind}").read_bytes()
                   for kind in ("js", "css")}
+SIDEBAR_ASSETS["js"] += b";\n" + (WEB_DIR / "assets" / "search-query.js").read_bytes()
 SIDEBAR_ASSETS["js"] += b";\n" + (WEB_DIR / "assets" / "sidebar-bots.js").read_bytes()
 SIDEBAR_ASSETS["js"] += b";\n" + (WEB_DIR / "assets" / "workspace-jump.js").read_bytes()
 WORKSPACE_JUMP_HTML = (WEB_DIR / "workspace-jump.html").read_text(encoding="utf-8")
@@ -1737,7 +1738,7 @@ class PaneContentQuery(BaseModel):
     def valid_terms(cls, terms):
         if len(" ".join(terms)) > 256 or any(not term.strip() for term in terms):
             raise ValueError("invalid search term")
-        return [term.casefold() for term in terms]
+        return [term.lower() for term in terms]
 
 
 class PromptChoiceRequest(BaseModel):
@@ -11040,36 +11041,6 @@ def create_app(
         removed = await asyncio.to_thread(home.remove_favorite, pane_id)
         return {"pane": pane_id, "favorite": False, "removed": removed}
 
-    class QueryMatcher:
-        """Case-insensitive regex when the query looks like one, literal otherwise.
-
-        Plain words stay literal (so "a.b" does not match "axb"), anything with
-        regex metacharacters is compiled, and a broken pattern falls back to a
-        literal search instead of failing the request.
-        """
-
-        METACHARS = set(".*+?[](){}|^$\\")
-
-        def __init__(self, query: str):
-            self.query = query
-            looks_like_regex = any(char in self.METACHARS for char in query)
-            try:
-                self.regex = re.compile(query if looks_like_regex else re.escape(query), re.IGNORECASE)
-                self.mode = "regex" if looks_like_regex else "literal"
-            except re.error:
-                self.regex = re.compile(re.escape(query), re.IGNORECASE)
-                self.mode = "literal-fallback"
-
-        def __call__(self, text) -> bool:
-            return self.search(text) is not None
-
-        def search(self, text):
-            return self.regex.search(str(text or ""))
-
-    def build_matcher(query: str) -> tuple["QueryMatcher", str]:
-        matcher = QueryMatcher(query)
-        return matcher, matcher.mode
-
     # Conversations are the slow half of a search (one transcript read per agent
     # pane), so parsed messages are cached briefly and the scan has a deadline.
     SEARCH_MESSAGE_CACHE: dict[str, tuple[float, list[dict]]] = {}
@@ -11181,12 +11152,11 @@ def create_app(
         return await asyncio.shield(task), ["shared"]
 
     def matching_excerpt(rows, terms):
+        groups = [search_query.parts(term) for term in terms]
         for row in reversed(rows):
-            folded = row.casefold()
-            if all(term in folded for term in terms):
-                start = max(0, folded.find(terms[0]) - 35)
-                excerpt = " ".join(row[start:start + 160].split())
-                return ("…" if start else "") + excerpt + ("…" if start + 160 < len(row) else "")
+            spans = search_query.positions(row, groups)
+            if spans:
+                return search_query.excerpt(row, spans, 160)
         return None
 
     @app.post("/api/search/pane-content")
@@ -11238,11 +11208,10 @@ def create_app(
         return {"results": await asyncio.gather(*(find(q) for q in queries))}
 
     @app.get("/api/home/search")
-    async def home_search(request: Request, q: str = "", limit: int = 20, messages: int = 1):
+    async def home_search(request: Request, q: str = "", limit: int = 20, messages: int = 1, syntax: str = ""):
         """Search hosts, sessions and panes first, then the cached conversations.
 
-        The query is used as a case-insensitive regular expression when it
-        compiles; otherwise it is treated as a literal substring.
+        Shared syntax uses whitespace, quotes and ordered wildcards. Home also accepts re: patterns.
         """
         require_auth(request)
         query = q.strip()
@@ -11251,7 +11220,10 @@ def create_app(
             return {"query": query, "mode": "empty", "hosts": [], "sessions": [],
                     "panes": [], "messages": [], "cards": []}
 
-        matcher, mode = build_matcher(query)
+        if len(query) > 256:
+            raise HTTPException(422, "搜索词最多 256 个字符")
+        matcher = search_query.HomeMatcher(query, shared=syntax == "shared")
+        mode = matcher.mode
         scan_messages = bool(messages)
 
         def scan() -> dict:
@@ -11298,11 +11270,13 @@ def create_app(
                                             ("title", "target", "provider", "id", "window",
                                              "number", "handle")))
                 path_hit = matcher(str(state.get("path") or ""))
-                if name_hit or path_hit:
+                combined = " ".join(str(state.get(k) or "") for k in (
+                    "title", "target", "provider", "id", "window", "number", "handle", "session", "path", "host_name"))
+                if name_hit or path_hit or (not matcher.regex and matcher(combined)):
                     panes.append({**{key_: state.get(key_) for key_ in
                                      ("id", "host_id", "host_name", "target", "session", "provider",
                                       "status", "title", "path", "window", "number")},
-                                  "match": "name" if name_hit else "path"})
+                                  "match": "path" if path_hit and not name_hit else "name"})
 
             # 4) conversations, from the message cache where possible. Transcript
             # reads are the slow part (one SSH round trip per agent pane), so they
@@ -11353,19 +11327,21 @@ def create_app(
                 if len(messages) >= limit:
                     break
                 for message in reversed(cached_messages):
-                    text = " ".join((message.get("text") or "").split())
-                    found = matcher.search(text)
+                    text = message.get("text") or ""
+                    if not isinstance(text, str):
+                        continue
+                    if matcher.regex:
+                        text = " ".join(text.split())
+                    found = matcher.find(text)
                     if not found:
                         continue
-                    start = max(0, found.start() - 60)
-                    snippet = text[start:start + 220]
+                    snippet = search_query.excerpt(text, found, 220)
                     messages.append({
                         "pane": state["id"], "title": state.get("title") or "",
                         "session": state.get("session") or "",
                         "host": state.get("host_name") or "",
                         "provider": state.get("provider"), "role": message.get("role"),
-                        "snippet": ("…" if start else "") + snippet +
-                                   ("…" if start + 220 < len(text) else ""),
+                        "snippet": snippet,
                         "timestamp": message.get("timestamp"),
                     })
                     if len(messages) >= limit:

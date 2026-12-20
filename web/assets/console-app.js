@@ -1898,7 +1898,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   let contentTimer=0;
   const contentHits=new Map();
 
-  function parsePaneSearchTerms(query){return String(query||'').toLowerCase().split(/\s+/).filter(Boolean);}
+  function parsePaneSearchTerms(query){return window.TmuxSearch.tokens(query);}
   function paneSearchHaystack(pane,host,prompt){
     const parts=[pane.custom_name,pane.title,pane.target,pane.command,pane.provider,pane.id,pane.path,
       pane.workspace,pane.session,pane.window,pane.window_name,host&&host.name,host&&host.id];
@@ -1910,7 +1910,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function paneMatchesSearch(pane,host,terms,prompt){
     if(!terms||!terms.length)return true;
     const hay=paneSearchHaystack(pane,host,prompt);
-    return terms.every(term=>/^#\d+$/.test(term)?term==='#'+pane.number:hay.includes(term));}
+    return terms.every(term=>/^#\d+$/.test(term)?term==='#'+pane.number:window.TmuxSearch.matches(hay,term));}
   function filterHostsForSearch(hosts,terms,needsInput,hits){
     if(!terms||!terms.length)return {hosts:hosts,matched:0};
     let matched=0;const filtered=[];
@@ -2088,7 +2088,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     for(const row of edit.index){
       const member=edit.members.has(row.id);
       if(!member&&!row.live)continue;
-      if(terms.every(term=>/^#\d+$/.test(term)?term==='#'+row.number:row.hay.includes(term))){
+      if(terms.every(term=>/^#\d+$/.test(term)?term==='#'+row.number:window.TmuxSearch.matches(row.hay,term))){
         (member?members:candidates).push(row);
       }
     }
@@ -2307,7 +2307,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     // status comes from the cheap ping; a failed pane listing keeps the last
     // list on the row, so mark it instead of pretending these are live panes
     (host.status==='offline'?'offline ':'')+(host.stale?'stale':''));},120,'hosts',host=>searching || state.treeOpen.has(host.id));
-    const imports=projectView?[]:importedChats.filter(chat=>terms.every(term=>(chat.name+' '+chat.url).toLowerCase().includes(term)));
+    const imports=projectView?[]:importedChats.filter(chat=>terms.every(term=>window.TmuxSearch.matches((chat.name+' '+chat.url).toLowerCase(),term)));
     if(imports.length){
       const links=searching||state.treeOpen.has('imported-chats')?treePage('/imports',imports,chat=>`<a class="imported-chat" href="${esc(chat.url)}" referrerpolicy="no-referrer" title="${esc(chat.name)}"><svg class="ico" aria-hidden="true"><use href="#i-link"/></svg><span>${esc(chat.name)}</span></a>`,20):'';
       html+=treeDetails('imported-chats','导入的分享',links,'imports',String(imports.length),'','',searching);
@@ -5293,7 +5293,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const star=e.target.closest('[data-star]');if(star){e.preventDefault();e.stopPropagation();toggleFavorite(star.dataset.star);return;}const refresh=e.target.closest('[data-refresh-host]');if(refresh){e.preventDefault();e.stopPropagation();refreshHost(refresh.dataset.refreshHost,refresh);return;}const b=e.target.closest('[data-pane]');if(b){e.preventDefault();openSidebarPane(b.dataset.pane);}};function saveTree(){try{localStorage.setItem('tmux-tree-open',JSON.stringify([...state.treeOpen]));}catch{}}function treeKeys(){if(projectView)return ['',...projectNames].map(name=>'project:'+name);const keys=[];for(const host of state.hosts||[]){keys.push(host.id,...(window.TmuxSidebar.dshKeys?.(host)||[]));for(const p of host.panes||[]){const session=ownerSession(p);keys.push(`${host.id}/${session}`);keys.push(`${host.id}/${session}/${p.window}:${p.window_name||''}`);}}return keys;}$('tree-expand').onclick=()=>{expandNewProjects=projectView;state.treeOpen=new Set(treeKeys());saveTree();renderList();};$('tree-collapse').onclick=()=>{expandNewProjects=false;state.treeOpen=new Set();saveTree();renderList();};
   function contentSnippet(id){
     const hit=contentHits.get(id);
-    return hit?'<div class="pane-search-snippet">'+(hit.cached?'浏览器缓存':hit.source==='screen'?'终端':'聊天')+' · '+esc(hit.snippet)+'</div>':'';
+    return hit?'<div class="pane-search-snippet">'+(hit.cached?'浏览器缓存':hit.source==='screen'?'终端':'聊天')+' · '+contentRun.highlight(hit.snippet)+'</div>':'';
   }
   function searchCandidates(terms){
     const candidates=[];
@@ -5302,7 +5302,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         if(dshPane(pane.id))continue;
         const hay=paneSearchHaystack(pane,host,state.needsInput?.get(pane.id));
         if(terms.some(term=>/^#\d+$/.test(term)&&term!=='#'+pane.number))continue;
-        const missing=terms.filter(term=>!hay.includes(term));
+        const missing=terms.filter(term=>!window.TmuxSearch.matches(hay,term));
         if(!missing.length)continue;
         candidates.push({pane:pane.id,terms:missing,number:pane.number||0,pid:pane.pane_pid,host:host.name||host.id});
       }
@@ -5325,13 +5325,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(candidate.pid&&doc.panePid&&String(candidate.pid)!==String(doc.panePid))return null;
     const age=Date.now()-(doc.at||doc.cachedAt||0);
     if(age<0||age>7*24*3600000)return null;
+    const find=window.TmuxSearch.compile(candidate.terms);
     for(let i=doc.messages.length-1;i>=Math.max(0,doc.messages.length-500);i--){
       const text=doc.messages[i].text;
       if(typeof text!=='string')continue;
-      const folded=text.toLowerCase();
-      if(!candidate.terms.every(t=>folded.includes(t)))continue;
-      const offset=Math.max(0,folded.indexOf(candidate.terms[0])-35);
-      const snippet=(offset?'…':'')+text.slice(offset,offset+160).replace(/\s+/g,' ')+(offset+160<text.length?'…':'');
+      const spans=find(text);
+      if(!spans)continue;
+      const snippet=window.TmuxSearch.excerpt(text,spans,160);
       return {snippet,cached:true,fresh:Boolean(candidate.pid&&doc.panePid&&age<25000)};
     }
     return null;
@@ -5425,7 +5425,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     contentHits.clear();
     const terms=parsePaneSearchTerms(query);
     const candidates=terms.length?searchCandidates(terms):[];
-    contentRun=terms.length?{controller:new AbortController(),pending:true,unread:0,tree:searchTreeKey(),
+    contentRun=terms.length?{highlight:window.TmuxSearch.highlighter(terms,esc),controller:new AbortController(),pending:true,unread:0,tree:searchTreeKey(),
       started:performance.now(),stage:'检查浏览器缓存',total:candidates.length,done:0,routes:{},browser:0}:null;
     renderList();paintSearchProgress(contentRun);
     const run=contentRun;

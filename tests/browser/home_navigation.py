@@ -34,6 +34,9 @@ def main():
                     toolbar = client.get(url.path).text
                     return req.fulfill(content_type="text/javascript",
                                        body=toolbar + "\ndelete window.TmuxSidebar.projectPaneRef;")
+                if url.path == "/api/home/search":
+                    assert "syntax=shared" in url.query
+                    return req.fulfill(json={"mode":"all","messages":[{"snippet":"先唤醒 <img> 后休眠","pane":"%1"}]})
                 if url.path == "/api/harness-releases":
                     version_reads.append(url.query)
                     return req.fulfill(json={"codex":{"version":"1.2.4"}, "hermes":{"version":"2.0.0"},
@@ -106,7 +109,7 @@ def main():
                 expect(group.locator('button[data-pane="test-node~%100"]')).to_be_visible()
                 expect(sidebar.locator('details[data-tree="test-node"]')).to_have_count(0)
                 if path != "/":
-                    sidebar.locator("#pane-search").fill("other")
+                    sidebar.locator("#pane-search").fill('codex ot*er')
                     expect(group.locator("button[data-pane]")).to_have_count(1)
                     sidebar.locator("#pane-search").fill("")
                 assert not sidebar_errors, (path, width, sidebar_errors)
@@ -259,6 +262,11 @@ def main():
             page.locator("#ts-close").click()
             expect(page.locator("#ts-dialog")).not_to_be_visible()
             assert settings.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+            page.locator("#q").fill("休眠 唤醒")
+            expect(page.locator("#results .hit-snippet mark")).to_have_count(2)
+            assert page.locator("#results img").count()==0
+            assert page.locator("#results").evaluate("el=>el.scrollWidth<=el.clientWidth+1")
+            page.locator("#q").press("Escape")
             chat = sidebar.get_by_role("link",name="聊天",exact=True)
             assert chat.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
             chat.click()

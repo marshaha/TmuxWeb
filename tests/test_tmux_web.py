@@ -2478,6 +2478,11 @@ class TmuxWebTests(unittest.TestCase):
         self.assertEqual([row["routes"] for row in warm], [["server_cache"], ["server_cache"]])
         self.assertIsNone(warm[0]["snippet"])
         self.assertIn("MCPHub", warm[1]["snippet"])
+        for terms, expected in [(["mcphub","install"],True), (["install*example"],True),
+                                (["example*install"],False), (['"install example"'],False),
+                                (['"install mcphub"'],True), (["mcphub","later"],False)]:
+            check = self.client.post(path+"?cached_only=1",json=[{"pane":"%442","terms":terms}])
+            self.assertEqual(bool(check.json()["results"][0]["snippet"]),expected,terms)
         self.assertCountEqual(calls, [(pid, 500) for pid in panes])
         self.assertEqual(self.tmux.keys, [])
         self.assertEqual(self.client.post(path, json=[{"pane": "%4", "terms":["a"]}]*9).status_code, 422)
