@@ -1390,17 +1390,8 @@ struct MessageRow: View {
         .foregroundStyle(Color.twLabel)
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
-        .background(Color.twSecondaryBackground,
-                    in: RoundedRectangle(cornerRadius: 20))
-        .overlay {
-            if highlighted {
-                RoundedRectangle(cornerRadius: 20)
-                    .strokeBorder(Color.yellow, lineWidth: 2)
-            } else if message.failed == true {
-                RoundedRectangle(cornerRadius: 20)
-                    .strokeBorder(Color.red.opacity(0.5))
-            }
-        }
+        .glassUserBubble(highlighted: highlighted,
+                         failed: message.failed == true)
     }
 
     /// Parse the leading `user uploaded file “a & b”` line (web
@@ -1536,14 +1527,7 @@ struct OptimisticRow: View {
                         .foregroundStyle(Color.twLabel)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
-                        .background(Color.twSecondaryBackground,
-                                    in: RoundedRectangle(cornerRadius: 20))
-                        .overlay {
-                            if case .failed = bubble.state {
-                                RoundedRectangle(cornerRadius: 20)
-                                    .strokeBorder(Color.red.opacity(0.5))
-                            }
-                        }
+                        .glassUserBubble(failed: isFailed)
                 }
                 HStack(spacing: 6) {
                     statusLabel
@@ -1557,6 +1541,11 @@ struct OptimisticRow: View {
             }
         }
         .opacity(isPending ? 0.75 : 1)
+    }
+
+    private var isFailed: Bool {
+        if case .failed = bubble.state { return true }
+        return false
     }
 
     private var isPending: Bool {

@@ -224,3 +224,64 @@ func twCompactItem<Content: View>(
         ToolbarItem(placement: placement) { content() }
     }
 }
+
+/// Muse-style glass user bubble: ultraThinMaterial (lighter
+/// than the composer's regularMaterial, same language) with a
+/// faint accent wash, a top sheen, a hairline rim that flips
+/// white/black with the scheme, and a soft shadow. Content
+/// scrolling beneath tints through the material.
+struct GlassBubbleModifier: ViewModifier {
+    var highlighted = false
+    var failed = false
+    @Environment(\.colorScheme) private var scheme
+
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: 20, style: .continuous)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                shape.fill(.ultraThinMaterial)
+                    .overlay {
+                        shape.fill(Color.accentColor.opacity(
+                            scheme == .dark ? 0.10 : 0.07))
+                    }
+                    .overlay {
+                        // Top sheen, like light catching glass.
+                        shape.fill(LinearGradient(
+                            colors: [
+                                Color.white.opacity(
+                                    scheme == .dark ? 0.10 : 0.35),
+                                Color.white.opacity(0),
+                            ],
+                            startPoint: .top, endPoint: .center))
+                    }
+            }
+            .overlay {
+                if highlighted {
+                    shape.strokeBorder(Color.yellow, lineWidth: 2)
+                } else if failed {
+                    shape.strokeBorder(Color.red.opacity(0.5),
+                                       lineWidth: 1)
+                } else {
+                    shape.strokeBorder(
+                        scheme == .dark
+                            ? Color.white.opacity(0.14)
+                            : Color.black.opacity(0.06),
+                        lineWidth: 0.5)
+                }
+            }
+            .shadow(color: .black.opacity(
+                        scheme == .dark ? 0.25 : 0.06),
+                    radius: 6, y: 2)
+    }
+}
+
+extension View {
+    func glassUserBubble(highlighted: Bool = false,
+                         failed: Bool = false) -> some View {
+        modifier(GlassBubbleModifier(highlighted: highlighted,
+                                     failed: failed))
+    }
+}
