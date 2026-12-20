@@ -1347,6 +1347,9 @@ struct MessageRow: View {
                                 .background(highlighted ? Color.yellow.opacity(0.14) : Color.clear,
                                             in: RoundedRectangle(cornerRadius: 12))
                         }
+                        if !bodyText.isEmpty {
+                            RelatedFilesView(client: client, pane: pane, text: bodyText)
+                        }
                         timestampLabel
                         if message.turnFinal == true {
                             Divider().padding(.top, 6)

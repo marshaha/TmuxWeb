@@ -89,29 +89,46 @@ struct RelatedFilesView: View {
     let text: String
 
     @State private var dispatch = PathDispatch()
-    @State private var expanded = false
 
     var body: some View {
         let paths = PathDetector.candidates(in: text)
         if !paths.isEmpty {
-            DisclosureGroup(isExpanded: $expanded) {
-                ForEach(paths, id: \.self) { path in
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(paths.prefix(6), id: \.self) { path in
                     Button {
                         Task { @MainActor in var d = dispatch; await d.open(client: client, pane: pane, path: path); dispatch = d }
                     } label: {
-                        Label(path, systemImage: "doc")
-                            .font(.caption.monospaced())
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc")
+                                .font(.caption)
+                            Text((path as NSString).lastPathComponent)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Text(path)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                            Image(systemName: "eye")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(.quaternary.opacity(0.5),
+                                    in: RoundedRectangle(cornerRadius: 10))
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .padding(.vertical, 2)
                 }
-            } label: {
-                Label("相关文件 (\(paths.count))", systemImage: "paperclip")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if paths.count > 6 {
+                    Text("另有 \(paths.count - 6) 个路径，见 … 菜单「文件」")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
             }
+            .padding(.top, 2)
             .pathDispatchSheets(client: client, pane: pane, dispatch: $dispatch)
         }
     }
