@@ -3479,11 +3479,11 @@ struct PaneDetailView: View {
                     HStack(spacing: 2) {
                     Button { withAnimation(.easeInOut(duration: 0.25)) { showSwitcher = true } } label: {
                         HStack(spacing: 3) {
-                            if let n = currentPane.number {
-                                Text("#\(n)").font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize()
-                            }
+                            // No #number here: with folder/git in
+                            // the bar the number ate the title's
+                            // last points (ui9: "#37 …", zero title
+                            // glyphs). The number stays in the
+                            // composer placeholder and the drawer.
                             Text(detailTitle)
                                 .font(.subheadline.weight(.semibold))
                                 .lineLimit(1)

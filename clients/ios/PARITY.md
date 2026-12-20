@@ -73,8 +73,16 @@ cursor-menu/terminal-*（其 terminal-input 是 DOM 输入框），iOS 的 WS
 
 ## 未对齐
 ### 部分实现
-- 快照面板 carryseed 点开验证 + approvals/relay/浅色截图：
-  待本批装包后截图（ui9-*.jpg），结果回填本节
+- 截图验证（carryseed 模拟器，2026-12-20 深夜，your_files/ui9-*.jpg）：
+  ui9-approvals 授权管理 sheet 打开、空态加载完成；
+  ui9-relay 委派段 peers 列表加载完成（签发/撤销段在其下）；
+  ui9-snapshot 对话快照面板点开、保存位置/定时段/快照计数加载完成；
+  ui9-highlight 多词搜索「Codex_bot MEMORY」两词逐词黄底高亮+
+  气泡描边+1/1 计数；ui9-light ChatGPT 浅色主题 Chat 详情
+  （顶栏文件/Git/… 常显）。顶栏经三轮收窄（8f41997/129aad4/
+  72c9f6b）后图标与 Chat|终端分段齐全，标题让出 #编号保文本。
+  设置页推送状态如实显示注册失败（无 aps-environment entitlement，
+  无签名包预期），见需签名节。
 - 正文搜索不覆盖 dsh 对话：与 Web 一致（Web searchCandidates 同样跳过
   dsh:，服务端 pane-content 对 dsh 无 transcript 路径），非缺口
 - 默认展开策略与 Web 不同（产品决策）
