@@ -1377,7 +1377,7 @@ struct PaneListView: View {
                 } label: {
                     Image(systemName: "plus")
                         .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .padding(.horizontal, 6).padding(.vertical, 3)
                         .background(.quaternary, in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -1961,7 +1961,7 @@ struct PaneListView: View {
                     .foregroundStyle(group.needsCount > 0 ? Color.white
                                      : (group.busyCount > 0 ? Color.blue
                                         : Color.secondary))
-                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .padding(.horizontal, 6).padding(.vertical, 3)
                     .background(group.needsCount > 0 ? Color.orange
                                 : Color.twTertiaryFill,
                                 in: Capsule())
@@ -3459,7 +3459,7 @@ struct PaneDetailView: View {
             twCompactItem(placement: .topBarLeading) {
                 HStack(spacing: 0) {
                     Button { dismiss() } label: {
-                        CompactBarIcon(systemName: "chevron.left")
+                        CompactBarIcon(systemName: "chevron.left", width: 30)
                     }
                     .accessibilityLabel("返回")
                     Button {
@@ -3468,7 +3468,7 @@ struct PaneDetailView: View {
                         }
                     } label: {
                         CompactBarIcon(systemName: "sidebar.left",
-                                       secondary: true)
+                                       secondary: true, width: 30)
                     }
                     .accessibilityLabel("侧边栏")
                 }
@@ -3476,22 +3476,24 @@ struct PaneDetailView: View {
             if immersive {
                 // Tappable title = session switcher (long-press too).
                 twCompactItem(placement: .principal) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 4) {
                     Button { withAnimation(.easeInOut(duration: 0.25)) { showSwitcher = true } } label: {
                         HStack(spacing: 4) {
                             if let n = currentPane.number {
                                 Text("#\(n)").font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
+                                    .fixedSize()
                             }
                             Text(detailTitle)
                                 .font(.subheadline.weight(.semibold))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
+                                .layoutPriority(1)
                             Image(systemName: "chevron.down")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.secondary)
                         }
-                        .frame(maxWidth: 60)
+                        .frame(maxWidth: 76)
                     }
                     .buttonStyle(.plain)
                     .simultaneousGesture(
@@ -3509,12 +3511,12 @@ struct PaneDetailView: View {
                 HStack(spacing: 0) {
                 Button { showFiles = true } label: {
                     CompactBarIcon(systemName: "folder", secondary: true,
-                                   width: 32)
+                                   width: 30)
                 }
                 .accessibilityLabel("文件")
                 Button { showGit = true } label: {
                     CompactBarIcon(systemName: "arrow.triangle.branch",
-                                   secondary: true, width: 32)
+                                   secondary: true, width: 30)
                 }
                 .accessibilityLabel("Git")
                 Menu {
@@ -3564,7 +3566,7 @@ struct PaneDetailView: View {
                         }
                     }
                 } label: {
-                    CompactBarIcon(systemName: "ellipsis", width: 32)
+                    CompactBarIcon(systemName: "ellipsis", width: 30)
                 }
                 .accessibilityLabel("工具")
                 }
@@ -3687,7 +3689,7 @@ struct PaneDetailView: View {
         } label: {
             Text(title)
                 .font(.caption2.weight(.semibold))
-                .padding(.horizontal, 8).padding(.vertical, 3)
+                .padding(.horizontal, 6).padding(.vertical, 3)
                 .foregroundStyle(tab == target
                                  ? Color.white : Color.primary.opacity(0.75))
                 .background(tab == target
