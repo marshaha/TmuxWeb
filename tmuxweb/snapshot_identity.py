@@ -16,7 +16,7 @@ from tmuxweb import hibernation, pane_restart
 HOME = Path.home()
 SID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{5,159}")
 SHELLS = {"sh", "bash", "fish", "zsh", "dash", "ksh", "nu", "tcsh"}
-MANUAL = {"screen", "argument"}
+MANUAL = {"screen", "argument", "exit"}
 
 
 def json_file(path):
@@ -30,25 +30,98 @@ def hermes_db():
 
 
 def norm(text):
-    return re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]", "", text)
+    return re.sub(r"[\W_]+", "", text)
 
 
-def corroborates(agent, path, screen):
-    # Bounded tail even for multi-GB rollouts. Never accept a short or repeated answer.
-    lines = []
-    size = 0
-    for line in islice(tr.reverse_lines(path, max_line=1024 * 1024), 4000):
-        size += len(line)
-        if size > 3 * 1024 * 1024:
-            break
-        lines.append(line)
-    parse = {"kimi": tr.parse_kimi, "claude": tr.parse_claude, "codex": tr.parse_codex}[agent]
-    data = parse(reversed(lines) if agent == "codex" else lines, 20)
-    tails = [norm(m["text"])[-48:] for m in reversed(data["messages"]) if m["role"] == "assistant"]
-    if not tails or len(tails[0]) < 48:
+def recent_turns(messages):
+    """Keep only small anchors from the last two turns, never the whole transcript."""
+    turns = []
+    last_messages = []
+    for msg in messages:
+        role = msg.get("role")
+        if role not in ("user", "assistant") or not isinstance(msg.get("text"), str):
+            continue
+        token = norm(msg["text"][-1024:])[-48:]
+        if not token:
+            continue
+        last_messages.append((role, token))
+        if role == "user":
+            turns.append([token, ""])
+        elif turns:
+            turns[-1][1] = token
+    # When the prompt has scrolled out, only the two immediately adjacent
+    # assistant messages can corroborate each other. Never skip past a user.
+    if len(last_messages) >= 2 and all(r == "assistant" and len(t) >= 32 for r, t in last_messages[-2:]):
+        return turns[-2:], tuple(t for _, t in last_messages[-2:])
+    return turns[-2:], ()
+
+
+def matches_turns(anchors, screen):
+    if not anchors:
         return False
-    last = screen.rfind(tails[0])
-    return last >= 0 and any(len(t) == 48 and t != tails[0] and t in screen[:last] for t in tails[1:])
+    turns, replies = anchors
+    if replies and replies[0] != replies[1] and not any(q and q in screen for q, _ in turns):
+        pos = screen.rfind(replies[1])
+        return pos >= 0 and replies[0] in screen[:pos]
+    # Each of the last two turns must be visible in order. A single-turn
+    # transcript must show both the question and the answer. Very short or
+    # repeated replies alone cannot identify a chat.
+    end = len(screen)
+    matched = set()
+    for question, answer in reversed(turns):
+        visible = False
+        for token in (answer, question):
+            if len(token) < 8 or token in matched:
+                continue
+            pos = screen.rfind(token, 0, end)
+            if pos >= 0:
+                matched.add(token)
+                visible = True
+                end = pos
+        if not visible:
+            return False
+    return len(matched) >= 2 and sum(map(len, matched)) >= 32
+
+
+def transcript_turns(agent, path, sid):
+    if agent == "hermes":
+        with hermes_db() as db:
+            rows = db.execute(
+                "SELECT role, substr(content,-1024) FROM messages WHERE session_id=? AND active=1 "
+                "AND role IN ('user','assistant') AND content<>'' ORDER BY id DESC LIMIT 48",
+                (sid,),
+            ).fetchall()
+        return recent_turns(dict(role=role, text=text) for role, text in reversed(rows))
+    # Bound actual bytes read, including a rollout containing a huge single line.
+    with path.open("rb") as stream:
+        start = max(0, path.stat().st_size - 3 * 1024 * 1024)
+        stream.seek(start)
+        body = stream.read(3 * 1024 * 1024)
+    lines = body.split(b"\n")[int(bool(start)) :][-4000:]
+    lines = [line.decode(errors="replace") for line in lines if 0 < len(line) <= 1024 * 1024]
+    parse = {"kimi": tr.parse_kimi, "claude": tr.parse_claude, "codex": tr.parse_codex}[agent]
+    data = parse(lines if agent == "codex" else reversed(lines), 48)
+    return recent_turns(data["messages"])
+
+
+EXIT_COMMAND = re.compile(
+    r"(?:(?i:to (?:continue|resume) (?:this|the) session,? run|resume(?: this session)?(?: with)?|"
+    r"continue(?: this session)?(?: with)?|继续会话|恢复会话)\s*[:：]?\s*)?"
+    r"(codex resume|claude (?:--resume|-r)|kimi (?:--session|-S)|hermes (?:--resume|-r))"
+    r"\s+([a-zA-Z0-9][a-zA-Z0-9_-]{5,159})"
+)
+
+
+def exit_hint(screen):
+    # Only the short footer immediately before the prompt. Do not parse or
+    # execute a shell command, including any further flags or redirections.
+    tail = [line.strip(" \t│┃") for line in screen.splitlines() if line.strip()][-5:]
+    hints = set()
+    for line in tail:
+        match = EXIT_COMMAND.fullmatch(line)
+        if match:
+            hints.add((match[1].split()[0], match[2]))
+    return hints.pop() if len(hints) == 1 else None
 
 
 class Native:
@@ -59,6 +132,7 @@ class Native:
         self.table = {}
         self.started = {}
         self.screen_budget = 32
+        self.turns = {}
 
     def processes(self):
         raw = subprocess.check_output(
@@ -137,10 +211,15 @@ class Native:
     def screen_id(self, agent, cwd, screen):
         # Never select a sibling merely by recency. Ambiguity or exceeding the
         # per-scan budget leaves the pane unbound.
-        if not screen or not self.screen_budget:
+        if not screen:
             return ""
         if len(self.index(agent)) > 512:
             return ""
+        if agent == "hermes" and (agent, cwd) not in self.by_cwd:
+            with hermes_db() as db:
+                self.by_cwd[agent, cwd] = [
+                    r[0] for r in db.execute("SELECT id FROM sessions WHERE cwd=? LIMIT 33", (cwd,))
+                ]
         if agent not in self.lookup:
             self.lookup[agent] = True
             for sid, paths in self.index(agent).items():
@@ -171,21 +250,39 @@ class Native:
                 except (ValueError, OSError, TypeError, AttributeError):
                     continue
         candidates = self.by_cwd[agent, cwd]
-        if len(candidates) > min(12, self.screen_budget):
+        if sum((agent, sid) not in self.turns for sid in candidates) > self.screen_budget:
             return ""
         screen = norm(screen)
         matches = []
         for sid in candidates:
-            self.screen_budget -= 1
-            path = self.path(agent, sid, cwd)
-            if path and corroborates(agent, path, screen):
+            key = agent, sid
+            if key not in self.turns:
+                self.screen_budget -= 1
+                path = self.path(agent, sid, cwd)
+                self.turns[key] = transcript_turns(agent, path, sid) if path else []
+            if matches_turns(self.turns[key], screen):
                 matches.append(sid)
-        return matches[0] if len(matches) == 1 else ""
+        if len(matches) > 1:
+            return None
+        return matches[0] if matches else ""
+
+    def exited(self, row, capture, allow_screen):
+        if allow_screen:
+            hint = exit_hint(capture())
+            if hint:
+                agent, sid = hint
+                if self.path(agent, sid, row["cwd"]):
+                    return agent, sid, "exit"
+        if row["dead"]:
+            return "unsupported", "", "excluded"
+        return "shell", "", "shell"
 
     def identify(self, row, capture, allow_screen):
         pid, cwd = row["pid"], row["cwd"]
-        if row["bot"] or row["dead"]:
+        if row["bot"]:
             return "unsupported", "", "excluded"
+        if row["dead"]:
+            return self.exited(row, capture, allow_screen)
         owner, sep, saved = row["sleep"].partition("/")
         if sep and saved and owner in tr.PROVIDERS:
             return owner, saved, "checkpoint"
@@ -199,7 +296,7 @@ class Native:
         if not found:
             command = row["command"].lstrip("-")
             if command in SHELLS and len(group) == 1:
-                return "shell", "", "shell"
+                return self.exited(row, capture, allow_screen)
             if command == "ssh":
                 return "ssh", "", "shell"
             return "unsupported", "", "excluded"
@@ -221,11 +318,18 @@ class Native:
             return agent, "", "excluded"
         if agent == "hermes":
             tty = "tty-" + row["tty"].strip("/").replace("/", "-")
-            crumb = json_file(HOME / ".hermes/terminal-sessions" / tty)
-            start = self.started.get(hermes[0] if len(hermes) == 1 else pid)
-            if start and start - 3 <= float(crumb["ts"]) <= time.time() + 2 and crumb.get("cwd") == cwd:
-                return agent, crumb["session_id"], "terminal"
-            return agent, "", "unknown"
+            try:
+                crumb = json_file(HOME / ".hermes/terminal-sessions" / tty)
+                start = self.started.get(hermes[0] if len(hermes) == 1 else pid)
+                if (
+                    start
+                    and start - 3 <= float(crumb["ts"]) <= time.time() + 2
+                    and crumb.get("cwd") == cwd
+                    and self.path(agent, crumb["session_id"], cwd)
+                ):
+                    return agent, crumb["session_id"], "terminal"
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         if agent == "claude":
             child = hibernation.agent_process(pid, agent, self.table)
             registry = hibernation.claude_registry(HOME, child)
@@ -254,9 +358,7 @@ class Native:
             if len(matches) == 1:
                 return agent, matches.pop(), "rollout"
         hint = tr.explicit_resume_id(agent, argv)
-        if hint and agent != "kimi":
-            return agent, hint, "argument"
-        if agent == "kimi" or allow_screen:
+        if allow_screen or agent == "kimi" or not hint:
             screen = capture()
             if agent == "kimi":
                 native, _ = pane_restart.kimi_welcome(screen, cwd, allow_short_path=True)
@@ -265,6 +367,10 @@ class Native:
                         return agent, "", "conflict"
                     return agent, native, "welcome" if native else "unknown"
             candidate = self.screen_id(agent, cwd, screen)
+            if candidate is None:
+                return agent, "", "ambiguous"
             if candidate:
+                if hint and hint != candidate:
+                    return agent, "", "conflict"
                 return agent, candidate, "screen"
         return agent, hint, "argument" if hint else "unknown"

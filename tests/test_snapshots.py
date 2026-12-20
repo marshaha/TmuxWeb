@@ -108,6 +108,120 @@ class Snapshots(unittest.TestCase):
                 snap.scheduler(0)
                 self.assertFalse(timer.exists())
 
+    def test_two_recent_questions_match_short_answers_and_reject_duplicate_siblings(self):
+        questions = [
+            "确认目录下有几个完整的对话文件以及各自对应的名称",
+            "现在将其中第二个工作目录的测试结果进行单独汇总",
+        ]
+        messages = [
+            dict(role=role, text=text)
+            for question in questions
+            for role, text in (("user", question), ("assistant", "好"))
+        ]
+        lines = [
+            json.dumps(
+                dict(
+                    type="context.append_message", message=dict(id=str(i), role=m["role"], content=m["text"])
+                )
+            )
+            for i, m in enumerate(messages)
+        ]
+
+        def make(sid):
+            d = self.home / ".kimi-code/sessions/wd_one" / sid
+            (d / "agents/main").mkdir(parents=True)
+            (d / "agents/main/wire.jsonl").write_text("\n".join(lines))
+            (d / "state.json").write_text(json.dumps(dict(id=sid, cwd=str(self.home))))
+
+        make("session_first")
+        screen = "\n好\n".join(questions)
+        resolver = native.Native()
+        self.assertEqual(resolver.screen_id("kimi", str(self.home), screen), "session_first")
+        self.assertFalse(resolver.screen_id("kimi", str(self.home), "".join(reversed(questions))))
+        self.assertFalse(resolver.screen_id("kimi", str(self.home), questions[0]))
+        self.assertEqual(resolver.screen_budget, 31)
+        make("session_second")
+        self.assertIsNone(native.Native().screen_id("kimi", str(self.home), screen))
+
+    def test_scrolled_prompt_only_allows_two_distinct_recent_replies(self):
+        replies = ["a" * 40, "b" * 40]
+        msgs = [dict(role="assistant", text=t) for t in replies]
+        self.assertTrue(native.matches_turns(native.recent_turns(msgs), "".join(replies)))
+        self.assertFalse(native.matches_turns(native.recent_turns(msgs), "".join(reversed(replies))))
+        self.assertFalse(native.matches_turns(native.recent_turns(msgs + [msgs[-1]]), "".join(replies)))
+        msgs.append(dict(role="user", text="请继续"))
+        self.assertFalse(native.matches_turns(native.recent_turns(msgs), "".join(replies)))
+
+    def test_exit_hint_is_only_a_manual_candidate_with_a_real_session(self):
+        sid = "12345678-0000-4000-8000-123456789abc"
+        for cmd in ("codex resume", "kimi --session", "claude --resume", "hermes -r"):
+            self.assertEqual(native.exit_hint(cmd + " " + sid), (cmd.split()[0], sid))
+        self.assertIsNone(native.exit_hint("codex resume " + sid + "; touch x"))
+        self.assertIsNone(native.exit_hint("codex resume " + sid + "\nclaude --resume " + sid))
+        footer = "To continue this session, run codex resume " + sid + "\n$ "
+        row = dict(command="zsh", dead=False, bot=False, sleep="", pid="10", cwd=str(self.home))
+        resolver = native.Native()
+        with patch.object(resolver, "path", return_value=None):
+            self.assertEqual(resolver.identify(row, lambda: footer, True)[0], "shell")
+        with patch.object(resolver, "path", return_value=Path("record")):
+            self.assertEqual(resolver.identify(row, lambda: footer, True), ("codex", sid, "exit"))
+            self.assertEqual(resolver.identify(row, lambda: footer, False)[0], "shell")
+        self.assertIn("exit", native.MANUAL)
+
+    def test_hermes_sqlite_fallback_without_tty_record(self):
+        import sqlite3
+
+        path = self.home / ".hermes/state.db"
+        path.parent.mkdir()
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        db.executescript(
+            "CREATE TABLE sessions(id,cwd); CREATE TABLE messages(id,session_id,role,content,active);"
+        )
+        db.execute("INSERT INTO sessions VALUES('local-123456',?)", (str(self.home),))
+        db.execute(
+            "INSERT INTO messages VALUES(1,'local-123456','user','verify the deployment on the other server',1)"
+        )
+        db.execute(
+            "INSERT INTO messages VALUES(2,'local-123456','assistant','release already deployed successfully',1)"
+        )
+        db.commit()
+        resolver = native.Native()
+        resolver.table = {"10": ("1", "hermes")}
+        row = dict(
+            command="hermes", dead=False, bot=False, sleep="", pid="10", cwd=str(self.home), tty="/dev/test"
+        )
+        screen = "verify the deployment on the other server\nrelease already deployed successfully"
+        self.assertEqual(resolver.identify(row, lambda: screen, True), ("hermes", "local-123456", "screen"))
+
+    def test_codex_and_claude_search_in_original_message_order(self):
+        sid = "12345678-0000-4000-8000-123456789abc"
+        cwd = str(self.home)
+        messages = [
+            ("user", "please check the latest status of the operator"),
+            ("assistant", "the scheduled job succeeded at the expected time"),
+        ]
+        screen = "\n".join(text for _, text in messages)
+        codex = self.home / ".codex/sessions/2026/01/01" / ("rollout-date-" + sid + ".jsonl")
+        claude = self.home / ".claude/projects/test" / (sid + ".jsonl")
+        codex.parent.mkdir(parents=True)
+        claude.parent.mkdir(parents=True)
+        rows = [dict(type="session_meta", payload=dict(cwd=cwd, id=sid))]
+        rows.extend(
+            dict(type="response_item", payload=dict(type="message", role=r, content=t)) for r, t in messages
+        )
+        codex.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        claude.write_text(
+            "".join(
+                json.dumps(dict(type=r, uuid=r, sessionId=sid, cwd=cwd, message=dict(content=t))) + "\n"
+                for r, t in messages
+            )
+        )
+        for agent in ("codex", "claude"):
+            resolver = native.Native()
+            self.assertEqual(resolver.screen_id(agent, cwd, screen), sid)
+            self.assertFalse(resolver.screen_id(agent, "/other", screen))
+
     def test_remote_bundle_parameters_are_data(self):
         from unittest.mock import Mock
 
@@ -170,8 +284,8 @@ class Snapshots(unittest.TestCase):
                 for _ in range(50):
                     if args.is_file() and args.stat().st_size:
                         break
-                    time.sleep(.02)
-                self.assertEqual(args.read_text().splitlines(), ["--session",sid])
+                    time.sleep(0.02)
+                self.assertEqual(args.read_text().splitlines(), ["--session", sid])
                 again = run("restore", id=key, sessions=["sandbox"], confirm=True)
                 self.assertEqual(again["results"][0]["status"], "skipped")
                 self.assertEqual(run("delete", id=key, confirm=True)["deleted"], key)

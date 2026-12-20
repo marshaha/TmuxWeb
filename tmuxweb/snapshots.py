@@ -125,7 +125,12 @@ def inspect(auto=False):
             continue
 
         def screen():
-            return tmux("capture-pane", "-J", "-p", "-t", row["pane"], "-S", "-2500")
+            short = (
+                row["dead"]
+                or row["command"].lstrip("-") in native.SHELLS
+                and not any(parent == row["pid"] for parent, _ in resolver.table.values())
+            )
+            return tmux("capture-pane", "-J", "-p", "-t", row["pane"], "-S", "-80" if short else "-2500")
 
         try:
             agent, sid, evidence = resolver.identify(row, screen, not auto)

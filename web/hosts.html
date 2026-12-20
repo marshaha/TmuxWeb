@@ -130,7 +130,7 @@
 <div class="snap-row"><label class="field">保存位置<select id="snap-host"></select></label><button id="snap-refresh">刷新</button></div>
 <div class="snap-row"><label class="field">快照名称<input id="snap-label" maxlength="64" placeholder="可选，例如系统升级前"></label><button id="snap-save" class="snap-primary">保存快照</button></div>
 <label class="toggle-line"><input type="checkbox" id="snap-backup">额外保存聊天记录副本（含 Hermes 整库）</label>
-<p class="hint">快照留在所选主机。续聊需要原目录和原记录，副本仅供手动找回，可能包含敏感内容。</p>
+<p class="hint">保存时自动核对最近对话，无需退出。若已手动退出 CLI，请保留退出提示再保存。<br>快照留在所选主机。续聊需要原目录和原记录，副本仅供手动找回，可能包含敏感内容。</p>
 <div id="snap-status" role="status"></div>
 <div id="snap-plan" hidden></div>
 <details id="snap-auto">
@@ -418,6 +418,8 @@ function checkedTime(ts){
       dialog.showModal();
     });
   }
+  const evidence={screen:'最近对话匹配',exit:'退出提示匹配',argument:'启动参数',terminal:'终端记录',
+    welcome:'欢迎页',checkpoint:'休眠记录',registry:'原生登记',rollout:'正在写入的记录',conflict:'对话 ID 冲突',ambiguous:'多段对话同时匹配'};
   const results=items=>items.map(r=>r.name+' · '+({created:'已创建，请核对续聊',skipped:'已跳过',failed:'失败'}[r.status]||r.status)
     +(r.detail?' · '+r.detail:'')+(r.mapping||[]).map(p=>' '+p.old+' → '+p.new).join('')).join('\n');
   async function refresh(){
@@ -490,7 +492,7 @@ ${esc(s.sessions)} 会话 · ${esc(s.panes)} 窗格 · ${esc(s.bound)} 个对话
       plan.innerHTML='<strong>'+esc(title)+'</strong><p class="hint">按会话恢复，已有会话不会覆盖。SSH 只打开本地 Shell。请核对对话 ID 和路径。</p>'+
         groups.map((g,i)=>`<label><input type="checkbox" value="${i}" ${g.problem?'disabled data-blocked':''}>
           <span>${esc(g.name)} · ${esc([g.problem,g.review?'需手动核对':''].filter(Boolean).join(' · ')||'可恢复')}
-          <small>${g.panes.map(p=>esc([p.pane,p.label,p.agent,p.sid,p.cwd].filter(Boolean).join(' · '))).join('\n')}</small></span></label>`).join('')+
+          <small>${g.panes.map(p=>esc([p.pane,p.label,p.agent,evidence[p.evidence],p.sid,p.cwd].filter(Boolean).join(' · '))).join('\n')}</small></span></label>`).join('')+
         '<div class="snap-row"><button id="snap-restore" class="snap-primary">恢复所选</button><button id="snap-close">收起</button></div>';
       plan.hidden=false;
       plan.scrollIntoView({block:'nearest'});

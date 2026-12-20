@@ -94,7 +94,7 @@ def main():
                         assert data["label"]=="升级前"
                         return r.fulfill(json=row)
                     if op=="plan":
-                        group=dict(name="test",review=True,panes=[dict(pane="%1",agent="kimi",sid="session_"+"a"*36,cwd="/<img>/"+"x"*126)])
+                        group=dict(name="test",review=True,panes=[dict(pane="%1",agent="kimi",evidence="screen",sid="session_"+"a"*36,cwd="/<img>/"+"x"*126)])
                         return r.fulfill(json=dict(groups=[group,dict(group,name="other",problem="已有同名会话")]))
                     assert data["confirm"] is True
                     if op=="restore":
@@ -211,6 +211,7 @@ def main():
             expect(page.locator("#snap-status")).to_contain_text("已保存")
             page.click("[data-plan]")
             expect(page.locator("#snap-plan")).to_contain_text("已有同名会话")
+            expect(page.locator("#snap-plan")).to_contain_text("最近对话匹配")
             assert not page.locator("#snap-plan img").count()
             checkboxes=page.locator("#snap-plan input")
             expect(checkboxes.last).to_be_disabled()
