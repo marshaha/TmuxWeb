@@ -2019,27 +2019,6 @@ struct PaneListView: View {
             if isUnread(pane.id) {
                 Circle().fill(.blue).frame(width: 6, height: 6)
             }
-            if isEmbedded {
-                Image(systemName: "pencil")
-                    .font(.caption2).foregroundStyle(.tertiary)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        renameText = pane.customName ?? ""
-                        renamePane = pane
-                    }
-                    .accessibilityLabel("修改分 Chat 名称")
-                    .accessibilityAddTraits(.isButton)
-            } else {
-                Button {
-                    renameText = pane.customName ?? ""
-                    renamePane = pane
-                } label: {
-                    Image(systemName: "pencil")
-                        .font(.caption2).foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("修改分 Chat 名称")
-            }
         }
         .contentShape(Rectangle())
     }
@@ -2806,7 +2785,6 @@ struct PaneListView: View {
                     .frame(width: 10)
                 Text(title).font(.footnote.weight(.semibold))
                     .foregroundStyle(.secondary).lineLimit(1)
-                aggregateDot(panes)
                 Spacer()
                 Text("\(count)").font(.caption2.monospaced())
                     .foregroundStyle(.tertiary)
