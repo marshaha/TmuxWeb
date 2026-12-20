@@ -8,6 +8,7 @@ import UIKit
 /// moment they are issued — the server never returns them again.
 struct AdminView: View {
     let api: APIClient
+    var initialSection: Section = .hosts
 
     enum Section: String, CaseIterable, Identifiable {
         case hosts = "主机"
@@ -15,22 +16,43 @@ struct AdminView: View {
         case plugins = "插件"
         case tunnel = "隧道"
         case extBots = "外部机器人"
+        case sleep = "休眠"
+        case snapshots = "快照"
         case harness = "版本"
         var id: String { rawValue }
     }
 
-    @State private var section: Section = .hosts
+    @State private var section: Section
+
+    init(api: APIClient, initialSection: Section = .hosts) {
+        self.api = api
+        self.initialSection = initialSection
+        _section = State(initialValue: initialSection)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $section) {
-                ForEach(Section.allCases) { s in
-                    Text(s.rawValue).tag(s)
+            // Eight sections no longer fit a segmented control;
+            // a scrolling chip row keeps every entry visible.
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Section.allCases) { s in
+                        Button(s.rawValue) { section = s }
+                            .font(.subheadline.weight(
+                                section == s ? .semibold : .regular))
+                            .foregroundStyle(section == s
+                                             ? Color.white : Color.primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(section == s
+                                        ? Color.accentColor
+                                        : Color.secondary.opacity(0.12),
+                                        in: Capsule())
+                    }
                 }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
             }
-            .pickerStyle(.segmented)
-            .padding(.horizontal)
-            .padding(.vertical, 8)
 
             switch section {
             case .hosts: RemoteHostsAdminView(api: api)
@@ -38,6 +60,8 @@ struct AdminView: View {
             case .plugins: PluginsAdminView(api: api)
             case .tunnel: TunnelAdminView(api: api)
             case .extBots: ExtBotsAdminView(api: api)
+            case .sleep: SleepAdminView(api: api)
+            case .snapshots: SnapshotsAdminView(api: api)
             case .harness: HarnessAdminView(api: api)
             }
         }

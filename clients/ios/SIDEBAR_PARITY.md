@@ -126,3 +126,12 @@ iOS `clients/ios/TmuxWeb/Views/RootView.swift`。
 5. ~~DSH 按 workspace 分组与管理操作；导入分享进树~~（第二轮第3批已做）；正文搜索不覆盖 dsh 对话。
 6. ~~长列表行数预算分页~~（第二轮第1批已做按段截断；精确全局预算与真机性能待看）。
 7. 默认展开策略与 Web 对齐与否（产品决策）。
+
+## 0.95–0.98 main 同步（2026-12-20）
+
+| 项 | Web | iOS | 状态 |
+|---|---|---|---|
+| 会话休眠面板 | 服务器管理：托管/未托管、阻塞原因、256 条记录、本地诊断 | Admin「休眠」段 + 窗格页 … 菜单入口；`GET /api/hibernation`、诊断 `GET /api/panes/{id}/hibernation` | 🔧 |
+| 对话快照与恢复 | 服务器管理：选主机保存（名称/副本）、预览恢复（匹配依据）、删除、定时+开机恢复 | Admin「快照」段 + … 菜单入口；`POST /api/hosts/{host}/snapshots` 全 action | 🔧 |
+| 统一搜索语法 | 多词全命中、双引号原文、星号跨段、Home `re:`、Chat 逐词高亮跳转 | 侧边栏/正文搜索/DSH/导入分享同语法（quote-aware 分词+有序通配）；Home 传 `syntax=shared`（含 `re:`）；Chat 按消息跳转、气泡描边标命中（逐词内联高亮未做，Markdown 渲染层限制） | 🔧/⚠️ |
+| Hermes 休眠/唤醒 | 服务端行为（0.98） | 无客户端改动，Chat 打开即读原记录由服务端放行 | ✅ |

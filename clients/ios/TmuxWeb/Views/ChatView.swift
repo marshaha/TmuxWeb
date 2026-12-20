@@ -320,10 +320,16 @@ struct ChatView: View {
 
     // MARK: - Search & outline
 
+    /// 0.96 shared syntax: multi-word / phrase / wildcard
+    /// terms must all hit within one message; jumps go
+    /// message by message (single word also lands per message,
+    /// the bubble outline marks the hit).
     private var searchHits: [ChatMessage] {
-        let q = searchQuery.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return [] }
-        return messages.filter { ($0.text ?? "").localizedCaseInsensitiveContains(q) }
+        let terms = PaneContentSearch.terms(from: searchQuery)
+        guard !terms.isEmpty else { return [] }
+        return messages.filter {
+            PaneContentSearch.matches($0.text ?? "", terms: terms)
+        }
     }
 
     private func isSearchHit(_ message: ChatMessage) -> Bool {

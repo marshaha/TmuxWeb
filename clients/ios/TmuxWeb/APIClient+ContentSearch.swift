@@ -6,10 +6,14 @@ import SwiftUI
 // {pane, terms} (≤32 cached-only, ≤8 live) and answers per pane:
 // a snippet hit, {next: route} when the server cache missed and
 // the pane must be read over that route, or {unavailable: true}.
-// Semantics mirror console-app.js: terms are whitespace-split and
-// ANDed; a pane whose metadata already contains every term is not
-// a candidate; candidates are queried only for their missing
-// terms; `#N` terms pin the pane number exactly.
+// Semantics mirror the shared 0.96 search syntax
+// (tmuxweb/search_query.py): whitespace terms AND together,
+// "double quotes" (or “ ”) match a literal phrase, `*` inside a
+// term matches ordered pieces across intervening text. A pane
+// whose metadata already matches every term is not a candidate;
+// candidates are queried only for their missing terms (the
+// server applies the same syntax to pane content); `#N` terms
+// pin the pane number exactly.
 
 struct PaneContentHit: Decodable, Identifiable {
     var pane: String
@@ -70,11 +74,67 @@ struct PaneContentProgress {
 }
 
 enum PaneContentSearch {
+    /// search_query.tokens: quoted phrases stay one term.
     static func terms(from query: String) -> [String] {
-        query.lowercased()
-            .split(whereSeparator: { $0.isWhitespace })
-            .map(String.init)
+        let lowered = query.lowercased()
+        var out: [String] = []
+        var current = ""
+        var quote: Character?
+        for ch in lowered {
+            if let open = quote {
+                current.append(ch)
+                if ch == (open == "\"" ? "\"" : "”") {
+                    out.append(current)
+                    current = ""
+                    quote = nil
+                }
+            } else if ch == "\"" || ch == "“" {
+                if !current.isEmpty { out.append(current); current = "" }
+                quote = ch
+                current.append(ch)
+            } else if ch.isWhitespace {
+                if !current.isEmpty { out.append(current); current = "" }
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty { out.append(current) }
+        return out.filter { !$0.isEmpty }
+    }
+
+    /// search_query.parts: quoted term = one literal piece,
+    /// otherwise `*`-separated ordered pieces.
+    static func parts(_ term: String) -> [String] {
+        if term.count > 2,
+           (term.hasPrefix("\"") && term.hasSuffix("\""))
+            || (term.hasPrefix("“") && term.hasSuffix("”")) {
+            return [String(term.dropFirst().dropLast())]
+        }
+        let pieces = term.split(separator: "*").map(String.init)
             .filter { !$0.isEmpty }
+        return pieces.isEmpty ? [term] : pieces
+    }
+
+    /// search_query.positions as a predicate: AND between
+    /// terms, ordered literal pieces inside one wildcard term.
+    static func matches(_ text: String, terms: [String]) -> Bool {
+        let folded = text.lowercased()
+        for term in terms {
+            var offset = folded.startIndex
+            for piece in parts(term) {
+                guard let range = folded.range(
+                    of: piece, range: offset..<folded.endIndex) else {
+                    return false
+                }
+                offset = range.upperBound
+            }
+        }
+        return true
+    }
+
+    /// Pieces to highlight for a query (phrase/wildcard aware).
+    static func highlightPieces(from query: String) -> [String] {
+        terms(from: query).flatMap { parts($0) }
     }
 
     static func isNumberTerm(_ term: String) -> Bool {
@@ -102,7 +162,7 @@ enum PaneContentSearch {
         return terms.allSatisfy { term in
             isNumberTerm(term)
                 ? pane.number.map { term == "#\($0)" } ?? false
-                : hay.contains(term)
+                : matches(hay, terms: [term])
         }
     }
 
@@ -119,7 +179,7 @@ enum PaneContentSearch {
                 }
                 if numberPinned { continue }
                 let hay = haystack(pane: pane, host: host)
-                let missing = terms.filter { !hay.contains($0) }
+                let missing = terms.filter { !matches(hay, terms: [$0]) }
                 if missing.isEmpty { continue }
                 out.append(PaneContentCandidate(
                     paneId: pane.id, terms: missing,
@@ -268,7 +328,8 @@ struct HighlightedSnippet: View {
     private var attributed: AttributedString {
         var result = AttributedString(snippet)
         let lowered = snippet.lowercased()
-        for term in terms where !term.isEmpty {
+        for term in terms.flatMap({ PaneContentSearch.parts($0) })
+        where !term.isEmpty {
             var searchFrom = lowered.startIndex
             while let range = lowered.range(of: term, range: searchFrom..<lowered.endIndex) {
                 let start = result.index(result.startIndex,

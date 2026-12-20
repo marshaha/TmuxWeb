@@ -136,6 +136,8 @@ extension APIClient {
             URLQueryItem(name: "q", value: query),
             URLQueryItem(name: "limit", value: String(limit)),
             URLQueryItem(name: "messages", value: includeMessages ? "1" : "0"),
+            // 0.96 shared syntax; also enables Home `re:` regex.
+            URLQueryItem(name: "syntax", value: "shared"),
         ]))
     }
 }

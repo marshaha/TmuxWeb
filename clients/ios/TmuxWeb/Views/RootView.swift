@@ -663,10 +663,9 @@ struct PaneListView: View {
             // Web counts imported-share hits in the same total.
             let importHits = groupMode == .host
                 ? importedChats.filter { chat in
-                    PaneContentSearch.terms(from: search).allSatisfy {
-                        (chat.displayName + " " + (chat.url ?? ""))
-                            .lowercased().contains($0)
-                    }
+                    PaneContentSearch.matches(
+                        chat.displayName + " " + (chat.url ?? ""),
+                        terms: PaneContentSearch.terms(from: search))
                 }.count
                 : 0
             Text("命中 \(filteredPanes.count + importHits) 个")
@@ -775,6 +774,20 @@ struct PaneListView: View {
                     AdminDeepView(api: client)
                 } label: {
                     Label("系统深度", systemImage: "wrench.and.screwdriver")
+                }
+                NavigationLink {
+                    AdminView(api: client, initialSection: .sleep)
+                        .navigationTitle("会话休眠")
+                        .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    Label("会话休眠", systemImage: "moon.zzz")
+                }
+                NavigationLink {
+                    AdminView(api: client, initialSection: .snapshots)
+                        .navigationTitle("对话快照与恢复")
+                        .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    Label("对话快照", systemImage: "clock.arrow.circlepath")
                 }
                 NavigationLink {
                     ImportedChatsView(api: client)
@@ -2165,7 +2178,7 @@ struct PaneListView: View {
                        session.provider ?? "",
                        session.number.map { "#\($0)" } ?? ""]
                 .joined(separator: " ").lowercased()
-            return terms.allSatisfy { hay.contains($0) }
+            return PaneContentSearch.matches(hay, terms: terms)
         }
     }
 
@@ -2421,10 +2434,8 @@ struct PaneListView: View {
     private var importedSection: some View {
         let terms = PaneContentSearch.terms(from: search)
         let chats = importedChats.filter { chat in
-            terms.allSatisfy {
-                (chat.displayName + " " + (chat.url ?? ""))
-                    .lowercased().contains($0)
-            }
+            PaneContentSearch.matches(
+                chat.displayName + " " + (chat.url ?? ""), terms: terms)
         }
         if !isSearching || !chats.isEmpty {
             Section {
