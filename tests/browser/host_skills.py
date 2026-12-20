@@ -69,6 +69,7 @@ def main():
         for width in (1440,1180,1024,900,834,768,390):
             page = browser.new_page(viewport={"width":width, "height":850})
             requests = []
+            actions = []
             now = time.time()
             good = dict(at=now, last_success=now, stage="ok", status="online", route="ssh", auth="agent",
                         total_ms=126, tcp_ms=1, ssh_ms=15, list_ms=110, panes=3, count=1)
@@ -79,6 +80,36 @@ def main():
                 path = urlsplit(r.request.url).path
                 if path == "/hosts":
                     return r.fulfill(content_type="text/html",body=HTML)
+                if path.endswith("/snapshots"):
+                    data=r.request.post_data_json
+                    op=data["action"]
+                    actions.append(op)
+                    if op not in ("list","plan"):
+                        assert path=="/api/hosts/m/snapshots"
+                    row=dict(id="1234567890123-aaaaaaaaaa",label="<img>"+"长标题"*19,at=now,
+                             sessions=2,panes=2,bound=1,uncertain=1,backup=True)
+                    if op=="list":
+                        return r.fulfill(json=dict(items=[row],policy=dict(interval=0,recover=False)))
+                    if op=="save":
+                        assert data["label"]=="升级前"
+                        return r.fulfill(json=row)
+                    if op=="plan":
+                        group=dict(name="test",review=True,panes=[dict(pane="%1",agent="kimi",evidence="screen",sid="session_"+"a"*36,cwd="/<img>/"+"x"*126)])
+                        return r.fulfill(json=dict(groups=[group,dict(group,name="other",problem="已有同名会话")]))
+                    assert data["confirm"] is True
+                    if op=="restore":
+                        assert data["sessions"]==["test"]
+                        return r.fulfill(json=dict(results=[dict(name="test",status="created",mapping=[dict(old="%1",new="%2")])]))
+                    assert op=="configure" and data["interval"]==15 and data["recover"]
+                    return r.fulfill(json={})
+                if path == "/api/hibernation":
+                    row = dict(id="%4", number=608, host="localhost", provider="kimi", idle=210000,
+                               state="blocked", managed=True, checked=now, reasons=["kimi_no_session"])
+                    return r.fulfill(json=dict(enabled=True, running=True, idle_seconds=86400, managed=1,
+                        last_scan=now, asleep=0, panes=[row,dict(row,number=3,managed=False,state="unsupported",
+                        provider="hermes",reasons=[]),dict(row,number=8,managed=False,state="unmanaged",provider="hermes",reasons=[])], events=[dict(row,at=now,state="parking",rss_kib=102400)]))
+                if path.endswith("/hibernation"):
+                    return r.fulfill(json=dict(managed=True,eligible=False,reasons=["draft","children_unknown"]))
                 if path == "/api/remote-hosts/identities":
                     return r.fulfill(json={"files":["id_home","id_work"]})
                 if path.startswith("/api/remote-hosts") and r.request.method in ("POST","PUT"):
@@ -102,7 +133,7 @@ def main():
             expect(page).to_have_title("服务器管理 · Tmux Chat")
             expect(page.locator("main details[open]")).to_have_count(0)
             sections = page.locator("main > details > summary")
-            expect(sections).to_have_count(3)
+            expect(sections).to_have_count(5)
             for summary in sections.all():
                 expect(summary).to_be_visible()
                 assert summary.evaluate("""e=>e.clientHeight>=44 && e.scrollWidth<=e.clientWidth+1
@@ -157,6 +188,55 @@ def main():
                        && [...el.querySelectorAll('button')].every(b=>b.scrollWidth<=b.clientWidth+1
                               && b.getBoundingClientRect().right<=box.right);
                 }""")
+            sleep = page.locator("#sleep-panel")
+            sleep.locator("summary").first.focus()
+            page.keyboard.press("Enter")
+            expect(page.locator("#sleep-status")).to_contain_text("托管 1/3")
+            expect(page.locator("#sleep-managed")).to_contain_text("Kimi 尚未生成会话 ID")
+            sleep.get_by_role("button",name="诊断 #608").click()
+            expect(page.locator("#sleep-managed")).to_contain_text("有未发送草稿、后台任务未知")
+            sleep.locator("details > summary").last.click()
+            page.locator("#sleep-other-label").click()
+            expect(page.locator("#sleep-events")).to_contain_text("100 MiB")
+            expect(page.locator("#sleep-other")).to_contain_text("暂不支持")
+            expect(page.locator("#sleep-other")).to_contain_text("重启续聊")
+            page.locator("#sleep-refresh").click()
+            assert sleep.evaluate("""el=>[el,...el.querySelectorAll('button,li,summary,strong')].every(e=>
+                e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth+1)""")
+            panel=page.locator("#snapshot-panel")
+            panel.locator("summary").first.click()
+            expect(page.locator("#snap-count")).to_have_text("1 份")
+            page.select_option("#snap-host","m")
+            page.fill("#snap-label","升级前")
+            page.click("#snap-save")
+            expect(page.locator("#snap-status")).to_contain_text("已保存")
+            page.click("[data-plan]")
+            expect(page.locator("#snap-plan")).to_contain_text("已有同名会话")
+            expect(page.locator("#snap-plan")).to_contain_text("最近对话匹配")
+            assert not page.locator("#snap-plan img").count()
+            checkboxes=page.locator("#snap-plan input")
+            expect(checkboxes.last).to_be_disabled()
+            expect(checkboxes.first).not_to_be_checked()
+            checkboxes.first.check()
+            page.click("#snap-restore")
+            expect(page.locator('#snap-confirm [value=cancel]')).to_be_focused()
+            page.keyboard.press("Escape")
+            assert "restore" not in actions
+            page.click("#snap-restore")
+            page.click('#snap-confirm [value=ok]')
+            expect(page.locator("#snap-status")).to_contain_text("%1 → %2")
+            page.click("#snap-auto summary")
+            page.select_option("#snap-interval","15")
+            page.check("#snap-recover")
+            page.click("#snap-apply")
+            page.click('#snap-confirm [value=ok]')
+            expect(page.locator("#snap-status")).to_contain_text("定时任务已更新")
+            page.click("[data-plan]")
+            expect(page.locator("#snap-plan")).to_be_visible()
+            assert panel.evaluate("""el=>[el,...el.querySelectorAll('button,summary,label,select,.snap-copy')]
+                .filter(e=>e.offsetWidth).every(e=>e.scrollWidth<=e.clientWidth+1
+                && e.getBoundingClientRect().right<=innerWidth+1)""")
+            assert actions.count("restore")==actions.count("configure")==1
             check_keys(page, requests)
             page.close()
             print(f"{width} px pass",flush=True)

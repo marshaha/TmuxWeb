@@ -23,13 +23,15 @@ function grab(name) {
   throw new Error(`unbalanced ${name}`);
 }
 
-const { parsePaneSearchTerms, paneMatchesSearch, filterHostsForSearch } = new Function(
+const scope = {};
+new Function('window',fs.readFileSync(path.join(root,'../../web/assets/search-query.js'),'utf8'))(scope);
+const { parsePaneSearchTerms, paneMatchesSearch, filterHostsForSearch } = new Function('window',
   grab('parsePaneSearchTerms')
   + grab('paneSearchHaystack')
   + grab('paneMatchesSearch')
   + grab('filterHostsForSearch')
   + 'return {parsePaneSearchTerms, paneMatchesSearch, filterHostsForSearch};',
-)();
+)(scope);
 
 const MACMINI = { id: '0123456789abcdef', name: 'macmini' };
 const LOCAL = { id: 'localhost', name: 'localhost' };
@@ -237,4 +239,25 @@ test('a match in the transcript adds its pane once, with all matching ancestors'
   assert.equal(view.matched, 1);
   assert.equal(view.hosts[0].panes[0].id, HERMES_39.id);
   assert.equal(matches({...HERMES_39, number: 390}, MACMINI, '#39'), false);
+});
+
+test('shared query rules: phrases, ordered pieces, case and literal punctuation', () => {
+  const search = scope.TmuxSearch;
+  const match = (query,text) => !!search.compile(terms(query))(text);
+  assert.equal(matches(KIMI_42,MACMINI,'#42 "阅读 AGENT.md"'),true);
+  assert.equal(matches(KIMI_42,MACMINI,'#42 阅读*md'),true);
+  assert.equal(match('休眠 唤醒','唤醒与休眠'),true);
+  assert.equal(match('休眠*唤醒','唤醒与休眠'),false);
+  assert.equal(match('休眠*唤醒','休眠后\n点击唤醒'),true);
+  assert.equal(match('“休眠 唤醒”','休眠后唤醒'),false);
+  assert.equal(match('"a*b"','a-x-b'),false);
+  assert.equal(match('"a*b"','A*B'),true);
+  assert.equal(match('foo.bar','fooXbar'),false);
+  assert.equal(match('foo*bar*baz','fooBAR.baz'),true);
+  assert.equal(match('*','abc'),false);
+  const long='a'.repeat(200000);
+  assert.equal(match('a*a*a*z',long),false);
+  const text='开头'+long+'结尾';
+  const snippet=search.excerpt(text,search.compile(terms('结尾 开头'))(text),160);
+  assert.ok(snippet.startsWith('开头') && snippet.endsWith('结尾') && snippet.length<=162);
 });

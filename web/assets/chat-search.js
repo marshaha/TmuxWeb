@@ -5,7 +5,7 @@
   const registry = window.CSS?.highlights;
   const STRIDE = 128, PAINT_LIMIT = 96;
   let open = false, query = '', total = 0, current = -1;
-  let entries = [], cache = new WeakMap(), pattern, activeRange, fallback;
+  let entries = [], cache = new WeakMap(), pattern, matchMessage, activeRange, fallback;
   let observer, scanTimer, inputTimer, refreshTimer;
 
   // Only index committed, human transcript rows on request. Relay receipts and the
@@ -102,22 +102,102 @@
     return range;
   }
 
+  // Multi-word navigation counts messages. A formatted reply may split a
+  // phrase across several text nodes, but never match across two messages.
+  function messageHits(article) {
+    if (cache.has(article)) return cache.get(article);
+    const walker = document.createTreeWalker(article, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    const nodes = [], chunks = [];
+    let length = 0;
+    for (let node; (node = walker.nextNode());) {
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        if (/^(BR|P|LI|PRE|TR|H[1-6])$/.test(node.tagName) && length) {
+          chunks.push('\n');
+          length++;
+        }
+        continue;
+      }
+      if (!node.length || node.parentElement.closest('button,textarea,select,script,style,[hidden]')) continue;
+      nodes.push({node, start:length});
+      chunks.push(node.data);
+      length += node.length;
+    }
+    const spans = matchMessage(chunks.join(''));
+    const hits = [];
+    if (spans) {
+      let index = 0;
+      for (const [start,end] of spans) {
+        while (index+1 < nodes.length && nodes[index+1].start <= start) index++;
+        let last = index;
+        while (last+1 < nodes.length && nodes[last+1].start < end) last++;
+        const a = nodes[index], b = nodes[last];
+        if (a && start-a.start < a.node.length && end-b.start <= b.node.length) {
+          hits.push({from:a.node, start:start-a.start, to:b.node, end:end-b.start});
+        }
+      }
+    }
+    cache.set(article,hits);
+    return hits;
+  }
+
+  function scanMessages(root,scroll) {
+    const articles = root.querySelectorAll(':scope > article');
+    const result = [];
+    let index = 0;
+    function slice() {
+      const until = performance.now()+6;
+      while (index < articles.length) {
+        const article = articles[index++];
+        const hits = messageHits(article);
+        if (hits.length) result.push({article,hits});
+        if (performance.now() >= until) {
+          scanTimer = setTimeout(slice,0);
+          return;
+        }
+      }
+      const previous = entries[current]?.article;
+      entries = result;
+      total = entries.length;
+      const same = previous ? entries.findIndex(e=>e.article===previous) : -1;
+      current = same >= 0 ? same : Math.min(Math.max(0,current), total-1);
+      paint(scroll);
+    }
+    slice();
+  }
+
+  function ranges(index,limit) {
+    if (!matchMessage) {
+      const range = locate(index);
+      return range ? [range] : [];
+    }
+    const result = [];
+    for (const {from,start,to,end} of entries[index].hits) {
+      if (!from.isConnected || !to.isConnected || start>from.length || end>to.length) continue;
+      const range = document.createRange();
+      range.setStart(from,start);
+      range.setEnd(to,end);
+      result.push(range);
+      if (result.length >= limit) break;
+    }
+    return result;
+  }
+
   function paint(scroll) {
     clearPaint();
     counter();
     if (current < 0) return;
-    activeRange = locate(current);
+    const selected = ranges(current, PAINT_LIMIT);
+    activeRange = selected[0];
     if (!activeRange?.startContainer.isConnected) return;
     if (registry && window.Highlight) {
       const hits = new Highlight();
       const start = Math.max(0, Math.min(total - PAINT_LIMIT, current - PAINT_LIMIT / 2));
-      for (let i = start; i < Math.min(total, start + PAINT_LIMIT); i++) {
+      for (let i = start; i < Math.min(total, start + PAINT_LIMIT) && hits.size < PAINT_LIMIT; i++) {
         if (i === current) continue;
-        const range = locate(i);
-        if (range) hits.add(range);
+        for (const range of ranges(i, PAINT_LIMIT-hits.size)) hits.add(range);
       }
       registry.set('cs-hit', hits);
-      registry.set('cs-current', new Highlight(activeRange));
+      registry.set('cs-current', new Highlight(...selected));
     } else {
       fallback = activeRange.startContainer.parentElement;
       fallback?.classList.add('cs-fallback');
@@ -132,6 +212,7 @@
     clearTimeout(scanTimer);
     const root = transcript();
     if (!root || !open || !query) return;
+    if (matchMessage) return scanMessages(root,scroll);
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const result = [];
     // The scan spans tasks; navigation uses a separate regex cursor.
@@ -213,8 +294,18 @@
     syncSearchControls();
     counter(query ? '查找中…' : '');
     if (!open || !query || !transcript()) return;
-    pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
-    observer = new MutationObserver(() => {
+    const terms = window.TmuxSearch.tokens(query);
+    const simple = terms.length === 1 && window.TmuxSearch.parts(terms[0])[0] === terms[0];
+    matchMessage = simple ? null : window.TmuxSearch.compile(terms);
+    pattern = simple ? window.TmuxSearch.literal(query) : null;
+    observer = new MutationObserver(records => {
+      if (matchMessage) {
+        for (const record of records) {
+          const parent = record.target.nodeType === Node.TEXT_NODE ? record.target.parentElement : record.target;
+          const article = parent?.closest('article');
+          if (article) cache.delete(article);
+        }
+      }
       clearTimeout(scanTimer);
       clearTimeout(refreshTimer);
       refreshTimer = setTimeout(() => scan(false), 100);

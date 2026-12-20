@@ -19,6 +19,11 @@ def main():
             pane = dict(fixture.tmux.panes[0], id="%4", number=125, provider="hermes")
             photo = "long-photo-name-" * 5 + ".png"
             messages = [dict(id=str(i), role="user", text="搜" * 512) for i in range(500)]
+            messages[1]["text"] += "唤醒 再休眠"
+            messages[2].update(role="assistant",text="搜"*512+" 休眠**后点击**唤醒")
+            messages[3]["text"] += "休眠 唤醒"
+            messages[4]["text"] += "onlyA"
+            messages[5]["text"] += "onlyB"
             messages[-1]["text"] += '\nuser uploaded file “' + photo + '”'
             messages[-2].update(role="assistant", text="搜" * 512 + "\n\n![diagram](/assets/fixture-image.svg)")
             # Each width starts in a new browser context. Serve this frozen fixture's
@@ -62,6 +67,21 @@ def main():
                 assert page.locator("*").count() <= 12000
                 page.evaluate("""() => document.querySelector('#transcript-messages .chat-bubble').firstChild.appendData('搜')""")
                 expect(page.locator("#cs-count")).to_have_text("256001 / 256001")
+                field.fill("休眠 唤醒")
+                expect(page.locator("#cs-count")).to_have_text("1 / 3")
+                field.press("Enter")
+                expect(page.locator("#cs-count")).to_have_text("2 / 3")
+                assert page.evaluate("[...CSS.highlights.get('cs-current')].map(r=>r.toString())")==["休眠","唤醒"]
+                field.fill("休眠*唤醒")
+                expect(page.locator("#cs-count")).to_have_text("1 / 2")
+                field.fill('"休眠 唤醒"')
+                expect(page.locator("#cs-count")).to_have_text("1 / 1")
+                field.fill("onlyA onlyB")
+                expect(page.locator("#cs-count")).to_have_text("没有命中")
+                field.fill("唤醒*休眠")
+                expect(page.locator("#cs-count")).to_have_text("1 / 1")
+                assert page.locator("#chat-search").evaluate("""el=>el.scrollWidth<=el.clientWidth+1 &&
+                    [...el.querySelectorAll('button:not([hidden])')].every(b=>b.scrollWidth<=b.clientWidth+1)""")
                 field.fill("does-not-match")
                 expect(page.locator("#cs-count")).to_have_text("没有命中")
                 field.press("Escape")
@@ -71,6 +91,8 @@ def main():
                 dialog = page.get_by_role("dialog",name=photo)
                 expect(dialog).to_be_visible()
                 dialog.locator("img").evaluate("img => img.decode()")
+                # Measure the resting dialog, after the opening animation has finished.
+                dialog.evaluate("d => Promise.allSettled(d.getAnimations().map(a=>a.finished))")
                 bounds = dialog.bounding_box()
                 assert bounds["x"] >= width*.05 and bounds["y"] >= 844*.06, bounds
                 assert dialog.evaluate("""d => d.scrollWidth<=d.clientWidth+1 &&

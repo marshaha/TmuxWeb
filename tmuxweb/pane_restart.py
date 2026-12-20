@@ -104,7 +104,7 @@ def verify_resumed(get_info, get_session_id, session_id, old_pid,
         sleep(max(0.0, float(poll)))
 
 
-def kimi_welcome(screen, cwd):
+def kimi_welcome(screen, cwd, *, allow_short_path=False):
     """Read the most recent native Kimi welcome box, including an empty/new session."""
     lines = screen.splitlines()
     for index in range(len(lines) - 1, -1, -1):
@@ -119,7 +119,11 @@ def kimi_welcome(screen, cwd):
         for n, row in enumerate(rows[:-3]):
             if row.startswith("Directory:"):
                 session = re.fullmatch(r"Session:\s*(session_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", rows[n+1])
-                if (row.removeprefix("Directory:").strip() == cwd and session
+                directory = row.removeprefix("Directory:").strip()
+                # Only the sleep reader rechecks the complete cwd against the exact UUID's state.json.
+                short = (allow_short_path and directory.startswith("/") and directory.endswith("…")
+                         and (cwd or "").startswith(directory[:-1]))
+                if ((directory == cwd or short) and session
                         and rows[n+2].startswith("Model:") and rows[n+3].startswith("Version:")):
                     return session[1], "\n".join(lines[max(index + 1 + len(rows), len(lines) - 120):])
                 break
@@ -255,7 +259,9 @@ def restart_and_resume(transport, pane_id, pane, provider, *, idle_check=None, e
     if state != "idle":
         raise RestartResumeError(
             "the agent is %s; restart-and-resume only runs while it is idle" % state)
-    command = [provider, *providers.get(provider).resume_argv(session_id)]
+    flags = ["--yolo"] if (provider=="hermes" and info.get("hermes_owner")
+                            and info.get("argv")==["hermes","--yolo"]) else []
+    command = [provider, *flags, *providers.get(provider).resume_argv(session_id)]
     pane = dict(pane, pane_pid=old_pid)
     if info.get("hermes_owner") and transport.restart_info(pane_id, pane=pane) != info:
         raise RestartResumeError("Hermes 前台进程或会话已变化，已保留进程")

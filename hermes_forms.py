@@ -100,6 +100,9 @@ def restart_info(pid, home, proc=Path("/proc"), *, profile_home=None):
     # would lose its settings. Only plain interactive launches are supported.
     # -c/--continue may originally have selected by name. The terminal
     # breadcrumb records the durable ID actually opened by that selector.
+    if args[:1] == [b"--yolo"]:
+        result["argv"].append("--yolo")
+        args=args[1:]
     continuing = (args[:1] in ([b"-c"], [b"--continue"]) and
                   (len(args) == 1 or (len(args) == 2 and not args[1].startswith(b"-"))))
     if args and not continuing and args not in ([b"--resume", session.encode()], [b"-r", session.encode()]):

@@ -8,18 +8,25 @@ import re
 import zipfile
 
 
-@lru_cache(maxsize=1)
-def archive():
+@lru_cache(maxsize=2)
+def archive(snapshots=False):
     root = Path(__file__).resolve().parent.parent
     sources = ["terminal_selection.py", "transcript_reader.py", "agent_prompts.py", "tmuxweb/__init__.py",
+               "tmuxweb/hermes_sleep.py", "tmuxweb/snapshot_identity.py",
                "tmuxweb/sleep_owner.py", "tmuxweb/sleep_probe.py", "tmuxweb/hibernation.py",
                "tmuxweb/pane_restart.py", "tmuxweb/harness_maintenance.py", "tmuxweb/agent_status.py"]
     sources += [str(p.relative_to(root)) for p in sorted((root / "providers").glob("*.py"))]
+    if snapshots:
+        sources += ["tmuxweb/snapshots.py", "tmuxweb/sleep_bundle.py"]
     data = BytesIO()
     with zipfile.ZipFile(data, "w") as package:
         for name in sources:
             package.writestr(zipfile.ZipInfo(name), (root / name).read_bytes(), zipfile.ZIP_DEFLATED)
+        if snapshots:
+            # A resumed CLI outlives the temporary snapshot runner.
+            package.writestr(zipfile.ZipInfo("tmuxweb/owner.pyz"), archive()[1])
         package.writestr(zipfile.ZipInfo("__main__.py"),
+                         "from tmuxweb.snapshots import main\nmain()\n" if snapshots else
                          "from tmuxweb.sleep_probe import main\nmain()\n")
     body = data.getvalue()
     return hashlib.sha256(body).hexdigest(), body
@@ -73,6 +80,6 @@ def input_guard(pane_id):
     target = shlex.quote(pane_id)
     return (f'm=$(${{TMUX_BIN:-tmux}} display-message -p -t {target} '
             '"#{@tmuxweb_sleep}|#{@tmuxweb_sleep_build}|#{pane_pid}") || exit 1; '
-            'case "$m" in kimi/*) rest=${m#*|}; b=${rest%|*}; p=${rest##*|}; '
+            'case "$m" in kimi/*|hermes/*) rest=${m#*|}; b=${rest%|*}; p=${rest##*|}; '
             'case "$b" in ""|*[!0-9a-f]*) exit 1 ;; esac; '
             f'python3 -I "$HOME/.local/share/tmuxweb/sleep/$b.pyz" input-guard {target} "$p" || exit 1 ;; esac; ')

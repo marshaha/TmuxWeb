@@ -100,8 +100,12 @@
       }
       tree.scrollTop = scrollTop;
     };
-    const matches=(pane,host)=>[host.id,host.name,pane.id,pane.session,pane.title,pane.custom_name,
-      pane.workspace,pane.path,pane.command,pane.number && '#'+pane.number].filter(Boolean).join(' ').toLowerCase().includes(query);
+    const terms=window.TmuxSearch.tokens(query);
+    const matches=(pane,host)=>{
+      const text=[host.id,host.name,pane.id,pane.session,pane.title,pane.custom_name,pane.provider,pane.target,
+        pane.window_name,pane.workspace,pane.path,pane.command,pane.number && '#'+pane.number].filter(Boolean).join(' ').toLowerCase();
+      return terms.every(term=>/^#\d+$/.test(term)?term==='#'+pane.number:window.TmuxSearch.matches(text,term));
+    };
     const hosts=query?state.hosts.map(host=>({...host,panes:(host.panes||[]).filter(p=>matches(p,host)),
       chat_sessions:(host.chat_sessions||[]).filter(p=>matches(p,host))})).filter(h=>h.panes.length||h.chat_sessions.length):state.hosts;
     if (projectView) {

@@ -155,7 +155,7 @@
   .hit-top{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--faint);margin-bottom:4px}
   .hit-title{font-size:13px;font-weight:600}
   .hit-snippet{font-size:12.5px;color:var(--muted);white-space:pre-wrap;word-break:break-word}
-  mark{padding:0 2px;border-radius:3px;background:color-mix(in srgb,var(--accent) 14%,var(--card));color:#8a3d22}
+  mark{text-decoration:underline;text-underline-offset:2px;border-radius:3px;background:color-mix(in srgb,var(--accent) 14%,var(--card));color:var(--ink)}
   
   .preview-drawer{position:fixed;top:0;right:0;bottom:0;z-index:40;display:flex;flex-direction:column;width:min(760px,56vw);
     min-width:360px;border-left:1px solid var(--line);background:var(--bg);box-shadow:-16px 0 48px rgba(32,31,28,.16);
@@ -284,7 +284,7 @@
 <header class="top">
   <button class="icon-btn" id="side-open" title="显示会话列表" aria-label="显示会话列表" hidden><svg class="ico"><use href="#i-menu"/></svg></button>
   <div class="brand"><b>TmuxWeb 主页</b><span>收藏的会话 · 看板 · 搜索</span></div>
-  <label class="search"><svg class="ico"><use href="#i-search"/></svg><input id="q" type="search" placeholder="搜索服务器 / session / pane（支持正则），以及最近对话内容…" spellcheck="false" autocomplete="off"></label>
+  <label class="search"><svg class="ico"><use href="#i-search"/></svg><input id="q" type="search" maxlength="256" placeholder="搜索会话和消息 · 空格分词、双引号精确、* 按顺序" title="空格分词，双引号精确，* 按顺序，re: 使用正则" spellcheck="false" autocomplete="off"></label>
 </header>
 
 <main>
@@ -517,26 +517,19 @@
     </article>`;
   }
 
-  function highlight(text,query){
-    const safe=esc(text);
-    if(!query)return safe;
-    const needle=query.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-    return safe.replace(new RegExp(needle,'gi'),match=>`<mark>${match}</mark>`);
-  }
-
   async function search(){
     const query=state.query.trim();
-    if(!query){document.body.classList.remove('searching');$('results').innerHTML='';return;}
     const seq=++state.seq;
+    if(!query){document.body.classList.remove('searching');$('results').innerHTML='';return;}
     document.body.classList.add('searching');
     $('results').innerHTML='<h2>搜索 <span class="count">…</span></h2><div class="empty">正在搜索服务器、session 与 pane…</div>';
     try{
       // names first: that answer is instant. Conversations need one transcript
       // read per agent pane, so they arrive in a second pass.
-      const names=await api(`/api/home/search?q=${encodeURIComponent(query)}&messages=0`);
+      const names=await api(`/api/home/search?q=${encodeURIComponent(query)}&messages=0&syntax=shared`);
       if(seq!==state.seq)return;
       renderSearch(names,query);
-      const full=await api(`/api/home/search?q=${encodeURIComponent(query)}&messages=1`);
+      const full=await api(`/api/home/search?q=${encodeURIComponent(query)}&messages=1&syntax=shared`);
       if(seq!==state.seq)return;
       renderSearch(full,query);
     }catch(err){toast(err.message);}
@@ -546,7 +539,9 @@
     {
       const hosts=data.hosts||[],sessions=data.sessions||[],panes=data.panes||[],
             messages=data.messages||[],cards=data.cards||[];
-      const modeNote=data.mode==='regex'?'正则':(data.mode==='literal-fallback'?'正则无效，已按字面匹配':'字面匹配');
+      const modeNote=({regex:'正则','literal-fallback':'正则无效，已按字面匹配',phrase:'精确短语',ordered:'顺序匹配',all:'包含所有词'})[data.mode]||'字面匹配';
+      const terms=data.mode==='literal-fallback'?[query.slice(3)]:window.TmuxSearch.tokens(query);
+      const highlight=data.mode==='regex'?esc:window.TmuxSearch.highlighter(terms,esc);
       const extras=[data.indexing?'会话索引正在建立，几秒后再搜一次':'',
                     data.messages_pending?'对话搜索中…':(data.messages_partial?'对话还在扫，结果可能不全':'')]
                     .filter(Boolean).join(' · ');
@@ -554,26 +549,26 @@
       html+=`<h2>服务器 <span class="count">${hosts.length}</span></h2>`;
       html+=hosts.length?hosts.map(h=>`<div class="hit host-hit">
         <div class="hit-top"><span class="kind">server</span><span>${hosts.length?esc(h.hostname):''}:${Number(h.port)}</span><span>${h.panes||0} panes</span></div>
-        <div class="hit-title">${highlight(h.name,query)}</div></div>`).join(''):'<div class="empty">没有命中的服务器</div>';
+        <div class="hit-title">${highlight(h.name)}</div></div>`).join(''):'<div class="empty">没有命中的服务器</div>';
       html+=`<h2>tmux session <span class="count">${sessions.length}</span></h2>`;
       html+=sessions.length?sessions.map(s=>`<div class="hit host-hit">
         <div class="hit-top"><span class="kind">session</span><span>${esc(s.host||'')}</span><span>${s.panes||0} panes</span></div>
-        <div class="hit-title">${highlight(s.session,query)}</div></div>`).join(''):'<div class="empty">没有命中的 session</div>';
+        <div class="hit-title">${highlight(s.session)}</div></div>`).join(''):'<div class="empty">没有命中的 session</div>';
       html+=`<h2>pane <span class="count">${panes.length}</span></h2>`;
       html+=panes.length?panes.map(p=>`<div class="hit" data-open="${esc(p.id)}">
         <div class="hit-top">${stateBadge(p.status)}${p.number?`<span>#${esc(String(p.number))}</span>`:''}${p.provider?`<span>${esc(p.provider)}</span>`:''}<span>${esc(p.host_name||'')}</span><span>${esc(p.session||'')}</span></div>
-        <div class="hit-title">${highlight(p.title||p.target||p.id,query)}</div>
-        <div class="hit-snippet">${highlight(p.path||'',query)}</div></div>`).join(''):'<div class="empty">没有命中的 pane</div>';
+        <div class="hit-title">${highlight(p.title||p.target||p.id)}</div>
+        <div class="hit-snippet">${highlight(p.path||'')}</div></div>`).join(''):'<div class="empty">没有命中的 pane</div>';
       html+=`<h2>对话内容 <span class="count">${messages.length}</span></h2>`;
       html+=messages.length?messages.map(m=>`<div class="hit" data-open="${esc(m.pane)}">
         <div class="hit-top"><span>${esc(m.role||'')}</span><span>${esc(m.host||'')}</span><span>${esc(m.session||m.title||m.pane)}</span></div>
-        <div class="hit-snippet">${highlight(m.snippet||'',query)}</div></div>`).join(''):'<div class="empty">最近对话里没有命中</div>';
+        <div class="hit-snippet">${highlight(m.snippet||'')}</div></div>`).join(''):'<div class="empty">最近对话里没有命中</div>';
       if(cards.length){
         html+=`<h2>看板卡片 <span class="count">${cards.length}</span></h2>`;
         html+=cards.map(c=>`<div class="hit" ${c.pane_id?`data-open="${esc(c.pane_id)}"`:''}>
           <div class="hit-top"><span class="kind ${esc(c.kind)}">${esc(c.kind)}</span></div>
-          <div class="hit-title">${highlight(c.title,query)}</div>
-          <div class="hit-snippet">${highlight((c.body||'').slice(0,300),query)}</div></div>`).join('');
+          <div class="hit-title">${highlight(c.title)}</div>
+          <div class="hit-snippet">${highlight((c.body||'').slice(0,300))}</div></div>`).join('');
       }
       $('results').innerHTML=html;
     }
@@ -750,6 +745,7 @@
   });
 
   $('q').addEventListener('input',event=>{
+    state.seq++;
     state.query=event.target.value;
     clearTimeout(state.timer);
     state.timer=setTimeout(search,280);

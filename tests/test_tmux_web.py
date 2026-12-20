@@ -459,6 +459,56 @@ class TmuxWebTests(unittest.TestCase):
         response = self.client.post("/login", data={"password": "unit-test-admin-password"}, follow_redirects=False)
         self.assertEqual(response.status_code, 303)
 
+    def test_host_snapshots_require_auth_and_explicit_confirmation(self):
+        url = "/api/hosts/localhost/snapshots"
+        payload = {"action":"list"}
+        self.assertEqual(self.client.post(url,json=payload).status_code,401)
+        self.login()
+        with patch("tmuxweb.snapshot_transport.run",return_value={"items":[]}) as worker:
+            for invalid in ({"action":"restore"},{"action":"configure","interval":5},
+                            {"action":"tick"},{"action":"plan","id":"../etc"},
+                            {"action":"delete","id":"1234567890123-abcdef1234","confirm":"true"},
+                            {"action":"save","command":"anything"}):
+                self.assertEqual(self.client.post(url,json=invalid).status_code,422)
+            self.assertIn(self.client.post("/api/fed/snapshots",json=payload).status_code,(401,403))
+            worker.assert_not_called()
+            self.assertEqual(self.client.post(url,json=payload).json(),{"items":[]})
+            self.assertIsNone(worker.call_args.args[0])
+
+    def test_sleep_inventory_does_not_visit_or_wake(self):
+        endpoint = "/api/hibernation"
+        self.assertEqual(self.client.get(endpoint).status_code, 401)
+        self.login()
+        self.tmux.panes[0].update(pane_pid="456", provider="kimi", sleep_owner="kimi",
+                                  sleep_session="private-sid", activity=1)
+        with (patch.object(self.tmux, "transcript", side_effect=AssertionError("read chat")),
+              patch.object(self.tmux, "wake_sleeping", side_effect=AssertionError("woke pane"))):
+            report = self.client.get(endpoint).json()
+            self.assertEqual(report["managed"],1)
+            self.assertEqual(report["asleep"],0)
+            self.assertEqual(report["panes"][0]["state"],"checkpoint")
+            self.assertNotIn("private-sid", str(report))
+            self.assertNotIn("/work/repo", str(report))
+        self.assertEqual((self.tmux.sent, self.tmux.keys), ([], []))
+
+    def test_kimi_blank_welcome_no_history_fallback(self):
+        self.login()
+        self.tmux.panes[0].update(pane_pid="456", provider="kimi", sleep_owner="kimi", activity=1)
+        self.tmux.output = ("│  ▐█▛█▛█▌  Welcome to Kimi Code! │\n│ Directory: /work/re…│\n"
+                            "│ Session:    │\n│ Model: test │\n│ Version: test │\n╭────╮\n│ ›  │\n╰────╯")
+        info = dict(provider="kimi", session_id="", argv=["kimi"], pane_pid="456")
+        with (patch.object(self.tmux, "_run", return_value="456 0"),
+              patch.object(self.tmux, "pane_pid", return_value="456"),
+              patch.object(self.tmux, "restart_info", return_value=info),
+              patch.object(self.tmux, "needs_input_many", return_value={}),
+              patch.object(self.tmux, "transcript", side_effect=AssertionError("picked sibling transcript"))):
+            result = self.client.get("/api/panes/%254/hibernation").json()
+            self.assertTrue(result["managed"])
+            self.assertFalse(result["eligible"])
+            self.assertEqual(result["reasons"][0],"kimi_no_session")
+            self.assertNotIn("draft_unknown",result["reasons"])
+            self.assertNotIn("waiting_unknown",result["reasons"])
+
     def test_hibernation_assessment_checks_auth_and_current_node(self):
         endpoint = "/api/panes/%251/hibernation"
         self.assertIn(self.client.get(endpoint, follow_redirects=False).status_code, (401, 403))
@@ -2444,6 +2494,11 @@ class TmuxWebTests(unittest.TestCase):
         self.assertEqual([row["routes"] for row in warm], [["server_cache"], ["server_cache"]])
         self.assertIsNone(warm[0]["snippet"])
         self.assertIn("MCPHub", warm[1]["snippet"])
+        for terms, expected in [(["mcphub","install"],True), (["install*example"],True),
+                                (["example*install"],False), (['"install example"'],False),
+                                (['"install mcphub"'],True), (["mcphub","later"],False)]:
+            check = self.client.post(path+"?cached_only=1",json=[{"pane":"%442","terms":terms}])
+            self.assertEqual(bool(check.json()["results"][0]["snippet"]),expected,terms)
         self.assertCountEqual(calls, [(pid, 500) for pid in panes])
         self.assertEqual(self.tmux.keys, [])
         self.assertEqual(self.client.post(path, json=[{"pane": "%4", "terms":["a"]}]*9).status_code, 422)

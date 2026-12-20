@@ -137,6 +137,7 @@
 .tree-tools input{flex:1;min-width:0;height:28px;padding:0 9px;border:1px solid var(--line);border-radius:8px;background:var(--surface2);color:var(--ink);font:12px inherit;outline:none}
 .tree-tools input:focus{border-color:var(--accent)}
 .pane-search-snippet{color:var(--muted);font-size:11px;line-height:1.45;white-space:normal;overflow-wrap:anywhere}
+.pane-search-snippet mark{text-decoration:underline;text-underline-offset:2px;background:color-mix(in srgb,var(--accent) 24%,var(--card));color:var(--ink);border-radius:2px}
 #pane-search-progress{white-space:pre-line;overflow-wrap:anywhere}
 .tree-search-count{padding:0 10px 4px;color:var(--faint);font-size:11px}
 .tree-empty{padding:18px 12px;color:var(--faint);font-size:12px;text-align:center}
@@ -354,7 +355,7 @@
       <p class="ag-empty" id="events-empty" hidden>这个窗格还没有操作记录</p>
     </aside>
     <section class="conversation"><div class="chat-search" id="chat-search" hidden role="search" aria-label="对话内搜索">
-      <input id="cs-input" type="search" placeholder="在这段对话里找…" autocomplete="off" spellcheck="false" aria-label="搜索词">
+      <input id="cs-input" type="search" maxlength="256" placeholder="搜索对话…" title="空格分词，双引号精确，* 按顺序" autocomplete="off" spellcheck="false" aria-label="搜索词">
       <button id="cs-turns" type="button" aria-controls="cs-outline" aria-expanded="false">用户消息</button>
       <span class="cs-count" id="cs-count" role="status" aria-live="polite"></span>
       <button class="cs-btn" id="cs-prev" type="button" title="上一个（Shift+Enter）" aria-label="上一个">↑</button>

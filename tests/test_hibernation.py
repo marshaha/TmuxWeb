@@ -167,9 +167,9 @@ class NativeSleepOwnerTests(unittest.TestCase):
     def test_launch_admission_and_pending_input(self):
         from unittest import mock
         import tmux_web
-        for command in (["kimi"], ["/bin/kimi", "--auto"], ["kimi", "--session", "session-abc123"]):
+        for command in (["hermes"], ["hermes","--yolo"], ["hermes","--resume","local-12345678"], ["kimi"], ["/bin/kimi", "--auto"], ["kimi", "--session", "session-abc123"]):
             self.assertTrue(h.supports_launch(command))
-        for command in (["kimi", "acp"], ["kimi", "--print"], ["kimi", "--session", "-x"], ["hermes"]):
+        for command in (["kimi", "acp"], ["kimi", "--print"], ["kimi", "--session", "-x"], ["hermes","gateway"], ["hermes","--profile","bot"], ["hermes","--resume","--bad"]):
             self.assertFalse(h.supports_launch(command))
         # Claude Code and Codex are supervised when waking can simply add the resume arguments.
         for command in (["claude"], ["/bin/claude", "--dangerously-skip-permissions", "--model", "opus"],
@@ -185,9 +185,9 @@ class NativeSleepOwnerTests(unittest.TestCase):
                         ["codex", "resume", "01a246de-3fa2-75a0-b6fe-7d7490781344", "--include-non-interactive"],
                         ["codex", "write a test"]):
             self.assertFalse(h.supports_launch(command), command)
-        # A host reached over SSH certifies Kimi only.
-        self.assertFalse(h.supports_launch(["claude"], ("kimi",)))
-        self.assertTrue(h.supports_launch(["kimi"], ("kimi",)))
+        # The remote probe only supports Kimi and Hermes.
+        self.assertFalse(h.supports_launch(["claude"], ("kimi","hermes")))
+        self.assertTrue(h.supports_launch(["kimi"], ("kimi","hermes")))
         with mock.patch.dict(os.environ, {"TMUX_WEB_AUTO_HIBERNATE":"0"}):
             self.assertFalse(h.supports_launch(["kimi"]))
         backend = tmux_web.TmuxBackend()
@@ -346,3 +346,73 @@ class ClaudeAndCodexEvidenceTests(unittest.TestCase):
             self.assertIsNone(third.active("%2"))
             third.save(force=True)
             self.assertEqual(path.stat().st_mode & 0o077, 0)
+
+class SleepDiagnosticsTests(unittest.TestCase):
+    def test_default_codex_and_config_bounds(self):
+        from tmuxweb import agent_catalog
+        command = agent_catalog.command_for("codex", full_access=True)
+        self.assertIn("--no-daemon", command)
+        self.assertTrue(h.supports_launch(command))
+        self.assertFalse(h.supports_launch([*command, "do something"]))
+        for value, hours in [("2",2), ("6",6), ("12",12), ("24",24), ("0",24), ("-1",24), ("",24), (None,24)]:
+            self.assertEqual(h.idle_window(value), hours * 3600)
+
+    def test_short_path_and_new_blank_welcome_override_saved_argument(self):
+        from tmuxweb import pane_restart
+        sid = "session_11a246de-3fa2-75a0-b6fe-7d7490781344"
+        screen = ("│  ▐█▛█▛█▌  Welcome to Kimi Code! │\n│ Directory: /workspace/re…│\n"
+                  f"│ Session: {sid} │\n│ Model: mock │\n│ Version: mock │")
+        pane = dict(path="/workspace/repo", pane_pid="12")
+        self.assertFalse(pane_restart.kimi_welcome(screen, pane["path"])[0])
+        self.assertEqual(h.kimi_identity({}, pane, screen), sid)
+        info = dict(provider="kimi", pane_pid="12", argv=["kimi"], session_id=sid)
+        data = dict(provider="kimi", session_id=sid)
+        self.assertEqual(h.live_session("kimi", info, data, pane, screen), sid)
+        for other in (screen.replace(sid,""), screen.replace(sid,sid[:-1]+"0"),
+                      screen.replace("/workspace/re","/other"), screen+"\n"+screen.replace(sid,"")):
+            self.assertIsNone(h.live_session("kimi", info, data, pane, other))
+
+    def test_bounded_private_durable_history_with_generation_check(self):
+        from tmuxweb import sleep_history as sh
+        pane = dict(id="%4", pane_pid="100", sleep_owner="kimi", sleep_session="private-secret",
+                    title="private-title", path="/private-dir", activity=20)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/"history.json"
+            log = sh.SleepHistory(path)
+            for _ in range(3):
+                log.record(pane, "blocked", ["draft"])
+                log.save()
+            self.assertEqual(len(sh.SleepHistory(path).snapshot()["events"]), 1)
+            for _ in range(130):
+                for phase in ("parking","asleep","restoring","awake"):
+                    log.record(pane,phase)
+            log.record(pane, "parking", rss=65536)
+            log.save()
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn("private", path.read_text())
+            log = sh.SleepHistory(path)
+            snap = log.snapshot()
+            self.assertEqual(len(snap["events"]), sh.LIMIT)
+            self.assertEqual(snap["events"][0]["rss_kib"],65536)
+            snap["events"][0].pop("pid")
+            def state(p):
+                return sh.describe(p,log.snapshot()["latest"]["%4"],now=200000,enabled=True,
+                                   active=False,idle_seconds=86400)["state"]
+            self.assertEqual(state(pane),"parking")
+            log.record(pane,"asleep")
+            self.assertEqual(state(pane),"asleep")
+            self.assertEqual(state(dict(pane,pane_pid="101")),"checkpoint")
+            path.write_text("bad")
+            self.assertTrue(sh.SleepHistory(path).snapshot()["storage_error"])
+
+    def test_only_exact_owner_confirmation_counts_as_sleep(self):
+        from unittest import mock
+        from tmuxweb import sleep_owner
+        pane = {"id":"%4", "pane_pid":"200"}
+        with mock.patch.object(sleep_owner, "exchange") as rpc, mock.patch.object(sleep_owner.time, "sleep"):
+            rpc.side_effect = [dict(session="first", phase="parking"),dict(session="first", phase="asleep")]
+            self.assertTrue(sleep_owner.confirm_asleep(pane,"first"))
+            for response in (dict(session="new", phase="asleep"), dict(session="first", phase="restoring"),
+                             dict(session="first", phase="parking"), OSError()):
+                rpc.side_effect = [response]*3
+                self.assertFalse(sleep_owner.confirm_asleep(pane,"first"))

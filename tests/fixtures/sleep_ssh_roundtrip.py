@@ -57,6 +57,7 @@ def run(archive, tmux):
                 prefix=[sys.executable,"-I"]+(["-c",clock] if advance else [])
                 return json.loads(call(*prefix,archive,action,pane,pid,*args))
             assert invoke("park",controller)["phase"]=="awake"
+            assert invoke("park",controller,"0")["reason"]=="idle_window"
             try:
                 invoke("park","1111111111111111",advance=True)
             except subprocess.CalledProcessError:

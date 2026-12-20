@@ -728,6 +728,9 @@ class FedClient:
         path = "/api/fed/panes/" + urllib.parse.quote(pane_id, safe="") + "/position"
         return self._post_once(path, json.dumps(payload).encode(), 12)
 
+    def snapshots(self, payload):
+        return self._post_once("/api/fed/snapshots", json.dumps(payload).encode(), 90)
+
     def harness_versions(self, refresh=False):
         return self._get("/api/fed/harnesses?refresh=" + str(int(refresh)), timeout=45)
 

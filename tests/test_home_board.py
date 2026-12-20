@@ -874,6 +874,23 @@ class HomeBoardTests(unittest.TestCase):
 
         self.assertEqual(self.client.get("/api/home/search", params={"q": "  "}).json()["messages"], [])
 
+    def test_shared_search_preserves_phrases_and_orders_wildcards(self):
+        self.tmux.panes[0]["command"] = "claude"
+        self.tmux.transcript = mock.Mock(return_value={"messages":[
+            {"text":"先唤醒后休眠"}, {"text":"休眠" + "x"*350 + "唤醒"}, {"text":"休眠 唤醒"},
+            {"text":"onlyA"}, {"text":"onlyB"}, {"text":"fooXbar"}]})
+        def query(value):
+            return self.client.get("/api/home/search", params={"q":value,"syntax":"shared"}).json()
+        self.assertEqual(len(query("休眠 唤醒")["messages"]),3)
+        hits = query("休眠*唤醒")["messages"]
+        self.assertEqual(len(hits),2)
+        self.assertTrue(all("休眠" in hit["snippet"] and "唤醒" in hit["snippet"] for hit in hits))
+        self.assertEqual(len(query('"休眠 唤醒"')["messages"]),1)
+        self.assertEqual(query("onlyA onlyB")["messages"],[])
+        self.assertEqual(query("foo.bar")["messages"],[])
+        self.assertEqual(len(query("re:foo.bar")["messages"]),1)
+        self.assertEqual(query("REPO review")["panes"][0]["id"],"%4")
+
     def test_search_matches_a_pane_by_its_number(self):
         # the fake pane is the only pane, so it gets the first number in the
         # fresh home db; read it back instead of assuming the assignment
