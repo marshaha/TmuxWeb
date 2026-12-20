@@ -3491,7 +3491,7 @@ struct PaneDetailView: View {
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.secondary)
                         }
-                        .frame(maxWidth: 92)
+                        .frame(maxWidth: 60)
                     }
                     .buttonStyle(.plain)
                     .simultaneousGesture(
@@ -3508,12 +3508,13 @@ struct PaneDetailView: View {
                 // keeps the full tool list for discovery.
                 HStack(spacing: 0) {
                 Button { showFiles = true } label: {
-                    CompactBarIcon(systemName: "folder", secondary: true)
+                    CompactBarIcon(systemName: "folder", secondary: true,
+                                   width: 32)
                 }
                 .accessibilityLabel("文件")
                 Button { showGit = true } label: {
                     CompactBarIcon(systemName: "arrow.triangle.branch",
-                                   secondary: true)
+                                   secondary: true, width: 32)
                 }
                 .accessibilityLabel("Git")
                 Menu {
@@ -3563,7 +3564,7 @@ struct PaneDetailView: View {
                         }
                     }
                 } label: {
-                    CompactBarIcon(systemName: "ellipsis")
+                    CompactBarIcon(systemName: "ellipsis", width: 32)
                 }
                 .accessibilityLabel("工具")
                 }

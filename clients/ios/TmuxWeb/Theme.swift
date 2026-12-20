@@ -201,11 +201,17 @@ extension View {
 struct CompactBarIcon: View {
     let systemName: String
     var secondary = false
+    /// Hit-target width; the detail bar packs back+sidebar,
+    /// title+mode pill and three trailing icons into one row,
+    /// so its icons run narrower or the row overflows both
+    /// edges (2026-12-20 ui9 screenshot: back chevron clipped,
+    /// … menu off-screen).
+    var width: CGFloat = 36
     var body: some View {
         Image(systemName: systemName)
             .font(.system(size: 16, weight: .medium))
             .foregroundStyle(secondary ? Color.secondary : Color.primary)
-            .frame(width: 36, height: 36)
+            .frame(width: width, height: 36)
             .contentShape(Rectangle())
     }
 }
