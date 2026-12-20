@@ -492,7 +492,7 @@ struct PaneListView: View {
 
     @ViewBuilder
     private func moreRowsButton(key: String, total: Int, shown: Int,
-                                leading: CGFloat = 12) -> some View {
+                                leading: CGFloat = 16) -> some View {
         if shown < total {
             Button {
                 treeLimits[key, default: 0] += 30
@@ -503,12 +503,12 @@ struct PaneListView: View {
                     Text("展开更多（还有 \(total - shown)）")
                 }
                 .font(.caption)
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(.secondary)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .listRowInsets(EdgeInsets(top: 2, leading: leading,
-                                      bottom: 2, trailing: 12))
+            .listRowInsets(EdgeInsets(top: 5, leading: leading,
+                                      bottom: 5, trailing: 16))
         }
     }
 
@@ -544,16 +544,18 @@ struct PaneListView: View {
     /// title + searchable + segmented + tab strip (five layers
     /// ate half the screen, leaving two list rows visible).
     private var headerBar: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
                 searchField
                 if !isEmbedded {
                     Button { setAllExpanded(true) } label: {
                         Image(systemName: "chevron.down.circle")
+                            .font(.subheadline).foregroundStyle(.secondary)
                     }
                     .accessibilityLabel("展开全部")
                     Button { setAllExpanded(false) } label: {
                         Image(systemName: "chevron.right.circle")
+                            .font(.subheadline).foregroundStyle(.secondary)
                     }
                     .accessibilityLabel("折叠全部")
                 }
@@ -563,7 +565,7 @@ struct PaneListView: View {
                     ForEach(GroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 180)
+                .frame(width: 168)
                 if !tabs.isEmpty {
                     tabStrip
                 } else {
@@ -575,9 +577,10 @@ struct PaneListView: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Color.twSystemBackground)
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
+        .background(Color.twGroupedBackground)
         .onChange(of: groupMode) { _, mode in
             UserDefaults.standard.set(mode.rawValue, forKey: "sidebarGroupMode")
         }
@@ -586,8 +589,9 @@ struct PaneListView: View {
     private var searchField: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
-                .font(.subheadline).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(.tertiary)
             TextField("编号 / 标题 / 路径", text: $search)
+                .font(.subheadline)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .submitLabel(.search)
@@ -600,10 +604,10 @@ struct PaneListView: View {
                 .accessibilityLabel("清除搜索")
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 32)
-        .background(Color.secondary.opacity(0.12),
-                    in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 12)
+        .frame(height: 36)
+        .background(Color.twTertiaryFill,
+                    in: RoundedRectangle(cornerRadius: 12))
     }
 
     @ViewBuilder
@@ -617,9 +621,10 @@ struct PaneListView: View {
                 Spacer()
             }
             .font(.caption2).foregroundStyle(.tertiary)
-            .listRowInsets(EdgeInsets(top: 2, leading: 12,
-                                      bottom: 2, trailing: 12))
+            .listRowInsets(EdgeInsets(top: 2, leading: 16,
+                                      bottom: 2, trailing: 16))
             .listRowSeparator(.hidden)
+            .listRowBackground(Color.twGroupedBackground)
         }
         if let failure = botChatFailure {
             HStack(spacing: 8) {
@@ -670,8 +675,10 @@ struct PaneListView: View {
                 : 0
             Text("命中 \(filteredPanes.count + importHits) 个")
                 .font(.caption).foregroundStyle(.secondary)
-                .listRowInsets(EdgeInsets(top: 2, leading: 12,
-                                          bottom: 2, trailing: 12))
+                .listRowInsets(EdgeInsets(top: 2, leading: 16,
+                                          bottom: 2, trailing: 16))
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.twGroupedBackground)
             if filteredPanes.isEmpty && contentProgress?.finished != false {
                 Text("没有匹配的会话").foregroundStyle(.secondary)
             }
@@ -699,14 +706,19 @@ struct PaneListView: View {
             listHeaderRows
             listSections
         }
-        .listStyle(.plain)
+        // Orca/Muse language: grouped rounded cards on a
+        // grouped background, sections separated by whitespace
+        // and faint inset separators instead of full-width
+        // rules on white.
+        .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
-        .background(Color.twSystemBackground)
-        .environment(\.defaultMinListRowHeight, 28)
-        // Web-density tree: collapsed section headers stack
-        // tight instead of plain-list default section gaps.
-        .listSectionSpacing(2)
-        .contentMargins(.bottom, 16, for: .scrollContent)
+        .background(Color.twGroupedBackground)
+        .environment(\.defaultMinListRowHeight, 36)
+        .listSectionSpacing(16)
+        .contentMargins(.top, 2, for: .scrollContent)
+        // Clear the floating tab bar so the last rows are
+        // never half-covered.
+        .contentMargins(.bottom, 96, for: .scrollContent)
     }
 
     @ToolbarContentBuilder
@@ -1308,6 +1320,7 @@ struct PaneListView: View {
                             HStack(spacing: 4) {
                                 if let n = pane?.number {
                                     Text("#\(n)").font(.caption2.monospaced())
+                                        .foregroundStyle(.tertiary)
                                 }
                                 Text(pane.map { paneTitle($0) } ?? paneId)
                                     .font(.caption.weight(isActive ? .semibold : .regular))
@@ -1326,19 +1339,15 @@ struct PaneListView: View {
                             removeTab(paneId)
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.caption2).foregroundStyle(.secondary)
+                                .font(.caption2).foregroundStyle(.tertiary)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("关闭标签")
                     }
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(isActive ? Color.accentColor.opacity(0.16)
-                                : Color.secondary.opacity(0.12),
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(isActive ? Color.accentColor.opacity(0.14)
+                                : Color.twTertiaryFill,
                                 in: Capsule())
-                    .overlay {
-                        Capsule().stroke(isActive ? Color.accentColor
-                                         : Color.clear, lineWidth: 1)
-                    }
                     .id(paneId)
                     .contextMenu {
                         Button {
@@ -1425,12 +1434,6 @@ struct PaneListView: View {
             Section {
                 if isExpanded("recents", default: true) {
                     ForEach(pinned) { entry in recentRow(entry) }
-                    if !pinned.isEmpty && !rest.isEmpty {
-                        Divider()
-                            .listRowInsets(EdgeInsets(top: 2, leading: 12,
-                                                      bottom: 2, trailing: 12))
-                            .listRowSeparator(.hidden)
-                    }
                     ForEach(recentsExpanded ? rest
                             : Array(rest.prefix(8))) { entry in
                         recentRow(entry)
@@ -1440,6 +1443,8 @@ struct PaneListView: View {
                             recentsExpanded.toggle()
                         }
                         .font(.caption).foregroundStyle(.secondary)
+                            .listRowInsets(EdgeInsets(top: 5, leading: 16,
+                                                      bottom: 5, trailing: 16))
                     }
                 }
             } header: {
@@ -1452,7 +1457,7 @@ struct PaneListView: View {
                                    defaultExpanded: true)
                     Spacer()
                     Button("清空") { clearRecents() }
-                        .font(.caption)
+                        .font(.caption).foregroundStyle(.secondary)
                         .buttonStyle(.plain)
                 }
             }
@@ -1464,49 +1469,35 @@ struct PaneListView: View {
         return Button {
             openPaneById(entry.pane)
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 10) {
                 statusDot(entry.pane)
-                if entry.pinned == true {
-                    Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary)
-                }
-                if let n = entry.number ?? pane?.number {
-                    Text("#\(n)").font(.caption.monospaced()).foregroundStyle(.secondary)
-                }
                 Text(entry.displayTitle == entry.pane
                      ? (pane.map { paneTitle($0) } ?? entry.pane)
                      : entry.displayTitle)
-                    .fontWeight(entry.pinned == true ? .semibold : .regular)
+                    .font(.system(size: 15, weight: .medium))
                     .lineLimit(1)
-                if entry.favorite == true || favoriteIds.contains(entry.pane) {
-                    Image(systemName: "star.fill").font(.caption2).foregroundStyle(Color.accentColor)
-                }
-                Spacer()
-                // Web shows the relative visit time on plain
-                // rows only (pinned rows carry no timestamp).
-                if entry.pinned != true,
-                   let when = Self.relativeTime(entry.visitedAt) {
-                    Text(when).font(.caption2).foregroundStyle(.tertiary)
-                }
+                Spacer(minLength: 8)
                 if statuses[entry.pane]?.needsInput == true {
-                    Text("待作答").font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(.orange, in: Capsule())
+                    Text("待作答").font(.caption2.weight(.medium))
+                        .foregroundStyle(.orange)
                 }
+                if entry.pinned == true {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9)).foregroundStyle(.tertiary)
+                }
+                Text(recentMeta(entry, pane: pane))
+                    .font(.caption2).foregroundStyle(.tertiary)
+                    .lineLimit(1)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
-        // No pinned wash (the green row fill fought the
-        // status dot / pin / star colors); pinned reads from
-        // the pin icon + semibold title. Current-pane accent
-        // inset rounded rect, same as pane rows.
+        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
         .listRowBackground(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(isCurrent(entry.pane)
-                      ? Color.accentColor.opacity(0.14) : Color.clear)
-                .padding(.horizontal, 8).padding(.vertical, 1))
+            isCurrent(entry.pane)
+                ? Color.accentColor.opacity(0.12)
+                : Color.twSecondaryGroupedBackground)
         .contextMenu {
             Button {
                 togglePin(entry)
@@ -1552,6 +1543,18 @@ struct PaneListView: View {
         return "\(seconds / 86400) 天"
     }
 
+    /// Trailing meta for a recent row: "#126 · 32 分钟".
+    /// Pinned rows carry no timestamp (web), just the number.
+    private func recentMeta(_ entry: HomeRecent, pane: Pane?) -> String {
+        var parts: [String] = []
+        if let n = entry.number ?? pane?.number { parts.append("#\(n)") }
+        if entry.pinned != true,
+           let when = Self.relativeTime(entry.visitedAt) {
+            parts.append(when)
+        }
+        return parts.joined(separator: " · ")
+    }
+
     @ViewBuilder
     private func statusDot(_ paneId: String) -> some View {
         let st = statuses[paneId]
@@ -1560,7 +1563,7 @@ struct PaneListView: View {
                   : (st?.isBusy == true ? Color.blue
                      : (st?.status == "idle" ? Color.green.opacity(0.7)
                         : Color.gray.opacity(0.5))))
-            .frame(width: 8, height: 8)
+            .frame(width: 7, height: 7)
     }
 
     private func togglePin(_ entry: HomeRecent) {
@@ -1707,13 +1710,14 @@ struct PaneListView: View {
                         Image(systemName: host.kind == "fed"
                               ? "point.3.connected.trianglepath.dotted"
                               : "server.rack")
-                            .font(.caption2).foregroundStyle(.white)
-                            .frame(width: 20, height: 20)
-                            .background(Color.primary.opacity(0.85),
-                                        in: RoundedRectangle(cornerRadius: 6))
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .background(Color.twTertiaryFill,
+                                        in: RoundedRectangle(cornerRadius: 7))
                         Circle()
-                            .fill(host.isOnline ? Color.green : Color.red)
-                            .frame(width: 7, height: 7)
+                            .fill(host.isOnline ? Color.green.opacity(0.8)
+                                  : Color.red.opacity(0.8))
+                            .frame(width: 6, height: 6)
                             .accessibilityLabel(host.isOnline
                                                 ? "连接可达" : "连接不可达")
                         collapseHeader(key: "host:\(host.id)", title: host.displayName,
@@ -1757,9 +1761,8 @@ struct PaneListView: View {
                       ? "chevron.down" : "chevron.right")
                     .font(.caption2).foregroundStyle(.secondary)
                     .frame(width: 12)
-                Image(systemName: "rectangle.stack")
-                    .font(.caption).foregroundStyle(.secondary)
-                Text(group.name).font(.subheadline.weight(.medium)).lineLimit(1)
+                Text(group.name)
+                    .font(.system(size: 15, weight: .medium)).lineLimit(1)
                 aggregateDot(group.panes)
                 Spacer()
                 Text("\(windowGroups(group.panes).count) windows")
@@ -1785,7 +1788,8 @@ struct PaneListView: View {
             }
         }
         .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
+        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
         .contextMenu {
             Button {
                 sessionRenameText = group.name
@@ -1826,9 +1830,7 @@ struct PaneListView: View {
                       ? "chevron.down" : "chevron.right")
                     .font(.caption2).foregroundStyle(.secondary)
                     .frame(width: 12)
-                Image(systemName: "macwindow")
-                    .font(.caption).foregroundStyle(.secondary)
-                Text(win.label).font(.caption).foregroundStyle(.secondary)
+                Text(win.label).font(.footnote).foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
                 Button {
@@ -1846,7 +1848,8 @@ struct PaneListView: View {
             }
         }
         .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 2, leading: 25, bottom: 2, trailing: 12))
+        .listRowInsets(EdgeInsets(top: 5, leading: 32, bottom: 5, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
         .contextMenu {
             Button {
                 windowRenameText = win.name
@@ -1858,10 +1861,10 @@ struct PaneListView: View {
         if isExpanded(key, default: true) {
             let shown = cappedCount(key: key, total: win.panes.count)
             ForEach(Array(win.panes.prefix(shown))) { pane in
-                paneLink(pane).padding(.leading, 21)
+                paneLink(pane).padding(.leading, 16)
             }
             moreRowsButton(key: key, total: win.panes.count, shown: shown,
-                           leading: 33)
+                           leading: 32)
         }
     }
 
@@ -1917,11 +1920,11 @@ struct PaneListView: View {
         let seed = host.id + "/" + group.botId
         let hue = seed.unicodeScalars.reduce(0) { ($0 * 31 + Int($1.value)) % 360 }
         return Text(String(group.label.prefix(1)))
-            .font(.caption.weight(.semibold))
+            .font(.subheadline.weight(.medium))
             .foregroundStyle(.white)
-            .frame(width: 32, height: 32)
-            .background(Color(hue: Double(hue) / 360, saturation: 0.32,
-                              brightness: 0.72),
+            .frame(width: 36, height: 36)
+            .background(Color(hue: Double(hue) / 360, saturation: 0.26,
+                              brightness: 0.78),
                         in: Circle())
     }
 
@@ -1932,14 +1935,14 @@ struct PaneListView: View {
             Button {
                 toggle(key, default: true)
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     botAvatar(host: host, group: group)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(group.label)
-                            .font(.subheadline.weight(.semibold)).lineLimit(1)
+                            .font(.system(size: 15, weight: .medium)).lineLimit(1)
                         Text([host.displayName, group.agent]
                             .compactMap { $0 }.joined(separator: " · "))
-                            .font(.caption2).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                     Image(systemName: isExpanded(key, default: true)
@@ -1954,13 +1957,13 @@ struct PaneListView: View {
                 botActivity = BotActivityTarget(host: host, group: group)
             } label: {
                 Text(group.activityLabel)
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption2.weight(.medium))
                     .foregroundStyle(group.needsCount > 0 ? Color.white
                                      : (group.busyCount > 0 ? Color.blue
                                         : Color.secondary))
-                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(group.needsCount > 0 ? Color.orange
-                                : Color.secondary.opacity(0.12),
+                                : Color.twTertiaryFill,
                                 in: Capsule())
             }
             .buttonStyle(.plain)
@@ -1969,16 +1972,18 @@ struct PaneListView: View {
                 newBotChat(host: host, group: group)
             } label: {
                 Image(systemName: "plus")
-                    .font(.caption.weight(.semibold))
-                    .frame(width: 26, height: 26)
-                    .background(Color.secondary.opacity(0.12),
-                                in: RoundedRectangle(cornerRadius: 7))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .background(Color.twTertiaryFill,
+                                in: RoundedRectangle(cornerRadius: 8))
             }
             .buttonStyle(.plain)
             .disabled(creatingBotChats.contains(host.id + "/" + group.botId))
             .accessibilityLabel("为 \(group.label) 新建 Chat")
         }
-        .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
+        .listRowInsets(EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
         if isExpanded(key, default: true) {
             // Web: 8 chats initially, +24 per "再显示" tap.
             let limit = botLimits[key] ?? 8
@@ -1995,25 +2000,24 @@ struct PaneListView: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .listRowInsets(EdgeInsets(top: 2, leading: 46,
-                                          bottom: 2, trailing: 12))
+                .listRowInsets(EdgeInsets(top: 5, leading: 62,
+                                          bottom: 5, trailing: 16))
             }
         }
     }
 
     private func botChatLabel(_ pane: Pane) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 10) {
             statusDot(pane.id)
-            Text(botChatTitle(pane)).font(.subheadline).lineLimit(1)
+            Text(botChatTitle(pane))
+                .font(.system(size: 15)).lineLimit(1)
             Spacer()
             if statuses[pane.id]?.needsInput == true {
-                Text("等你").font(.caption2.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(.orange, in: Capsule())
+                Text("等你").font(.caption2.weight(.medium))
+                    .foregroundStyle(.orange)
             }
             if isUnread(pane.id) {
-                Circle().fill(.blue).frame(width: 8, height: 8)
+                Circle().fill(.blue).frame(width: 6, height: 6)
             }
             if isEmbedded {
                 Image(systemName: "pencil")
@@ -2051,7 +2055,8 @@ struct PaneListView: View {
                 NavigationLink(value: pane) { botChatLabel(pane) }
             }
         }
-        .listRowInsets(EdgeInsets(top: 2, leading: 46, bottom: 2, trailing: 12))
+        .listRowInsets(EdgeInsets(top: 6, leading: 62, bottom: 6, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
         .listRowBackground(paneRowBackground(pane))
         .contextMenu { paneMenu(pane) }
         .task { await loadBotTopic(pane) }
@@ -2472,10 +2477,11 @@ struct PaneListView: View {
 
     @ViewBuilder
     private func importedRow(_ chat: ImportedChat) -> some View {
-        let label = HStack(spacing: 6) {
-            Image(systemName: "link").font(.caption)
-                .foregroundStyle(.secondary)
-            Text(chat.displayName).lineLimit(1)
+        let label = HStack(spacing: 10) {
+            Image(systemName: "link").font(.caption2)
+                .foregroundStyle(.tertiary)
+            Text(chat.displayName)
+                .font(.system(size: 15, weight: .medium)).lineLimit(1)
             Spacer()
             Text(chat.isWritable ? "可发言"
                  : (chat.scope == "r" ? "只读" : "浏览器"))
@@ -2505,8 +2511,9 @@ struct PaneListView: View {
                 label
             }
         }
-        .listRowInsets(EdgeInsets(top: 2, leading: 12,
-                                  bottom: 2, trailing: 12))
+        .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                  bottom: 6, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
         .contextMenu {
             if chat.scope == "r" || chat.scope == "w" {
                 if isEmbedded {
@@ -2643,19 +2650,14 @@ struct PaneListView: View {
 
     /// Selection / needs-input wash as an inset rounded rect
     /// (Muse-style), not a full-bleed row fill.
-    @ViewBuilder
-    private func paneRowBackground(_ pane: Pane) -> some View {
+    private func paneRowBackground(_ pane: Pane) -> Color {
         if isCurrent(pane.id) {
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color.accentColor.opacity(0.14))
-                .padding(.horizontal, 8).padding(.vertical, 1)
-        } else if statuses[pane.id]?.needsInput == true {
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color.orange.opacity(0.10))
-                .padding(.horizontal, 8).padding(.vertical, 1)
-        } else {
-            Color.clear
+            return Color.accentColor.opacity(0.12)
         }
+        if statuses[pane.id]?.needsInput == true {
+            return Color.orange.opacity(0.08)
+        }
+        return Color.twSecondaryGroupedBackground
     }
 
     private func paneLinkLabel(_ pane: Pane) -> some View {
@@ -2690,8 +2692,8 @@ struct PaneListView: View {
                 // double-fire with the row's open gesture.
                 if favoriteIds.contains(pane.id) {
                     Image(systemName: "star.fill")
-                        .foregroundStyle(Color.accentColor)
-                        .font(.caption)
+                        .foregroundStyle(Color.accentColor.opacity(0.8))
+                        .font(.caption2)
                         .contentShape(Rectangle())
                         .onTapGesture { toggleFavorite(pane) }
                         .accessibilityLabel("取消收藏")
@@ -2702,8 +2704,10 @@ struct PaneListView: View {
                     toggleFavorite(pane)
                 } label: {
                     Image(systemName: favoriteIds.contains(pane.id) ? "star.fill" : "star")
-                        .foregroundStyle(favoriteIds.contains(pane.id) ? Color.accentColor : .secondary)
-                        .font(.caption)
+                        .foregroundStyle(favoriteIds.contains(pane.id)
+                                         ? Color.accentColor.opacity(0.8)
+                                         : Color.secondary.opacity(0.35))
+                        .font(.caption2)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(favoriteIds.contains(pane.id) ? "取消收藏" : "收藏")
@@ -2726,7 +2730,8 @@ struct PaneListView: View {
                 NavigationLink(value: pane) { paneLinkLabel(pane) }
             }
         }
-        .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
+        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
         .listRowBackground(paneRowBackground(pane))
         .contextMenu { paneMenu(pane) }
     }
@@ -2793,20 +2798,21 @@ struct PaneListView: View {
         Button {
             toggle(key, default: defaultExpanded)
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: isExpanded(key, default: defaultExpanded)
                       ? "chevron.down" : "chevron.right")
-                    .font(.caption2).foregroundStyle(.tertiary)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
                     .frame(width: 10)
-                Text(title).font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary).lineLimit(1)
+                Text(title).font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary).lineLimit(1)
                 aggregateDot(panes)
                 Spacer()
                 Text("\(count)").font(.caption2.monospaced())
                     .foregroundStyle(.tertiary)
             }
             .contentShape(Rectangle())
-            .frame(minHeight: 28)
+            .frame(minHeight: 24)
         }
         .buttonStyle(.plain)
     }
@@ -2815,7 +2821,7 @@ struct PaneListView: View {
     private func aggregateDot(_ panes: [Pane]) -> some View {
         let rows = panes.compactMap { statuses[$0.id] }
         if rows.contains(where: { $0.needsInput == true }) {
-            Circle().fill(.orange).frame(width: 8, height: 8)
+            Circle().fill(.orange).frame(width: 6, height: 6)
                 .accessibilityLabel("有窗格待作答")
         } else if rows.contains(where: { $0.isBusy }) {
             Circle().fill(.blue).frame(width: 8, height: 8)
@@ -3331,78 +3337,36 @@ struct PaneRow: View {
     var compact = false
 
     var body: some View {
-        if compact {
-            HStack(spacing: 8) {
-                Circle().fill(statusColor).frame(width: 8, height: 8)
-                    .accessibilityLabel(statusLabel)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(titleOverride ?? pane.displayTitle)
-                        .font(.subheadline).lineLimit(1)
-                    Text(compactMeta)
+        HStack(spacing: 10) {
+            Circle().fill(statusColor).frame(width: 7, height: 7)
+                .accessibilityLabel(statusLabel)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(titleOverride ?? pane.displayTitle)
+                    .font(.system(size: 15, weight: .medium))
+                    .lineLimit(1)
+                if !metaLine.isEmpty {
+                    Text(metaLine)
                         .font(.caption2).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
                 }
-                Spacer(minLength: 4)
-                if status?.needsInput == true {
-                    Text("等你").font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(.orange, in: Capsule())
-                }
             }
-            .padding(.vertical, 2)
-        } else {
-            fullBody
+            Spacer(minLength: 8)
+            if status?.needsInput == true {
+                Text("等你").font(.caption2.weight(.medium))
+                    .foregroundStyle(.orange)
+            }
         }
+        .padding(.vertical, 1)
     }
 
-    private var compactMeta: String {
+    /// One secondary meta line: "#126 · 0: python3 · ~/path".
+    private var metaLine: String {
         var parts: [String] = []
         if let n = pane.number { parts.append("#\(n)") }
         let target = targetLabel ?? defaultTarget
         if !target.isEmpty { parts.append(target) }
         if let path = pane.path, !path.isEmpty { parts.append(path) }
         return parts.joined(separator: " · ")
-    }
-
-    private var fullBody: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(pane.active == true ? Color.green
-                          : Color.secondary.opacity(0.35))
-                    .frame(width: 7, height: 7)
-                    .accessibilityLabel(pane.active == true ? "当前窗格" : "")
-                if let n = pane.number {
-                    Text("#\(n)").font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                }
-                if status?.needsInput == true {
-                    Text("等你").font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(.orange, in: Capsule())
-                }
-                Text(targetLabel ?? defaultTarget)
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                Spacer(minLength: 4)
-                if isFavorite {
-                    Image(systemName: "star.fill")
-                        .font(.caption2).foregroundStyle(Color.accentColor)
-                }
-                Circle().fill(statusColor).frame(width: 7, height: 7)
-                    .accessibilityLabel(statusLabel)
-            }
-            Text(titleOverride ?? pane.displayTitle)
-                .font(.subheadline).lineLimit(1)
-                .padding(.leading, 13)
-            if let path = pane.path, !path.isEmpty {
-                Text(path).font(.caption2).foregroundStyle(.tertiary)
-                    .lineLimit(1).truncationMode(.middle)
-                    .padding(.leading, 13)
-            }
-        }
-        .padding(.vertical, 2)
     }
 
     private var defaultTarget: String {

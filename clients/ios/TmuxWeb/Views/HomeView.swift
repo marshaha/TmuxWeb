@@ -48,6 +48,8 @@ struct HomeView: View {
         .sheet(isPresented: $showingNewCard) {
             NewCardView(api: api) { await load() }
         }
+        .listSectionSpacing(16)
+        .contentMargins(.bottom, 96, for: .scrollContent)
         .refreshable { await load() }
         .task { await load() }
     }
@@ -119,26 +121,23 @@ struct HomeView: View {
                 Button {
                     open(item.pane)
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 10) {
+                        Text(item.displayTitle)
+                            .font(.system(size: 15, weight: .medium))
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
                         if item.pinned == true {
                             Image(systemName: "pin.fill")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(.system(size: 9))
+                                .foregroundStyle(.tertiary)
                         }
-                        if let n = item.number {
-                            Text("#\(n)").font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                        Text(item.displayTitle).lineLimit(1)
-                        Spacer()
-                        if item.favorite == true {
-                            Image(systemName: "star.fill")
-                                .font(.caption).foregroundStyle(Color.accentColor)
-                        }
-                        if let visited = item.visitedAt {
-                            Text(Self.relativeTime(visited))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+                        Text([item.number.map { "#\($0)" },
+                              item.visitedAt.map { Self.relativeTime($0) }]
+                            .compactMap { $0 }.joined(separator: " · "))
+                            .font(.caption2).foregroundStyle(.tertiary)
+                            .lineLimit(1)
                     }
+                    .padding(.vertical, 2)
                 }
                 .buttonStyle(.plain)
                 .swipeActions(edge: .leading) {
@@ -164,7 +163,9 @@ struct HomeView: View {
             ForEach(cards) { card in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        Text(card.title ?? "无标题").font(.headline).lineLimit(1)
+                        Text(card.title ?? "无标题")
+                            .font(.system(size: 15, weight: .medium))
+                            .lineLimit(1)
                         if let kind = card.kind, !kind.isEmpty {
                             Text(kind)
                                 .font(.caption2)
@@ -178,9 +179,9 @@ struct HomeView: View {
                         }
                     }
                     if let body = card.body, !body.isEmpty {
-                        Text(Self.plainPreview(body)).font(.subheadline)
+                        Text(Self.plainPreview(body)).font(.footnote)
                             .foregroundStyle(.secondary)
-                            .lineLimit(4)
+                            .lineLimit(3)
                     }
                 }
                 .swipeActions(edge: .trailing) {
@@ -253,12 +254,14 @@ private struct FavoriteRow: View {
     let favorite: HomeFavorite
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 10) {
                 Circle()
                     .fill(statusColor)
-                    .frame(width: 8, height: 8)
-                Text(favorite.displayTitle).lineLimit(1)
+                    .frame(width: 7, height: 7)
+                Text(favorite.displayTitle)
+                    .font(.system(size: 15, weight: .medium))
+                    .lineLimit(1)
                 if let provider = favorite.provider {
                     Text(provider)
                         .font(.caption2)
@@ -267,12 +270,12 @@ private struct FavoriteRow: View {
                 }
                 if favorite.waiting == true {
                     Text("等待输入")
-                        .font(.caption2)
+                        .font(.caption2.weight(.medium))
                         .foregroundStyle(.orange)
                 }
                 Spacer()
                 if let host = favorite.host, !host.isEmpty {
-                    Text(host).font(.caption).foregroundStyle(.secondary)
+                    Text(host).font(.caption2).foregroundStyle(.tertiary)
                 }
             }
             if let preview = favorite.preview?.text, !preview.isEmpty {
