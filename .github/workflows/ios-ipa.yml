@@ -39,6 +39,21 @@ jobs:
           cp -R DerivedData/Build/Products/Release-iphoneos/TmuxWeb.app Payload/
           zip -qr TmuxWeb-unsigned.ipa Payload
           ls -lh TmuxWeb-unsigned.ipa
+      - name: Build (iOS Simulator, unsigned)
+        working-directory: clients/ios
+        run: |
+          xcodebuild \
+            -project TmuxWeb.xcodeproj \
+            -scheme TmuxWeb \
+            -configuration Release \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath DerivedDataSim \
+            CODE_SIGNING_ALLOWED=NO \
+            -skipPackagePluginValidation \
+            build
+          cd DerivedDataSim/Build/Products/Release-iphonesimulator
+          zip -qr ../../../../TmuxWeb-sim.zip TmuxWeb.app
+          ls -lh ../../../../TmuxWeb-sim.zip
       - name: Publish to ios-ci prerelease
         working-directory: clients/ios
         env:
@@ -48,4 +63,4 @@ jobs:
             gh release create ios-ci --prerelease \
               --title "iOS CI build (unsigned)" \
               --notes "Unsigned IPA from CI. Re-sign with AltStore/Sideloadly or install via TrollStore."
-          gh release upload ios-ci TmuxWeb-unsigned.ipa --clobber
+          gh release upload ios-ci TmuxWeb-unsigned.ipa TmuxWeb-sim.zip --clobber
