@@ -3378,6 +3378,8 @@ struct PaneDetailView: View {
     @State private var showHandoff = false
     @State private var showDiffReview = false
     @State private var showAgents = false
+    @State private var showApprovals = false
+    @State private var titleAlias: String?
     @State private var showSwitcher = false
     @State private var detailPanes: [Pane] = []
     @State private var chatTool: ChatToolRequest?
@@ -3385,6 +3387,16 @@ struct PaneDetailView: View {
     @Environment(\.dismiss) private var dismiss
 
     enum Tab { case chat, terminal }
+
+    /// Detail title (web paneDisplayName): custom name, else the
+    /// recent alias, else title/window. Alias loads with recents.
+    private var detailTitle: String {
+        if let custom = currentPane.customName, !custom.isEmpty {
+            return custom
+        }
+        if let titleAlias, !titleAlias.isEmpty { return titleAlias }
+        return currentPane.displayTitle
+    }
 
     /// Compact width = immersive: no tab bar, no segmented row,
     /// chrome collapses to back + title + one … menu, tools come
@@ -3409,7 +3421,7 @@ struct PaneDetailView: View {
         }
         // Rebuild chat/terminal state wholesale on switcher swap.
         .id(currentPane.id)
-        .navigationTitle(currentPane.displayTitle)
+        .navigationTitle(detailTitle)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(true)
         .toolbar(immersive ? .hidden : .visible, for: .tabBar)
@@ -3464,7 +3476,7 @@ struct PaneDetailView: View {
                                 Text("#\(n)").font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
                             }
-                            Text(currentPane.displayTitle)
+                            Text(detailTitle)
                                 .font(.subheadline.weight(.semibold))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
@@ -3520,6 +3532,9 @@ struct PaneDetailView: View {
                     }
                     Button { showAgents = true } label: {
                         Label("Agent 调用", systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+                    Button { showApprovals = true } label: {
+                        Label("授权管理", systemImage: "checkmark.shield")
                     }
                     if immersive {
                         Divider()
@@ -3589,6 +3604,13 @@ struct PaneDetailView: View {
                     .toolbar { closeButton { showDiffReview = false } }
             }
         }
+        .sheet(isPresented: $showApprovals) {
+            NavigationStack {
+                ApprovalsView(api: client, pane: currentPane)
+                    .navigationTitle("授权管理")
+                    .toolbar { closeButton { showApprovals = false } }
+            }
+        }
         .sheet(isPresented: $showAgents) {
             NavigationStack {
                 AgentsView(api: client, paneId: currentPane.id)
@@ -3597,6 +3619,14 @@ struct PaneDetailView: View {
             }
         }
         .task {
+            if let recents = try? await client.recentList(limit: 50) {
+                let entry = recents.first { $0.pane == currentPane.id }
+                let label = (entry?.label ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                let title = (entry?.title ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                titleAlias = label.isEmpty ? title : label
+            }
             try? await client.reportRecent(pane: currentPane.id)
             if let hosts = try? await client.hosts(refresh: false) {
                 detailPanes = hosts.flatMap { $0.panes ?? [] }
@@ -3684,8 +3714,18 @@ struct PaneDetailView: View {
         withAnimation(.easeInOut(duration: 0.25)) { showSwitcher = false }
         guard pane.id != currentPane.id else { return }
         currentPane = pane
+        titleAlias = nil
         if !pane.hasChat { tab = .terminal }
         Task {
+            if let recents = try? await client.recentList(limit: 50),
+               currentPane.id == pane.id {
+                let entry = recents.first { $0.pane == pane.id }
+                let label = (entry?.label ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                let title = (entry?.title ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                titleAlias = label.isEmpty ? title : label
+            }
             try? await client.reportRecent(pane: pane.id)
             if let hosts = try? await client.hosts(refresh: false) {
                 detailPanes = hosts.flatMap { $0.panes ?? [] }

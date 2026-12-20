@@ -19,6 +19,7 @@ struct AdminView: View {
         case sleep = "休眠"
         case snapshots = "快照"
         case harness = "版本"
+        case relay = "委派"
         var id: String { rawValue }
     }
 
@@ -63,6 +64,7 @@ struct AdminView: View {
             case .sleep: SleepAdminView(api: api)
             case .snapshots: SnapshotsAdminView(api: api)
             case .harness: HarnessAdminView(api: api)
+            case .relay: RelayAdminView(api: api)
             }
         }
     }
@@ -153,6 +155,7 @@ private struct RemoteHostsAdminView: View {
                         .font(.caption).foregroundStyle(.secondary)
                     connectionLine(host)
                     if host.transport == "agent" {
+                        AgentStatusLine(api: api, hostId: host.id)
                         Text("WS 客户端 \(agentStatusText(host))")
                             .font(.caption2)
                             .foregroundStyle(host.agentOnline == true
@@ -1301,6 +1304,17 @@ private struct HarnessAdminView: View {
     @State private var rows: [HarnessRow] = []
     @State private var error: String?
     @State private var busy = false
+    @State private var panes: [Pane] = []
+    @State private var batchProvider: String?
+    @State private var notice: String?
+
+    /// Web harness-maintenance resumable set.
+    private static let resumable: Set<String> =
+        ["codex", "claude", "hermes", "kimi"]
+
+    private func batchPanes(_ provider: String) -> [Pane] {
+        panes.filter { ($0.provider ?? "") == provider }
+    }
 
     var body: some View {
         List {
@@ -1314,6 +1328,9 @@ private struct HarnessAdminView: View {
                 }
             }
             if let error { AdminErrorRow(message: error) }
+            if let notice {
+                Section { Text(notice).font(.footnote).foregroundStyle(.green) }
+            }
             Section("Harness 版本") {
                 ForEach(rows) { row in
                     HStack(spacing: 6) {
@@ -1334,6 +1351,19 @@ private struct HarnessAdminView: View {
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                     }
+                    // Web 全部重启续聊: restart every session of this
+                    // CLI on the host and resume the same conversation.
+                    if Self.resumable.contains(row.name.lowercased()),
+                       !batchPanes(row.name.lowercased()).isEmpty {
+                        Button {
+                            batchProvider = row.name.lowercased()
+                        } label: {
+                            Label("全部重启续聊（\(batchPanes(row.name.lowercased()).count) 个会话）",
+                                  systemImage: "arrow.counterclockwise")
+                                .font(.caption)
+                        }
+                        .disabled(busy)
+                    }
                 }
                 if rows.isEmpty && error == nil {
                     Text(busy ? "查询中…" : "暂无数据").foregroundStyle(.secondary)
@@ -1342,12 +1372,50 @@ private struct HarnessAdminView: View {
         }
         .refreshable { await load() }
         .task { await load() }
+        .confirmationDialog(
+            "在 \(host) 重启 \(batchProvider.map { batchPanes($0).count } ?? 0) 个 \(batchProvider ?? "") 会话并接回原对话？终端滚动记录会清空。忙碌或无法核对身份的窗格将跳过。",
+            isPresented: Binding(
+                get: { batchProvider != nil },
+                set: { if !$0 { batchProvider = nil } }),
+            titleVisibility: .visible) {
+            Button("全部重启续聊", role: .destructive) {
+                if let provider = batchProvider {
+                    Task { await restartBatch(provider) }
+                }
+                batchProvider = nil
+            }
+            Button("取消", role: .cancel) { batchProvider = nil }
+        }
     }
 
     private func load() async {
         busy = true
         do { rows = try await api.harnesses(host: host); error = nil }
         catch { self.error = error.localizedDescription }
+        if let hosts = try? await api.hosts(refresh: false) {
+            panes = hosts.first(where: { $0.id == host })?.panes ?? []
+        }
+        busy = false
+    }
+
+    private func restartBatch(_ provider: String) async {
+        busy = true
+        // Web payload: local pane id (host prefix stripped),
+        // provider, pane_pid as string.
+        let targets = batchPanes(provider).map { pane in
+            (pane: pane.id.split(separator: "~").last.map(String.init)
+                ?? pane.id,
+             provider: provider,
+             pid: pane.panePid ?? "")
+        }
+        do {
+            let result = try await api.harnessRestartBatch(
+                host: host, panes: targets)
+            notice = "已提交批量重启：\(result.total ?? targets.count) 个会话，后台逐个接回"
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
         busy = false
     }
 }

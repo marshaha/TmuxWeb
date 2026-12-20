@@ -110,6 +110,9 @@ struct Pane: Decodable, Identifiable, Hashable {
     var path: String?
     var provider: String?
     var botChat: String?
+    /// tmux pane_pid (stringly-typed); harness restart-batch
+    /// identity check needs it, like web harness-maintenance.
+    var panePid: String?
     var active: Bool?
     var capabilities: Capabilities?
 
@@ -144,6 +147,7 @@ struct Pane: Decodable, Identifiable, Hashable {
         case windowName = "window_name"
         case customName = "custom_name"
         case botChat = "bot_chat"
+        case panePid = "pane_pid"
     }
 
     init(id: String) { self.id = id }
@@ -164,6 +168,7 @@ struct Pane: Decodable, Identifiable, Hashable {
         path = c.flexibleString(forKey: .path)
         provider = c.flexibleString(forKey: .provider)
         botChat = c.flexibleString(forKey: .botChat)
+        panePid = c.flexibleString(forKey: .panePid)
         active = c.flexibleBool(forKey: .active)
         capabilities = try? c.decode(Capabilities.self, forKey: .capabilities)
     }

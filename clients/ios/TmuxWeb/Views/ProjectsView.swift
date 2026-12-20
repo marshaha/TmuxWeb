@@ -202,16 +202,17 @@ struct ProjectMembersEditorView: View {
         var number: Int?
     }
 
-    /// Live non-bot panes (the project tree hides bot panes, so
-    /// the editor does too) plus member ids no longer live.
+    /// Live panes including Bot panes (parity: a Bot chat can be
+    /// a project member) plus member ids no longer live.
     private var candidates: [Candidate] {
         var rows: [Candidate] = []
         var seen: Set<String> = []
-        for pane in panes where !pane.isBot {
+        for pane in panes {
             if seen.contains(pane.id) { continue }
             seen.insert(pane.id)
             let title = titleFor(pane)
-            let location = [pane.number.map { "#\($0)" },
+            let location = [pane.isBot ? "Bot" : nil,
+                            pane.number.map { "#\($0)" },
                             pane.hostName ?? pane.hostId,
                             pane.session, pane.path]
                 .compactMap { $0 }.filter { !$0.isEmpty }
