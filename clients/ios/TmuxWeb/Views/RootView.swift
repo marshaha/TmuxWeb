@@ -106,11 +106,11 @@ struct MainTabView: View {
     }
 
     private var allTabs: [TabSpec] {
-        [TabSpec(tag: 0, title: "主页", icon: "house"),
-         TabSpec(tag: 1, title: "窗格", icon: "rectangle.stack"),
+        [TabSpec(tag: 0, title: "主页", icon: "house.fill"),
+         TabSpec(tag: 1, title: "窗格", icon: "rectangle.stack.fill"),
          TabSpec(tag: 2, title: "搜索", icon: "magnifyingglass"),
-         TabSpec(tag: 3, title: "待处理", icon: "bell"),
-         TabSpec(tag: 4, title: "设置", icon: "gearshape")]
+         TabSpec(tag: 3, title: "待处理", icon: "bell.fill"),
+         TabSpec(tag: 4, title: "设置", icon: "gearshape.fill")]
     }
 
     /// Compact (narrow): secondary home/search entries fold away,
@@ -165,21 +165,25 @@ struct MainTabView: View {
             NavigationStack {
                 SearchView(api: client, onOpenPane: open)
                     .navigationTitle("搜索")
+                    .navigationBarTitleDisplayMode(.inline)
             }
         case 3:
             NavigationStack {
                 NeedsYouView(client: client)
                     .navigationTitle("待处理")
+                    .navigationBarTitleDisplayMode(.inline)
             }
         case 4:
             NavigationStack {
                 SettingsView(api: client, onSignOut: { model.signOut() })
                     .navigationTitle("设置")
+                    .navigationBarTitleDisplayMode(.inline)
             }
         default:
             NavigationStack {
                 HomeView(api: client, onOpenPane: open)
                     .navigationTitle("主页")
+                    .navigationBarTitleDisplayMode(.inline)
             }
         }
     }
@@ -533,30 +537,73 @@ struct PaneListView: View {
         }
     }
 
-    private var groupBar: some View {
-        HStack(spacing: 8) {
-            Picker("分组", selection: $groupMode) {
-                ForEach(GroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+    /// Compact two-row header (list page + drawer share it):
+    /// row 1 = search field + expand/collapse-all, row 2 =
+    /// 主机|项目|Bot segmented + workspace tabs scrolling in
+    /// the remaining width. Replaces the old stack of large
+    /// title + searchable + segmented + tab strip (five layers
+    /// ate half the screen, leaving two list rows visible).
+    private var headerBar: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                searchField
+                if !isEmbedded {
+                    Button { setAllExpanded(true) } label: {
+                        Image(systemName: "chevron.down.circle")
+                    }
+                    .accessibilityLabel("展开全部")
+                    Button { setAllExpanded(false) } label: {
+                        Image(systemName: "chevron.right.circle")
+                    }
+                    .accessibilityLabel("折叠全部")
+                }
             }
-            .pickerStyle(.segmented)
-            if !isEmbedded {
-                Button { setAllExpanded(true) } label: {
-                Image(systemName: "chevron.down.circle")
-            }
-            .accessibilityLabel("展开全部")
-            Button { setAllExpanded(false) } label: {
-                Image(systemName: "chevron.right.circle")
-            }
-            .accessibilityLabel("折叠全部")
+            HStack(spacing: 8) {
+                Picker("分组", selection: $groupMode) {
+                    ForEach(GroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 196)
+                if !tabs.isEmpty {
+                    tabStrip
+                } else {
+                    Spacer()
+                    Text("\(hosts.count) hosts · \(allPanes.count) panes")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 4)
-        .background(isEmbedded ? Color.twSystemBackground
-                    : Color.twGroupedBackground)
+        .padding(.vertical, 6)
+        .background(Color.twSystemBackground)
         .onChange(of: groupMode) { _, mode in
             UserDefaults.standard.set(mode.rawValue, forKey: "sidebarGroupMode")
         }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline).foregroundStyle(.secondary)
+            TextField("编号 / 标题 / 路径", text: $search)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .submitLabel(.search)
+            if !search.isEmpty {
+                Button { search = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .background(Color.secondary.opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: 10))
     }
 
     @ViewBuilder
@@ -660,17 +707,7 @@ struct PaneListView: View {
         // Web-density tree: collapsed section headers stack
         // tight instead of plain-list default section gaps.
         .listSectionSpacing(2)
-        .safeAreaInset(edge: .bottom) {
-            if !isEmbedded {
-            HStack {
-                Text("\(hosts.count) hosts · \(allPanes.count) panes")
-                    .font(.caption2.monospaced()).foregroundStyle(.tertiary)
-                Spacer()
-            }
-            .padding(.horizontal, 12).padding(.vertical, 4)
-            .background(.ultraThinMaterial)
-            }
-        }
+        .contentMargins(.bottom, 16, for: .scrollContent)
     }
 
     @ToolbarContentBuilder
@@ -804,42 +841,13 @@ struct PaneListView: View {
         .padding(.bottom, 4)
     }
 
-    /// Drawer search field bound to the same search state the
-    /// list page drives through .searchable.
-    private var drawerSearchField: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.subheadline).foregroundStyle(.secondary)
-            TextField("编号 / 标题 / 路径", text: $search)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-                .submitLabel(.search)
-            if !search.isEmpty {
-                Button { search = "" } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("清除搜索")
-            }
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 32)
-        .background(Color.secondary.opacity(0.12),
-                    in: RoundedRectangle(cornerRadius: 10))
-        .padding(.horizontal, 12)
-        .padding(.bottom, 4)
-    }
-
-    /// Drawer column: header + search + segments + tree on a
+    /// Drawer column: header + compact header bar + tree on a
     /// solid system background. No NavigationStack, title,
     /// searchable or toolbar — the drawer cover owns chrome.
     private var embeddedColumn: some View {
         VStack(spacing: 0) {
             drawerHeader
-            drawerSearchField
-            groupBar
-            if !tabs.isEmpty { tabStrip }
+            headerBar
             paneList
         }
         .background(Color.twSystemBackground)
@@ -884,12 +892,11 @@ struct PaneListView: View {
 
     private var mainColumn: some View {
         VStack(spacing: 0) {
-            groupBar
-            if !tabs.isEmpty { tabStrip }
+            headerBar
             paneList
         }
         .navigationTitle("TmuxWeb")
-        .searchable(text: $search, prompt: "编号 / 标题 / 路径")
+        .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(for: Pane.self) { pane in
             PaneDetailView(client: client, pane: pane)
                 .onAppear { markSeen(pane.id); recordTab(pane.id) }
@@ -1353,20 +1360,21 @@ struct PaneListView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("新建会话")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 2)
+            .padding(.leading, 2)
+            .padding(.trailing, 4)
+            .padding(.vertical, 1)
         }
         .onAppear {
             // Keep the active tab in view (drawer opens on the
             // current pane's tab, which may sit off-screen).
             if let activeTabId, tabs.contains(activeTabId) {
-                proxy.scrollTo(activeTabId, anchor: .center)
+                proxy.scrollTo(activeTabId)
             }
         }
         .onChange(of: activeTabId) { _, newValue in
             if let newValue, tabs.contains(newValue) {
                 withAnimation(.easeInOut(duration: 0.2)) {
-                    proxy.scrollTo(newValue, anchor: .center)
+                    proxy.scrollTo(newValue)
                 }
             }
         }
@@ -1445,7 +1453,7 @@ struct PaneListView: View {
             HStack(spacing: 6) {
                 statusDot(entry.pane)
                 if entry.pinned == true {
-                    Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.orange)
+                    Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary)
                 }
                 if let n = entry.number ?? pane?.number {
                     Text("#\(n)").font(.caption.monospaced()).foregroundStyle(.secondary)
@@ -1456,7 +1464,7 @@ struct PaneListView: View {
                     .fontWeight(entry.pinned == true ? .semibold : .regular)
                     .lineLimit(1)
                 if entry.favorite == true || favoriteIds.contains(entry.pane) {
-                    Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow)
+                    Image(systemName: "star.fill").font(.caption2).foregroundStyle(Color.accentColor)
                 }
                 Spacer()
                 // Web shows the relative visit time on plain
@@ -1476,15 +1484,14 @@ struct PaneListView: View {
         }
         .buttonStyle(.plain)
         .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 12))
-        // Pinned group tint (web .recent-pins green wash);
-        // the current-pane accent wins over it. Inset rounded
-        // rect, same selection language as pane rows.
+        // No pinned wash (the green row fill fought the
+        // status dot / pin / star colors); pinned reads from
+        // the pin icon + semibold title. Current-pane accent
+        // inset rounded rect, same as pane rows.
         .listRowBackground(
             RoundedRectangle(cornerRadius: 10)
                 .fill(isCurrent(entry.pane)
-                      ? Color.accentColor.opacity(0.14)
-                      : (entry.pinned == true
-                         ? Color.green.opacity(0.10) : Color.clear))
+                      ? Color.accentColor.opacity(0.14) : Color.clear)
                 .padding(.horizontal, 8).padding(.vertical, 1))
         .contextMenu {
             Button {
@@ -1898,10 +1905,10 @@ struct PaneListView: View {
         return Text(String(group.label.prefix(1)))
             .font(.caption.weight(.semibold))
             .foregroundStyle(.white)
-            .frame(width: 30, height: 30)
-            .background(Color(hue: Double(hue) / 360, saturation: 0.45,
-                              brightness: 0.62),
-                        in: RoundedRectangle(cornerRadius: 8))
+            .frame(width: 32, height: 32)
+            .background(Color(hue: Double(hue) / 360, saturation: 0.32,
+                              brightness: 0.72),
+                        in: Circle())
     }
 
     @ViewBuilder
@@ -2671,7 +2678,7 @@ struct PaneListView: View {
                 // double-fire with the row's open gesture.
                 if favoriteIds.contains(pane.id) {
                     Image(systemName: "star.fill")
-                        .foregroundStyle(.yellow)
+                        .foregroundStyle(Color.accentColor)
                         .font(.caption)
                         .contentShape(Rectangle())
                         .onTapGesture { toggleFavorite(pane) }
@@ -2683,7 +2690,7 @@ struct PaneListView: View {
                     toggleFavorite(pane)
                 } label: {
                     Image(systemName: favoriteIds.contains(pane.id) ? "star.fill" : "star")
-                        .foregroundStyle(favoriteIds.contains(pane.id) ? .yellow : .secondary)
+                        .foregroundStyle(favoriteIds.contains(pane.id) ? Color.accentColor : .secondary)
                         .font(.caption)
                 }
                 .buttonStyle(.plain)

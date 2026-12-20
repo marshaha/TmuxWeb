@@ -18,14 +18,16 @@ struct HomeView: View {
             }
             if let stats = home?.stats {
                 Section {
-                    HStack(spacing: 16) {
+                    HStack(spacing: 8) {
                         statItem("pane", stats.panes)
-                        statItem("忙碌", stats.busy)
+                        statItem("忙碌", stats.busy, accent: (stats.busy ?? 0) > 0)
                         statItem("空闲", stats.idle)
                         statItem("收藏", stats.favorites)
                         statItem("卡片", stats.cards)
                     }
-                    .frame(maxWidth: .infinity)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16,
+                                              bottom: 4, trailing: 16))
+                    .listRowBackground(Color.clear)
                 }
             }
             favoritesSection
@@ -33,6 +35,7 @@ struct HomeView: View {
             cardsSection
         }
         .navigationTitle("主页")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -49,12 +52,35 @@ struct HomeView: View {
         .task { await load() }
     }
 
-    private func statItem(_ label: String, _ value: Int?) -> some View {
+    private func statItem(_ label: String, _ value: Int?,
+                          accent: Bool = false) -> some View {
         VStack(spacing: 2) {
             Text(value.map(String.init) ?? "–")
-                .font(.headline.monospacedDigit())
-            Text(label).font(.caption).foregroundStyle(.secondary)
+                .font(.title3.weight(.semibold).monospacedDigit())
+                .foregroundStyle(accent ? Color.accentColor : Color.primary)
+            Text(label).font(.caption2).foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 10)
+        .background(Color.twSecondaryGroupedBackground,
+                    in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    /// Preview snippets come from agent transcripts; strip
+    /// Markdown markers so **bold** / `code` / # headings do
+    /// not render raw in the summary rows.
+    static func plainPreview(_ text: String) -> String {
+        var out = text
+        for marker in ["**", "__", "`", "~~"] {
+            out = out.replacingOccurrences(of: marker, with: "")
+        }
+        out = out.replacingOccurrences(
+            of: "(?m)^#{1,6}\\s+", with: "",
+            options: .regularExpression)
+        out = out.replacingOccurrences(
+            of: "\\[([^\\]]+)\\]\\([^)]*\\)", with: "$1",
+            options: .regularExpression)
+        return out
     }
 
     @ViewBuilder
@@ -96,7 +122,7 @@ struct HomeView: View {
                     HStack(spacing: 6) {
                         if item.pinned == true {
                             Image(systemName: "pin.fill")
-                                .font(.caption).foregroundStyle(.orange)
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                         if let n = item.number {
                             Text("#\(n)").font(.caption.monospaced())
@@ -106,7 +132,7 @@ struct HomeView: View {
                         Spacer()
                         if item.favorite == true {
                             Image(systemName: "star.fill")
-                                .font(.caption).foregroundStyle(.yellow)
+                                .font(.caption).foregroundStyle(Color.accentColor)
                         }
                         if let visited = item.visitedAt {
                             Text(Self.relativeTime(visited))
@@ -152,7 +178,7 @@ struct HomeView: View {
                         }
                     }
                     if let body = card.body, !body.isEmpty {
-                        Text(body).font(.subheadline)
+                        Text(Self.plainPreview(body)).font(.subheadline)
                             .foregroundStyle(.secondary)
                             .lineLimit(4)
                     }
@@ -250,7 +276,7 @@ private struct FavoriteRow: View {
                 }
             }
             if let preview = favorite.preview?.text, !preview.isEmpty {
-                Text(preview)
+                Text(HomeView.plainPreview(preview))
                     .font(.caption).foregroundStyle(.secondary)
                     .lineLimit(2)
             } else if let path = favorite.path {
