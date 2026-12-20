@@ -3691,6 +3691,34 @@ def create_app(
         require_auth(request)
         return await asyncio.to_thread(home.create_project, project_name(payload.get("project")))
 
+    # Rename/delete carry the name in the body, not the path:
+    # project names may contain "/" (project_name only bars
+    # control chars), which a path segment cannot carry even
+    # percent-encoded. The iOS client falls back to member
+    # migration when an older server 404s these routes; the
+    # 404 detail below ("项目不存在") is how it tells a missing
+    # route from a missing project, so keep that wording.
+    @app.patch("/api/pane-projects")
+    async def rename_project(request: Request, payload: dict):
+        require_auth(request)
+        old = project_name(payload.get("from"))
+        new = project_name(payload.get("to"))
+        try:
+            return await asyncio.to_thread(home.rename_project, old, new)
+        except KeyError as exc:
+            raise HTTPException(404, f"项目不存在：{exc.args[0]}") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.delete("/api/pane-projects")
+    async def delete_project(request: Request, payload: dict):
+        require_auth(request)
+        name = project_name(payload.get("project"))
+        try:
+            return await asyncio.to_thread(home.delete_project, name)
+        except KeyError as exc:
+            raise HTTPException(404, f"项目不存在：{exc.args[0]}") from exc
+
     async def edit_memberships(target, add, remove):
         if not isinstance(add, list) or not isinstance(remove, list):
             raise HTTPException(422, "add 和 remove 必须是项目名列表")

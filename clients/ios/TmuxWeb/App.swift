@@ -96,6 +96,11 @@ final class AppModel {
         TransferOriginCache.shared.forget()
         client = nil
         serverVersion = nil
-        Task { @MainActor in PushManager.shared.attach(client: nil) }
+        // Unregister this device's push token and blank the
+        // widget: both would otherwise keep showing (and
+        // waking for) the signed-out server.
+        AppGroup.writeWidgetData(needsCount: 0, recentTitle: nil,
+                                 recentPaneId: nil)
+        Task { @MainActor in await PushManager.shared.detach() }
     }
 }

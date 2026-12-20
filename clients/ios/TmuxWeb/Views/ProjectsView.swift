@@ -318,7 +318,7 @@ struct ProjectMembersEditorView: View {
                 Button("取消", role: .cancel) {}
                 Button("重命名") { rename() }
             } message: {
-                Text("成员会迁到新名下。服务端没有改名接口，旧名会留下一个空项目。")
+                Text("成员关系随项目一起改名，不关闭窗格。连接旧版服务器时改为逐个迁移成员，旧名会留下一个空项目。")
             }
             .confirmationDialog("删除项目「\(name)」？",
                                 isPresented: $showDelete,
@@ -327,7 +327,7 @@ struct ProjectMembersEditorView: View {
                        role: .destructive) { deleteProject() }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("只解除成员关系，不关闭窗格。服务端没有删除接口，项目名会留下一个空项目。")
+                Text("只删除项目与成员关系，不关闭窗格。连接旧版服务器时只移出成员，项目名会留下一个空项目。")
             }
             .task { await seed() }
         }

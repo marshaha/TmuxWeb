@@ -66,6 +66,23 @@ final class PushManager: NSObject {
         }
     }
 
+    /// Sign-out: drop this device from the server registry
+    /// before forgetting the client, so the next account on
+    /// this phone does not inherit the previous one's pushes.
+    func detach() async {
+        await unregisterFromServer()
+        client = nil
+        serverPushConfigured = nil
+        clearBadge()
+    }
+
+    /// The server sets the badge on needs-you pushes; opening
+    /// the app is the acknowledgement, so clear it there (the
+    /// in-app needs tab badge is the live count).
+    func clearBadge() {
+        UNUserNotificationCenter.current().setBadgeCount(0)
+    }
+
     func requestAndRegister() async {
         let center = UNUserNotificationCenter.current()
         do {
@@ -134,6 +151,9 @@ final class PushManager: NSObject {
     }
 
     var statusText: String {
+        if !isEnabled {
+            return "已关闭，不会注册推送"
+        }
         switch authorizationStatus {
         case .denied:
             return "通知权限已拒绝，请在系统设置中开启"

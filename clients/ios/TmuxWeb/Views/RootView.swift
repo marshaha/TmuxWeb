@@ -27,6 +27,7 @@ struct MainTabView: View {
     @State private var shareSlug: String?
     @State private var importShareURL: String?
     @State private var needsBadge = 0
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
     @AppStorage("appLayout") private var layoutRaw = AppLayout.auto.rawValue
 
@@ -78,7 +79,11 @@ struct MainTabView: View {
                 open(paneId)
             }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { PushManager.shared.clearBadge() }
+        }
         .task {
+            PushManager.shared.clearBadge()
             if let link = model.pendingDeepLink { consume(link) }
             if let paneId = PushManager.shared.pendingPaneId {
                 PushManager.shared.pendingPaneId = nil
@@ -205,9 +210,11 @@ struct MainTabView: View {
             if let count = try? await client.needsYouCount() {
                 needsBadge = count
                 let recent = (try? await client.recentList(limit: 1))?.first
+                let label = (recent?.label ?? "")
+                    .trimmingCharacters(in: .whitespaces)
                 AppGroup.writeWidgetData(
                     needsCount: count,
-                    recentTitle: recent?.label ?? recent?.title,
+                    recentTitle: label.isEmpty ? recent?.title : label,
                     recentPaneId: recent?.pane)
             }
             try? await Task.sleep(for: .seconds(30))
@@ -3496,6 +3503,19 @@ struct PaneDetailView: View {
                 }
             }
             twCompactItem(placement: .topBarTrailing) {
+                // 文件/Git get always-visible icons beside the …
+                // menu (Muse-style small glyphs); the menu
+                // keeps the full tool list for discovery.
+                HStack(spacing: 0) {
+                Button { showFiles = true } label: {
+                    CompactBarIcon(systemName: "folder", secondary: true)
+                }
+                .accessibilityLabel("文件")
+                Button { showGit = true } label: {
+                    CompactBarIcon(systemName: "arrow.triangle.branch",
+                                   secondary: true)
+                }
+                .accessibilityLabel("Git")
                 Menu {
                     if tab == .chat {
                         Button { chatTool = ChatToolRequest(action: .search) } label: {
@@ -3546,7 +3566,20 @@ struct PaneDetailView: View {
                     CompactBarIcon(systemName: "ellipsis")
                 }
                 .accessibilityLabel("工具")
+                }
             }
+        }
+        .onChange(of: chatTool) { _, request in
+            // Composer + menu raises files/git/share; the sheets
+            // live here. Chat-owned actions pass through.
+            guard let request else { return }
+            switch request.action {
+            case .files: showFiles = true
+            case .git: showGit = true
+            case .share: showShares = true
+            case .search, .outline, .answer, .models: return
+            }
+            chatTool = nil
         }
         .sessionDrawer(isPresented: $showSwitcher) {
             SessionSwitcherView(client: client, current: currentPane,

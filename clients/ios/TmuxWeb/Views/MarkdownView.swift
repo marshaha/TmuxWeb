@@ -10,6 +10,12 @@ import UIKit
 /// anything unrecognized renders as a paragraph, never dropped.
 struct MarkdownView: View {
 let text: String
+/// Chat-search pieces to mark inline (already phrase/wildcard
+/// split by PaneContentSearch.highlightPieces); empty = no
+/// search active. `highlightStrong` marks the message the
+/// search cursor currently sits on.
+var highlightPieces: [String] = []
+var highlightStrong = false
 /// Resolves a local (relative/absolute) image path to bytes via
 /// the server; nil renders a placeholder. http(s) images load
 /// directly and never hit the resolver.
@@ -30,26 +36,30 @@ blockView(block)
 private func blockView(_ block: MarkdownBlock) -> some View {
 switch block {
 case .heading(let level, let content):
-Text(InlineMarkdown.attributed(content))
+Text(inline(content))
 .font(headingFont(level))
 .textSelection(.enabled)
 .padding(.top, level <= 2 ? 4 : 2)
 case .paragraph(let content):
-Text(InlineMarkdown.attributed(content))
+Text(inline(content))
 .textSelection(.enabled)
 .frame(maxWidth:.infinity, alignment:.leading)
 case .code(let language, let code):
-CodeBlockView(language: language, code: code)
+CodeBlockView(language: language, code: code,
+              highlightPieces: highlightPieces,
+              highlightStrong: highlightStrong)
 case .image(let alt, let source):
 MarkdownImageView(alt: alt, source: source, resolver: imageResolver)
 case .table(let header, let rows):
-TableBlockView(header: header, rows: rows)
+TableBlockView(header: header, rows: rows,
+               highlightPieces: highlightPieces,
+               highlightStrong: highlightStrong)
 case .listItem(let marker, let content, let indent):
 HStack(alignment:.top, spacing: 6) {
 Text(marker)
 .font(.system(size: 14).monospaced())
 .foregroundStyle(.secondary)
-Text(InlineMarkdown.attributed(content))
+Text(inline(content))
 .textSelection(.enabled)
 .frame(maxWidth:.infinity, alignment:.leading)
 }
@@ -59,7 +69,7 @@ HStack(alignment:.top, spacing: 8) {
 Rectangle()
 .fill(Color.secondary.opacity(0.4))
 .frame(width: 3)
-Text(InlineMarkdown.attributed(content))
+Text(inline(content))
 .foregroundStyle(.secondary)
 .textSelection(.enabled)
 .frame(maxWidth:.infinity, alignment:.leading)
@@ -67,6 +77,11 @@ Text(InlineMarkdown.attributed(content))
 case .rule:
 Divider()
 }
+}
+
+private func inline(_ content: String) -> AttributedString {
+InlineMarkdown.attributed(content, highlight: highlightPieces,
+                          strong: highlightStrong)
 }
 
 private func headingFont(_ level: Int) -> Font {
@@ -82,6 +97,8 @@ default: return.body.weight(.semibold)
 private struct CodeBlockView: View {
 let language: String?
 let code: String
+var highlightPieces: [String] = []
+var highlightStrong = false
 @State private var copied = false
 @State private var showSource = false
 @State private var mermaidFailed = false
@@ -122,7 +139,9 @@ MermaidView(code: code, failed: $mermaidFailed)
 .padding(.bottom, 8)
 } else {
 ScrollView(.horizontal, showsIndicators: false) {
-Text(CodeHighlighter.highlighted(code, language: language))
+Text(InlineMarkdown.applyingHighlight(
+to: CodeHighlighter.highlighted(code, language: language),
+pieces: highlightPieces, strong: highlightStrong))
 .font(.caption.monospaced())
 .textSelection(.enabled)
 .padding(.horizontal, 8)
@@ -138,6 +157,8 @@ in: RoundedRectangle(cornerRadius: 8))
 private struct TableBlockView: View {
 let header: [String]
 let rows: [[String]]
+var highlightPieces: [String] = []
+var highlightStrong = false
 @State private var copied = false
 
 var body: some View {
@@ -176,7 +197,8 @@ RoundedRectangle(cornerRadius: 6)
 }
 
 private func cellView(_ cell: String, header: Bool) -> some View {
-Text(InlineMarkdown.attributed(cell))
+Text(InlineMarkdown.attributed(cell, highlight: highlightPieces,
+                               strong: highlightStrong))
 .font(header ? .caption.weight(.semibold) : .caption)
 .padding(.horizontal, 8)
 .padding(.vertical, 4)
@@ -191,12 +213,53 @@ Rectangle().strokeBorder(Color.secondary.opacity(0.15))
 // MARK: - Inline
 
 enum InlineMarkdown {
-static func attributed(_ raw: String) -> AttributedString {
+static func attributed(_ raw: String,
+                       highlight pieces: [String] = [],
+                       strong: Bool = false) -> AttributedString {
 let fixed = fixCJKEmphasis(raw)
-return (try? AttributedString(
+let base = (try? AttributedString(
 markdown: fixed,
 options:.init(interpretedSyntax:.inlineOnlyPreservingWhitespace)))
 ?? AttributedString(raw)
+return applyingHighlight(to: base, pieces: pieces, strong: strong)
+}
+
+/// Mark every occurrence of each search piece in the rendered
+/// text (case-insensitive; pieces arrive phrase/wildcard split
+/// and lowercased from PaneContentSearch.highlightPieces, so
+/// multi-word AND, "quoted phrases" and `*` terms highlight
+/// exactly what the unified search matched). Yellow ground +
+/// black ink in both schemes — the conventional <mark> look,
+/// readable on the dark bubble where primary-on-yellow is not.
+/// The cursor message (`strong`) gets the deeper ground.
+static func applyingHighlight(to base: AttributedString,
+                              pieces: [String],
+                              strong: Bool) -> AttributedString {
+let needles = pieces.map { $0.lowercased() }.filter { !$0.isEmpty }
+guard !needles.isEmpty else { return base }
+var result = base
+let plain = String(result.characters)
+let lowered = plain.lowercased()
+// Lowercasing can change the character count for rare
+// scalars; misaligned ranges would mark the wrong text,
+// so skip highlighting rather than guess.
+guard lowered.count == plain.count else { return base }
+for needle in needles {
+var from = lowered.startIndex
+while let range = lowered.range(
+of: needle, range: from..<lowered.endIndex) {
+let offset = lowered.distance(
+from: lowered.startIndex, to: range.lowerBound)
+let start = result.index(
+result.startIndex, offsetByCharacters: offset)
+let end = result.index(start, offsetByCharacters: needle.count)
+result[start..<end].backgroundColor =
+Color.yellow.opacity(strong ? 0.55 : 0.38)
+result[start..<end].foregroundColor = .black
+from = range.upperBound
+}
+}
+return result
 }
 
 /// CommonMark flanking rules make `**中文**，` / `。**中文**`

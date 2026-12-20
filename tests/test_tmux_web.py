@@ -4706,6 +4706,52 @@ class TmuxWebTests(unittest.TestCase):
         self.assertNotIn("%4", self.client.get("/api/pane-projects").json()["memberships"])
         self.assertFalse(self.tmux.sent or self.tmux.keys)
 
+    def test_project_rename_and_delete_endpoints(self):
+        # Unauthenticated rename/delete are refused like create.
+        self.assertEqual(self.client.patch(
+            "/api/pane-projects",
+            json={"from": "QA", "to": "QB"}).status_code, 401)
+        self.assertEqual(self.client.request(
+            "DELETE", "/api/pane-projects",
+            json={"project": "QA"}).status_code, 401)
+        self.login()
+        for name in ("QA", "Dev"):
+            self.client.post("/api/pane-projects", json={"project": name})
+        self.client.patch("/api/panes/%254/projects",
+                          json={"add": ["QA", "Dev"]})
+        # Rename: members move, no empty shell of the old name.
+        response = self.client.patch(
+            "/api/pane-projects", json={"from": "QA", "to": "QB"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"project": "QB", "renamed": True})
+        snapshot = self.client.get("/api/pane-projects").json()
+        self.assertEqual(snapshot["names"], ["Dev", "QB"])
+        self.assertEqual(snapshot["memberships"]["%4"], ["Dev", "QB"])
+        # Unknown old name 404s (detail the iOS fallback keys on),
+        # a taken new name 409s, a blank name 422s.
+        missing = self.client.patch(
+            "/api/pane-projects", json={"from": "nope", "to": "X"})
+        self.assertEqual(missing.status_code, 404)
+        self.assertIn("项目不存在", missing.json()["detail"])
+        self.assertEqual(self.client.patch(
+            "/api/pane-projects",
+            json={"from": "QB", "to": "Dev"}).status_code, 409)
+        self.assertEqual(self.client.patch(
+            "/api/pane-projects",
+            json={"from": "QB", "to": " "}).status_code, 422)
+        # Delete: project and memberships go, the pane keeps Dev.
+        response = self.client.request(
+            "DELETE", "/api/pane-projects", json={"project": "QB"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["members_removed"], 1)
+        snapshot = self.client.get("/api/pane-projects").json()
+        self.assertEqual(snapshot["names"], ["Dev"])
+        self.assertEqual(snapshot["memberships"]["%4"], ["Dev"])
+        self.assertEqual(self.client.request(
+            "DELETE", "/api/pane-projects",
+            json={"project": "QB"}).status_code, 404)
+        self.assertFalse(self.tmux.sent or self.tmux.keys)
+
     def test_mcp_create_session_matches_the_rest_endpoint(self):
         """走 /mcp 也要能建会话：和 POST /api/sessions 同一条后端。"""
         self.login()

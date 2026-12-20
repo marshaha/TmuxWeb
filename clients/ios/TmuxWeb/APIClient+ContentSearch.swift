@@ -328,6 +328,9 @@ struct HighlightedSnippet: View {
     private var attributed: AttributedString {
         var result = AttributedString(snippet)
         let lowered = snippet.lowercased()
+        // Same guard as InlineMarkdown.applyingHighlight:
+        // lowercasing must not shift character offsets.
+        guard lowered.count == snippet.count else { return result }
         for term in terms.flatMap({ PaneContentSearch.parts($0) })
         where !term.isEmpty {
             var searchFrom = lowered.startIndex
@@ -337,7 +340,9 @@ struct HighlightedSnippet: View {
                                             from: lowered.startIndex, to: range.lowerBound))
                 let end = result.index(start, offsetByCharacters: term.count)
                 result[start..<end].backgroundColor = .yellow.opacity(0.45)
-                result[start..<end].foregroundColor = .primary
+                // Black ink: primary-on-yellow is unreadable in
+                // dark mode (white on yellow).
+                result[start..<end].foregroundColor = .black
                 searchFrom = range.upperBound
             }
         }

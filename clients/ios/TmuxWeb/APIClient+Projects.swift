@@ -5,11 +5,13 @@ import Foundation
 // projects:{pane:project}}; POST {project}; PATCH
 // /api/panes/{id}/projects {add, remove} (404 if project unknown,
 // so create first — the UI only offers existing names for add).
-// There is no rename/delete endpoint on the server (web has
-// neither either): rename = create the new name and move every
-// member, delete = remove every member. The emptied old name
-// stays in `names` as an empty project until the server grows
-// a real endpoint; the UI says so in its confirmations.
+// Rename/delete are real endpoints since the parity-residual
+// batch: PATCH /api/pane-projects {from, to} and DELETE
+// /api/pane-projects {project} (name in the body — names may
+// contain "/"). Against an older server without those routes
+// (404/405 without the 项目不存在 detail) rename/delete fall
+// back to member migration, which leaves the old name behind
+// as an empty project shell; the UI wording covers both.
 
 struct PaneProjects: Decodable {
     var names: [String] = []
@@ -62,22 +64,48 @@ extension APIClient {
             .sorted()
     }
 
-    /// Rename by migration (see header note). Sequential PATCHes;
-    /// a failure midway leaves some members moved — the caller
-    /// re-reads the snapshot and reports, nothing is rolled back.
+    /// True when the server predates the rename/delete routes:
+    /// FastAPI answers 404/405 for a missing route, while the
+    /// real endpoints 404 with a 项目不存在 detail for a missing
+    /// project — only the former may fall back to migration,
+    /// otherwise a typo'd name would silently create a project.
+    private func isMissingRoute(_ error: Error) -> Bool {
+        guard case APIError.http(let code, let detail) = error,
+              code == 404 || code == 405 else { return false }
+        return !detail.contains("项目不存在")
+    }
+
+    /// Rename via PATCH /api/pane-projects; member migration
+    /// against an older server (see header note). Migration is
+    /// sequential PATCHes; a failure midway leaves some members
+    /// moved — the caller re-reads and reports, no rollback.
     func renameProject(from old: String, to new: String) async throws {
-        try await createProject(new)
-        for paneId in try await projectMembers(old) {
-            try await updatePaneProjects(paneId: paneId,
-                                         add: [new], remove: [old])
+        do {
+            try await twSendVoid(try twRequest(
+                "/api/pane-projects", method: "PATCH",
+                jsonBody: ["from": old, "to": new]))
+        } catch where isMissingRoute(error) {
+            try await createProject(new)
+            for paneId in try await projectMembers(old) {
+                try await updatePaneProjects(paneId: paneId,
+                                             add: [new], remove: [old])
+            }
         }
     }
 
-    /// Delete by clearing memberships (see header note).
+    /// Delete via DELETE /api/pane-projects (project + its
+    /// memberships; member panes untouched); clearing
+    /// memberships against an older server (see header note).
     func deleteProject(_ name: String) async throws {
-        for paneId in try await projectMembers(name) {
-            try await updatePaneProjects(paneId: paneId,
-                                         add: [], remove: [name])
+        do {
+            try await twSendVoid(try twRequest(
+                "/api/pane-projects", method: "DELETE",
+                jsonBody: ["project": name]))
+        } catch where isMissingRoute(error) {
+            for paneId in try await projectMembers(name) {
+                try await updatePaneProjects(paneId: paneId,
+                                             add: [], remove: [name])
+            }
         }
     }
 }

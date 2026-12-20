@@ -52,6 +52,11 @@ targets:
               - tmuxweb
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        # APNs alert pushes land without this, but background
+        # delivery (badge-only / silent wake-ups) needs it;
+        # PushManager is the registration half.
+        UIBackgroundModes:
+          - remote-notification
   TmuxWebWidget:
     type: app-extension
     platform: iOS

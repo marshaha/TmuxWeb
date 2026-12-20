@@ -3,8 +3,13 @@ import PhotosUI
 import UniformTypeIdentifiers
 import UIKit
 
-/// Tools the immersive PaneDetail … menu forwards into Chat.
-enum ChatToolAction { case search, outline, answer, models }
+/// Tools forwarded between PaneDetail and Chat: search/outline/
+/// answer/models are handled inside Chat; files/git/share are
+/// raised by Chat's composer + menu and handled by PaneDetail,
+/// which owns those sheets.
+enum ChatToolAction {
+    case search, outline, answer, models, files, git, share
+}
 
 struct ChatToolRequest: Equatable {
     let id = UUID()
@@ -125,11 +130,16 @@ struct ChatView: View {
                             .disabled(loadingEarlier)
                             .frame(maxWidth: .infinity)
                         }
+                        let hitIds = searchHitIds
+                        let pieces = searchPieces
                         ForEach(RelayTimeline.build(messages: messages, calls: relayCalls)) { item in
                             switch item {
                             case .message(let message):
                                 MessageRow(client: client, pane: pane, message: message,
-                                           highlighted: isSearchHit(message),
+                                           highlighted: hitIds.contains(message.id),
+                                           highlightPieces: hitIds.contains(message.id)
+                                               ? pieces : [],
+                                           highlightStrong: message.id == currentSearchHitId,
                                            onEdit: { draft = $0 })
                                     .id(message.id)
                             case .relay(let call):
@@ -254,13 +264,16 @@ struct ChatView: View {
         }
         .onChange(of: toolRequest) { _, request in
             guard let request else { return }
-            toolRequest = nil
             switch request.action {
             case .search: showSearch = true
             case .outline: showOutline = true
             case .answer: showAnswer = true
             case .models: showModels = true
+            // PaneDetail owns the files/git/share sheets and
+            // consumes these itself; leave the request for it.
+            case .files, .git, .share: return
             }
+            toolRequest = nil
         }
         .sheet(isPresented: $showAnswer) {
             PromptCardView(client: client, pane: pane) {
@@ -333,8 +346,21 @@ struct ChatView: View {
         }
     }
 
-    private func isSearchHit(_ message: ChatMessage) -> Bool {
-        showSearch && searchHits.contains { $0.id == message.id }
+    private var searchHitIds: Set<String> {
+        showSearch ? Set(searchHits.map(\.id)) : []
+    }
+
+    /// Pieces to mark inline in hit messages (phrase/wildcard
+    /// split, same syntax the hit test used).
+    private var searchPieces: [String] {
+        showSearch ? PaneContentSearch.highlightPieces(from: searchQuery) : []
+    }
+
+    /// The hit the ↑/↓ cursor sits on; marked stronger inline.
+    private var currentSearchHitId: String? {
+        let hits = searchHits
+        guard showSearch, !hits.isEmpty else { return nil }
+        return hits[min(searchCursor, hits.count - 1)].id
     }
 
     private func searchBar(proxy: ScrollViewProxy) -> some View {
@@ -682,6 +708,22 @@ struct ChatView: View {
     private var composer: some View {
         HStack(alignment: .bottom, spacing: 4) {
             Menu {
+                // Pane tools pinned on top: 文件/Git/分享/模型 used
+                // to live only in the detail … menu, two taps and
+                // a scroll away from where the work is.
+                Button { toolRequest = ChatToolRequest(action: .files) } label: {
+                    Label("文件", systemImage: "folder")
+                }
+                Button { toolRequest = ChatToolRequest(action: .git) } label: {
+                    Label("Git", systemImage: "arrow.triangle.branch")
+                }
+                Button { toolRequest = ChatToolRequest(action: .share) } label: {
+                    Label("分享", systemImage: "link")
+                }
+                Button { showModels = true } label: {
+                    Label("模型 · \(chipText)", systemImage: "cpu")
+                }
+                Divider()
                 Button { showFileImporter = true } label: {
                     Label("选文件", systemImage: "doc")
                 }
@@ -695,11 +737,8 @@ struct ChatView: View {
                 }
                 Divider()
                 Button { showComposerTools.toggle() } label: {
-                    Label(showComposerTools ? "收起工具行" : "模型 / 快捷语 / 命令",
+                    Label(showComposerTools ? "收起工具行" : "快捷语 / 命令",
                           systemImage: "slider.horizontal.3")
-                }
-                Button { showModels = true } label: {
-                    Label("模型 · \(chipText)", systemImage: "cpu")
                 }
             } label: {
                 Image(systemName: "plus")
@@ -1269,6 +1308,9 @@ struct MessageRow: View {
     let pane: Pane
     let message: ChatMessage
     var highlighted = false
+    /// Search pieces to mark inline; non-empty only on hits.
+    var highlightPieces: [String] = []
+    var highlightStrong = false
     var onEdit: ((String) -> Void)?
 
     var body: some View {
@@ -1279,7 +1321,7 @@ struct MessageRow: View {
                 Image(systemName: message.role == "audit" ? "checkmark.shield" : "bolt")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                Text(message.text ?? "")
+                Text(plainHighlighted(message.text ?? ""))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1294,7 +1336,9 @@ struct MessageRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("已交付").font(.caption2.weight(.semibold)).foregroundStyle(.green)
                     if let text = message.text, !text.isEmpty {
-                        MarkdownView(text: text)
+                        MarkdownView(text: text,
+                                     highlightPieces: highlightPieces,
+                                     highlightStrong: highlightStrong)
                     }
                 }
                 Spacer()
@@ -1307,7 +1351,7 @@ struct MessageRow: View {
             // status / interaction rows: centered system capsule.
             HStack {
                 Spacer()
-                Text(message.text ?? message.kind ?? "")
+                Text(plainHighlighted(message.text ?? message.kind ?? ""))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -1341,7 +1385,9 @@ struct MessageRow: View {
                             }
                         }
                         if !bodyText.isEmpty {
-                            MarkdownView(text: bodyText)
+                            MarkdownView(text: bodyText,
+                                         highlightPieces: highlightPieces,
+                                         highlightStrong: highlightStrong)
                                 .foregroundStyle(Color.twLabel)
                                 .padding(highlighted ? 8 : 0)
                                 .background(highlighted ? Color.yellow.opacity(0.14) : Color.clear,
@@ -1375,6 +1421,12 @@ struct MessageRow: View {
         }
     }
 
+    private func plainHighlighted(_ text: String) -> AttributedString {
+        InlineMarkdown.applyingHighlight(
+            to: AttributedString(text),
+            pieces: highlightPieces, strong: highlightStrong)
+    }
+
     private var failedLabel: some View {
         Label("失败", systemImage: "exclamationmark.triangle.fill")
             .font(.caption2)
@@ -1387,7 +1439,9 @@ struct MessageRow: View {
                 attachmentChips
             }
             if !bodyText.isEmpty {
-                MarkdownView(text: bodyText)
+                MarkdownView(text: bodyText,
+                             highlightPieces: highlightPieces,
+                             highlightStrong: highlightStrong)
             }
         }
         .foregroundStyle(Color.twLabel)
