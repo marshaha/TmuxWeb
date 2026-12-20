@@ -245,14 +245,14 @@ struct GlassBubbleModifier: ViewModifier {
                 shape.fill(.ultraThinMaterial)
                     .overlay {
                         shape.fill(Color.accentColor.opacity(
-                            scheme == .dark ? 0.10 : 0.07))
+                            scheme == .dark ? 0.14 : 0.08))
                     }
                     .overlay {
                         // Top sheen, like light catching glass.
                         shape.fill(LinearGradient(
                             colors: [
                                 Color.white.opacity(
-                                    scheme == .dark ? 0.10 : 0.35),
+                                    scheme == .dark ? 0.16 : 0.40),
                                 Color.white.opacity(0),
                             ],
                             startPoint: .top, endPoint: .center))
@@ -267,7 +267,7 @@ struct GlassBubbleModifier: ViewModifier {
                 } else {
                     shape.strokeBorder(
                         scheme == .dark
-                            ? Color.white.opacity(0.14)
+                            ? Color.white.opacity(0.22)
                             : Color.black.opacity(0.06),
                         lineWidth: 0.5)
                 }
