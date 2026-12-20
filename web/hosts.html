@@ -74,6 +74,24 @@
 .sleep-line strong{min-width:0}
 .sleep-line button{flex:none;min-height:36px;padding:6px 12px;background:var(--card);border:1px solid var(--line);color:var(--ink);border-radius:10px;font-size:13px;cursor:pointer}
 .sleep-line button:disabled{opacity:.55}
+#snapshot-panel .panel-body,#snap-confirm{font-size:14px;line-height:1.55;overflow-wrap:anywhere}
+.snap-row{display:flex;flex-wrap:wrap;align-items:end;gap:8px;margin:0 0 10px}
+.snap-row>.field,.snap-copy{flex:1 1 155px;min-width:0}
+#snapshot-panel :is(input,select){min-width:0;max-width:100%}
+#snapshot-panel .hint,#snapshot-panel .toggle-line,#snap-log{font-size:13px;margin:8px 0;color:var(--muted)}
+#snapshot-panel button,#snap-confirm button{border:1px solid var(--line);border-radius:10px;min-height:42px;max-width:100%;padding:8px 13px;background:var(--card);color:var(--ink);cursor:pointer;font:inherit}
+#snapshot-panel button.snap-primary,#snap-confirm button.snap-primary{background:var(--accent);color:var(--page,#fff);border-color:transparent}
+#snapshot-panel button:disabled{opacity:.55;cursor:default}
+#snapshot-panel .snap-entry,#snap-auto,#snap-plan{border-top:1px solid var(--line);margin:12px 0 0;padding-top:12px}
+#snap-auto>summary{cursor:pointer;padding:4px 0 10px;font-weight:600}
+#snap-status,#snap-log{white-space:pre-line}
+#snap-plan label{display:flex;align-items:baseline;gap:8px;padding:8px 0}
+#snap-plan small,.snap-copy small{display:block;color:var(--muted);white-space:pre-line;font-size:12px}
+#snap-plan span{min-width:0}
+#snap-confirm{width:min(400px,90vw);max-height:85dvh;border:1px solid var(--line);border-radius:18px;background:var(--card);color:var(--ink);padding:20px;overscroll-behavior:contain}
+#snap-confirm h1{font-size:18px;margin:0}
+#snap-confirm .snap-row{justify-content:flex-end;margin:0}
+#snap-confirm::backdrop{background:#0c152759;overflow:hidden;overscroll-behavior:contain}
 </style><link rel="stylesheet" href="/assets/theme.css">
 <script src="/assets/theme.js"></script>
 </head><body><header class="top"><strong>服务器管理</strong><a href="/" id="back-link">← 返回控制台</a></header><main class="wrap" aria-label="服务器管理">
@@ -106,6 +124,29 @@
 <p class="hint">分享设置了密码时，导入会打开原分享页验证。需要 MCP 对话时，可复制原页的 Relay 导入链接。</p>
 <div role="status" id="import-chat-status"></div><div id="import-chat-list"></div></div>
 </details>
+<details class="panel" id="snapshot-panel">
+<summary><svg class="source-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l3 2"/></svg><span>对话快照与恢复</span><span class="section-count" id="snap-count"></span></summary>
+<div class="panel-body">
+<div class="snap-row"><label class="field">保存位置<select id="snap-host"></select></label><button id="snap-refresh">刷新</button></div>
+<div class="snap-row"><label class="field">快照名称<input id="snap-label" maxlength="64" placeholder="可选，例如系统升级前"></label><button id="snap-save" class="snap-primary">保存快照</button></div>
+<label class="toggle-line"><input type="checkbox" id="snap-backup">额外保存聊天记录副本（含 Hermes 整库）</label>
+<p class="hint">快照留在所选主机。续聊需要原目录和原记录，副本仅供手动找回，可能包含敏感内容。</p>
+<div id="snap-status" role="status"></div>
+<div id="snap-plan" hidden></div>
+<details id="snap-auto">
+<summary>定时保存与开机恢复</summary>
+<div class="snap-row"><label class="field">保存间隔<select id="snap-interval"><option value="0">关闭</option><option value="5">每 5 分钟</option><option value="15">每 15 分钟</option><option value="30">每 30 分钟</option><option value="60">每小时</option></select></label><button id="snap-apply">应用设置</button></div>
+<label class="toggle-line"><input type="checkbox" id="snap-recover" disabled>重启后自动恢复上次定时快照</label>
+<p class="hint">macOS 登录后或 Linux 用户服务启动时尝试一次。只恢复身份明确的会话。保留最近 12 份定时快照及上次重启前的一份，不定时复制正文。</p>
+<div id="snap-log"></div>
+</details>
+<div id="snap-list"></div>
+</div>
+</details>
+<dialog id="snap-confirm" aria-labelledby="snap-title">
+<h1 id="snap-title"></h1><p id="snap-description"></p>
+<form method="dialog" class="snap-row"><button value="cancel" autofocus>取消</button><button class="snap-primary" value="ok">确认</button></form>
+</dialog>
 <details class="panel" id="sleep-panel">
 <summary><svg class="source-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M21 14A9.5 9.5 0 0 1 10 3a9.5 9.5 0 1 0 11 11Z"/></svg><span>会话休眠</span><span class="section-count" id="sleep-count"></span></summary>
 <div class="panel-body">
@@ -346,6 +387,126 @@ function checkedTime(ts){
   const date=new Date(ts*1000);
   return (date.getMonth()+1)+'/'+date.getDate()+' '+formatTime(ts);
 }
+(function snapshots(){
+  const panel=$('snapshot-panel'),host=$('snap-host'),status=$('snap-status'),list=$('snap-list');
+  const plan=$('snap-plan'),interval=$('snap-interval'),recover=$('snap-recover'),dialog=$('snap-confirm');
+  let busy=false,loaded=false;
+  function lock(value){
+    busy=value;
+    panel.querySelectorAll('button,input,select').forEach(e=>e.disabled=value||e.hasAttribute('data-blocked'));
+    recover.disabled=value||!loaded||interval.value==='0';
+    $('snap-apply').disabled=value||!loaded;
+  }
+  function request(action, data={}){
+    return api('/api/hosts/'+encodeURIComponent(host.value)+'/snapshots',{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...data})});
+  }
+  async function run(work){
+    if(busy)return;
+    lock(true);
+    status.textContent='正在处理…';
+    try{status.textContent=await work()||''}
+    catch(error){status.textContent=error.message}
+    finally{lock(false)}
+  }
+  function confirmAction(title,message){
+    $('snap-title').textContent=title;
+    $('snap-description').textContent=host.selectedOptions[0].textContent+' · '+message;
+    dialog.returnValue='';
+    return new Promise(resolve=>{
+      dialog.addEventListener('close',()=>resolve(dialog.returnValue==='ok'),{once:true});
+      dialog.showModal();
+    });
+  }
+  const results=items=>items.map(r=>r.name+' · '+({created:'已创建，请核对续聊',skipped:'已跳过',failed:'失败'}[r.status]||r.status)
+    +(r.detail?' · '+r.detail:'')+(r.mapping||[]).map(p=>' '+p.old+' → '+p.new).join('')).join('\n');
+  async function refresh(){
+    loaded=false;
+    plan.hidden=true;
+    list.replaceChildren();
+    $('snap-log').textContent=$('snap-count').textContent='';
+    interval.value='0';
+    recover.checked=false;
+    const {items,policy:p}=await request('list');
+    interval.value=String(p.interval);
+    recover.checked=p.recover;
+    $('snap-log').textContent=[p.last_save&&'定时保存于 '+checkedTime(p.last_save),
+      p.last_boot&&'重启检查于 '+checkedTime(p.last_boot),results(p.restored||[]),
+      p.last_error&&'上次失败于 '+checkedTime(p.last_error)].filter(Boolean).join('\n');
+    $('snap-count').textContent=items.length+' 份';
+    list.innerHTML=items.length?items.map(s=>{
+      const label=s.label||(s.auto?'定时快照':'手动快照');
+      return `<div class="snap-entry snap-row"><div class="snap-copy"><strong>${esc(label)}</strong>
+        <small>${esc(new Date(s.at*1000).toLocaleString())}${s.id===p.before_boot?' · 重启前':''}${s.backup?' · 含副本':''}
+${esc(s.sessions)} 会话 · ${esc(s.panes)} 窗格 · ${esc(s.bound)} 个对话${s.uncertain?' · '+esc(s.uncertain)+' 待核对':''}</small></div>
+        <button data-plan="${esc(s.id)}">预览恢复</button><button data-delete="${esc(s.id)}">删除</button></div>`;
+    }).join(''):'<p class="hint">尚无快照。系统升级前可先手动保存一份。</p>';
+    loaded=true;
+  }
+  panel.addEventListener('toggle',()=>{
+    if(!panel.open)return;
+    run(async()=>{
+      const prev=host.value;
+      const {nodes=[]}=await api('/api/fed/nodes').catch(()=>({}));
+      host.replaceChildren(new Option('本机','localhost'),...hosts.map(h=>new Option(h.name,h.id)),
+        ...nodes.map(n=>new Option(n.label||n.id,n.id)));
+      if(prev&&Array.from(host.options).some(o=>o.value===prev))host.value=prev;
+      await refresh();
+    });
+  });
+  host.onchange=()=>run(refresh);
+  $('snap-refresh').onclick=()=>run(refresh);
+  $('snap-save').onclick=()=>run(async()=>{
+    const saved=await request('save',{label:$('snap-label').value.trim(),backup:$('snap-backup').checked});
+    $('snap-label').value='';
+    $('snap-backup').checked=false;
+    await refresh();
+    return '已保存 '+saved.panes+' 个窗格，识别到 '+saved.bound+' 个对话。请预览核对。';
+  });
+  interval.onchange=()=>{
+    recover.disabled=interval.value==='0';
+    if(recover.disabled)recover.checked=false;
+  };
+  $('snap-apply').onclick=()=>run(async()=>{
+    const minutes=Number(interval.value);
+    if(!await confirmAction('更新定时任务',minutes?'每 '+minutes+' 分钟保存一次，'+(recover.checked?'在重启后启动可恢复的会话。':'重启后由你手动恢复。'):'移除用户定时任务，保留已有快照。'))return;
+    await request('configure',{interval:minutes,recover:recover.checked,confirm:true});
+    await refresh();
+    return '定时任务已更新';
+  });
+  list.onclick=event=>runListAction(event.target.closest('button'));
+  function runListAction(btn){
+    if(!btn)return;
+    const title=btn.parentElement.querySelector('strong').textContent;
+    const id=btn.dataset.plan||btn.dataset.delete;
+    run(async()=>{
+      if(btn.dataset.delete){
+        if(!await confirmAction('删除快照',title+' · 将一并删除该快照的记录副本。删除最新定时快照会暂停开机恢复，直到下次保存。'))return;
+        await request('delete',{id,confirm:true});
+        await refresh();
+        return '已删除快照';
+      }
+      const {groups}=await request('plan',{id});
+      plan.innerHTML='<strong>'+esc(title)+'</strong><p class="hint">按会话恢复，已有会话不会覆盖。SSH 只打开本地 Shell。请核对对话 ID 和路径。</p>'+
+        groups.map((g,i)=>`<label><input type="checkbox" value="${i}" ${g.problem?'disabled data-blocked':''}>
+          <span>${esc(g.name)} · ${esc([g.problem,g.review?'需手动核对':''].filter(Boolean).join(' · ')||'可恢复')}
+          <small>${g.panes.map(p=>esc([p.pane,p.label,p.agent,p.sid,p.cwd].filter(Boolean).join(' · '))).join('\n')}</small></span></label>`).join('')+
+        '<div class="snap-row"><button id="snap-restore" class="snap-primary">恢复所选</button><button id="snap-close">收起</button></div>';
+      plan.hidden=false;
+      plan.scrollIntoView({block:'nearest'});
+      $('snap-close').onclick=()=>plan.hidden=true;
+      $('snap-restore').onclick=()=>run(async()=>{
+        const sessions=Array.from(plan.querySelectorAll('input:checked'),el=>groups[Number(el.value)].name);
+        if(!sessions.length)return '请先勾选可恢复的会话';
+        if(!await confirmAction('恢复所选会话','将启动 '+sessions.join('、')+'。不会重放之前的命令。'))return;
+        const response=await request('restore',{id,sessions,confirm:true});
+        plan.hidden=true;
+        return results(response.results);
+      });
+      return '请选择要恢复的会话';
+    });
+  }
+})();
 const sleepLabels={
   unmanaged:'未托管',unsupported:'暂不支持',disabled:'已关闭',warming:'尚未观察满空闲期',
   pending:'等待轮询',idle_window:'空闲时间不足',checkpoint:'已保存，等待确认',activity_unknown:'活动时间未知',

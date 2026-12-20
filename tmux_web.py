@@ -1563,6 +1563,30 @@ class BatchPane(BaseModel):
     pid: str = Field(default="", pattern=r"^[0-9]*$", max_length=24)
 
 
+class SnapshotRequest(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    action: Literal["list", "inspect", "save", "plan", "delete", "restore", "configure"]
+    id: str = Field(default="", pattern=r"^(?:[0-9]{13}-[a-f0-9]{10})?$")
+    label: str = Field(default="", max_length=64)
+    backup: bool = False
+    sessions: list[str] = Field(default_factory=list, max_length=1024)
+    confirm: bool = False
+    interval: Literal[0, 5, 15, 30, 60] | None = None
+    recover: bool = False
+
+    @model_validator(mode="after")
+    def check_operation(self):
+        if self.action in ("plan", "restore", "delete") and not self.id:
+            raise ValueError("请选择快照")
+        if self.action in ("delete", "restore", "configure") and not self.confirm:
+            raise ValueError("请先确认操作")
+        if self.action == "restore" and (not self.sessions or any(len(n)>128 for n in self.sessions)):
+            raise ValueError("请选择会话")
+        if self.action == "configure" and (self.interval is None or (self.recover and not self.interval)):
+            raise ValueError("请选择保存间隔")
+        return self
+
+
 class HarnessBatch(BaseModel):
     panes: list[BatchPane] = Field(min_length=1, max_length=1024)
 
@@ -7613,6 +7637,33 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="remote host not found") from exc
         return runner_for(record), host
+
+    async def snapshot_operation(host, payload):
+        from tmuxweb import snapshot_transport
+        transport, _ = host_transport(host)
+        try:
+            if isinstance(transport, federation.FedTransport):
+                return await asyncio.to_thread(transport.client.snapshots, payload.model_dump())
+            runner = None if transport is tmux else transport
+            return await asyncio.to_thread(snapshot_transport.run, runner, payload.model_dump())
+        except federation.FederationAccessError as exc:
+            raise HTTPException(403, "子节点未授予全主机管理权限") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)[:160]) from exc
+        except (RuntimeError, OSError, subprocess.SubprocessError, federation.FederationError) as exc:
+            raise HTTPException(503, "快照操作未确认，请检查主机连接、Python 和 tmux，刷新后核对状态") from exc
+
+    @app.post("/api/hosts/{host}/snapshots")
+    async def host_snapshots(request: Request, host: str, payload: SnapshotRequest):
+        require_auth(request)
+        if request.scope.get("tmuxweb.share"):
+            raise HTTPException(403, "需要主机管理权限")
+        return await snapshot_operation(host, payload)
+
+    @app.post("/api/fed/snapshots")
+    async def fed_snapshots(request: Request, payload: SnapshotRequest):
+        full_fed_grant(request, "admin")
+        return await snapshot_operation("localhost", payload)
 
     @app.post("/api/sessions/rename")
     async def rename_session(request: Request, payload: SessionRenameRequest):

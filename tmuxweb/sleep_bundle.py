@@ -8,18 +8,21 @@ import re
 import zipfile
 
 
-@lru_cache(maxsize=1)
-def archive():
+@lru_cache(maxsize=2)
+def archive(snapshots=False):
     root = Path(__file__).resolve().parent.parent
     sources = ["terminal_selection.py", "transcript_reader.py", "agent_prompts.py", "tmuxweb/__init__.py",
                "tmuxweb/sleep_owner.py", "tmuxweb/sleep_probe.py", "tmuxweb/hibernation.py",
                "tmuxweb/pane_restart.py", "tmuxweb/harness_maintenance.py", "tmuxweb/agent_status.py"]
     sources += [str(p.relative_to(root)) for p in sorted((root / "providers").glob("*.py"))]
+    if snapshots:
+        sources += ["tmuxweb/snapshots.py", "tmuxweb/snapshot_identity.py", "tmuxweb/sleep_bundle.py"]
     data = BytesIO()
     with zipfile.ZipFile(data, "w") as package:
         for name in sources:
             package.writestr(zipfile.ZipInfo(name), (root / name).read_bytes(), zipfile.ZIP_DEFLATED)
         package.writestr(zipfile.ZipInfo("__main__.py"),
+                         "from tmuxweb.snapshots import main\nmain()\n" if snapshots else
                          "from tmuxweb.sleep_probe import main\nmain()\n")
     body = data.getvalue()
     return hashlib.sha256(body).hexdigest(), body

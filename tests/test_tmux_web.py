@@ -459,6 +459,22 @@ class TmuxWebTests(unittest.TestCase):
         response = self.client.post("/login", data={"password": "unit-test-admin-password"}, follow_redirects=False)
         self.assertEqual(response.status_code, 303)
 
+    def test_host_snapshots_require_auth_and_explicit_confirmation(self):
+        url = "/api/hosts/localhost/snapshots"
+        payload = {"action":"list"}
+        self.assertEqual(self.client.post(url,json=payload).status_code,401)
+        self.login()
+        with patch("tmuxweb.snapshot_transport.run",return_value={"items":[]}) as worker:
+            for invalid in ({"action":"restore"},{"action":"configure","interval":5},
+                            {"action":"tick"},{"action":"plan","id":"../etc"},
+                            {"action":"delete","id":"1234567890123-abcdef1234","confirm":"true"},
+                            {"action":"save","command":"anything"}):
+                self.assertEqual(self.client.post(url,json=invalid).status_code,422)
+            self.assertIn(self.client.post("/api/fed/snapshots",json=payload).status_code,(401,403))
+            worker.assert_not_called()
+            self.assertEqual(self.client.post(url,json=payload).json(),{"items":[]})
+            self.assertIsNone(worker.call_args.args[0])
+
     def test_sleep_inventory_does_not_visit_or_wake(self):
         endpoint = "/api/hibernation"
         self.assertEqual(self.client.get(endpoint).status_code, 401)
