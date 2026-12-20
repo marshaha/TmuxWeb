@@ -563,7 +563,7 @@ struct PaneListView: View {
                     ForEach(GroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 196)
+                .frame(width: 180)
                 if !tabs.isEmpty {
                     tabStrip
                 } else {
@@ -1312,6 +1312,7 @@ struct PaneListView: View {
                                 Text(pane.map { paneTitle($0) } ?? paneId)
                                     .font(.caption.weight(isActive ? .semibold : .regular))
                                     .lineLimit(1)
+                                    .frame(maxWidth: 104, alignment: .leading)
                                 if isUnread(paneId) {
                                     Circle().fill(.blue).frame(width: 6, height: 6)
                                 }
@@ -3387,7 +3388,7 @@ struct PaneRow: View {
                 Spacer(minLength: 4)
                 if isFavorite {
                     Image(systemName: "star.fill")
-                        .font(.caption2).foregroundStyle(.yellow)
+                        .font(.caption2).foregroundStyle(Color.accentColor)
                 }
                 Circle().fill(statusColor).frame(width: 7, height: 7)
                     .accessibilityLabel(statusLabel)

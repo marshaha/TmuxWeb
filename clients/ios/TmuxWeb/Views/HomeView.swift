@@ -75,7 +75,7 @@ struct HomeView: View {
             out = out.replacingOccurrences(of: marker, with: "")
         }
         out = out.replacingOccurrences(
-            of: "(?m)^#{1,6}\\s+", with: "",
+            of: "(?m)^#{1,6}\\s+|\\s#{2,6}\\s", with: " ",
             options: .regularExpression)
         out = out.replacingOccurrences(
             of: "\\[([^\\]]+)\\]\\([^)]*\\)", with: "$1",
