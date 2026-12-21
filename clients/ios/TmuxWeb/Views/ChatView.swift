@@ -1062,7 +1062,10 @@ struct ChatView: View {
     private func loadEarlier(proxy: ScrollViewProxy) async {
         guard hasMore, !loadingEarlier else { return }
         loadingEarlier = true
-        let anchor = messages.first?.id
+        // Anchor by content, not id: server message ids are
+        // window-relative and shift when the limit doubles.
+        let anchorMessage = messages.first
+        let anchor = anchorMessage?.id
         restoringAnchor = anchor
         atBottom = false
         limit = min(500, limit * 2)
@@ -1073,7 +1076,14 @@ struct ChatView: View {
             messages = full
             hasMore = resp.hasMore ?? hasMore
             signature = resp.signature ?? signature
-            if let anchor {
+            let target = anchorMessage.flatMap { old in
+                full.first {
+                    $0.text == old.text
+                        && $0.timestamp == old.timestamp
+                        && $0.role == old.role
+                }?.id
+            } ?? anchor
+            if let target {
                 for delay in [0, 80, 250] {
                     if delay > 0 {
                         try? await Task.sleep(
@@ -1082,7 +1092,7 @@ struct ChatView: View {
                     var t = Transaction()
                     t.disablesAnimations = true
                     withTransaction(t) {
-                        proxy.scrollTo(anchor, anchor: .top)
+                        proxy.scrollTo(target, anchor: .top)
                     }
                 }
             }
