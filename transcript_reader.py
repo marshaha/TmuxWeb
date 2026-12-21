@@ -598,6 +598,26 @@ def step_args(value):
     return value if isinstance(value, dict) else {}
 
 
+def exec_input_args(value):
+    """Codex `exec` is a custom tool whose input is JS wrapping
+    tools.exec_command({cmd: "..."}); pull the first command string out so
+    step_preview can filter it like any other command tool."""
+    import re
+    if not isinstance(value, str) or len(value) > 262144:
+        return None
+    match = re.search(
+        r"""(?:cmd|command)\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)""",
+        value)
+    if not match:
+        return None
+    raw = match[1]
+    try:
+        command = json.loads(raw) if raw[0] == '"' else raw[1:-1].encode().decode("unicode_escape")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return {"command": command} if isinstance(command, str) and command else None
+
+
 def step_preview(name, args):
     """Shared with the isolated Hermes reader. Never serialize the argument object."""
     import re
@@ -946,6 +966,8 @@ def parse_codex(lines, limit, session_id="", mtime=0):
             if payload.get("name") == "apply_patch" and isinstance(payload.get("input"), str):
                 path = re.search(r"(?m)^\*\*\* (?:Update|Add|Delete) File: (.+)$", payload["input"][:1024])
                 args = {"path": path[1]} if path else None
+            elif payload.get("name") == "exec" and isinstance(payload.get("input"), str):
+                args = exec_input_args(payload["input"])
             steps.call(payload.get("call_id"), payload.get("name"), event.get("timestamp"), args)
         elif kind in ("web_search_call", "local_shell_call", "image_generation_call"):
             key = payload.get("call_id") or payload.get("id")

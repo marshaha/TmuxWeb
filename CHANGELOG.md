@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.103.2
+
+- Codex `exec` 是 custom tool，命令藏在 JS input 的 `tools.exec_command({cmd: ...})` 里，此前活动预览仍只显示「运行命令 · exec」；现在服务端提取首条命令并走同一过滤，#32 类 pane 显示真实命令预览，App 版本 0.103.2。
+
 ## 0.103.1
 
 - 活动预览补上 `exec` / `run_command` / `execute_command` 工具名：这类 pane（如 #32）此前每步只显示「调用工具 · exec」，现在 Web 与 iOS 都显示过滤后的命令预览和程序标签。

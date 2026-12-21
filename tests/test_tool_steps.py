@@ -98,6 +98,23 @@ class ToolStepTests(unittest.TestCase):
         self.assertEqual(tr.step_preview("exec", {"command":"git diff --stat"}), "git diff --stat")
         self.assertEqual(tr.step_metadata("exec", {"command":"git diff --stat"}),
                          ("exec", {"preview":"git diff --stat", "program":"git"}))
+        # Codex exec is a custom tool: input is JS wrapping exec_command.
+        self.assertEqual(tr.exec_input_args(
+            'const r = await tools.exec_command({cmd: "git diff --stat", workdir: "/x"}); text(r.output);'),
+            {"command": "git diff --stat"})
+        self.assertEqual(tr.exec_input_args("await tools.exec_command({cmd:'ls -la'})"),
+                         {"command": "ls -la"})
+        self.assertIsNone(tr.exec_input_args("text('no command here')"))
+        def event(stamp, kind, **kw):
+            return dict(timestamp=stamp, type="response_item", payload=dict(type=kind, **kw))
+        data = parse("codex", [
+            event(1, "message", role="user", content="go", id="u"),
+            event(2, "custom_tool_call", call_id="e", name="exec",
+                  input='const r = await tools.exec_command({cmd: "git status --short"}); text(r.output);'),
+            event(3, "custom_tool_call_output", call_id="e", output="ok")])
+        step = data["tool_steps"]["items"][0]
+        self.assertEqual((step["name"], step["preview"], step["program"]),
+                         ("exec", "git status --short", "git"))
         self.assertEqual(tr.step_preview("Agent", {"description":"查看日志", "prompt":"PRIVATE"}), "查看日志")
         self.assertEqual(tr.step_preview("delegate_task", {"tasks":[{"goal":"核对数据"*30}]}), "核对数据"*13+"核对数…")
         for tool,args in (("Shell",{"command":"git status --token=abc"}),
