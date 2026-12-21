@@ -1719,21 +1719,21 @@ struct PaneListView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("新建会话")
             }
-            .padding(.leading, 2)
-            .padding(.trailing, 4)
+            .padding(.leading, 16)
+            .padding(.trailing, 16)
             .padding(.vertical, 1)
         }
         .onAppear {
             // Keep the active tab in view (drawer opens on the
             // current pane's tab, which may sit off-screen).
             if let activeTabId, tabs.contains(activeTabId) {
-                proxy.scrollTo(activeTabId)
+                proxy.scrollTo(activeTabId, anchor: .leading)
             }
         }
         .onChange(of: activeTabId) { _, newValue in
             if let newValue, tabs.contains(newValue) {
                 withAnimation(.easeInOut(duration: 0.2)) {
-                    proxy.scrollTo(newValue)
+                    proxy.scrollTo(newValue, anchor: .leading)
                 }
             }
         }
