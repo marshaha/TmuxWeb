@@ -718,6 +718,21 @@ if [ -n "$sqlite_bin" ] && [ -f "$HOME/.hermes/state.db" ] \
   header "$sid" hermes-rows "$HOME/.hermes/state.db"
   # 必须走 emit：header 已经声明白 "$encoding"，这里直接 cat 会让客户端拿到
   # "声明 gzip、实际明文" 的负载（报 Not a gzipped file）
+  # Filter the short activity hints on the source host, before transport.
+  # Without Python the sqlite CLI below still returns categorical metadata.
+  if command -v python3 >/dev/null 2>&1; then
+    if rows=$(python3 - "$HOME/.hermes/state.db" "$sid" "$limit" <<'PREVIEW'
+__HERMES_PYTHON__
+import json, sqlite3, sys
+db = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True, timeout=5)
+db.row_factory = sqlite3.Row
+print(json.dumps([dict(r) for r in hermes_rows(db, sys.argv[2], int(sys.argv[3]))], ensure_ascii=False))
+PREVIEW
+    ); then
+      printf '%s' "$rows" | emit
+      exit 0
+    fi
+  fi
   final_expr=0
   if "$sqlite_bin" -readonly "$HOME/.hermes/state.db" 'select finish_reason,tool_calls from messages limit 0' >/dev/null 2>&1; then
     final_expr="(finish_reason in ('stop','end_turn') and coalesce(tool_calls,'') in ('','null','[]'))"
@@ -820,8 +835,12 @@ fi
 error "no Hermes transcript source on this host (no session jsonl, no sqlite3, no python3)" 24
 """.replace("#{pane_title}", HARNESS_TITLE_FORMAT).replace(
     "__HERMES_STEPS__", transcript_reader.HERMES_STEPS_SQL.replace("__FINAL__", "$final_expr")
-    .replace("?1", "'$sid'").replace("?2", "$limit")).replace(
+    .replace("__PREVIEW__", "NULL").replace("?1", "'$sid'").replace("?2", "$limit")).replace(
     "__HERMES_PYTHON__", "HERMES_STEPS_SQL = " + repr(transcript_reader.HERMES_STEPS_SQL) +
+    "\nPROGRAMS = " + repr(transcript_reader.PROGRAMS) +
+    "\nAGENT_TOOLS = " + repr(transcript_reader.AGENT_TOOLS) +
+    "\n" + inspect.getsource(transcript_reader.step_args) +
+    "\n" + inspect.getsource(transcript_reader.step_preview) +
     "\n" + inspect.getsource(transcript_reader.hermes_rows)).replace(
     "__KIMI_PRESENCE__", shlex.quote(Path(kimi_presence.__file__).read_text(encoding="utf-8")))
 

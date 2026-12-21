@@ -3701,11 +3701,12 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function stepLabel(step){
     const short=step.name.replace(/^(functions|collaboration)\./,''),key=short.toLowerCase();
     if(short.startsWith('mcp__'))return 'MCP · '+short.slice(5).replaceAll('__',' / ');
-    if(step.program)return (programLabels.get(step.program)||'运行命令')+' · '+step.program;
+    const hint=!window.TmuxShare&&typeof step.preview==='string'?step.preview:'';
+    if(step.program)return (programLabels.get(step.program)||'运行命令')+' · '+(hint||step.program);
     if(key==='process_manage' && processLabels.has(step.action))return processLabels.get(step.action)+' · '+step.action;
     if(key==='tool_call')return step.batch>1?'批量调用 '+step.batch+' 个工具':'调用工具';
     const action=toolActions.get(key);
-    return (action||'调用工具')+(step.agents>1?' × '+step.agents:'')+' · '+short;
+    return (action||'调用工具')+(step.agents>1?' × '+step.agents:'')+' · '+(hint||short);
   }
   const stepTime=step=>messageDate(step.returned_at)||messageDate(step.timestamp);
   const stepStatus=step=>step.status==='failed'?'失败':step.status==='returned'?'已返回':'已调用';

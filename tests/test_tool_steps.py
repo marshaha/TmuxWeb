@@ -92,6 +92,25 @@ class ToolStepTests(unittest.TestCase):
         a, b = data["tool_steps"]["items"]
         self.assertEqual((a["program"], a["returned_at"], b["agents"], b["returned_at"]), ("python3",5,2,4))
 
+    def test_short_previews_are_bounded_and_sensitive_values_are_skipped(self):
+        self.assertEqual(tr.step_preview("ReadFile", {"path":r"C:\Users\alice\src\report.py"}), "report.py")
+        self.assertEqual(tr.step_preview("exec_command", {"cmd":"python3 /home/alice/run.py --check"}), "python3 run.py --check")
+        self.assertEqual(tr.step_preview("Agent", {"description":"查看日志", "prompt":"PRIVATE"}), "查看日志")
+        self.assertEqual(tr.step_preview("delegate_task", {"tasks":[{"goal":"核对数据"*30}]}), "核对数据"*13+"核对数…")
+        for tool,args in (("Shell",{"command":"git status --token=abc"}),
+                          ("Bash",{"command":"python3 -c 'print(123)'"}),
+                          ("terminal",{"command":"curl -u user:pass"}),
+                          ("read_file",{"path":"/home/alice/.env.local"}),
+                          ("spawn_agent",{"message":"检查"*70+" 密码: unsafe"}),
+                          ("spawn_agent",{"message":"http://test.invalid"}),
+                          ("unknown",{"path":"hello.py"})):
+            self.assertIsNone(tr.step_preview(tool,args))
+        data = parse("codex",[dict(type="response_item",payload=dict(type="message",role="user",id="u",content="go")),
+                  dict(type="response_item",payload=dict(type="custom_tool_call",call_id="p",name="apply_patch",
+                       input="*** Begin Patch\n*** Update File: src/run.py\n+PRIVATE"))])
+        self.assertEqual(data["tool_steps"]["items"][0]["preview"], "run.py")
+        self.assertNotIn("PRIVATE", str(data))
+
     def test_hermes_grouped_tools_and_privacy(self):
         calls = [dict(name="process_manage", arguments={"action":"wait", "session_id":"PRIVATE"})]
         def wrapped(key, nested):
@@ -119,7 +138,7 @@ class ToolStepTests(unittest.TestCase):
                 """)
                 wrapper = dict(id="c",function=dict(name="tool_call", arguments=json.dumps(dict(
                     calls=[dict(name="process_manage",arguments=dict(action="poll",session_id="PRIVATE"))]))))
-                terminal = dict(id="a",function=dict(name="terminal",arguments='{"command":"python3 PRIVATE"}'))
+                terminal = dict(id="a",function=dict(name="terminal",arguments='{"command":"python3 check.py --fast","env":"PRIVATE"}'))
                 con.executemany("insert into messages(role,content,tool_calls,tool_call_id,tool_name) values (?,?,?,?,?)",[
                     ("user","hello",None,None,None),
                     ("assistant","",json.dumps([terminal,call("b","read_file"),wrapper]),None,None),
@@ -136,6 +155,7 @@ class ToolStepTests(unittest.TestCase):
             data = tr.read_hermes(home,"/example",2,hint="s1")
             self.assertEqual([r["text"] for r in data["messages"]],["hello","answer"])
             self.check(data, expected)
+            self.assertEqual(data["tool_steps"]["items"][0]["preview"], "python3 check.py --fast")
             last = data["tool_steps"]["items"][-1]
             self.assertEqual((last["action"],last["timestamp"],last["returned_at"]),("poll",2,4))
             # Exercise shell expansion and the generated SQL used on macOS,
@@ -155,10 +175,17 @@ with sqlite3.connect('file:'+sys.argv[-2]+'?mode=ro',uri=True) as db:
             self.assertIn(b"poll", result.stdout)
             self.assertIn(b"python3", result.stdout)
             self.check(tr.parse_hermes_rows(json.loads(result.stdout),2,"s1"),expected)
+            # The sqlite CLI host uses the same filter when Python is available.
+            preview = script[script.index("  # Filter the short activity hints"):script.index("  final_expr=0")]
+            shell = 'sid=s1; limit=2; emit() { cat; }\n' + preview + '\nexit 1'
+            result = subprocess.run(["sh","-c",shell],capture_output=True,check=True,env=dict(os.environ,HOME=tmp))
+            self.assertIn(b"python3 check.py --fast", result.stdout)
+            self.assertNotIn(b"PRIVATE",result.stdout)
             # Exercise the literal remote Python fallback over a private database.
             source = remote_hosts.REMOTE_TRANSCRIPT_SCRIPT.split("<<'PYTHON'\n")[-1].split("\nPYTHON\n")[0]
             result = subprocess.run([sys.executable,"-",str(db),"/example","s1","2","0"],input=source.encode(),
                                     capture_output=True,check=True,env=dict(os.environ,HOME=tmp))
+            self.assertIn(b"python3 check.py --fast", result.stdout)
             header, payload = remote_hosts.parse_transcript_response(result.stdout)
             self.assertNotIn("PRIVATE",payload)
             self.check(tr.parse_remote_payload("hermes",header["TMUXWEB_FORMAT"],payload,2,"s1"),expected)

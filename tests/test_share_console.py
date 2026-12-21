@@ -37,6 +37,19 @@ class ShareConsoleTests(BotShareTests):
         self.assertEqual(made.status_code, 201, made.text)
         return "/share/" + slug
 
+    def test_tool_preview_only_in_owner_chat(self):
+        page = self.share("step-privacy")
+        payload = self.backend.transcript("%4")
+        payload["tool_steps"] = {"items":[{"name":"read_file", "preview":"internal-notes.md"}]}
+        self.backend.transcript = lambda *a, **kw: payload
+        path = "/api/panes/%254/transcript"
+        for url in (page + "/api/transcript", page + "/c" + path):
+            response = self.guest.get(url)
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn("internal-notes", response.text)
+            self.assertEqual(response.json()["tool_steps"]["items"], [{"name":"read_file"}])
+        self.assertEqual(self.owner.get(path).json()["tool_steps"]["items"][0]["preview"], "internal-notes.md")
+
     def test_visitor_reaches_only_the_shared_pane(self):
         self.backend.panes.append(dict(self.backend.panes[0], id="%9", session="private", path="/secret"))
         page = self.share("open-chat")

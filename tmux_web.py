@@ -4349,6 +4349,14 @@ def create_app(
         require_fed(request, "admin")
         return await fed_key(request, pane_id, payload)
 
+    def without_step_previews(data):
+        # The same read may be serving a signed-in owner and a share concurrently.
+        steps = data.get("tool_steps")
+        if not steps:
+            return data
+        items = [{k: v for k, v in row.items() if k != "preview"} for row in steps["items"]]
+        return data | {"tool_steps": steps | {"items": items}}
+
     @app.get("/api/fed/panes/{pane_id}/transcript")
     async def fed_transcript(request: Request, pane_id: str, limit: int = 200, prefer_agent: bool = False):
         grants = require_fed(request, "view")
@@ -4365,7 +4373,7 @@ def create_app(
                                               max(1, min(limit, 1000)), False, pane)
         except (TmuxError, RuntimeError, OSError, ValueError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-        return payload
+        return without_step_previews(payload)
 
     # ---- 子节点的读写：发按键（input 作用域）和文件（files 作用域）-----------
     FED_FILE_LIMIT = 512 * 1024 * 1024
@@ -5452,6 +5460,7 @@ def create_app(
             raise HTTPException(503, "子节点读取聊天失败") from exc
         if str(data.get("session_id") or "") != row["session_id"]:
             raise HTTPException(409, "共享会话已改变")
+        data = without_step_previews(data)
         items = data.get("messages") or []
         revision = ""
         if data.get("mtime") is not None and items:
@@ -8405,6 +8414,8 @@ def create_app(
                                                   resend=resend_state)
         try:
             data = await read_pane_transcript(pane_id, pane, limit, bool(refresh), target=(transport, actual))
+            if request.scope.get("tmuxweb.share"):
+                data = without_step_previews(data)
             if cached_session and cached_session != data.get("session_id"):
                 sig = since = ""
             messages = data.get("messages") or []

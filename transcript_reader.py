@@ -583,8 +583,7 @@ def tool_failed(result):
             or any(type(result.get(k)) is int and result[k] != 0 for k in ("exit_code", "exitCode")))
 
 
-# Keep the wire format categorical. Never forward argv, free text, paths or
-# agent prompts, even from the remote SQLite query.
+# Forward only structured activity and a short, filtered display hint.
 PROGRAMS = "python python3 node ruby perl bash sh zsh ls cat head tail sed awk grep rg find ps top git make cmake ninja npm pnpm cargo go pytest curl wget ssh scp sleep docker pip uv".split()
 PROCESS_ACTIONS = "list poll log logs wait status kill stop send write submit read".split()
 AGENT_TOOLS = ("task", "agent", "spawn_agent", "delegate_task", "subagent", "launch_agent", "createagent", "runagent")
@@ -599,11 +598,67 @@ def step_args(value):
     return value if isinstance(value, dict) else {}
 
 
+def step_preview(name, args):
+    """Shared with the isolated Hermes reader. Never serialize the argument object."""
+    import re
+    if not isinstance(name, str) or not isinstance(args, dict):
+        return None
+    kind = name.lower().split(".")[-1]
+    if kind in ("terminal", "exec_command", "shell_command", "bash", "shell"):
+        source = "command"
+        value = args.get("command") or args.get("cmd")
+    elif kind in ("read", "read_file", "readfile", "readmediafile", "view_image", "write", "writefile",
+                  "write_file", "edit", "editfile", "edit_file", "multiedit", "patch", "strreplacefile",
+                  "str_replace_file", "list_directory", "globdirectory", "apply_patch"):
+        source = "file"
+        value = args.get("path") or args.get("file_path") or args.get("filePath")
+    elif kind in AGENT_TOOLS:
+        source = "task"
+        tasks = args.get("tasks")
+        if isinstance(tasks, list) and tasks and isinstance(tasks[0], dict):
+            args = tasks[0]
+        value = args.get("description") or args.get("goal") or args.get("prompt") or args.get("message")
+    else:
+        return None
+    if not isinstance(value, str) or not value or len(value) > 16384:
+        return None
+    # Reject sensitive indicators before clipping, including after the visible prefix.
+    if re.search(r"(?i)pass(?:word|wd|phrase)|secret|token|credential|bearer|authorization|cookie|"
+                 r"api[_ -]?key|private|ssh[_-]?key|(?:^|[^a-z])key(?:$|[^a-z])|auth[_-]?code|\.env\b|\.ssh\b|id_(?:rsa|ed25519)|\.pem\b|"
+                 r"密码|密碼|密钥|密鑰|令牌|口令|凭证|憑證|://|@|[A-Za-z0-9_-]{24,}|[A-Za-z0-9+]{20,}", value):
+        return None
+    first = value.strip().splitlines()
+    if not first:
+        return None
+    text = first[0].strip()
+    clipped = len(first) > 1
+    if source == "file":
+        text = text.replace("\\", "/").rstrip("/").split("/")[-1]
+    elif source == "command":
+        words = text.split()
+        if not words or words[0] not in PROGRAMS or words[0] in ("curl", "wget", "ssh", "scp"):
+            return None
+        safe = [words[0]]
+        for word in words[1:]:
+            if (len(safe) >= 6 or word in ("-c", "-e", "-p", "-u", "-H", "--eval", "--header")
+                    or not re.fullmatch(r"[a-zA-Z0-9_./-]{1,128}", word)):
+                clipped = True
+                break
+            if "/" in word:
+                word = word.rstrip("/").split("/")[-1] or "/"
+            safe.append(word)
+        if len(safe) == 1:
+            return None
+        text = " ".join(safe)
+    elif re.search(r"[=<>$\x60]|(?:^|\s)(?:/|[A-Za-z]:\\)", text):
+        return None
+    if not text or re.search(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069\ud800-\udfff]", text):
+        return None
+    return text[:55] + "…" if len(text) > 56 or clipped else text
+
+
 def step_metadata(name, raw):
     short = name.lower().split(".")[-1]
-    if short not in AGENT_TOOLS + ("terminal", "exec_command", "shell_command", "bash", "shell",
-                                  "process_manage", "tool_call", "wait_agent"):
-        return name, {}
     args = step_args(raw)
     calls = args.get("calls")
     if short == "tool_call" and isinstance(calls, list) and calls:
@@ -614,10 +669,12 @@ def step_metadata(name, raw):
             name = nested["name"]
             short = name.lower().split(".")[-1]
             args = step_args(nested.get("arguments"))
+    hint = step_preview(name, args)
+    details = {"preview": hint} if hint else {}
     if short in AGENT_TOOLS or short == "wait_agent":
         tasks = args.get("tasks" if short != "wait_agent" else "ids")
         if isinstance(tasks, list) and tasks:
-            return name, {"agents": len(tasks)}
+            details["agents"] = len(tasks)
     if short == "process_manage" and args.get("action") in PROCESS_ACTIONS:
         return name, {"action": args["action"]}
     if short in ("terminal", "exec_command", "shell_command", "bash", "shell"):
@@ -625,8 +682,8 @@ def step_metadata(name, raw):
         if isinstance(command, str):
             first = command[:64].split(None, 1)
             if first and first[0] in PROGRAMS:
-                return name, {"program": first[0]}
-    return name, {}
+                details["program"] = first[0]
+    return name, details
 
 
 def step_time(stamp):
@@ -665,10 +722,13 @@ class ToolSteps(object):
                 self.closed = True
                 return
             self.calls.pop(self.rows.popleft(), None)
-        # No input, output, command, free-form description or model reasoning.
+        # Tool output and model reasoning never become activity hints.
         safe = name if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,119}", name) else "tool"
         row = dict(name=safe, status="called", **details)
         if metadata:
+            preview = metadata.get("preview")
+            if isinstance(preview, str) and 0 < len(preview) <= 56:
+                row["preview"] = preview
             for field, allowed in (("program", PROGRAMS), ("action", PROCESS_ACTIONS)):
                 if metadata.get(field) in allowed:
                     row[field] = metadata[field]
@@ -880,7 +940,11 @@ def parse_codex(lines, limit, session_id="", mtime=0):
             continue
         kind = payload.get("type")
         if kind in ("function_call", "custom_tool_call"):
-            steps.call(payload.get("call_id"), payload.get("name"), event.get("timestamp"), payload.get("arguments"))
+            args = payload.get("arguments")
+            if payload.get("name") == "apply_patch" and isinstance(payload.get("input"), str):
+                path = re.search(r"(?m)^\*\*\* (?:Update|Add|Delete) File: (.+)$", payload["input"][:1024])
+                args = {"path": path[1]} if path else None
+            steps.call(payload.get("call_id"), payload.get("name"), event.get("timestamp"), args)
         elif kind in ("web_search_call", "local_shell_call", "image_generation_call"):
             key = payload.get("call_id") or payload.get("id")
             steps.call(key, kind[:-5], event.get("timestamp"))
@@ -1175,8 +1239,8 @@ def _hermes_session(connection, cwd, hint):
 
 
 # Read a bounded slice for tool metadata independently of the visible message
-# limit. The same SQL runs locally and over SSH. Never export tool bodies or
-# argument JSON, even between the database and the remote transcript reader.
+# limit. Python runs the same preview filter in SQLite locally and over SSH.
+# The standalone sqlite CLI substitutes NULL and never exports argument JSON.
 HERMES_STEPS_SQL = """
 WITH chat AS (
     SELECT id, role, content, timestamp, __FINAL__ AS turn_final
@@ -1207,7 +1271,7 @@ WITH chat AS (
     SELECT id, timestamp, idx, call_id, name, CASE WHEN json_valid(raw) THEN raw END AS args
     FROM unwrapped
 ), details AS (
-    SELECT id, timestamp, idx, call_id, name,
+    SELECT id, timestamp, idx, call_id, name, __PREVIEW__ AS preview,
            CASE WHEN name='terminal' THEN ltrim(substr(json_extract(args,'$.command'),1,64)) END AS cmd,
            CASE WHEN name='process_manage' THEN json_extract(args,'$.action') END AS action,
            CASE WHEN name='tool_call' THEN json_array_length(args,'$.calls') END AS batch,
@@ -1217,18 +1281,18 @@ WITH chat AS (
     LIMIT -1 OFFSET 0
 )
 SELECT id, role, content, timestamp, turn_final, NULL AS call_id, NULL AS name, NULL AS failed,
-       -1 AS idx, NULL AS program, NULL AS action, NULL AS batch, NULL AS agents FROM chat
+       -1 AS idx, NULL AS program, NULL AS action, NULL AS batch, NULL AS agents, NULL AS preview FROM chat
 UNION ALL
 SELECT id, role, NULL, timestamp, 0, substr(tool_call_id,1,512), substr(tool_name,1,120),
        CASE WHEN json_valid(result) THEN
            json_extract(result,'$.is_error')=1 OR json_extract(result,'$.isError')=1
            OR json_extract(result,'$.exit_code')!=0 OR json_extract(result,'$.success')=0
-           OR length(json_extract(result,'$.error'))>0 END, 0, NULL, NULL, NULL, NULL
+           OR length(json_extract(result,'$.error'))>0 END, 0, NULL, NULL, NULL, NULL, NULL
 FROM recent WHERE role='tool'
 UNION ALL
 SELECT id, 'call', NULL, timestamp, 0, substr(call_id,1,512), substr(name,1,120), 0, idx,
        CASE WHEN substr(cmd,1,instr(cmd||' ',' ')-1) IN __PROGRAMS__ THEN substr(cmd,1,instr(cmd||' ',' ')-1) END,
-       CASE WHEN action IN __ACTIONS__ THEN action END, batch, agents
+       CASE WHEN action IN __ACTIONS__ THEN action END, batch, agents, preview
 FROM details
 ORDER BY id DESC, idx DESC
 """.replace("__PROGRAMS__", str(tuple(PROGRAMS))).replace("__ACTIONS__", str(tuple(PROCESS_ACTIONS)))
@@ -1240,7 +1304,10 @@ def hermes_rows(connection, sid, limit):
              if {"finish_reason", "tool_calls"} <= columns else "0")
     if {"tool_calls", "tool_call_id", "tool_name"} <= columns:
         try:
-            return connection.execute(HERMES_STEPS_SQL.replace("__FINAL__", final), {"1": sid, "2": limit}).fetchall()
+            connection.create_function("tw_preview", 2, lambda name, raw: step_preview(name, step_args(raw)))
+            query = HERMES_STEPS_SQL.replace("__FINAL__", final).replace(
+                "__PREVIEW__", "tw_preview(name,args)")
+            return connection.execute(query, {"1": sid, "2": limit}).fetchall()
         except sqlite3.OperationalError as exc:
             if "no such function: json" not in str(exc) and "no such table: json" not in str(exc):
                 raise

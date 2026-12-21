@@ -41,7 +41,8 @@ def main():
                                  dict(name="mcp__server__" + "very_long_name_"*7,status="called")]
                         data = dict(provider="codex",session_id="fake",signature="rev"+str(revision),waiting=revision in (1,2,5))
                         now=time.time()
-                        items[1].update(name="delegate_task", agents=2, timestamp=now-18)
+                        items[0].update(program="git", preview="git diff --stat")
+                        items[1].update(name="delegate_task", agents=2, timestamp=now-18,preview="检查编译日志 <img src=x>")
                         items[-1].update(timestamp=now-5)
                         if revision == 1:
                             data.update(messages=[dict(id="u",role="user",text="检查部署日志")])
@@ -82,6 +83,9 @@ def main():
                 rows = box.locator("li")
                 expect(rows.first).to_contain_text("运行命令")
                 expect(rows.first).to_contain_text("失败")
+                expect(rows.first).to_contain_text("git diff --stat")
+                expect(rows.nth(1)).to_contain_text("检查编译日志 <img src=x>")
+                expect(box.locator("img")).to_have_count(0)
                 expect(rows.nth(1)).to_contain_text("派出子 Agent × 2")
                 expect(rows.last).to_contain_text("已调用")
                 assert box.evaluate("""el=>[el,...el.querySelectorAll('li,li span')].every(
@@ -95,6 +99,7 @@ def main():
                 expect(rows.last).to_contain_text("已返回",timeout=14000)
                 expect(rows.last).to_be_visible()
                 expect(summary).to_contain_text("派出子 Agent × 2")
+                expect(summary).to_contain_text("检查编译日志")
                 expect(rows.nth(1)).to_contain_text("18s")
                 assert page.evaluate("""() => firstBubble===document.querySelector('#transcript-messages .chat-message')
                                       && firstControl===document.querySelector('.tool-steps summary')""")
