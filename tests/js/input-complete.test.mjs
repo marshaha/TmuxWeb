@@ -145,6 +145,7 @@ const wiringSrc = [
   grab('applyCompletion'),
   grab('inputCommands'),
   grab('paneLabel'),
+  grab('paneDisplayName'),
   grab('esc'),
   grab('closeInputComplete'),
   grab('paintCompleteSelection'),

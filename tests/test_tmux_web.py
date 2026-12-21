@@ -509,6 +509,49 @@ class TmuxWebTests(unittest.TestCase):
             self.assertNotIn("draft_unknown",result["reasons"])
             self.assertNotIn("waiting_unknown",result["reasons"])
 
+    def test_adoption_requires_local_admin_fresh_plan_and_confirmation(self):
+        url = "/api/hibernation/adopt"
+        body = {"pane":"%4"}
+        self.assertEqual(self.client.post(url, json=body).status_code, 401)
+        self.login()
+        for invalid in (dict(body, confirm=True), dict(body, revision="bogus"), dict(body, pane="host~%4"),
+                        dict(body, command="sh"), dict(body, confirm="false")):
+            self.assertEqual(self.client.post(url, json=invalid).status_code, 422)
+        self.assertEqual(self.client.post(url, json=body, headers={"sec-fetch-site":"cross-site"}).status_code, 403)
+        pane = self.tmux.panes[0]
+        pane.update(provider="kimi", pane_pid="456", activity=1)
+        plan = dict(sid="private-id", command="/private/argv", pid="456")
+        with (patch("tmux_web.sleep_adoption.probe", return_value=([],plan)) as probe,
+              patch("tmux_web.sleep_adoption.execute", return_value=dict(pane, sleep_owner="kimi")) as execute,
+              patch("tmux_web.hibernation.Attention.active", return_value=False)):
+            preview = self.client.post(url, json=body).json()
+            self.assertNotIn("private", str(preview))
+            confirm = dict(body, confirm=True, revision=preview["revision"])
+            probe.return_value = ([],dict(plan,pid="457"))
+            self.assertEqual(self.client.post(url,json=confirm).json()["reasons"], ["stale_preview"])
+            probe.return_value = (["draft"],None)
+            self.assertEqual(self.client.post(url,json=confirm).json()["reasons"], ["draft"])
+            execute.assert_not_called()
+            probe.return_value = ([],plan)
+            self.assertEqual(self.client.post(url,json=confirm).json(), {"adopted": True})
+            execute.assert_called_once()
+            self.assertEqual((self.tmux.sent, self.tmux.keys), ([], []))
+
+    def test_kimi_uninitialized_bot_never_reads_host_history(self):
+        self.login()
+        self.tmux.panes[0].update(pane_pid="456", provider="kimi", sleep_owner="kimi", activity=1, bot_chat="bot/chat")
+        self.tmux.output = "│ Session:    │\n╭────╮\n│ ›  │\n╰────╯"
+        with (patch.object(self.tmux, "_run", return_value="456 0"),
+              patch.object(self.tmux, "pane_pid", return_value="456"),
+              patch.object(self.tmux, "restart_info", return_value=dict(provider="kimi",argv=["kimi"])),
+              patch.object(self.tmux, "needs_input_many", return_value={}),
+              patch("tmux_web.bot_home.sleep_profile", return_value=Path("/private/bot/.kimi-code")),
+              patch("tmux_web.kimi_presence.locate", side_effect=tmux_web.kimi_presence.NotReady) as locate,
+              patch.object(self.tmux, "transcript", side_effect=AssertionError("read unrelated transcript"))):
+            verdict = self.client.get("/api/panes/%254/hibernation").json()
+            self.assertEqual(verdict["reasons"][0], "kimi_no_session")
+            self.assertEqual(locate.call_args.args[0], Path("/private/bot"))
+
     def test_hibernation_assessment_checks_auth_and_current_node(self):
         endpoint = "/api/panes/%251/hibernation"
         self.assertIn(self.client.get(endpoint, follow_redirects=False).status_code, (401, 403))

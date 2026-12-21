@@ -70,6 +70,7 @@ def main():
             page = browser.new_page(viewport={"width":width, "height":850})
             requests = []
             actions = []
+            adoption = []
             now = time.time()
             good = dict(at=now, last_success=now, stage="ok", status="online", route="ssh", auth="agent",
                         total_ms=126, tcp_ms=1, ssh_ms=15, list_ms=110, panes=3, count=1)
@@ -107,7 +108,13 @@ def main():
                                state="blocked", managed=True, checked=now, reasons=["kimi_no_session"])
                     return r.fulfill(json=dict(enabled=True, running=True, idle_seconds=86400, managed=1,
                         last_scan=now, asleep=0, panes=[row,dict(row,number=3,managed=False,state="unsupported",
-                        provider="hermes",reasons=[]),dict(row,number=8,managed=False,state="unmanaged",provider="hermes",reasons=[])], events=[dict(row,at=now,state="parking",rss_kib=102400)]))
+                        provider="hermes",reasons=[]),dict(row,id="%8",number=8,managed=False,state="unmanaged",provider="hermes",reasons=[])], events=[dict(row,at=now,state="parking",rss_kib=102400)]))
+                if path == "/api/hibernation/adopt":
+                    body = r.request.post_data_json
+                    adoption.append(body)
+                    if body.get("confirm"):
+                        return r.fulfill(json={"adopted": True})
+                    return r.fulfill(json={"revision":"fake-revision"})
                 if path.endswith("/hibernation"):
                     return r.fulfill(json=dict(managed=True,eligible=False,reasons=["draft","children_unknown"]))
                 if path == "/api/remote-hosts/identities":
@@ -199,7 +206,21 @@ def main():
             page.locator("#sleep-other-label").click()
             expect(page.locator("#sleep-events")).to_contain_text("100 MiB")
             expect(page.locator("#sleep-other")).to_contain_text("暂不支持")
-            expect(page.locator("#sleep-other")).to_contain_text("重启续聊")
+            page.click("#sleep-check-all")
+            choice = page.get_by_role("checkbox",name="接管 #8 · hermes")
+            expect(choice).to_be_visible()
+            expect(choice).not_to_be_checked()
+            expect(page.locator("#sleep-adopt")).to_be_disabled()
+            choice.check()
+            assert sleep.evaluate("""el=>[...el.querySelectorAll('button,label')].every(e=>
+                e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth+1)""")
+            page.click("#sleep-adopt")
+            page.click('#snap-confirm button[value=cancel]')
+            assert adoption == [{"pane":"%8"}]
+            page.click("#sleep-adopt")
+            page.click('#snap-confirm button[value=ok]')
+            expect(page.locator("#sleep-other")).to_contain_text("已托管，原会话已核实")
+            assert adoption == [{"pane":"%8"},{"pane":"%8","confirm":True,"revision":"fake-revision"}]
             page.locator("#sleep-refresh").click()
             assert sleep.evaluate("""el=>[el,...el.querySelectorAll('button,li,summary,strong')].every(e=>
                 e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth+1)""")

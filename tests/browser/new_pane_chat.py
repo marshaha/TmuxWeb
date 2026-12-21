@@ -44,6 +44,10 @@ def main():
                 if path == "/api/panes/%72/transcript":
                     if phase == "startup":
                         return r.fulfill(status=409, json={"detail": "Codex transcript not found"})
+                    if phase == "blank":
+                        return r.fulfill(status=409, body="")
+                    if phase == "conflict":
+                        return r.fulfill(status=409, json={"detail":"会话身份冲突"})
                     if phase == "failed":
                         return r.fulfill(status=503, json={"detail": "fixture storage unavailable"})
                     messages = [] if phase == "empty" else [
@@ -67,17 +71,31 @@ def main():
             page.locator("#session-agent").select_option("codex")
             page.locator("#session-create").click()
             notice = page.locator("#transcript-notice")
-            expect(notice).to_contain_text("codex · 等待首条消息")
+            expect(notice).to_contain_text("新的 Codex 对话")
+            expect(notice).to_contain_text("这是一个新会话")
+            ask = notice.get_by_role("button", name="开始提问")
+            assert notice.evaluate("""e=>[e,...e.querySelectorAll('button')].every(b=>
+                    b.scrollWidth<=b.clientWidth+1 && b.getBoundingClientRect().right<=innerWidth+1)""")
+            ask.click()
+            expect(page.locator("#input")).to_be_focused()
+            expect(page.locator("#input")).to_have_value("")
+            assert not sent
             expect(page.locator("#selected-number")).to_contain_text("72")
             expect(page.locator("#transcript-messages")).to_be_empty()
             terminal = notice.get_by_role("button", name="打开终端")
             assert terminal.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
             terminal.focus()
-            for phase in ("empty", "failed", "empty"):
+            for phase in ("empty", "failed", "blank", "conflict", "empty"):
                 with page.expect_response(lambda r: "/transcript?" in r.url):
                     page.evaluate("window.dispatchEvent(new Event('focus'))")
                 expect(terminal).to_be_focused()
-                expect(notice).to_contain_text("fixture storage unavailable" if phase=="failed" else "等待首条消息")
+                error = {"failed":"fixture storage unavailable","conflict":"会话身份冲突"}.get(phase)
+                expect(notice).to_contain_text(error or "这是一个新会话")
+                if error:
+                    expect(ask).to_be_hidden()
+                else:
+                    expect(page.locator("#chat-read-retry")).to_be_hidden()
+                    expect(ask).to_be_visible()
             page.locator("#input").fill("first turn")
             page.locator("#send").click()
             messages = page.locator("#transcript-messages")

@@ -58,7 +58,7 @@ def main():
             phase = "empty"
             page.evaluate("window.dispatchEvent(new Event('focus'))")
             expect(messages).to_be_empty(timeout=15000)
-            expect(page.locator("#transcript-notice")).to_contain_text("等待首条消息")
+            expect(page.locator("#transcript-notice")).to_contain_text("新的 Hermes 对话")
             assert page.evaluate("k => localStorage.getItem(k)", KEY) is None
             assert not errors, errors
             page.close()

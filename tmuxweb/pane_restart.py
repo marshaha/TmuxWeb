@@ -40,7 +40,7 @@ def _valid_session_id(session_id) -> bool:
     return isinstance(session_id, str) and SESSION_ID_RE.match(session_id) is not None
 
 
-def guarded_respawn(pane_id, pid, argv, catalog, *, environment=None, cwd="#{pane_current_path}", supervisor=()):
+def guarded_respawn(pane_id, pid, argv, catalog, *, environment=None, cwd="#{pane_current_path}", supervisor=(), activity=None):
     """Let tmux compare the pane and PID in the same queue as the respawn."""
     if not re.fullmatch(r"%[0-9]+", pane_id) or not re.fullmatch(r"[1-9][0-9]*", str(pid)):
         raise RestartResumeError("无法确认原窗格进程")
@@ -53,7 +53,11 @@ def guarded_respawn(pane_id, pid, argv, catalog, *, environment=None, cwd="#{pan
     env_args = [arg for key, value in (environment or {}).items() for arg in ("-e", f"{key}={value}")]
     command = shlex.join(["respawn-pane", "-k", "-t", pane_id, "-c", cwd, *env_args,
                           "/bin/sh", "-c", launch, "tmuxweb-resume", *supervisor, binary, *argv[1:]])
-    return ("if-shell", "-F", "-t", pane_id, f"#{{==:#{{pane_pid}},{pid}}}",
+    guard = f"#{{==:#{{pane_pid}},{pid}}}"
+    if activity is not None:
+        guard = ("#{==:#{pane_pid}/#{session_attached}/#{window_activity}/#{@tmuxweb_sleep},"
+                 + f"{pid}/0/{int(activity)}/}}")
+    return ("if-shell", "-F", "-t", pane_id, guard,
             command, "display-message -p changed")
 
 

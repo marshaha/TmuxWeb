@@ -206,6 +206,24 @@ def binding(pane):
     return get(bot), path
 
 
+def sleep_profile(pane, provider):
+    """Resolve an existing profile without creating, migrating or reconfiguring it."""
+    bound = binding(pane)
+    folder = PROFILES[provider][1]
+    if not bound:
+        return Path.home() / folder
+    bot, chat = bound
+    if bot["agent"] != provider or str(chat.resolve()) != pane.get("path"):
+        raise ValueError("Bot 与当前目录不匹配")
+    base = directory(bot["id"])
+    path = base / folder
+    if provider == "hermes" and path.is_symlink():
+        return _native_profile(base, _hermes_paths()[1])
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError("Bot 数据目录不可用")
+    return path
+
+
 def _hermes_paths():
     source = Path(os.environ.get("HERMES_HOME") or
                   Path.home() / (".hermes" + os.environ.get("HERMES_DATA_DIR_SUFFIX", ""))).expanduser()

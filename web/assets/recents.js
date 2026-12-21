@@ -124,6 +124,19 @@
     return entry && entry.label ? String(entry.label).trim() : '';
   }
 
+  // Kimi can relabel several resumed panes "Greeting". Keep explicit names,
+  // then use a distinct tmux window/session without writing to the native title.
+  function displayName(pane, recent = true) {
+    const saved = pane.custom_name || (recent ? nameFor(pane.id) : customLabel(pane.id));
+    if (saved) return saved;
+    if (pane.provider === 'kimi' && /^greeting$/i.test((pane.title || '').trim())) {
+      const win = pane.window_name;
+      return (win && !/^(greeting|kimi(-code)?|zsh|bash|sh|chat)$/i.test(win) && win)
+        || pane.session || pane.target || pane.id;
+    }
+    return pane.title || '';
+  }
+
   function labelFor(id) {
     const found = paneById(id);
     if (!found) return null;
@@ -156,13 +169,15 @@
     const rows = [];
     let recentCount = 0;
     for (const entry of state.entries) {
-      const known = !!paneById(entry.pane);
+      const known = paneById(entry.pane);
       if (!known && !entry.pinned) continue;      // 固定项即使主机不在也留着（有记下的名字）
       if (!entry.pinned) {
         if (recentCount >= MAX_ROWS) continue;
         recentCount += 1;
       }
-      rows.push(entry);
+      const kimi = known?.pane.provider === 'kimi' && !entry.label && !entry.title;
+      rows.push(kimi && /^greeting$/i.test((known.pane.title || '').trim())
+        ? {...entry, title: displayName(known.pane)} : entry);
     }
     if (filesOpen() || !rows.length) {
       state.block.hidden = true;
@@ -600,6 +615,7 @@
   window.TmuxRecents = {
     mount,
     nameFor,
+    displayName,
     customLabel,
     refresh: load,
     recentIds: () => [...state.entries].sort((a,b) => b.visited_at - a.visited_at).map(entry => entry.pane),

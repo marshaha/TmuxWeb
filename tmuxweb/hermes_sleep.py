@@ -58,15 +58,17 @@ def draft(styled, x, y):
 def only_child(pid, tty, *, ready=False):
     """The supervised foreground CLI must be alone, including its other process groups."""
     raw = subprocess.check_output(
-        ["ps", "-axww", "-o", "pid=,ppid=,pgid=,tpgid=,tty=,args="], text=True, errors="replace", timeout=3
+        ["ps", "-axww", "-o", "pid=,ppid=,pgid=,tpgid=,tty=,stat=,args="], text=True, errors="replace", timeout=3
     )
     pid = str(pid)
     found = False
     for line in raw.splitlines():
-        fields = line.split(None, 5)
-        if len(fields) != 6:
+        fields = line.split(None, 6)
+        if len(fields) != 7:
             continue
-        child, parent, pgid, fg, device, argv = fields
+        child, parent, pgid, fg, device, state, argv = fields
+        if state.startswith("Z"):
+            continue  # Already exited. A zombie cannot be executing a tool.
         if child == pid:
             same_tty = device in (tty, tty.removeprefix("/dev/"), tty.removeprefix("/dev/tty"))
             found = (
@@ -83,9 +85,13 @@ def only_child(pid, tty, *, ready=False):
     return found
 
 
-def database(sid, cwd, now, ready=False):
+def database(sid, cwd, now, ready=False, *, profile=None):
     """All reads share one SQLite snapshot including WAL. Missing evidence blocks release."""
-    with snapshot_identity.hermes_db() as db:
+    if profile is not None and (profile / "state.db").is_symlink():
+        return {}
+    source = (closing(sqlite3.connect((profile / "state.db").as_uri() + "?mode=ro", uri=True, timeout=0.5))
+              if profile is not None else snapshot_identity.hermes_db())
+    with source as db:
         db.execute("BEGIN")
         row = db.execute(
             "SELECT last_activity_at FROM sessions WHERE id=? AND cwd=? AND archived=0", (sid, cwd)
@@ -155,9 +161,8 @@ def inspect(pane, owner, tmux, *, ready=False):
     try:
         if (
             owner.get("provider") != "hermes"
-            or not owner.get("standard_home")
             or not owner.get("started")
-            or pane.get("bot_chat")
+            or (not pane.get("bot_chat") and not owner.get("standard_home"))
         ):
             return {"reason": "session_unverified"}
         fields = (
@@ -174,6 +179,13 @@ def inspect(pane, owner, tmux, *, ready=False):
         pid, tty, x, y, visible, cwd = fields
         if pid != str(pane["pane_pid"]) or not re.fullmatch(r"/dev/(?:pts/\d+|tty[\w-]+)", tty):
             return {"reason": "session_unverified"}
+        profile = None
+        if pane.get("bot_chat"):
+            # SSH owners have no Bot store. Never substitute the host database.
+            from tmuxweb import bot_home
+            profile = bot_home.sleep_profile(dict(pane, path=cwd), "hermes")
+            if not owner.get("profile_id") or sleep_owner.profile_identity(profile) != owner["profile_id"]:
+                return {"reason": "profile_mismatch"}
         styled = tmux("capture-pane", "-p", "-e", "-t", pane["id"])
         editor = draft(styled, int(x), int(y)) if visible == "1" else None
         if editor is not False:
@@ -182,7 +194,7 @@ def inspect(pane, owner, tmux, *, ready=False):
             return {"children": True, "reason": "children"}
         if waiting(pane) or terminal_selection.possible(h.STYLE.sub("", styled)):
             return {"waiting": True, "reason": "waiting"}
-        path = Path.home() / ".hermes/terminal-sessions" / ("tty-" + tty.strip("/").replace("/", "-"))
+        path = (profile or Path.home() / ".hermes") / "terminal-sessions" / ("tty-" + tty.strip("/").replace("/", "-"))
         now = time.time()
         crumb = snapshot_identity.json_file(path) if path.is_file() else {}
         sid = crumb.get("session_id", "")
@@ -193,16 +205,16 @@ def inspect(pane, owner, tmux, *, ready=False):
         ):
             # Text can help diagnose an old or missing breadcrumb. It must
             # never be the sole authority for terminating an interactive CLI.
-            if not ready:
+            if not ready and not profile:
                 screen = tmux("capture-pane", "-J", "-p", "-t", pane["id"], "-S", "-2500")
                 if snapshot_identity.Native().screen_id("hermes", cwd, screen):
                     return {"reason": "hermes_text_only"}
             return {"reason": "session_unverified"}
-        data = database(sid, cwd, now, ready)
+        data = database(sid, cwd, now, ready, profile=profile)
         if not data.get("session"):
             return {"reason": "session_unverified"}
         return dict(data, draft=False, waiting=False)
-    except ERRORS:
+    except (ImportError, *ERRORS):
         return {"reason": "probe_failed"}
 
 
