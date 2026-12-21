@@ -275,9 +275,10 @@ struct ToolStep: Decodable, Identifiable {
     var action: String?
     var batch: Int?
     var agents: Int?
+    var preview: String?
     var id: String { name + "|" + (timestamp ?? "") + "|" + (status ?? "") }
     enum CodingKeys: String, CodingKey {
-        case name, status, timestamp, program, action, batch, agents
+        case name, status, timestamp, program, action, batch, agents, preview
         case returnedAt = "returned_at"
     }
     init(from decoder: Decoder) throws {
@@ -290,6 +291,7 @@ struct ToolStep: Decodable, Identifiable {
         action = c.flexibleString(forKey: .action)
         batch = c.flexibleInt(forKey: .batch)
         agents = c.flexibleInt(forKey: .agents)
+        preview = c.flexibleString(forKey: .preview)
     }
 }
 

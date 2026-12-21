@@ -1562,7 +1562,7 @@ struct ChatView: View {
                 "curl": "访问网络", "wget": "访问网络",
                 "ssh": "远程连接", "scp": "传输文件",
             ]
-            return (programs[program] ?? "运行命令") + " · " + program
+            return (programs[program] ?? "运行命令") + " · " + (step.preview ?? program)
         }
         if short.lowercased() == "process_manage", let action = step.action {
             let processes: [String: String] = [
@@ -1624,10 +1624,11 @@ struct ChatView: View {
             "image_generation": "生成图片",
         ]
         let suffix = (step.agents ?? 0) > 1 ? " × \(step.agents ?? 0)" : ""
+        let hint = step.preview ?? short
         if let action = actions[short.lowercased()] {
-            return action + suffix + " · " + short
+            return action + suffix + " · " + hint
         }
-        return "调用工具" + suffix + " · " + short
+        return "调用工具" + suffix + " · " + hint
     }
 
     /// Long-poll loop per CONTRACT.md: sig + since + wait.
