@@ -3850,6 +3850,7 @@ struct PaneDetailView: View {
                 // Chat's ScrollView extends under the inset and
                 // swallowed the row's touches there.
                 Color.clear.frame(height: 22)
+                    .allowsHitTesting(false)
             } else {
                 Picker("", selection: $tab) {
                     Text("Chat").tag(Tab.chat)
