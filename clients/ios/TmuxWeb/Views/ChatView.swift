@@ -1077,23 +1077,22 @@ struct ChatView: View {
             hasMore = resp.hasMore ?? hasMore
             signature = resp.signature ?? signature
             let target = anchorMessage.flatMap { old in
-                full.first {
-                    $0.text == old.text
-                        && $0.timestamp == old.timestamp
+                let prefix = String((old.text ?? "").prefix(40))
+                return full.first {
+                    $0.timestamp == old.timestamp
                         && $0.role == old.role
+                        && ($0.text ?? "").hasPrefix(prefix)
                 }?.id
             } ?? anchor
             if let target {
-                for delay in [0, 80, 250] {
-                    if delay > 0 {
-                        try? await Task.sleep(
-                            for: .milliseconds(delay))
-                    }
-                    var t = Transaction()
-                    t.disablesAnimations = true
-                    withTransaction(t) {
-                        proxy.scrollTo(target, anchor: .top)
-                    }
+                // One scroll after layout settles: repeated
+                // early scrolls drift as lazy rows above the
+                // anchor render and grow.
+                try? await Task.sleep(for: .milliseconds(600))
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) {
+                    proxy.scrollTo(target, anchor: .top)
                 }
             }
         }
