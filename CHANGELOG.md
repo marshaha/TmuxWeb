@@ -1,21 +1,16 @@
 # Changelog
 
-## 0.98.5
+## 0.100.0
 
-- iOS 侧边栏主机段排列严格对齐 Web：树在前（主机→DSH→session→window→pane，导入的分享在主机后）、最近在树下方、无收藏段（收藏为行内星标+主页）；主机/session/window/导入默认折叠（展开记忆保留，搜索强制展开）；主机/session/window/pane 均按 API 原序，pane 仅待作答在窗口内提前；window 按「index:名称」分组、单 pane 窗口扁平；Bot 会话回到主机树内；空主机照列、计数为全部 pane（不可用时「待获取」）；去掉 session/window 聚合状态点。本条随 iOS 客户端 PR 分支提交，尚未部署到生产节点。
+- 新增原生 iOS 客户端（`clients/ios`，SwiftUI + SwiftTerm，共享 `clients/CONTRACT.md` API 契约；Android/Windows/macOS/Linux 选型见 `clients/`）：Muse 式拼接侧边栏与 Chat 左右滑动切换（主机/项目/Bot/最近/收藏/workspace tabs 在侧边栏，主机排列严格对齐 Web，无底部 Tab 栏，冷启动直达上次对话）；Chat 全屏沉浸（标题先显示自身编号、Chat|终端小分段贴灵动岛下方无整行背景、玻璃气泡、Markdown/图片/生成文件预览下载、作答卡、composer 附件/skills/快捷语/@委派）；终端、文件、Git、模型、分享、待处理、休眠、快照、DSH 结构化聊天、统一搜索、离线缓存与深链。App 版本号与本发布号一致，设置页可见。
+- 新增 APNs 推送服务端：`POST/DELETE /api/devices/push-token` 注册/注销 iOS 设备、`GET /api/devices` 脱敏列表；needs-you 新条目创建时向已注册设备发推送（payload 带 pane_id 深链）。配置走 `APNS_KEY_PATH/APNS_KEY_ID/APNS_TEAM_ID/APNS_BUNDLE_ID/APNS_ENV`，未配置只记日志不发；410/坏 token 自动清理；传输依赖 `httpx[http2]`。
+- 新增项目改名/删除端点 `PATCH/DELETE /api/pane-projects`：原子改名（重名 409、未知 404），删除只删项目不动成员 pane。
+- Chat 文件路径解析修复：`~/` 按 pane 所在主机 home 展开；相对路径后缀搜索新增 home 锚点加深到 8 层，本地搜索不再剪隐藏目录。
 
-## 0.98.4
+## 0.99.0
 
-- iOS 客户端去掉底部「窗格」Tab：窗格树全由左侧抽屉承担（主机/项目/Bot、最近/收藏、搜索、workspace tabs、新建、按编号跳转、展开/折叠全部），原窗格页 … 菜单入口（分享链接、待处理、Bots、网格、项目、结构化聊天、主机与系统、系统深度、会话休眠、对话快照、导入的分享、网格工作区、Agent 调用、打开分享链接）搬进抽屉 … 菜单以 sheet 打开。主页/搜索/待处理/设置均可左边缘右滑或点侧边栏按钮开抽屉，详情页抽屉不变；抽屉点 pane 直达 Chat。本条随 iOS 客户端 PR 分支提交，尚未部署到生产节点。
-
-## 0.98.3
-
-- Chat 文件路径解析修复：`~/` 按 pane 所在主机 home（从 pane 路径推 `/home/<user>`、`/Users/<user>`）展开，不再用服务端 home；相对路径后缀搜索新增 home 锚点并加深到 8 层，本地搜索不再剪掉隐藏目录，`skills/gkb/SKILL.md` 这类藏在 `~/.hermes/skills/…` 的相对路径能找到。iOS 端相对路径先拼 pane cwd（与 Web 对齐）、失败再试原始相对形式，报错带实际尝试路径。本条随 iOS 客户端 PR 分支提交，尚未部署到生产节点。
-
-## 0.98.2
-
-- 新增 APNs 推送服务端：`POST/DELETE /api/devices/push-token` 注册/注销 iOS 设备、`GET /api/devices` 脱敏列表；needs-you 新条目创建时向已注册设备发推送（标题+摘要，payload 带 pane_id 供点击深链）。配置走环境变量 `APNS_KEY_PATH/APNS_KEY_ID/APNS_TEAM_ID/APNS_BUNDLE_ID/APNS_ENV`，未配置时发送器只记日志不发，注册接口照常可用；410/坏 token 自动清理。传输依赖 `httpx[http2]`（已加入 requirements，缺失时降级 no-op）。本条随 iOS 客户端 PR 分支提交，尚未部署到生产节点。
-- 新增项目改名/删除端点 `PATCH/DELETE /api/pane-projects`：原子改名（无空壳、重名 409、未知 404），删除只删项目不动成员 pane。本条随 iOS 客户端 PR 分支提交，尚未部署到生产节点。
+- 侧边栏、Chat 和 Home 支持简繁双向搜索。多词、引号短语和星号通配符均可混用简繁，结果保留原文并按原字形高亮。Home 的 `re:` 正则仍按原文匹配。
+- 快速跳转、分窗选择、@ 选人、命令和模型过滤也能匹配简繁字形。使用本地 [OpenCC 字表](web/vendor/opencc/README.md)，无需额外网络请求。
 
 ## 0.98.1
 

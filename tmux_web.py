@@ -254,7 +254,9 @@ CONSOLE_BUNDLE_SOURCES = (
 
 SIDEBAR_ASSETS = {kind: (WEB_DIR / "assets" / f"sidebar-toolbar.{kind}").read_bytes()
                   for kind in ("js", "css")}
-SIDEBAR_ASSETS["js"] += b";\n" + (WEB_DIR / "assets" / "search-query.js").read_bytes()
+SIDEBAR_ASSETS["js"] += b";\n" + (WEB_DIR / "assets" / "search-query.js").read_bytes().replace(
+    b'"__HAN_GROUPS__"', json.dumps(" ".join(search_query.HAN_GROUPS), ensure_ascii=False).encode()
+)
 SIDEBAR_ASSETS["js"] += b";\n" + (WEB_DIR / "assets" / "sidebar-bots.js").read_bytes()
 SIDEBAR_ASSETS["js"] += b";\n" + (WEB_DIR / "assets" / "workspace-jump.js").read_bytes()
 WORKSPACE_JUMP_HTML = (WEB_DIR / "workspace-jump.html").read_text(encoding="utf-8")
@@ -11298,7 +11300,7 @@ def create_app(
         return await asyncio.shield(task), ["shared"]
 
     def matching_excerpt(rows, terms):
-        groups = [search_query.parts(term) for term in terms]
+        groups = search_query.compile_groups(terms)
         for row in reversed(rows):
             spans = search_query.positions(row, groups)
             if spans:

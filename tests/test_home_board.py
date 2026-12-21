@@ -882,7 +882,10 @@ class HomeBoardTests(unittest.TestCase):
         def query(value):
             return self.client.get("/api/home/search", params={"q":value,"syntax":"shared"}).json()
         self.assertEqual(len(query("休眠 唤醒")["messages"]),3)
-        hits = query("休眠*唤醒")["messages"]
+        self.assertEqual(len(query("休眠 喚醒")["messages"]),3)
+        self.assertEqual(len(query('"休眠 喚醒"')["messages"]),1)
+        self.assertEqual(query("re:喚醒")["messages"],[])
+        hits = query("休眠*喚醒")["messages"]
         self.assertEqual(len(hits),2)
         self.assertTrue(all("休眠" in hit["snippet"] and "唤醒" in hit["snippet"] for hit in hits))
         self.assertEqual(len(query('"休眠 唤醒"')["messages"]),1)

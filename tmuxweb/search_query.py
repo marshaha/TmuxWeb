@@ -1,5 +1,23 @@
 """Shared search syntax for cached and live sidebar documents and Home."""
 import re
+from pathlib import Path
+
+
+# This same table is embedded in the versioned sidebar bundle, including for
+# offline transcript searches. Each class consumes exactly one original character.
+_TABLE = Path(__file__).resolve().parents[1] / "web/vendor/opencc/variants.txt"
+HAN_GROUPS = _TABLE.read_text(encoding="utf-8").splitlines()
+_CLASSES = {c: "[" + group + "]" for group in HAN_GROUPS for c in group}
+
+
+def literal(word):
+    if word.isascii() or not any(c in _CLASSES for c in word):
+        return word
+    return re.compile("".join(_CLASSES.get(c) or re.escape(c) for c in word), re.IGNORECASE)
+
+
+def compile_groups(terms):
+    return [[literal(word) for word in parts(term)] for term in terms]
 
 
 def tokens(query):
@@ -14,15 +32,23 @@ def parts(token):
 
 def positions(text, groups):
     """AND between groups, ordered literal pieces inside one wildcard group."""
-    folded = text.lower()
+    folded = None
     found = []
     for words in groups:
         offset = 0
         for word in words:
-            at = folded.find(word, offset)
-            if at < 0:
-                return None
-            offset = at + len(word)
+            if isinstance(word, str):
+                if folded is None:
+                    folded = text.lower()
+                at = folded.find(word, offset)
+                if at < 0:
+                    return None
+                offset = at + len(word)
+            else:
+                hit = word.search(text, offset)
+                if not hit:
+                    return None
+                at, offset = hit.span()
             found.append((at, offset))
     return sorted(found)
 
@@ -61,7 +87,7 @@ class HomeMatcher:
             self.mode = "all"
         elif parts(self.terms[0]) != self.terms:
             self.mode = "phrase"
-        self.groups = [parts(term) for term in self.terms]
+        self.groups = [] if self.regex else compile_groups(self.terms)
 
     def find(self, text):
         if self.regex:

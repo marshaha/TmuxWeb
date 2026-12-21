@@ -78,7 +78,7 @@ def main():
                 }""")
                 expect(rows).to_have_count(32)
                 before=field.bounding_box()["y"]
-                field.fill("渲染节点 1899")
+                field.fill("渲染節點 1899")
                 expect(rows).to_have_count(1)
                 assert abs(before-field.bounding_box()["y"])<=1, (width,before,field.bounding_box())
                 if width==390:

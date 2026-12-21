@@ -7,6 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { searchScope } from './search-fixture.mjs';
 import path from 'node:path';
 
 const root = path.dirname(new URL(import.meta.url).pathname);
@@ -37,9 +38,9 @@ const pureSrc = [
   grab('paneLabel'),
   grab('esc'),
 ].join('\n');
-const pure = new Function(
+const pure = new Function('window',
   pureSrc + '\nreturn {matchInputCompletion,filterPaneCompletions,filterCommandCompletions,applyCompletion,inputCommands};',
-)();
+)(searchScope);
 const { matchInputCompletion, filterPaneCompletions, filterCommandCompletions, applyCompletion, inputCommands } = pure;
 
 test('match: @ at the start opens a pane completion', () => {
@@ -101,6 +102,7 @@ test('addressing ranks shared projects first and limits routing to other agents'
 
 test('filterCommandCompletions: six built-in commands, matched by label or pinyin key', () => {
   assert.equal(filterCommandCompletions('').length, 6);
+  assert.deepEqual(filterCommandCompletions('總結').map((c) => c.label), ['总结']);
   assert.deepEqual(filterCommandCompletions('总结').map((c) => c.label), ['总结']);
   assert.deepEqual(filterCommandCompletions('jixu').map((c) => c.label), ['继续']);
   assert.deepEqual(filterCommandCompletions('z').map((c) => c.label), ['总结', '自查']);
@@ -165,9 +167,9 @@ function makeHarness({ panes, selected }) {
     focus() { this._focused = true; },
   };
   const api = new Function(
-    'state', 'input', 'selectPane', 'isMobile', '$',
+    'window', 'state', 'input', 'selectPane', 'isMobile', '$',
     wiringSrc + '\nreturn {taskRecipients,acceptInputComplete,refreshInputComplete,completeState:()=>({completeMatch,completeItems,completeIndex,completeOpen})};',
-  )(state, input, (id) => calls.selectPane.push(id), () => false, (id) => (id === 'input-complete' ? box : null));
+  )(searchScope, state, input, (id) => calls.selectPane.push(id), () => false, (id) => (id === 'input-complete' ? box : null));
   return { api, state, input, box, calls, dispatched };
 }
 

@@ -29,6 +29,16 @@ struct SettingsView: View {
         AppTheme(rawValue: themeRaw) ?? .warm
     }
 
+    /// Marketing version = release version (VERSION /
+    /// CHANGELOG), kept in sync in project.yml each release.
+    static var appVersion: String {
+        let v = Bundle.main.infoDictionary?[
+            "CFBundleShortVersionString"] as? String ?? "?"
+        let b = Bundle.main.infoDictionary?[
+            "CFBundleVersion"] as? String ?? "?"
+        return "\(v) (\(b))"
+    }
+
     var body: some View {
         Form {
             if updateAvailable {
@@ -46,7 +56,8 @@ struct SettingsView: View {
                 LabeledContent("地址", value: api.config.baseURL.absoluteString)
                 LabeledContent("凭据类型",
                                value: api.config.usesToken ? "API token" : "登录密码")
-                LabeledContent("版本", value: version ?? "…")
+                LabeledContent("服务器版本", value: version ?? "…")
+                LabeledContent("App 版本", value: Self.appVersion)
                 if let release = settings?.release {
                     LabeledContent("Release", value: release)
                 }

@@ -1450,7 +1450,7 @@
     for(const host of state.hosts||[]){
       for(const pane of host.panes||[]){
         const haystack=`${host.name||host.id} ${pane.session} ${pane.window_name||''} ${pane.command} ${pane.title} ${pane.path}`.toLowerCase();
-        if(needle&&!haystack.includes(needle))continue;
+        if(needle&&!window.TmuxSearch.contains(haystack,needle))continue;
         rows.push(`<button class="prow ${state.panes.includes(pane.id)?'added':''}" type="button" data-add="${esc(pane.id)}">
           <span class="meta"><span class="name">${esc(`${host.name||host.id} · ${pane.session}${pane.window_name?':'+pane.window_name:''} · ${pane.command}`)}</span>
           <span class="sub">${esc(pane.title||pane.path||pane.id)}</span></span>

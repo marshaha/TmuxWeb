@@ -23,8 +23,7 @@ function grab(name) {
   throw new Error(`unbalanced ${name}`);
 }
 
-const scope = {};
-new Function('window',fs.readFileSync(path.join(root,'../../web/assets/search-query.js'),'utf8'))(scope);
+import { searchScope as scope } from './search-fixture.mjs';
 const { parsePaneSearchTerms, paneMatchesSearch, filterHostsForSearch } = new Function('window',
   grab('parsePaneSearchTerms')
   + grab('paneSearchHaystack')
@@ -260,4 +259,19 @@ test('shared query rules: phrases, ordered pieces, case and literal punctuation'
   const text='开头'+long+'结尾';
   const snippet=search.excerpt(text,search.compile(terms('结尾 开头'))(text),160);
   assert.ok(snippet.startsWith('开头') && snippet.endsWith('结尾') && snippet.length<=162);
+});
+
+test('Han variants match in both directions without rewriting source text', () => {
+  const s = scope.TmuxSearch;
+  assert.equal(matches(KIMI_42, MACMINI, '#42 "閱讀 AGENT.md"'), true);
+  assert.equal(matches(KIMI_42, MACMINI, '閱*讀'), true);
+  assert.equal(matches(KIMI_42, MACMINI, '讀*閱'), false);
+  assert.deepEqual(s.compile(terms('后台*恢复'))('😀後臺 · 恢復'), [[2,4],[7,9]]);
+  assert.equal(s.contains('后台回复','後臺回覆'), true);
+  assert.equal(s.contains('头发','頭髮'), true);
+  assert.equal(s.contains('發送','发送'), true);
+  assert.equal(s.contains('軟體','软件'), false);
+  assert.equal(s.contains('文件X圖','文件.图'), false);
+  assert.equal(s.highlighter(terms('开发'),v=>v.replaceAll('<','&lt;'))('<開發>开发'),
+    '&lt;<mark>開發</mark>><mark>开发</mark>');
 });
