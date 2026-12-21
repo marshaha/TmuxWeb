@@ -928,6 +928,7 @@ struct ChatView: View {
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 6)
+        .reportChipRowFrame()
     }
 
     private var canSend: Bool {

@@ -2,6 +2,8 @@
 
 ## 0.100.2
 
+- iOS 终端模式按 Termius 重做：深色底、绿色等宽无底色文字键行（esc tab ctrl alt ^C ^| ^S ^Z + 右侧四格按钮）；扩展垫 Keypad|Snippets|History|Themes 分段（Keypad 网格含 shift tab/附件/符号/home/pgUp/pgDn/end/paste/del/ins/F1-F12/^_/^L/Alt-r/^X^X 与 Customize/Password 行，Snippets 空态+Create 并接快捷语，History 搜索+本地命令历史，Themes 字号/字体/主题卡网格，Termius Dark/Light、Flexoki、Kanagawa、Dracula、Nord 等可选并生效终端配色）。
+- iOS 左右滑动切换 Chat/终端保留，设置里可关闭；底部输入窗与快捷键区域手势排除，不再与快捷键盘拖动冲突。
 - iOS 搜索同步简繁双向匹配（吸收 main 0.99.0 的 OpenCC 字表，本地打包无额外请求）：侧边栏、Chat 内搜索（含高亮原字形）、Home/全局搜索、交接目标、@选人、命令/skills 与项目成员搜索全覆盖，搜简体命中繁体、搜繁体命中简体，与 Web 一致。
 - iOS 交接会话目标改可搜索列表：统一搜索语法（多词/引号/* 跨段/简繁）过滤目标会话，显示已选与匹配计数，不用在长列表里翻找。
 - iOS Chat 双击滚动：顶部区域双击回第一条消息，composer 上方底部区域双击跳到最新消息；chip/按键行等交互区域不触发。

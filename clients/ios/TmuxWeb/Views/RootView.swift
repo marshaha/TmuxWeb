@@ -3787,6 +3787,7 @@ struct PaneDetailView: View {
     @State private var detailPanes: [Pane] = []
     @State private var chatTool: ChatToolRequest?
     @State private var chipRowFrames: [CGRect] = []
+    @AppStorage("modeSwipeEnabled") private var modeSwipeEnabled = true
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.dismiss) private var dismiss
 
@@ -3865,7 +3866,7 @@ struct PaneDetailView: View {
                 .padding(.vertical, 4)
             }
         }
-        .simultaneousGesture(immersive ? modeSwipe : nil)
+        .simultaneousGesture(immersive && modeSwipeEnabled ? modeSwipe : nil)
         .onPreferenceChange(ChipRowFrameKey.self) {
             chipRowFrames = $0
         }
