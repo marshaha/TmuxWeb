@@ -9,10 +9,16 @@ import time
 
 import terminal_selection
 import transcript_reader as tr
-from tmuxweb import hibernation as h, pane_restart, sleep_owner, hermes_sleep
+from tmuxweb import hibernation as h, pane_restart, sleep_owner, hermes_sleep, kimi_presence
 
 
 def inspect(pane, sid, cwd, screen, table):
+    try:
+        registration = kimi_presence.locate(Path.home(), cwd, pane["pane_pid"])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {"reason": "session_unverified"}
+    if registration:
+        sid = registration[0]
     if not sid:
         return {"reason": "session_unverified"}
     if terminal_selection.possible("\n".join(screen.splitlines()[-40:])):
@@ -25,7 +31,7 @@ def inspect(pane, sid, cwd, screen, table):
     except (tr.TranscriptError, OSError):
         return {"reason": "transcript_unavailable"}
     info = dict(provider=agent[0], argv=agent[1], session_id=tr.explicit_resume_id(*agent),
-                pane_pid=pane["pane_pid"])
+                pane_pid=pane["pane_pid"], live_session=registration[0] if registration else None)
     if h.live_session("kimi", info, data, dict(pane, path=cwd), screen) != sid:
         return {}
     db = Path.home()/".config/tmuxweb-agent/interactions.sqlite3"
@@ -36,7 +42,8 @@ def inspect(pane, sid, cwd, screen, table):
                            (pane["id"], pane["pane_pid"])).fetchone():
                 return {}
     return dict(session=sid, completed=h.last_clean_completion("kimi", data.get("path")),
-                draft=h.visible_draft("kimi", screen), children=h.child_evidence("kimi", data, sid, pane["pane_pid"], table))
+                draft=h.visible_draft("kimi", screen), children=h.child_evidence(
+                    "kimi", data, sid, pane["pane_pid"], table, live=registration[2] if registration else None))
 
 
 def main():
@@ -80,6 +87,12 @@ def main():
             else:
                 screen = tmux("capture-pane","-J","-p","-t",pane_id)
                 native, _ = pane_restart.kimi_welcome(screen, cwd, allow_short_path=True)
+                try:
+                    registration = kimi_presence.locate(Path.home(), cwd, answer["child"])
+                    if registration:
+                        native = registration[0]
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    native = None
                 ready=(native == saved and h.visible_draft(provider, screen) is False
                        and tr.read_transcript(provider,cwd,"",1,hint=saved).get("session_id") == saved)
             if ready:
@@ -99,6 +112,7 @@ def main():
                 output = subprocess.check_output(["ps","-A","-o","pid=,ppid=,args="], text=True, timeout=3)
                 table = tr.parse_process_table(output)
                 facts = inspect(pane,sid,cwd,screen,table)
+                sid = facts.get("session")
             verdict = h.assess(provider, now=time.time(), idle_seconds=idle, completed=facts.get("completed"),
                     session=facts.get("session"), last_activity=int(activity), last_visit=0, waiting=facts.get("waiting",False),
                     queued=False, delegated=False, attached=False, foreground=False,

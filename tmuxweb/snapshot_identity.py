@@ -11,7 +11,7 @@ import subprocess
 import time
 
 import transcript_reader as tr
-from tmuxweb import hibernation, pane_restart
+from tmuxweb import hibernation, pane_restart, kimi_presence
 
 HOME = Path.home()
 SID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{5,159}")
@@ -357,6 +357,10 @@ class Native:
                         continue
             if len(matches) == 1:
                 return agent, matches.pop(), "rollout"
+        if agent == "kimi":
+            live = kimi_presence.locate(HOME, cwd, pid)
+            if live:
+                return agent, live[0], "registry"
         hint = tr.explicit_resume_id(agent, argv)
         if allow_screen or agent == "kimi" or not hint:
             screen = capture()

@@ -75,7 +75,12 @@ class Snapshots(unittest.TestCase):
             )
             self.assertFalse(snap.plan(doc)[0]["problem"])
             self.assertTrue(snap.plan(doc, auto=True)[0]["problem"])
-            self.assertEqual(snap.launch(row), ["/bin/kimi", "--session", sid])
+            with patch.dict(os.environ, TMUX_WEB_AUTO_HIBERNATE="1"):
+                command = snap.launch(row, "1234567890abcdef")
+                self.assertEqual(command[-3:], ["/bin/kimi", "--session", sid])
+                self.assertEqual(command[-7:-4], ["own", "1234567890abcdef", "kimi"])
+            with patch.dict(os.environ, TMUX_WEB_AUTO_HIBERNATE="0"):
+                self.assertEqual(snap.launch(row), ["/bin/kimi", "--session", sid])
             self.assertIsNone(native.Native().path("kimi", sid, "/wrong"))
             path.unlink()
             self.assertTrue(snap.plan(doc)[0]["problem"])

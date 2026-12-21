@@ -69,6 +69,8 @@ class HibernationTests(unittest.TestCase):
             root.mkdir()
             data = {"path":str(root/"agents"/"main"/"wire.jsonl")}
             state = root/"state.json"
+            Path(data["path"]).parent.mkdir(parents=True)
+            Path(data["path"]).write_text('{"type":"prompt.completed"}\n')
             table = {"10":("1","kimi")}
             for agents, expected in [({"main":{}}, False), ({"main":{},"worker":{}},True)]:
                 state.write_text(json.dumps({"id":root.name,"agents":agents}))

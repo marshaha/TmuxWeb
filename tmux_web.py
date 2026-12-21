@@ -35,6 +35,7 @@ from tmuxweb import git_tools
 import chat_ipc
 import claude_chat
 import kimi_acp
+from tmuxweb import kimi_presence
 from tmuxweb import bot_home, bot_workspace, share_console
 from tmuxweb import agent_calls
 from tmuxweb import chat_handoff
@@ -963,6 +964,14 @@ class TmuxBackend:
             hint = binding.get("session")
             if not hint:
                 raise TmuxError("Kimi ACP 会话正在连接")
+        elif provider == "kimi":
+            try:
+                registration = kimi_presence.locate(home, cwd, pid)
+            except kimi_presence.NotReady as exc:
+                raise TmuxError("this session has no messages yet") from exc
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                raise TmuxError("Kimi 会话登记无法核对，请稍后重试") from exc
+            hint = registration[0] if registration else None
         elif hermes_binding:
             hint = hermes_binding[0]
         else:
@@ -983,6 +992,9 @@ class TmuxBackend:
             raise TmuxError(str(exc)) from exc
         if hermes_binding and data.get("session_id") != hint:
             raise TmuxError("此 Hermes 窗格的会话记录尚不可读")
+        if provider == "kimi" and not managed_kimi and registration:
+            if data.get("session_id") != hint or not registration[1].is_file():
+                raise TmuxError("Kimi 会话已切换")
         data["pane"] = pane_id
         return data
 
@@ -1166,6 +1178,12 @@ class TmuxBackend:
                 if provider == "kimi":
                     screen = self._run("capture-pane", "-pJ", "-t", pane["id"], timeout=3)
                     live, _ = pane_restart.kimi_welcome(screen, pane.get("path"), allow_short_path=True)
+                    try:
+                        registration = kimi_presence.locate(Path.home(), pane.get("path"), reply["child"])
+                        if registration:
+                            live = registration[0]
+                    except (ValueError, OSError, subprocess.SubprocessError):
+                        return reply
                 else:
                     live = info.get("session_id")
                 composer = provider != "kimi" or hibernation.visible_draft(provider, screen) is False
@@ -8152,6 +8170,8 @@ def create_app(
                 stat = os.stat(hit["path"])
             except OSError:
                 return "changed"
+            if time.monotonic() >= hit["expires"]:
+                return "changed"
             if (stat.st_mtime_ns, stat.st_size) != (hit["mtime_ns"], hit["size"]):
                 return "changed"
             now = loop.time()
@@ -8359,7 +8379,7 @@ def create_app(
         waited = False      # an answer is a long poll only if this request really was held
         if not refresh and is_local and not cached_session:
             hit = transcript_sig_cache.get(pane_id)
-            if hit:
+            if hit and hit["pid"] == pane.get("pane_pid") and time.monotonic() < hit["expires"]:
                 try:
                     stat = os.stat(hit["path"])
                 except OSError:
@@ -8409,7 +8429,13 @@ def create_app(
             if routes or returned:
                 route_tag = "relay-" + hashlib.sha256(
                     json.dumps([routes,returned], sort_keys=True).encode()).hexdigest()[:16] + ";"
-                signature = route_tag + signature
+            if data.get("provider") == "kimi" and data.get("session_id"):
+                # A recovered session can contain the very same message IDs.
+                # Never append a new session's tail to another history.
+                route_tag += "kimi-" + str(data["session_id"]) + ";"
+                if not sig.startswith(route_tag):
+                    since = ""
+            signature = route_tag + signature
             last_role, last_user_ts = waiting_facts(messages)
             source_path = data.get("path")
             if source_path and is_local:
@@ -8419,6 +8445,8 @@ def create_app(
                     stat = None
                 if stat is not None:
                     transcript_sig_cache[pane_id] = {
+                        "pid": pane.get("pane_pid"),
+                        "expires": time.monotonic() + 5 if data.get("provider") == "kimi" else float("inf"),
                         "path": source_path, "mtime_ns": stat.st_mtime_ns, "size": stat.st_size,
                         "signature": signature, "waiting": data.get("waiting"),
                         "waiting_since": data.get("waiting_since"), "has_more": data.get("has_more"),
@@ -9556,7 +9584,11 @@ def create_app(
                 live, table = None, None
                 source, identity_screen = pane, screen
                 if provider == "kimi":
-                    if pane.get("sleep_owner") and "Welcome to Kimi Code!" not in screen:
+                    registration = kimi_presence.locate(Path.home(), pane.get("path"), pane.get("pane_pid"))
+                    if registration:
+                        info = dict(info, live_session=registration[0])
+                        live = registration[2]
+                    elif pane.get("sleep_owner") and "Welcome to Kimi Code!" not in screen:
                         identity_screen = tmux.capture(actual, 5000, pane=pane)
                     sid = hibernation.kimi_identity(info, pane, identity_screen)
                     if sid:
