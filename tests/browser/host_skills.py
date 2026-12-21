@@ -108,7 +108,7 @@ def main():
                                state="blocked", managed=True, checked=now, reasons=["kimi_no_session"])
                     return r.fulfill(json=dict(enabled=True, running=True, idle_seconds=86400, managed=1,
                         last_scan=now, asleep=0, panes=[row,dict(row,number=3,managed=False,state="unsupported",
-                        provider="hermes",reasons=[]),dict(row,id="%8",number=8,managed=False,state="unmanaged",provider="hermes",reasons=[])], events=[dict(row,at=now,state="parking",rss_kib=102400)]))
+                        provider="hermes",reasons=["hermes_workers_unknown"]),dict(row,id="%8",number=8,managed=False,state="unmanaged",provider="hermes",reasons=[])], events=[dict(row,at=now,state="parking",rss_kib=102400)]))
                 if path == "/api/hibernation/adopt":
                     body = r.request.post_data_json
                     adoption.append(body)
@@ -206,6 +206,7 @@ def main():
             page.locator("#sleep-other-label").click()
             expect(page.locator("#sleep-events")).to_contain_text("100 MiB")
             expect(page.locator("#sleep-other")).to_contain_text("暂不支持")
+            expect(page.locator("#sleep-other")).to_contain_text("缺少后台任务记录")
             page.click("#sleep-check-all")
             choice = page.get_by_role("checkbox",name="接管 #8 · hermes")
             expect(choice).to_be_visible()

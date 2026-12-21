@@ -10,7 +10,7 @@ import time
 
 LIMIT = 256
 PHASES = {"parking", "asleep", "restoring", "awake"}
-REMOTE_REASONS = {"hermes_text_only", "probe_failed", "idle_window", "attached", "waiting", "session_unverified", "kimi_no_session",
+REMOTE_REASONS = {"hermes_workers_unknown", "hermes_text_only", "probe_failed", "idle_window", "attached", "waiting", "session_unverified", "kimi_no_session",
                   "transcript_unavailable", "completion_or_activity_unverified", "children",
                   "children_unknown", "draft", "draft_unknown", "owner_refused"}
 
