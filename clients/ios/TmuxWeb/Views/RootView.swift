@@ -3693,8 +3693,10 @@ struct PaneDetailView: View {
     /// out by gesture. Regular width (workbench/iPad) is unchanged.
     private var immersive: Bool { sizeClass == .compact }
 
-    init(client: APIClient, pane: Pane) {
+    init(client: APIClient, pane: Pane,
+         onPaneChange: ((Pane) -> Void)? = nil) {
         self.client = client
+        self.onPaneChange = onPaneChange
         _currentPane = State(initialValue: pane)
         _tab = State(initialValue: pane.hasChat ? .chat : .terminal)
     }
