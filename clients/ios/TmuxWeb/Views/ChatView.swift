@@ -160,6 +160,17 @@ struct ChatView: View {
 
     private var draftKey: String { "draft-\(pane.id)" }
 
+    /// Re-activate the composer. Setting an already-true
+    /// FocusState is a no-op when the system resigned first
+    /// responder (send tap, sheet, generation completing), so
+    /// toggle through false on the next runloop turn.
+    private func refocusComposer() {
+        composerFocused = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            composerFocused = true
+        }
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
@@ -373,11 +384,11 @@ struct ChatView: View {
             PromptCardView(client: client, pane: pane) {
                 Task { await refreshQueue() }
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .sheet(isPresented: $showOutline) {
             outlineSheet
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large])
         }
         .sheet(isPresented: $showModels) {
             NavigationStack {
@@ -391,7 +402,7 @@ struct ChatView: View {
                     }
                 }
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .photosPicker(isPresented: $showPhotoPicker,
                       selection: $photoItems, matching: .images)
@@ -415,6 +426,12 @@ struct ChatView: View {
             if draft.isEmpty {
                 draft = UserDefaults.standard.string(forKey: draftKey) ?? ""
             }
+        }
+        .onAppear { refocusComposer() }
+        .onChange(of: waiting) { _, nowWaiting in
+            // Generation finished: hand the keyboard back so the
+            // next message needs no manual tap to activate.
+            if !nowWaiting { refocusComposer() }
         }
         .task { await pollLoop() }
         .task { await pollRelayLedger() }
@@ -989,6 +1006,8 @@ struct ChatView: View {
         .padding(.leading, 6)
         .padding(.trailing, 6)
         .padding(.vertical, 6)
+        .contentShape(RoundedRectangle(cornerRadius: 24))
+        .onTapGesture { refocusComposer() }
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
         .overlay {
             RoundedRectangle(cornerRadius: 24)
@@ -1020,7 +1039,7 @@ struct ChatView: View {
         let target = delegateTarget
         sending = true
         draft = ""
-        composerFocused = true
+        refocusComposer()
         // Optimistic bubble appears immediately; reconciled against
         // the real user message when the transcript catches up.
         let bubbleId = UUID()
@@ -1070,7 +1089,7 @@ struct ChatView: View {
                 }
             }
             sending = false
-            composerFocused = true
+            refocusComposer()
         }
     }
 
@@ -1687,11 +1706,20 @@ struct ChatView: View {
     /// Unchanged stubs cost a few dozen bytes; incremental responses
     /// append; anything else replaces the list.
     private func pollLoop() async {
+        // First read is always a full immediate fetch (Web
+        // needsFullTranscript): the cache seed is only first
+        // paint. Sending since=<cached tail> with wait=20 let
+        // the server long-poll against a stale baseline, so
+        // today's messages arrived late or not at all on entry.
+        var firstRead = true
         while !Task.isCancelled {
             do {
                 let resp = try await client.transcriptCaching(
-                    pane: pane, signature: signature,
-                    since: messages.last?.id, wait: 20, limit: limit)
+                    pane: pane,
+                    signature: firstRead ? nil : signature,
+                    since: firstRead ? nil : messages.last?.id,
+                    wait: firstRead ? 0 : 20, limit: limit)
+                firstRead = false
                 signature = resp.signature ?? signature
                 if let sessionId = resp.sessionId { transcriptSessionId = sessionId }
                 waiting = resp.waiting ?? waiting
@@ -1716,6 +1744,12 @@ struct ChatView: View {
                     emptySession = full.isEmpty
                 }
                 if !messages.isEmpty { emptySession = false }
+                if resp.unchanged != true, !messages.isEmpty {
+                    OfflineCache.saveTranscriptMessages(
+                        paneId: pane.id, messages: messages,
+                        provider: providerName, model: modelName,
+                        hasMore: hasMore)
+                }
                 reconcileOptimistic()
                 error = nil
             } catch is CancellationError {
@@ -2160,7 +2194,7 @@ struct AttachmentChip: View {
         }
         .sheet(item: $shareItem) { item in
             ShareSheet(url: item.url)
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .alert("无法打开", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("好") { error = nil }

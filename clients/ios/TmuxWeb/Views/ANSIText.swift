@@ -178,14 +178,17 @@ struct LiveTailView: View {
     var sending = false
     var error: String?
     var onKey: (String) -> Void = { _ in }
-    @State private var keysExpanded = false
+    @State private var keysExpanded = true
 
     /// Web live-keys-nav order and tmux key names.
+    /// Enter and Ctrl+S first: most used, always on screen
+    /// without scrolling the key row.
     private static let keys: [(label: String, key: String)] = [
+        ("Enter", "Enter"), ("Ctrl+S", "C-s"),
         ("↑", "Up"), ("↓", "Down"), ("←", "Left"), ("→", "Right"),
-        ("Tab", "Tab"), ("Enter", "Enter"), ("Esc", "Escape"),
+        ("Tab", "Tab"), ("Esc", "Escape"),
         ("Shift+Tab", "BTab"), ("Space", "Space"),
-        ("Ctrl+C", "C-c"), ("Ctrl+D", "C-d"), ("Ctrl+S", "C-s"),
+        ("Ctrl+C", "C-c"), ("Ctrl+D", "C-d"),
     ]
 
     var body: some View {
@@ -193,7 +196,7 @@ struct LiveTailView: View {
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) {
                     expanded.toggle()
-                    if !expanded { keysExpanded = false }
+                    if !expanded { keysExpanded = true }
                 }
             } label: {
                 HStack(spacing: 5) {
