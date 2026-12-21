@@ -180,7 +180,8 @@ struct ChatView: View {
                             .onDisappear { atBottom = false }
                     }
                     .padding(.horizontal, 18)
-                    .padding(.vertical, 10)
+                    .padding(.top, 4)
+                    .padding(.bottom, 10)
                 }
                 .onChange(of: messages.count) { _, newCount in
                     if atBottom {

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
@@ -1713,7 +1714,7 @@ struct PaneListView: View {
                 } label: {
                     Image(systemName: "plus")
                         .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 4).padding(.vertical, 3)
+                        .padding(.horizontal, 5).padding(.vertical, 2)
                         .background(.quaternary, in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -2300,7 +2301,7 @@ struct PaneListView: View {
                     .foregroundStyle(group.needsCount > 0 ? Color.white
                                      : (group.busyCount > 0 ? Color.blue
                                         : Color.secondary))
-                    .padding(.horizontal, 4).padding(.vertical, 3)
+                    .padding(.horizontal, 5).padding(.vertical, 2)
                     .background(group.needsCount > 0 ? Color.orange
                                 : Color.twTertiaryFill,
                                 in: Capsule())
@@ -3791,15 +3792,24 @@ struct PaneDetailView: View {
         .navigationTitle(detailTitle)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(true)
-        // No full-width bar background: title/icons float over
-        // the conversation right under the Dynamic Island.
-        .toolbarBackground(.hidden, for: .navigationBar)
+        // Immersive: no native nav bar at all. Its 44pt row sits
+        // a fixed distance under the Dynamic Island and the
+        // theme's ultraThinMaterial band survived
+        // toolbarBackground(.hidden) on device (grey strip in
+        // ui16). A custom 30pt row (immersiveTopBar) hugs the
+        // island with no full-width background instead.
+        .toolbar(immersive ? .hidden : .visible, for: .navigationBar)
         .toolbar(immersive ? .hidden : .visible, for: .tabBar)
         // Regular width keeps the segmented row (its own row below
         // the nav bar; as .principal it overlapped on iOS 26).
         // Immersive drops it for the floating pill + swipe.
         .safeAreaInset(edge: .top, spacing: 0) {
-            if !immersive {
+            if immersive {
+                // Conversation starts 22pt under the safe area
+                // (was 44 under the nav bar): the floating row
+                // overlaps the top 9pt of the safe area itself.
+                Color.clear.frame(height: 22)
+            } else {
                 Picker("", selection: $tab) {
                     Text("Chat").tag(Tab.chat)
                     Text("终端").tag(Tab.terminal)
@@ -3809,27 +3819,15 @@ struct PaneDetailView: View {
                 .disabled(!currentPane.hasChat && tab == .terminal)
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal)
-                .padding(.vertical, 8)
-                .background(.ultraThinMaterial)
-                .overlay(alignment: .bottom) { Divider() }
+                .padding(.vertical, 4)
             }
         }
         .simultaneousGesture(immersive ? modeSwipe : nil)
+        .overlay(alignment: .top) {
+            if immersive { immersiveTopBar }
+        }
         .toolbar {
-            if immersive {
-                // Plain title: navigation is the slide gesture
-                // (Muse logic), no sidebar button / chevron.
-                twCompactItem(placement: .principal) {
-                    HStack(spacing: 2) {
-                    Text(detailTitle)
-                        .font(.footnote.weight(.semibold))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 76)
-                                        modeSwitch
-                    }
-                }
-            }
+            if !immersive {
             twCompactItem(placement: .topBarTrailing) {
                 // 文件/Git get always-visible icons beside the …
                 // menu (Muse-style small glyphs); the menu
@@ -3845,51 +3843,9 @@ struct PaneDetailView: View {
                                    secondary: true, width: 24)
                 }
                 .accessibilityLabel("Git")
-                Menu {
-                    if tab == .chat {
-                        Button { chatTool = ChatToolRequest(action: .search) } label: {
-                            Label("在对话中搜索", systemImage: "magnifyingglass")
-                        }
-                        Button { chatTool = ChatToolRequest(action: .outline) } label: {
-                            Label("用户轮次大纲", systemImage: "list.bullet.indent")
-                        }
-                        Button { chatTool = ChatToolRequest(action: .answer) } label: {
-                            Label("检查待作答提问", systemImage: "questionmark.bubble")
-                        }
-                        Divider()
-                    }
-                    Button { showFiles = true } label: {
-                        Label("文件", systemImage: "folder")
-                    }
-                    Button { showModels = true } label: {
-                        Label("模型", systemImage: "cpu")
-                    }
-                    Button { showShares = true } label: {
-                        Label("分享", systemImage: "link")
-                    }
-                    Button { showActions = true } label: {
-                        Label("窗格管理", systemImage: "slider.horizontal.3")
-                    }
-                    Button { showGit = true } label: {
-                        Label("Git", systemImage: "arrow.triangle.branch")
-                    }
-                    Button { showHandoff = true } label: {
-                        Label("交接会话", systemImage: "arrowshape.turn.up.right")
-                    }
-                    Button { showDiffReview = true } label: {
-                        Label("Diff 审查", systemImage: "doc.text.magnifyingglass")
-                    }
-                    Button { showAgents = true } label: {
-                        Label("Agent 调用", systemImage: "point.3.connected.trianglepath.dotted")
-                    }
-                    Button { showApprovals = true } label: {
-                        Label("授权管理", systemImage: "checkmark.shield")
-                    }
-                } label: {
-                    CompactBarIcon(systemName: "ellipsis", width: 27)
+                toolsMenu
                 }
-                .accessibilityLabel("工具")
-                }
+            }
             }
         }
         .onChange(of: chatTool) { _, request in
@@ -3983,6 +3939,98 @@ struct PaneDetailView: View {
         }
     }
 
+    /// Slim floating top row for immersive (compact) width:
+    /// title + Chat|终端 pill + file/Git/… in one 30pt row,
+    /// shifted 9pt up into the safe area so it sits right
+    /// under the Dynamic Island (island bottom ≈ safe-11;
+    /// notch devices only shift 2pt). No full-width
+    /// background, material, divider or shadow — the only
+    /// filled shape is the ~86pt mode capsule, so the
+    /// conversation shows through everywhere else.
+    private var immersiveTopBar: some View {
+        HStack(spacing: 4) {
+            Text(detailTitle)
+                .font(.footnote.weight(.semibold))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: 110, alignment: .leading)
+            modeSwitch
+            Spacer(minLength: 0)
+            Button { showFiles = true } label: {
+                CompactBarIcon(systemName: "folder", secondary: true,
+                               width: 24, height: 30, glyph: 15)
+            }
+            .accessibilityLabel("文件")
+            Button { showGit = true } label: {
+                CompactBarIcon(systemName: "arrow.triangle.branch",
+                               secondary: true, width: 24,
+                               height: 30, glyph: 15)
+            }
+            .accessibilityLabel("Git")
+            toolsMenu
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 30)
+        .offset(y: topBarLift)
+    }
+
+    /// How far the floating row rises into the top safe area.
+    private var topBarLift: CGFloat {
+        let top = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }?.safeAreaInsets.top ?? 0
+        return top >= 54 ? -9 : -2
+    }
+
+    private var toolsMenu: some View {
+        Menu {
+            if tab == .chat {
+                Button { chatTool = ChatToolRequest(action: .search) } label: {
+                    Label("在对话中搜索", systemImage: "magnifyingglass")
+                }
+                Button { chatTool = ChatToolRequest(action: .outline) } label: {
+                    Label("用户轮次大纲", systemImage: "list.bullet.indent")
+                }
+                Button { chatTool = ChatToolRequest(action: .answer) } label: {
+                    Label("检查待作答提问", systemImage: "questionmark.bubble")
+                }
+                Divider()
+            }
+            Button { showFiles = true } label: {
+                Label("文件", systemImage: "folder")
+            }
+            Button { showModels = true } label: {
+                Label("模型", systemImage: "cpu")
+            }
+            Button { showShares = true } label: {
+                Label("分享", systemImage: "link")
+            }
+            Button { showActions = true } label: {
+                Label("窗格管理", systemImage: "slider.horizontal.3")
+            }
+            Button { showGit = true } label: {
+                Label("Git", systemImage: "arrow.triangle.branch")
+            }
+            Button { showHandoff = true } label: {
+                Label("交接会话", systemImage: "arrowshape.turn.up.right")
+            }
+            Button { showDiffReview = true } label: {
+                Label("Diff 审查", systemImage: "doc.text.magnifyingglass")
+            }
+            Button { showAgents = true } label: {
+                Label("Agent 调用", systemImage: "point.3.connected.trianglepath.dotted")
+            }
+            Button { showApprovals = true } label: {
+                Label("授权管理", systemImage: "checkmark.shield")
+            }
+        } label: {
+            CompactBarIcon(systemName: "ellipsis", width: 24,
+                           height: 30, glyph: 15)
+        }
+        .accessibilityLabel("工具")
+    }
+
     /// Compact Chat|终端 switch beside the title in the nav bar
     /// (immersive mode; replaces the floating pill).
     private var modeSwitch: some View {
@@ -4002,7 +4050,7 @@ struct PaneDetailView: View {
         } label: {
             Text(title)
                 .font(.caption2.weight(.semibold))
-                .padding(.horizontal, 4).padding(.vertical, 3)
+                .padding(.horizontal, 5).padding(.vertical, 2)
                 .foregroundStyle(tab == target
                                  ? Color.white : Color.primary.opacity(0.75))
                 .background(tab == target

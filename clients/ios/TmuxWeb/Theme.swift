@@ -207,11 +207,13 @@ struct CompactBarIcon: View {
     /// edges (2026-12-20 ui9 screenshot: back chevron clipped,
     /// … menu off-screen).
     var width: CGFloat = 36
+    var height: CGFloat = 36
+    var glyph: CGFloat = 16
     var body: some View {
         Image(systemName: systemName)
-            .font(.system(size: 16, weight: .medium))
+            .font(.system(size: glyph, weight: .medium))
             .foregroundStyle(secondary ? Color.secondary : Color.primary)
-            .frame(width: width, height: 36)
+            .frame(width: width, height: height)
             .contentShape(Rectangle())
     }
 }
