@@ -1587,6 +1587,7 @@ struct ChatView: View {
         }
         let actions: [String: String] = [
             "bash": "运行命令", "shell": "运行命令", "terminal": "运行命令",
+            "exec": "运行命令",
             "exec_command": "运行命令", "shell_command": "运行命令",
             "run_command": "运行命令", "execute_command": "运行命令",
             "read": "读取文件", "readfile": "读取文件", "read_file": "读取文件",

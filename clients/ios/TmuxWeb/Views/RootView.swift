@@ -3823,7 +3823,11 @@ struct PaneDetailView: View {
         // in Chat, alive in Terminal). In flow, content sits
         // below the row and buttons receive touches.
         VStack(spacing: 0) {
-            if immersive { immersiveTopBar }
+            // zIndex: the row's fade gradient must paint over
+            // Chat text scrolling under it (ui28 title row had
+            // a message line colliding with the title); the
+            // gradient itself ignores touches.
+            if immersive { immersiveTopBar.zIndex(1) }
             Group {
             switch tab {
             case .chat:
@@ -4032,8 +4036,11 @@ struct PaneDetailView: View {
                 stops: [
                     .init(color: Color.twSystemBackground,
                           location: 0),
+                    // Row sits at 0.60...0.80 of this 104pt
+                    // gradient: stay near-opaque through the
+                    // row, fade in the 20pt below it.
                     .init(color: Color.twSystemBackground
-                              .opacity(0.92), location: 0.72),
+                              .opacity(0.96), location: 0.80),
                     .init(color: Color.twSystemBackground
                               .opacity(0), location: 1),
                 ],

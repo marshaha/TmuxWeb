@@ -3677,7 +3677,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   };
   // Summarize typed metadata only. Tool output and free text are never activity signals.
   const toolActions=new Map([
-    ['运行命令',['bash','shell','terminal','exec_command','shell_command','run_command','execute_command']],
+    ['运行命令',['bash','shell','terminal','exec','exec_command','shell_command','run_command','execute_command']],
     ['读取文件',['read','readfile','read_file','readmediafile','view_image']],
     ['编辑文件',['edit','editfile','edit_file','multi_edit','multiedit','apply_patch','patch','str_replace_file','strreplacefile']],
     ['写入文件',['write','write_file','writefile']],['查找文件',['glob','ls','list_directory','globdirectory']],
