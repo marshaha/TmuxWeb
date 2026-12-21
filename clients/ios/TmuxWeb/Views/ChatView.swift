@@ -8,7 +8,8 @@ import UIKit
 /// raised by Chat's composer + menu and handled by PaneDetail,
 /// which owns those sheets.
 enum ChatToolAction {
-    case search, outline, answer, models, files, git, share
+    case search, outline, answer, models, files, git, share,
+         actions, handoff, diff, agents, approvals
 }
 
 struct ChatToolRequest: Equatable {
@@ -356,7 +357,8 @@ struct ChatView: View {
             case .models: showModels = true
             // PaneDetail owns the files/git/share sheets and
             // consumes these itself; leave the request for it.
-            case .files, .git, .share: return
+            case .files, .git, .share, .actions, .handoff,
+                 .diff, .agents, .approvals: return
             }
             toolRequest = nil
         }
@@ -364,8 +366,12 @@ struct ChatView: View {
             PromptCardView(client: client, pane: pane) {
                 Task { await refreshQueue() }
             }
+            .presentationDetents([.medium, .large])
         }
-        .sheet(isPresented: $showOutline) { outlineSheet }
+        .sheet(isPresented: $showOutline) {
+            outlineSheet
+                .presentationDetents([.medium, .large])
+        }
         .sheet(isPresented: $showModels) {
             NavigationStack {
                 ModelPickerView(client: client, pane: pane) { _ in
@@ -378,6 +384,7 @@ struct ChatView: View {
                     }
                 }
             }
+            .presentationDetents([.medium, .large])
         }
         .photosPicker(isPresented: $showPhotoPicker,
                       selection: $photoItems, matching: .images)
@@ -856,6 +863,43 @@ struct ChatView: View {
                 }
                 Button { showModels = true } label: {
                     Label("模型 · \(chipText)", systemImage: "cpu")
+                }
+                // Everything the old top-bar … menu carried, so
+                // no tool is lost by slimming the top bar.
+                Button { showSearch = true } label: {
+                    Label("在对话中搜索", systemImage: "magnifyingglass")
+                }
+                Button { showOutline = true } label: {
+                    Label("用户轮次大纲", systemImage: "list.bullet.indent")
+                }
+                Button { showAnswer = true } label: {
+                    Label("检查待作答提问", systemImage: "questionmark.bubble")
+                }
+                Button {
+                    toolRequest = ChatToolRequest(action: .actions)
+                } label: {
+                    Label("窗格管理", systemImage: "slider.horizontal.3")
+                }
+                Button {
+                    toolRequest = ChatToolRequest(action: .handoff)
+                } label: {
+                    Label("交接会话", systemImage: "arrowshape.turn.up.right")
+                }
+                Button {
+                    toolRequest = ChatToolRequest(action: .diff)
+                } label: {
+                    Label("Diff 审查", systemImage: "doc.text.magnifyingglass")
+                }
+                Button {
+                    toolRequest = ChatToolRequest(action: .agents)
+                } label: {
+                    Label("Agent 调用",
+                          systemImage: "point.3.connected.trianglepath.dotted")
+                }
+                Button {
+                    toolRequest = ChatToolRequest(action: .approvals)
+                } label: {
+                    Label("授权管理", systemImage: "checkmark.shield")
                 }
                 Divider()
                 Button { showFileImporter = true } label: {
@@ -2064,6 +2108,7 @@ struct AttachmentChip: View {
         }
         .sheet(item: $shareItem) { item in
             ShareSheet(url: item.url)
+            .presentationDetents([.medium, .large])
         }
         .alert("无法打开", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("好") { error = nil }

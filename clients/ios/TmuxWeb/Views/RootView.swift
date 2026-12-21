@@ -45,12 +45,13 @@ struct MainTabView: View {
     @AppStorage("lastPaneId") private var lastPaneId = ""
 
     enum ShellPage: String, Identifiable {
-        case home, search, needs, settings
+        case home, search, grid, needs, settings
         var id: String { rawValue }
         var title: String {
             switch self {
             case .home: return "主页"
             case .search: return "搜索"
+            case .grid: return "网格"
             case .needs: return "待处理"
             case .settings: return "设置"
             }
@@ -130,6 +131,7 @@ struct MainTabView: View {
                         }
                     }
             }
+            .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: Binding(
             get: { shareSlug != nil },
@@ -143,12 +145,14 @@ struct MainTabView: View {
                         }
                     }
             }
+            .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: Binding(
             get: { importShareURL != nil },
             set: { if !$0 { importShareURL = nil } })) {
             ImportChatFormView(api: client,
                                initialURL: importShareURL ?? "") {}
+            .presentationDetents([.medium, .large])
         }
         .onChange(of: model.pendingDeepLink) { _, link in
             if let link { consume(link) }
@@ -197,6 +201,7 @@ struct MainTabView: View {
         HStack(spacing: 0) {
             bottomItem(.home, icon: "house", badge: 0)
             bottomItem(.search, icon: "magnifyingglass", badge: 0)
+            bottomItem(.grid, icon: "square.grid.2x2", badge: 0)
             bottomItem(.needs, icon: "bell", badge: needsBadge)
             bottomItem(.settings, icon: "gearshape", badge: 0)
         }
@@ -277,6 +282,11 @@ struct MainTabView: View {
                 self.page = nil
                 open(id)
             })
+        case .grid:
+            GridPageView(client: client) { pane in
+                self.page = nil
+                select(pane)
+            }
         case .needs:
             NeedsYouView(client: client)
         case .settings:
@@ -447,6 +457,26 @@ struct MainTabView: View {
                 select(Pane(id: paneId))
             }
         }
+    }
+}
+
+/// Bottom-bar 网格 tab: fetch panes fresh on open (the shell
+/// keeps no host list), cells default to chat mode, opening a
+/// pane closes the sheet and selects it in the shell.
+struct GridPageView: View {
+    let client: APIClient
+    let onOpenPane: (Pane) -> Void
+    @State private var panes: [Pane] =
+        (OfflineCache.cachedHosts() ?? []).flatMap { $0.panes ?? [] }
+
+    var body: some View {
+        GridWorkspaceView(client: client, panes: panes,
+                          onOpenPane: onOpenPane)
+            .task {
+                if let hosts = try? await client.hosts(refresh: false) {
+                    panes = hosts.flatMap { $0.panes ?? [] }
+                }
+            }
     }
 }
 
@@ -632,26 +662,13 @@ struct PaneListView: View {
     @State private var drawerSheet: DrawerSheet?
 
     enum DrawerSheet: String, Identifiable {
-        case shares, needs, bots, grid, projects, dsh, admin,
-             adminDeep, sleep, snapshots, imports, gridWorkspace,
-             agents, shareGuest
+        case shares, bots, projects
         var id: String { rawValue }
         var title: String {
             switch self {
             case .shares: return "分享链接"
-            case .needs: return "待处理"
             case .bots: return "Bots"
-            case .grid: return "网格"
             case .projects: return "项目"
-            case .dsh: return "结构化聊天"
-            case .admin: return "主机与系统"
-            case .adminDeep: return "系统深度"
-            case .sleep: return "会话休眠"
-            case .snapshots: return "对话快照与恢复"
-            case .imports: return "导入的分享"
-            case .gridWorkspace: return "网格工作区"
-            case .agents: return "Agent 调用"
-            case .shareGuest: return "打开分享链接"
             }
         }
     }
@@ -798,47 +815,13 @@ struct PaneListView: View {
     /// ate half the screen, leaving two list rows visible).
     private var headerBar: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                searchField
-                Group {
-                    Button { setAllExpanded(true) } label: {
-                        Image(systemName: "chevron.down.circle")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    .accessibilityLabel("展开全部")
-                    Button { setAllExpanded(false) } label: {
-                        Image(systemName: "chevron.right.circle")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    .accessibilityLabel("折叠全部")
-                }
-            }
+            searchField
             // Muse logic: 主机/项目/Bot switching lives in the
             // left drawer only; the main list page has no segment
             // tab row, just search (+ workspace tabs when open).
-            if isEmbedded {
-                // Web workspace tabs, mobile form: segment on
-                // its own row, open tabs as a full-width chip
-                // row under it — never squeezed beside the
-                // segment, never eating main-surface space.
-                Picker("分组", selection: Binding(
-                    get: { groupMode },
-                    set: { groupMode = $0 })) {
-                    ForEach(GroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                if !tabs.isEmpty {
-                    tabStrip
-                } else {
-                    HStack {
-                        Spacer()
-                        Text("\(hosts.count) hosts · \(allPanes.count) panes")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                    }
-                }
-            } else if !tabs.isEmpty {
+            // 主机|项目|Bot segment lives in the drawer bottom
+            // controls (lower half), not up here.
+            if !tabs.isEmpty {
                 tabStrip
             }
         }
@@ -996,6 +979,10 @@ struct PaneListView: View {
             }
         }
         twCompactItem(placement: .topBarTrailing) {
+            // Slim …: high-frequency only. 主机与系统/系统深度/
+            // 会话休眠/对话快照/导入的分享/Agent 调用/打开分享链接
+            // live in Settings 功能; 待处理/网格 are bottom-bar
+            // tabs; DSH chats are already in the host tree.
             Menu {
                 Button {
                     showNewSession = true
@@ -1008,80 +995,21 @@ struct PaneListView: View {
                     Label("分享链接", systemImage: "link")
                 }
                 NavigationLink {
-                    NeedsYouView(client: client)
-                } label: {
-                    Label("待处理", systemImage: "bell")
-                }
-                NavigationLink {
                     BotsView(api: client, hosts: hosts, onOpenPane: openPaneById)
                 } label: {
                     Label("Bots", systemImage: "person.2")
-                }
-                NavigationLink {
-                    GridView(client: client, panes: allPanes) { pane in
-                        openPane(pane)
-                    }
-                } label: {
-                    Label("网格", systemImage: "square.grid.2x2")
                 }
                 NavigationLink {
                     ProjectsView(api: client, panes: allPanes, onOpenPane: openPaneById)
                 } label: {
                     Label("项目", systemImage: "folder.badge.gearshape")
                 }
-                NavigationLink {
-                    DSHListView(api: client)
-                } label: {
-                    Label("结构化聊天", systemImage: "bubble.left.and.bubble.right")
+                Divider()
+                Button { setAllExpanded(true) } label: {
+                    Label("展开全部", systemImage: "chevron.down.circle")
                 }
-                NavigationLink {
-                    AdminView(api: client)
-                } label: {
-                    Label("主机与系统", systemImage: "server.rack")
-                }
-                NavigationLink {
-                    AdminDeepView(api: client)
-                } label: {
-                    Label("系统深度", systemImage: "wrench.and.screwdriver")
-                }
-                NavigationLink {
-                    AdminView(api: client, initialSection: .sleep)
-                        .navigationTitle("会话休眠")
-                        .navigationBarTitleDisplayMode(.inline)
-                } label: {
-                    Label("会话休眠", systemImage: "moon.zzz")
-                }
-                NavigationLink {
-                    AdminView(api: client, initialSection: .snapshots)
-                        .navigationTitle("对话快照与恢复")
-                        .navigationBarTitleDisplayMode(.inline)
-                } label: {
-                    Label("对话快照", systemImage: "clock.arrow.circlepath")
-                }
-                NavigationLink {
-                    ImportedChatsView(api: client)
-                } label: {
-                    Label("导入的分享", systemImage: "square.and.arrow.down")
-                }
-                NavigationLink {
-                    GridWorkspaceView(client: client, panes: allPanes) { pane in
-                        // openPane, not gridPane directly:
-                        // embedded (drawer) must swap via
-                        // onSelectEmbedded, not present.
-                        openPane(pane)
-                    }
-                } label: {
-                    Label("网格工作区", systemImage: "rectangle.split.2x2")
-                }
-                NavigationLink {
-                    AgentsView(api: client, paneId: nil)
-                } label: {
-                    Label("Agent 调用", systemImage: "arrow.triangle.branch")
-                }
-                NavigationLink {
-                    ShareGuestView(serverURL: client.config.baseURL)
-                } label: {
-                    Label("打开分享链接", systemImage: "link.badge.plus")
+                Button { setAllExpanded(false) } label: {
+                    Label("折叠全部", systemImage: "chevron.right.circle")
                 }
             } label: {
                 CompactBarIcon(systemName: "ellipsis")
@@ -1090,33 +1018,17 @@ struct PaneListView: View {
         }
     }
 
-    /// Drawer header (Muse-style): close ×, 会话, new session.
+    /// Drawer header: title + counts only. # jump, … menu and
+    /// the 主机|项目|Bot segment live in the bottom controls
+    /// (lower half); new session is the host-header +.
     private var drawerHeader: some View {
-        HStack(spacing: 2) {
-            // No close button: slide/tap the main surface
-            // (Muse logic).
+        HStack(spacing: 6) {
             Text("会话").font(.headline)
             Spacer()
-            Button { showJump = true } label: {
-                CompactBarIcon(systemName: "number",
-                               secondary: true, width: 32)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("按编号跳转")
-            Menu {
-                drawerMenuItems
-            } label: {
-                CompactBarIcon(systemName: "ellipsis",
-                               secondary: true, width: 32)
-            }
-            .accessibilityLabel("更多")
-            Button {
-                showNewSession = true
-            } label: {
-                CompactBarIcon(systemName: "plus", width: 32)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("新建会话")
+            Text("\(hosts.count) hosts · \(allPanes.count) panes")
+                .font(.caption2.monospaced())
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)
@@ -1125,49 +1037,23 @@ struct PaneListView: View {
 
     @ViewBuilder
     private var drawerMenuItems: some View {
+        // High-frequency only; the rest moved to Settings 功能,
+        // the bottom bar (待处理/网格) or the host tree (dsh).
         Button { drawerSheet = .shares } label: {
             Label("分享链接", systemImage: "link")
-        }
-        Button { drawerSheet = .needs } label: {
-            Label("待处理", systemImage: "bell")
         }
         Button { drawerSheet = .bots } label: {
             Label("Bots", systemImage: "person.2")
         }
-        Button { drawerSheet = .grid } label: {
-            Label("网格", systemImage: "square.grid.2x2")
-        }
         Button { drawerSheet = .projects } label: {
             Label("项目", systemImage: "folder.badge.gearshape")
         }
-        Button { drawerSheet = .dsh } label: {
-            Label("结构化聊天",
-                  systemImage: "bubble.left.and.bubble.right")
+        Divider()
+        Button { setAllExpanded(true) } label: {
+            Label("展开全部", systemImage: "chevron.down.circle")
         }
-        Button { drawerSheet = .admin } label: {
-            Label("主机与系统", systemImage: "server.rack")
-        }
-        Button { drawerSheet = .adminDeep } label: {
-            Label("系统深度", systemImage: "wrench.and.screwdriver")
-        }
-        Button { drawerSheet = .sleep } label: {
-            Label("会话休眠", systemImage: "moon.zzz")
-        }
-        Button { drawerSheet = .snapshots } label: {
-            Label("对话快照", systemImage: "clock.arrow.circlepath")
-        }
-        Button { drawerSheet = .imports } label: {
-            Label("导入的分享", systemImage: "square.and.arrow.down")
-        }
-        Button { drawerSheet = .gridWorkspace } label: {
-            Label("网格工作区", systemImage: "rectangle.split.2x2")
-        }
-        Button { drawerSheet = .agents } label: {
-            Label("Agent 调用",
-                  systemImage: "arrow.triangle.branch")
-        }
-        Button { drawerSheet = .shareGuest } label: {
-            Label("打开分享链接", systemImage: "link.badge.plus")
+        Button { setAllExpanded(false) } label: {
+            Label("折叠全部", systemImage: "chevron.right.circle")
         }
     }
 
@@ -1175,34 +1061,12 @@ struct PaneListView: View {
     private func drawerSheetContent(_ sheet: DrawerSheet) -> some View {
         switch sheet {
         case .shares: SharesView(api: client)
-        case .needs: NeedsYouView(client: client)
         case .bots:
             BotsView(api: client, hosts: hosts,
                      onOpenPane: openPaneById)
-        case .grid:
-            GridView(client: client, panes: allPanes) { pane in
-                drawerSheet = nil
-                openPane(pane)
-            }
         case .projects:
             ProjectsView(api: client, panes: allPanes,
                          onOpenPane: openPaneById)
-        case .dsh: DSHListView(api: client)
-        case .admin: AdminView(api: client)
-        case .adminDeep: AdminDeepView(api: client)
-        case .sleep:
-            AdminView(api: client, initialSection: .sleep)
-        case .snapshots:
-            AdminView(api: client, initialSection: .snapshots)
-        case .imports: ImportedChatsView(api: client)
-        case .gridWorkspace:
-            GridWorkspaceView(client: client, panes: allPanes) { pane in
-                drawerSheet = nil
-                openPane(pane)
-            }
-        case .agents: AgentsView(api: client, paneId: nil)
-        case .shareGuest:
-            ShareGuestView(serverURL: client.config.baseURL)
         }
     }
 
@@ -1214,8 +1078,50 @@ struct PaneListView: View {
             drawerHeader
             headerBar
             paneList
+            Divider()
+            drawerBottomControls
         }
         .background(Color.twSystemBackground)
+    }
+
+    /// Lower-half controls, directly above the shell bottom
+    /// bar: 主机|项目|Bot segment, then # jump + … on one row.
+    private var drawerBottomControls: some View {
+        VStack(spacing: 8) {
+            Picker("分组", selection: Binding(
+                get: { groupMode },
+                set: { groupMode = $0 })) {
+                ForEach(GroupMode.allCases, id: \.self) {
+                    Text($0.rawValue).tag($0)
+                }
+            }
+            .pickerStyle(.segmented)
+            HStack(spacing: 4) {
+                Button { showJump = true } label: {
+                    Label("按编号跳转", systemImage: "number")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                Menu {
+                    drawerMenuItems
+                } label: {
+                    Label("更多", systemImage: "ellipsis")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(height: 32)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("更多")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+        .background(Color.twGroupedBackground)
     }
 
     /// Push targets the list page reaches by navigation are
@@ -1247,6 +1153,7 @@ struct PaneListView: View {
                             }
                         }
                 }
+                .presentationDetents([.medium, .large])
             }
             .sheet(item: $drawerSheet) { sheet in
                 NavigationStack {
@@ -1259,6 +1166,7 @@ struct PaneListView: View {
                             }
                         }
                 }
+                .presentationDetents([.medium, .large])
             }
             .sheet(item: $presentedImport) { chat in
                 NavigationStack {
@@ -1269,6 +1177,7 @@ struct PaneListView: View {
                             }
                         }
                 }
+                .presentationDetents([.medium, .large])
             }
     }
 
@@ -1375,6 +1284,7 @@ struct PaneListView: View {
                         }
                     }
                 }
+                .presentationDetents([.medium, .large])
             }
     }
 
@@ -1520,6 +1430,7 @@ struct PaneListView: View {
                         importedChats = imported.chats ?? []
                     }
                 }
+                .presentationDetents([.medium, .large])
             }
             .confirmationDialog("移除「\(removingImport?.displayName ?? "")」？",
                                 isPresented: Binding(
@@ -1572,18 +1483,13 @@ struct PaneListView: View {
                 Text(closeCandidate?.displayTitle ?? "")
             }
             .sheet(isPresented: $showNewSession) {
-                NavigationStack {
-                    NewSessionView(api: client, hosts: hosts) { _ in
-                        showNewSession = false
-                        Task { await load(refresh: true) }
-                    }
-                    .navigationTitle("新建会话")
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("取消") { showNewSession = false }
-                        }
-                    }
+                // NewSessionView owns its NavigationStack +
+                // 取消/创建; wrapping it again showed two 取消.
+                NewSessionView(api: client, hosts: hosts) { _ in
+                    showNewSession = false
+                    Task { await load(refresh: true) }
                 }
+                .presentationDetents([.medium, .large])
             }
             .fullScreenCover(item: $gridPane) { pane in
                 NavigationStack {
@@ -1592,6 +1498,7 @@ struct PaneListView: View {
             }
             .sheet(item: $sheetKind) { kind in
                 sheetContent(kind)
+                .presentationDetents([.medium, .large])
             }
     }
 
@@ -1606,6 +1513,7 @@ struct PaneListView: View {
             }
             .sheet(item: $botActivity) { target in
                 botActivityContent(target)
+                .presentationDetents([.medium, .large])
             }
             .task(id: search) { await sidebarContentSearch() }
             .onChange(of: search) { _, _ in
@@ -1746,16 +1654,6 @@ struct PaneListView: View {
                         }
                     }
                 }
-                Button {
-                    showNewSession = true
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 5).padding(.vertical, 2)
-                        .background(.quaternary, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("新建会话")
             }
             .padding(.leading, 16)
             .padding(.trailing, 16)
@@ -2143,26 +2041,10 @@ struct PaneListView: View {
                 Text(group.name)
                     .font(.system(size: 15, weight: .medium)).lineLimit(1)
                 Spacer()
-                Text("\(windowGroups(group.panes).count) windows")
+                // Rename/new pane live in the long-press menu;
+                // # search replaces the old right-side trio.
+                Text("\(windowGroups(group.panes).count)")
                     .font(.caption2.monospaced()).foregroundStyle(.tertiary)
-                Button {
-                    sessionRenameText = group.name
-                    sessionRename = (host: host.id, session: group.name)
-                } label: {
-                    Image(systemName: "pencil").font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("改会话名")
-                Button {
-                    newPaneAgent = ""
-                    newPaneAnchor = group.panes.first
-                } label: {
-                    Image(systemName: "plus").font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("在此会话新建 pane")
             }
         }
         .buttonStyle(.plain)
@@ -2211,15 +2093,6 @@ struct PaneListView: View {
                 Text(win.label).font(.footnote).foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
-                Button {
-                    windowRenameText = win.name
-                    windowRenamePane = win.panes.first
-                } label: {
-                    Image(systemName: "pencil").font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("改窗口名")
                 Text("\(win.panes.count)")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -2544,54 +2417,31 @@ struct PaneListView: View {
         }
     }
 
+    /// No intermediate "dsh" row: host -> workspace -> chat
+    /// directly (the chats already live in the host tree).
+    /// 添加工作区 is in each workspace row's long-press menu.
     @ViewBuilder
     private func dshGroup(host: Host, sessions: [DSHSession]) -> some View {
         let key = "dsh-groups:\(host.id)"
         let groups = dshGroups(host: host, sessions: sessions)
             .filter { !isSearching || !$0.chats.isEmpty }
-        HStack(spacing: 6) {
-            Button {
-                toggle(key, default: true)
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: isExpanded(key, default: true)
-                          ? "chevron.down" : "chevron.right")
-                        .font(.caption2).foregroundStyle(.secondary)
-                        .frame(width: 12)
-                    Image(systemName: "bubble.left.and.bubble.right")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Text("dsh").font(.subheadline.weight(.medium))
-                    Spacer()
-                    Text("\(sessions.count)").font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            Button {
-                // Web prefills the parent of a known workspace path.
-                let near = (host.dshWorkspaces ?? [])
-                    .compactMap { $0.path }
-                    .first { $0.hasPrefix("/") } ?? ""
-                if let slash = near.lastIndex(of: "/") {
-                    dshNewWorkspacePath = String(near[...slash])
-                } else {
-                    dshNewWorkspacePath = "/"
-                }
-            } label: {
-                Image(systemName: "plus").font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("添加 dsh 工作区")
+        let shown = cappedCount(key: key, total: groups.count)
+        ForEach(Array(groups.prefix(shown))) { group in
+            dshWorkspaceRow(host: host, group: group)
         }
-        if isExpanded(key, default: true) {
-            let shown = cappedCount(key: key, total: groups.count)
-            ForEach(Array(groups.prefix(shown))) { group in
-                dshWorkspaceRow(host: host, group: group)
-            }
-            moreRowsButton(key: key, total: groups.count, shown: shown,
-                           leading: 30)
+        moreRowsButton(key: key, total: groups.count, shown: shown,
+                       leading: 16)
+    }
+
+    private func addDSHWorkspace(host: Host) {
+        // Web prefills the parent of a known workspace path.
+        let near = (host.dshWorkspaces ?? [])
+            .compactMap { $0.path }
+            .first { $0.hasPrefix("/") } ?? ""
+        if let slash = near.lastIndex(of: "/") {
+            dshNewWorkspacePath = String(near[...slash])
+        } else {
+            dshNewWorkspacePath = "/"
         }
     }
 
@@ -2617,38 +2467,14 @@ struct PaneListView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            if group.managed {
-                Button {
-                    dshRenameText = group.label
-                    dshRenameWorkspace = DSHWorkspace(id: group.id,
-                                                      title: group.label,
-                                                      path: group.path)
-                } label: {
-                    Image(systemName: "pencil").font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("改工作区名")
-                Button {
-                    dshRemoveWorkspace = group
-                } label: {
-                    Image(systemName: "trash").font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("移除工作区")
-                Button {
-                    dshNewChat(workspaceId: group.id)
-                } label: {
-                    Image(systemName: "plus").font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("在此工作区新建对话")
-            }
+            // Rename/remove/new chat: long-press menu below.
         }
-        .padding(.leading, 18)
         .contextMenu {
+            Button {
+                addDSHWorkspace(host: host)
+            } label: {
+                Label("添加 dsh 工作区…", systemImage: "folder.badge.plus")
+            }
             if group.managed {
                 Button {
                     dshNewChat(workspaceId: group.id)
@@ -2676,7 +2502,7 @@ struct PaneListView: View {
                 dshChatRow(session)
             }
             moreRowsButton(key: group.key, total: group.chats.count,
-                           shown: shown, leading: 48)
+                           shown: shown, leading: 30)
         }
     }
 
@@ -2713,27 +2539,9 @@ struct PaneListView: View {
                     }
                 }
             }
-            if session.managed == true {
-                Button {
-                    dshRenameText = session.displayTitle
-                    dshRenameChat = session
-                } label: {
-                    Image(systemName: "pencil").font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("改对话名")
-                Button {
-                    dshArchiveChat = session
-                } label: {
-                    Image(systemName: "trash").font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("归档对话")
-            }
+            // Rename/archive: long-press menu below.
         }
-        .padding(.leading, 36)
+        .padding(.leading, 18)
         .contextMenu {
             if session.managed == true {
                 Button {
@@ -3875,24 +3683,13 @@ struct PaneDetailView: View {
             chipRowFrames = $0
         }
         .toolbar {
-            if !immersive {
+            // Chat top bar is title + Chat|终端 only; tools live
+            // in the composer + menu. Terminal mode has no
+            // composer, so the … menu stays there (also the
+            // only route for panes without chat).
+            if !immersive && tab == .terminal {
             twCompactItem(placement: .topBarTrailing) {
-                // 文件/Git get always-visible icons beside the …
-                // menu (Muse-style small glyphs); the menu
-                // keeps the full tool list for discovery.
-                HStack(spacing: 0) {
-                Button { showFiles = true } label: {
-                    CompactBarIcon(systemName: "folder", secondary: true,
-                                   width: 24)
-                }
-                .accessibilityLabel("文件")
-                Button { showGit = true } label: {
-                    CompactBarIcon(systemName: "arrow.triangle.branch",
-                                   secondary: true, width: 24)
-                }
-                .accessibilityLabel("Git")
                 toolsMenu
-                }
             }
             }
         }
@@ -3904,6 +3701,11 @@ struct PaneDetailView: View {
             case .files: showFiles = true
             case .git: showGit = true
             case .share: showShares = true
+            case .actions: showActions = true
+            case .handoff: showHandoff = true
+            case .diff: showDiffReview = true
+            case .agents: showAgents = true
+            case .approvals: showApprovals = true
             case .search, .outline, .answer, .models: return
             }
             chatTool = nil
@@ -3914,6 +3716,7 @@ struct PaneDetailView: View {
                     .navigationTitle("文件")
                     .toolbar { closeButton { showFiles = false } }
             }
+            .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showModels) {
             NavigationStack {
@@ -3921,6 +3724,7 @@ struct PaneDetailView: View {
                     .navigationTitle("模型")
                     .toolbar { closeButton { showModels = false } }
             }
+            .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showShares) {
             NavigationStack {
@@ -3928,6 +3732,7 @@ struct PaneDetailView: View {
                     .navigationTitle("分享链接")
                     .toolbar { closeButton { showShares = false } }
             }
+            .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showActions) {
             NavigationStack {
@@ -3935,6 +3740,7 @@ struct PaneDetailView: View {
                     .navigationTitle("窗格管理")
                     .toolbar { closeButton { showActions = false } }
             }
+            .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showGit) {
             NavigationStack {
@@ -3942,6 +3748,7 @@ struct PaneDetailView: View {
                     .navigationTitle("Git")
                     .toolbar { closeButton { showGit = false } }
             }
+            .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showHandoff) {
             NavigationStack {
@@ -3949,6 +3756,7 @@ struct PaneDetailView: View {
                     .navigationTitle("交接会话")
                     .toolbar { closeButton { showHandoff = false } }
             }
+            .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showDiffReview) {
             NavigationStack {
@@ -3956,6 +3764,7 @@ struct PaneDetailView: View {
                     .navigationTitle("Diff 审查")
                     .toolbar { closeButton { showDiffReview = false } }
             }
+            .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showApprovals) {
             NavigationStack {
@@ -3963,6 +3772,7 @@ struct PaneDetailView: View {
                     .navigationTitle("授权管理")
                     .toolbar { closeButton { showApprovals = false } }
             }
+            .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showAgents) {
             NavigationStack {
@@ -3970,6 +3780,7 @@ struct PaneDetailView: View {
                     .navigationTitle("Agent 调用")
                     .toolbar { closeButton { showAgents = false } }
             }
+            .presentationDetents([.medium, .large])
         }
         .task {
             if let recents = try? await client.recentList(limit: 50) {
@@ -4010,21 +3821,14 @@ struct PaneDetailView: View {
                 .font(.footnote.weight(.semibold))
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .frame(maxWidth: 110, alignment: .leading)
+                .frame(maxWidth: 200, alignment: .leading)
             modeSwitch
             Spacer(minLength: 0)
-            Button { showFiles = true } label: {
-                CompactBarIcon(systemName: "folder", secondary: true,
-                               width: 24, height: 30, glyph: 15)
+            // Chat: title + Chat|终端 only, tools in composer +.
+            // Terminal has no composer, keep … there.
+            if tab == .terminal {
+                toolsMenu
             }
-            .accessibilityLabel("文件")
-            Button { showGit = true } label: {
-                CompactBarIcon(systemName: "arrow.triangle.branch",
-                               secondary: true, width: 24,
-                               height: 30, glyph: 15)
-            }
-            .accessibilityLabel("Git")
-            toolsMenu
         }
         .padding(.horizontal, 12)
         .frame(height: 21)
