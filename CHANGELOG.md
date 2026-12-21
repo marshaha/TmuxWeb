@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.101.0
+
+- Codex、Claude Code、Kimi 和 Hermes 的 Chat 在最近一轮显示工具执行步骤。摘要显示最近的动作和失败数，点开可查看最近 32 次调用的名称、时间和返回状态。仅展示原生事件，不显示参数、命令正文、工具输出或思考内容。
+- 步骤独立于聊天消息和回执。只有工具状态变化时可增量刷新，保留展开状态，不占 500 条消息名额。
+
 ## 0.100.2
 
 - iOS 终端模式按 Termius 重做：深色底、绿色等宽无底色文字键行（esc tab ctrl alt ^C ^| ^S ^Z + 右侧四格按钮）；扩展垫 Keypad|Snippets|History|Themes 分段（Keypad 网格含 shift tab/附件/符号/home/pgUp/pgDn/end/paste/del/ins/F1-F12/^_/^L/Alt-r/^X^X 与 Customize/Password 行，Snippets 空态+Create 并接快捷语，History 搜索+本地命令历史，Themes 字号/字体/主题卡网格，Termius Dark/Light、Flexoki、Kanagawa、Dracula、Nord 等可选并生效终端配色）。

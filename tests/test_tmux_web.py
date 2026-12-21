@@ -5437,6 +5437,26 @@ class TmuxWebTests(unittest.TestCase):
         self.assertTrue(all(result.status_code == 200 for result in results))
         self.assertEqual(calls, [("%4", 300, False)])
 
+    def test_step_only_poll_updates_without_replaying_bubbles(self):
+        self.login()
+        data = dict(provider="codex", pane="%4", session_id="session_steps", mtime=1,
+                    messages=[dict(id="u",role="user",text="hello",timestamp=1)],
+                    tool_steps=dict(anchor="u",items=[dict(name="exec_command",status="called")]))
+        self.tmux.transcript = lambda *args, **kw: dict(data)
+        url = "/api/panes/%254/transcript"
+        first = self.client.get(url).json()
+        data["tool_steps"]["items"][0]["status"] = "returned"
+        update = self.client.get(url,params=dict(since="u",sig=first["signature"])).json()
+        self.assertTrue(update["incremental"])
+        self.assertEqual(update["messages"], [])
+        self.assertEqual(update["tool_steps"]["items"][0]["status"],"returned")
+        self.assertTrue(update["waiting"])
+        self.assertTrue(self.client.get(url,params=dict(since="u",sig=update["signature"])).json()["unchanged"])
+        data["messages"][0]["text"]="changed"
+        data["mtime"]=2
+        response = self.client.get(url,params=dict(since="u",sig=update["signature"])).json()
+        self.assertEqual(response["messages"][0]["text"],"changed")
+
     def test_kimi_recovery_does_not_merge_sessions_with_identical_anchors(self):
         self.login()
         data = dict(provider="kimi", pane="%4", session_id="session_initial", mtime=1,

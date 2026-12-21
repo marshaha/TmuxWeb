@@ -569,11 +569,103 @@ def compaction_record(key, timestamp, before=None, after=None, *, automatic=Fals
 CLAUDE_COMMAND = re.compile(r"<command-name>(/[^<\s]{1,64})</command-name>(?:.*?<command-args>(.*?)</command-args>)?", re.S)
 
 
+# Keep operational metadata out of the conversation used by search, handoff,
+# waiting, queue acknowledgement and MCP. A result confirms a return, not success.
+STEP_LIMIT = 32
+QUESTION_TOOLS = ("askuserquestion", "ask_user", "request_user_input", "request_user_input_async", "clarify")
+
+
+def tool_failed(result):
+    if not isinstance(result, dict):
+        return False
+    return (result.get("is_error") is True or result.get("isError") is True or bool(result.get("error"))
+            or result.get("success") is False or result.get("status") in ("failed", "error", "cancelled")
+            or any(type(result.get(k)) is int and result[k] != 0 for k in ("exit_code", "exitCode")))
+
+
+class ToolSteps(object):
+    """Bounded, single-pass pairing across forward and reverse transcript readers."""
+    def __init__(self, reverse=False):
+        self.reverse = reverse
+        self.rows = deque()
+        self.calls = {}
+        self.results = {}
+        self.closed = self.truncated = False
+
+    def user(self):
+        if self.reverse:
+            self.closed = True
+        else:
+            self.calls.clear()
+            self.rows.clear()
+            self.truncated = False
+
+    def call(self, key, name, stamp):
+        if self.closed or not isinstance(name, str) or not isinstance(key, str) or not key or len(key) > 512:
+            return
+        if key in self.calls or name.lower().split(".")[-1] in QUESTION_TOOLS:
+            return
+        if len(self.rows) >= STEP_LIMIT:
+            self.truncated = True
+            if self.reverse:
+                self.closed = True
+                return
+            self.calls.pop(self.rows.popleft(), None)
+        # No input, output, command, free-form description or model reasoning.
+        safe = name if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,119}", name) else "tool"
+        row = dict(name=safe, status=self.results.pop(key, "called"))
+        if type(stamp) in (float, int) or (isinstance(stamp, str) and len(stamp) <= 40):
+            row["timestamp"] = stamp
+        self.calls[key] = row
+        self.rows.append(key)
+
+    def result(self, key, failed):
+        if self.closed or not isinstance(key, str) or not key or len(key) > 512:
+            return
+        status = "failed" if failed else "returned"
+        if self.reverse:
+            if len(self.results) < STEP_LIMIT * 2:
+                self.results.setdefault(key, status)
+        elif key in self.calls:
+            self.calls[key]["status"] = status
+
+    def openai(self, message, stamp):
+        if self.closed or not isinstance(message, dict):
+            return
+        if message.get("role") == "tool":
+            self.result(message.get("tool_call_id"), tool_failed(message))
+            return
+        if message.get("role") != "assistant":
+            return
+        calls = message.get("tool_calls")
+        if isinstance(calls, str) and len(calls) <= 262144:
+            try:
+                calls = json.loads(calls)
+            except (ValueError, RecursionError):
+                return
+        if not isinstance(calls, list):
+            return
+        for call in (reversed(calls) if self.reverse else calls):
+            if isinstance(call, dict):
+                fn = call.get("function") or call
+                if isinstance(fn, dict):
+                    self.call(call.get("id"), fn.get("name"), stamp)
+
+    def attach(self, messages):
+        if not self.rows or not messages:
+            return {}
+        anchor = next((m["id"] for m in reversed(messages) if m.get("role") == "user"), None)
+        keys = reversed(self.rows) if self.reverse else self.rows
+        return {"tool_steps": {"anchor": anchor, "truncated": self.truncated,
+                               "items": [self.calls[key] for key in keys]}}
+
+
 def parse_claude(lines, limit, session_id="", mtime=0):
     """Parse Claude Code JSONL. ``lines`` must be newest-first."""
     max_records = limit_cap(limit)
     records = []
     seen = set()
+    steps = ToolSteps(reverse=True)
     has_more = False
     for line in lines:
         try:
@@ -592,10 +684,20 @@ def parse_claude(lines, limit, session_id="", mtime=0):
                 seen.add(record["id"])
                 records.append(record)
             continue
-        if role not in ("user", "assistant") or not uuid or uuid in seen:
+        if role not in ("user", "assistant") or (uuid and uuid in seen):
             continue
         content = (event.get("message") or {}).get("content")
         batch = []
+        if not steps.closed and isinstance(content, list):
+            for block in reversed(content):
+                if not isinstance(block, dict):
+                    continue
+                if role == "assistant" and block.get("type") == "tool_use":
+                    steps.call(block.get("id"), block.get("name"), event.get("timestamp"))
+                if role == "user" and block.get("type") == "tool_result":
+                    steps.result(block.get("tool_use_id"), tool_failed(block))
+        if not uuid:
+            continue
         if role == "assistant" and isinstance(content, list):
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "AskUserQuestion":
@@ -610,6 +712,8 @@ def parse_claude(lines, limit, session_id="", mtime=0):
             if command:
                 text = (command[1] + " " + (command[2] or "").strip()).strip()
         if text and not text.startswith(CLAUDE_SKIP_PREFIXES):
+            if role == "user":
+                steps.user()
             final = role == "assistant" and event["message"].get("stop_reason") == "end_turn"
             batch.insert(0, {"id": uuid, "role": role, "text": text, "timestamp": event.get("timestamp"),
                              **({"turn_final": True} if final else {})})
@@ -621,7 +725,7 @@ def parse_claude(lines, limit, session_id="", mtime=0):
             break
     records = records[:max_records]
     records.reverse()
-    return {"provider": "claude", "session_id": session_id, "messages": records,
+    return {"provider": "claude", "session_id": session_id, "messages": records, **steps.attach(records),
             "mtime": mtime, "has_more": has_more}
 
 
@@ -676,6 +780,7 @@ def parse_codex(lines, limit, session_id="", mtime=0):
     seen = set()
     model = ""
     pending = {}
+    steps = ToolSteps()
     delivered_question = None
     for line in lines:
         try:
@@ -708,6 +813,22 @@ def parse_codex(lines, limit, session_id="", mtime=0):
         payload = event.get("payload") or {}
         if not isinstance(payload, dict):
             continue
+        kind = payload.get("type")
+        if kind in ("function_call", "custom_tool_call"):
+            steps.call(payload.get("call_id"), payload.get("name"), event.get("timestamp"))
+        elif kind in ("web_search_call", "local_shell_call", "image_generation_call"):
+            key = payload.get("call_id") or payload.get("id")
+            steps.call(key, kind[:-5], event.get("timestamp"))
+            if payload.get("status") in ("completed", "failed", "cancelled"):
+                steps.result(key, tool_failed(payload))
+        elif kind in ("function_call_output", "custom_tool_call_output"):
+            output = payload.get("output")
+            failed = tool_failed(payload) or tool_failed(output)
+            if isinstance(output, str):
+                # Only the runner's exit-code envelope, never words in stdout.
+                match = re.search(r"(?m)^Process exited with code (-?\d+)\r?$", output[:320].split("Output:",1)[0])
+                failed = failed or bool(match and match.group(1) != "0")
+            steps.result(payload.get("call_id"), failed)
         if payload.get("type") == "function_call" and payload.get("name") in (
                 "request_user_input", "request_user_input_async", "functions.request_user_input",
                 "functions.request_user_input_async"):
@@ -731,10 +852,12 @@ def parse_codex(lines, limit, session_id="", mtime=0):
         if message_id in seen:
             continue
         seen.add(message_id)
+        if payload["role"] == "user":
+            steps.user()
         records.append({"id": message_id, "role": payload["role"], "text": text,
                         "timestamp": event.get("timestamp"),
                         **({"turn_final": True} if payload.get("phase")=="final_answer" else {})})
-    return {"provider": "codex", "session_id": session_id, "model": model,
+    return {"provider": "codex", "session_id": session_id, "model": model, **steps.attach(records),
             "async_question_record": delivered_question,
             "open_questions": [{"id": item["id"], "text": item["text"]} for item in pending.values()],
             "messages": list(records)[-cap:], "mtime": mtime, "has_more": len(records) > cap}
@@ -827,6 +950,7 @@ def parse_kimi(lines, limit, session_id="", mtime=0):
         seq += 1
         items.append(record)
 
+    steps = ToolSteps(reverse=True)
     step_parts: dict[str, list[str]] = {}
     step_time: dict[str, float] = {}
     step_order: list[str] = []
@@ -856,6 +980,8 @@ def parse_kimi(lines, limit, session_id="", mtime=0):
             meta = envelope.get("meta") or {}
             role = message.get("role")
             source = meta.get("source")
+            if role == "tool" or source == "llm":
+                steps.openai(message, _kimi_time(event.get("time")))
             if role == "user" and source != "input":
                 continue
             if role == "assistant" and source != "llm":
@@ -865,6 +991,8 @@ def parse_kimi(lines, limit, session_id="", mtime=0):
             text = content_text(message.get("content"), ("text",))
             if not text:
                 continue
+            if role == "user":
+                steps.user()
             message_id = meta.get("userMessageId") or meta.get("messageId")
             if not message_id:
                 import hashlib
@@ -876,6 +1004,7 @@ def parse_kimi(lines, limit, session_id="", mtime=0):
             message = event.get("message") or {}
             role = message.get("role")
             origin = (message.get("origin") or {}).get("kind")
+            steps.openai(message, _kimi_time(event.get("time")))
             if role not in ("user", "assistant"):
                 continue
             if role == "user" and origin and origin != "user":
@@ -883,6 +1012,8 @@ def parse_kimi(lines, limit, session_id="", mtime=0):
             text = content_text(message.get("content"), ("text",))
             if not text:
                 continue
+            if role == "user":
+                steps.user()
             message_id = message.get("id") or message.get("promptId") or ""
             if not message_id:
                 import hashlib
@@ -890,8 +1021,14 @@ def parse_kimi(lines, limit, session_id="", mtime=0):
                     ("%s:%s" % (event.get("time"), text)).encode()).hexdigest()
             add({"id": str(message_id), "role": role, "text": text,
                  "timestamp": _kimi_time(event.get("time"))})
-        elif kind == "context.append_loop_event":                  # kimi 2.x assistant stream
-            inner = event.get("event") or {}
+        elif kind in ("context.append_loop_event", "tool.call", "tool.result"):
+            inner = (event.get("event") or {}) if kind == "context.append_loop_event" else event
+            if not isinstance(inner, dict):
+                continue
+            if inner.get("type") == "tool.call":
+                steps.call(inner.get("toolCallId"), inner.get("name"), _kimi_time(event.get("time")))
+            elif inner.get("type") == "tool.result":
+                steps.result(inner.get("toolCallId"), tool_failed(inner) or tool_failed(inner.get("result")))
             if inner.get("type") != "content.part":
                 continue
             part = inner.get("part") or {}
@@ -929,7 +1066,7 @@ def parse_kimi(lines, limit, session_id="", mtime=0):
             has_more = True
             break
     records.reverse()
-    return {"provider": "kimi", "session_id": session_id, "messages": records,
+    return {"provider": "kimi", "session_id": session_id, "messages": records, **steps.attach(records),
             "mtime": mtime, "has_more": has_more}
 
 
@@ -970,6 +1107,55 @@ def _hermes_session(connection, cwd, hint):
         ).fetchone()
 
 
+# Read a bounded slice for tool metadata independently of the visible message
+# limit. The same SQL runs locally and over SSH. Never export tool bodies or
+# argument JSON, even between the database and the remote transcript reader.
+HERMES_STEPS_SQL = """
+WITH chat AS (
+    SELECT id, role, content, timestamp, __FINAL__ AS turn_final
+    FROM messages WHERE session_id=?1 AND active=1 AND role IN ('user','assistant')
+    AND coalesce(content,'')<>'' ORDER BY id DESC LIMIT ?2
+), recent AS (
+    SELECT id, role, timestamp, tool_call_id, tool_name,
+           CASE WHEN role='assistant' AND length(tool_calls)<=262144 THEN tool_calls END AS calls,
+           CASE WHEN role='tool' THEN substr(content,1,4096) END AS result
+    FROM messages WHERE session_id=?1 AND active=1 ORDER BY id DESC LIMIT 96
+), events AS (
+    SELECT id, role, timestamp, tool_call_id AS call_id, tool_name AS name,
+           CASE WHEN json_valid(result) THEN
+              json_extract(result,'$.is_error')=1 OR json_extract(result,'$.isError')=1
+              OR json_extract(result,'$.exit_code')!=0 OR json_extract(result,'$.success')=0
+              OR length(json_extract(result,'$.error'))>0 END AS failed, 0 AS idx
+    FROM recent WHERE role='tool'
+    UNION ALL
+    SELECT r.id, 'call', r.timestamp, json_extract(j.value,'$.id'),
+           coalesce(json_extract(j.value,'$.function.name'),json_extract(j.value,'$.name')), 0, j.key
+    FROM recent r JOIN json_each(CASE WHEN json_valid(r.calls) THEN r.calls ELSE '[]' END) j
+    WHERE j.type='object' AND j.key < 64
+)
+SELECT id, role, content, timestamp, turn_final, NULL AS call_id, NULL AS name, NULL AS failed, -1 AS idx FROM chat
+UNION ALL
+SELECT id, role, NULL, timestamp, 0, substr(call_id,1,512), substr(name,1,120), failed, idx FROM events
+ORDER BY id DESC, idx DESC
+"""
+
+
+def hermes_rows(connection, sid, limit):
+    columns = {r[1] for r in connection.execute("PRAGMA table_info(messages)")}
+    final = ("(finish_reason IN ('stop','end_turn') AND COALESCE(tool_calls,'') IN ('','null','[]'))"
+             if {"finish_reason", "tool_calls"} <= columns else "0")
+    if {"tool_calls", "tool_call_id", "tool_name"} <= columns:
+        try:
+            return connection.execute(HERMES_STEPS_SQL.replace("__FINAL__", final), (sid, limit)).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such function: json" not in str(exc) and "no such table: json" not in str(exc):
+                raise
+    return connection.execute(
+        "SELECT id, role, content, timestamp, " + final + " AS turn_final FROM messages "
+        "WHERE session_id=? AND active=1 AND role IN ('user','assistant') "
+        "AND coalesce(content,'')<>'' ORDER BY id DESC LIMIT ?", (sid, limit)).fetchall()
+
+
 def read_hermes(home, cwd, limit, hint=None):
     db_path = Path(home) / ".hermes" / "state.db"
     if not db_path.exists():
@@ -980,38 +1166,50 @@ def read_hermes(home, cwd, limit, hint=None):
         if session is None:
             raise TranscriptError("Hermes session not found")
         session_id = session["id"]
-        columns = {r[1] for r in connection.execute("PRAGMA table_info(messages)")}
-        final = ", (finish_reason IN ('stop','end_turn') AND COALESCE(tool_calls,'') IN ('','null','[]')) AS turn_final" if {"finish_reason","tool_calls"} <= columns else ""
-        rows = connection.execute(
-            f"SELECT id, role, content, timestamp{final} FROM messages WHERE session_id = ? AND active = 1 "
-            "AND role IN ('user','assistant') AND COALESCE(content,'') <> '' ORDER BY id DESC LIMIT ?",
-            (session_id, max(1, min(int(limit), 1000))),
-        ).fetchall()
+        rows = hermes_rows(connection, session_id, max(1, min(int(limit), 1000)))
     return parse_hermes_rows([dict(row) for row in rows], limit, session_id, _mtime(db_path))
 
 
 def parse_hermes_rows(rows, limit, session_id="", mtime=0):
     """Rows from state.db messages (id, role, content, timestamp), newest first."""
+    steps = ToolSteps(reverse=True)
+    declared = {row.get("call_id") for row in rows if row.get("role") == "call"}
+    for row in rows:
+        role = row.get("role")
+        if role == "user" and (row.get("content") or "").strip():
+            break
+        if role == "tool":
+            key = row.get("call_id") or row.get("tool_call_id") or "row-" + str(row.get("id"))
+            steps.result(key, bool(row.get("failed")) or tool_failed(row))
+            # Some Hermes versions persist just the tool result and its name.
+            if key not in declared and (row.get("name") or row.get("tool_name")):
+                steps.call(key, row.get("name") or row.get("tool_name"), row.get("timestamp"))
+        elif role == "call":
+            steps.call(row.get("call_id"), row.get("name"), row.get("timestamp"))
+        elif role == "assistant":
+            steps.openai(row, row.get("timestamp"))
     messages = [
         {"id": str(row.get("id")), "role": row.get("role"), "text": row.get("content"),
          "timestamp": row.get("timestamp"), **({"turn_final": True} if row.get("role")=="assistant" and row.get("turn_final")==1 else {})}
         for row in reversed(rows)
-        if (row.get("content") or "").strip()
+        if row.get("role") in ("user", "assistant") and (row.get("content") or "").strip()
     ]
     cap = limit_cap(limit)
-    return {"provider": "hermes", "session_id": session_id,
+    return {"provider": "hermes", "session_id": session_id, **steps.attach(messages[-cap:]),
             "messages": messages[-cap:], "mtime": mtime, "has_more": len(messages) > cap}
 
 
 def parse_hermes_session(lines, limit, session_id="", mtime=0):
     """~/.hermes/sessions/<id>.jsonl: {"role","content","timestamp"} per line."""
     messages = []
+    steps = ToolSteps()
     for line in lines:
         try:
             event = json.loads(line)
         except ValueError:
             continue
         role = event.get("role")
+        steps.openai(event, event.get("timestamp"))
         if role not in ("user", "assistant"):
             continue
         text = event.get("content")
@@ -1019,10 +1217,12 @@ def parse_hermes_session(lines, limit, session_id="", mtime=0):
             text = content_text(text, ("text",))
         if not isinstance(text, str) or not text.strip():
             continue
+        if role == "user":
+            steps.user()
         messages.append({"id": "%s-%d" % (session_id, len(messages)), "role": role,
                          "text": text.strip(), "timestamp": event.get("timestamp")})
     cap = limit_cap(limit)
-    return {"provider": "hermes", "session_id": session_id,
+    return {"provider": "hermes", "session_id": session_id, **steps.attach(messages[-cap:]),
             "messages": messages[-cap:], "mtime": mtime, "has_more": len(messages) > cap}
 
 

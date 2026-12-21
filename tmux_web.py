@@ -5455,7 +5455,7 @@ def create_app(
         items = data.get("messages") or []
         revision = ""
         if data.get("mtime") is not None and items:
-            stamp = (row["session_id"], data["mtime"], len(items), items[-1].get("id"))
+            stamp = (row["session_id"], data["mtime"], len(items), items[-1].get("id"), data.get("tool_steps"))
             revision = hashlib.sha256(repr(stamp).encode()).hexdigest()[:24]
         if revision and revision == sig and not resend_state:
             return {"unchanged": True, "permissions": grants}
@@ -8435,6 +8435,19 @@ def create_app(
                 route_tag += "kimi-" + str(data["session_id"]) + ";"
                 if not sig.startswith(route_tag):
                     since = ""
+            # A tool can return without appending a text message. Keep a separate
+            # revision so these polls transfer only the bounded activity list.
+            steps = data.get("tool_steps")
+            same_text = False
+            if steps:
+                digest = hashlib.sha256()
+                digest.update(str(data.get("session_id")).encode())
+                for message in messages:
+                    digest.update(repr((message.get("id"), message.get("role"), message.get("timestamp"))).encode())
+                    digest.update(str(message.get("text")).encode(errors="replace"))
+                prefix = "steps-" + digest.hexdigest()[:24] + "-"
+                same_text = sig.startswith(route_tag + prefix)
+                signature = prefix + hashlib.sha256(repr(steps).encode()).hexdigest()[:16] + ";" + signature
             signature = route_tag + signature
             last_role, last_user_ts = waiting_facts(messages)
             source_path = data.get("path")
@@ -8446,7 +8459,7 @@ def create_app(
                 if stat is not None:
                     transcript_sig_cache[pane_id] = {
                         "pid": pane.get("pane_pid"),
-                        "expires": time.monotonic() + 5 if data.get("provider") == "kimi" else float("inf"),
+                        "expires": time.monotonic() + 5 if data.get("provider") in ("kimi","hermes") else float("inf"),
                         "path": source_path, "mtime_ns": stat.st_mtime_ns, "size": stat.st_size,
                         "signature": signature, "waiting": data.get("waiting"),
                         "waiting_since": data.get("waiting_since"), "has_more": data.get("has_more"),
@@ -8472,7 +8485,7 @@ def create_app(
                 ids = [str(item.get("id")) for item in messages]
                 if anchor in ids:
                     index = ids.index(anchor)
-                    if index < len(ids) - 1:
+                    if index < len(ids) - 1 or same_text:
                         incremental = dict(data)
                         incremental["messages"] = messages[index + 1:]
                         incremental["signature"] = signature

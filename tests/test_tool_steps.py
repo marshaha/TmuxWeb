@@ -1,0 +1,127 @@
+"""Native tool events are metadata. They never count as messages or expose tool payloads."""
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import remote_hosts
+import transcript_reader as tr
+
+
+def parse(provider, events, limit=500):
+    return tr.parse_remote_payload(provider, "jsonl", "\n".join(map(json.dumps, events)), limit, "test")
+
+
+def call(key, name):
+    return dict(id=key, type="function", function=dict(name=name, arguments='{"token":"PRIVATE"}'))
+
+
+class ToolStepTests(unittest.TestCase):
+    def check(self, data, steps):
+        self.assertEqual([(x["name"], x["status"]) for x in data["tool_steps"]["items"]], steps)
+        self.assertNotIn("PRIVATE", json.dumps(data))
+        self.assertEqual(data["tool_steps"]["anchor"], data["messages"][0]["id"])
+
+    def test_claude_parallel_reverse_and_result_only_user(self):
+        events = [
+            dict(type="user", uuid="u1", message=dict(content="start")),
+            dict(type="assistant", uuid="a1", message=dict(content=[
+                dict(type="thinking", thinking="PRIVATE"),
+                dict(type="tool_use", id="read", name="Read", input=dict(path="PRIVATE")),
+                dict(type="tool_use", id="run", name="Bash", input=dict(command="PRIVATE"))])),
+            dict(type="user", uuid="u2", message=dict(content=[
+                dict(type="tool_result", tool_use_id="run", content="PRIVATE", is_error=True),
+                dict(type="tool_result", tool_use_id="read", content="PRIVATE")])),
+            dict(type="assistant", uuid="a2", message=dict(content="ok", stop_reason="end_turn"))]
+        data = parse("claude", events, 2)
+        self.check(data, [("Read", "returned"), ("Bash", "failed")])
+        self.assertEqual([x["id"] for x in data["messages"]], ["u1","a2"])
+        self.assertTrue(data["messages"][-1]["turn_final"])
+        self.assertNotIn("tool_steps", parse("claude", events+[dict(type="user",uuid="next",message=dict(content="next"))]))
+
+    def test_codex_tools_not_prompts_or_output(self):
+        def item(kind, **kwargs):
+            return dict(type="response_item",payload=dict(type=kind,**kwargs))
+        events = [item("message",role="user",content="start",id="start"),
+                  item("function_call",call_id="q",name="request_user_input",arguments="{}"),
+                  item("function_call",call_id="a",name="exec_command",arguments="PRIVATE"),
+                  item("custom_tool_call",call_id="b",name="apply_patch",input="PRIVATE"),
+                  item("custom_tool_call_output",call_id="b",output="PRIVATE"),
+                  item("function_call_output",call_id="a",output="Process exited with code 2\nOutput:\nPRIVATE"),
+                  item("function_call",call_id="c",name="mcp__host__test",arguments="PRIVATE")]
+        self.check(parse("codex", events),[("exec_command","failed"),("apply_patch","returned"),("mcp__host__test","called")])
+        for i in range(40):
+            events.append(item("function_call",call_id="call"+str(i),name="name"+str(i)))
+        data = parse("codex", events, 1)
+        self.assertEqual(len(data["messages"]),1)
+        self.assertTrue(data["tool_steps"]["truncated"])
+        self.assertEqual(data["tool_steps"]["items"][0]["name"],"name8")
+        self.assertNotIn("tool_steps", parse("codex", events+[item("message",role="user",content="next",id="next")]))
+
+    def test_kimi_stream_never_promotes_tool_registrations_or_thinking(self):
+        def loop(kind, **kwargs):
+            return dict(type="context.append_loop_event",event=dict(type=kind,**kwargs),time=1780000000000)
+        events = [dict(type="context.append_message",message=dict(role="user",content="go",id="u")),
+                  dict(type="tools.settled",tools=[call("x","PRIVATE")]),
+                  loop("content.part",part=dict(type="think",text="PRIVATE")),
+                  loop("tool.call",toolCallId="a",name="ReadFile",args=dict(path="PRIVATE")),
+                  loop("tool.call",toolCallId="b",name="Shell",argsRaw="PRIVATE"),
+                  loop("tool.result",toolCallId="a",result=dict(output="PRIVATE")),
+                  loop("tool.result",toolCallId="b",result=dict(error="PRIVATE"))]
+        self.check(parse("kimi", events),[("ReadFile","returned"),("Shell","failed")])
+
+    def test_hermes_jsonl_hides_arguments_and_output(self):
+        events = [dict(role="user",content="hello"),dict(role="assistant",tool_calls=[call("a","terminal")]),
+                  dict(role="tool",tool_call_id="a",content="PRIVATE")]
+        self.check(parse("hermes", events), [("terminal","returned")])
+
+    def test_hermes_sqlite_local_and_remote_metadata_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            db = home/".hermes/state.db"
+            db.parent.mkdir()
+            with sqlite3.connect(db) as con:
+                con.executescript("""
+                    CREATE TABLE sessions(id,cwd,model);
+                    INSERT INTO sessions VALUES ('s1','/example','demo');
+                    CREATE TABLE messages(id INTEGER PRIMARY KEY,role,content,tool_calls,tool_call_id,
+                        tool_name,finish_reason,timestamp,session_id DEFAULT 's1',active DEFAULT 1);
+                """)
+                con.executemany("insert into messages(role,content,tool_calls,tool_call_id,tool_name) values (?,?,?,?,?)",[
+                    ("user","hello",None,None,None),
+                    ("assistant","",json.dumps([call("a","terminal"),call("b","read_file")]),None,None),
+                    ("tool",'{"exit_code":1,"output":"PRIVATE"}',None,"a","terminal"),
+                    ("assistant","answer",None,None,None)])
+                con.row_factory = sqlite3.Row
+                raw = [dict(x) for x in tr.hermes_rows(con,"s1",2)]
+                self.assertNotIn("PRIVATE",json.dumps(raw))
+            expected = [("terminal","failed"),("read_file","called")]
+            data = tr.read_hermes(home,"/example",2,hint="s1")
+            self.assertEqual([r["text"] for r in data["messages"]],["hello","answer"])
+            self.check(data, expected)
+            # Exercise shell expansion and the generated SQL used on macOS,
+            # even when this test host lacks the sqlite3 command-line program.
+            script = remote_hosts.REMOTE_TRANSCRIPT_SCRIPT
+            part = script[script.index("  final_expr=0"):].split("  exit 0",1)[0]
+            shim = home / "sqlite3"
+            shim.write_text("#!" + sys.executable + "\n" + """import sqlite3, json, sys
+with sqlite3.connect('file:'+sys.argv[-2]+'?mode=ro',uri=True) as db:
+    db.row_factory=sqlite3.Row
+    print(json.dumps([dict(x) for x in db.execute(sys.argv[-1])]))
+""")
+            shim.chmod(0o700)
+            shell = 'sid=s1; limit=2; sqlite_bin="$HOME/sqlite3"; emit() { cat; }\n' + part
+            result = subprocess.run(["sh","-c",shell],capture_output=True,check=True,env=dict(os.environ,HOME=tmp))
+            self.assertNotIn(b"PRIVATE", result.stdout)
+            self.check(tr.parse_hermes_rows(json.loads(result.stdout),2,"s1"),expected)
+            # Exercise the literal remote Python fallback over a private database.
+            source = remote_hosts.REMOTE_TRANSCRIPT_SCRIPT.split("<<'PYTHON'\n")[-1].split("\nPYTHON\n")[0]
+            result = subprocess.run([sys.executable,"-",str(db),"/example","s1","2","0"],input=source.encode(),
+                                    capture_output=True,check=True,env=dict(os.environ,HOME=tmp))
+            header, payload = remote_hosts.parse_transcript_response(result.stdout)
+            self.assertNotIn("PRIVATE",payload)
+            self.check(tr.parse_remote_payload("hermes",header["TMUXWEB_FORMAT"],payload,2,"s1"),expected)

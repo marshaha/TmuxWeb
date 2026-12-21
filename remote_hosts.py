@@ -5,6 +5,7 @@ import copy
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import io
+import inspect
 import zipfile
 import gzip
 import hashlib
@@ -717,12 +718,16 @@ if [ -n "$sqlite_bin" ] && [ -f "$HOME/.hermes/state.db" ] \
   header "$sid" hermes-rows "$HOME/.hermes/state.db"
   # 必须走 emit：header 已经声明白 "$encoding"，这里直接 cat 会让客户端拿到
   # "声明 gzip、实际明文" 的负载（报 Not a gzipped file）
-  final_field=''
+  final_expr=0
   if "$sqlite_bin" -readonly "$HOME/.hermes/state.db" 'select finish_reason,tool_calls from messages limit 0' >/dev/null 2>&1; then
-    final_field=", (finish_reason in ('stop','end_turn') and coalesce(tool_calls,'') in ('','null','[]')) as turn_final"
+    final_expr="(finish_reason in ('stop','end_turn') and coalesce(tool_calls,'') in ('','null','[]'))"
   fi
-  "$sqlite_bin" -readonly -json "$HOME/.hermes/state.db" \
-    "select id, role, content, timestamp$final_field from messages where session_id='$sid' and active=1 and role in ('user','assistant') and coalesce(content,'')<>'' order by id desc limit $limit" 2>/dev/null | emit
+  if "$sqlite_bin" -readonly "$HOME/.hermes/state.db" "select tool_name,tool_call_id,tool_calls,json_valid('[]') from messages limit 0" >/dev/null 2>&1; then
+    "$sqlite_bin" -readonly -json "$HOME/.hermes/state.db" "__HERMES_STEPS__" 2>/dev/null | emit
+  else
+    "$sqlite_bin" -readonly -json "$HOME/.hermes/state.db" \
+      "select id, role, content, timestamp, $final_expr as turn_final from messages where session_id='$sid' and active=1 and role in ('user','assistant') and coalesce(content,'')<>'' order by id desc limit $limit" 2>/dev/null | emit
+  fi
   exit 0
 fi
 
@@ -739,6 +744,7 @@ else
 fi
 if [ -n "$py" ] && [ -f "$HOME/.hermes/state.db" ]; then
   exec "$py" - "$HOME/.hermes/state.db" "$cwd" "$sid" "$limit" "$started_at" <<'PYTHON'
+__HERMES_PYTHON__
 import json
 import os
 import sqlite3
@@ -770,14 +776,7 @@ try:
     if not sid:
         sys.stdout.write("TMUXWEB_ERROR%sthis session has no messages yet\n" % sep)
         sys.exit(23)
-    columns = {r[1] for r in con.execute("pragma table_info(messages)")}
-    final_field = ", (finish_reason in ('stop','end_turn') and coalesce(tool_calls,'') in ('','null','[]')) as turn_final" if {"finish_reason","tool_calls"} <= columns else ""
-    rows = [dict(row) for row in con.execute(
-        f"select id, role, content, timestamp{final_field} from messages where session_id=?"
-        " and active=1 and role in ('user','assistant') and coalesce(content,'')<>''"
-        " order by id desc limit ?",
-        (sid, limit),
-    )]
+    rows = [dict(row) for row in hermes_rows(con, sid, limit)]
 except Exception as exc:  # noqa: BLE001 - report and let the caller fall back
     sys.stderr.write("hermes transcript export failed: %s\n" % exc)
     sys.exit(4)
@@ -820,6 +819,10 @@ PYTHON
 fi
 error "no Hermes transcript source on this host (no session jsonl, no sqlite3, no python3)" 24
 """.replace("#{pane_title}", HARNESS_TITLE_FORMAT).replace(
+    "__HERMES_STEPS__", transcript_reader.HERMES_STEPS_SQL.replace("__FINAL__", "$final_expr")
+    .replace("?1", "'$sid'").replace("?2", "$limit")).replace(
+    "__HERMES_PYTHON__", "HERMES_STEPS_SQL = " + repr(transcript_reader.HERMES_STEPS_SQL) +
+    "\n" + inspect.getsource(transcript_reader.hermes_rows)).replace(
     "__KIMI_PRESENCE__", shlex.quote(Path(kimi_presence.__file__).read_text(encoding="utf-8")))
 
 

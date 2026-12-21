@@ -3314,9 +3314,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const session=d.session_id||'';
     const relay=previous.session===session && previous.panePid===panePid?previous.relay:null;
     state.transcripts.set(id,{...previous,session,relay,limit:state.transcriptLimit,model:d.model||'',hasMore:!!d.has_more,
-      messages:d.messages,provider:d.provider||previous.provider||'',
+      messages:d.messages,toolSteps:d.tool_steps||null,provider:d.provider||previous.provider||'',
       mode:d.mode||'transcript',panePid,mtime:d.mtime,sig:d.signature||transcriptSignature(d),at:Date.now()});
-    if(window.TmuxPaneCache)TmuxPaneCache.saveTranscript(id,{messages:d.messages,panePid,provider:d.provider||'',mtime:d.mtime,sig:d.signature||transcriptSignature(d)});
+    if(window.TmuxPaneCache && !d.stepsOnly)TmuxPaneCache.saveTranscript(id,{messages:d.messages,panePid,provider:d.provider||'',mtime:d.mtime,sig:d.signature||transcriptSignature(d)});
     // keep the working set small: eight panes is more than a human switches between
     if(state.transcripts.size>8){const stale=[...state.transcripts.entries()].filter(([key])=>key!==id&&key!==state.selected)
       .sort((a,b)=>a[1].at-b[1].at);for(const [key] of stale.slice(0,state.transcripts.size-8))state.transcripts.delete(key);}}
@@ -3674,6 +3674,41 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const pad=value=>String(value).padStart(2,'0'),now=new Date();
     return `${d.toDateString()===now.toDateString()?'':`${pad(d.getMonth()+1)}-${pad(d.getDate())} `}${pad(d.getHours())}:${pad(d.getMinutes())}`;
   };
+  // Only native tool names reach this view. Never try to recover arguments from text.
+  const toolActions=new Map([
+    ['运行命令',['bash','shell','terminal','exec_command','shell_command','run_command','execute_command']],
+    ['读取文件',['read','readfile','read_file','readmediafile','view_image']],
+    ['编辑文件',['edit','editfile','edit_file','multi_edit','multiedit','apply_patch','patch','str_replace_file','strreplacefile']],
+    ['写入文件',['write','write_file','writefile']],['查找文件',['glob','ls','list_directory','globdirectory']],
+    ['搜索内容',['grep','search','search_files','file_search']],['搜索网页',['websearch','web_search','searchweb']],
+    ['读取网页',['webfetch','web_fetch','web_extract','fetchurl']],['更新计划',['todowrite','todo_write','update_plan','todo']],
+    ['委派任务',['task','agent','spawn_agent','delegate_task']],['检查进度',['wait','wait_agent','write_stdin','job_output']]
+  ].flatMap(([label,names])=>names.map(name=>[name,label])));
+  function stepLabel(name){
+    const short=name.replace(/^functions\./,'');
+    if(short.startsWith('mcp__'))return 'MCP · '+short.slice(5).replaceAll('__',' / ');
+    const action=toolActions.get(short.toLowerCase());
+    return action?action+' · '+short:'调用工具 · '+short;
+  }
+  function updateToolSteps(node,steps){
+    const items=steps.items.slice(-32),last=items[items.length-1];
+    const failed=items.filter(step=>step.status==='failed').length;
+    const status=step=>step.status==='failed'?'失败':step.status==='returned'?'已返回':'已调用';
+    // Preserve the disclosure itself (including focus and open state) on every poll.
+    if(!node){
+      node=document.createElement('details');
+      node.className='tool-steps';
+      node.innerHTML='<summary></summary><ol aria-label="工具调用记录"></ol>';
+    }
+    node.querySelector('summary').innerHTML=
+      `<span class="tool-count">${steps.truncated?'最近 ':''}${items.length} 步</span><span class="chat-activity-text">${esc(stepLabel(last.name))}</span>`+
+      (failed?`<span class="tool-failure">${failed} 项失败</span>`:`<span>${status(last)}</span>`);
+    node.querySelector('ol').innerHTML=items.map(step=>{
+      const at=clockTime(step.timestamp);
+      return `<li class="chat-activity-row${step.status==='failed'?' tool-failure':''}"><span class="tool-name">${esc(stepLabel(step.name))}</span><span>${status(step)}</span>${at?`<time>${esc(at)}</time>`:''}</li>`;
+    }).join('');
+    return node;
+  }
   function transcriptBubble(message, plain=false, receipt='', call=null, wire=null){
     if(call){
       const label=call.return_state==='received'?'发送方已接收回复':call.relay_ask && call.status==='ok'?'已回复':call.status==='timeout'?'等待超时':call.received_at?'目标会话已接收':(call.status==='error'?'发送失败':'尚未确认接收');
@@ -3790,6 +3825,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
       budget=Math.max(0,budget+14-item.cost);
       next.set(id,item);ordered.push(item.node);
     }
+    const activity=!relayView?.history && !dshPane(state.selected) && state.transcripts.get(state.selected)?.toolSteps;
+    const steps=Array.isArray(activity?.items)&&activity.items.length&&activity.items.every(x=>typeof x?.name==='string')?activity:null;
+    // Reserve an explicit allowance. Operational rows never consume message slots.
+    if(steps)budget=Math.max(0,budget-160);
     const wireTurns=relayTurns(formal);
     const receipts=new Map();
     let nextRole='';
@@ -3803,6 +3842,20 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(msg.role==='user'||msg.role==='assistant')nextRole=msg.role;
     }
     for(let index=0;index<=formal.length;index++){
+      if(steps && (steps.anchor==null?index===0:index>0 && formal[index-1].id===steps.anchor)){
+        const id='tool-steps:'+String(steps.anchor),revision=JSON.stringify(steps);
+        if(!state.messageText.has(id)){
+          let item=before.get(id);
+          if(!item?.node.classList.contains('tool-steps')){
+            item={node:updateToolSteps(null,steps),revision};
+            item.node.dataset.id=id;changed=true;
+          }else if(item.revision!==revision){
+            updateToolSteps(item.node,steps);
+            item.revision=revision;changed=true;
+          }
+          next.set(id,item);ordered.push(item.node);
+        }
+      }
       for(const {id,message} of pending.get(index)||[]){
         const bubble=plain=>`<article class="chat-message user pending" data-id="${esc(id)}"><div class="chat-user-wrap"><div class="chat-bubble">${plain?htmlEscape(message.text):userBubbleHtml(message)}</div>${deliveryHtml(message,id)}</div></article>`;
         append(id,message.status,()=>bubble(false),()=>bubble(true));
@@ -4035,7 +4088,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(d.incremental){
         const merged=mergeIncrementalMessages(state.transcriptMessages,d.messages,sinceId);
         if(!merged){await refreshTranscript(id,{force:true});return;}
-        rememberTranscript(id,{...d,messages:merged});
+        rememberTranscript(id,{...d,messages:merged,stepsOnly:!d.messages.length});
         if(changed){state.lastTranscriptChange=Date.now();state.transcriptSig=signature;state.transcriptMtime=d.mtime;applyTranscriptUpdate(id,merged,follow||first,!d.waiting);syncProgress();}
         else {refreshSenderLedger();syncProgress();}
       }else{
