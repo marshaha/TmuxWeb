@@ -22,10 +22,13 @@ struct ChatToolRequest: Equatable {
 /// from triggering the Chat|终端 mode swipe — dragging there
 /// must only scroll the chip row.
 struct ChipRowFrameKey: PreferenceKey {
-    static var defaultValue: CGRect = .zero
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        let next = nextValue()
-        value = value.isEmpty ? next : value.union(next)
+    /// Individual row frames, not their union: the mini
+    /// terminal key row sits far above the composer rows, and
+    /// a union would swallow the whole Chat mode-swipe area.
+    static var defaultValue: [CGRect] = []
+    static func reduce(value: inout [CGRect],
+                       nextValue: () -> [CGRect]) {
+        value.append(contentsOf: nextValue())
     }
 }
 
@@ -35,7 +38,7 @@ extension View {
             GeometryReader { geo in
                 Color.clear.preference(
                     key: ChipRowFrameKey.self,
-                    value: geo.frame(in: .global))
+                    value: [geo.frame(in: .global)])
             }
         }
     }
@@ -125,9 +128,13 @@ struct ChatView: View {
     @State private var showModels = false
     @State private var nowTick = Date()
 
-    // Live tail while busy.
+    // Mini terminal preview (Web #live-tail): always present
+    // in Chat, collapsed by default, polls only while expanded.
     @State private var tailText = ""
-    @State private var tailExpanded = true
+    @State private var tailExpanded = false
+    @State private var tailError: String?
+    @State private var tailKeyQueue: [String] = []
+    @State private var tailKeySending = false
 
     // Native (Kimi screen) queue.
     @State private var nativeQueue: NativeQueue?
@@ -138,6 +145,9 @@ struct ChatView: View {
     @State private var transcriptSessionId: String?
     @State private var relayLedgerKey = ""
 
+    /// Frames of horizontal chip/key rows, so double-tap
+    /// scroll zones never fire from those interactive rows.
+    @State private var chipRowFrames: [CGRect] = []
     @FocusState private var composerFocused: Bool
     @State private var pasteboardHasImage = false
 
@@ -147,9 +157,12 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 if showSearch { searchBar(proxy: proxy) }
+                GeometryReader { geo in
                 ZStack(alignment: .bottomTrailing) {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
+                        Color.clear.frame(height: 1)
+                            .id("chat-top")
                         if hasMore {
                             Button(loadingEarlier ? "加载中…" : "加载更早消息") {
                                 Task { await loadEarlier(proxy: proxy) }
@@ -196,11 +209,14 @@ struct ChatView: View {
                             .background(Color.orange.opacity(0.08),
                                         in: RoundedRectangle(cornerRadius: 10))
                         }
-                        if waiting {
-                            progressLine
-                            if !tailText.isEmpty {
-                                LiveTailView(text: tailText, expanded: $tailExpanded)
-                            }
+                        if waiting { progressLine }
+                        if pane.hasTerminal {
+                            LiveTailView(
+                                text: tailText,
+                                expanded: $tailExpanded,
+                                sending: tailKeySending,
+                                error: tailError,
+                                onKey: { enqueueTailKey($0) })
                         }
                         Color.clear.frame(height: 1)
                             .id("chat-bottom")
@@ -247,11 +263,38 @@ struct ChatView: View {
                     .padding(12)
                 }
                 }
+                // Double-tap plain-text zones: top strip returns
+                // to the first message, bottom strip (just above
+                // the composer) jumps to the latest. Simultaneous
+                // so single taps, scrolling, text selection and
+                // controls keep working; drags starting on chip /
+                // mini-terminal key rows are excluded by frame.
+                .simultaneousGesture(
+                    SpatialTapGesture(count: 2).onEnded { value in
+                        let global = CGPoint(
+                            x: geo.frame(in: .global).minX + value.location.x,
+                            y: geo.frame(in: .global).minY + value.location.y)
+                        guard !chipRowFrames.contains(where: {
+                            $0.insetBy(dx: -4, dy: -4).contains(global)
+                        }) else { return }
+                        if value.location.y <= 52 {
+                            scrollChat(to: "chat-top",
+                                       anchor: .top, proxy: proxy)
+                        } else if value.location.y >= geo.size.height - 64 {
+                            unseenCount = 0
+                            scrollChat(to: "chat-bottom",
+                                       anchor: .bottom, proxy: proxy)
+                        }
+                    })
+                .onPreferenceChange(ChipRowFrameKey.self) {
+                    chipRowFrames = $0
+                }
                 .onChange(of: scrollRequest) {
                     if let target = scrollRequest {
                         withAnimation { proxy.scrollTo(target, anchor: .center) }
                         scrollRequest = nil
                     }
+                }
                 }
                 if let error {
                     Text(error).font(.caption).foregroundStyle(.red)
@@ -399,7 +442,15 @@ struct ChatView: View {
             TextField("搜索对话…", text: $searchQuery)
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
-                .onChange(of: searchQuery) { searchCursor = 0 }
+                .onChange(of: searchQuery) {
+                    searchCursor = 0
+                    // Typing must land on the first hit, not just
+                    // count it: previously only the chevrons
+                    // scrolled, so a 1/1 hit stayed off-screen.
+                    if let first = searchHits.first {
+                        scrollToHit(first.id, proxy: proxy)
+                    }
+                }
             Text(searchHits.isEmpty ? "0" : "\(min(searchCursor + 1, searchHits.count))/\(searchHits.count)")
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
@@ -423,7 +474,31 @@ struct ChatView: View {
         let hits = searchHits
         guard !hits.isEmpty else { return }
         searchCursor = (searchCursor + delta + hits.count) % hits.count
-        withAnimation { proxy.scrollTo(hits[searchCursor].id, anchor: .center) }
+        scrollToHit(hits[searchCursor].id, proxy: proxy)
+    }
+
+    /// LazyVStack only materializes near-viewport rows, so a
+    /// single scrollTo a far hit can land nowhere; repeat once
+    /// after layout settles (same race loadEarlier anchors for).
+    private func scrollToHit(_ id: String, proxy: ScrollViewProxy) {
+        withAnimation { proxy.scrollTo(id, anchor: .center) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            withAnimation { proxy.scrollTo(id, anchor: .center) }
+        }
+    }
+
+    /// Double-tap zone jump; repeat after LazyVStack layout
+    /// settles (same race as search/load-earlier anchors).
+    private func scrollChat(to id: String, anchor: UnitPoint,
+                            proxy: ScrollViewProxy) {
+        withAnimation(.easeInOut(duration: 0.25)) {
+            proxy.scrollTo(id, anchor: anchor)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                proxy.scrollTo(id, anchor: anchor)
+            }
+        }
     }
 
     private var outlineSheet: some View {
@@ -455,11 +530,15 @@ struct ChatView: View {
     private var suggestionBar: some View {
         if draft.hasPrefix("@"), delegateTarget == nil {
             let query = String(draft.dropFirst())
-                .trimmingCharacters(in: .whitespaces).lowercased()
+                .trimmingCharacters(in: .whitespaces)
             let candidates = delegatePanes.filter {
                 $0.id != pane.id &&
-                (query.isEmpty || $0.displayTitle.lowercased().contains(query) ||
-                 ($0.number.map { "#\($0)" } ?? "").contains(query))
+                PaneContentSearch.matchesQuery(
+                    [$0.displayTitle, $0.session ?? "",
+                     $0.windowName ?? "", $0.path ?? "",
+                     $0.number.map { "#\($0)" } ?? ""]
+                        .joined(separator: " "),
+                    query: query)
             }
             if !candidates.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -485,9 +564,9 @@ struct ChatView: View {
                 .reportChipRowFrame()
             }
         } else if draft.hasPrefix("/") || draft.hasPrefix("$") {
-            let query = String(draft.dropFirst()).lowercased()
+            let query = String(draft.dropFirst())
             let matches = skills.filter {
-                query.isEmpty || $0.lowercased().contains(query)
+                PaneContentSearch.matchesQuery($0, query: query)
             }
             if !matches.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -849,6 +928,7 @@ struct ChatView: View {
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 6)
+        .reportChipRowFrame()
     }
 
     private var canSend: Bool {
@@ -1038,16 +1118,55 @@ struct ChatView: View {
         catalog = try? await client.modelCatalog(pane: pane)
     }
 
+    /// Mini preview polling: only while expanded (Web cancels
+    /// its tail loop on collapse / mode switch; switching to
+    /// the full-screen terminal destroys this view and cancels
+    /// the task, so the two never poll or input at once).
     private func pollTail() async {
         while !Task.isCancelled {
-            if waiting {
-                if let text = try? await client.tail(pane: pane, lines: 12) {
-                    tailText = text
+            if tailExpanded && pane.hasTerminal {
+                do {
+                    tailText = try await client.tail(pane: pane, lines: 12)
+                    tailError = nil
+                } catch {
+                    if tailText.isEmpty {
+                        tailText = "暂时无法读取终端，稍后重试"
+                    }
+                    tailError = error.localizedDescription
                 }
                 try? await Task.sleep(for: .milliseconds(1500))
             } else {
-                tailText = ""
-                try? await Task.sleep(for: .seconds(2))
+                // Short nap so expanding starts polling promptly
+                // without fetching while collapsed.
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+        }
+    }
+
+    /// Web queueTailInput: keys are sent strictly in tap order
+    /// through REST /key; a failure drops the rest of the queue
+    /// and surfaces instead of silently swallowing input.
+    private func enqueueTailKey(_ key: String) {
+        tailKeyQueue.append(key)
+        guard !tailKeySending else { return }
+        tailKeySending = true
+        Task {
+            while !tailKeyQueue.isEmpty {
+                let next = tailKeyQueue.removeFirst()
+                do {
+                    try await client.sendKey(pane: pane, key: next)
+                    tailError = nil
+                } catch {
+                    tailKeyQueue.removeAll()
+                    tailError = error.localizedDescription
+                }
+            }
+            tailKeySending = false
+            // Refresh immediately so the key's effect is visible
+            // without waiting for the next poll tick.
+            if tailExpanded,
+               let text = try? await client.tail(pane: pane, lines: 12) {
+                tailText = text
             }
         }
     }
@@ -1443,8 +1562,9 @@ struct MessageRow: View {
                 Spacer()
             }
         } else {
-            // Muse style: assistant/tool plain full-width text,
-            // user right-aligned soft bubble.
+            // User: right-aligned tinted glass bubble.
+            // Assistant: left-aligned soft neutral bubble.
+            // Tool rows stay plain (label + text).
             Group {
                 if isUser {
                     HStack(alignment: .bottom, spacing: 0) {
@@ -1467,18 +1587,24 @@ struct MessageRow: View {
                                 if message.failed == true { failedLabel }
                             }
                         }
-                        if !bodyText.isEmpty {
-                            MarkdownView(text: bodyText,
-                                         highlightPieces: highlightPieces,
-                                         highlightStrong: highlightStrong,
-                                         imageResolver: resolveChatImage)
-                                .foregroundStyle(Color.twLabel)
-                                .padding(highlighted ? 8 : 0)
-                                .background(highlighted ? Color.yellow.opacity(0.14) : Color.clear,
-                                            in: RoundedRectangle(cornerRadius: 12))
-                        }
-                        if !bodyText.isEmpty {
-                            RelatedFilesView(client: client, pane: pane, text: bodyText)
+                        if message.role == "assistant" {
+                            if !bodyText.isEmpty {
+                                assistantBubble
+                            }
+                        } else {
+                            if !bodyText.isEmpty {
+                                MarkdownView(text: bodyText,
+                                             highlightPieces: highlightPieces,
+                                             highlightStrong: highlightStrong,
+                                             imageResolver: resolveChatImage)
+                                    .foregroundStyle(Color.twLabel)
+                                    .padding(highlighted ? 8 : 0)
+                                    .background(highlighted ? Color.yellow.opacity(0.14) : Color.clear,
+                                                in: RoundedRectangle(cornerRadius: 12))
+                            }
+                            if !bodyText.isEmpty {
+                                RelatedFilesView(client: client, pane: pane, text: bodyText)
+                            }
                         }
                         timestampLabel
                         if message.turnFinal == true {
@@ -1560,6 +1686,29 @@ struct MessageRow: View {
         .padding(.vertical, 9)
         .glassUserBubble(highlighted: highlighted,
                          failed: message.failed == true)
+    }
+
+    /// Left-aligned soft bubble; trailing spacer keeps it
+    /// from spanning the full row like the old plain text.
+    /// File chips live inside the bubble under the reply.
+    private var assistantBubble: some View {
+        HStack(alignment: .bottom, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                MarkdownView(text: bodyText,
+                             highlightPieces: highlightPieces,
+                             highlightStrong: highlightStrong,
+                             imageResolver: resolveChatImage)
+                RelatedFilesView(client: client, pane: pane,
+                                 text: bodyText)
+            }
+            .foregroundStyle(Color.twLabel)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .assistantBubble(highlighted: highlighted,
+                             failed: message.failed == true)
+            Spacer(minLength: 28)
+        }
     }
 
     /// Parse the leading `user uploaded file “a & b”` line (web

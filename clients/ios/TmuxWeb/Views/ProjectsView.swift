@@ -237,8 +237,7 @@ struct ProjectMembersEditorView: View {
     /// Members first, then candidates (web renderGroupEditor);
     /// multi-term AND, `#N` matches the pane number exactly.
     private var visible: [Candidate] {
-        let terms = search.lowercased()
-            .split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let terms = PaneContentSearch.terms(from: search)
         var members: [Candidate] = []
         var others: [Candidate] = []
         for row in candidates {
@@ -248,7 +247,8 @@ struct ProjectMembersEditorView: View {
                 if term.hasPrefix("#"), let n = Int(term.dropFirst()) {
                     return row.number == n
                 }
-                return row.haystack.contains(term)
+                return PaneContentSearch.matches(row.haystack,
+                                                 terms: [term])
             }
             if hit {
                 if member { members.append(row) } else { others.append(row) }

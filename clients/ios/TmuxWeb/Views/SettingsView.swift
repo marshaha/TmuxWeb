@@ -11,6 +11,7 @@ struct SettingsView: View {
     var onSignOut: () -> Void
 
     @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
+    @AppStorage("modeSwipeEnabled") private var modeSwipeEnabled = true
     @State private var settings: ServerSettings?
     @State private var version: String?
     @State private var baselineVersion: String?
@@ -81,6 +82,9 @@ struct SettingsView: View {
                 Text("与 Web 控制台共用同一偏好，切换会同步到服务器（/api/prefs）。")
             }
             Section("布局与偏好") {
+                Toggle("左右滑动切换 Chat/终端", isOn: $modeSwipeEnabled)
+                Text("关闭后只能点顶栏 Chat|终端分段切换；输入框与快捷键区域始终不触发滑动切换。")
+                    .font(.caption2).foregroundStyle(.secondary)
                 Picker("布局", selection: Binding(
                     get: { prefs["layout"] ?? AppLayout.stored.rawValue },
                     set: { value in

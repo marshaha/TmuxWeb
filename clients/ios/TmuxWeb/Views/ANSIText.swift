@@ -164,36 +164,160 @@ enum ANSIText {
     }
 }
 
-/// Live terminal tail card shown while the agent is busy.
+/// Chat mini terminal preview, aligned with Web #live-tail:
+/// a collapsed "实时终端" toggle by default; expanding shows
+/// the last 12 lines (ANSI colour, dark surface, accent left
+/// edge) plus a keyboard toggle revealing Web's live-keys row
+/// (arrows / Tab / Enter / Esc / Shift+Tab / Space / Ctrl+C/D/S).
+/// Input goes through REST /key (queued by ChatView), never the
+/// terminal WebSocket, so it cannot resize the tmux window or
+/// fight the full-screen terminal.
 struct LiveTailView: View {
     let text: String
     @Binding var expanded: Bool
+    var sending = false
+    var error: String?
+    var onKey: (String) -> Void = { _ in }
+    @State private var keysExpanded = false
+
+    /// Web live-keys-nav order and tmux key names.
+    private static let keys: [(label: String, key: String)] = [
+        ("↑", "Up"), ("↓", "Down"), ("←", "Left"), ("→", "Right"),
+        ("Tab", "Tab"), ("Enter", "Enter"), ("Esc", "Escape"),
+        ("Shift+Tab", "BTab"), ("Space", "Space"),
+        ("Ctrl+C", "C-c"), ("Ctrl+D", "C-d"), ("Ctrl+S", "C-s"),
+    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Button {
-                withAnimation { expanded.toggle() }
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    expanded.toggle()
+                    if !expanded { keysExpanded = false }
+                }
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                    Text("终端实时输出").font(.caption2.weight(.semibold))
+                HStack(spacing: 5) {
+                    Image(systemName: expanded
+                          ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                    Text("实时终端").font(.caption.weight(.medium))
+                    if expanded && sending {
+                        ProgressView().controlSize(.mini)
+                    }
                     Spacer()
                 }
                 .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 32)
+                .background(Color.twSecondaryBackground,
+                            in: RoundedRectangle(cornerRadius: 8))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.twSeparator, lineWidth: 0.5)
+                }
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(expanded ? "折叠实时终端" : "展开实时终端")
+
             if expanded {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    Text(ANSIText.attributed(text))
-                        .font(.caption.monospaced())
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: true, vertical: false)
+                VStack(spacing: 0) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(ANSIText.attributed(
+                            text.isEmpty ? "正在读取…" : text))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .lineSpacing(3)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(maxWidth: .infinity,
+                                   alignment: .leading)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                    }
+                    .frame(maxHeight: 170)
+                    keyBar
                 }
-                .padding(8)
-                .background(Color.black.opacity(0.85),
-                            in: RoundedRectangle(cornerRadius: 8))
-                .foregroundStyle(.white)
+                .background(Color(red: 0.09, green: 0.10, blue: 0.11))
+                .foregroundStyle(Color(red: 0.91, green: 0.90, blue: 0.87))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(Color.accentColor)
+                        .frame(width: 2)
+                }
+                if let error, !error.isEmpty {
+                    Text(error)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                }
             }
         }
+    }
+
+    private var keyBar: some View {
+        HStack(spacing: 4) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    keysExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 2) {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 13))
+                    Image(systemName: keysExpanded
+                          ? "chevron.left" : "chevron.right")
+                        .font(.system(size: 8, weight: .semibold))
+                }
+                .frame(width: 34, height: 32)
+            }
+            .buttonStyle(MiniTerminalKeyStyle())
+            .accessibilityLabel(keysExpanded ? "隐藏终端按键" : "终端按键")
+
+            if keysExpanded {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(Self.keys, id: \.key) { item in
+                            Button(item.label) { onKey(item.key) }
+                                .buttonStyle(MiniTerminalKeyStyle())
+                                .font(.system(size: 12,
+                                              design: .monospaced))
+                                .accessibilityLabel(item.label)
+                        }
+                    }
+                    .padding(.trailing, 6)
+                }
+                .reportChipRowFrame()
+            } else {
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 2)
+        .padding(.vertical, 4)
+        .background(Color(red: 0.09, green: 0.09, blue: 0.09))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(Color.white.opacity(0.14))
+                .frame(height: 0.5)
+        }
+    }
+}
+
+/// Web live-keys button metrics: min-width 34, height 32,
+/// dark fill with a hairline border.
+private struct MiniTerminalKeyStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(Color(red: 0.93, green: 0.93, blue: 0.93))
+            .frame(minWidth: 34, minHeight: 32)
+            .padding(.horizontal, 6)
+            .background(configuration.isPressed
+                        ? Color(red: 0.42, green: 0.20, blue: 0.14)
+                        : Color(red: 0.16, green: 0.16, blue: 0.16),
+                        in: RoundedRectangle(cornerRadius: 6))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color.white.opacity(0.28), lineWidth: 0.5)
+            }
+            .contentShape(Rectangle())
     }
 }

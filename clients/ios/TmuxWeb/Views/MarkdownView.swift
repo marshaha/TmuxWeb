@@ -233,30 +233,25 @@ return applyingHighlight(to: base, pieces: pieces, strong: strong)
 /// readable on the dark bubble where primary-on-yellow is not.
 /// The cursor message (`strong`) gets the deeper ground.
 static func applyingHighlight(to base: AttributedString,
-                              pieces: [String],
-                              strong: Bool) -> AttributedString {
+pieces: [String],
+strong: Bool) -> AttributedString {
 let needles = pieces.map { $0.lowercased() }.filter { !$0.isEmpty }
 guard !needles.isEmpty else { return base }
 var result = base
 let plain = String(result.characters)
-let lowered = plain.lowercased()
-// Lowercasing can change the character count for rare
-// scalars; misaligned ranges would mark the wrong text,
-// so skip highlighting rather than guess.
-guard lowered.count == plain.count else { return base }
 for needle in needles {
-var from = lowered.startIndex
-while let range = lowered.range(
-of: needle, range: from..<lowered.endIndex) {
-let offset = lowered.distance(
-from: lowered.startIndex, to: range.lowerBound)
+// Variant-aware: searching 后台 marks 後臺 original glyphs.
+for range in PaneContentSearch.ranges(of: needle, in: plain) {
+let offset = plain.distance(
+from: plain.startIndex, to: range.lowerBound)
+let length = plain.distance(
+from: range.lowerBound, to: range.upperBound)
 let start = result.index(
 result.startIndex, offsetByCharacters: offset)
-let end = result.index(start, offsetByCharacters: needle.count)
+let end = result.index(start, offsetByCharacters: length)
 result[start..<end].backgroundColor =
 Color.yellow.opacity(strong ? 0.55 : 0.38)
 result[start..<end].foregroundColor = .black
-from = range.upperBound
 }
 }
 return result

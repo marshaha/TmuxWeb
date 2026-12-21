@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.100.2
+
+- iOS 终端模式按 Termius 重做：深色底、绿色等宽无底色文字键行（esc tab ctrl alt ^C ^| ^S ^Z + 右侧四格按钮）；扩展垫 Keypad|Snippets|History|Themes 分段（Keypad 网格含 shift tab/附件/符号/home/pgUp/pgDn/end/paste/del/ins/F1-F12/^_/^L/Alt-r/^X^X 与 Customize/Password 行，Snippets 空态+Create 并接快捷语，History 搜索+本地命令历史，Themes 字号/字体/主题卡网格，Termius Dark/Light、Flexoki、Kanagawa、Dracula、Nord 等可选并生效终端配色）。
+- iOS 左右滑动切换 Chat/终端保留，设置里可关闭；底部输入窗与快捷键区域手势排除，不再与快捷键盘拖动冲突。
+- iOS 搜索同步简繁双向匹配（吸收 main 0.99.0 的 OpenCC 字表，本地打包无额外请求）：侧边栏、Chat 内搜索（含高亮原字形）、Home/全局搜索、交接目标、@选人、命令/skills 与项目成员搜索全覆盖，搜简体命中繁体、搜繁体命中简体，与 Web 一致。
+- iOS 交接会话目标改可搜索列表：统一搜索语法（多词/引号/* 跨段/简繁）过滤目标会话，显示已选与匹配计数，不用在长列表里翻找。
+- iOS Chat 双击滚动：顶部区域双击回第一条消息，composer 上方底部区域双击跳到最新消息；chip/按键行等交互区域不触发。
+- iOS Chat 大模型回复加气泡：左对齐柔和中性气泡（浅材质淡底、圆角、发丝描边），与 user 玻璃气泡同语言但不带 accent 洗色以区分；代码块/表格/生成文件 chips 在气泡内排版，长文可读。此前 assistant 为去气泡全宽纯文本。
+- 恢复 iOS Chat 内 mini 终端预览（对齐 Web #live-tail）：Chat 内常驻「实时终端」入口、默认折叠，展开后实时显示最后 12 行彩色输出并轮询刷新；键盘按钮展开 Web 同款按键条（↑↓←→ Tab Enter Esc Shift+Tab Space Ctrl+C/D/S），按键经 REST 队列顺序发送，不连终端 WebSocket、不 resize 窗口，与全屏终端互不冲突。此前预览只在 agent 忙碌且有输出时才出现，空闲时看不到。
+- 修复 iOS Chat 内搜索跳转：输入查询即滚动到首个命中（此前只计数、只有上下箭头才滚动，1/1 命中也停在屏外），远距离命中在 LazyVStack 布局后补滚一次。
+- iOS 终端快捷键盘按键密度对齐 Web（34×32、12px 等宽）：此前系统胶囊按钮过宽过高，Esc 被挤出首屏。
+
 ## 0.100.1
 
 - 修复 iOS 终端快捷键盘消失：按键条改为终端模式常显（此前只在软键盘弹出通知时出现，带键盘从 Chat 切到终端时不再触发），按键集合/顺序/行为严格对齐 Web 端（主行 ↑↓←→ Enter Tab Esc ctrl alt ^C 粘贴 shift tab，右侧固定更多/键盘；扩展垫导航/控制/符号三组，ctrl/alt 粘滞组合）。

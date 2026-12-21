@@ -117,19 +117,101 @@ enum PaneContentSearch {
 
     /// search_query.positions as a predicate: AND between
     /// terms, ordered literal pieces inside one wildcard term.
+    /// Simplified/traditional Han variants match both ways
+    /// (Web search-query.js / tmuxweb/search_query.py): only
+    /// the query expands, original text/offsets stay intact.
     static func matches(_ text: String, terms: [String]) -> Bool {
-        let folded = text.lowercased()
         for term in terms {
-            var offset = folded.startIndex
+            var offset = text.startIndex
             for piece in parts(term) {
-                guard let range = folded.range(
-                    of: piece, range: offset..<folded.endIndex) else {
+                guard let range = firstRange(
+                    of: piece, in: text, from: offset) else {
                     return false
                 }
                 offset = range.upperBound
             }
         }
         return true
+    }
+
+    /// Convenience for picker filters (@选人 / 命令 / 交接目标):
+    /// unified syntax over a single haystack string.
+    static func matchesQuery(_ text: String, query: String) -> Bool {
+        let terms = terms(from: query)
+        return terms.isEmpty || matches(text, terms: terms)
+    }
+
+    /// First variant-aware, case-insensitive occurrence of a
+    /// literal piece at or after `offset`.
+    static func firstRange(of piece: String, in text: String,
+                           from offset: String.Index)
+        -> Range<String.Index>? {
+        guard !piece.isEmpty, offset < text.endIndex else { return nil }
+        guard let regex = pattern(for: piece) else {
+            return text.range(of: piece,
+                              options: .caseInsensitive,
+                              range: offset..<text.endIndex)
+        }
+        let nsRange = NSRange(offset..<text.endIndex, in: text)
+        guard let hit = regex.firstMatch(in: text, range: nsRange) else {
+            return nil
+        }
+        return Range(hit.range, in: text)
+    }
+
+    /// All variant-aware occurrences, for highlight rendering
+    /// (original glyphs are marked, e.g. searching 后台 marks
+    /// 後臺 in the message).
+    static func ranges(of piece: String, in text: String)
+        -> [Range<String.Index>] {
+        guard !piece.isEmpty else { return [] }
+        guard let regex = pattern(for: piece) else {
+            var out: [Range<String.Index>] = []
+            var from = text.startIndex
+            while let range = text.range(
+                of: piece, options: .caseInsensitive,
+                range: from..<text.endIndex) {
+                out.append(range)
+                from = range.upperBound
+            }
+            return out
+        }
+        return regex.matches(
+            in: text, range: NSRange(text.startIndex..., in: text)
+        ).compactMap { Range($0.range, in: text) }
+    }
+
+    private static var patternCache: [String: NSRegularExpression] = [:]
+    private static let patternLock = NSLock()
+
+    /// Literal regex with each Han char expanded to its
+    /// simplified/traditional variant class; nil when the piece
+    /// has no variant chars (plain case-insensitive search).
+    private static func pattern(for piece: String)
+        -> NSRegularExpression? {
+        let lowered = piece.lowercased()
+        guard lowered.contains(where: {
+            SearchVariants.classes[$0] != nil
+        }) else { return nil }
+        patternLock.lock()
+        defer { patternLock.unlock() }
+        if let cached = patternCache[lowered] { return cached }
+        var source = ""
+        for char in lowered {
+            if let variantClass = SearchVariants.classes[char] {
+                source += variantClass
+            } else {
+                source += NSRegularExpression.escapedPattern(
+                    for: String(char))
+            }
+        }
+        guard let regex = try? NSRegularExpression(
+            pattern: source, options: [.caseInsensitive]) else {
+            return nil
+        }
+        if patternCache.count >= 64 { patternCache.removeAll() }
+        patternCache[lowered] = regex
+        return regex
     }
 
     /// Pieces to highlight for a query (phrase/wildcard aware).
@@ -327,23 +409,23 @@ struct HighlightedSnippet: View {
 
     private var attributed: AttributedString {
         var result = AttributedString(snippet)
-        let lowered = snippet.lowercased()
-        // Same guard as InlineMarkdown.applyingHighlight:
-        // lowercasing must not shift character offsets.
-        guard lowered.count == snippet.count else { return result }
         for term in terms.flatMap({ PaneContentSearch.parts($0) })
         where !term.isEmpty {
-            var searchFrom = lowered.startIndex
-            while let range = lowered.range(of: term, range: searchFrom..<lowered.endIndex) {
-                let start = result.index(result.startIndex,
-                                         offsetByCharacters: lowered.distance(
-                                            from: lowered.startIndex, to: range.lowerBound))
-                let end = result.index(start, offsetByCharacters: term.count)
+            // Variant-aware ranges on the original snippet:
+            // searching 后台 marks 後臺 with its own glyphs.
+            for range in PaneContentSearch.ranges(of: term, in: snippet) {
+                let start = result.index(
+                    result.startIndex,
+                    offsetByCharacters: snippet.distance(
+                        from: snippet.startIndex, to: range.lowerBound))
+                let end = result.index(
+                    start,
+                    offsetByCharacters: snippet.distance(
+                        from: range.lowerBound, to: range.upperBound))
                 result[start..<end].backgroundColor = .yellow.opacity(0.45)
                 // Black ink: primary-on-yellow is unreadable in
                 // dark mode (white on yellow).
                 result[start..<end].foregroundColor = .black
-                searchFrom = range.upperBound
             }
         }
         return result

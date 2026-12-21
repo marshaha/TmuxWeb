@@ -1,38 +1,62 @@
 import SwiftUI
 import SwiftTerm
 import UIKit
+import UniformTypeIdentifiers
 
 /// Native terminal: SwiftTerm renders, /ws/terminal carries bytes.
 /// Server → client is binary PTY output; client → server is JSON
 /// {"type":"input"|"resize"} (CONTRACT.md). Cookie auth, minted by
 /// APIClient.establishSession() before this screen appears.
 ///
-/// Orca-style mobile terminal: one slim key row (SwiftTerm's own
-/// accessory bar is disabled — two stacked bars ate half the
-/// screen), and resize reports are deduped + debounced so the
-/// keyboard animation doesn't make tmux redraw at every frame
-/// (that was the overlapping-glyph mess on device).
+/// Layout/theme follow Termius (user screenshots): dark surface,
+/// green monospaced text keys with no fill — main row
+/// esc tab ctrl alt ^C ^| ^S ^Z plus a grid button opening the
+/// extended pad (Keypad | Snippets | History | Themes). Resize
+/// reports are deduped + debounced so keyboard animation doesn't
+/// make tmux redraw at every frame.
 struct TerminalScreen: View {
     let client: APIClient
     let pane: Pane
     @State private var bridge = TerminalBridge()
     @State private var keyboardVisible = false
-    @State private var extOpen = false
-    @State private var extGroup = "nav"
+    @State private var padOpen = false
+    @State private var padTab = PadTab.keypad
+    @State private var historySearch = ""
+    @State private var history: [String] = TerminalStore.history()
+    @State private var snippets: [TerminalSnippet] = TerminalStore.snippets()
+    @State private var showCreateSnippet = false
+    @State private var showCustomize = false
+    @State private var showPassword = false
+    @State private var showFileImporter = false
+    @State private var notice: String?
+
+    @AppStorage("terminalTheme") private var themeId = TerminalTheme.termiusDark.id
+    @AppStorage("terminalFontSize") private var fontSize = 13.0
+    @AppStorage("terminalFontName") private var fontName = "SF Mono"
+    @AppStorage("terminalMainArrows") private var mainArrows = false
+    @AppStorage("terminalMainEnter") private var mainEnter = false
+
+    enum PadTab: String, CaseIterable {
+        case keypad = "Keypad"
+        case snippets = "Snippets"
+        case history = "History"
+        case themes = "Themes"
+    }
+
+    private var theme: TerminalTheme {
+        TerminalTheme.byId(themeId)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            TerminalRepresentable(bridge: bridge)
-            // Web shows the key bar whenever terminal mode is on
-            // (mobile CSS), not only while the soft keyboard is
-            // up. Gating on keyboardWillShow lost the bar when
-            // switching Chat -> terminal with the keyboard
-            // already up (no fresh notification fires).
-            extraKeys
+            TerminalRepresentable(bridge: bridge, theme: theme,
+                                  fontSize: fontSize, fontName: fontName)
+            keyArea
+                .reportChipRowFrame()
         }
-        .background(Color.black)
+        .background(theme.background)
         .overlay(alignment: .top) {
-            if let status = bridge.status {
+            if let status = bridge.status ?? notice {
                 Text(status).font(.caption)
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(.thinMaterial, in: Capsule())
@@ -47,173 +71,788 @@ struct TerminalScreen: View {
             for: UIResponder.keyboardWillHideNotification)) { _ in
             keyboardVisible = false
         }
-        .onAppear { bridge.connect(client: client, pane: pane) }
+        .onAppear {
+            bridge.onCommand = { command in
+                history = TerminalStore.record(command)
+            }
+            bridge.connect(client: client, pane: pane)
+        }
         .onDisappear { bridge.disconnect() }
+        .sheet(isPresented: $showCreateSnippet) {
+            CreateSnippetView { snippet in
+                snippets.append(snippet)
+                TerminalStore.saveSnippets(snippets)
+            }
+            .presentationDetents([.medium])
+        }
+        .sheet(isPresented: $showCustomize) {
+            NavigationStack {
+                Form {
+                    Section("主按键行") {
+                        Toggle("显示方向键", isOn: $mainArrows)
+                        Toggle("显示 Enter", isOn: $mainEnter)
+                    }
+                    Section {
+                        Text("主行固定为 esc tab ctrl alt ^C ^| ^S ^Z，右侧四格按钮打开扩展垫。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .navigationTitle("Customize")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { showCustomize = false }
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+        }
+        .sheet(isPresented: $showPassword) {
+            PasswordSendView { password in
+                bridge.sendInput(password + "\r")
+            }
+            .presentationDetents([.medium])
+        }
+        .fileImporter(isPresented: $showFileImporter,
+                      allowedContentTypes: [.item],
+                      allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                Task { await uploadAttachment(url) }
+            }
+        }
     }
 
-    /// Key bar aligned with Web (web/index.html #terminal-keys):
-    /// main row scrolls, more/keyboard pinned right; "more"
-    /// opens the extended pad with 导航/控制/符号 groups.
-    private var extraKeys: some View {
+    private func uploadAttachment(_ url: URL) async {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let name = try await client.uploadAttachment(pane: pane, fileURL: url)
+            let path = (pane.path ?? "") + "/upload_files/" + name
+            bridge.sendInput(path)
+            notice = "已上传 \(name)"
+        } catch {
+            notice = "上传失败：\(error.localizedDescription)"
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { notice = nil }
+    }
+
+    // MARK: - Key area (main row + extended pad)
+
+    private var keyArea: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 5) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
+            mainKeyRow
+            if padOpen { pad }
+        }
+        .background(theme.keyBarBackground)
+        .overlay(alignment: .top) {
+            Rectangle().fill(theme.accent.opacity(0.18)).frame(height: 0.5)
+        }
+    }
+
+    private var mainKeyRow: some View {
+        HStack(spacing: 2) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    keyButton("esc", "\u{1B}")
+                    keyButton("tab", "\t")
+                    modButton("ctrl", armed: bridge.ctrlArmed) {
+                        bridge.ctrlArmed.toggle()
+                    }
+                    modButton("alt", armed: bridge.altArmed) {
+                        bridge.altArmed.toggle()
+                    }
+                    keyButton("^C", "\u{03}", raw: true)
+                    keyButton("^|", "\u{1C}", raw: true)
+                    keyButton("^S", "\u{13}", raw: true)
+                    keyButton("^Z", "\u{1A}", raw: true)
+                    if mainArrows {
+                        keyButton("←", "\u{1B}[D")
                         keyButton("↑", "\u{1B}[A")
                         keyButton("↓", "\u{1B}[B")
-                        keyButton("←", "\u{1B}[D")
                         keyButton("→", "\u{1B}[C")
-                        keyButton("Enter", "\r")
-                        keyButton("Tab", "\t")
-                        keyButton("Esc", "\u{1B}")
-                        modButton("ctrl", armed: bridge.ctrlArmed) {
-                            bridge.ctrlArmed.toggle()
-                        }
-                        modButton("alt", armed: bridge.altArmed) {
-                            bridge.altArmed.toggle()
-                        }
-                        keyButton("^C", "\u{03}", raw: true)
-                        Button {
-                            if let text = UIPasteboard.general.string {
-                                bridge.sendInput(
-                                    text.replacingOccurrences(
-                                        of: "\r\n", with: "\r")
-                                    .replacingOccurrences(
-                                        of: "\n", with: "\r"))
-                            }
-                        } label: {
-                            Image(systemName: "doc.on.clipboard")
-                        }
-                        .buttonStyle(.bordered)
-                        .font(.caption)
-                        .accessibilityLabel("粘贴")
-                        keyButton("shift tab", "\u{1B}[Z")
                     }
-                    .padding(.leading, 8)
-                    .padding(.vertical, 6)
-                }
-                Button {
-                    extOpen.toggle()
-                    if extOpen {
-                        bridge.terminalView?.resignFirstResponder()
+                    if mainEnter {
+                        keyButton("enter", "\r")
                     }
-                } label: {
-                    Image(systemName: "square.grid.2x2")
                 }
-                .buttonStyle(.bordered)
-                .tint(extOpen ? .orange : nil)
-                .font(.caption)
-                .accessibilityLabel("更多按键")
+                .padding(.leading, 6)
+            }
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    padOpen.toggle()
+                }
+                if padOpen {
+                    bridge.terminalView?.resignFirstResponder()
+                }
+            } label: {
+                Image(systemName: "square.grid.2x2")
+                    .font(.system(size: 17))
+                    .foregroundStyle(theme.accent)
+                    .frame(width: 44, height: 40)
+                    .background(padOpen ? theme.accent.opacity(0.18)
+                                         : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("扩展按键垫")
+            .padding(.trailing, 4)
+        }
+        .frame(height: 44)
+    }
+
+    private var pad: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                ForEach(PadTab.allCases, id: \.self) { tab in
+                    Button(tab.rawValue) { padTab = tab }
+                        .font(.system(size: 14, weight: padTab == tab
+                                      ? .semibold : .regular,
+                                      design: .monospaced))
+                        .foregroundStyle(padTab == tab
+                                         ? theme.accent
+                                         : theme.foreground.opacity(0.55))
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .background(padTab == tab
+                                    ? theme.accent.opacity(0.14)
+                                    : Color.clear)
+                        .buttonStyle(.plain)
+                }
                 Button {
                     if keyboardVisible {
                         bridge.terminalView?.resignFirstResponder()
                     } else {
-                        extOpen = false
                         bridge.terminalView?.becomeFirstResponder()
                     }
                 } label: {
                     Image(systemName: "keyboard")
+                        .font(.system(size: 17))
+                        .foregroundStyle(theme.accent)
+                        .frame(width: 48, height: 40)
                 }
-                .buttonStyle(.bordered)
-                .font(.caption)
+                .buttonStyle(.plain)
                 .accessibilityLabel("显示或隐藏键盘")
-                .padding(.trailing, 8)
             }
-            if extOpen { extPad }
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(theme.accent.opacity(0.18))
+                    .frame(height: 0.5)
+            }
+            Group {
+                switch padTab {
+                case .keypad: keypad
+                case .snippets: snippetsPage
+                case .history: historyPage
+                case .themes: themesPage
+                }
+            }
+            .frame(height: 320)
         }
-        .background(Color(red: 0.09, green: 0.09, blue: 0.09))
     }
 
-    private var extPad: some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 5) {
-                groupButton("导航", "nav")
-                groupButton("控制", "control")
-                groupButton("符号", "symbol")
-                Spacer()
+    // MARK: Keypad
+
+    private var keypad: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                keyGridRow([
+                    .key("shift tab", "\u{1B}[Z"), .key("?", "?"),
+                    .key("/", "/"), .attachment,
+                    .key("esc", "\u{1B}"), .key("tab", "\t"),
+                    .mod("ctrl"), .mod("alt"),
+                ])
+                keyGridRow([
+                    .key("^C", "\u{03}", raw: true),
+                    .key("^|", "\u{1C}", raw: true),
+                    .key("^S", "\u{13}", raw: true),
+                    .key("^Z", "\u{1A}", raw: true),
+                    .key("|", "|"), .key("~", "~"),
+                    .key("-", "-"), .key("_", "_"),
+                ])
+                keyGridRow([
+                    .key("home", "\u{1B}[H"), .key("pgUp", "\u{1B}[5~"),
+                    .key("pgDn", "\u{1B}[6~"), .key("end", "\u{1B}[F"),
+                    .key("=", "="), .key(":", ":"),
+                    .key(";", ";"), .key("!", "!"),
+                ])
+                keyGridRow([
+                    .key("$", "$"), .key("%", "%"), .key("^", "^"),
+                    .key("&", "&"), .key("*", "*"), .key("(", "("),
+                    .key(")", ")"), .key("+", "+"),
+                ])
+                keyGridRow([
+                    .paste, .key("del", "\u{1B}[3~"),
+                    .key("ins", "\u{1B}[2~"), .key("@", "@"),
+                    .key("←", "\u{1B}[D"), .key("↑", "\u{1B}[A"),
+                    .key("↓", "\u{1B}[B"), .key("→", "\u{1B}[C"),
+                ])
+                keyGridRow((1...8).map { .key("F\($0)", Self.fKey($0)) })
+                keyGridRow((9...12).map { .key("F\($0)", Self.fKey($0)) }
+                           + [.key("^_", "\u{1F}", raw: true),
+                              .key("^L", "\u{0C}", raw: true),
+                              .key("Alt-r", "\u{1B}r"),
+                              .key("^X^X", "\u{18}\u{18}", raw: true)])
+                HStack(spacing: 0) {
+                    Button("Customize") { showCustomize = true }
+                        .font(.system(size: 14, design: .monospaced))
+                        .foregroundStyle(theme.accent)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .buttonStyle(.plain)
+                    Button("Password") { showPassword = true }
+                        .font(.system(size: 14, design: .monospaced))
+                        .foregroundStyle(theme.accent)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .buttonStyle(.plain)
+                }
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    if extGroup == "nav" {
-                        keyButton("enter", "\r")
-                        keyButton("home", "\u{1B}[H")
-                        keyButton("end", "\u{1B}[F")
-                        keyButton("pgUp", "\u{1B}[5~")
-                        keyButton("pgDn", "\u{1B}[6~")
-                        keyButton("←", "\u{1B}[D")
-                        keyButton("↑", "\u{1B}[A")
-                        keyButton("↓", "\u{1B}[B")
-                        keyButton("→", "\u{1B}[C")
-                        Button("paste") {
-                            if let text = UIPasteboard.general.string {
-                                bridge.sendInput(
-                                    text.replacingOccurrences(
-                                        of: "\r\n", with: "\r")
-                                    .replacingOccurrences(
-                                        of: "\n", with: "\r"))
+            .padding(.vertical, 4)
+        }
+    }
+
+    private static func fKey(_ n: Int) -> String {
+        switch n {
+        case 1: return "\u{1B}OP"
+        case 2: return "\u{1B}OQ"
+        case 3: return "\u{1B}OR"
+        case 4: return "\u{1B}OS"
+        case 5: return "\u{1B}[15~"
+        case 6: return "\u{1B}[17~"
+        case 7: return "\u{1B}[18~"
+        case 8: return "\u{1B}[19~"
+        case 9: return "\u{1B}[20~"
+        case 10: return "\u{1B}[21~"
+        case 11: return "\u{1B}[23~"
+        default: return "\u{1B}[24~"
+        }
+    }
+
+    private enum PadKey: Identifiable {
+        case key(String, String, raw: Bool = false)
+        case mod(String)
+        case paste
+        case attachment
+
+        var id: String {
+            switch self {
+            case .key(let label, _, _): return "k-\(label)"
+            case .mod(let label): return "m-\(label)"
+            case .paste: return "paste"
+            case .attachment: return "attachment"
+            }
+        }
+    }
+
+    private func keyGridRow(_ keys: [PadKey]) -> some View {
+        HStack(spacing: 0) {
+            ForEach(keys) { item in
+                padKeyButton(item)
+                    .frame(maxWidth: .infinity)
+            }
+            if keys.count < 8 {
+                ForEach(0..<(8 - keys.count), id: \.self) { _ in
+                    Color.clear.frame(maxWidth: .infinity, minHeight: 40)
+                }
+            }
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(theme.foreground.opacity(0.06))
+                .frame(height: 0.5)
+        }
+    }
+
+    @ViewBuilder
+    private func padKeyButton(_ item: PadKey) -> some View {
+        switch item {
+        case .key(let label, let data, let raw):
+            Button(label) { bridge.sendKey(data, raw: raw) }
+                .buttonStyle(TerminalKeyButtonStyle(accent: theme.accent))
+        case .mod(let label):
+            let armed = label == "ctrl" ? bridge.ctrlArmed : bridge.altArmed
+            Button(label) {
+                if label == "ctrl" {
+                    bridge.ctrlArmed.toggle()
+                } else {
+                    bridge.altArmed.toggle()
+                }
+            }
+            .buttonStyle(TerminalKeyButtonStyle(armed: armed,
+                                                accent: theme.accent))
+        case .paste:
+            Button("paste") { pasteClipboard() }
+                .buttonStyle(TerminalKeyButtonStyle(accent: theme.accent))
+        case .attachment:
+            Button {
+                showFileImporter = true
+            } label: {
+                Image(systemName: "paperclip")
+            }
+            .buttonStyle(TerminalKeyButtonStyle(accent: theme.accent))
+            .accessibilityLabel("附件")
+        }
+    }
+
+    private func pasteClipboard() {
+        if let text = UIPasteboard.general.string {
+            bridge.sendInput(
+                text.replacingOccurrences(of: "\r\n", with: "\r")
+                    .replacingOccurrences(of: "\n", with: "\r"))
+        }
+    }
+
+    private func keyButton(_ label: String, _ data: String,
+                           raw: Bool = false) -> some View {
+        Button(label) { bridge.sendKey(data, raw: raw) }
+            .buttonStyle(TerminalKeyButtonStyle(accent: theme.accent))
+    }
+
+    private func modButton(_ label: String, armed: Bool,
+                           action: @escaping () -> Void) -> some View {
+        Button(label, action: action)
+            .buttonStyle(TerminalKeyButtonStyle(armed: armed,
+                                                accent: theme.accent))
+    }
+
+    // MARK: Snippets
+
+    private var snippetsPage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if snippets.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "text.badge.plus")
+                            .font(.title2)
+                            .foregroundStyle(theme.foreground.opacity(0.5))
+                        Text("No snippets yet")
+                            .font(.system(size: 15, design: .monospaced))
+                            .foregroundStyle(theme.foreground.opacity(0.7))
+                        Text("Create a snippet to send a saved command with one tap.")
+                            .font(.caption)
+                            .foregroundStyle(theme.foreground.opacity(0.5))
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 28)
+                } else {
+                    ForEach(snippets) { snippet in
+                        Button {
+                            sendCommand(snippet.command)
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(snippet.name)
+                                        .font(.system(size: 14, weight: .medium,
+                                                      design: .monospaced))
+                                    Text(snippet.command)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(theme.foreground.opacity(0.55))
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Image(systemName: "play.fill")
+                                    .font(.caption)
+                            }
+                            .foregroundStyle(theme.accent)
+                            .padding(.horizontal, 12).padding(.vertical, 9)
+                            .background(theme.foreground.opacity(0.06),
+                                        in: RoundedRectangle(cornerRadius: 8))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                snippets.removeAll { $0.id == snippet.id }
+                                TerminalStore.saveSnippets(snippets)
+                            } label: {
+                                Label("删除", systemImage: "trash")
                             }
                         }
-                        .buttonStyle(.bordered)
-                        .font(.caption.monospaced())
-                        keyButton("del", "\u{1B}[3~")
-                    } else if extGroup == "control" {
-                        keyButton("esc", "\u{1B}")
-                        keyButton("tab", "\t")
-                        modButton("ctrl", armed: bridge.ctrlArmed) {
-                            bridge.ctrlArmed.toggle()
+                    }
+                }
+                Button {
+                    showCreateSnippet = true
+                } label: {
+                    Label("Create snippet", systemImage: "plus")
+                        .font(.system(size: 14, weight: .semibold,
+                                      design: .monospaced))
+                        .foregroundStyle(theme.background)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .background(theme.accent,
+                                    in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+
+                Text("快捷语")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.foreground.opacity(0.55))
+                    .padding(.top, 6)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 76),
+                                              spacing: 8)],
+                          spacing: 8) {
+                    ForEach(["继续", "总结", "检查", "修报错", "解释", "自查"],
+                            id: \.self) { phrase in
+                        Button(phrase) { sendCommand(phrase) }
+                            .font(.system(size: 13, design: .monospaced))
+                            .foregroundStyle(theme.accent)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .background(theme.foreground.opacity(0.06),
+                                        in: RoundedRectangle(cornerRadius: 8))
+                            .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(12)
+        }
+    }
+
+    private func sendCommand(_ command: String) {
+        bridge.sendInput(command + "\r")
+        history = TerminalStore.record(command)
+    }
+
+    // MARK: History
+
+    private var filteredHistory: [String] {
+        history.filter {
+            PaneContentSearch.matchesQuery($0, query: historySearch)
+        }
+    }
+
+    private var historyPage: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(theme.foreground.opacity(0.5))
+                TextField("Search history", text: $historySearch)
+                    .font(.system(size: 14, design: .monospaced))
+                    .foregroundStyle(theme.foreground)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                if !historySearch.isEmpty {
+                    Button { historySearch = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(theme.foreground.opacity(0.5))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 42)
+            .background(theme.foreground.opacity(0.06))
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if filteredHistory.isEmpty {
+                        Text(history.isEmpty
+                             ? "No command history yet"
+                             : "No matches")
+                            .font(.system(size: 13, design: .monospaced))
+                            .foregroundStyle(theme.foreground.opacity(0.5))
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 32)
+                    }
+                    ForEach(filteredHistory, id: \.self) { command in
+                        Button {
+                            sendCommand(command)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.caption)
+                                    .foregroundStyle(theme.foreground.opacity(0.45))
+                                Text(command)
+                                    .font(.system(size: 13, design: .monospaced))
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .foregroundStyle(theme.accent)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 38)
+                            .contentShape(Rectangle())
                         }
-                        modButton("alt", armed: bridge.altArmed) {
-                            bridge.altArmed.toggle()
-                        }
-                        keyButton("^C", "\u{03}", raw: true)
-                        keyButton("^D", "\u{04}", raw: true)
-                        keyButton("^Z", "\u{1A}", raw: true)
-                        keyButton("^L", "\u{0C}", raw: true)
-                        keyButton("^R", "\u{12}", raw: true)
-                        keyButton("^U", "\u{15}", raw: true)
-                        keyButton("^K", "\u{0B}", raw: true)
-                        keyButton("^W", "\u{17}", raw: true)
-                    } else {
-                        ForEach(
-                            ["|", "~", "-", "=", ":", ";", "!", "$",
-                             "%", "^", "<", ">", "(", ")", "{", "}",
-                             "[", "]", "/", "?", "@", "&"],
-                            id: \.self) { symbol in
-                            keyButton(symbol, symbol)
-                        }
+                        .buttonStyle(.plain)
+                        Divider().overlay(theme.foreground.opacity(0.08))
                     }
                 }
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.bottom, 6)
     }
 
-    private func groupButton(_ label: String, _ group: String)
-        -> some View {
-        Button(label) { extGroup = group }
-            .buttonStyle(.bordered)
-            .tint(extGroup == group ? .orange : nil)
-            .font(.caption)
+    // MARK: Themes
+
+    private var themesPage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    Text("Font size")
+                        .font(.system(size: 13, design: .monospaced))
+                        .foregroundStyle(theme.foreground.opacity(0.7))
+                    Button("A-") {
+                        fontSize = max(9, fontSize - 1)
+                    }
+                    .buttonStyle(TerminalKeyButtonStyle(accent: theme.accent))
+                    Text("\(Int(fontSize))")
+                        .font(.system(size: 14, design: .monospaced))
+                        .foregroundStyle(theme.foreground)
+                        .frame(minWidth: 28)
+                    Button("A+") {
+                        fontSize = min(20, fontSize + 1)
+                    }
+                    .buttonStyle(TerminalKeyButtonStyle(accent: theme.accent))
+                    Spacer()
+                    Menu {
+                        ForEach(["SF Mono", "Menlo", "Courier New"],
+                                id: \.self) { name in
+                            Button {
+                                fontName = name
+                            } label: {
+                                if fontName == name {
+                                    Label(name, systemImage: "checkmark")
+                                } else {
+                                    Text(name)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(fontName)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2)
+                        }
+                        .font(.system(size: 13, design: .monospaced))
+                        .foregroundStyle(theme.accent)
+                    }
+                }
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
+                                    GridItem(.flexible(), spacing: 10)],
+                          spacing: 10) {
+                    ForEach(TerminalTheme.all) { candidate in
+                        Button {
+                            themeId = candidate.id
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ZStack(alignment: .topLeading) {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(candidate.background)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("$ ls -la")
+                                            .foregroundStyle(candidate.accent)
+                                        Text("drwxr-xr-x  src")
+                                            .foregroundStyle(candidate.foreground)
+                                        Text("esc tab ctrl alt")
+                                            .foregroundStyle(candidate.accent)
+                                    }
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .padding(8)
+                                    if candidate.id == themeId {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(candidate.accent)
+                                            .frame(maxWidth: .infinity,
+                                                   alignment: .trailing)
+                                            .padding(6)
+                                    }
+                                }
+                                .frame(height: 72)
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(candidate.id == themeId
+                                                ? candidate.accent
+                                                : theme.foreground.opacity(0.18),
+                                                lineWidth: candidate.id == themeId ? 2 : 0.5)
+                                }
+                                Text(candidate.name)
+                                    .font(.system(size: 13, weight: .medium,
+                                                  design: .monospaced))
+                                    .foregroundStyle(theme.foreground)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(12)
+        }
+    }
+}
+
+// MARK: - Themes
+
+struct TerminalTheme: Identifiable {
+    let id: String
+    let name: String
+    let background: SwiftUI.Color
+    let foreground: SwiftUI.Color
+    let accent: SwiftUI.Color
+
+    var keyBarBackground: SwiftUI.Color {
+        background.opacity(0.96)
+    }
+    var uiBackground: UIColor { UIColor(background) }
+    var uiForeground: UIColor { UIColor(foreground) }
+
+    static let termiusDark = TerminalTheme(
+        id: "termius-dark", name: "Termius Dark",
+        background: SwiftUI.Color(hex: 0x0A0F0B),
+        foreground: SwiftUI.Color(hex: 0xD7E8D0),
+        accent: SwiftUI.Color(hex: 0x3DDC68))
+    static let termiusLight = TerminalTheme(
+        id: "termius-light", name: "Termius Light",
+        background: SwiftUI.Color(hex: 0xF7F7F2),
+        foreground: SwiftUI.Color(hex: 0x1E2A1E),
+        accent: SwiftUI.Color(hex: 0x128A43))
+    static let flexokiDark = TerminalTheme(
+        id: "flexoki-dark", name: "Flexoki Dark",
+        background: SwiftUI.Color(hex: 0x100F0F),
+        foreground: SwiftUI.Color(hex: 0xCECDC3),
+        accent: SwiftUI.Color(hex: 0x879A39))
+    static let flexokiLight = TerminalTheme(
+        id: "flexoki-light", name: "Flexoki Light",
+        background: SwiftUI.Color(hex: 0xFFFCF0),
+        foreground: SwiftUI.Color(hex: 0x100F0F),
+        accent: SwiftUI.Color(hex: 0x66800B))
+    static let kanagawa = TerminalTheme(
+        id: "kanagawa", name: "Kanagawa",
+        background: SwiftUI.Color(hex: 0x1F1F28),
+        foreground: SwiftUI.Color(hex: 0xDCD7BA),
+        accent: SwiftUI.Color(hex: 0x98BB6C))
+    static let dracula = TerminalTheme(
+        id: "dracula", name: "Dracula",
+        background: SwiftUI.Color(hex: 0x282A36),
+        foreground: SwiftUI.Color(hex: 0xF8F8F2),
+        accent: SwiftUI.Color(hex: 0x50FA7B))
+    static let nord = TerminalTheme(
+        id: "nord", name: "Nord",
+        background: SwiftUI.Color(hex: 0x2E3440),
+        foreground: SwiftUI.Color(hex: 0xD8DEE9),
+        accent: SwiftUI.Color(hex: 0xA3BE8C))
+    static let solarizedDark = TerminalTheme(
+        id: "solarized-dark", name: "Solarized Dark",
+        background: SwiftUI.Color(hex: 0x002B36),
+        foreground: SwiftUI.Color(hex: 0x93A1A1),
+        accent: SwiftUI.Color(hex: 0x859900))
+    static let gruvbox = TerminalTheme(
+        id: "gruvbox", name: "Gruvbox",
+        background: SwiftUI.Color(hex: 0x282828),
+        foreground: SwiftUI.Color(hex: 0xEBDBB2),
+        accent: SwiftUI.Color(hex: 0xB8BB26))
+    static let catppuccin = TerminalTheme(
+        id: "catppuccin", name: "Catppuccin",
+        background: SwiftUI.Color(hex: 0x1E1E2E),
+        foreground: SwiftUI.Color(hex: 0xCDD6F4),
+        accent: SwiftUI.Color(hex: 0xA6E3A1))
+
+    static let all: [TerminalTheme] = [
+        .termiusDark, .termiusLight, .flexokiDark, .flexokiLight,
+        .kanagawa, .dracula, .nord, .solarizedDark, .gruvbox,
+        .catppuccin,
+    ]
+
+    static func byId(_ id: String) -> TerminalTheme {
+        all.first { $0.id == id } ?? .termiusDark
+    }
+}
+
+// MARK: - Snippets / history storage
+
+struct TerminalSnippet: Codable, Identifiable {
+    var id = UUID()
+    var name: String
+    var command: String
+}
+
+enum TerminalStore {
+    private static let historyKey = "terminalCommandHistory"
+    private static let snippetsKey = "terminalSnippets"
+
+    static func history() -> [String] {
+        UserDefaults.standard.stringArray(forKey: historyKey) ?? []
     }
 
-    private func modButton(
-        _ label: String, armed: Bool, action: @escaping () -> Void
-    ) -> some View {
-        Button(label, action: action)
-            .buttonStyle(.bordered)
-            .tint(armed ? .orange : nil)
-            .font(.caption.monospaced())
+    @discardableResult
+    static func record(_ command: String) -> [String] {
+        var items = history().filter { $0 != command }
+        items.insert(command, at: 0)
+        items = Array(items.prefix(200))
+        UserDefaults.standard.set(items, forKey: historyKey)
+        return items
     }
 
-    /// Web sendTerminalKey: sticky ctrl maps single chars to
-    /// control codes, sticky alt prefixes ESC; both clear after.
-    private func keyButton(
-        _ label: String, _ data: String, raw: Bool = false
-    ) -> some View {
-        Button(label) { bridge.sendKey(data, raw: raw) }
-            .buttonStyle(.bordered)
-            .font(.caption.monospaced())
+    static func snippets() -> [TerminalSnippet] {
+        guard let data = UserDefaults.standard.data(forKey: snippetsKey),
+              let items = try? JSONDecoder().decode(
+                [TerminalSnippet].self, from: data) else { return [] }
+        return items
+    }
+
+    static func saveSnippets(_ items: [TerminalSnippet]) {
+        if let data = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(data, forKey: snippetsKey)
+        }
+    }
+}
+
+private struct CreateSnippetView: View {
+    var onCreate: (TerminalSnippet) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var command = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Name", text: $name)
+                    .autocorrectionDisabled()
+                TextField("Command", text: $command, axis: .vertical)
+                    .font(.system(.body, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .lineLimit(3...6)
+            }
+            .navigationTitle("Create snippet")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Create") {
+                        onCreate(TerminalSnippet(
+                            name: name.isEmpty ? command : name,
+                            command: command))
+                        dismiss()
+                    }
+                    .disabled(command.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+}
+
+private struct PasswordSendView: View {
+    var onSend: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var password = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                SecureField("Password", text: $password)
+                    .textContentType(.password)
+                Text("发送后不保存。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .navigationTitle("Password")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("发送") {
+                        onSend(password)
+                        dismiss()
+                    }
+                    .disabled(password.isEmpty)
+                }
+            }
+        }
     }
 }
 
@@ -237,6 +876,8 @@ final class TerminalBridge: NSObject, TerminalViewDelegate {
     var status: String? = "连接中…"
     var ctrlArmed = false
     var altArmed = false
+    var onCommand: ((String) -> Void)?
+    private var lineBuffer = ""
     weak var terminalView: TerminalView?
     private var socket: URLSessionWebSocketTask?
     private var client: APIClient?
@@ -364,6 +1005,7 @@ final class TerminalBridge: NSObject, TerminalViewDelegate {
     // MARK: TerminalViewDelegate (SwiftTerm 1.x)
 
     func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        captureLine([UInt8](data))
         var bytes = [UInt8](data)
         if ctrlArmed, bytes.count == 1 {
             // Sticky ctrl: a-z / [ \ ] ^ _ → control codes.
@@ -379,6 +1021,31 @@ final class TerminalBridge: NSObject, TerminalViewDelegate {
             altArmed = false
         }
         sendInput(String(decoding: bytes, as: UTF8.self))
+    }
+
+    /// Local command history (Termius History): accumulate
+    /// typed printable input, commit on Enter. Pasted blocks
+    /// and control sequences are not recorded as commands.
+    private func captureLine(_ bytes: [UInt8]) {
+        for byte in bytes {
+            switch byte {
+            case 0x0D, 0x0A:
+                let command = lineBuffer
+                    .trimmingCharacters(in: .whitespaces)
+                lineBuffer = ""
+                if !command.isEmpty { onCommand?(command) }
+            case 0x7F, 0x08:
+                if !lineBuffer.isEmpty { lineBuffer.removeLast() }
+            case 0x03, 0x15:
+                lineBuffer = ""
+            case 0x20...0x7E:
+                lineBuffer.append(Character(UnicodeScalar(byte)))
+            default:
+                if byte >= 0xC0 {
+                    lineBuffer += String(decoding: [byte], as: UTF8.self)
+                }
+            }
+        }
     }
 
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
@@ -406,19 +1073,61 @@ final class TerminalBridge: NSObject, TerminalViewDelegate {
 
 struct TerminalRepresentable: UIViewRepresentable {
     let bridge: TerminalBridge
+    var theme: TerminalTheme = .termiusDark
+    var fontSize: Double = 13
+    var fontName: String = "SF Mono"
 
     func makeUIView(context: Context) -> TerminalView {
         let view = TmuxTerminalView(frame: .zero)
         view.terminalDelegate = bridge
-        // Explicit monospaced font with system CJK fallback;
-        // SwiftTerm measures cell size from this font, so CJK
-        // double-width cells stay aligned.
-        view.font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-        view.nativeBackgroundColor = .black
-        view.nativeForegroundColor = .white
+        apply(to: view)
         bridge.terminalView = view
         return view
     }
 
-    func updateUIView(_ uiView: TerminalView, context: Context) {}
+    func updateUIView(_ uiView: TerminalView, context: Context) {
+        apply(to: uiView)
+    }
+
+    private func apply(to view: TerminalView) {
+        // Explicit monospaced font with system CJK fallback;
+        // SwiftTerm measures cell size from this font, so CJK
+        // double-width cells stay aligned.
+        let size = CGFloat(fontSize)
+        let font: UIFont
+        switch fontName {
+        case "Menlo":
+            font = UIFont(name: "Menlo", size: size)
+                ?? UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        case "Courier New":
+            font = UIFont(name: "CourierNewPSMT", size: size)
+                ?? UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        default:
+            font = UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        }
+        if view.font != font { view.font = font }
+        view.nativeBackgroundColor = theme.uiBackground
+        view.nativeForegroundColor = theme.uiForeground
+        view.backgroundColor = theme.uiBackground
+    }
+}
+
+/// Termius-style key: green monospaced text, no fill; pressed
+/// or armed (sticky ctrl/alt) gets a faint green wash.
+struct TerminalKeyButtonStyle: ButtonStyle {
+    var armed = false
+    var accent: SwiftUI.Color = TerminalTheme.termiusDark.accent
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 14, design: .monospaced))
+            .foregroundStyle(accent)
+            .frame(minWidth: 34, minHeight: 36)
+            .padding(.horizontal, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(armed || configuration.isPressed
+                        ? accent.opacity(0.22)
+                        : Color.clear))
+            .contentShape(Rectangle())
+    }
 }

@@ -3786,7 +3786,8 @@ struct PaneDetailView: View {
     @State private var titleAlias: String?
     @State private var detailPanes: [Pane] = []
     @State private var chatTool: ChatToolRequest?
-    @State private var chipRowFrame: CGRect = .zero
+    @State private var chipRowFrames: [CGRect] = []
+    @AppStorage("modeSwipeEnabled") private var modeSwipeEnabled = true
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.dismiss) private var dismiss
 
@@ -3865,9 +3866,9 @@ struct PaneDetailView: View {
                 .padding(.vertical, 4)
             }
         }
-        .simultaneousGesture(immersive ? modeSwipe : nil)
+        .simultaneousGesture(immersive && modeSwipeEnabled ? modeSwipe : nil)
         .onPreferenceChange(ChipRowFrameKey.self) {
-            chipRowFrame = $0
+            chipRowFrames = $0
         }
         .toolbar {
             if !immersive {
@@ -4145,8 +4146,10 @@ struct PaneDetailView: View {
                 // Drags starting on the chip rows above the
                 // composer only scroll that row, never switch
                 // mode (their horizontal scroll is the point).
-                guard !chipRowFrame.insetBy(dx: -4, dy: -4)
-                        .contains(value.startLocation),
+                guard !chipRowFrames.contains(where: {
+                          $0.insetBy(dx: -4, dy: -4)
+                              .contains(value.startLocation)
+                      }),
                       abs(dx) > 84, abs(dy) < 52,
                       abs(dx) > abs(dy) * 1.8 else { return }
                 if dx < 0, tab == .chat {
