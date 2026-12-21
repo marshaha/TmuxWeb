@@ -1,0 +1,36 @@
+name: ios
+
+on:
+  push:
+    paths:
+      - "clients/ios/**"
+      - ".github/workflows/ios.yml"
+  pull_request:
+    paths:
+      - "clients/ios/**"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        working-directory: clients/ios
+        run: xcodegen generate
+      - name: Build (iOS Simulator, unsigned)
+        working-directory: clients/ios
+        run: |
+          xcodebuild \
+            -project TmuxWeb.xcodeproj \
+            -scheme TmuxWeb \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            build

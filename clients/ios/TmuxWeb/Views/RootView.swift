@@ -1,0 +1,4406 @@
+import SwiftUI
+import UIKit
+
+struct RootView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Group {
+            if let client = model.client {
+                MainTabView(client: client)
+            } else {
+                ServerSetupView()
+            }
+        }
+        .appThemed()
+    }
+}
+
+/// Muse-style shell: sidebar and chat are spliced side by
+/// side on one canvas that translates as a whole — drag right
+/// (left edge) reveals the sidebar, drag/tap left returns to
+/// the conversation. No tab bar, no sidebar button: the
+/// gesture is the navigation. Settings/search/needs/home sit
+/// in the sidebar bottom bar. Cold start goes straight to
+/// the last conversation, or shows the sidebar when there is
+/// none. Wide layouts pin the sidebar open (workbench).
+struct MainTabView: View {
+    @Environment(AppModel.self) private var model
+    let client: APIClient
+    @State private var currentPane: Pane?
+    @State private var sidebarOpen = false
+    @State private var dragX: CGFloat = 0
+    /// Direction lock for the open-canvas slide: once a touch
+    /// reads vertical it is rejected for its whole lifetime;
+    /// horizontal takeover needs |dx| > 2|dy|.
+    @State private var slideRejected = false
+    @State private var slideEngaged = false
+    @State private var shareSlug: String?
+    @State private var importShareURL: String?
+    @State private var needsBadge = 0
+    @State private var page: ShellPage?
+    @State private var restored = false
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @AppStorage("lastPaneId") private var lastPaneId = ""
+
+    enum ShellPage: String, Identifiable {
+        case home, search, needs, settings
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .home: return "主页"
+            case .search: return "搜索"
+            case .needs: return "待处理"
+            case .settings: return "设置"
+            }
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let panelW = min(geo.size.width * 0.86, 360)
+            let pinned = geo.size.width > 700
+            let mainW = pinned ? geo.size.width - panelW
+                               : geo.size.width
+            // Muse splice: sidebar and chat sit side by side
+            // on one canvas (panelW + mainW wide) and the whole
+            // canvas translates as one piece — no overlay, no
+            // dim, no card shadow. Closed: canvas shifted left
+            // by panelW so only chat shows. Open: shifted to 0
+            // so the sidebar shows with chat's left slice beside
+            // it. Pinned (wide): both fully visible, no slide.
+            let base = (pinned || sidebarOpen) ? panelW : 0
+            let raw = base + dragX
+            // Rubber-band past either end instead of a hard stop.
+            let offset = raw < 0 ? raw * 0.35
+                : raw > panelW ? panelW + (raw - panelW) * 0.35
+                : raw
+            HStack(spacing: 0) {
+                sidebarColumn(panelW: panelW)
+                    .frame(width: panelW, height: geo.size.height)
+                mainSurface
+                    .frame(width: mainW, height: geo.size.height)
+                    .background(Color.twSystemBackground)
+                    .overlay(alignment: .leading) {
+                        // Hairline seam where the two surfaces
+                        // splice; fades in as the sidebar opens.
+                        Rectangle()
+                            .fill(Color.primary.opacity(
+                                0.10 * min(max(offset / panelW, 0), 1)))
+                            .frame(width: 0.5)
+                    }
+                    .overlay {
+                        if sidebarOpen && !pinned {
+                            // Open: tap the exposed chat slice to
+                            // slide back; drag it too (below).
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture { setSidebar(false) }
+                                .gesture(slideGesture(panelW: panelW))
+                        }
+                    }
+                    .overlay(alignment: .leading) {
+                        if !sidebarOpen && !pinned {
+                            edgeHandle(panelW: panelW)
+                        }
+                    }
+            }
+            .frame(width: panelW + mainW, height: geo.size.height,
+                   alignment: .leading)
+            .offset(x: pinned ? 0 : offset - panelW)
+            // Open state: a horizontal drag starting on the
+            // sidebar itself moves the canvas too (Muse lets
+            // you grab either surface). Simultaneous + direction
+            // lock inside the gesture keeps list scrolling and
+            // row swipes intact.
+            .simultaneousGesture(
+                sidebarOpen && !pinned
+                    ? slideGesture(panelW: panelW, lockDirection: true)
+                    : nil)
+        }
+        .sheet(item: $page) { page in
+            NavigationStack {
+                pageContent(page)
+                    .navigationTitle(page.title)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("关闭") { self.page = nil }
+                        }
+                    }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { shareSlug != nil },
+            set: { if !$0 { shareSlug = nil } })) {
+            NavigationStack {
+                ShareGuestView(serverURL: client.config.baseURL,
+                               initialSlug: shareSlug)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("关闭") { shareSlug = nil }
+                        }
+                    }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { importShareURL != nil },
+            set: { if !$0 { importShareURL = nil } })) {
+            ImportChatFormView(api: client,
+                               initialURL: importShareURL ?? "") {}
+        }
+        .onChange(of: model.pendingDeepLink) { _, link in
+            if let link { consume(link) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openPaneFromPush)) { note in
+            if let paneId = note.userInfo?["pane_id"] as? String {
+                PushManager.shared.pendingPaneId = nil
+                open(paneId)
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { PushManager.shared.clearBadge() }
+        }
+        .task {
+            PushManager.shared.clearBadge()
+            await restoreLastPane()
+            if let link = model.pendingDeepLink { consume(link) }
+            if let paneId = PushManager.shared.pendingPaneId {
+                PushManager.shared.pendingPaneId = nil
+                open(paneId)
+            }
+            await pollWidgetData()
+        }
+    }
+
+    // MARK: - surfaces
+
+    private func sidebarColumn(panelW: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            SessionSwitcherView(client: client, current: currentPane,
+                                panes: [],
+                                onClose: { setSidebar(false) }) { pane in
+                select(pane)
+            }
+            Divider()
+            sidebarBottomBar
+        }
+        .frame(width: panelW)
+        .frame(maxHeight: .infinity)
+        .background(Color.twGroupedBackground)
+    }
+
+    /// Muse-style bottom bar: home / search / needs / settings
+    /// live in the sidebar, not a tab bar.
+    private var sidebarBottomBar: some View {
+        HStack(spacing: 0) {
+            bottomItem(.home, icon: "house", badge: 0)
+            bottomItem(.search, icon: "magnifyingglass", badge: 0)
+            bottomItem(.needs, icon: "bell", badge: needsBadge)
+            bottomItem(.settings, icon: "gearshape", badge: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
+    }
+
+    private func bottomItem(_ target: ShellPage, icon: String,
+                            badge: Int) -> some View {
+        Button { page = target } label: {
+            VStack(spacing: 2) {
+                Image(systemName: icon)
+                    .font(.system(size: 19))
+                    .overlay(alignment: .topTrailing) {
+                        if badge > 0 {
+                            Text("\(badge)")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(.red, in: Capsule())
+                                .offset(x: 10, y: -6)
+                        }
+                    }
+                Text(target.title).font(.caption2)
+            }
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(target.title)
+    }
+
+    @ViewBuilder
+    private var mainSurface: some View {
+        // Compact: no NavigationStack — PaneDetail hides the
+        // nav bar there, and the hidden bar still swallowed
+        // touches on the floating top row (ui17 taps dead).
+        // Regular width keeps the stack + native bar.
+        if sizeClass == .compact {
+            mainContent
+        } else {
+            NavigationStack { mainContent }
+        }
+    }
+
+    @ViewBuilder
+    private var mainContent: some View {
+            if let pane = currentPane {
+                PaneDetailView(client: client, pane: pane,
+                               onPaneChange: { select($0, close: false) })
+                    .id(pane.id)
+            } else {
+                // No conversation yet: the sidebar is showing;
+                // behind it a quiet placeholder (Muse empty).
+                VStack(spacing: 10) {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.largeTitle).foregroundStyle(.tertiary)
+                    Text("从侧边栏选择一个会话")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+    }
+
+    @ViewBuilder
+    private func pageContent(_ page: ShellPage) -> some View {
+        switch page {
+        case .home:
+            HomeView(api: client, onOpenPane: { id in
+                self.page = nil
+                open(id)
+            })
+        case .search:
+            SearchView(api: client, onOpenPane: { id in
+                self.page = nil
+                open(id)
+            })
+        case .needs:
+            NeedsYouView(client: client)
+        case .settings:
+            SettingsView(api: client, onSignOut: { model.signOut() })
+        }
+    }
+
+    // MARK: - slide gesture
+
+    private func setSidebar(_ open: Bool) {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            sidebarOpen = open
+            dragX = 0
+        }
+    }
+
+    /// Spliced-canvas slide: the drag moves sidebar+chat as
+    /// one piece, 1:1 with the finger from the first pixel
+    /// (minimumDistance 0 on the edge strip, so there is no
+    /// dead zone), and release springs to the nearer state
+    /// using the flick velocity, not just travel.
+    ///
+    /// lockDirection (grabbing the sidebar / open canvas):
+    /// engage only once the drag is clearly horizontal, so
+    /// vertical list scrolling never fights the canvas.
+    private func slideGesture(panelW: CGFloat,
+                              lockDirection: Bool = false)
+        -> some Gesture {
+        DragGesture(minimumDistance: lockDirection ? 6 : 0,
+                    coordinateSpace: .global)
+            .onChanged { value in
+                if lockDirection {
+                    if slideRejected { return }
+                    if !slideEngaged {
+                        let dx = abs(value.translation.width)
+                        let dy = abs(value.translation.height)
+                        // Vertical intent first: reject this
+                        // touch entirely, never take over later
+                        // in the same drag (sidebar list scroll
+                        // kept flipping to Chat).
+                        if dy > 8, dy >= dx {
+                            slideRejected = true
+                            if dragX != 0 { dragX = 0 }
+                            return
+                        }
+                        // Horizontal takeover only on a clearly
+                        // near-horizontal start.
+                        guard dx > 12, dx > dy * 2 else { return }
+                        slideEngaged = true
+                    }
+                }
+                // Direct assignment, no animation transaction:
+                // the canvas is glued to the finger.
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) {
+                    dragX = value.translation.width
+                }
+            }
+            .onEnded { value in
+                if lockDirection {
+                    let engaged = slideEngaged
+                    slideEngaged = false
+                    slideRejected = false
+                    if !engaged {
+                        if dragX != 0 { dragX = 0 }
+                        return
+                    }
+                }
+                let base = sidebarOpen ? panelW : 0
+                // Project with flick velocity: a short fast
+                // swipe still flips state, a slow drag past
+                // ~40% settles open (Muse thresholds).
+                let projected = base
+                    + value.predictedEndTranslation.width
+                // Flick estimate from the prediction gap
+                // (predictedEndTranslation - translation).
+                let flick = value.predictedEndTranslation.width
+                    - value.translation.width
+                let open: Bool
+                if flick > 90 {
+                    open = true
+                } else if flick < -90 {
+                    open = false
+                } else {
+                    open = projected > panelW * 0.4
+                }
+                setSidebar(open)
+            }
+    }
+
+    /// Closed state: the left edge strip starts the slide
+    /// (Muse edge-first), so chat scrolling, text selection,
+    /// row swipes and the Chat|终端 swipe keep their
+    /// gestures. 28pt wide, zero dead zone.
+    private func edgeHandle(panelW: CGFloat) -> some View {
+        Color.clear
+            .frame(width: 28)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(slideGesture(panelW: panelW))
+            .accessibilityHidden(true)
+    }
+
+    // MARK: - selection / startup
+
+    private func select(_ pane: Pane, close: Bool = true) {
+        currentPane = pane
+        lastPaneId = pane.id
+        if close { setSidebar(false) }
+    }
+
+    /// Cold start: straight to the last conversation; with no
+    /// last pane (or it vanished) show the sidebar.
+    private func restoreLastPane() async {
+        guard !restored else { return }
+        restored = true
+        guard !lastPaneId.isEmpty else {
+            sidebarOpen = true
+            return
+        }
+        if let hosts = try? await client.hosts(refresh: false),
+           let pane = hosts.flatMap({ $0.panes ?? [] })
+               .first(where: { $0.id == lastPaneId }) {
+            currentPane = pane
+            sidebarOpen = false
+        } else {
+            sidebarOpen = true
+        }
+    }
+
+    private func consume(_ link: DeepLink) {
+        model.pendingDeepLink = nil
+        switch link {
+        case .pane(let paneId):
+            open(paneId)
+        case .share(let slug):
+            shareSlug = slug
+        case .importShare(let url):
+            importShareURL = url
+        case .needs:
+            page = .needs
+        }
+    }
+
+    private func pollWidgetData() async {
+        while !Task.isCancelled {
+            if let count = try? await client.needsYouCount() {
+                needsBadge = count
+                let recent = (try? await client.recentList(limit: 1))?.first
+                let label = (recent?.label ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                AppGroup.writeWidgetData(
+                    needsCount: count,
+                    recentTitle: label.isEmpty ? recent?.title : label,
+                    recentPaneId: recent?.pane)
+            }
+            try? await Task.sleep(for: .seconds(30))
+        }
+    }
+
+    private func open(_ paneId: String) {
+        Task {
+            if let hosts = try? await client.hosts(refresh: false),
+               let pane = hosts.flatMap({ $0.panes ?? [] }).first(where: { $0.id == paneId }) {
+                select(pane)
+            } else {
+                select(Pane(id: paneId))
+            }
+        }
+    }
+}
+
+struct ServerSetupView: View {
+    @Environment(AppModel.self) private var model
+    @State private var urlText = "https://tmux.122990.xyz"
+    @State private var credential = ""
+    @State private var usesToken = true
+    @State private var error: String?
+    @State private var busy = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("服务器") {
+                    TextField("https://…", text: $urlText)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                }
+                Section {
+                    Picker("凭据类型", selection: $usesToken) {
+                        Text("API token").tag(true)
+                        Text("登录密码").tag(false)
+                    }
+                    SecureField(usesToken ? "服务端 .env 里的 api_token" : "TmuxWeb 登录密码",
+                                text: $credential)
+                } footer: {
+                    Text(usesToken
+                         ? "推荐。token 长期有效，存入 Keychain；WebSocket 连接前自动换 session cookie。"
+                         : "兜底方案。cookie 7 天过期，过期后需重新输入密码。")
+                }
+                if let error {
+                    Section { Text(error).foregroundStyle(.red) }
+                }
+                Section {
+                    Button(busy ? "连接中…" : "连接") { connect() }
+                        .disabled(busy || credential.isEmpty)
+                }
+            }
+            .navigationTitle("TmuxWeb")
+        }
+    }
+
+    private func connect() {
+        guard let url = URL(string: urlText.trimmingCharacters(in: .whitespaces)),
+              url.host != nil else {
+            error = "服务器地址无效"
+            return
+        }
+        busy = true
+        error = nil
+        Task {
+            do {
+                try await model.configure(ServerConfig(
+                    baseURL: url, credential: credential, usesToken: usesToken))
+            } catch {
+                self.error = error.localizedDescription
+            }
+            busy = false
+        }
+    }
+}
+
+/// The one sidebar tree, shown in the session drawer
+/// (web: the same sidebar DOM slides in on mobile).
+/// Embedded mode is the drawer form: a clean Muse-style column
+/// (own header + search field + segments, NO NavigationStack,
+/// large title, searchable or toolbar of its own — stacking a
+/// second nav bar inside the drawer overlay was the garbled
+/// overlap in the 2026-12-20 screenshot), and tapping a pane
+/// calls onSelectEmbedded (swap in place and close the drawer)
+/// instead of pushing / presenting. Search,
+/// 主机/项目/Bot segments, recents/favorites, workspace tabs and
+/// the 20s poll are the same code in both forms; the drawer only
+/// instantiates this view while presented, so its .task polls
+/// start on open (immediate load) and cancel on close.
+struct PaneListView: View {
+    @Environment(AppModel.self) private var model
+    let client: APIClient
+    /// Drawer only: the pane currently on screen behind the
+    /// drawer; highlighted with a checkmark in the tree and as
+    /// the active workspace tab.
+    var embeddedCurrent: Pane? = nil
+    /// Drawer only: pane tap handler. Non-nil selects embedded
+    /// mode.
+    var onSelectEmbedded: ((Pane) -> Void)? = nil
+    /// Drawer only: the 关闭 toolbar button.
+    var onCloseEmbedded: (() -> Void)? = nil
+    /// Cold start: paint the cached hosts list (6h TTL) immediately;
+    /// the first poll replaces it and re-saves the raw body.
+    @State private var hosts: [Host] = OfflineCache.cachedHosts() ?? []
+    /// True while the tree is painting cached sidebar data that
+    /// no successful refresh has replaced yet (cold start /
+    /// offline). Cleared by the first successful hosts load.
+    @State private var showingCachedData =
+        OfflineCache.sidebarSavedAt() != nil
+    @State private var statuses: [String: PaneStatus] = [:]
+    @State private var needsCount = 0
+    @State private var error: String?
+    @State private var search = ""
+    @State private var showNewSession = false
+    @State private var gridPane: Pane?
+    /// Shared between the list page and the drawer instance:
+    /// switching 主机/项目/Bot happens in the drawer (Muse
+    /// logic), the main list just renders the chosen grouping.
+    @AppStorage("sidebarGroupMode") private var groupModeRaw = GroupMode.host.rawValue
+    private var groupMode: GroupMode {
+        get { GroupMode(rawValue: groupModeRaw) ?? .host }
+        nonmutating set { groupModeRaw = newValue.rawValue }
+    }
+    @State private var recents: [HomeRecent] = OfflineCache.cachedRecents() ?? []
+    @State private var botTopics: [String: String] = [:]
+    @State private var botLimits: [String: Int] = [:]
+    /// Bot catalog from /api/hosts/{host}/agents (web sidebar-bots):
+    /// friendly name + agent per bot id. Pane payloads only carry
+    /// bot_chat="<botId>/<chatId>" and a raw bot-xxx session name.
+    @State private var botCatalog: [String: BotInfo] = OfflineCache.cachedBotCatalog()
+    @State private var botActivity: BotActivityTarget?
+    @State private var sessionRename: (host: String, session: String)?
+    @State private var sessionRenameText = ""
+    @State private var windowRenamePane: Pane?
+    @State private var windowRenameText = ""
+    @State private var newPaneAnchor: Pane?
+    @State private var newPaneAgent = ""
+    @State private var recentRename: HomeRecent?
+    @State private var recentRenameText = ""
+    @State private var newProjectText = ""
+    @State private var showNewProject = false
+    @State private var editingProject: ProjectEditorTarget?
+    @State private var previewPane: Pane?
+    @State private var projects = OfflineCache.cachedProjects() ?? PaneProjects()
+    @State private var favoriteIds: Set<String> = OfflineCache.cachedFavorites() ?? []
+    @State private var expanded: Set<String> = PaneListView.loadExpanded()
+    @State private var tabs: [String] = OfflineCache.cachedTabs()
+        ?? UserDefaults.standard.stringArray(forKey: "workspaceTabs") ?? []
+    @State private var lastSeenCompletion: [String: Int] =
+        (UserDefaults.standard.dictionary(forKey: "lastSeenCompletion") as? [String: Int]) ?? [:]
+    @State private var sheetPane: Pane?
+    @State private var sheetKind: SheetKind?
+    @State private var renamePane: Pane?
+    @State private var renameText = ""
+    @State private var closeCandidate: Pane?
+    @State private var jumpText = ""
+    @State private var showJump = false
+    @State private var contentHits: [String: PaneContentHit] = [:]
+    @State private var contentProgress: PaneContentProgress?
+    @State private var showSidebar = false
+    @State private var recentsExpanded = false
+    /// Extra rows granted per tree section by 展开更多 taps
+    /// (row-budget paging, web treePage). Session-only, like
+    /// web's treePages map; expand/collapse memory is separate
+    /// (sidebarExpanded) and untouched by paging.
+    @State private var treeLimits: [String: Int] = [:]
+    /// New bot chat retry state (web sidebar-bots newChat: the
+    /// plus button keeps its chat_id in dataset across a failed
+    /// attempt, so a retry after a lost response reuses the id
+    /// and the server dedupes instead of creating a second
+    /// chat). Single slot: cleared on success, and replaced
+    /// (fresh id) when a different bot is tapped.
+    @State private var pendingBotChat: PendingBotChat?
+    @State private var botChatFailure: BotChatFailure?
+    @State private var creatingBotChats: Set<String> = []
+    /// DSH sidebar management (web dshManage): one prompt /
+    /// confirmation at a time, mirroring the web dialogs.
+    @State private var dshNewWorkspacePath: String?
+    @State private var dshRenameWorkspace: DSHWorkspace?
+    @State private var dshRenameText = ""
+    @State private var dshRemoveWorkspace: DSHWorkspaceGroup?
+    @State private var dshRenameChat: DSHSession?
+    @State private var dshArchiveChat: DSHSession?
+    @State private var dshStopArchiveChat: DSHSession?
+    @State private var openedDSH: DSHSession?
+    @State private var importedChats: [ImportedChat] = []
+    @State private var showImportShare = false
+    @State private var removingImport: ImportedChat?
+    /// Embedded-only presentations (no nav stack to push on):
+    /// bot 管理 / imported-share message page.
+    @State private var showBotsManage = false
+    @State private var presentedImport: ImportedChat?
+    /// Drawer … menu destinations (the old 窗格 tab toolbar
+    /// menu, now presented as sheets from the drawer).
+    @State private var drawerSheet: DrawerSheet?
+
+    enum DrawerSheet: String, Identifiable {
+        case shares, needs, bots, grid, projects, dsh, admin,
+             adminDeep, sleep, snapshots, imports, gridWorkspace,
+             agents, shareGuest
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .shares: return "分享链接"
+            case .needs: return "待处理"
+            case .bots: return "Bots"
+            case .grid: return "网格"
+            case .projects: return "项目"
+            case .dsh: return "结构化聊天"
+            case .admin: return "主机与系统"
+            case .adminDeep: return "系统深度"
+            case .sleep: return "会话休眠"
+            case .snapshots: return "对话快照与恢复"
+            case .imports: return "导入的分享"
+            case .gridWorkspace: return "网格工作区"
+            case .agents: return "Agent 调用"
+            case .shareGuest: return "打开分享链接"
+            }
+        }
+    }
+
+    struct PendingBotChat {
+        var key: String
+        var chatId: String
+    }
+
+    struct BotChatFailure {
+        var key: String
+        var host: Host
+        var group: BotGroup
+        var message: String
+    }
+
+    enum GroupMode: String, CaseIterable { case host = "主机", project = "项目", bot = "Bot" }
+    struct BotActivityTarget: Identifiable {
+        var host: Host
+        var group: BotGroup
+        var id: String { host.id + "/" + group.botId }
+    }
+
+    enum SheetKind: String, Identifiable {
+        case files, git, models, shares
+        var id: String { rawValue }
+    }
+
+    private var allPanes: [Pane] { hosts.flatMap { $0.panes ?? [] } }
+
+    private var isEmbedded: Bool { onSelectEmbedded != nil }
+
+    private var isSearching: Bool {
+        !search.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// Workspace-tab highlight (web .workspace-tab[aria-current]):
+    /// the drawer's current pane, else the most recently opened
+    /// tab (recordTab moves the opened pane to the end).
+    private var activeTabId: String? { embeddedCurrent?.id ?? tabs.last }
+
+    // MARK: - row-budget paging (web treePage, 120-row budget)
+    //
+    // Web divides a global 120-row budget down the tree and pages
+    // each level. Mobile equivalent, kept simple: when the tree
+    // would render over budget, every expanded section caps at
+    // 30 rows and grows by 30 per 展开更多 tap. Searching never
+    // truncates (web force-expands search hits). The estimate
+    // counts pane rows plus the duplicated favorites/recents
+    // rows; section headers ride along uncounted, so the real
+    // row count can exceed 120 somewhat — the cap is a render
+    // bound, not an exact budget.
+
+    private var overRowBudget: Bool {
+        // Recents render pinned rows in full plus at most 8
+        // unpinned (web MAX_ROWS), unless expanded.
+        let pinned = recents.filter { $0.pinned == true }.count
+        let recentRows = recentsExpanded ? recents.count
+            : pinned + min(recents.count - pinned, 8)
+        return allPanes.count + favoriteIds.count + recentRows > 120
+    }
+
+    /// Recent alias per pane (web TmuxRecents.nameFor: the pin
+    /// label, else the favorite title the server sends along).
+    private var recentAliases: [String: String] {
+        var aliases: [String: String] = [:]
+        for entry in recents {
+            let label = (entry.label ?? "").trimmingCharacters(in: .whitespaces)
+            let title = (entry.title ?? "").trimmingCharacters(in: .whitespaces)
+            let alias = label.isEmpty ? title : label
+            if !alias.isEmpty { aliases[entry.pane] = alias }
+        }
+        return aliases
+    }
+
+    /// Pane row title (web paneDisplayName): custom_name, else
+    /// the recent alias, else title, else window_name. Used by
+    /// the tree, favorites and the workspace tab strip alike.
+    private func paneTitle(_ pane: Pane) -> String {
+        if let custom = pane.customName, !custom.isEmpty { return custom }
+        if let alias = recentAliases[pane.id] { return alias }
+        if let title = pane.title, !title.isEmpty { return title }
+        return pane.windowName ?? pane.session ?? pane.id
+    }
+
+    /// Rows of a section to render now.
+    private func cappedCount(key: String, total: Int) -> Int {
+        guard !isSearching, overRowBudget else { return total }
+        return min(total, 30 + (treeLimits[key] ?? 0))
+    }
+
+    @ViewBuilder
+    private func moreRowsButton(key: String, total: Int, shown: Int,
+                                leading: CGFloat = 16) -> some View {
+        if shown < total {
+            Button {
+                treeLimits[key, default: 0] += 30
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                    Text("展开更多（还有 \(total - shown)）")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .listRowInsets(EdgeInsets(top: 5, leading: leading,
+                                      bottom: 5, trailing: 16))
+        }
+    }
+
+    /// Drawer current-pane marker (web .pane.selected): accent
+    /// row background + checkmark. Only embedded mode has a
+    /// current pane; the list page has no selection concept.
+    private func isCurrent(_ paneId: String) -> Bool {
+        isEmbedded && paneId == embeddedCurrent?.id
+    }
+
+    // Current pane reads from the accent row wash alone
+    // (Muse-style selection), no checkmark badge.
+
+    private func openPaneById(_ paneId: String) {
+        openPane(allPanes.first(where: { $0.id == paneId }) ?? Pane(id: paneId))
+    }
+
+    private func openPane(_ pane: Pane) {
+        markSeen(pane.id)
+        recordTab(pane.id)
+        if let onSelectEmbedded {
+            // Drawer: swap in place; the owner closes the drawer.
+            onSelectEmbedded(pane)
+        } else {
+            gridPane = pane
+        }
+    }
+
+    /// Compact two-row header (list page + drawer share it):
+    /// row 1 = search field + expand/collapse-all, row 2 =
+    /// 主机|项目|Bot segmented + workspace tabs scrolling in
+    /// the remaining width. Replaces the old stack of large
+    /// title + searchable + segmented + tab strip (five layers
+    /// ate half the screen, leaving two list rows visible).
+    private var headerBar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                searchField
+                Group {
+                    Button { setAllExpanded(true) } label: {
+                        Image(systemName: "chevron.down.circle")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    .accessibilityLabel("展开全部")
+                    Button { setAllExpanded(false) } label: {
+                        Image(systemName: "chevron.right.circle")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    .accessibilityLabel("折叠全部")
+                }
+            }
+            // Muse logic: 主机/项目/Bot switching lives in the
+            // left drawer only; the main list page has no segment
+            // tab row, just search (+ workspace tabs when open).
+            if isEmbedded {
+                // Web workspace tabs, mobile form: segment on
+                // its own row, open tabs as a full-width chip
+                // row under it — never squeezed beside the
+                // segment, never eating main-surface space.
+                Picker("分组", selection: Binding(
+                    get: { groupMode },
+                    set: { groupMode = $0 })) {
+                    ForEach(GroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                if !tabs.isEmpty {
+                    tabStrip
+                } else {
+                    HStack {
+                        Spacer()
+                        Text("\(hosts.count) hosts · \(allPanes.count) panes")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                }
+            } else if !tabs.isEmpty {
+                tabStrip
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
+        .background(Color.twGroupedBackground)
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.caption).foregroundStyle(.tertiary)
+            TextField("编号 / 标题 / 路径", text: $search)
+                .font(.subheadline)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .submitLabel(.search)
+            if !search.isEmpty {
+                Button { search = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 36)
+        .background(Color.twTertiaryFill,
+                    in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    @ViewBuilder
+    private var listHeaderRows: some View {
+        if showingCachedData, !hosts.isEmpty {
+            HStack(spacing: 4) {
+                Image(systemName: "clock.arrow.circlepath")
+                Text(OfflineCache.sidebarSavedAt().map {
+                    "离线缓存 · \($0.formatted(date: .omitted, time: .shortened))"
+                } ?? "离线缓存")
+                Spacer()
+            }
+            .font(.caption2).foregroundStyle(.tertiary)
+            .listRowInsets(EdgeInsets(top: 2, leading: 16,
+                                      bottom: 2, trailing: 16))
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.twGroupedBackground)
+        }
+        if let failure = botChatFailure {
+            HStack(spacing: 8) {
+                Text(failure.message).foregroundStyle(.red)
+                Spacer()
+                Button("重试") {
+                    newBotChat(host: failure.host, group: failure.group)
+                }
+                .disabled(creatingBotChats.contains(failure.key))
+                Button {
+                    // Dismissing keeps the pending chat_id:
+                    // tapping ＋ on the same bot still retries
+                    // with the same id.
+                    botChatFailure = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭提示")
+            }
+        }
+        if let error {
+            Text(error).foregroundStyle(.red)
+        }
+        if let progress = contentProgress,
+           !search.trimmingCharacters(in: .whitespaces).isEmpty {
+            HStack(spacing: 8) {
+                if !progress.finished { ProgressView() }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("\(progress.stage) · 正文 \(progress.done)/\(progress.total)")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if !progress.routeSummary.isEmpty {
+                        Text(progress.routeSummary)
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        if !search.trimmingCharacters(in: .whitespaces).isEmpty {
+            // Web counts imported-share hits in the same total.
+            let importHits = groupMode == .host
+                ? importedChats.filter { chat in
+                    PaneContentSearch.matches(
+                        chat.displayName + " " + (chat.url ?? ""),
+                        terms: PaneContentSearch.terms(from: search))
+                }.count
+                : 0
+            Text("命中 \(filteredPanes.count + importHits) 个")
+                .font(.caption).foregroundStyle(.secondary)
+                .listRowInsets(EdgeInsets(top: 2, leading: 16,
+                                          bottom: 2, trailing: 16))
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.twGroupedBackground)
+            if filteredPanes.isEmpty && contentProgress?.finished != false {
+                Text("没有匹配的会话").foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var listSections: some View {
+        // Web order: the tree first (hosts + imported shares,
+        // projects, or the bot panel), 最近 below the tree.
+        // No favorites section — web favorites are the per-row
+        // star and the home board.
+        if groupMode == .bot {
+            botSection
+        } else if groupMode == .host {
+            hostSections
+            importedSection
+        } else {
+            projectSections
+        }
+        recentsSection
+    }
+
+    private var paneList: some View {
+        List {
+            listHeaderRows
+            listSections
+        }
+        // Orca/Muse language: grouped rounded cards on a
+        // grouped background, sections separated by whitespace
+        // and faint inset separators instead of full-width
+        // rules on white.
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(Color.twGroupedBackground)
+        .environment(\.defaultMinListRowHeight, 36)
+        .listSectionSpacing(6)
+        .contentMargins(.top, 2, for: .scrollContent)
+        // Clear the floating tab bar so the last rows are
+        // never half-covered.
+        .contentMargins(.bottom, 16, for: .scrollContent)
+    }
+
+    @ToolbarContentBuilder
+    private var listToolbar: some ToolbarContent {
+        twCompactItem(placement: .topBarLeading) {
+            // List page only; the drawer has its own header.
+            HStack(spacing: 0) {
+                Button { showJump = true } label: {
+                    CompactBarIcon(systemName: "number", secondary: true)
+                }
+                .accessibilityLabel("按编号跳转")
+            }
+        }
+        twCompactItem(placement: .topBarTrailing) {
+            Menu {
+                Button {
+                    showNewSession = true
+                } label: {
+                    Label("新建会话", systemImage: "plus")
+                }
+                NavigationLink {
+                    SharesView(api: client)
+                } label: {
+                    Label("分享链接", systemImage: "link")
+                }
+                NavigationLink {
+                    NeedsYouView(client: client)
+                } label: {
+                    Label("待处理", systemImage: "bell")
+                }
+                NavigationLink {
+                    BotsView(api: client, hosts: hosts, onOpenPane: openPaneById)
+                } label: {
+                    Label("Bots", systemImage: "person.2")
+                }
+                NavigationLink {
+                    GridView(client: client, panes: allPanes) { pane in
+                        openPane(pane)
+                    }
+                } label: {
+                    Label("网格", systemImage: "square.grid.2x2")
+                }
+                NavigationLink {
+                    ProjectsView(api: client, panes: allPanes, onOpenPane: openPaneById)
+                } label: {
+                    Label("项目", systemImage: "folder.badge.gearshape")
+                }
+                NavigationLink {
+                    DSHListView(api: client)
+                } label: {
+                    Label("结构化聊天", systemImage: "bubble.left.and.bubble.right")
+                }
+                NavigationLink {
+                    AdminView(api: client)
+                } label: {
+                    Label("主机与系统", systemImage: "server.rack")
+                }
+                NavigationLink {
+                    AdminDeepView(api: client)
+                } label: {
+                    Label("系统深度", systemImage: "wrench.and.screwdriver")
+                }
+                NavigationLink {
+                    AdminView(api: client, initialSection: .sleep)
+                        .navigationTitle("会话休眠")
+                        .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    Label("会话休眠", systemImage: "moon.zzz")
+                }
+                NavigationLink {
+                    AdminView(api: client, initialSection: .snapshots)
+                        .navigationTitle("对话快照与恢复")
+                        .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    Label("对话快照", systemImage: "clock.arrow.circlepath")
+                }
+                NavigationLink {
+                    ImportedChatsView(api: client)
+                } label: {
+                    Label("导入的分享", systemImage: "square.and.arrow.down")
+                }
+                NavigationLink {
+                    GridWorkspaceView(client: client, panes: allPanes) { pane in
+                        // openPane, not gridPane directly:
+                        // embedded (drawer) must swap via
+                        // onSelectEmbedded, not present.
+                        openPane(pane)
+                    }
+                } label: {
+                    Label("网格工作区", systemImage: "rectangle.split.2x2")
+                }
+                NavigationLink {
+                    AgentsView(api: client, paneId: nil)
+                } label: {
+                    Label("Agent 调用", systemImage: "arrow.triangle.branch")
+                }
+                NavigationLink {
+                    ShareGuestView(serverURL: client.config.baseURL)
+                } label: {
+                    Label("打开分享链接", systemImage: "link.badge.plus")
+                }
+            } label: {
+                CompactBarIcon(systemName: "ellipsis")
+                    .badge(needsCount)
+            }
+        }
+    }
+
+    /// Drawer header (Muse-style): close ×, 会话, new session.
+    private var drawerHeader: some View {
+        HStack(spacing: 2) {
+            // No close button: slide/tap the main surface
+            // (Muse logic).
+            Text("会话").font(.headline)
+            Spacer()
+            Button { showJump = true } label: {
+                CompactBarIcon(systemName: "number",
+                               secondary: true, width: 32)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("按编号跳转")
+            Menu {
+                drawerMenuItems
+            } label: {
+                CompactBarIcon(systemName: "ellipsis",
+                               secondary: true, width: 32)
+            }
+            .accessibilityLabel("更多")
+            Button {
+                showNewSession = true
+            } label: {
+                CompactBarIcon(systemName: "plus", width: 32)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("新建会话")
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+        .padding(.bottom, 4)
+    }
+
+    @ViewBuilder
+    private var drawerMenuItems: some View {
+        Button { drawerSheet = .shares } label: {
+            Label("分享链接", systemImage: "link")
+        }
+        Button { drawerSheet = .needs } label: {
+            Label("待处理", systemImage: "bell")
+        }
+        Button { drawerSheet = .bots } label: {
+            Label("Bots", systemImage: "person.2")
+        }
+        Button { drawerSheet = .grid } label: {
+            Label("网格", systemImage: "square.grid.2x2")
+        }
+        Button { drawerSheet = .projects } label: {
+            Label("项目", systemImage: "folder.badge.gearshape")
+        }
+        Button { drawerSheet = .dsh } label: {
+            Label("结构化聊天",
+                  systemImage: "bubble.left.and.bubble.right")
+        }
+        Button { drawerSheet = .admin } label: {
+            Label("主机与系统", systemImage: "server.rack")
+        }
+        Button { drawerSheet = .adminDeep } label: {
+            Label("系统深度", systemImage: "wrench.and.screwdriver")
+        }
+        Button { drawerSheet = .sleep } label: {
+            Label("会话休眠", systemImage: "moon.zzz")
+        }
+        Button { drawerSheet = .snapshots } label: {
+            Label("对话快照", systemImage: "clock.arrow.circlepath")
+        }
+        Button { drawerSheet = .imports } label: {
+            Label("导入的分享", systemImage: "square.and.arrow.down")
+        }
+        Button { drawerSheet = .gridWorkspace } label: {
+            Label("网格工作区", systemImage: "rectangle.split.2x2")
+        }
+        Button { drawerSheet = .agents } label: {
+            Label("Agent 调用",
+                  systemImage: "arrow.triangle.branch")
+        }
+        Button { drawerSheet = .shareGuest } label: {
+            Label("打开分享链接", systemImage: "link.badge.plus")
+        }
+    }
+
+    @ViewBuilder
+    private func drawerSheetContent(_ sheet: DrawerSheet) -> some View {
+        switch sheet {
+        case .shares: SharesView(api: client)
+        case .needs: NeedsYouView(client: client)
+        case .bots:
+            BotsView(api: client, hosts: hosts,
+                     onOpenPane: openPaneById)
+        case .grid:
+            GridView(client: client, panes: allPanes) { pane in
+                drawerSheet = nil
+                openPane(pane)
+            }
+        case .projects:
+            ProjectsView(api: client, panes: allPanes,
+                         onOpenPane: openPaneById)
+        case .dsh: DSHListView(api: client)
+        case .admin: AdminView(api: client)
+        case .adminDeep: AdminDeepView(api: client)
+        case .sleep:
+            AdminView(api: client, initialSection: .sleep)
+        case .snapshots:
+            AdminView(api: client, initialSection: .snapshots)
+        case .imports: ImportedChatsView(api: client)
+        case .gridWorkspace:
+            GridWorkspaceView(client: client, panes: allPanes) { pane in
+                drawerSheet = nil
+                openPane(pane)
+            }
+        case .agents: AgentsView(api: client, paneId: nil)
+        case .shareGuest:
+            ShareGuestView(serverURL: client.config.baseURL)
+        }
+    }
+
+    /// Drawer column: header + compact header bar + tree on a
+    /// solid system background. No NavigationStack, title,
+    /// searchable or toolbar — the drawer cover owns chrome.
+    private var embeddedColumn: some View {
+        VStack(spacing: 0) {
+            drawerHeader
+            headerBar
+            paneList
+        }
+        .background(Color.twSystemBackground)
+    }
+
+    /// Push targets the list page reaches by navigation are
+    /// presented from the drawer instead (no stack to push on).
+    private func embeddedPresentations<V: View>(_ view: V) -> some View {
+        view
+            .fullScreenCover(item: $openedDSH) { session in
+                NavigationStack {
+                    DSHChatView(api: client, session: session)
+                        .toolbar {
+                            twCompactItem(placement: .topBarLeading) {
+                                Button { openedDSH = nil } label: {
+                                    CompactBarIcon(
+                                        systemName: "xmark",
+                                        secondary: true, width: 32)
+                                }
+                                .accessibilityLabel("关闭")
+                            }
+                        }
+                }
+            }
+            .sheet(isPresented: $showBotsManage) {
+                NavigationStack {
+                    BotsView(api: client, hosts: hosts,
+                             onOpenPane: openPaneById)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("关闭") { showBotsManage = false }
+                            }
+                        }
+                }
+            }
+            .sheet(item: $drawerSheet) { sheet in
+                NavigationStack {
+                    drawerSheetContent(sheet)
+                        .navigationTitle(sheet.title)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("关闭") { drawerSheet = nil }
+                            }
+                        }
+                }
+            }
+            .sheet(item: $presentedImport) { chat in
+                NavigationStack {
+                    ImportedMessagesView(api: client, chat: chat)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("关闭") { presentedImport = nil }
+                            }
+                        }
+                }
+            }
+    }
+
+    private var mainColumn: some View {
+        VStack(spacing: 0) {
+            headerBar
+            paneList
+        }
+        .overlay(alignment: .leading) { edgeDrawerHandle }
+        .navigationTitle("TmuxWeb")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(for: Pane.self) { pane in
+            PaneDetailView(client: client, pane: pane)
+                .onAppear { markSeen(pane.id); recordTab(pane.id) }
+        }
+        .navigationDestination(item: $openedDSH) { session in
+            DSHChatView(api: client, session: session)
+        }
+        .toolbar { listToolbar }
+    }
+
+    /// Left-edge strip: swipe right opens the sidebar drawer
+    /// (Muse logic). Narrow + travel required so list
+    /// scrolling and row swipes keep working.
+    private var edgeDrawerHandle: some View {
+        Color.clear
+            .frame(width: 24)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 24)
+                    .onEnded { value in
+                        if value.translation.width > 48,
+                           abs(value.translation.height) < 60 {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                showSidebar = true
+                            }
+                        }
+                    })
+            .accessibilityHidden(true)
+    }
+
+    // Modifier chain split into generic wrappers: each chunk
+    // type-checks as its own expression (the full chain on one
+    // expression timed out the solver).
+    private func presentationsA<V: View>(_ view: V) -> some View {
+        view
+            .alert("按编号跳转", isPresented: $showJump) {
+                TextField("编号，如 12", text: $jumpText)
+                    .keyboardType(.numberPad)
+                Button("取消", role: .cancel) { jumpText = "" }
+                Button("打开") { jumpToNumber() }
+            }
+            .alert("改对话名", isPresented: Binding(
+                get: { renamePane != nil },
+                set: { if !$0 { renamePane = nil } })) {
+                TextField("名称", text: $renameText)
+                Button("取消", role: .cancel) { renamePane = nil }
+                Button("保存") { saveRename() }
+            }
+            .alert("改会话名", isPresented: Binding(
+                get: { sessionRename != nil },
+                set: { if !$0 { sessionRename = nil } })) {
+                TextField("会话名", text: $sessionRenameText)
+                Button("取消", role: .cancel) { sessionRename = nil }
+                Button("保存") { saveSessionRename() }
+            }
+            .alert("改窗口名", isPresented: Binding(
+                get: { windowRenamePane != nil },
+                set: { if !$0 { windowRenamePane = nil } })) {
+                TextField("窗口名", text: $windowRenameText)
+                Button("取消", role: .cancel) { windowRenamePane = nil }
+                Button("保存") { saveWindowRename() }
+            }
+            .alert("在此会话新建窗格", isPresented: Binding(
+                get: { newPaneAnchor != nil },
+                set: { if !$0 { newPaneAnchor = nil } })) {
+                TextField("agent（留空为 shell）", text: $newPaneAgent)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("取消", role: .cancel) { newPaneAnchor = nil }
+                Button("创建") { createPaneInSession() }
+            }
+            .alert("改置顶名", isPresented: Binding(
+                get: { recentRename != nil },
+                set: { if !$0 { recentRename = nil } })) {
+                TextField("名称（留空恢复默认）", text: $recentRenameText)
+                Button("取消", role: .cancel) { recentRename = nil }
+                Button("保存") { saveRecentRename() }
+            }
+            .alert("新建项目", isPresented: $showNewProject) {
+                TextField("项目名", text: $newProjectText)
+                Button("取消", role: .cancel) { newProjectText = "" }
+                Button("创建") { createProject() }
+            }
+            .sheet(item: $editingProject) { target in
+                ProjectMembersEditorView(
+                    api: client, name: target.name, panes: allPanes,
+                    projects: projects,
+                    titleFor: { paneTitle($0) }) {
+                    Task {
+                        if let p = try? await client.paneProjects() {
+                            projects = p
+                        }
+                    }
+                }
+            }
+    }
+
+    private func presentationsB<V: View>(_ view: V) -> some View {
+        view
+            .alert("添加 dsh 工作区", isPresented: Binding(
+                get: { dshNewWorkspacePath != nil },
+                set: { if !$0 { dshNewWorkspacePath = nil } })) {
+                TextField("服务器上的文件夹路径",
+                          text: Binding(
+                            get: { dshNewWorkspacePath ?? "" },
+                            set: { dshNewWorkspacePath = $0 }))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("取消", role: .cancel) { dshNewWorkspacePath = nil }
+                Button("添加") {
+                    let path = (dshNewWorkspacePath ?? "")
+                        .trimmingCharacters(in: .whitespaces)
+                    dshNewWorkspacePath = nil
+                    if !path.isEmpty {
+                        Task {
+                            do {
+                                try await client.dshCreateWorkspace(path: path)
+                                await load(refresh: true)
+                            } catch {
+                                self.error = "dsh 操作失败：\(error.localizedDescription)"
+                            }
+                        }
+                    }
+                }
+            } message: {
+                Text("dsh 所在服务器上的文件夹路径。文件夹不存在时会创建。")
+            }
+            .alert("改工作区名", isPresented: Binding(
+                get: { dshRenameWorkspace != nil },
+                set: { if !$0 { dshRenameWorkspace = nil } })) {
+                TextField("新名称（最长 120 字）", text: $dshRenameText)
+                Button("取消", role: .cancel) { dshRenameWorkspace = nil }
+                Button("改名") {
+                    if let ws = dshRenameWorkspace {
+                        let title = dshRenameText
+                            .trimmingCharacters(in: .whitespaces)
+                        dshRenameWorkspace = nil
+                        if !title.isEmpty {
+                            Task {
+                                do {
+                                    try await client.dshRenameWorkspace(
+                                        id: ws.id, title: title)
+                                    await load(refresh: true)
+                                } catch {
+                                    self.error = "dsh 操作失败：\(error.localizedDescription)"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .alert("改对话名", isPresented: Binding(
+                get: { dshRenameChat != nil },
+                set: { if !$0 { dshRenameChat = nil } })) {
+                TextField("新名称（最长 120 字）", text: $dshRenameText)
+                Button("取消", role: .cancel) { dshRenameChat = nil }
+                Button("改名") {
+                    if let chat = dshRenameChat {
+                        let title = dshRenameText
+                            .trimmingCharacters(in: .whitespaces)
+                        dshRenameChat = nil
+                        if !title.isEmpty {
+                            Task {
+                                do {
+                                    try await client.dshRenameSession(
+                                        sid: chat.sid, title: title)
+                                    await load(refresh: true)
+                                } catch {
+                                    self.error = "dsh 操作失败：\(error.localizedDescription)"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .confirmationDialog("移除 dsh 工作区",
+                                isPresented: Binding(
+                                    get: { dshRemoveWorkspace != nil },
+                                    set: { if !$0 { dshRemoveWorkspace = nil } }),
+                                titleVisibility: .visible) {
+                Button("移除", role: .destructive) {
+                    if let group = dshRemoveWorkspace {
+                        dshRemoveWorkspace = nil
+                        Task {
+                            do {
+                                try await client.dshDeleteWorkspace(id: group.id)
+                                await load(refresh: true)
+                            } catch {
+                                self.error = "dsh 操作失败：\(error.localizedDescription)"
+                            }
+                        }
+                    }
+                }
+                Button("取消", role: .cancel) { dshRemoveWorkspace = nil }
+            } message: {
+                let count = dshRemoveWorkspace?.chats.count ?? 0
+                Text("「\(dshRemoveWorkspace?.label ?? "")」只从列表移除：文件夹、文件和对话记录都会保留。"
+                     + (count > 0 ? "其中 \(count) 个对话会回到「未指定工作区」。" : ""))
+            }
+            .confirmationDialog("归档 dsh 对话",
+                                isPresented: Binding(
+                                    get: { dshArchiveChat != nil },
+                                    set: { if !$0 { dshArchiveChat = nil } }),
+                                titleVisibility: .visible) {
+                Button("归档", role: .destructive) {
+                    if let chat = dshArchiveChat {
+                        dshArchiveChat = nil
+                        dshArchive(chat, stop: false)
+                    }
+                }
+                Button("取消", role: .cancel) { dshArchiveChat = nil }
+            } message: {
+                Text("「\(dshArchiveChat?.displayTitle ?? "")」从列表隐藏，记录保留，可在 dsh 里恢复。")
+            }
+            .confirmationDialog("对话还在运行",
+                                isPresented: Binding(
+                                    get: { dshStopArchiveChat != nil },
+                                    set: { if !$0 { dshStopArchiveChat = nil } }),
+                                titleVisibility: .visible) {
+                Button("停止并归档", role: .destructive) {
+                    if let chat = dshStopArchiveChat {
+                        dshStopArchiveChat = nil
+                        dshArchive(chat, stop: true)
+                    }
+                }
+                Button("取消", role: .cancel) { dshStopArchiveChat = nil }
+            } message: {
+                Text("这个对话有正在进行的任务。归档会先停止它。")
+            }
+    }
+
+    private func presentationsC<V: View>(_ view: V) -> some View {
+        view
+            .sheet(isPresented: $showImportShare) {
+                ImportChatFormView(api: client) {
+                    if let imported = try? await client.importedChats() {
+                        importedChats = imported.chats ?? []
+                    }
+                }
+            }
+            .confirmationDialog("移除「\(removingImport?.displayName ?? "")」？",
+                                isPresented: Binding(
+                                    get: { removingImport != nil },
+                                    set: { if !$0 { removingImport = nil } }),
+                                titleVisibility: .visible) {
+                Button("移除", role: .destructive) {
+                    if let chat = removingImport {
+                        removingImport = nil
+                        Task {
+                            do {
+                                try await client.deleteImportedChat(id: chat.id)
+                                importedChats.removeAll { $0.id == chat.id }
+                            } catch {
+                                self.error = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+                Button("取消", role: .cancel) { removingImport = nil }
+            } message: {
+                Text("只移除本机保存的导入记录，不影响原分享。")
+            }
+            .sheet(item: $previewPane) { pane in
+                NavigationStack {
+                    PanePreviewView(client: client, pane: pane)
+                        .navigationTitle(pane.displayTitle)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("关闭") { previewPane = nil }
+                            }
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("打开") {
+                                    previewPane = nil
+                                    openPane(pane)
+                                }
+                            }
+                        }
+                }
+                .presentationDetents([.medium, .large])
+            }
+            .confirmationDialog("关闭窗格？", isPresented: Binding(
+                get: { closeCandidate != nil },
+                set: { if !$0 { closeCandidate = nil } }),
+                titleVisibility: .visible) {
+                Button("关闭窗格", role: .destructive) { closePane() }
+                Button("取消", role: .cancel) { closeCandidate = nil }
+            } message: {
+                Text(closeCandidate?.displayTitle ?? "")
+            }
+            .sheet(isPresented: $showNewSession) {
+                NavigationStack {
+                    NewSessionView(api: client, hosts: hosts) { _ in
+                        showNewSession = false
+                        Task { await load(refresh: true) }
+                    }
+                    .navigationTitle("新建会话")
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("取消") { showNewSession = false }
+                        }
+                    }
+                }
+            }
+            .fullScreenCover(item: $gridPane) { pane in
+                NavigationStack {
+                    PaneDetailView(client: client, pane: pane)
+                }
+            }
+            .sheet(item: $sheetKind) { kind in
+                sheetContent(kind)
+            }
+    }
+
+    private func presentationsD<V: View>(_ view: V) -> some View {
+        view
+            .refreshable { await load(refresh: true) }
+            .task { await poll() }
+            .task { await pollStatuses() }
+            .task { await loadAux() }
+            .task(id: groupMode) {
+                if groupMode == .bot { await loadBotCatalog() }
+            }
+            .sheet(item: $botActivity) { target in
+                botActivityContent(target)
+            }
+            .task(id: search) { await sidebarContentSearch() }
+            .onChange(of: search) { _, _ in
+                // Web clears treePages when the query changes.
+                treeLimits = [:]
+            }
+            .sessionDrawer(isPresented: $showSidebar) {
+                sidebarContent
+            }
+    }
+
+    var body: some View {
+        if isEmbedded {
+            // Drawer: no NavigationStack of its own (the cover
+            // provides the panel); presentations still attach.
+            embeddedPresentations(presentationsD(presentationsC(
+                presentationsB(presentationsA(embeddedColumn)))))
+        } else {
+            NavigationStack {
+                presentationsD(presentationsC(
+                    presentationsB(presentationsA(mainColumn))))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sheetContent(_ kind: SheetKind) -> some View {
+        if let pane = sheetPane {
+            NavigationStack {
+                Group {
+                    switch kind {
+                    case .files: FilesView(client: client, pane: pane)
+                    case .git: GitView(client: client, pane: pane)
+                    case .models: ModelPickerView(client: client, pane: pane)
+                    case .shares: SharesView(api: client, paneId: pane.id)
+                    }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("关闭") { sheetKind = nil }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func botActivityContent(_ target: BotActivityTarget) -> some View {
+        BotActivityView(client: client, host: target.host,
+                        group: target.group, statuses: statuses,
+                        topics: botTopics) { pane in
+            botActivity = nil
+            openPane(pane)
+        }
+    }
+
+    @ViewBuilder
+    private var sidebarContent: some View {
+        // Same tree, embedded; current = most recently
+        // opened pane so it highlights with a checkmark.
+        SessionSwitcherView(
+            client: client,
+            current: allPanes.first(where: { $0.id == tabs.last }),
+            panes: allPanes,
+            onClose: { showSidebar = false }) { pane in
+            showSidebar = false
+            openPane(pane)
+        }
+    }
+
+    // MARK: - workspace tabs strip
+
+    private var tabStrip: some View {
+        ScrollViewReader { proxy in
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(tabs, id: \.self) { paneId in
+                    let pane = allPanes.first(where: { $0.id == paneId })
+                    // Web .workspace-tab[aria-current]: accent
+                    // marker + full-ink label on the active tab.
+                    let isActive = paneId == activeTabId
+                    HStack(spacing: 4) {
+                        Button {
+                            openPaneById(paneId)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if let n = pane?.number {
+                                    Text("#\(n)").font(.caption2.monospaced())
+                                        .foregroundStyle(.tertiary)
+                                }
+                                Text(pane.map { paneTitle($0) } ?? paneId)
+                                    .font(.caption.weight(isActive ? .semibold : .regular))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 104, alignment: .leading)
+                                if isUnread(paneId) {
+                                    Circle().fill(.blue).frame(width: 6, height: 6)
+                                }
+                            }
+                            .foregroundStyle(isActive ? Color.accentColor
+                                             : Color.primary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isActive ? .isSelected : [])
+                        Button {
+                            removeTab(paneId)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2).foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭标签")
+                    }
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(isActive ? Color.accentColor.opacity(0.14)
+                                : Color.twTertiaryFill,
+                                in: Capsule())
+                    .id(paneId)
+                    .contextMenu {
+                        Button {
+                            closeTabs(keeping: paneId, side: .left)
+                        } label: {
+                            Label("关闭左侧标签", systemImage: "arrow.left.to.line")
+                        }
+                        Button {
+                            closeTabs(keeping: paneId, side: .right)
+                        } label: {
+                            Label("关闭右侧标签", systemImage: "arrow.right.to.line")
+                        }
+                        Button {
+                            closeTabs(keeping: paneId, side: .others)
+                        } label: {
+                            Label("关闭其他标签", systemImage: "rectangle.on.rectangle")
+                        }
+                        Button(role: .destructive) {
+                            removeTab(paneId)
+                        } label: {
+                            Label("关闭标签", systemImage: "xmark")
+                        }
+                    }
+                }
+                Button {
+                    showNewSession = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 5).padding(.vertical, 2)
+                        .background(.quaternary, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("新建会话")
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 16)
+            .padding(.vertical, 1)
+        }
+        .onAppear {
+            // Keep the active tab in view (drawer opens on the
+            // current pane's tab, which may sit off-screen).
+            if let activeTabId, tabs.contains(activeTabId) {
+                proxy.scrollTo(activeTabId, anchor: .leading)
+            }
+        }
+        .onChange(of: activeTabId) { _, newValue in
+            if let newValue, tabs.contains(newValue) {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    proxy.scrollTo(newValue, anchor: .leading)
+                }
+            }
+        }
+        }
+    }
+
+    private enum TabCloseSide { case left, right, others }
+
+    private func closeTabs(keeping paneId: String, side: TabCloseSide) {
+        guard let index = tabs.firstIndex(of: paneId) else { return }
+        let removed: [String]
+        switch side {
+        case .left: removed = Array(tabs[..<index])
+        case .right: removed = Array(tabs[(index + 1)...])
+        case .others: removed = tabs.filter { $0 != paneId }
+        }
+        guard !removed.isEmpty else { return }
+        tabs.removeAll { removed.contains($0) }
+        UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
+        OfflineCache.saveTabs(tabs)
+        syncTabs(remove: removed)
+    }
+
+    // MARK: - sections
+
+    @ViewBuilder
+    private var recentsSection: some View {
+        if !recents.isEmpty {
+            // Web recents block: pinned rows first in their own
+            // tinted group (all of them), then plain recents
+            // capped at 8 (MAX_ROWS) until expanded.
+            let pinned = recents.filter { $0.pinned == true }
+            let rest = recents.filter { $0.pinned != true }
+            Section {
+                if isExpanded("recents", default: true) {
+                    ForEach(pinned) { entry in recentRow(entry) }
+                    ForEach(recentsExpanded ? rest
+                            : Array(rest.prefix(8))) { entry in
+                        recentRow(entry)
+                    }
+                    if rest.count > 8 {
+                        Button(recentsExpanded ? "收起" : "展开全部 \(recents.count) 条") {
+                            recentsExpanded.toggle()
+                        }
+                        .font(.caption).foregroundStyle(.secondary)
+                            .listRowInsets(EdgeInsets(top: 5, leading: 16,
+                                                      bottom: 5, trailing: 16))
+                    }
+                }
+            } header: {
+                HStack {
+                    collapseHeader(key: "recents", title: "最近",
+                                   count: recents.count,
+                                   panes: recents.compactMap { e in
+                                       allPanes.first(where: { $0.id == e.pane })
+                                   },
+                                   defaultExpanded: true)
+                    Spacer()
+                    Button("清空") { clearRecents() }
+                        .font(.caption).foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func recentRow(_ entry: HomeRecent) -> some View {
+        let pane = allPanes.first(where: { $0.id == entry.pane })
+        return Button {
+            openPaneById(entry.pane)
+        } label: {
+            HStack(spacing: 10) {
+                statusDot(entry.pane)
+                Text(entry.displayTitle == entry.pane
+                     ? (pane.map { paneTitle($0) } ?? entry.pane)
+                     : entry.displayTitle)
+                    .font(.system(size: 15, weight: .medium))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if statuses[entry.pane]?.needsInput == true {
+                    Text("待作答").font(.caption2.weight(.medium))
+                        .foregroundStyle(.orange)
+                }
+                if entry.pinned == true {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9)).foregroundStyle(.tertiary)
+                }
+                Text(recentMeta(entry, pane: pane))
+                    .font(.caption2).foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
+        .listRowBackground(
+            isCurrent(entry.pane)
+                ? Color.accentColor.opacity(0.12)
+                : Color.twSecondaryGroupedBackground)
+        .contextMenu {
+            Button {
+                togglePin(entry)
+            } label: {
+                Label(entry.pinned == true ? "取消置顶" : "置顶",
+                      systemImage: entry.pinned == true ? "pin.slash" : "pin")
+            }
+            if entry.pinned == true {
+                Button {
+                    recentRenameText = entry.label ?? ""
+                    recentRename = entry
+                } label: {
+                    Label("改名", systemImage: "pencil")
+                }
+            }
+            if let pane {
+                Button { previewPane = pane } label: {
+                    Label("预览", systemImage: "eye")
+                }
+                Button { toggleFavorite(pane) } label: {
+                    Label(favoriteIds.contains(pane.id) ? "取消收藏" : "收藏",
+                          systemImage: "star")
+                }
+            }
+            Button(role: .destructive) {
+                deleteRecent(entry)
+            } label: {
+                Label("移出最近", systemImage: "trash")
+            }
+        }
+    }
+
+    /// Web recents relativeTime: 刚刚 / N 分钟 / N 小时 / N 天.
+    /// Nil (no label) for a missing stamp or a visit in the
+    /// future / this very second, matching web's empty string.
+    private static func relativeTime(_ visitedAt: Double?) -> String? {
+        guard let visitedAt, visitedAt > 0 else { return nil }
+        let seconds = max(0, Int((Date().timeIntervalSince1970 - visitedAt).rounded()))
+        if seconds == 0 { return nil }
+        if seconds < 60 { return "刚刚" }
+        if seconds < 3600 { return "\(seconds / 60) 分钟" }
+        if seconds < 86400 { return "\(seconds / 3600) 小时" }
+        return "\(seconds / 86400) 天"
+    }
+
+    /// Trailing meta for a recent row: "#126 · 32 分钟".
+    /// Pinned rows carry no timestamp (web), just the number.
+    private func recentMeta(_ entry: HomeRecent, pane: Pane?) -> String {
+        var parts: [String] = []
+        if let n = entry.number ?? pane?.number { parts.append("#\(n)") }
+        if entry.pinned != true,
+           let when = Self.relativeTime(entry.visitedAt) {
+            parts.append(when)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private func statusDot(_ paneId: String) -> some View {
+        let st = statuses[paneId]
+        Circle()
+            .fill(st?.needsInput == true ? Color.orange
+                  : (st?.isBusy == true ? Color.blue
+                     : (st?.status == "idle" ? Color.green.opacity(0.7)
+                        : Color.gray.opacity(0.5))))
+            .frame(width: 7, height: 7)
+    }
+
+    private func togglePin(_ entry: HomeRecent) {
+        Task {
+            do {
+                try await client.pinRecent(pane: entry.pane,
+                                           label: entry.label ?? "",
+                                           pinned: entry.pinned != true)
+                recents = (try? await client.recentList()) ?? recents
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func deleteRecent(_ entry: HomeRecent) {
+        recents.removeAll { $0.pane == entry.pane }
+        Task { try? await client.deleteRecent(paneId: entry.pane) }
+    }
+
+    private func clearRecents() {
+        // Web 清空 drops plain recents only; pinned rows stay.
+        let entries = recents.filter { $0.pinned != true }
+        recents = recents.filter { $0.pinned == true }
+        Task {
+            for entry in entries {
+                try? await client.deleteRecent(paneId: entry.pane)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var favoritesSection: some View {
+        let favs = filteredPanes.filter { favoriteIds.contains($0.id) }
+        if !favs.isEmpty {
+            Section {
+                if isExpanded("favorites", default: true) {
+                    let shown = cappedCount(key: "favorites", total: favs.count)
+                    ForEach(Array(favs.prefix(shown))) { pane in paneLink(pane) }
+                    moreRowsButton(key: "favorites", total: favs.count,
+                                   shown: shown)
+                }
+            } header: {
+                collapseHeader(key: "favorites", title: "收藏", count: favs.count,
+                               panes: favs, defaultExpanded: true)
+            }
+        }
+    }
+
+    /// Bot chats always get their own top-level section, in both
+    /// grouping modes and regardless of host expand state — they
+    /// used to hide inside a collapsed host section (or vanish
+    /// into 未分组 in project mode).
+    private var botSectionGroups: [(host: Host, group: BotGroup)] {
+    var groups: [(host: Host, group: BotGroup)] = hosts.flatMap { host in
+        botGroups(host: host, panes: filteredPanes(in: host)).map { (host: host, group: $0) }
+    }
+    // Catalog bots with no chats yet still list (web panel
+    // renders from the catalog, not from panes).
+    if search.isEmpty {
+        let known = Set(groups.map { $0.host.id + "/" + $0.group.botId })
+        for host in hosts {
+            for (key, info) in botCatalog where key.hasPrefix(host.id + "/")
+                && !known.contains(key) {
+                groups.append((host: host, group: BotGroup(
+                    botId: info.id, label: info.displayName,
+                    agent: info.agent, panes: [],
+                    needsCount: 0, busyCount: 0)))
+            }
+        }
+    }
+        return groups
+    }
+
+    @ViewBuilder
+    private var botSection: some View {
+        let groups: [(host: Host, group: BotGroup)] = botSectionGroups
+        if groups.isEmpty && groupMode == .bot {
+            Section {
+                Text(search.isEmpty ? "暂无 Bot 会话" : "没有匹配的 Bot 会话")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        if !groups.isEmpty {
+            Section {
+                if isExpanded("bots", default: true) {
+                    // Bot chats inside each group already page
+                    // 8/+24; this caps the group rows themselves.
+                    let shown = cappedCount(key: "bots", total: groups.count)
+                    ForEach(Array(groups.prefix(shown).enumerated()),
+                            id: \.offset) { _, entry in
+                        botRow(host: entry.host, group: entry.group)
+                    }
+                    moreRowsButton(key: "bots", total: groups.count,
+                                   shown: shown)
+                }
+            } header: {
+                HStack {
+                    collapseHeader(key: "bots", title: "Bot",
+                               count: groups.reduce(0) { $0 + $1.group.panes.count },
+                               panes: groups.flatMap { $0.group.panes },
+                               defaultExpanded: true)
+                    if isEmbedded {
+                        Button("管理") { showBotsManage = true }
+                            .font(.caption).buttonStyle(.plain)
+                    } else {
+                        NavigationLink {
+                            BotsView(api: client, hosts: hosts,
+                                     onOpenPane: openPaneById)
+                        } label: {
+                            Text("管理").font(.caption)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var hostSections: some View {
+        let shownHosts = cappedCount(key: "hosts", total: hosts.count)
+        ForEach(Array(hosts.prefix(shownHosts))) { host in
+            let panes = filteredPanes(in: host)
+            let dsh = filteredDSHSessions(host)
+            let hasDSH = !dsh.isEmpty
+                || (!isSearching && !(host.dshWorkspaces ?? []).isEmpty)
+            if !isSearching || !panes.isEmpty || hasDSH {
+                Section {
+                    if isExpanded("host:\(host.id)", default: false) {
+                        // Web: dsh chats render before the tmux
+                        // sessions inside the host.
+                        if hasDSH {
+                            dshGroup(host: host, sessions: dsh)
+                        }
+                        let groups = sessionGroups(panes)
+                        let shown = cappedCount(key: "host:\(host.id)",
+                                                total: groups.count)
+                        ForEach(Array(groups.prefix(shown)), id: \.name) { group in
+                            sessionRow(host: host, group: group)
+                        }
+                        moreRowsButton(key: "host:\(host.id)",
+                                       total: groups.count, shown: shown)
+                    }
+                } header: {
+                    HStack(spacing: 6) {
+                        Image(systemName: host.kind == "fed"
+                              ? "point.3.connected.trianglepath.dotted"
+                              : "server.rack")
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .background(Color.twTertiaryFill,
+                                        in: RoundedRectangle(cornerRadius: 7))
+                        Circle()
+                            .fill(host.isOnline ? Color.green.opacity(0.8)
+                                  : Color.red.opacity(0.8))
+                            .frame(width: 6, height: 6)
+                            .accessibilityLabel(host.isOnline
+                                                ? "连接可达" : "连接不可达")
+                        collapseHeader(key: "host:\(host.id)", title: host.displayName,
+                                       count: (host.panes ?? []).count,
+                                       countText: host.listingState == "unavailable"
+                                           ? "待获取" : nil,
+                                       panes: panes,
+                                       defaultExpanded: false)
+                        if let badge = host.statusBadge {
+                            Text(badge).font(.caption)
+                                .foregroundStyle(host.isOnline
+                                                 ? Color.secondary : Color.orange)
+                        }
+                        Spacer()
+                        Button {
+                            showNewSession = true
+                        } label: {
+                            Image(systemName: "plus").font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("在 \(host.displayName) 新建会话")
+                        Button {
+                            Task { await refreshHost(host) }
+                        } label: {
+                            Image(systemName: "arrow.clockwise").font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("刷新 \(host.displayName)")
+                    }
+                }
+            }
+        }
+        moreRowsButton(key: "hosts", total: hosts.count, shown: shownHosts)
+    }
+
+    @ViewBuilder
+    private func sessionRow(host: Host, group: SessionGroup) -> some View {
+        let key = "session:\(host.id)/\(group.name)"
+        Button {
+            toggle(key, default: false)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: isExpanded(key, default: false)
+                      ? "chevron.down" : "chevron.right")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .frame(width: 12)
+                Text(group.name)
+                    .font(.system(size: 15, weight: .medium)).lineLimit(1)
+                Spacer()
+                Text("\(windowGroups(group.panes).count) windows")
+                    .font(.caption2.monospaced()).foregroundStyle(.tertiary)
+                Button {
+                    sessionRenameText = group.name
+                    sessionRename = (host: host.id, session: group.name)
+                } label: {
+                    Image(systemName: "pencil").font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("改会话名")
+                Button {
+                    newPaneAgent = ""
+                    newPaneAnchor = group.panes.first
+                } label: {
+                    Image(systemName: "plus").font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("在此会话新建 pane")
+            }
+        }
+        .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
+        .contextMenu {
+            Button {
+                sessionRenameText = group.name
+                sessionRename = (host: host.id, session: group.name)
+            } label: {
+                Label("改会话名", systemImage: "pencil")
+            }
+            Button {
+                newPaneAgent = ""
+                newPaneAnchor = group.panes.first
+            } label: {
+                Label("在此会话新建窗格", systemImage: "plus.rectangle")
+            }
+        }
+        if isExpanded(key, default: false) {
+            let windows = windowGroups(group.panes)
+            let shown = cappedCount(key: key, total: windows.count)
+            ForEach(Array(windows.prefix(shown)), id: \.key) { win in
+                if win.panes.count == 1, let pane = win.panes.first {
+                    paneLink(pane).padding(.leading, 10)
+                } else {
+                    windowRow(host: host, session: group.name, win: win)
+                }
+            }
+            moreRowsButton(key: key, total: windows.count, shown: shown,
+                           leading: 22)
+        }
+    }
+
+    @ViewBuilder
+    private func windowRow(host: Host, session: String, win: WindowGroup) -> some View {
+        let key = "window:\(host.id)/\(session)/\(win.key):\(win.name)"
+        Button {
+            toggle(key, default: false)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: isExpanded(key, default: false)
+                      ? "chevron.down" : "chevron.right")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .frame(width: 12)
+                Text(win.label).font(.footnote).foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Button {
+                    windowRenameText = win.name
+                    windowRenamePane = win.panes.first
+                } label: {
+                    Image(systemName: "pencil").font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("改窗口名")
+                Text("\(win.panes.count)")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets(top: 5, leading: 32, bottom: 5, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
+        .contextMenu {
+            Button {
+                windowRenameText = win.name
+                windowRenamePane = win.panes.first
+            } label: {
+                Label("改窗口名", systemImage: "pencil")
+            }
+        }
+        if isExpanded(key, default: false) {
+            let shown = cappedCount(key: key, total: win.panes.count)
+            ForEach(Array(win.panes.prefix(shown))) { pane in
+                paneLink(pane).padding(.leading, 16)
+            }
+            moreRowsButton(key: key, total: win.panes.count, shown: shown,
+                           leading: 32)
+        }
+    }
+
+    // MARK: - bot groups
+
+    struct BotGroup {
+        var botId: String
+        /// Friendly name from the bot catalog (web: bots[].name);
+        /// falls back to provider, never the raw bot-xxx session.
+        var label: String
+        var agent: String?
+        var panes: [Pane]
+        var needsCount: Int
+        var busyCount: Int
+
+        /// Web activity-count label: N 待答 / N 运行 / N Chat.
+        var activityLabel: String {
+            if needsCount > 0 { return "\(needsCount) 待答" }
+            if busyCount > 0 { return "\(busyCount) 运行" }
+            return "\(panes.count) Chat"
+        }
+    }
+
+    /// bot_chat is "<botId>/<chatDir>"; group chats per bot, needs-
+    /// input first, topic titles lazy-loaded per chat row. Display
+    /// name/agent come from the catalog, matching web sidebar-bots
+    /// (avatar initial + name, subtitle "host · agent").
+    private func botGroups(host: Host, panes: [Pane]) -> [BotGroup] {
+        var order: [String] = []
+        var byId: [String: [Pane]] = [:]
+        for pane in panes where pane.isBot {
+            let botId = (pane.botChat ?? "").split(separator: "/").first.map(String.init) ?? ""
+            if byId[botId] == nil { order.append(botId) }
+            byId[botId, default: []].append(pane)
+        }
+        return order.map { botId in
+            let rows = sortedNeedsFirst(byId[botId] ?? [])
+            let info = botCatalog[host.id + "/" + botId]
+            let fallback = rows.first?.provider
+            return BotGroup(
+                botId: botId,
+                label: info?.displayName ?? fallback ?? "Bot",
+                agent: info?.agent ?? fallback,
+                panes: rows,
+                needsCount: rows.filter { statuses[$0.id]?.needsInput == true }.count,
+                busyCount: rows.filter { statuses[$0.id]?.isBusy == true }.count)
+        }
+    }
+
+    /// Web bot avatar: first character on a hue derived from
+    /// host/botId (same hash as sidebar-bots.js).
+    private func botAvatar(host: Host, group: BotGroup) -> some View {
+        let seed = host.id + "/" + group.botId
+        let hue = seed.unicodeScalars.reduce(0) { ($0 * 31 + Int($1.value)) % 360 }
+        return Text(String(group.label.prefix(1)))
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.white)
+            .frame(width: 36, height: 36)
+            .background(Color(hue: Double(hue) / 360, saturation: 0.26,
+                              brightness: 0.78),
+                        in: Circle())
+    }
+
+    @ViewBuilder
+    private func botRow(host: Host, group: BotGroup) -> some View {
+        let key = "bot:\(host.id)/\(group.botId)"
+        HStack(spacing: 8) {
+            Button {
+                toggle(key, default: true)
+            } label: {
+                HStack(spacing: 10) {
+                    botAvatar(host: host, group: group)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(group.label)
+                            .font(.system(size: 15, weight: .medium)).lineLimit(1)
+                        Text([host.displayName, group.agent]
+                            .compactMap { $0 }.joined(separator: " · "))
+                            .font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Image(systemName: isExpanded(key, default: true)
+                          ? "chevron.down" : "chevron.right")
+                        .font(.caption2).foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            Button {
+                botActivity = BotActivityTarget(host: host, group: group)
+            } label: {
+                Text(group.activityLabel)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(group.needsCount > 0 ? Color.white
+                                     : (group.busyCount > 0 ? Color.blue
+                                        : Color.secondary))
+                    .padding(.horizontal, 5).padding(.vertical, 2)
+                    .background(group.needsCount > 0 ? Color.orange
+                                : Color.twTertiaryFill,
+                                in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(group.label) · 查看会话状态")
+            Button {
+                newBotChat(host: host, group: group)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .background(Color.twTertiaryFill,
+                                in: RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+            .disabled(creatingBotChats.contains(host.id + "/" + group.botId))
+            .accessibilityLabel("为 \(group.label) 新建 Chat")
+        }
+        .listRowInsets(EdgeInsets(top: 7, leading: 16, bottom: 7, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
+        if isExpanded(key, default: true) {
+            // Web: 8 chats initially, +24 per "再显示" tap.
+            let limit = botLimits[key] ?? 8
+            let visible = Array(group.panes.prefix(limit))
+            ForEach(visible) { pane in
+                botChatLink(pane)
+            }
+            if group.panes.count > 8 {
+                Button(limit < group.panes.count
+                       ? "再显示 \(min(24, group.panes.count - limit)) 个 Chat"
+                       : "收起其他 Chat") {
+                    botLimits[key] = limit < group.panes.count
+                        ? limit + 24 : 8
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .listRowInsets(EdgeInsets(top: 5, leading: 62,
+                                          bottom: 5, trailing: 16))
+            }
+        }
+    }
+
+    private func botChatLabel(_ pane: Pane) -> some View {
+        HStack(spacing: 10) {
+            statusDot(pane.id)
+            Text(botChatTitle(pane))
+                .font(.system(size: 15)).lineLimit(1)
+            Spacer()
+            if statuses[pane.id]?.needsInput == true {
+                Text("等你").font(.caption2.weight(.medium))
+                    .foregroundStyle(.orange)
+            }
+            if isUnread(pane.id) {
+                Circle().fill(.blue).frame(width: 6, height: 6)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func botChatLink(_ pane: Pane) -> some View {
+        Group {
+            if isEmbedded {
+                botChatLabel(pane)
+                    .onTapGesture { openPane(pane) }
+                    .accessibilityAddTraits(.isButton)
+            } else {
+                NavigationLink(value: pane) { botChatLabel(pane) }
+            }
+        }
+        .listRowInsets(EdgeInsets(top: 6, leading: 62, bottom: 6, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
+        .listRowBackground(paneRowBackground(pane))
+        .contextMenu { paneMenu(pane) }
+        .task { await loadBotTopic(pane) }
+    }
+
+    /// Web topic naming: custom_name, else fetched topic when the
+    /// window name is a generic agent word, else window_name/title.
+    private func botChatTitle(_ pane: Pane) -> String {
+        if let custom = pane.customName, !custom.isEmpty { return custom }
+        let generic = ["", "chat", "hermes", "kimi", "claude", "codex",
+                       pane.provider?.lowercased() ?? ""]
+        if generic.contains((pane.windowName ?? "").lowercased()),
+           let topic = botTopics[pane.id], !topic.isEmpty {
+            return topic
+        }
+        return pane.windowName ?? pane.title ?? pane.id
+    }
+
+    private func loadBotTopic(_ pane: Pane) async {
+        guard botTopics[pane.id] == nil,
+              let topic = try? await client.botTopic(paneId: pane.id),
+              !topic.isEmpty else { return }
+        botTopics[pane.id] = topic
+    }
+
+    private func newBotChat(host: Host, group: BotGroup) {
+        let key = host.id + "/" + group.botId
+        guard !creatingBotChats.contains(key) else { return }
+        // First attempt mints the chat_id; a retry of the same
+        // bot reuses it (server dedupes), tapping a different
+        // bot drops the pending id and mints a fresh one.
+        if pendingBotChat?.key != key {
+            pendingBotChat = PendingBotChat(key: key,
+                                            chatId: APIClient.newChatId())
+            if botChatFailure?.key != key { botChatFailure = nil }
+        }
+        guard let chatId = pendingBotChat?.chatId else { return }
+        creatingBotChats.insert(key)
+        Task {
+            defer { creatingBotChats.remove(key) }
+            do {
+                let result = try await client.createBotChat(
+                    host: host.id, botId: group.botId,
+                    agent: group.agent ?? group.panes.first?.provider ?? "",
+                    name: "chat", chatId: chatId)
+                guard let paneId = result.paneId else {
+                    // Web treats a pane-less response as a failed
+                    // attempt and keeps the chat_id for the retry.
+                    if pendingBotChat?.key == key {
+                        botChatFailure = BotChatFailure(
+                            key: key, host: host, group: group,
+                            message: "尚未收到窗格信息，请重试")
+                    }
+                    return
+                }
+                if pendingBotChat?.key == key { pendingBotChat = nil }
+                if botChatFailure?.key == key { botChatFailure = nil }
+                await load(refresh: true)
+                openPaneById(paneId)
+            } catch {
+                if pendingBotChat?.key == key {
+                    botChatFailure = BotChatFailure(
+                        key: key, host: host, group: group,
+                        message: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    /// One dsh workspace group in the sidebar tree (web
+    /// TmuxSidebar.dshGroups): harness workspaces first in
+    /// server order and listed while empty, then chats whose
+    /// workspace is unmanaged grouped by workspace_id / label.
+    struct DSHWorkspaceGroup: Identifiable {
+        var key: String
+        var label: String
+        var id: String
+        var path: String?
+        var managed: Bool
+        var chats: [DSHSession]
+    }
+
+    private func dshGroups(host: Host, sessions: [DSHSession]) -> [DSHWorkspaceGroup] {
+        let root = "dsh-groups:\(host.id)"
+        var order: [String] = []
+        var byId: [String: DSHWorkspaceGroup] = [:]
+        var labels: [String: Int] = [:]
+        for ws in host.dshWorkspaces ?? [] {
+            let label = ws.title ?? ws.path ?? ws.id
+            if byId[ws.id] == nil { order.append(ws.id) }
+            byId[ws.id] = DSHWorkspaceGroup(
+                key: root + "/" + ws.id, label: label, id: ws.id,
+                path: ws.path, managed: true, chats: [])
+            labels[label, default: 0] += 1
+        }
+        for chat in sessions {
+            let label = chat.workspace ?? "未指定工作区"
+            let id = chat.workspaceId ?? label
+            if byId[id] == nil {
+                order.append(id)
+                byId[id] = DSHWorkspaceGroup(
+                    key: root + "/" + id, label: label, id: id,
+                    path: nil, managed: false, chats: [])
+                labels[label, default: 0] += 1
+            }
+            byId[id]?.chats.append(chat)
+        }
+        return order.compactMap { byId[$0] }.map { group in
+            var group = group
+            if (labels[group.label] ?? 0) > 1 {
+                group.label += " · " + String(group.id.prefix(6))
+            }
+            return group
+        }
+    }
+
+    /// Search filter for dsh chats (web filters them as panes);
+    /// empty workspace groups only list outside search.
+    private func filteredDSHSessions(_ host: Host) -> [DSHSession] {
+        let sessions = host.chatSessions ?? []
+        let terms = PaneContentSearch.terms(from: search)
+        if terms.isEmpty { return sessions }
+        return sessions.filter { session in
+            let hay = [session.displayTitle, session.workspace ?? "",
+                       session.provider ?? "",
+                       session.number.map { "#\($0)" } ?? ""]
+                .joined(separator: " ").lowercased()
+            return PaneContentSearch.matches(hay, terms: terms)
+        }
+    }
+
+    @ViewBuilder
+    private func dshGroup(host: Host, sessions: [DSHSession]) -> some View {
+        let key = "dsh-groups:\(host.id)"
+        let groups = dshGroups(host: host, sessions: sessions)
+            .filter { !isSearching || !$0.chats.isEmpty }
+        HStack(spacing: 6) {
+            Button {
+                toggle(key, default: true)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded(key, default: true)
+                          ? "chevron.down" : "chevron.right")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("dsh").font(.subheadline.weight(.medium))
+                    Spacer()
+                    Text("\(sessions.count)").font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Button {
+                // Web prefills the parent of a known workspace path.
+                let near = (host.dshWorkspaces ?? [])
+                    .compactMap { $0.path }
+                    .first { $0.hasPrefix("/") } ?? ""
+                if let slash = near.lastIndex(of: "/") {
+                    dshNewWorkspacePath = String(near[...slash])
+                } else {
+                    dshNewWorkspacePath = "/"
+                }
+            } label: {
+                Image(systemName: "plus").font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("添加 dsh 工作区")
+        }
+        if isExpanded(key, default: true) {
+            let shown = cappedCount(key: key, total: groups.count)
+            ForEach(Array(groups.prefix(shown))) { group in
+                dshWorkspaceRow(host: host, group: group)
+            }
+            moreRowsButton(key: key, total: groups.count, shown: shown,
+                           leading: 30)
+        }
+    }
+
+    @ViewBuilder
+    private func dshWorkspaceRow(host: Host,
+                                 group: DSHWorkspaceGroup) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                toggle(group.key, default: true)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded(group.key, default: true)
+                          ? "chevron.down" : "chevron.right")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    Image(systemName: "folder")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(group.label).font(.subheadline).lineLimit(1)
+                    Spacer()
+                    Text("\(group.chats.count)").font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if group.managed {
+                Button {
+                    dshRenameText = group.label
+                    dshRenameWorkspace = DSHWorkspace(id: group.id,
+                                                      title: group.label,
+                                                      path: group.path)
+                } label: {
+                    Image(systemName: "pencil").font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("改工作区名")
+                Button {
+                    dshRemoveWorkspace = group
+                } label: {
+                    Image(systemName: "trash").font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("移除工作区")
+                Button {
+                    dshNewChat(workspaceId: group.id)
+                } label: {
+                    Image(systemName: "plus").font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("在此工作区新建对话")
+            }
+        }
+        .padding(.leading, 18)
+        .contextMenu {
+            if group.managed {
+                Button {
+                    dshNewChat(workspaceId: group.id)
+                } label: {
+                    Label("新建对话", systemImage: "plus")
+                }
+                Button {
+                    dshRenameText = group.label
+                    dshRenameWorkspace = DSHWorkspace(id: group.id,
+                                                      title: group.label,
+                                                      path: group.path)
+                } label: {
+                    Label("改工作区名", systemImage: "pencil")
+                }
+                Button(role: .destructive) {
+                    dshRemoveWorkspace = group
+                } label: {
+                    Label("移除工作区", systemImage: "trash")
+                }
+            }
+        }
+        if isExpanded(group.key, default: true) {
+            let shown = cappedCount(key: group.key, total: group.chats.count)
+            ForEach(Array(group.chats.prefix(shown))) { session in
+                dshChatRow(session)
+            }
+            moreRowsButton(key: group.key, total: group.chats.count,
+                           shown: shown, leading: 48)
+        }
+    }
+
+    private func dshChatLabel(_ session: DSHSession) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(session.active == true ? Color.blue
+                      : Color.gray.opacity(0.5))
+                .frame(width: 8, height: 8)
+            if let n = session.number {
+                Text("#\(n)").font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+            Text(session.displayTitle).lineLimit(1)
+            Spacer()
+        }
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func dshChatRow(_ session: DSHSession) -> some View {
+        HStack(spacing: 6) {
+            Group {
+                if isEmbedded {
+                    Button { openedDSH = session } label: {
+                        dshChatLabel(session)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    NavigationLink {
+                        DSHChatView(api: client, session: session)
+                    } label: {
+                        dshChatLabel(session)
+                    }
+                }
+            }
+            if session.managed == true {
+                Button {
+                    dshRenameText = session.displayTitle
+                    dshRenameChat = session
+                } label: {
+                    Image(systemName: "pencil").font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("改对话名")
+                Button {
+                    dshArchiveChat = session
+                } label: {
+                    Image(systemName: "trash").font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("归档对话")
+            }
+        }
+        .padding(.leading, 36)
+        .contextMenu {
+            if session.managed == true {
+                Button {
+                    dshRenameText = session.displayTitle
+                    dshRenameChat = session
+                } label: {
+                    Label("改对话名", systemImage: "pencil")
+                }
+                Button(role: .destructive) {
+                    dshArchiveChat = session
+                } label: {
+                    Label("归档对话", systemImage: "archivebox")
+                }
+            }
+        }
+    }
+
+    private func dshNewChat(workspaceId: String) {
+        Task {
+            do {
+                let sid = try await client.dshCreateSession(
+                    workspaceId: workspaceId)
+                await load(refresh: true)
+                // Web opens the fresh chat right away.
+                if let sid, !sid.isEmpty {
+                    openedDSH = DSHSession(id: "dsh:" + sid, title: "新对话",
+                                           workspaceId: workspaceId,
+                                           managed: true)
+                }
+            } catch {
+                self.error = "dsh 操作失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func dshArchive(_ session: DSHSession, stop: Bool) {
+        Task {
+            do {
+                try await client.dshArchiveSession(sid: session.sid, stop: stop)
+                await load(refresh: true)
+            } catch {
+                // 423: still running — web asks before stopping.
+                if case let APIError.http(code, _) = error, code == 423, !stop {
+                    dshStopArchiveChat = session
+                } else {
+                    self.error = "dsh 操作失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    /// Imported shares in the tree (web: 导入的分享 under the host
+    /// tree, host view only, search-filtered by name + url, rows
+    /// are plain links). Relay imports (scope r/w) open the
+    /// in-app message page instead of the browser; removal and
+    /// the import entry live here too (web keeps those on the
+    /// hosts page). Shown even when empty so the paste-import
+    /// entry is discoverable — web hides the empty section.
+    @ViewBuilder
+    private var importedSection: some View {
+        let terms = PaneContentSearch.terms(from: search)
+        let chats = importedChats.filter { chat in
+            PaneContentSearch.matches(
+                chat.displayName + " " + (chat.url ?? ""), terms: terms)
+        }
+        if !chats.isEmpty {
+            Section {
+                if isExpanded("imported-chats", default: false) {
+                    if chats.isEmpty {
+                        Text("暂无导入的分享，点 + 粘贴链接导入")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    let shown = cappedCount(key: "imported-chats",
+                                            total: chats.count)
+                    ForEach(Array(chats.prefix(shown))) { chat in
+                        importedRow(chat)
+                    }
+                    moreRowsButton(key: "imported-chats",
+                                   total: chats.count, shown: shown)
+                }
+            } header: {
+                HStack(spacing: 6) {
+                    collapseHeader(key: "imported-chats", title: "导入的分享",
+                                   count: chats.count, panes: [],
+                                   defaultExpanded: false)
+                    Button {
+                        showImportShare = true
+                    } label: {
+                        Image(systemName: "plus").font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("导入分享")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func importedRow(_ chat: ImportedChat) -> some View {
+        let label = HStack(spacing: 10) {
+            Image(systemName: "link").font(.caption2)
+                .foregroundStyle(.tertiary)
+            Text(chat.displayName)
+                .font(.system(size: 15, weight: .medium)).lineLimit(1)
+            Spacer()
+            Text(chat.isWritable ? "可发言"
+                 : (chat.scope == "r" ? "只读" : "浏览器"))
+                .font(.caption2)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(chat.isWritable ? Color.green.opacity(0.18)
+                            : Color.secondary.opacity(0.18),
+                            in: Capsule())
+                .foregroundStyle(chat.isWritable ? Color.green
+                                 : Color.secondary)
+        }
+        Group {
+            if chat.scope == "r" || chat.scope == "w" {
+                if isEmbedded {
+                    Button { presentedImport = chat } label: { label }
+                        .buttonStyle(.plain)
+                } else {
+                    NavigationLink {
+                        ImportedMessagesView(api: client, chat: chat)
+                    } label: {
+                        label
+                    }
+                }
+            } else if let urlText = chat.url, let url = URL(string: urlText) {
+                Link(destination: url) { label }
+            } else {
+                label
+            }
+        }
+        .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                  bottom: 6, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
+        .contextMenu {
+            if chat.scope == "r" || chat.scope == "w" {
+                if isEmbedded {
+                    Button { presentedImport = chat } label: {
+                        Label("打开", systemImage: "bubble.left.and.bubble.right")
+                    }
+                } else {
+                    NavigationLink {
+                        ImportedMessagesView(api: client, chat: chat)
+                    } label: {
+                        Label("打开", systemImage: "bubble.left.and.bubble.right")
+                    }
+                }
+            }
+            if let urlText = chat.url, let url = URL(string: urlText) {
+                Link(destination: url) {
+                    Label("在浏览器打开", systemImage: "safari")
+                }
+            }
+            Button {
+                showImportShare = true
+            } label: {
+                Label("导入分享…", systemImage: "plus")
+            }
+            Button(role: .destructive) {
+                removingImport = chat
+            } label: {
+                Label("移除", systemImage: "trash")
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                removingImport = chat
+            } label: {
+                Label("移除", systemImage: "trash")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var projectSections: some View {
+        let shownProjects = cappedCount(key: "projects",
+                                        total: projects.names.count)
+        ForEach(Array(projects.names.prefix(shownProjects)),
+                id: \.self) { name in
+            let panes = sortedNeedsFirst(
+                filteredPanes.filter { !$0.isBot && projects.projects(of: $0.id).contains(name) })
+            Section {
+                if isExpanded("project:\(name)", default: true) {
+                    if panes.isEmpty {
+                        Text("空项目").font(.caption).foregroundStyle(.secondary)
+                    }
+                    let shown = cappedCount(key: "project:\(name)",
+                                            total: panes.count)
+                    ForEach(Array(panes.prefix(shown))) { pane in
+                        paneLink(pane)
+                    }
+                    moreRowsButton(key: "project:\(name)",
+                                   total: panes.count, shown: shown)
+                }
+            } header: {
+                projectHeader(name: name, panes: panes)
+            }
+        }
+        moreRowsButton(key: "projects", total: projects.names.count,
+                       shown: shownProjects)
+        let ungrouped = sortedNeedsFirst(
+            filteredPanes.filter { !$0.isBot && projects.projects(of: $0.id).isEmpty })
+        if !ungrouped.isEmpty {
+            Section {
+                if isExpanded("project:__none", default: true) {
+                    let shown = cappedCount(key: "project:__none",
+                                            total: ungrouped.count)
+                    ForEach(Array(ungrouped.prefix(shown))) { pane in
+                        paneLink(pane)
+                    }
+                    moreRowsButton(key: "project:__none",
+                                   total: ungrouped.count, shown: shown)
+                }
+            } header: {
+                collapseHeader(key: "project:__none", title: "未分组",
+                               count: ungrouped.count, panes: ungrouped, defaultExpanded: true)
+            }
+        }
+        Button {
+            newProjectText = ""
+            showNewProject = true
+        } label: {
+            Label("新建项目", systemImage: "plus")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+    }
+
+    private func projectHeader(name: String, panes: [Pane]) -> some View {
+        let needs = panes.filter { statuses[$0.id]?.needsInput == true }
+        let running = panes.filter { statuses[$0.id]?.isBusy == true }
+        return HStack(spacing: 6) {
+            collapseHeader(key: "project:\(name)", title: name,
+                           count: panes.count, panes: panes, defaultExpanded: true)
+            if !needs.isEmpty {
+                Button("\(needs.count) 等你") {
+                    if let first = needs.first { openPane(first) }
+                }
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.orange)
+                .buttonStyle(.plain)
+            }
+            if !running.isEmpty {
+                Button("\(running.count) 运行") {
+                    if let first = running.first { openPane(first) }
+                }
+                .font(.caption2)
+                .foregroundStyle(.blue)
+                .buttonStyle(.plain)
+            }
+            Button {
+                editingProject = ProjectEditorTarget(name: name)
+            } label: {
+                Image(systemName: "person.2").font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("管理 \(name) 的成员")
+        }
+        .contextMenu {
+            Button {
+                editingProject = ProjectEditorTarget(name: name)
+            } label: {
+                Label("管理成员 / 改名 / 删除", systemImage: "person.2")
+            }
+        }
+    }
+
+    /// Selection / needs-input wash as an inset rounded rect
+    /// (Muse-style), not a full-bleed row fill.
+    private func paneRowBackground(_ pane: Pane) -> Color {
+        if isCurrent(pane.id) {
+            return Color.accentColor.opacity(0.12)
+        }
+        if statuses[pane.id]?.needsInput == true {
+            return Color.orange.opacity(0.08)
+        }
+        return Color.twSecondaryGroupedBackground
+    }
+
+    private func paneLinkLabel(_ pane: Pane) -> some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 2) {
+                PaneRow(pane: pane, status: statuses[pane.id],
+                        titleOverride: paneTitle(pane),
+                        isFavorite: favoriteIds.contains(pane.id),
+                        compact: isEmbedded)
+                if let hit = contentHits[pane.id],
+                   let snippet = hit.snippet {
+                    HStack(alignment: .top, spacing: 4) {
+                        Text(hit.sourceLabel)
+                            .font(.caption2)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(.quaternary, in: Capsule())
+                        HighlightedSnippet(
+                            snippet: snippet,
+                            terms: PaneContentSearch.terms(from: search))
+                    }
+                }
+            }
+            Spacer()
+            if isUnread(pane.id) {
+                Circle().fill(.blue).frame(width: 8, height: 8)
+                    .accessibilityLabel("未读")
+            }
+            if isEmbedded {
+                // Drawer rows stay clean: the star only shows
+                // on favorites (toggle via long-press menu);
+                // tap gesture, not a Button, so it cannot
+                // double-fire with the row's open gesture.
+                if favoriteIds.contains(pane.id) {
+                    Image(systemName: "star.fill")
+                        .foregroundStyle(Color.accentColor.opacity(0.8))
+                        .font(.caption2)
+                        .contentShape(Rectangle())
+                        .onTapGesture { toggleFavorite(pane) }
+                        .accessibilityLabel("取消收藏")
+                        .accessibilityAddTraits(.isButton)
+                }
+            } else {
+                Button {
+                    toggleFavorite(pane)
+                } label: {
+                    Image(systemName: favoriteIds.contains(pane.id) ? "star.fill" : "star")
+                        .foregroundStyle(favoriteIds.contains(pane.id)
+                                         ? Color.accentColor.opacity(0.8)
+                                         : Color.secondary.opacity(0.35))
+                        .font(.caption2)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(favoriteIds.contains(pane.id) ? "取消收藏" : "收藏")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func paneLink(_ pane: Pane) -> some View {
+        Group {
+            if isEmbedded {
+                // Tap swaps in place via onSelectEmbedded; a
+                // gesture (not a Button) keeps the nested star
+                // button tappable.
+                paneLinkLabel(pane)
+                    .contentShape(Rectangle())
+                    .onTapGesture { openPane(pane) }
+                    .accessibilityAddTraits(.isButton)
+            } else {
+                NavigationLink(value: pane) { paneLinkLabel(pane) }
+            }
+        }
+        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
+        .listRowBackground(paneRowBackground(pane))
+        .contextMenu { paneMenu(pane) }
+    }
+
+    @ViewBuilder
+    private func paneMenu(_ pane: Pane) -> some View {
+        Button { openPane(pane) } label: {
+            Label("打开", systemImage: "arrow.up.forward.app")
+        }
+        Button { toggleFavorite(pane) } label: {
+            Label(favoriteIds.contains(pane.id) ? "取消收藏" : "收藏",
+                  systemImage: favoriteIds.contains(pane.id) ? "star.slash" : "star")
+        }
+        Button {
+            renameText = pane.customName ?? ""
+            renamePane = pane
+        } label: {
+            Label("改对话名", systemImage: "pencil")
+        }
+        Button { sheetPane = pane; sheetKind = .files } label: {
+            Label("文件", systemImage: "folder")
+        }
+        Button { sheetPane = pane; sheetKind = .git } label: {
+            Label("Git", systemImage: "arrow.triangle.branch")
+        }
+        Button { sheetPane = pane; sheetKind = .models } label: {
+            Label("模型", systemImage: "cpu")
+        }
+        Button { sheetPane = pane; sheetKind = .shares } label: {
+            Label("分享", systemImage: "link")
+        }
+        Menu {
+            ForEach(projects.names, id: \.self) { name in
+                let member = projects.projects(of: pane.id).contains(name)
+                Button {
+                    toggleProject(pane, name: name, member: member)
+                } label: {
+                    Label(member ? "移出 \(name)" : "加入 \(name)",
+                          systemImage: member ? "folder.badge.minus" : "folder.badge.plus")
+                }
+            }
+            Button {
+                newProjectText = ""
+                showNewProject = true
+            } label: {
+                Label("新建项目…", systemImage: "plus")
+            }
+        } label: {
+            Label("项目", systemImage: "folder")
+        }
+        Button { pinToRecents(pane) } label: {
+            Label("置顶到最近", systemImage: "pin")
+        }
+        Button { previewPane = pane } label: {
+            Label("预览", systemImage: "eye")
+        }
+        Button(role: .destructive) { closeCandidate = pane } label: {
+            Label("关闭窗格", systemImage: "xmark.circle")
+        }
+    }
+
+    private func collapseHeader(key: String, title: String, count: Int,
+                                countText: String? = nil,
+                                panes: [Pane], defaultExpanded: Bool) -> some View {
+        Button {
+            toggle(key, default: defaultExpanded)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: isExpanded(key, default: defaultExpanded)
+                      ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 10)
+                Text(title).font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary).lineLimit(1)
+                Spacer()
+                Text(countText ?? "\(count)").font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
+            .frame(minHeight: 24)
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func aggregateDot(_ panes: [Pane]) -> some View {
+        let rows = panes.compactMap { statuses[$0.id] }
+        if rows.contains(where: { $0.needsInput == true }) {
+            Circle().fill(.orange).frame(width: 6, height: 6)
+                .accessibilityLabel("有窗格待作答")
+        } else if rows.contains(where: { $0.isBusy }) {
+            Circle().fill(.blue).frame(width: 8, height: 8)
+                .accessibilityLabel("有窗格忙碌")
+        }
+    }
+
+    // MARK: - grouping / filtering
+
+    struct SessionGroup {
+        var name: String
+        var panes: [Pane]
+        var isBotGroup: Bool
+    }
+
+    /// Web host tree: every pane groups by owner session in API
+    /// order (bot sessions included; only dsh chats render
+    /// separately, before the sessions). Needs-input panes sort
+    /// to the top of their window only (windowGroups).
+    private func sessionGroups(_ panes: [Pane]) -> [SessionGroup] {
+        var order: [String] = []
+        var byName: [String: [Pane]] = [:]
+        for pane in panes {
+            let name = ownerSession(pane)
+            if byName[name] == nil { order.append(name) }
+            byName[name, default: []].append(pane)
+        }
+        return order.map {
+            SessionGroup(name: $0, panes: byName[$0] ?? [],
+                         isBotGroup: false)
+        }
+    }
+
+    /// Web ownerSession: a federated pane id (host~node~%N)
+    /// prefixes the session with the node segment.
+    private func ownerSession(_ pane: Pane) -> String {
+        let parts = pane.id.split(separator: "~")
+        let session = pane.session ?? "默认"
+        return parts.count == 3 ? "\(parts[1])/\(session)" : session
+    }
+
+    struct WindowGroup {
+        var label: String {
+            name.isEmpty ? key : "\(key): \(name)"
+        }
+        var key: String
+        var name: String
+        var panes: [Pane]
+    }
+
+    private func windowGroups(_ panes: [Pane]) -> [WindowGroup] {
+        var order: [String] = []
+        var byKey: [String: [Pane]] = [:]
+        for pane in panes {
+            // Web key: window index + window name, so same-index
+            // windows with different names stay separate groups.
+            let key = "\(pane.window ?? "?"):\(pane.windowName ?? "")"
+            if byKey[key] == nil { order.append(key) }
+            byKey[key, default: []].append(pane)
+        }
+        return order.map { key in
+            let rows = sortedNeedsFirst(byKey[key] ?? [])
+            let index = rows.first?.window ?? "?"
+            let name = rows.first?.windowName ?? ""
+            return WindowGroup(key: index, name: name, panes: rows)
+        }
+    }
+
+    /// Web leaf order: needs-input first, otherwise API order
+    /// (stable — no renumbering sort).
+    private func sortedNeedsFirst(_ panes: [Pane]) -> [Pane] {
+        panes.enumerated().sorted { a, b in
+            let na = statuses[a.element.id]?.needsInput == true
+            let nb = statuses[b.element.id]?.needsInput == true
+            if na != nb { return na }
+            return a.offset < b.offset
+        }.map(\.element)
+    }
+
+    private var filteredPanes: [Pane] {
+        allPanes.filter(matchesSearch)
+    }
+
+    private func filteredPanes(in host: Host) -> [Pane] {
+        (host.panes ?? []).filter(matchesSearch)
+    }
+
+    private func matchesSearch(_ pane: Pane) -> Bool {
+        let terms = PaneContentSearch.terms(from: search)
+        guard !terms.isEmpty else { return true }
+        // Pure-number search matches the pane number exactly —
+        // the web sidebar's quick-jump semantics.
+        if terms.count == 1 {
+            let digits = terms[0].hasPrefix("#")
+                ? String(terms[0].dropFirst()) : terms[0]
+            if !digits.isEmpty, digits.allSatisfy({ $0.isNumber }) {
+                return pane.number == Int(digits)
+            }
+        }
+        // Multi-term AND over metadata (web paneMatchesSearch),
+        // or a pane-content hit from the 正文 search below.
+        if contentHits[pane.id] != nil { return true }
+        let host = hosts.first { $0.id == pane.hostId }
+            ?? hosts.first { ($0.panes ?? []).contains { $0.id == pane.id } }
+        guard let host else { return false }
+        return PaneContentSearch.metadataMatches(pane: pane, host: host, terms: terms)
+    }
+
+    /// Sidebar 正文 search: 400ms debounce, stale runs cancelled
+    /// by .task(id:), hits merge into matchesSearch and force
+    /// their groups open via isExpanded's search override.
+    private func sidebarContentSearch() async {
+        let q = search.trimmingCharacters(in: .whitespaces)
+        let terms = PaneContentSearch.terms(from: q)
+        guard !terms.isEmpty else {
+            contentHits = [:]
+            contentProgress = nil
+            return
+        }
+        try? await Task.sleep(for: .milliseconds(400))
+        if Task.isCancelled { return }
+        contentHits = [:]
+        contentProgress = nil
+        let candidates = PaneContentSearch.candidates(hosts: hosts, terms: terms)
+        guard !candidates.isEmpty else { return }
+        await client.runPaneContentSearch(candidates: candidates) { progress, hits in
+            guard q == search.trimmingCharacters(in: .whitespaces) else { return }
+            contentProgress = progress
+            contentHits = hits
+        }
+    }
+
+    // MARK: - expand state (persisted)
+
+    private static func loadExpanded() -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: "sidebarExpanded") ?? [])
+    }
+
+    /// Stored set holds explicit overrides as "key=1"/"key=0" so a
+    /// default-expanded group can still be collapsed persistently.
+    private func isExpanded(_ key: String, default fallback: Bool) -> Bool {
+        if !search.trimmingCharacters(in: .whitespaces).isEmpty { return true }
+        if expanded.contains(key + "=1") { return true }
+        if expanded.contains(key + "=0") { return false }
+        return fallback
+    }
+
+    private func toggle(_ key: String, default fallback: Bool) {
+        let now = isExpanded(key, default: fallback)
+        expanded.remove(key + "=1")
+        expanded.remove(key + "=0")
+        expanded.insert(key + (now ? "=0" : "=1"))
+        UserDefaults.standard.set(Array(expanded), forKey: "sidebarExpanded")
+    }
+
+    // MARK: - favorites / unread / tabs
+
+    private func toggleFavorite(_ pane: Pane) {
+        let was = favoriteIds.contains(pane.id)
+        if was { favoriteIds.remove(pane.id) } else { favoriteIds.insert(pane.id) }
+        OfflineCache.saveFavorites(favoriteIds)
+        Task {
+            do {
+                if was { try await client.removeFavorite(pane: pane.id) }
+                else { try await client.addFavorite(pane: pane.id) }
+            } catch {
+                if was { favoriteIds.insert(pane.id) } else { favoriteIds.remove(pane.id) }
+                OfflineCache.saveFavorites(favoriteIds)
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func isUnread(_ paneId: String) -> Bool {
+        guard let cid = statuses[paneId]?.completionId else { return false }
+        return cid > (lastSeenCompletion[paneId] ?? 0)
+    }
+
+    private func markSeen(_ paneId: String) {
+        guard let cid = statuses[paneId]?.completionId else { return }
+        if cid > (lastSeenCompletion[paneId] ?? 0) {
+            Task { await client.markCompletionRead(cid) }
+        }
+        lastSeenCompletion[paneId] = cid
+        UserDefaults.standard.set(lastSeenCompletion, forKey: "lastSeenCompletion")
+    }
+
+    private func recordTab(_ paneId: String) {
+        tabs.removeAll { $0 == paneId }
+        tabs.append(paneId)
+        if tabs.count > 10 { tabs.removeFirst(tabs.count - 10) }
+        UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
+        OfflineCache.saveTabs(tabs)
+        syncTabs(visit: paneId)
+    }
+
+    private func removeTab(_ paneId: String) {
+        tabs.removeAll { $0 == paneId }
+        UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
+        OfflineCache.saveTabs(tabs)
+        syncTabs(remove: [paneId])
+    }
+
+    /// Server sync is best-effort: PATCH /api/workspace/tabs with a
+    /// 32-hex idempotency key per change; local state stands alone
+    /// when the call fails.
+    private func syncTabs(visit: String? = nil, remove: [String]? = nil) {
+        Task {
+            let key = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            var change: [String: Any] = ["key": key]
+            if let visit { change["visit"] = visit }
+            if let remove { change["remove"] = remove }
+            _ = try? await client.twSendVoid(try client.twRequest(
+                "/api/workspace/tabs", method: "PATCH",
+                jsonBody: ["seed": tabs, "changes": [change]]))
+        }
+    }
+
+    private func jumpToNumber() {
+        let digits = jumpText.trimmingCharacters(in: .whitespaces)
+        jumpText = ""
+        guard let n = Int(digits),
+              let pane = allPanes.first(where: { $0.number == n }) else {
+            error = "没有编号 \(digits) 的窗格"
+            return
+        }
+        openPane(pane)
+    }
+
+    private func saveSessionRename() {
+        guard let target = sessionRename else { return }
+        let name = sessionRenameText.trimmingCharacters(in: .whitespaces)
+        sessionRename = nil
+        guard !name.isEmpty else { return }
+        Task {
+            do {
+                try await client.renameSession(host: target.host,
+                                               session: target.session, name: name)
+                await load(refresh: true)
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func saveWindowRename() {
+        guard let pane = windowRenamePane else { return }
+        let name = windowRenameText.trimmingCharacters(in: .whitespaces)
+        windowRenamePane = nil
+        guard !name.isEmpty else { return }
+        Task {
+            do {
+                try await client.renameWindow(paneId: pane.id, name: name)
+                await load(refresh: true)
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func createPaneInSession() {
+        guard let anchor = newPaneAnchor else { return }
+        let agent = newPaneAgent.trimmingCharacters(in: .whitespaces)
+        newPaneAnchor = nil
+        Task {
+            do {
+                try await client.newPaneInSession(anchor: anchor, name: "", agent: agent)
+                await load(refresh: true)
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func saveRecentRename() {
+        guard let entry = recentRename else { return }
+        let label = recentRenameText.trimmingCharacters(in: .whitespaces)
+        recentRename = nil
+        Task {
+            do {
+                try await client.renamePin(paneId: entry.pane, label: label)
+                recents = (try? await client.recentList()) ?? recents
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func createProject() {
+        let name = newProjectText.trimmingCharacters(in: .whitespaces)
+        newProjectText = ""
+        guard !name.isEmpty else { return }
+        Task {
+            do {
+                try await client.createProject(name)
+                projects = (try? await client.paneProjects()) ?? projects
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func saveRename() {
+        guard let pane = renamePane else { return }
+        let name = renameText.trimmingCharacters(in: .whitespaces)
+        renamePane = nil
+        Task {
+            do {
+                try await client.renameConversation(paneId: pane.id, name: name)
+                await load(refresh: true)
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func closePane() {
+        guard let pane = closeCandidate else { return }
+        closeCandidate = nil
+        Task {
+            do {
+                try await client.closePane(paneId: pane.id)
+                removeTab(pane.id)
+                await load(refresh: true)
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - loading
+
+    private func setAllExpanded(_ value: Bool) {
+        var keys: [String] = ["favorites", "recents", "bots",
+                              "project:__none", "imported-chats"]
+        for host in hosts {
+            keys.append("host:\(host.id)")
+            keys.append("dsh-groups:\(host.id)")
+            for group in dshGroups(host: host,
+                                   sessions: host.chatSessions ?? []) {
+                keys.append(group.key)
+            }
+            let panes = host.panes ?? []
+            for group in sessionGroups(panes) {
+                keys.append("session:\(host.id)/\(group.name)")
+                for win in windowGroups(group.panes) {
+                    keys.append("window:\(host.id)/\(group.name)/\(win.key)")
+                }
+            }
+            for group in botGroups(host: host, panes: panes) {
+                keys.append("bot:\(host.id)/\(group.botId)")
+            }
+        }
+        for name in projects.names { keys.append("project:\(name)") }
+        for key in keys {
+            expanded.remove(key + "=1")
+            expanded.remove(key + "=0")
+            expanded.insert(key + (value ? "=1" : "=0"))
+        }
+        UserDefaults.standard.set(Array(expanded), forKey: "sidebarExpanded")
+    }
+
+    private func refreshHost(_ host: Host) async {
+        do {
+            let fresh = try await client.hosts(refresh: true, host: host.id)
+            if let updated = fresh.first(where: { $0.id == host.id }),
+               let idx = hosts.firstIndex(where: { $0.id == host.id }) {
+                hosts[idx] = updated
+            } else {
+                hosts = fresh
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func toggleProject(_ pane: Pane, name: String, member: Bool) {
+        Task {
+            do {
+                try await client.updatePaneProjects(
+                    paneId: pane.id,
+                    add: member ? [] : [name],
+                    remove: member ? [name] : [])
+                projects = (try? await client.paneProjects()) ?? projects
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func pinToRecents(_ pane: Pane) {
+        Task {
+            do {
+                try await client.pinRecent(pane: pane.id, label: "", pinned: true)
+                recents = (try? await client.recentList()) ?? recents
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    /// Web loads the bot catalog per host (localhost + fed nodes)
+    /// from /api/hosts/{host}/agents; names/agents live only there.
+    private func loadBotCatalog() async {
+        for host in hosts {
+            if let catalog = try? await client.hostAgents(host: host.id) {
+                for bot in catalog.bots {
+                    botCatalog[host.id + "/" + bot.id] = bot
+                }
+            }
+        }
+    }
+
+    private func loadAux() async {
+        await loadBotCatalog()
+        if let p = try? await client.paneProjects() { projects = p }
+        if let imported = try? await client.importedChats() {
+            importedChats = imported.chats ?? []
+        }
+        if let r = try? await client.recentList() { recents = r }
+        struct FavList: Decodable { var favorites: [String]? }
+        if let data = try? await client.extSendData(
+            try client.extRequest("/api/home/favorites")),
+           let favs = try? JSONDecoder().decode(FavList.self, from: data) {
+            OfflineCache.saveFavoritesData(data)
+            favoriteIds = Set(favs.favorites ?? [])
+        }
+        struct TabsResponse: Decodable { var tabs: [String]? }
+        if let data = try? await client.extSendData(
+            try client.extRequest("/api/workspace/tabs")),
+           let remote = try? JSONDecoder().decode(TabsResponse.self, from: data),
+           let remoteTabs = remote.tabs, !remoteTabs.isEmpty {
+            tabs = Array(remoteTabs.suffix(10))
+            UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
+        OfflineCache.saveTabs(tabs)
+            OfflineCache.saveTabs(tabs)
+        }
+    }
+
+    private func load(refresh: Bool = false) async {
+        // Drawer and list page are two instances of this view;
+        // persisted expand/group/tab state is the shared source,
+        // re-read each sweep so a change in one form shows in
+        // the other within one poll cycle.
+        expanded = PaneListView.loadExpanded()
+        tabs = UserDefaults.standard.stringArray(forKey: "workspaceTabs") ?? tabs
+        let savedMode = GroupMode(
+            rawValue: UserDefaults.standard.string(forKey: "sidebarGroupMode") ?? "") ?? .host
+        if savedMode != groupMode { groupMode = savedMode }
+        do {
+            hosts = try await client.hostsRefreshingCache(refresh: refresh)
+            needsCount = (try? await client.needsYouCount()) ?? needsCount
+            showingCachedData = false
+            error = nil
+        } catch APIError.unauthorized {
+            model.signOut()
+        } catch {
+            // Refresh failed: whatever is on screen is cache.
+            if !hosts.isEmpty { showingCachedData = true }
+            self.error = error.localizedDescription
+        }
+    }
+
+    /// Sidebar refresh cadence mirrors the web console (20s sweep);
+    /// needs-you count rides along. Push replaces this once the
+    /// server grows a device-token endpoint (CONTRACT.md).
+    private func poll() async {
+        await load()
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(20))
+            await load()
+            await loadAux()
+        }
+    }
+
+    /// Status sweep is cache-backed server-side, so 9s is cheap and
+    /// keeps busy / needs-input dots fresher than the 20s host sweep.
+    private func pollStatuses() async {
+        while !Task.isCancelled {
+            if let rows = try? await client.paneStatuses() {
+                statuses = Dictionary(rows.map { ($0.id, $0) },
+                                      uniquingKeysWith: { _, last in last })
+            }
+            try? await Task.sleep(for: .seconds(9))
+        }
+    }
+}
+
+struct PanePreviewView: View {
+    let client: APIClient
+    let pane: Pane
+    @State private var tail = ""
+    @State private var error: String?
+
+    var body: some View {
+        ScrollView([.vertical, .horizontal]) {
+            Text(tail.isEmpty ? (error ?? "加载中…") : tail)
+                .font(.caption.monospaced())
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+                .textSelection(.enabled)
+        }
+        .task {
+            do {
+                tail = try await client.tailPreview(paneId: pane.id)
+                if tail.isEmpty { tail = "（无输出）" }
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+struct PaneRow: View {
+    let pane: Pane
+    var status: PaneStatus?
+    /// Title resolved by the sidebar (custom > recent alias >
+    /// title > window_name); nil falls back to displayTitle.
+    var titleOverride: String?
+    /// Web pane-target: single-pane window shows "window: name",
+    /// multi-pane shows "pane <index> · <command>".
+    var targetLabel: String?
+    var isFavorite = false
+    /// Drawer form: Muse-style two lines — status dot, title,
+    /// one meta line (#number · target). No badge stack.
+    var compact = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle().fill(statusColor).frame(width: 7, height: 7)
+                .accessibilityLabel(statusLabel)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(titleOverride ?? pane.displayTitle)
+                    .font(.system(size: 15, weight: .medium))
+                    .lineLimit(1)
+                if !metaLine.isEmpty {
+                    Text(metaLine)
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+            }
+            Spacer(minLength: 8)
+            if status?.needsInput == true {
+                Text("等你").font(.caption2.weight(.medium))
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(.vertical, 1)
+    }
+
+    /// One secondary meta line: "#126 · 0: python3 · ~/path".
+    private var metaLine: String {
+        var parts: [String] = []
+        if let n = pane.number { parts.append("#\(n)") }
+        let target = targetLabel ?? defaultTarget
+        if !target.isEmpty { parts.append(target) }
+        if let path = pane.path, !path.isEmpty { parts.append(path) }
+        return parts.joined(separator: " · ")
+    }
+
+    private var defaultTarget: String {
+        let window = pane.window ?? ""
+        let name = pane.windowName ?? ""
+        if !window.isEmpty {
+            return name.isEmpty ? window : "\(window): \(name)"
+        }
+        return pane.command ?? pane.provider ?? ""
+    }
+
+    private var statusColor: Color {
+        if status?.needsInput == true { return .orange }
+        if status?.isBusy == true { return Color(red: 0.85, green: 0.60, blue: 0.24) }
+        if status?.status == "idle" { return .green.opacity(0.7) }
+        return .gray.opacity(0.45)
+    }
+
+    private var statusLabel: String {
+        if status?.needsInput == true { return "待作答" }
+        if status?.isBusy == true { return "忙碌" }
+        if status?.status == "idle" { return "空闲" }
+        return "未知"
+    }
+}
+
+struct PaneDetailView: View {
+    let client: APIClient
+    /// Shell sync: pane swaps (switcher) report back so the
+    /// shell persists it as the last conversation.
+    var onPaneChange: ((Pane) -> Void)? = nil
+    /// The pane on screen; the session switcher swaps it in place
+    /// instead of popping back to the list (web tab, mobile form).
+    @State private var currentPane: Pane
+    @State private var tab: Tab
+    @State private var showFiles = false
+    @State private var showModels = false
+    @State private var showShares = false
+    @State private var showActions = false
+    @State private var showGit = false
+    @State private var showHandoff = false
+    @State private var showDiffReview = false
+    @State private var showAgents = false
+    @State private var showApprovals = false
+    @State private var titleAlias: String?
+    @State private var detailPanes: [Pane] = []
+    @State private var chatTool: ChatToolRequest?
+    @State private var chipRowFrame: CGRect = .zero
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dismiss) private var dismiss
+
+    enum Tab { case chat, terminal }
+
+    /// Detail title (web paneDisplayName): custom name, else the
+    /// recent alias, else title/window. Alias loads with recents.
+    private var detailTitle: String {
+        if let custom = currentPane.customName, !custom.isEmpty {
+            return custom
+        }
+        if let titleAlias, !titleAlias.isEmpty { return titleAlias }
+        return currentPane.displayTitle
+    }
+
+    /// Compact width = immersive: no tab bar, no segmented row,
+    /// chrome collapses to back + title + one … menu, tools come
+    /// out by gesture. Regular width (workbench/iPad) is unchanged.
+    private var immersive: Bool { sizeClass == .compact }
+
+    init(client: APIClient, pane: Pane,
+         onPaneChange: ((Pane) -> Void)? = nil) {
+        self.client = client
+        self.onPaneChange = onPaneChange
+        _currentPane = State(initialValue: pane)
+        _tab = State(initialValue: pane.hasChat ? .chat : .terminal)
+    }
+
+    var body: some View {
+        // Immersive top row is in the layout flow, not an
+        // overlay/inset: Chat's ScrollView extends under both
+        // and swallowed the row's touches (ui17-ui20 taps dead
+        // in Chat, alive in Terminal). In flow, content sits
+        // below the row and buttons receive touches.
+        VStack(spacing: 0) {
+            if immersive { immersiveTopBar }
+            Group {
+            switch tab {
+            case .chat:
+                ChatView(client: client, pane: currentPane,
+                         immersive: immersive, toolRequest: $chatTool)
+            case .terminal:
+                TerminalScreen(client: client, pane: currentPane)
+            }
+            }
+        }
+        // Rebuild chat/terminal state wholesale on switcher swap.
+        .id(currentPane.id)
+        .navigationTitle(currentPane.number.map {
+            "#\($0) \(detailTitle)"
+        } ?? detailTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(true)
+        // Immersive: no native nav bar at all. Its 44pt row sits
+        // a fixed distance under the Dynamic Island and the
+        // theme's ultraThinMaterial band survived
+        // toolbarBackground(.hidden) on device (grey strip in
+        // ui16). A custom 30pt row (immersiveTopBar) hugs the
+        // island with no full-width background instead.
+        .toolbar(immersive ? .hidden : .visible, for: .navigationBar)
+        .toolbar(immersive ? .hidden : .visible, for: .tabBar)
+        // Regular width keeps the segmented row (its own row below
+        // the nav bar; as .principal it overlapped on iOS 26).
+        // Immersive drops it for the floating pill + swipe.
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if !immersive {
+                Picker("", selection: $tab) {
+                    Text("Chat").tag(Tab.chat)
+                    Text("终端").tag(Tab.terminal)
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 280)
+                .disabled(!currentPane.hasChat && tab == .terminal)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal)
+                .padding(.vertical, 4)
+            }
+        }
+        .simultaneousGesture(immersive ? modeSwipe : nil)
+        .onPreferenceChange(ChipRowFrameKey.self) {
+            chipRowFrame = $0
+        }
+        .toolbar {
+            if !immersive {
+            twCompactItem(placement: .topBarTrailing) {
+                // 文件/Git get always-visible icons beside the …
+                // menu (Muse-style small glyphs); the menu
+                // keeps the full tool list for discovery.
+                HStack(spacing: 0) {
+                Button { showFiles = true } label: {
+                    CompactBarIcon(systemName: "folder", secondary: true,
+                                   width: 24)
+                }
+                .accessibilityLabel("文件")
+                Button { showGit = true } label: {
+                    CompactBarIcon(systemName: "arrow.triangle.branch",
+                                   secondary: true, width: 24)
+                }
+                .accessibilityLabel("Git")
+                toolsMenu
+                }
+            }
+            }
+        }
+        .onChange(of: chatTool) { _, request in
+            // Composer + menu raises files/git/share; the sheets
+            // live here. Chat-owned actions pass through.
+            guard let request else { return }
+            switch request.action {
+            case .files: showFiles = true
+            case .git: showGit = true
+            case .share: showShares = true
+            case .search, .outline, .answer, .models: return
+            }
+            chatTool = nil
+        }
+        .sheet(isPresented: $showFiles) {
+            NavigationStack {
+                FilesView(client: client, pane: currentPane)
+                    .navigationTitle("文件")
+                    .toolbar { closeButton { showFiles = false } }
+            }
+        }
+        .sheet(isPresented: $showModels) {
+            NavigationStack {
+                ModelPickerView(client: client, pane: currentPane)
+                    .navigationTitle("模型")
+                    .toolbar { closeButton { showModels = false } }
+            }
+        }
+        .sheet(isPresented: $showShares) {
+            NavigationStack {
+                SharesView(api: client, paneId: currentPane.id)
+                    .navigationTitle("分享链接")
+                    .toolbar { closeButton { showShares = false } }
+            }
+        }
+        .sheet(isPresented: $showActions) {
+            NavigationStack {
+                PaneActionsView(api: client, pane: currentPane) { showActions = false }
+                    .navigationTitle("窗格管理")
+                    .toolbar { closeButton { showActions = false } }
+            }
+        }
+        .sheet(isPresented: $showGit) {
+            NavigationStack {
+                GitView(client: client, pane: currentPane)
+                    .navigationTitle("Git")
+                    .toolbar { closeButton { showGit = false } }
+            }
+        }
+        .sheet(isPresented: $showHandoff) {
+            NavigationStack {
+                HandoffView(api: client, sourcePane: currentPane, panes: detailPanes)
+                    .navigationTitle("交接会话")
+                    .toolbar { closeButton { showHandoff = false } }
+            }
+        }
+        .sheet(isPresented: $showDiffReview) {
+            NavigationStack {
+                DiffReviewView(client: client, pane: currentPane, panes: detailPanes)
+                    .navigationTitle("Diff 审查")
+                    .toolbar { closeButton { showDiffReview = false } }
+            }
+        }
+        .sheet(isPresented: $showApprovals) {
+            NavigationStack {
+                ApprovalsView(api: client, pane: currentPane)
+                    .navigationTitle("授权管理")
+                    .toolbar { closeButton { showApprovals = false } }
+            }
+        }
+        .sheet(isPresented: $showAgents) {
+            NavigationStack {
+                AgentsView(api: client, paneId: currentPane.id)
+                    .navigationTitle("Agent 调用")
+                    .toolbar { closeButton { showAgents = false } }
+            }
+        }
+        .task {
+            if let recents = try? await client.recentList(limit: 50) {
+                let entry = recents.first { $0.pane == currentPane.id }
+                let label = (entry?.label ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                let title = (entry?.title ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                titleAlias = label.isEmpty ? title : label
+            }
+            try? await client.reportRecent(pane: currentPane.id)
+            if let hosts = try? await client.hosts(refresh: false) {
+                detailPanes = hosts.flatMap { $0.panes ?? [] }
+            }
+        }
+    }
+
+    /// Slim floating top row for immersive (compact) width:
+    /// title + Chat|终端 pill + file/Git/… in one 30pt row,
+    /// shifted 9pt up into the safe area so it sits right
+    /// under the Dynamic Island (island bottom ≈ safe-11;
+    /// notch devices only shift 2pt). No full-width
+    /// background, material, divider or shadow — the only
+    /// filled shape is the ~86pt mode capsule, so the
+    /// conversation shows through everywhere else.
+    private var immersiveTopBar: some View {
+        HStack(spacing: 4) {
+            // Own number first, never truncated (cross-window
+            // addressing); the name truncates after it.
+            if let number = currentPane.number {
+                Text("#\(number)")
+                    .font(.footnote.weight(.bold))
+                    .foregroundStyle(Color.accentColor)
+                    .fixedSize()
+                    .layoutPriority(1)
+            }
+            Text(detailTitle)
+                .font(.footnote.weight(.semibold))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: 110, alignment: .leading)
+            modeSwitch
+            Spacer(minLength: 0)
+            Button { showFiles = true } label: {
+                CompactBarIcon(systemName: "folder", secondary: true,
+                               width: 24, height: 30, glyph: 15)
+            }
+            .accessibilityLabel("文件")
+            Button { showGit = true } label: {
+                CompactBarIcon(systemName: "arrow.triangle.branch",
+                               secondary: true, width: 24,
+                               height: 30, glyph: 15)
+            }
+            .accessibilityLabel("Git")
+            toolsMenu
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 21)
+        .background {
+            // Scrolling text fades out under the island
+            // instead of colliding with the row/status:
+            // a gradient, not a solid full-width band.
+            LinearGradient(
+                stops: [
+                    .init(color: Color.twSystemBackground,
+                          location: 0),
+                    .init(color: Color.twSystemBackground
+                              .opacity(0.92), location: 0.72),
+                    .init(color: Color.twSystemBackground
+                              .opacity(0), location: 1),
+                ],
+                startPoint: .top, endPoint: .bottom)
+                .frame(height: 104)
+                .offset(y: -21)
+                .allowsHitTesting(false)
+        }
+        .offset(y: topBarLift)
+    }
+
+    /// How far the floating row rises into the top safe area.
+    private var topBarLift: CGFloat {
+        let top = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }?.safeAreaInsets.top ?? 0
+        return top >= 54 ? -5 : 2
+    }
+
+    private var toolsMenu: some View {
+        Menu {
+            if tab == .chat {
+                Button { chatTool = ChatToolRequest(action: .search) } label: {
+                    Label("在对话中搜索", systemImage: "magnifyingglass")
+                }
+                Button { chatTool = ChatToolRequest(action: .outline) } label: {
+                    Label("用户轮次大纲", systemImage: "list.bullet.indent")
+                }
+                Button { chatTool = ChatToolRequest(action: .answer) } label: {
+                    Label("检查待作答提问", systemImage: "questionmark.bubble")
+                }
+                Divider()
+            }
+            Button { showFiles = true } label: {
+                Label("文件", systemImage: "folder")
+            }
+            Button { showModels = true } label: {
+                Label("模型", systemImage: "cpu")
+            }
+            Button { showShares = true } label: {
+                Label("分享", systemImage: "link")
+            }
+            Button { showActions = true } label: {
+                Label("窗格管理", systemImage: "slider.horizontal.3")
+            }
+            Button { showGit = true } label: {
+                Label("Git", systemImage: "arrow.triangle.branch")
+            }
+            Button { showHandoff = true } label: {
+                Label("交接会话", systemImage: "arrowshape.turn.up.right")
+            }
+            Button { showDiffReview = true } label: {
+                Label("Diff 审查", systemImage: "doc.text.magnifyingglass")
+            }
+            Button { showAgents = true } label: {
+                Label("Agent 调用", systemImage: "point.3.connected.trianglepath.dotted")
+            }
+            Button { showApprovals = true } label: {
+                Label("授权管理", systemImage: "checkmark.shield")
+            }
+        } label: {
+            CompactBarIcon(systemName: "ellipsis", width: 24,
+                           height: 30, glyph: 15)
+        }
+        .accessibilityLabel("工具")
+    }
+
+    /// Compact Chat|终端 switch beside the title in the nav bar
+    /// (immersive mode; replaces the floating pill).
+    private var modeSwitch: some View {
+        HStack(spacing: 2) {
+            pillButton("Chat", .chat, enabled: currentPane.hasChat)
+            pillButton("终端", .terminal, enabled: true)
+        }
+        .padding(2)
+        .background(.quaternary.opacity(0.6), in: Capsule())
+        .fixedSize()
+    }
+
+    private func pillButton(_ title: String, _ target: Tab,
+                            enabled: Bool) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) { tab = target }
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 5).padding(.vertical, 2)
+                .foregroundStyle(tab == target
+                                 ? Color.white : Color.primary.opacity(0.75))
+                .background(tab == target
+                            ? Color.accentColor : Color.clear,
+                            in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
+    }
+
+    /// Horizontal swipe switches Chat/终端: left → terminal,
+    /// right → chat. Simultaneous so vertical scrolling and
+    /// long-press menus are untouched; requires a clearly
+    /// horizontal, long travel, and rightward swipes must not
+    /// start in the back-gesture edge strip.
+    private var modeSwipe: some Gesture {
+        DragGesture(minimumDistance: 48, coordinateSpace: .global)
+            .onEnded { value in
+                let dx = value.translation.width
+                let dy = value.translation.height
+                // Drags starting on the chip rows above the
+                // composer only scroll that row, never switch
+                // mode (their horizontal scroll is the point).
+                guard !chipRowFrame.insetBy(dx: -4, dy: -4)
+                        .contains(value.startLocation),
+                      abs(dx) > 84, abs(dy) < 52,
+                      abs(dx) > abs(dy) * 1.8 else { return }
+                if dx < 0, tab == .chat {
+                    withAnimation(.easeInOut(duration: 0.18)) { tab = .terminal }
+                } else if dx > 0, tab == .terminal,
+                          value.startLocation.x > 28,
+                          currentPane.hasChat {
+                    withAnimation(.easeInOut(duration: 0.18)) { tab = .chat }
+                }
+            }
+    }
+
+    private func switchTo(_ pane: Pane) {
+        guard pane.id != currentPane.id else { return }
+        currentPane = pane
+        onPaneChange?(pane)
+        titleAlias = nil
+        if !pane.hasChat { tab = .terminal }
+        Task {
+            if let recents = try? await client.recentList(limit: 50),
+               currentPane.id == pane.id {
+                let entry = recents.first { $0.pane == pane.id }
+                let label = (entry?.label ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                let title = (entry?.title ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                titleAlias = label.isEmpty ? title : label
+            }
+            try? await client.reportRecent(pane: pane.id)
+            if let hosts = try? await client.hosts(refresh: false) {
+                detailPanes = hosts.flatMap { $0.panes ?? [] }
+                // Refresh the swapped-in pane's capabilities etc.
+                if let fresh = detailPanes.first(where: { $0.id == pane.id }),
+                   currentPane.id == pane.id,
+                   fresh.hasChat != pane.hasChat {
+                    currentPane = fresh
+                    if !fresh.hasChat { tab = .terminal }
+                }
+            }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private func closeButton(_ action: @escaping () -> Void) -> some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Button("关闭", action: action)
+        }
+    }
+}
+
+/// Session sidebar — the web session tab in mobile form,
+/// presented as a left drawer (see sessionDrawer). This is the
+/// same tree (PaneListView embedded mode), not a
+/// separate flat list: search, 主机/项目/Bot segments,
+/// recents/favorites and workspace tabs all come from there,
+/// the current pane highlights with a checkmark, and tapping a
+/// pane calls onSelect so the owner swaps in place and closes
+/// the drawer. The drawer only instantiates this view while
+/// presented, so PaneListView's polls (immediate load, then
+/// 20s hosts / 9s statuses, same cadence as the list page)
+/// start on open and cancel on close.
+struct SessionSwitcherView: View {
+    let client: APIClient
+    let current: Pane?
+    /// Kept for call-site compatibility; the embedded tree loads
+    /// its own hosts (OfflineCache paints first, poll refreshes),
+    /// so the caller's pane snapshot is no longer rendered.
+    let panes: [Pane]
+    var onClose: (() -> Void)?
+    let onSelect: (Pane) -> Void
+
+    var body: some View {
+        PaneListView(client: client, embeddedCurrent: current,
+                     onSelectEmbedded: onSelect,
+                     onCloseEmbedded: onClose)
+    }
+}
+
+extension View {
+    /// Left slide-in sidebar, Muse-style: an 86% solid panel
+    /// over a dimmed scrim, tapping the scrim closes.
+    ///
+    /// Presented as a fullScreenCover with a clear background,
+    /// NOT an overlay: the overlay form lived inside the
+    /// navigation stack, so it could not cover the nav/tab
+    /// bars, the underlying large title and search field showed
+    /// through the translucent panel edges, and both nav bars
+    /// rendered on top of each other (2026-12-20 screenshot).
+    /// The cover sits above everything, blocks interaction
+    /// with the page behind, and the panel geometry is plain
+    /// GeometryReader fractions — no containerRelativeFrame.
+    func sessionDrawer<Content: View>(
+        isPresented: Binding<Bool>,
+        @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        fullScreenCover(isPresented: isPresented) {
+            SessionDrawerCover(isPresented: isPresented,
+                               content: content)
+                .presentationBackground(.clear)
+                .transaction { $0.disablesAnimations = true }
+        }
+    }
+}
+
+/// Drawer panel + scrim with its own slide animation (the
+/// cover's own presentation animation is disabled above).
+/// Selecting a pane (or the header ×, routed through the
+/// owner's onCloseEmbedded) flips isPresented and the cover
+/// dismisses immediately; scrim tap animates out first.
+private struct SessionDrawerCover<Content: View>: View {
+    @Binding var isPresented: Bool
+    let content: () -> Content
+    @State private var shown = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let panelWidth = geo.size.width * 0.86
+            ZStack(alignment: .leading) {
+                Color.black.opacity(shown ? 0.4 : 0)
+                    .ignoresSafeArea()
+                    .onTapGesture { close() }
+                content()
+                    .frame(width: panelWidth)
+                    .frame(maxHeight: .infinity)
+                    .safeAreaPadding(.top, geo.safeAreaInsets.top)
+                    .safeAreaPadding(.bottom, geo.safeAreaInsets.bottom)
+                    .background(Color.twSystemBackground)
+                    .clipShape(UnevenRoundedRectangle(
+                        topLeadingRadius: 0, bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 20,
+                        topTrailingRadius: 20))
+                    .shadow(color: .black.opacity(0.3),
+                            radius: 18, x: 6)
+                    .offset(x: shown ? 0 : -(panelWidth + 24))
+                    .gesture(
+                        DragGesture(minimumDistance: 32)
+                            .onEnded { value in
+                                if value.translation.width < -64,
+                                   abs(value.translation.height) < 80 {
+                                    close()
+                                }
+                            })
+            }
+            .ignoresSafeArea()
+        }
+        .onAppear {
+            withAnimation(.easeOut(duration: 0.28)) { shown = true }
+        }
+    }
+
+    private func close() {
+        withAnimation(.easeIn(duration: 0.22)) { shown = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+            isPresented = false
+        }
+    }
+}
+
+/// Web bot activity view: chats grouped by phase
+/// (等你回答 / 运行中 / 空闲 / 状态未知), 16 per page.
+struct BotActivityView: View {
+    let client: APIClient
+    let host: Host
+    let group: PaneListView.BotGroup
+    let statuses: [String: PaneStatus]
+    let topics: [String: String]
+    let onSelect: (Pane) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var pages: [String: Int] = [:]
+
+    private enum Phase: String, CaseIterable {
+        case needs = "等你回答"
+        case busy = "运行中"
+        case idle = "空闲"
+        case unknown = "状态未知"
+    }
+
+    private func phase(of pane: Pane) -> Phase {
+        let status = statuses[pane.id]
+        if status?.needsInput == true { return .needs }
+        if status?.isBusy == true { return .busy }
+        if status?.status == "idle" { return .idle }
+        return .unknown
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(Phase.allCases, id: \.self) { phase in
+                    let panes = group.panes.filter { self.phase(of: $0) == phase }
+                    if !panes.isEmpty {
+                        Section {
+                            let page = min(pages[phase.rawValue] ?? 0,
+                                           max(0, (panes.count - 1) / 16))
+                            ForEach(Array(panes.dropFirst(page * 16).prefix(16))) { pane in
+                                Button { onSelect(pane) } label: {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(pane.customName ?? topics[pane.id]
+                                             ?? pane.windowName ?? pane.title ?? pane.id)
+                                            .font(.subheadline).lineLimit(1)
+                                        if phase == .needs,
+                                           let question = statuses[pane.id]?.prompt?.title,
+                                           !question.isEmpty {
+                                            Text(question).font(.caption)
+                                                .foregroundStyle(.orange).lineLimit(1)
+                                        }
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .listRowInsets(EdgeInsets(top: 2, leading: 12,
+                                                          bottom: 2, trailing: 12))
+                            }
+                            if panes.count > 16 {
+                                HStack {
+                                    Button("上一页") {
+                                        pages[phase.rawValue] = max(0, page - 1)
+                                    }
+                                    .disabled(page == 0)
+                                    Spacer()
+                                    Text("\(page + 1) / \((panes.count + 15) / 16)")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("下一页") {
+                                        pages[phase.rawValue] = page + 1
+                                    }
+                                    .disabled((page + 1) * 16 >= panes.count)
+                                }
+                                .font(.caption)
+                            }
+                        } header: {
+                            HStack {
+                                Text(phase.rawValue)
+                                Spacer()
+                                Text("\(panes.count)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+                }
+                if group.panes.isEmpty {
+                    Text("还没有 Chat").foregroundStyle(.secondary)
+                }
+            }
+            .listStyle(.plain)
+            .navigationTitle("\(group.label) · \(host.displayName)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+}

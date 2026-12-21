@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- development = APNs sandbox, matching the server's
+	     APNS_ENV=sandbox default. A TestFlight/App Store build
+	     must flip this to production AND set APNS_ENV=production
+	     on the server, or tokens register against the wrong
+	     environment and pushes silently never arrive. The App
+	     Group below must be registered in the developer portal
+	     and present in both targets' provisioning profiles. -->
+	<key>aps-environment</key>
+	<string>development</string>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.tmuxweb.app</string>
+	</array>
+</dict>
+</plist>

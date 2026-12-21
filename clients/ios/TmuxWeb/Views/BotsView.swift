@@ -1,0 +1,474 @@
+import SwiftUI
+import UIKit
+
+/// Bots across hosts: list per host, new bot / new chat, documents
+/// (soul/user/memory), tool inheritance, share link, delete.
+struct BotsView: View {
+    let api: APIClient
+    let hosts: [Host]
+    var onOpenPane: (String) -> Void
+
+    @State private var catalogs: [String: HostAgents] = [:]
+    @State private var loading = false
+    @State private var error: String?
+    @State private var creatingOnHost: Host?
+    @State private var selectedBot: BotSelection?
+
+    private struct BotSelection: Identifiable {
+        let host: Host
+        let bot: BotInfo
+        var id: String { "\(host.id)/\(bot.id)" }
+    }
+
+    var body: some View {
+        List {
+            if let error {
+                Section { Text(error).foregroundStyle(.red) }
+            }
+            ForEach(hosts) { host in
+                Section {
+                    let catalog = catalogs[host.id]
+                    if let catalog {
+                        ForEach(catalog.bots) { bot in
+                            Button {
+                                selectedBot = BotSelection(host: host, bot: bot)
+                            } label: {
+                                HStack {
+                                    Image(systemName: "cpu")
+                                        .foregroundStyle(.secondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(bot.displayName).foregroundStyle(.primary)
+                                        if let agent = bot.agent {
+                                            Text(agent).font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption).foregroundStyle(.tertiary)
+                                }
+                            }
+                        }
+                        if catalog.bots.isEmpty {
+                            Text("暂无 Bot").font(.caption).foregroundStyle(.secondary)
+                        }
+                        if catalog.allowBotCreate ?? true {
+                            Button {
+                                creatingOnHost = host
+                            } label: {
+                                Label("新建 Bot", systemImage: "plus")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                        }
+                    } else if loading {
+                        HStack { ProgressView(); Text("加载中…").foregroundStyle(.secondary) }
+                    } else {
+                        Text("未加载").font(.caption).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    HStack {
+                        Text(host.displayName)
+                        if !host.isOnline {
+                            Text("离线").foregroundStyle(.orange)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Bots")
+        .refreshable { await load() }
+        .task { await load() }
+        .sheet(item: $creatingOnHost) { host in
+            NavigationStack {
+                NewBotView(api: api, host: host,
+                           agents: catalogs[host.id]?.botAgents ?? [],
+                           agentInfos: catalogs[host.id]?.agents ?? []) { paneId in
+                    creatingOnHost = nil
+                    Task { await load() }
+                    if let paneId { onOpenPane(paneId) }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("取消") { creatingOnHost = nil }
+                    }
+                }
+            }
+        }
+        .sheet(item: $selectedBot) { selection in
+            NavigationStack {
+                BotDetailView(api: api, host: selection.host, bot: selection.bot,
+                              onOpenPane: { paneId in
+                                  selectedBot = nil
+                                  onOpenPane(paneId)
+                              },
+                              onDeleted: {
+                                  selectedBot = nil
+                                  Task { await load() }
+                              })
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("关闭") { selectedBot = nil }
+                    }
+                }
+            }
+        }
+    }
+
+    private func load() async {
+        loading = true
+        defer { loading = false }
+        var failures: [String] = []
+        for host in hosts {
+            do {
+                catalogs[host.id] = try await api.hostAgents(host: host.id)
+            } catch {
+                failures.append("\(host.displayName)：\(error.localizedDescription)")
+            }
+        }
+        error = failures.isEmpty ? nil : failures.joined(separator: "\n")
+    }
+}
+
+private struct NewBotView: View {
+    let api: APIClient
+    let host: Host
+    let agents: [String]
+    let agentInfos: [BotAgentInfo]
+    var onCreated: (String?) -> Void
+
+    @State private var botName = ""
+    @State private var chatName = ""
+    @State private var agent = ""
+    @State private var inheritSkills = true
+    @State private var inheritMcp = true
+    @State private var busy = false
+    @State private var error: String?
+
+    private var agentChoices: [String] {
+        if !agents.isEmpty { return agents }
+        return agentInfos.map(\.name)
+    }
+
+    var body: some View {
+        Form {
+            Section("Bot") {
+                TextField("Bot 名称", text: $botName)
+                TextField("首个 Chat 名称", text: $chatName)
+                if agentChoices.isEmpty {
+                    TextField("Agent（如 claude / codex）", text: $agent)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } else {
+                    Picker("Agent", selection: $agent) {
+                        ForEach(agentChoices, id: \.self) { name in
+                            Text(name).tag(name)
+                        }
+                    }
+                }
+            }
+            Section("工具继承") {
+                Toggle("继承 skills", isOn: $inheritSkills)
+                Toggle("继承 MCP", isOn: $inheritMcp)
+            }
+            if let error {
+                Section { Text(error).foregroundStyle(.red) }
+            }
+            Section {
+                Button(busy ? "创建中…" : "创建 Bot 并打开 Chat") {
+                    Task { await create() }
+                }
+                .disabled(busy
+                          || botName.trimmingCharacters(in: .whitespaces).isEmpty
+                          || agent.isEmpty)
+            }
+        }
+        .navigationTitle("新建 Bot · \(host.displayName)")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if agent.isEmpty { agent = agentChoices.first ?? "" }
+        }
+    }
+
+    private func create() async {
+        busy = true
+        defer { busy = false }
+        let name = chatName.trimmingCharacters(in: .whitespaces)
+        do {
+            let result = try await api.createBotChat(
+                host: host.id,
+                botName: botName.trimmingCharacters(in: .whitespaces),
+                agent: agent,
+                name: name.isEmpty ? botName.trimmingCharacters(in: .whitespaces) : name,
+                inheritSkills: inheritSkills, inheritMcp: inheritMcp)
+            onCreated(result.paneId)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+private struct BotDetailView: View {
+    let api: APIClient
+    let host: Host
+    let bot: BotInfo
+    var onOpenPane: (String) -> Void
+    var onDeleted: () -> Void
+
+    @State private var inheritSkills: Bool
+    @State private var inheritMcp: Bool
+    @State private var chatName = ""
+    @State private var busy = false
+    @State private var error: String?
+    @State private var notice: String?
+    @State private var shareURL: URL?
+    @State private var sharePassword = ""
+    @State private var shareWritable = true
+    @State private var showDeleteConfirm = false
+
+    init(api: APIClient, host: Host, bot: BotInfo,
+         onOpenPane: @escaping (String) -> Void,
+         onDeleted: @escaping () -> Void) {
+        self.api = api
+        self.host = host
+        self.bot = bot
+        self.onOpenPane = onOpenPane
+        self.onDeleted = onDeleted
+        _inheritSkills = State(initialValue: bot.inheritSkills ?? true)
+        _inheritMcp = State(initialValue: bot.inheritMcp ?? true)
+    }
+
+    var body: some View {
+        List {
+            if let error {
+                Section { Text(error).foregroundStyle(.red) }
+            }
+            if let notice {
+                Section { Text(notice).font(.callout) }
+            }
+            Section("信息") {
+                LabeledContent("名称", value: bot.displayName)
+                if let agent = bot.agent {
+                    LabeledContent("Agent", value: agent)
+                }
+                LabeledContent("主机", value: host.displayName)
+                if let home = bot.home {
+                    LabeledContent("目录") {
+                        Text(home).font(.caption).lineLimit(2)
+                    }
+                }
+            }
+            Section("新 Chat") {
+                TextField("Chat 名称", text: $chatName)
+                Button(busy ? "创建中…" : "新建 Chat 并打开") {
+                    Task { await newChat() }
+                }
+                .disabled(busy)
+            }
+            Section("文档") {
+                ForEach(["soul", "user", "memory"], id: \.self) { kind in
+                    NavigationLink {
+                        BotDocumentView(api: api, host: host, bot: bot, kind: kind)
+                    } label: {
+                        Label(kind, systemImage: "doc.text")
+                    }
+                }
+            }
+            Section("工具继承") {
+                Toggle("继承 skills", isOn: $inheritSkills)
+                Toggle("继承 MCP", isOn: $inheritMcp)
+                Button("保存工具设置") { Task { await saveTools() } }
+                    .disabled(busy)
+            }
+            Section("分享") {
+                SecureField("密码（可空）", text: $sharePassword)
+                Toggle("可写", isOn: $shareWritable)
+                Button(busy ? "生成中…" : "生成分享链接") {
+                    Task { await makeShareLink() }
+                }
+                .disabled(busy)
+                if let shareURL {
+                    Text(shareURL.absoluteString)
+                        .font(.caption).lineLimit(3)
+                    HStack {
+                        ShareLink(item: shareURL) {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                        }
+                        Button {
+                            UIPasteboard.general.url = shareURL
+                            notice = "链接已复制"
+                        } label: {
+                            Label("复制", systemImage: "doc.on.doc")
+                        }
+                    }
+                }
+            }
+            Section {
+                Button("删除 Bot", role: .destructive) {
+                    showDeleteConfirm = true
+                }
+                .disabled(busy)
+            }
+        }
+        .navigationTitle(bot.displayName)
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("删除 Bot「\(bot.displayName)」？",
+                            isPresented: $showDeleteConfirm,
+                            titleVisibility: .visible) {
+            Button("删除", role: .destructive) { Task { await deleteBot() } }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("仍有 Chat 的 Bot 服务端会拒绝删除。")
+        }
+    }
+
+    private func newChat() async {
+        busy = true
+        defer { busy = false }
+        let name = chatName.trimmingCharacters(in: .whitespaces)
+        do {
+            let result = try await api.createBotChat(
+                host: host.id, botId: bot.id,
+                agent: bot.agent ?? "",
+                name: name.isEmpty ? bot.displayName : name,
+                inheritSkills: inheritSkills, inheritMcp: inheritMcp)
+            if let paneId = result.paneId {
+                onOpenPane(paneId)
+            } else {
+                notice = "Chat 已创建"
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func saveTools() async {
+        busy = true
+        defer { busy = false }
+        do {
+            try await api.setBotTools(host: host.id, ident: bot.id,
+                                      inheritSkills: inheritSkills,
+                                      inheritMcp: inheritMcp)
+            notice = "工具设置已保存"
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func makeShareLink() async {
+        busy = true
+        defer { busy = false }
+        do {
+            shareURL = try await api.botShareLink(
+                host: host.id, ident: bot.id,
+                password: sharePassword, writable: shareWritable)
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func deleteBot() async {
+        busy = true
+        defer { busy = false }
+        do {
+            try await api.deleteBot(host: host.id, ident: bot.id)
+            onDeleted()
+        } catch {
+            // 409 (still has chats) surfaces the server detail here.
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+private struct BotDocumentView: View {
+    let api: APIClient
+    let host: Host
+    let bot: BotInfo
+    let kind: String
+
+    @State private var content = ""
+    @State private var revision = ""
+    @State private var loaded = false
+    @State private var busy = false
+    @State private var error: String?
+    @State private var notice: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let error {
+                Text(error).foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal).padding(.top, 8)
+            }
+            if let notice {
+                Text(notice).font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal).padding(.top, 8)
+            }
+            if loaded {
+                TextEditor(text: $content)
+                    .font(.body.monospaced())
+                    .padding(8)
+            } else {
+                Spacer()
+                ProgressView()
+                Spacer()
+            }
+        }
+        .navigationTitle("\(bot.displayName) · \(kind)")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    Task { await load() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .disabled(busy)
+                Button(busy ? "保存中…" : "保存") {
+                    Task { await save() }
+                }
+                .disabled(busy || !loaded)
+            }
+        }
+        .task { await load() }
+    }
+
+    private func load() async {
+        busy = true
+        defer { busy = false }
+        do {
+            let doc = try await api.botDocument(host: host.id, ident: bot.id, kind: kind)
+            content = doc.content
+            revision = doc.revision
+            loaded = true
+            error = nil
+            notice = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func save() async {
+        busy = true
+        defer { busy = false }
+        do {
+            let doc = try await api.saveBotDocument(
+                host: host.id, ident: bot.id, kind: kind,
+                content: content, revision: revision)
+            revision = doc.revision
+            content = doc.content
+            notice = "已保存"
+            error = nil
+        } catch APIError.http(409, let detail) {
+            self.error = "文档已被他人修改（409）\(detail.isEmpty ? "" : "：\(detail)")。请刷新后重新编辑。"
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}

@@ -1,0 +1,426 @@
+import SwiftUI
+import UIKit
+
+/// Server info, theme/layout prefs (synced via /api/prefs),
+/// password change, settings export, version-update banner,
+/// sign out. Sign-out POSTs /logout (best effort) then calls
+/// `onSignOut` so the integrator clears local credentials
+/// (AppModel.signOut) even if the POST fails.
+struct SettingsView: View {
+    let api: APIClient
+    var onSignOut: () -> Void
+
+    @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
+    @State private var settings: ServerSettings?
+    @State private var version: String?
+    @State private var baselineVersion: String?
+    @State private var updateAvailable = false
+    @State private var prefs: [String: String] = [:]
+    @State private var prefsLoaded = false
+    @State private var error: String?
+    @State private var notice: String?
+    @State private var confirmingSignOut = false
+    @State private var showingChangePassword = false
+    @State private var exportText: String?
+    @State private var exporting = false
+    @State private var busy = false
+
+    private var theme: AppTheme {
+        AppTheme(rawValue: themeRaw) ?? .warm
+    }
+
+    /// Marketing version = release version (VERSION /
+    /// CHANGELOG), kept in sync in project.yml each release.
+    static var appVersion: String {
+        let v = Bundle.main.infoDictionary?[
+            "CFBundleShortVersionString"] as? String ?? "?"
+        let b = Bundle.main.infoDictionary?[
+            "CFBundleVersion"] as? String ?? "?"
+        return "\(v) (\(b))"
+    }
+
+    var body: some View {
+        Form {
+            if updateAvailable {
+                Section {
+                    Label("服务器已更新到 \(version ?? "新版本")，请刷新或重连",
+                          systemImage: "arrow.down.circle.fill")
+                        .foregroundStyle(.orange)
+                    Button("知道了") {
+                        baselineVersion = version
+                        updateAvailable = false
+                    }
+                }
+            }
+            Section("服务器") {
+                LabeledContent("地址", value: api.config.baseURL.absoluteString)
+                LabeledContent("凭据类型",
+                               value: api.config.usesToken ? "API token" : "登录密码")
+                LabeledContent("服务器版本", value: version ?? "…")
+                LabeledContent("App 版本", value: Self.appVersion)
+                if let release = settings?.release {
+                    LabeledContent("Release", value: release)
+                }
+            }
+            Section {
+                Toggle("needs-you 推送", isOn: Binding(
+                    get: { PushManager.shared.isEnabled },
+                    set: { PushManager.shared.isEnabled = $0 }))
+                LabeledContent("状态", value: PushManager.shared.statusText)
+            } header: {
+                Text("推送通知")
+            } footer: {
+                Text("窗格等你回答时推送，点击通知直达该窗格。需要带推送权限的签名构建（TestFlight/开发者证书），侧载重签通常收不到。")
+            }
+            .task { await PushManager.shared.refreshStatus() }
+            Section {
+                themePicker
+            } header: {
+                Text("主题")
+            } footer: {
+                Text("与 Web 控制台共用同一偏好，切换会同步到服务器（/api/prefs）。")
+            }
+            Section("布局与偏好") {
+                Picker("布局", selection: Binding(
+                    get: { prefs["layout"] ?? AppLayout.stored.rawValue },
+                    set: { value in
+                        prefs["layout"] = value
+                        AppLayout.stored = AppLayout(rawValue: value) ?? .auto
+                        syncPrefs(["layout": value])
+                    })) {
+                    ForEach(AppLayout.allCases) { layout in
+                        Text(layout.label).tag(layout.rawValue)
+                    }
+                }
+                .disabled(!prefsLoaded)
+                Text("自动跟随主题（绒紫→紧凑、松墨→工作台）。紧凑在窄屏收起主页/搜索入口；工作台在宽屏改侧栏分栏。窄屏专用布局在宽屏自动退回经典，反之亦然。")
+                    .font(.caption2).foregroundStyle(.secondary)
+                prefPicker("侧栏", key: "sidebar", choices: [
+                    ("pane", "显示"), ("none", "隐藏"),
+                ])
+                prefPicker("悬停预览延迟", key: "preview", choices: [
+                    ("off", "关闭"), ("1", "1 秒"),
+                    ("2", "2 秒"), ("3", "3 秒"),
+                ])
+                prefPicker("文件直连传输", key: "transfer", choices: [
+                    ("off", "关闭"), ("on", "开启"),
+                ])
+                prefPicker("手动检查提问", key: "manual_inspect", choices: [
+                    ("off", "关闭"), ("on", "开启"),
+                ])
+                if !prefsLoaded {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("偏好加载中…").foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section("服务端配置") {
+                if let hosts = settings?.hosts {
+                    LabeledContent("主机数", value: String(hosts))
+                }
+                if let source = settings?.passwordSource {
+                    LabeledContent("密码来源", value: source)
+                }
+                if let token = settings?.apiToken {
+                    LabeledContent("API token",
+                                   value: token ? "已配置" : "未配置")
+                }
+                if settings == nil && error == nil {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("加载中…").foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section {
+                Text("账号与数据").font(.headline)
+                Button("修改登录密码") { showingChangePassword = true }
+                Button(exporting ? "导出中…" : "导出设置 JSON") {
+                    exportSettings()
+                }
+                .disabled(exporting)
+                if let exportText {
+                    Text(exportText)
+                        .font(.caption2.monospaced())
+                        .lineLimit(8)
+                        .textSelection(.enabled)
+                    ShareLink(item: exportText) {
+                        Label("分享导出 JSON…",
+                              systemImage: "square.and.arrow.up")
+                    }
+                    Button {
+                        UIPasteboard.general.string = exportText
+                        notice = "导出 JSON 已复制"
+                    } label: {
+                        Label("复制导出 JSON", systemImage: "doc.on.doc")
+                    }
+                }
+            } footer: {
+                Text("导出包含主机凭据明文，请妥善保管。Web 端导出时会先加密；加密导入在 iOS 上暂未实现，请在 Web 控制台导入。")
+            }
+            if let notice {
+                Section { Text(notice).foregroundStyle(.green) }
+            }
+            if let error {
+                Section { Text(error).foregroundStyle(.red) }
+            }
+            Section {
+                Button(role: .destructive) {
+                    confirmingSignOut = true
+                } label: {
+                    Text(busy ? "退出中…" : "退出登录")
+                }
+                .disabled(busy)
+            } footer: {
+                Text("退出会清除本机保存的服务器凭据（Keychain）。")
+            }
+        }
+        .navigationTitle("设置")
+        .appThemed()
+        .confirmationDialog("退出登录？",
+                            isPresented: $confirmingSignOut,
+                            titleVisibility: .visible) {
+            Button("退出登录", role: .destructive) { signOut() }
+            Button("取消", role: .cancel) {}
+        }
+        .sheet(isPresented: $showingChangePassword) {
+            ChangePasswordView(api: api) {
+                notice = "密码已修改，其他设备需重新登录"
+            }
+        }
+        .refreshable { await load() }
+        .task { await load() }
+        .task { await pollVersion() }
+    }
+
+    // MARK: - theme
+
+    private var themePicker: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)],
+                  spacing: 10) {
+            ForEach(AppTheme.allCases) { candidate in
+                Button {
+                    selectTheme(candidate)
+                } label: {
+                    VStack(spacing: 6) {
+                        // iOS preview: semantic surface, assistant
+                        // bubble gray, user bubble in theme accent.
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(Color.twSecondaryBackground)
+                            VStack(spacing: 4) {
+                                Capsule()
+                                    .fill(Color.twTertiaryFill)
+                                    .frame(width: 34, height: 12)
+                                    .frame(maxWidth: .infinity,
+                                           alignment: .leading)
+                                Capsule()
+                                    .fill(candidate.accentColor)
+                                    .frame(width: 34, height: 12)
+                                    .frame(maxWidth: .infinity,
+                                           alignment: .trailing)
+                            }
+                            .padding(.horizontal, 10)
+                        }
+                        .frame(height: 44)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(candidate == theme
+                                            ? candidate.accentColor
+                                            : Color.secondary.opacity(0.3),
+                                        lineWidth: candidate == theme ? 2.5 : 1)
+                        }
+                        Text(candidate.label)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(candidate.hint)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func selectTheme(_ candidate: AppTheme) {
+        themeRaw = candidate.rawValue
+        prefs["theme"] = candidate.rawValue
+        syncPrefs(["theme": candidate.rawValue])
+    }
+
+    // MARK: - prefs
+
+    private func prefPicker(_ title: String, key: String,
+                            choices: [(String, String)]) -> some View {
+        Picker(title, selection: Binding(
+            get: { prefs[key] ?? choices.first?.0 ?? "" },
+            set: { value in
+                prefs[key] = value
+                syncPrefs([key: value])
+            })) {
+            ForEach(choices, id: \.0) { choice in
+                Text(choice.1).tag(choice.0)
+            }
+        }
+        .disabled(!prefsLoaded)
+    }
+
+    private func syncPrefs(_ changes: [String: String]) {
+        Task {
+            do {
+                prefs = try await api.updatePrefs(changes)
+                error = nil
+            } catch {
+                self.error = "偏好同步失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - load / version poll / export / sign out
+
+    private func load() async {
+        do {
+            settings = try await api.settings()
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+        if let fetched = try? await api.prefs() {
+            prefs = fetched
+            prefsLoaded = true
+            // Server theme wins on load (another device may have set it).
+            if let serverTheme = fetched["theme"],
+               AppTheme(rawValue: serverTheme) != nil {
+                themeRaw = serverTheme
+            }
+            if let serverLayout = fetched["layout"],
+               let layout = AppLayout(rawValue: serverLayout) {
+                AppLayout.stored = layout
+            }
+        }
+        if let current = try? await api.version() {
+            version = current
+            if baselineVersion == nil {
+                baselineVersion = current
+            }
+        }
+    }
+
+    /// Poll /api/version like the web console; a change against the
+    /// baseline seen at load means the server was redeployed.
+    private func pollVersion() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(60))
+            if Task.isCancelled { return }
+            guard let current = try? await api.version() else { continue }
+            version = current
+            if let baseline = baselineVersion, current != baseline {
+                updateAvailable = true
+            } else if baselineVersion == nil {
+                baselineVersion = current
+            }
+        }
+    }
+
+    private func exportSettings() {
+        exporting = true
+        error = nil
+        Task {
+            do {
+                exportText = try await api.exportSettingsJSON()
+                notice = "导出完成（包含凭据明文，注意保管）"
+            } catch {
+                self.error = error.localizedDescription
+            }
+            exporting = false
+        }
+    }
+
+    private func signOut() {
+        busy = true
+        Task {
+            // Best effort: local sign-out must not depend on the
+            // server being reachable.
+            try? await api.logout()
+            busy = false
+            onSignOut()
+        }
+    }
+}
+
+private struct ChangePasswordView: View {
+    let api: APIClient
+    var onChanged: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var current = ""
+    @State private var next = ""
+    @State private var confirm = ""
+    @State private var error: String?
+    @State private var busy = false
+
+    private var valid: Bool {
+        !current.isEmpty && next.count >= 6 && next == confirm
+            && next != current
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    SecureField("当前密码", text: $current)
+                    SecureField("新密码（至少 6 位）", text: $next)
+                    SecureField("再次输入新密码", text: $confirm)
+                } footer: {
+                    Text("修改后其他设备的登录会话失效，本机保持登录。")
+                }
+                if !next.isEmpty && next.count < 6 {
+                    Section {
+                        Text("新密码至少 6 位")
+                            .font(.caption).foregroundStyle(.red)
+                    }
+                }
+                if !confirm.isEmpty && next != confirm {
+                    Section {
+                        Text("两次输入的新密码不一致")
+                            .font(.caption).foregroundStyle(.red)
+                    }
+                }
+                if let error {
+                    Section { Text(error).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("修改登录密码")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(busy ? "修改中…" : "修改") { change() }
+                        .disabled(busy || !valid)
+                }
+            }
+        }
+    }
+
+    private func change() {
+        busy = true
+        error = nil
+        Task {
+            do {
+                try await api.changePassword(current: current, next: next)
+                onChanged()
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
+            busy = false
+        }
+    }
+}

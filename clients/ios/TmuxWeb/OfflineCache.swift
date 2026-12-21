@@ -1,0 +1,323 @@
+import Foundation
+
+// Disk cache for cold start / offline: raw server response bodies
+// under Application Support/TmuxWebCache/, one JSON envelope per
+// key: {savedAt: <epoch seconds>, payload: <base64 Data>}.
+//
+// Why raw Data: Host / Pane / TranscriptResponse / PaneSkills /
+// ModelCatalog are Decodable-only, so the cache stores the exact
+// response bytes and decodes on read. Callers that already hold a
+// decoded value cannot re-encode it — save at the fetch site where
+// the Data is still in hand (or add a Data-returning fetch beside
+// the typed one).
+//
+// All IO is synchronous small-file work and every failure is
+// silent: a cache miss is always a valid outcome.
+
+enum OfflineCache {
+    /// TTLs applied by the typed readers below.
+    static let hostsTTL: TimeInterval = 6 * 60 * 60
+    static let transcriptTTL: TimeInterval = 7 * 24 * 60 * 60
+    static let skillsTTL: TimeInterval = 7 * 24 * 60 * 60
+    static let modelsTTL: TimeInterval = 7 * 24 * 60 * 60
+    /// Sidebar aux data (projects / recents / favorites / tabs /
+    /// bot catalog): stale paint only, refreshed in background.
+    static let sidebarTTL: TimeInterval = 7 * 24 * 60 * 60
+
+    /// Per-server namespace, set by APIClient init from the
+    /// configured baseURL. Every key is prefixed with it, so
+    /// switching servers never paints another server's sidebar
+    /// (clearAll on logout/switch stays as a second guard).
+    private static var serverScope = ""
+
+    static func setScope(baseURL: URL) {
+        // FNV-1a over the absolute string: stable across launches,
+        // no CryptoKit dependency for a filename namespace.
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in baseURL.absoluteString.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        serverScope = String(hash, radix: 16)
+    }
+
+    private static func scoped(_ key: String) -> String {
+        serverScope.isEmpty ? key : serverScope + ":" + key
+    }
+
+    /// Transcript messages kept per pane (tail only).
+    static let transcriptMessageLimit = 40
+
+    private struct Envelope: Codable {
+        var savedAt: Double
+        var payload: Data
+    }
+
+    // MARK: - generic store
+
+    /// Store `data` under `key`, replacing any previous entry.
+    static func save(_ data: Data, key: String) {
+        // Write throttle: identical payload (the common poll
+        // outcome) skips the disk write entirely.
+        if readEnvelope(key: key)?.payload == data { return }
+        guard let url = fileURL(forKey: scoped(key)) else { return }
+        let envelope = Envelope(savedAt: Date().timeIntervalSince1970,
+                                payload: data)
+        guard let encoded = try? JSONEncoder().encode(envelope) else { return }
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        try? encoded.write(to: url, options: [.atomic])
+    }
+
+    /// Payload for `key`, or nil when absent / unreadable / older
+    /// than `maxAge` seconds (expired entries are deleted).
+    static func load(key: String, maxAge: TimeInterval) -> Data? {
+        guard let envelope = readEnvelope(key: key) else { return nil }
+        let age = Date().timeIntervalSince1970 - envelope.savedAt
+        guard age <= maxAge else {
+            remove(key: key)
+            return nil
+        }
+        return envelope.payload
+    }
+
+    /// When `key` was saved, regardless of TTL (for "cached N min
+    /// ago" labels). Nil when absent / unreadable.
+    static func savedAt(key: String) -> Date? {
+        readEnvelope(key: key).map {
+            Date(timeIntervalSince1970: $0.savedAt)
+        }
+    }
+
+    static func remove(key: String) {
+        guard let url = fileURL(forKey: scoped(key)) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// Drop every cached entry (logout / server switch).
+    static func clearAll() {
+        guard let dir = cacheDirectory() else { return }
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    // MARK: - hosts
+
+    static let hostsKey = "hosts"
+
+    /// Cache the raw GET /api/hosts body.
+    static func saveHostsData(_ data: Data) {
+        save(data, key: hostsKey)
+    }
+
+    /// Last hosts list within `hostsTTL`, for first paint before
+    /// the network refresh lands.
+    static func cachedHosts() -> [Host]? {
+        guard let data = load(key: hostsKey, maxAge: hostsTTL) else {
+            return nil
+        }
+        return (try? JSONDecoder().decode(HostsResponse.self, from: data))?.hosts
+    }
+
+    // MARK: - transcript (per pane, tail only)
+
+    static func transcriptKey(paneId: String) -> String {
+        "transcript:\(paneId)"
+    }
+
+    /// Cache a raw transcript body, keeping only the last
+    /// `transcriptMessageLimit` messages. Truncation happens on
+    /// the parsed JSON (the model is Decodable-only); `signature`
+    /// / `unchanged` are stripped so a later poll cannot be told
+    /// "unchanged" against this shortened copy.
+    static func saveTranscriptData(paneId: String, data: Data) {
+        save(truncatedTranscript(data),
+             key: transcriptKey(paneId: paneId))
+    }
+
+    static func cachedTranscript(paneId: String) -> TranscriptResponse? {
+        guard let data = load(key: transcriptKey(paneId: paneId),
+                              maxAge: transcriptTTL) else { return nil }
+        return try? JSONDecoder().decode(TranscriptResponse.self, from: data)
+    }
+
+    private static func truncatedTranscript(_ data: Data) -> Data {
+        guard var object = (try? JSONSerialization.jsonObject(with: data))
+                as? [String: Any] else { return data }
+        if let messages = object["messages"] as? [Any],
+           messages.count > transcriptMessageLimit {
+            object["messages"] = Array(messages.suffix(transcriptMessageLimit))
+        }
+        object.removeValue(forKey: "signature")
+        object.removeValue(forKey: "unchanged")
+        object.removeValue(forKey: "incremental")
+        return (try? JSONSerialization.data(withJSONObject: object)) ?? data
+    }
+
+    // MARK: - skills / models (per pane)
+
+    static func skillsKey(paneId: String) -> String { "skills:\(paneId)" }
+    static func modelsKey(paneId: String) -> String { "models:\(paneId)" }
+
+    /// Cache the raw GET /api/panes/{id}/skills body.
+    static func saveSkillsData(paneId: String, data: Data) {
+        save(data, key: skillsKey(paneId: paneId))
+    }
+
+    static func cachedSkills(paneId: String) -> PaneSkills? {
+        guard let data = load(key: skillsKey(paneId: paneId),
+                              maxAge: skillsTTL) else { return nil }
+        return try? JSONDecoder().decode(PaneSkills.self, from: data)
+    }
+
+    /// Cache the raw GET /api/panes/{id}/models body.
+    static func saveModelsData(paneId: String, data: Data) {
+        save(data, key: modelsKey(paneId: paneId))
+    }
+
+    static func cachedModels(paneId: String) -> ModelCatalog? {
+        guard let data = load(key: modelsKey(paneId: paneId),
+                              maxAge: modelsTTL) else { return nil }
+        return try? JSONDecoder().decode(ModelCatalog.self, from: data)
+    }
+
+
+    // MARK: - sidebar aux (projects / recents / favorites / tabs)
+
+    static let projectsKey = "paneProjects"
+    static let recentsKey = "recents"
+    static let favoritesKey = "favorites"
+    static let tabsKey = "workspaceTabs"
+    static let botCatalogKey = "botCatalog"
+
+    static func saveProjectsData(_ data: Data) {
+        save(data, key: projectsKey)
+    }
+
+    static func cachedProjects() -> PaneProjects? {
+        guard let data = load(key: projectsKey, maxAge: sidebarTTL) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(PaneProjects.self, from: data)
+    }
+
+    static func saveRecentsData(_ data: Data) {
+        save(data, key: recentsKey)
+    }
+
+    static func cachedRecents() -> [HomeRecent]? {
+        struct Resp: Decodable { var recent: [HomeRecent]? }
+        guard let data = load(key: recentsKey, maxAge: sidebarTTL) else {
+            return nil
+        }
+        return (try? JSONDecoder().decode(Resp.self, from: data))?.recent
+    }
+
+    static func saveFavoritesData(_ data: Data) {
+        save(data, key: favoritesKey)
+    }
+
+    /// Local favorite toggle: persist without a server round-trip.
+    static func saveFavorites(_ ids: Set<String>) {
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: ["favorites": Array(ids).sorted()]) else { return }
+        save(data, key: favoritesKey)
+    }
+
+    static func cachedFavorites() -> Set<String>? {
+        struct Resp: Decodable { var favorites: [String]? }
+        guard let data = load(key: favoritesKey, maxAge: sidebarTTL) else {
+            return nil
+        }
+        return (try? JSONDecoder().decode(Resp.self, from: data))?
+            .favorites.map { Set($0) }
+    }
+
+    static func saveTabsData(_ data: Data) {
+        save(data, key: tabsKey)
+    }
+
+    /// Local tab open/close: persist without a server round-trip.
+    static func saveTabs(_ tabs: [String]) {
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: ["tabs": tabs]) else { return }
+        save(data, key: tabsKey)
+    }
+
+    static func cachedTabs() -> [String]? {
+        struct Resp: Decodable { var tabs: [String]? }
+        guard let data = load(key: tabsKey, maxAge: sidebarTTL) else {
+            return nil
+        }
+        return (try? JSONDecoder().decode(Resp.self, from: data))?.tabs
+    }
+
+    /// Bot catalog is fetched per host; entries merge into one
+    /// combined {hostId: <agents response>} object so first paint
+    /// needs a single read. Hosts absent from the latest sweep
+    /// keep their last entry (stale paint, refreshed on poll).
+    static func saveBotCatalogData(host: String, data: Data) {
+        guard let fresh = (try? JSONSerialization.jsonObject(with: data))
+                as? [String: Any] else { return }
+        var combined: [String: Any] = [:]
+        if let existing = load(key: botCatalogKey, maxAge: sidebarTTL),
+           let parsed = (try? JSONSerialization.jsonObject(with: existing))
+               as? [String: Any] {
+            combined = parsed
+        }
+        combined[host] = fresh
+        guard let merged = try? JSONSerialization.data(
+            withJSONObject: combined) else { return }
+        save(merged, key: botCatalogKey)
+    }
+
+    /// "hostId/botId" -> BotInfo, the shape PaneListView keeps.
+    static func cachedBotCatalog() -> [String: BotInfo] {
+        guard let data = load(key: botCatalogKey, maxAge: sidebarTTL),
+              let combined = (try? JSONSerialization.jsonObject(with: data))
+                  as? [String: Any] else { return [:] }
+        var catalog: [String: BotInfo] = [:]
+        for (host, value) in combined {
+            guard let hostData = try? JSONSerialization.data(
+                    withJSONObject: value),
+                  let agents = try? JSONDecoder().decode(
+                    HostAgents.self, from: hostData) else { continue }
+            for bot in agents.bots {
+                catalog[host + "/" + bot.id] = bot
+            }
+        }
+        return catalog
+    }
+
+    /// Newest sidebar cache stamp, for the 离线缓存 label.
+    static func sidebarSavedAt() -> Date? {
+        [hostsKey, projectsKey, recentsKey, favoritesKey, tabsKey,
+         botCatalogKey].compactMap { savedAt(key: $0) }.max()
+    }
+
+    // MARK: - files
+
+    private static func readEnvelope(key: String) -> Envelope? {
+        guard let url = fileURL(forKey: scoped(key)),
+              let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Envelope.self, from: data)
+    }
+
+    private static func cacheDirectory() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory,
+                                 in: .userDomainMask).first?
+            .appendingPathComponent("TmuxWebCache", isDirectory: true)
+    }
+
+    /// Key as a safe filename: pane ids carry `%` and `~`
+    /// (`host~%12`), so everything outside [A-Za-z0-9-_] is
+    /// percent-encoded.
+    private static func fileURL(forKey key: String) -> URL? {
+        guard !key.isEmpty, let dir = cacheDirectory() else { return nil }
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-_")
+        let name = key.addingPercentEncoding(withAllowedCharacters: allowed)
+            ?? key
+        return dir.appendingPathComponent(name + ".json")
+    }
+}

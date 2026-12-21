@@ -242,6 +242,72 @@ class HomeStore:
     def assign_project(self, pane, project):
         self.update_memberships(pane, legacy=project)
 
+    def rename_project(self, old, new):
+        """Rename in place: the projects row, every primary
+        membership and every extra link move together, so no
+        empty shell of the old name survives (the migration the
+        iOS client used to do pane by pane). KeyError when the
+        old name is unknown, ValueError when the new name is
+        already taken; renaming to itself is a no-op."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if not self._conn.execute(
+                    "SELECT 1 FROM projects WHERE name=?", (old,)).fetchone():
+                raise KeyError(old)
+            if new == old:
+                return {"project": new, "renamed": False}
+            if self._conn.execute(
+                    "SELECT 1 FROM projects WHERE name=?", (new,)).fetchone():
+                raise ValueError(f"项目已存在：{new}")
+            self._conn.execute(
+                "UPDATE projects SET name=? WHERE name=?", (new, old))
+            self._conn.execute(
+                "UPDATE pane_projects SET project=? WHERE project=?",
+                (new, old))
+            self._conn.execute(
+                "UPDATE pane_project_links SET project=? WHERE project=?",
+                (new, old))
+            return {"project": new, "renamed": True}
+
+    def delete_project(self, name):
+        """Delete the project itself plus its memberships; the
+        member panes are untouched. A pane whose primary this
+        was promotes its smallest remaining membership (the
+        update_memberships rule) instead of losing its primary
+        while links survive. KeyError when unknown."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if not self._conn.execute(
+                    "SELECT 1 FROM projects WHERE name=?", (name,)).fetchone():
+                raise KeyError(name)
+            members = {row[0] for row in self._conn.execute(
+                "SELECT pane FROM pane_projects WHERE project=? "
+                "UNION SELECT pane FROM pane_project_links WHERE project=?",
+                (name, name))}
+            primaries = [row[0] for row in self._conn.execute(
+                "SELECT pane FROM pane_projects WHERE project=?", (name,))]
+            self._conn.execute(
+                "DELETE FROM pane_project_links WHERE project=?", (name,))
+            self._conn.execute(
+                "DELETE FROM projects WHERE name=?", (name,))
+            for pane in primaries:
+                remaining = [row[0] for row in self._conn.execute(
+                    "SELECT project FROM pane_project_links WHERE pane=?",
+                    (pane,))]
+                if remaining:
+                    primary = min(remaining)
+                    self._conn.execute(
+                        "UPDATE pane_projects SET project=? WHERE pane=?",
+                        (primary, pane))
+                    self._conn.execute(
+                        "DELETE FROM pane_project_links "
+                        "WHERE pane=? AND project=?", (pane, primary))
+                else:
+                    self._conn.execute(
+                        "DELETE FROM pane_projects WHERE pane=?", (pane,))
+            return {"project": name, "deleted": True,
+                    "members_removed": len(members)}
+
     def workspace_tabs(self, seed=(), changes=()):
         """Persist account tabs in visual order, with independent least-recently-used eviction."""
         with self._lock, self._conn:

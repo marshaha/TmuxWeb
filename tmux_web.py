@@ -79,6 +79,7 @@ from tmuxweb import bot_mailbox
 import agent_prompts
 import terminal_selection
 from tmuxweb import host_history, needs_you_inbox
+import push_devices
 import relay
 import transcript_reader
 import hermes_forms
@@ -1034,7 +1035,7 @@ class TmuxBackend:
             depth = 0 if current == root else _os.path.relpath(current, root).count(_os.sep) + 1
             if depth >= max_depth:
                 dirs[:] = []
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in skip)
+            dirs[:] = sorted(d for d in dirs if d not in skip)
             visited += 1
             if visited > 4000:
                 break
@@ -1617,6 +1618,12 @@ class HarnessBatch(BaseModel):
 class HarnessUpgrade(BaseModel):
     name: str = Field(max_length=32)
     version: str = Field(max_length=80)
+
+
+class PushTokenRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+    platform: str = Field(default="ios", pattern=r"^ios$")
+    bundle_id: str = Field(default="", max_length=200)
 
 
 class HandoffRequest(BaseModel):
@@ -2477,6 +2484,8 @@ def create_app(
     events_db: str | None = None,
     home_db: str | None = None,
     needs_you_inbox_db: str | None = None,
+    push_db: str | None = None,
+    push_sender=None,
     remote_store=None,
     remote_runner_factory=None,
     fed_store=None,
@@ -2627,6 +2636,14 @@ def create_app(
         or str(BASE_DIR / "needs_you_inbox.db"))
     # "正在等"是活着的扫描得出的结论：进程一死就再没人能清它。不收拾的话这些行会
     # 一直挂着 —— 实测见过 135 条 open 对 0 个真正在等的 pane，铃铛就成了狼来了。
+    # APNs push registry (native iOS client): own sqlite file next to
+    # the inbox; sender is a logged no-op until APNS_* env is set
+    # (see push_devices.py). Tests may inject a sender with a fake
+    # transport.
+    push_store = push_devices.PushDeviceStore(
+        push_db or os.environ.get("TMUX_WEB_PUSH_DB")
+        or str(BASE_DIR / "push_devices.db"))
+    push_notifier = push_sender or push_devices.APNsSender(push_store)
     try:
         orphaned = inbox_store.resolve_open("restarted")
         if orphaned:
@@ -3108,11 +3125,24 @@ def create_app(
                     continue
                 if tail and key in inbox_lit and key not in inbox_screen:
                     continue  # Only the native watcher can clear its own request.
+                before_record = (inbox_lit.get(key) or {}).get("record_id")
                 try:
                     needs_you_inbox.sync_lighting(inbox_store, inbox_lit, [state])
                 except (sqlite3.Error, ValueError):
                     LOGGER.warning("needs-you inbox sync failed", exc_info=True)
                     continue
+                after_record = (inbox_lit.get(key) or {}).get("record_id")
+                if prompt and after_record and after_record != before_record:
+                    # New needs-you lighting: wake registered phones.
+                    # Fire-and-forget thread — APNs latency must not
+                    # stall the sweep; the inbox row is the record.
+                    title = str(state.get("title") or prompt.get("title") or "")
+                    summary = needs_you_inbox.menu_summary(prompt)
+                    threading.Thread(
+                        target=push_notifier.notify_needs_you,
+                        kwargs={"title": title, "summary": summary,
+                                "pane_id": key},
+                        daemon=True).start()
                 inbox_observed[key] = max(started, inbox_observed.get(key, 0))
                 if screen:
                     inbox_screen.add(key)
@@ -3680,6 +3710,34 @@ def create_app(
     async def create_project(request: Request, payload: dict):
         require_auth(request)
         return await asyncio.to_thread(home.create_project, project_name(payload.get("project")))
+
+    # Rename/delete carry the name in the body, not the path:
+    # project names may contain "/" (project_name only bars
+    # control chars), which a path segment cannot carry even
+    # percent-encoded. The iOS client falls back to member
+    # migration when an older server 404s these routes; the
+    # 404 detail below ("项目不存在") is how it tells a missing
+    # route from a missing project, so keep that wording.
+    @app.patch("/api/pane-projects")
+    async def rename_project(request: Request, payload: dict):
+        require_auth(request)
+        old = project_name(payload.get("from"))
+        new = project_name(payload.get("to"))
+        try:
+            return await asyncio.to_thread(home.rename_project, old, new)
+        except KeyError as exc:
+            raise HTTPException(404, f"项目不存在：{exc.args[0]}") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.delete("/api/pane-projects")
+    async def delete_project(request: Request, payload: dict):
+        require_auth(request)
+        name = project_name(payload.get("project"))
+        try:
+            return await asyncio.to_thread(home.delete_project, name)
+        except KeyError as exc:
+            raise HTTPException(404, f"项目不存在：{exc.args[0]}") from exc
 
     async def edit_memberships(target, add, remove):
         if not isinstance(add, list) or not isinstance(remove, list):
@@ -10025,12 +10083,20 @@ def create_app(
             hit_cache = STAT_CACHE.get(cache_key)
             if hit_cache and time.monotonic() - hit_cache[0] < STAT_CACHE_TTL:
                 return copy.deepcopy(hit_cache[1])
-            raw = os.path.expanduser(path.strip())
+            # 远端 pane 的 home 从 pane 路径推（/home/<user>/…、/Users/<user>/…），
+            # 不能用服务端自己的 expanduser——那是另一台机器的家目录。
+            home_match = re.search(r"/(?:home|Users)/[^/]+", base)
+            remote_home = base[:home_match.end()] if home_match else os.path.expanduser("~")
+            typed = path.strip()
+            if typed == "~" or typed.startswith("~/"):
+                raw = remote_home + typed[1:]
+            else:
+                raw = os.path.expanduser(typed)
             if os.path.isabs(raw):
                 candidates = [os.path.normpath(raw)]
             else:
                 bases = [base or ".", os.path.dirname(base.rstrip("/")) if base else "",
-                         os.path.expanduser("~")]
+                         remote_home]
                 candidates = []
                 for directory in bases:
                     if not directory:
@@ -10063,16 +10129,20 @@ def create_app(
                 if base_dir and raw.startswith(prefix):
                     searches.append((base_dir, os.path.relpath(raw, base_dir)))
                 else:
-                    tail = "/".join([part for part in raw.split("/") if part][-2:])
+                    tail = "/".join([part for part in raw.split("/") if part][-3:])
                     if tail.count("/") >= 1:
                         searches.append((base_dir or "/", tail))
+                        if remote_home and remote_home != base_dir:
+                            searches.append((remote_home, tail))
             else:
                 searches = [(item, raw) for item in bases if item][:2]
+                if remote_home and remote_home not in [a for a, _ in searches]:
+                    searches.append((remote_home, raw))
             if not found and any(suffix.count("/") >= 1 for _anchor, suffix in searches):
                 for anchor, suffix in searches:
                     if suffix.count("/") < 1:
                         continue
-                    hits = await asyncio.to_thread(transport.find_suffix, anchor, suffix)
+                    hits = await asyncio.to_thread(transport.find_suffix, anchor, suffix, 8 if anchor == remote_home else 4)
                     if not hits:
                         continue
                     best = hits[0]
@@ -11606,6 +11676,35 @@ def create_app(
         if item is None:
             raise HTTPException(status_code=404, detail="inbox item not found")
         return item
+
+    # APNs device registry for the native iOS client. Registration
+    # works before APNS_* env is configured (sender no-ops), so the
+    # phone can enroll first and start receiving once the operator
+    # adds the .p8 key.
+    @app.post("/api/devices/push-token")
+    async def register_push_token(request: Request, payload: PushTokenRequest):
+        require_auth(request)
+        try:
+            device = await asyncio.to_thread(
+                push_store.register, token=payload.token,
+                platform=payload.platform, bundle_id=payload.bundle_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"ok": True, "platform": device["platform"],
+                "bundle_id": device["bundle_id"],
+                "push_configured": push_notifier.enabled}
+
+    @app.delete("/api/devices/push-token")
+    async def unregister_push_token(request: Request, payload: PushTokenRequest):
+        require_auth(request)
+        removed = await asyncio.to_thread(push_store.unregister, payload.token)
+        return {"ok": True, "removed": removed}
+
+    @app.get("/api/devices")
+    async def list_push_devices(request: Request):
+        require_auth(request)
+        return {"devices": await asyncio.to_thread(push_store.list_devices),
+                "push_configured": push_notifier.enabled}
 
     async def create_file_review(payload):
         target = resolve_pane_ref(payload.target)

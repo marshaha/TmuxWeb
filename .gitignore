@@ -74,3 +74,4 @@ agent_calls.db-wal
 events.db
 events.db-shm
 events.db-wal
+.scratch/

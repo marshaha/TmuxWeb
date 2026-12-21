@@ -4721,6 +4721,52 @@ class TmuxWebTests(unittest.TestCase):
         self.assertNotIn("%4", self.client.get("/api/pane-projects").json()["memberships"])
         self.assertFalse(self.tmux.sent or self.tmux.keys)
 
+    def test_project_rename_and_delete_endpoints(self):
+        # Unauthenticated rename/delete are refused like create.
+        self.assertEqual(self.client.patch(
+            "/api/pane-projects",
+            json={"from": "QA", "to": "QB"}).status_code, 401)
+        self.assertEqual(self.client.request(
+            "DELETE", "/api/pane-projects",
+            json={"project": "QA"}).status_code, 401)
+        self.login()
+        for name in ("QA", "Dev"):
+            self.client.post("/api/pane-projects", json={"project": name})
+        self.client.patch("/api/panes/%254/projects",
+                          json={"add": ["QA", "Dev"]})
+        # Rename: members move, no empty shell of the old name.
+        response = self.client.patch(
+            "/api/pane-projects", json={"from": "QA", "to": "QB"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"project": "QB", "renamed": True})
+        snapshot = self.client.get("/api/pane-projects").json()
+        self.assertEqual(snapshot["names"], ["Dev", "QB"])
+        self.assertEqual(snapshot["memberships"]["%4"], ["Dev", "QB"])
+        # Unknown old name 404s (detail the iOS fallback keys on),
+        # a taken new name 409s, a blank name 422s.
+        missing = self.client.patch(
+            "/api/pane-projects", json={"from": "nope", "to": "X"})
+        self.assertEqual(missing.status_code, 404)
+        self.assertIn("项目不存在", missing.json()["detail"])
+        self.assertEqual(self.client.patch(
+            "/api/pane-projects",
+            json={"from": "QB", "to": "Dev"}).status_code, 409)
+        self.assertEqual(self.client.patch(
+            "/api/pane-projects",
+            json={"from": "QB", "to": " "}).status_code, 422)
+        # Delete: project and memberships go, the pane keeps Dev.
+        response = self.client.request(
+            "DELETE", "/api/pane-projects", json={"project": "QB"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["members_removed"], 1)
+        snapshot = self.client.get("/api/pane-projects").json()
+        self.assertEqual(snapshot["names"], ["Dev"])
+        self.assertEqual(snapshot["memberships"]["%4"], ["Dev"])
+        self.assertEqual(self.client.request(
+            "DELETE", "/api/pane-projects",
+            json={"project": "QB"}).status_code, 404)
+        self.assertFalse(self.tmux.sent or self.tmux.keys)
+
     def test_mcp_create_session_matches_the_rest_endpoint(self):
         """走 /mcp 也要能建会话：和 POST /api/sessions 同一条后端。"""
         self.login()
@@ -6080,6 +6126,26 @@ class TmuxWebTests(unittest.TestCase):
             script = self.client.get("/assets/path-links.js").text
             self.assertIn("info.via === 'search' && info.relative", script)
             self.assertIn("子目录 · ${info.relative}", script)
+
+    def test_relative_path_found_under_remote_home_hidden_dir(self):
+        """agent 报 skills/gkb/SKILL.md，真实位置在远端 home 的隐藏目录深处。"""
+        self.login()
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root, "home", "agent")
+            deep = home / ".hermes" / "skills" / "gkb"
+            deep.mkdir(parents=True)
+            (deep / "SKILL.md").write_text("# gkb")
+            work = home / "workspace"
+            work.mkdir()
+            self.tmux.panes[0]["path"] = str(work)
+            endpoint = "/api/panes/%254/files/stat"
+            hit = self.client.get(endpoint, params={"path": "skills/gkb/SKILL.md"}).json()
+            self.assertTrue(hit["exists"], hit)
+            self.assertEqual(hit["path"], str(deep / "SKILL.md"))
+            # ~/ 按 pane 所在 home 展开，不是服务端 home
+            tilde = self.client.get(endpoint, params={"path": "~/.hermes/skills/gkb/SKILL.md"}).json()
+            self.assertTrue(tilde["exists"], tilde)
+            self.assertEqual(tilde["path"], str(deep / "SKILL.md"))
 
     def test_mobile_downloads_ask_before_opening(self):
         """移动端下载必须先确认：iOS 直接打开下载链接会跳进没有返回按钮的预览。"""

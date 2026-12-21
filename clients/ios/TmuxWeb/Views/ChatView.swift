@@ -1,0 +1,1926 @@
+import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
+import UIKit
+
+/// Tools forwarded between PaneDetail and Chat: search/outline/
+/// answer/models are handled inside Chat; files/git/share are
+/// raised by Chat's composer + menu and handled by PaneDetail,
+/// which owns those sheets.
+enum ChatToolAction {
+    case search, outline, answer, models, files, git, share
+}
+
+struct ChatToolRequest: Equatable {
+    let id = UUID()
+    let action: ChatToolAction
+}
+
+/// Global frame of the horizontal chip rows above the composer
+/// (suggestions / quick phrases / tools / attachments / model).
+/// PaneDetail reads it to keep drags starting on those rows
+/// from triggering the Chat|终端 mode swipe — dragging there
+/// must only scroll the chip row.
+struct ChipRowFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        value = value.isEmpty ? next : value.union(next)
+    }
+}
+
+extension View {
+    func reportChipRowFrame() -> some View {
+        background {
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: ChipRowFrameKey.self,
+                    value: geo.frame(in: .global))
+            }
+        }
+    }
+}
+
+struct ChatView: View {
+    let client: APIClient
+    let pane: Pane
+    /// Compact-width immersive mode: no own toolbar (tools live in
+    /// PaneDetail's single … menu) and no model chip row.
+    var immersive = false
+    @Binding var toolRequest: ChatToolRequest?
+
+    /// Cold start: seed the last cached transcript tail (7d TTL) so
+    /// the chat paints before the first long-poll returns. The poll
+    /// starts with no signature, so the server answers in full and
+    /// replaces this wholesale.
+    init(client: APIClient, pane: Pane, immersive: Bool = false,
+         toolRequest: Binding<ChatToolRequest?> = .constant(nil)) {
+        self.client = client
+        self.pane = pane
+        self.immersive = immersive
+        _toolRequest = toolRequest
+        let cached = OfflineCache.cachedTranscript(paneId: pane.id)
+        _messages = State(initialValue: cached?.messages ?? [])
+        _hasMore = State(initialValue: cached?.hasMore ?? false)
+        _providerName = State(initialValue: cached?.provider)
+        _modelName = State(initialValue: cached?.model)
+        _skills = State(initialValue: OfflineCache.cachedSkills(paneId: pane.id)?.allSuggestions ?? [])
+    }
+
+    @State private var messages: [ChatMessage] = []
+    @State private var signature: String?
+    @State private var waiting = false
+    @State private var draft = ""
+    @State private var error: String?
+    @State private var sending = false
+    @State private var queueItems: [QueueItem] = []
+    @State private var showAnswer = false
+    /// Revision/title of the last auto-presented question, so
+    /// dismissing the sheet does not immediately reopen it; a new
+    /// question (different key) presents again.
+    @State private var presentedKey: String?
+
+    // Composer attachments (uploaded at send time).
+    @State private var attachments: [PendingAttachment] = []
+    @State private var showFileImporter = false
+    @State private var showPhotoPicker = false
+    @State private var showComposerTools = false
+    @State private var photoItems: [PhotosPickerItem] = []
+
+    // Skills / quick phrases / @-delegation.
+    @State private var skills: [String] = []
+    @State private var skillsLoaded = false
+    @State private var showQuick = false
+    @State private var delegatePanes: [Pane] = []
+    @State private var delegateTarget: Pane?
+
+    // In-chat search + outline.
+    @State private var showSearch = false
+    @State private var searchQuery = ""
+    @State private var searchCursor = 0
+    @State private var showOutline = false
+    @State private var scrollRequest: String?
+
+    // Optimistic bubbles + resend state machine.
+    @State private var optimistic: [OptimisticMessage] = []
+    @State private var consumedRealIds: Set<String> = []
+
+    // History paging / scroll anchoring.
+    @State private var limit = 200
+    @State private var hasMore = false
+    @State private var loadingEarlier = false
+    /// Anchor being restored after load-earlier; while set,
+    /// count changes must not scroll to bottom.
+    @State private var restoringAnchor: String?
+    @State private var atBottom = true
+    @State private var unseenCount = 0
+    @State private var lastSeenCount = 0
+
+    // Transcript metadata: progress line + model chip.
+    @State private var providerName: String?
+    @State private var modelName: String?
+    @State private var waitingSince: Date?
+    @State private var openQuestions: [OpenQuestion] = []
+    @State private var catalog: ModelCatalog?
+    @State private var showModels = false
+    @State private var nowTick = Date()
+
+    // Live tail while busy.
+    @State private var tailText = ""
+    @State private var tailExpanded = true
+
+    // Native (Kimi screen) queue.
+    @State private var nativeQueue: NativeQueue?
+
+    // Relay sender ledger woven into the timeline.
+    @State private var relayCalls: [RelayCall] = []
+    @State private var relayRevision = ""
+    @State private var transcriptSessionId: String?
+    @State private var relayLedgerKey = ""
+
+    @FocusState private var composerFocused: Bool
+    @State private var pasteboardHasImage = false
+
+    private var draftKey: String { "draft-\(pane.id)" }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                if showSearch { searchBar(proxy: proxy) }
+                ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                        if hasMore {
+                            Button(loadingEarlier ? "加载中…" : "加载更早消息") {
+                                Task { await loadEarlier(proxy: proxy) }
+                            }
+                            .font(.caption)
+                            .disabled(loadingEarlier)
+                            .frame(maxWidth: .infinity)
+                        }
+                        let hitIds = searchHitIds
+                        let pieces = searchPieces
+                        ForEach(RelayTimeline.build(messages: messages, calls: relayCalls)) { item in
+                            switch item {
+                            case .message(let message):
+                                MessageRow(client: client, pane: pane, message: message,
+                                           highlighted: hitIds.contains(message.id),
+                                           highlightPieces: hitIds.contains(message.id)
+                                               ? pieces : [],
+                                           highlightStrong: message.id == currentSearchHitId,
+                                           onEdit: { draft = $0 })
+                                    .id(message.id)
+                            case .relay(let call):
+                                RelayLedgerCard(client: client, pane: pane, call: call)
+                                    .id(item.id)
+                            }
+                        }
+                        ForEach(optimistic) { bubble in
+                            OptimisticRow(bubble: bubble) {
+                                resendOptimistic(bubble)
+                            }
+                            .id(bubble.id.uuidString)
+                        }
+                        ForEach(openQuestions) { question in
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "questionmark.circle")
+                                    .foregroundStyle(.orange)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("待回答").font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.orange)
+                                    Text(question.text ?? "").font(.caption)
+                                }
+                                Spacer()
+                            }
+                            .padding(10)
+                            .background(Color.orange.opacity(0.08),
+                                        in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        if waiting {
+                            progressLine
+                            if !tailText.isEmpty {
+                                LiveTailView(text: tailText, expanded: $tailExpanded)
+                            }
+                        }
+                        Color.clear.frame(height: 1)
+                            .id("chat-bottom")
+                            .onAppear { atBottom = true; unseenCount = 0 }
+                            .onDisappear { atBottom = false }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 4)
+                    .padding(.bottom, 10)
+                }
+                .onChange(of: messages.count) { _, newCount in
+                    if restoringAnchor != nil {
+                        lastSeenCount = newCount
+                    } else if atBottom {
+                        if !showSearch {
+                            withAnimation { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+                        }
+                    } else if newCount > lastSeenCount {
+                        unseenCount += newCount - lastSeenCount
+                    }
+                    lastSeenCount = newCount
+                }
+                .onChange(of: messages.last?.text?.count) {
+                    // Streaming growth of the last message.
+                    if atBottom && !showSearch && restoringAnchor == nil {
+                        proxy.scrollTo("chat-bottom", anchor: .bottom)
+                    }
+                }
+                .onChange(of: optimistic.count) {
+                    withAnimation { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+                }
+                if !atBottom {
+                    Button {
+                        unseenCount = 0
+                        withAnimation { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+                    } label: {
+                        Label(unseenCount > 0 ? "回到最新 · \(unseenCount) 条新消息" : "回到最新",
+                              systemImage: "arrow.down.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .shadow(radius: 3)
+                    }
+                    .padding(12)
+                }
+                }
+                .onChange(of: scrollRequest) {
+                    if let target = scrollRequest {
+                        withAnimation { proxy.scrollTo(target, anchor: .center) }
+                        scrollRequest = nil
+                    }
+                }
+                if let error {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal)
+                }
+                if !queueItems.isEmpty || !(nativeQueue?.items.isEmpty ?? true) { queueBar }
+                suggestionBar
+                if !attachments.isEmpty { attachmentBar }
+                if let delegateTarget { delegateBar(delegateTarget) }
+                if showQuick { quickBar }
+                if showComposerTools { composerToolsRow }
+                if !immersive { modelChip }
+                composer
+            }
+        }
+        .background(Color.twSystemBackground)
+        // Keep the trailing bar to two items: this view's toolbar
+        // merges with PaneDetailView's … menu, and three loose icons
+        // plus that menu overlapped the title/back button on iOS 26.
+        .toolbar {
+            if !immersive {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button { showSearch.toggle() } label: {
+                    Image(systemName: "magnifyingglass")
+                }
+                .accessibilityLabel("在对话中搜索")
+                Menu {
+                    Button { showOutline = true } label: {
+                        Label("用户轮次大纲", systemImage: "list.bullet.indent")
+                    }
+                    Button { showAnswer = true } label: {
+                        Label("检查待作答提问", systemImage: "questionmark.bubble")
+                    }
+                } label: {
+                    Image(systemName: "list.bullet")
+                }
+                .accessibilityLabel("对话工具")
+            }
+            }
+        }
+        .onChange(of: toolRequest) { _, request in
+            guard let request else { return }
+            switch request.action {
+            case .search: showSearch = true
+            case .outline: showOutline = true
+            case .answer: showAnswer = true
+            case .models: showModels = true
+            // PaneDetail owns the files/git/share sheets and
+            // consumes these itself; leave the request for it.
+            case .files, .git, .share: return
+            }
+            toolRequest = nil
+        }
+        .sheet(isPresented: $showAnswer) {
+            PromptCardView(client: client, pane: pane) {
+                Task { await refreshQueue() }
+            }
+        }
+        .sheet(isPresented: $showOutline) { outlineSheet }
+        .sheet(isPresented: $showModels) {
+            NavigationStack {
+                ModelPickerView(client: client, pane: pane) { _ in
+                    Task { await loadCatalog() }
+                }
+                .navigationTitle("模型")
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("关闭") { showModels = false }
+                    }
+                }
+            }
+        }
+        .photosPicker(isPresented: $showPhotoPicker,
+                      selection: $photoItems, matching: .images)
+        .fileImporter(isPresented: $showFileImporter,
+                      allowedContentTypes: [.item],
+                      allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result {
+                for url in urls { addAttachment(fileURL: url) }
+            }
+        }
+        .onChange(of: photoItems) {
+            let items = photoItems
+            photoItems = []
+            Task { await addPhotos(items) }
+        }
+        .onChange(of: draft) {
+            UserDefaults.standard.set(draft, forKey: draftKey)
+            maybeLoadSuggestions()
+        }
+        .task {
+            if draft.isEmpty {
+                draft = UserDefaults.standard.string(forKey: draftKey) ?? ""
+            }
+        }
+        .task { await pollLoop() }
+        .task { await pollRelayLedger() }
+        .task { await pollQueue() }
+        .task { await pollAnswerState() }
+        .task { await pollTail() }
+        .task { await loadCatalog() }
+        .task {
+            while !Task.isCancelled {
+                nowTick = Date()
+                pasteboardHasImage = UIPasteboard.general.hasImages
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    // MARK: - Search & outline
+
+    /// 0.96 shared syntax: multi-word / phrase / wildcard
+    /// terms must all hit within one message; jumps go
+    /// message by message (single word also lands per message,
+    /// the bubble outline marks the hit).
+    private var searchHits: [ChatMessage] {
+        let terms = PaneContentSearch.terms(from: searchQuery)
+        guard !terms.isEmpty else { return [] }
+        return messages.filter {
+            PaneContentSearch.matches($0.text ?? "", terms: terms)
+        }
+    }
+
+    private var searchHitIds: Set<String> {
+        showSearch ? Set(searchHits.map(\.id)) : []
+    }
+
+    /// Pieces to mark inline in hit messages (phrase/wildcard
+    /// split, same syntax the hit test used).
+    private var searchPieces: [String] {
+        showSearch ? PaneContentSearch.highlightPieces(from: searchQuery) : []
+    }
+
+    /// The hit the ↑/↓ cursor sits on; marked stronger inline.
+    private var currentSearchHitId: String? {
+        let hits = searchHits
+        guard showSearch, !hits.isEmpty else { return nil }
+        return hits[min(searchCursor, hits.count - 1)].id
+    }
+
+    private func searchBar(proxy: ScrollViewProxy) -> some View {
+        HStack(spacing: 8) {
+            TextField("搜索对话…", text: $searchQuery)
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+                .onChange(of: searchQuery) { searchCursor = 0 }
+            Text(searchHits.isEmpty ? "0" : "\(min(searchCursor + 1, searchHits.count))/\(searchHits.count)")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+            Button { jumpSearch(by: -1, proxy: proxy) } label: {
+                Image(systemName: "chevron.up")
+            }
+            .disabled(searchHits.isEmpty)
+            Button { jumpSearch(by: 1, proxy: proxy) } label: {
+                Image(systemName: "chevron.down")
+            }
+            .disabled(searchHits.isEmpty)
+            Button("完成") { showSearch = false; searchQuery = "" }
+                .font(.caption)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial)
+    }
+
+    private func jumpSearch(by delta: Int, proxy: ScrollViewProxy) {
+        let hits = searchHits
+        guard !hits.isEmpty else { return }
+        searchCursor = (searchCursor + delta + hits.count) % hits.count
+        withAnimation { proxy.scrollTo(hits[searchCursor].id, anchor: .center) }
+    }
+
+    private var outlineSheet: some View {
+        NavigationStack {
+            List(messages.filter { $0.role == "user" }) { message in
+                Button {
+                    showOutline = false
+                    scrollRequest = message.id
+                } label: {
+                    Text((message.text ?? "").replacingOccurrences(of: "\n", with: " "))
+                        .lineLimit(2)
+                        .foregroundStyle(.primary)
+                }
+            }
+            .navigationTitle("我的消息")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { showOutline = false }
+                }
+            }
+        }
+    }
+
+    // MARK: - Suggestions (skills / @-delegation)
+
+    /// Draft starts with / or $ → skill/command completions.
+    /// Draft starts with @ → pane picker for delegation.
+    @ViewBuilder
+    private var suggestionBar: some View {
+        if draft.hasPrefix("@"), delegateTarget == nil {
+            let query = String(draft.dropFirst())
+                .trimmingCharacters(in: .whitespaces).lowercased()
+            let candidates = delegatePanes.filter {
+                $0.id != pane.id &&
+                (query.isEmpty || $0.displayTitle.lowercased().contains(query) ||
+                 ($0.number.map { "#\($0)" } ?? "").contains(query))
+            }
+            if !candidates.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(candidates.prefix(20)) { target in
+                            Button {
+                                delegateTarget = target
+                                draft = ""
+                            } label: {
+                                Label(target.number.map { "#\($0) \(target.displayTitle)" }
+                                      ?? target.displayTitle,
+                                      systemImage: "arrowshape.turn.up.right")
+                                    .font(.caption)
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                }
+                .background(.ultraThinMaterial)
+                .reportChipRowFrame()
+            }
+        } else if draft.hasPrefix("/") || draft.hasPrefix("$") {
+            let query = String(draft.dropFirst()).lowercased()
+            let matches = skills.filter {
+                query.isEmpty || $0.lowercased().contains(query)
+            }
+            if !matches.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(matches.prefix(30), id: \.self) { skill in
+                            Button {
+                                draft = skill.hasPrefix("/") || skill.hasPrefix("$")
+                                    ? skill + " "
+                                    : String(draft.prefix(1)) + skill + " "
+                            } label: {
+                                Text(skill).font(.caption.monospaced()).lineLimit(1)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                }
+                .background(.ultraThinMaterial)
+                .reportChipRowFrame()
+            }
+        }
+    }
+
+    private func maybeLoadSuggestions() {
+        if (draft.hasPrefix("/") || draft.hasPrefix("$")), !skillsLoaded {
+            skillsLoaded = true
+            // Cached suggestions already seeded the list; refresh
+            // in the background and keep the cache on failure.
+            Task {
+                if let fresh = try? await client.skillSuggestionsRefreshingCache(pane: pane),
+                   !fresh.isEmpty {
+                    skills = fresh
+                }
+            }
+        }
+        if draft.hasPrefix("@"), delegatePanes.isEmpty {
+            Task {
+                if let hosts = try? await client.hosts(refresh: false) {
+                    delegatePanes = hosts.flatMap { $0.panes ?? [] }
+                }
+            }
+        }
+    }
+
+    private func delegateBar(_ target: Pane) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "arrowshape.turn.up.right.fill")
+                .foregroundStyle(.purple)
+            Text("委派给 \(target.number.map { "#\($0) " } ?? "")\(target.displayTitle)")
+                .font(.caption)
+                .lineLimit(1)
+            Spacer()
+            Button("取消") { delegateTarget = nil }
+                .font(.caption)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.purple.opacity(0.08))
+    }
+
+    private var quickBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(["继续", "总结", "检查", "修报错", "解释", "自查"], id: \.self) { phrase in
+                    Button(phrase) {
+                        draft = draft.isEmpty ? phrase : draft + " " + phrase
+                    }
+                    .font(.caption)
+                    .buttonStyle(.bordered)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+        }
+        .background(.ultraThinMaterial)
+        .reportChipRowFrame()
+    }
+
+    // MARK: - Attachments
+
+    private var attachmentBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(attachments) { item in
+                    HStack(spacing: 4) {
+                        switch item.state {
+                        case .uploading(let progress):
+                            ProgressView(value: progress)
+                                .progressViewStyle(.circular)
+                                .controlSize(.small)
+                            Text("\(Int(progress * 100))%").font(.caption2.monospaced())
+                        case .uploaded:
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                        case .failed:
+                            Button { retryAttachment(item) } label: {
+                                Image(systemName: "arrow.clockwise.circle.fill")
+                                    .foregroundStyle(.red)
+                            }
+                            .accessibilityLabel("重试上传")
+                        }
+                        Image(systemName: item.isImage ? "photo" : "doc")
+                        Text(item.name).font(.caption).lineLimit(1)
+                        if case .failed(let reason) = item.state {
+                            Text(reason).font(.caption2).foregroundStyle(.red).lineLimit(1)
+                        }
+                        Button {
+                            removeAttachment(item)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(.quaternary, in: Capsule())
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+        }
+        .background(.ultraThinMaterial)
+        .reportChipRowFrame()
+    }
+
+    private func addPhotos(_ items: [PhotosPickerItem]) async {
+        for item in items {
+            guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
+            let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
+            let stamp = Self.photoStamp()
+            let name = "pasted-\(stamp).\(ext)"
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+            if (try? data.write(to: url)) != nil {
+                addAttachment(fileURL: url, preferredName: name)
+            }
+        }
+    }
+
+    private static func photoStamp() -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        return fmt.string(from: Date())
+    }
+
+    // MARK: - Queue
+
+    private var queueBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let nativeQueue, !nativeQueue.items.isEmpty {
+                ForEach(Array(nativeQueue.items.enumerated()), id: \.offset) { _, text in
+                    HStack(spacing: 8) {
+                        Image(systemName: "tray.full").foregroundStyle(.purple)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(text).lineLimit(2)
+                            Text("Kimi 自带队列").font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .font(.caption)
+                }
+                if nativeQueue.steer {
+                    Button("立刻送入当前回合 (Ctrl+S)") {
+                        Task {
+                            do {
+                                try await client.steerNativeQueue(pane: pane)
+                                await refreshQueue()
+                            } catch {
+                                self.error = error.localizedDescription
+                            }
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+            }
+            ForEach(queueItems) { item in
+                HStack(spacing: 8) {
+                    Image(systemName: item.mode == "steer" ? "bolt.fill" : "clock")
+                        .foregroundStyle(item.mode == "steer" ? .orange : .secondary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.text ?? "").lineLimit(2)
+                        Text(queueCaption(item))
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if item.mode != "steer" {
+                        Button("立刻发") { steer(item) }
+                            .font(.caption)
+                    }
+                    Button(role: .destructive) {
+                        delete(item)
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .accessibilityLabel("删除排队消息")
+                }
+                .font(.caption)
+            }
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 8)
+        .background(Color.secondary.opacity(0.06))
+    }
+
+    private func queueCaption(_ item: QueueItem) -> String {
+        var parts = [item.mode == "steer" ? "打断并立刻发送" : "排队中"]
+        if let state = item.state, state != "pending" { parts.append(state) }
+        if let error = item.error, !error.isEmpty { parts.append(error) }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - Composer & send
+
+    /// Expanded tool row behind the composer's + button: model,
+    /// quick phrases, skills/delegation shortcuts, interrupt.
+    private var composerToolsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button { showModels = true } label: {
+                    Label(chipText, systemImage: "cpu").lineLimit(1)
+                }
+                Button { showQuick.toggle() } label: {
+                    Label("快捷语", systemImage: "text.bubble")
+                }
+                Button {
+                    draft = "/"
+                    composerFocused = true
+                } label: {
+                    Label("/ 命令", systemImage: "slash.circle")
+                }
+                Button {
+                    draft = "@"
+                    composerFocused = true
+                } label: {
+                    Label("@ 委派", systemImage: "arrowshape.turn.up.right")
+                }
+                Button(role: .destructive) {
+                    Task { try? await client.interrupt(pane: pane) }
+                } label: {
+                    Label("中断当前回合", systemImage: "stop.circle")
+                }
+            }
+            .font(.caption)
+            .buttonStyle(.bordered)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+        }
+        .background(.ultraThinMaterial)
+        .reportChipRowFrame()
+    }
+
+    /// Immersive composer: one row — + (attachments/tools),
+    /// input, send/stop.
+    private var composer: some View {
+        HStack(alignment: .bottom, spacing: 4) {
+            Menu {
+                // Pane tools pinned on top: 文件/Git/分享/模型 used
+                // to live only in the detail … menu, two taps and
+                // a scroll away from where the work is.
+                Button { toolRequest = ChatToolRequest(action: .files) } label: {
+                    Label("文件", systemImage: "folder")
+                }
+                Button { toolRequest = ChatToolRequest(action: .git) } label: {
+                    Label("Git", systemImage: "arrow.triangle.branch")
+                }
+                Button { toolRequest = ChatToolRequest(action: .share) } label: {
+                    Label("分享", systemImage: "link")
+                }
+                Button { showModels = true } label: {
+                    Label("模型 · \(chipText)", systemImage: "cpu")
+                }
+                Divider()
+                Button { showFileImporter = true } label: {
+                    Label("选文件", systemImage: "doc")
+                }
+                Button { showPhotoPicker = true } label: {
+                    Label("选图片", systemImage: "photo")
+                }
+                if pasteboardHasImage {
+                    Button { pasteImage() } label: {
+                        Label("粘贴图片", systemImage: "doc.on.clipboard")
+                    }
+                }
+                Divider()
+                Button { showComposerTools.toggle() } label: {
+                    Label(showComposerTools ? "收起工具行" : "快捷语 / 命令",
+                          systemImage: "slider.horizontal.3")
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 32, height: 32)
+            }
+            .accessibilityLabel("附件与工具")
+            TextField(delegateTarget == nil
+                      ? "发消息到 #\(pane.number.map(String.init) ?? pane.id)…（@ 委派，/ 命令）"
+                      : "委派任务内容…",
+                      text: $draft, axis: .vertical)
+                .lineLimit(1...5)
+                .textFieldStyle(.plain)
+                .font(.system(size: 15.5))
+                .padding(.vertical, 6)
+                .focused($composerFocused)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .onKeyPress(keys: [.return], phases: .down) { press in
+                    if press.modifiers.contains(.command) {
+                        send()
+                        return .handled
+                    }
+                    return .ignored
+                }
+                .onKeyPress(.escape) {
+                    Task { try? await client.interrupt(pane: pane) }
+                    return .handled
+                }
+            if waiting && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && attachments.isEmpty {
+                // Busy + empty composer: the send slot becomes Stop.
+                Button {
+                    Task { try? await client.interrupt(pane: pane) }
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 32)
+                        .background(Color.red, in: Circle())
+                }
+                .accessibilityLabel("停止当前回合")
+            } else {
+                Button {
+                    send()
+                } label: {
+                    if sending {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .background(canSend ? Color.accentColor : Color.secondary.opacity(0.35),
+                                        in: Circle())
+                    }
+                }
+                .disabled(!canSend)
+                .accessibilityLabel("发送")
+            }
+        }
+        .padding(.leading, 6)
+        .padding(.trailing, 6)
+        .padding(.vertical, 6)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
+        .overlay {
+            RoundedRectangle(cornerRadius: 24)
+                .strokeBorder(Color.twSeparator, lineWidth: 0.5)
+        }
+        .shadow(color: .black.opacity(0.08), radius: 10, y: 2)
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 6)
+    }
+
+    private var canSend: Bool {
+        if sending { return false }
+        if attachments.contains(where: { if case .uploading = $0.state { return true }; return false }) {
+            return false
+        }
+        if attachments.contains(where: { if case .failed = $0.state { return true }; return false }) {
+            return false
+        }
+        return !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !attachments.isEmpty
+    }
+
+    private func send() {
+        guard canSend else { return }
+        let typed = draft
+        let pending = attachments
+        let target = delegateTarget
+        sending = true
+        draft = ""
+        composerFocused = true
+        // Optimistic bubble appears immediately; reconciled against
+        // the real user message when the transcript catches up.
+        let bubbleId = UUID()
+        if target == nil {
+            optimistic.append(OptimisticMessage(id: bubbleId, text: typed,
+                                                state: .sending, createdAt: Date()))
+        }
+        Task {
+            do {
+                if let target {
+                    guard pending.isEmpty else {
+                        throw APIError.http(0, "附件属于当前 Chat，请先移除附件")
+                    }
+                    try await client.delegateMessage(caller: pane.id,
+                                                     target: target.id,
+                                                     text: typed)
+                    delegateTarget = nil
+                } else if !pending.isEmpty {
+                    // Attachments already uploaded on add; reference
+                    // the server names. Always direct-send, even busy.
+                    let names = pending.compactMap { item -> String? in
+                        if case .uploaded(let serverName) = item.state { return serverName }
+                        return nil
+                    }
+                    let line = "user uploaded file \u{201C}\(names.joined(separator: " & "))\u{201D}"
+                    let text = typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? line : line + "\n\n" + typed
+                    setOptimistic(bubbleId, text: text)
+                    let resp = try await client.sendInput(pane: pane, text: text)
+                    applySubmitResult(bubbleId, resp: resp)
+                    attachments = []
+                } else if waiting {
+                    try await client.enqueue(pane: pane, text: typed)
+                    optimistic.removeAll { $0.id == bubbleId }
+                    await refreshQueue()
+                } else {
+                    let resp = try await client.sendInput(pane: pane, text: typed)
+                    applySubmitResult(bubbleId, resp: resp)
+                }
+                error = nil
+            } catch {
+                if target == nil {
+                    setOptimistic(bubbleId, state: .failed(error.localizedDescription))
+                } else {
+                    self.error = error.localizedDescription
+                    draft = typed
+                }
+            }
+            sending = false
+            composerFocused = true
+        }
+    }
+
+    /// submitted==false splits by cause: retrying (background Enter
+    /// retry owns it — never resend) vs pasted_not_submitted.
+    private func applySubmitResult(_ id: UUID, resp: InputResponse) {
+        if resp.submitted == false {
+            if resp.retrying == true || resp.status == "retrying" {
+                setOptimistic(id, state: .retrying(presses: 0))
+            } else {
+                setOptimistic(id, state: .failed("已粘贴但未提交（\(resp.status ?? "pasted_not_submitted")），点重发"))
+            }
+        } else {
+            setOptimistic(id, state: .submitted)
+        }
+    }
+
+    private func setOptimistic(_ id: UUID, state: OptimisticMessage.State? = nil,
+                               text: String? = nil) {
+        guard let idx = optimistic.firstIndex(where: { $0.id == id }) else { return }
+        if let state { optimistic[idx].state = state }
+        if let text { optimistic[idx].text = text }
+    }
+
+    private func resendOptimistic(_ bubble: OptimisticMessage) {
+        setOptimistic(bubble.id, state: .sending)
+        Task {
+            do {
+                let resp = try await client.sendInput(pane: pane, text: bubble.text)
+                applySubmitResult(bubble.id, resp: resp)
+            } catch {
+                setOptimistic(bubble.id, state: .failed(error.localizedDescription))
+            }
+        }
+    }
+
+    /// Drop optimistic bubbles whose real user message arrived
+    /// (trimmed-text match, each real id consumed once, 10-minute
+    /// window so an identical old message cannot eat a new bubble).
+    private func reconcileOptimistic() {
+        guard !optimistic.isEmpty else { return }
+        let cutoff = Date().addingTimeInterval(-600)
+        optimistic.removeAll { bubble in
+            guard bubble.createdAt > cutoff else { return false }
+            let wanted = bubble.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let match = messages.first(where: { msg in
+                msg.role == "user" && !consumedRealIds.contains(msg.id)
+                    && (msg.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == wanted
+            }) else { return false }
+            consumedRealIds.insert(match.id)
+            return true
+        }
+    }
+
+    // MARK: - Progress / model chip / tail / paging
+
+    private var progressLine: some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text(progressText).foregroundStyle(.blue)
+            Spacer()
+            if let waitingSince {
+                Text(elapsedText(since: waitingSince))
+                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+            }
+        }
+        .font(.caption)
+    }
+
+    private var progressText: String {
+        let who = [providerName, modelName].compactMap { $0 }.filter { !$0.isEmpty }
+            .joined(separator: " · ")
+        return who.isEmpty ? "thinking…" : "thinking… \(who)"
+    }
+
+    private func elapsedText(since: Date) -> String {
+        let secs = max(0, Int(nowTick.timeIntervalSince(since)))
+        return secs >= 60 ? "\(secs / 60)m\(secs % 60)s" : "\(secs)s"
+    }
+
+    private var modelChip: some View {
+        HStack(spacing: 6) {
+            Button { showModels = true } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "cpu")
+                    Text(chipText).lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down").font(.caption2)
+                }
+                .font(.caption)
+                .padding(.horizontal, 9).padding(.vertical, 4)
+                .background(.quaternary, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            if waiting {
+                Text("忙碌 · 无附件发送入队").font(.caption2).foregroundStyle(.blue)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 6)
+        .reportChipRowFrame()
+    }
+
+    private var chipText: String {
+        var parts: [String] = []
+        if let provider = catalog?.providerLabel ?? catalog?.provider ?? providerName,
+           !provider.isEmpty { parts.append(provider) }
+        if let model = modelName ?? catalog?.currentPreset ?? catalog?.current,
+           !model.isEmpty { parts.append(model) }
+        if let effort = catalog?.currentEffort, !effort.isEmpty { parts.append(effort) }
+        return parts.isEmpty ? "模型" : parts.joined(separator: " · ")
+    }
+
+    private func loadCatalog() async {
+        catalog = try? await client.modelCatalog(pane: pane)
+    }
+
+    private func pollTail() async {
+        while !Task.isCancelled {
+            if waiting {
+                if let text = try? await client.tail(pane: pane, lines: 12) {
+                    tailText = text
+                }
+                try? await Task.sleep(for: .milliseconds(1500))
+            } else {
+                tailText = ""
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    /// Double the window (200 → 400 → 500) and stay put: the
+    /// previously-first message keeps its place so the user
+    /// can keep scrolling up from where they were, instead of
+    /// being thrown to the last message. The count-change
+    /// bottom-scroll is suppressed while restoring, and the
+    /// anchor scroll repeats after layout settles (a single
+    /// immediate scrollTo races LazyVStack layout and loses).
+    private func loadEarlier(proxy: ScrollViewProxy) async {
+        guard hasMore, !loadingEarlier else { return }
+        loadingEarlier = true
+        // Anchor by content, not id: server message ids are
+        // window-relative and shift when the limit doubles.
+        let anchorMessage = messages.first
+        let anchor = anchorMessage?.id
+        restoringAnchor = anchor
+        atBottom = false
+        limit = min(500, limit * 2)
+        signature = nil
+        if let resp = try? await client.transcriptCaching(
+            pane: pane, signature: nil, since: nil, wait: 0, limit: limit),
+           let full = resp.messages {
+            messages = full
+            hasMore = resp.hasMore ?? hasMore
+            signature = resp.signature ?? signature
+            let target = anchorMessage.flatMap { old in
+                let prefix = String((old.text ?? "").prefix(40))
+                return full.first {
+                    $0.timestamp == old.timestamp
+                        && $0.role == old.role
+                        && ($0.text ?? "").hasPrefix(prefix)
+                }?.id
+            } ?? anchor
+            if let target {
+                // One scroll after layout settles: repeated
+                // early scrolls drift as lazy rows above the
+                // anchor render and grow.
+                try? await Task.sleep(for: .milliseconds(600))
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) {
+                    proxy.scrollTo(target, anchor: .top)
+                }
+            }
+        }
+        restoringAnchor = nil
+        loadingEarlier = false
+    }
+
+    // MARK: - Attachment upload-on-add
+
+    private func addAttachment(fileURL: URL, preferredName: String? = nil) {
+        let name = uniqueAttachmentName(preferredName ?? fileURL.lastPathComponent)
+        let item = PendingAttachment(name: name, fileURL: fileURL,
+                                     state: .uploading(0))
+        attachments.append(item)
+        startUpload(item)
+    }
+
+    private func uniqueAttachmentName(_ name: String) -> String {
+        let taken = Set(attachments.map(\.name))
+        guard taken.contains(name) else { return name }
+        let ns = name as NSString
+        let ext = ns.pathExtension
+        let stem = ext.isEmpty ? name : ns.deletingPathExtension
+        var n = 1
+        while true {
+            let candidate = ext.isEmpty ? "\(stem)-\(n)" : "\(stem)-\(n).\(ext)"
+            if !taken.contains(candidate) { return candidate }
+            n += 1
+        }
+    }
+
+    private func startUpload(_ item: PendingAttachment) {
+        Task {
+            do {
+                let scoped = item.fileURL.startAccessingSecurityScopedResource()
+                defer { if scoped { item.fileURL.stopAccessingSecurityScopedResource() } }
+                let data = try Data(contentsOf: item.fileURL)
+                let serverName = try await client.uploadAttachmentWithProgress(
+                    pane: pane, data: data, name: item.name) { progress in
+                    Task { @MainActor in
+                        if let idx = attachments.firstIndex(where: { $0.id == item.id }),
+                           case .uploading = attachments[idx].state {
+                            attachments[idx].state = .uploading(progress)
+                        }
+                    }
+                }
+                if let idx = attachments.firstIndex(where: { $0.id == item.id }) {
+                    attachments[idx].state = .uploaded(serverName)
+                }
+            } catch {
+                if let idx = attachments.firstIndex(where: { $0.id == item.id }) {
+                    attachments[idx].state = .failed(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func retryAttachment(_ item: PendingAttachment) {
+        if let idx = attachments.firstIndex(where: { $0.id == item.id }) {
+            attachments[idx].state = .uploading(0)
+        }
+        startUpload(item)
+    }
+
+    private func removeAttachment(_ item: PendingAttachment) {
+        attachments.removeAll { $0.id == item.id }
+        if case .uploaded(let serverName) = item.state {
+            Task { try? await client.deleteUpload(pane: pane, name: serverName) }
+        }
+    }
+
+    private func pasteImage() {
+        guard let image = UIPasteboard.general.image,
+              let data = image.pngData() else { return }
+        let name = "pasted-\(Self.photoStamp()).png"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        if (try? data.write(to: url)) != nil {
+            addAttachment(fileURL: url, preferredName: name)
+        }
+    }
+
+    private func refreshQueue() async {
+        if let resp = try? await client.queueFull(pane: pane) {
+            queueItems = resp.items ?? []
+            nativeQueue = resp.native
+        }
+    }
+
+    private func pollQueue() async {
+        while !Task.isCancelled {
+            await refreshQueue()
+            try? await Task.sleep(for: .seconds(4))
+        }
+    }
+
+    private func delete(_ item: QueueItem) {
+        Task {
+            do {
+                try await client.deleteQueueItem(pane: pane, item: item)
+                await refreshQueue()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func steer(_ item: QueueItem) {
+        Task {
+            do {
+                try await client.steerQueueItem(pane: pane, item: item)
+                await refreshQueue()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    /// Watch the status sweep for this pane; when it flips to
+    /// needs-input / a pending prompt, present the answer sheet
+    /// (once per distinct question).
+    private func pollAnswerState() async {
+        while !Task.isCancelled {
+            if let rows = try? await client.paneStatuses(),
+               let mine = rows.first(where: { $0.id == pane.id }) {
+                if mine.wantsAnswer {
+                    let key = mine.prompt?.revision ?? mine.prompt?.title ?? "needs-input"
+                    if key != presentedKey && !showAnswer {
+                        presentedKey = key
+                        showAnswer = true
+                    }
+                } else {
+                    // Resolved: the next question may reuse the key.
+                    presentedKey = nil
+                }
+            }
+            try? await Task.sleep(for: .seconds(9))
+        }
+    }
+
+    /// Server resend record drives the newest retrying bubble.
+    private func applyResend(_ resend: ResendState?) {
+        guard let resend, let status = resend.status else { return }
+        guard let idx = optimistic.lastIndex(where: {
+            if case .retrying = $0.state { return true }
+            if case .sending = $0.state { return true }
+            return false
+        }) else { return }
+        switch status {
+        case "retrying":
+            optimistic[idx].state = .retrying(presses: resend.presses ?? 0)
+        case "submitted":
+            optimistic[idx].state = .submitted
+        case "failed", "superseded":
+            optimistic[idx].state = .failed("重试发送失败（\(resend.reason ?? status)），点重发")
+        default:
+            break
+        }
+    }
+
+    private static func parseTimestamp(_ raw: String?) -> Date? {
+        guard let raw, !raw.isEmpty else { return nil }
+        if let epoch = Double(raw) {
+            return Date(timeIntervalSince1970: epoch > 1e12 ? epoch / 1000 : epoch)
+        }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = iso.date(from: raw) { return date }
+        iso.formatOptions = [.withInternetDateTime]
+        return iso.date(from: raw)
+    }
+
+    /// Sender ledger refresh at the web cadence (9s). The key
+    /// mirrors web refreshSenderLedger: pane + session + first
+    /// visible timestamp + has_more; a changed key resets the
+    /// revision so the server resends the full call list.
+    private func pollRelayLedger() async {
+        while !Task.isCancelled {
+            if let session = transcriptSessionId, !session.isEmpty {
+                let first = messages.first { $0.timestamp != nil }
+                    .flatMap { RelayTimeline.epoch($0.timestamp) } ?? 0
+                let key = "\(pane.id)|\(session)|\(first)|\(hasMore)"
+                if key != relayLedgerKey {
+                    relayLedgerKey = key
+                    relayRevision = ""
+                }
+                if let result = try? await client.relayHistory(
+                    pane: pane, session: session, first: first,
+                    hasMore: hasMore, revision: relayRevision) {
+                    if let revision = result.revision { relayRevision = revision }
+                    if let calls = result.calls { relayCalls = calls }
+                }
+            }
+            try? await Task.sleep(for: .seconds(9))
+        }
+    }
+
+    /// Long-poll loop per CONTRACT.md: sig + since + wait.
+    /// Unchanged stubs cost a few dozen bytes; incremental responses
+    /// append; anything else replaces the list.
+    private func pollLoop() async {
+        while !Task.isCancelled {
+            do {
+                let resp = try await client.transcriptCaching(
+                    pane: pane, signature: signature,
+                    since: messages.last?.id, wait: 20, limit: limit)
+                signature = resp.signature ?? signature
+                if let sessionId = resp.sessionId { transcriptSessionId = sessionId }
+                waiting = resp.waiting ?? waiting
+                if let hasMore = resp.hasMore { self.hasMore = hasMore }
+                if let provider = resp.provider { providerName = provider }
+                if let model = resp.model { modelName = model }
+                if let questions = resp.openQuestions { openQuestions = questions }
+                waitingSince = waiting ? Self.parseTimestamp(resp.waitingSince) ?? waitingSince : nil
+                applyResend(resp.resend)
+                if resp.unchanged == true {
+                    // Held server-side (long_poll) or instant stub for
+                    // a remote pane — throttle the latter.
+                    if resp.longPoll != true {
+                        try? await Task.sleep(for: .seconds(2))
+                    }
+                } else if resp.incremental == true, let new = resp.messages {
+                    let known = Set(messages.map(\.id))
+                    messages.append(contentsOf: new.filter { !known.contains($0.id) })
+                } else if let full = resp.messages {
+                    messages = full
+                }
+                reconcileOptimistic()
+                error = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                self.error = error.localizedDescription
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
+    }
+}
+
+struct PendingAttachment: Identifiable {
+    enum State {
+        case uploading(Double)
+        case uploaded(String)
+        case failed(String)
+    }
+
+    let id = UUID()
+    let name: String
+    let fileURL: URL
+    var state: State = .uploading(0)
+
+    var isImage: Bool {
+        ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif"]
+            .contains((name as NSString).pathExtension.lowercased())
+    }
+}
+
+extension APIClient {
+    /// @-delegation to another pane (web sendDelegation).
+    func delegateMessage(caller: String, target: String, text: String) async throws {
+        try await extSendVoid(try extRequest(
+            "/api/relay/message", method: "POST",
+            jsonBody: ["caller": caller, "target": target, "text": text,
+                       "submit": true, "delegate": true,
+                       "agent_only": true, "return_result": true]))
+    }
+
+    /// Attachment bytes: GET /api/panes/{id}/uploads/{name}
+    /// (`thumb` asks for the 320px sidecar preview).
+    func uploadData(pane: Pane, name: String, thumb: Bool = false) async throws -> Data {
+        let encoded = name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? name
+        return try await extSendData(try extRequest(
+            "/api/panes/\(pane.encodedId)/uploads/\(encoded)",
+            query: thumb ? [URLQueryItem(name: "thumb", value: "1")] : []))
+    }
+
+    func uploadThumb(pane: Pane, name: String) async throws -> Data {
+        try await uploadData(pane: pane, name: name, thumb: true)
+    }
+
+    /// Download an uploaded attachment to a temp file for
+    /// ShareLink (share / save to Files or Photos).
+    func downloadUpload(pane: Pane, name: String) async throws -> URL {
+        let data = try await uploadData(pane: pane, name: name)
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tmuxweb-downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent(name.isEmpty ? "file" : name)
+        try data.write(to: dest, options: .atomic)
+        return dest
+    }
+}
+
+struct MessageRow: View {
+    let client: APIClient
+    let pane: Pane
+    let message: ChatMessage
+    var highlighted = false
+    /// Search pieces to mark inline; non-empty only on hits.
+    var highlightPieces: [String] = []
+    var highlightStrong = false
+    var onEdit: ((String) -> Void)?
+
+    var body: some View {
+        if let wire = RelayWire.parse(message) {
+            RelayWireRow(wire: wire)
+        } else if message.role == "activity" || message.role == "audit" {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: message.role == "audit" ? "checkmark.shield" : "bolt")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(plainHighlighted(message.text ?? ""))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                timestampLabel
+            }
+            .padding(.horizontal, 4)
+        } else if message.role == "delivery" {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "paperplane.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("已交付").font(.caption2.weight(.semibold)).foregroundStyle(.green)
+                    if let text = message.text, !text.isEmpty {
+                        MarkdownView(text: text,
+                                     highlightPieces: highlightPieces,
+                                     highlightStrong: highlightStrong,
+                                     imageResolver: resolveChatImage)
+                    }
+                }
+                Spacer()
+                timestampLabel
+            }
+            .padding(10)
+            .background(Color.green.opacity(0.07),
+                        in: RoundedRectangle(cornerRadius: 10))
+        } else if message.isSystemNotice {
+            // status / interaction rows: centered system capsule.
+            HStack {
+                Spacer()
+                Text(plainHighlighted(message.text ?? message.kind ?? ""))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(.quaternary, in: Capsule())
+                Spacer()
+            }
+        } else {
+            // Muse style: assistant/tool plain full-width text,
+            // user right-aligned soft bubble.
+            Group {
+                if isUser {
+                    HStack(alignment: .bottom, spacing: 0) {
+                        Spacer(minLength: 56)
+                        VStack(alignment: .trailing, spacing: 3) {
+                            userBubble
+                            if message.failed == true { failedLabel }
+                            timestampLabel
+                        }
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if message.role == "tool" || message.failed == true {
+                            HStack(spacing: 6) {
+                                if message.role == "tool" {
+                                    Text(roleLabel)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                if message.failed == true { failedLabel }
+                            }
+                        }
+                        if !bodyText.isEmpty {
+                            MarkdownView(text: bodyText,
+                                         highlightPieces: highlightPieces,
+                                         highlightStrong: highlightStrong,
+                                         imageResolver: resolveChatImage)
+                                .foregroundStyle(Color.twLabel)
+                                .padding(highlighted ? 8 : 0)
+                                .background(highlighted ? Color.yellow.opacity(0.14) : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        if !bodyText.isEmpty {
+                            RelatedFilesView(client: client, pane: pane, text: bodyText)
+                        }
+                        timestampLabel
+                        if message.turnFinal == true {
+                            Divider().padding(.top, 6)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .contextMenu {
+                Button {
+                    UIPasteboard.general.string = message.text ?? ""
+                } label: {
+                    Label("复制", systemImage: "doc.on.doc")
+                }
+                if message.role == "user" {
+                    Button {
+                        onEdit?(message.text ?? "")
+                    } label: {
+                        Label("编辑重发", systemImage: "pencil")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Markdown local image: absolute / ~/ paths go to the raw
+    /// endpoint as-is (server expands ~ against the pane host),
+    /// relative paths join the pane cwd; a bare file name falls
+    /// back to the uploads endpoint.
+    private func resolveChatImage(_ source: String) async -> UIImage? {
+        let candidates: [String]
+        if source.hasPrefix("/") || source.hasPrefix("~/") {
+            candidates = [source]
+        } else if let base = pane.path, !base.isEmpty {
+            candidates = [base + "/" + source, source]
+        } else {
+            candidates = [source]
+        }
+        for path in candidates {
+            if let data = try? await client.rawFileData(pane: pane, path: path),
+               let image = UIImage(data: data) {
+                return image
+            }
+        }
+        let name = (source as NSString).lastPathComponent
+        if let data = try? await client.uploadData(pane: pane, name: name) {
+            return UIImage(data: data)
+        }
+        return nil
+    }
+
+    private func plainHighlighted(_ text: String) -> AttributedString {
+        InlineMarkdown.applyingHighlight(
+            to: AttributedString(text),
+            pieces: highlightPieces, strong: highlightStrong)
+    }
+
+    private var failedLabel: some View {
+        Label("失败", systemImage: "exclamationmark.triangle.fill")
+            .font(.caption2)
+            .foregroundStyle(.red)
+    }
+
+    private var userBubble: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !attachmentNames.isEmpty {
+                attachmentChips
+            }
+            if !bodyText.isEmpty {
+                MarkdownView(text: bodyText,
+                             highlightPieces: highlightPieces,
+                             highlightStrong: highlightStrong,
+                             imageResolver: resolveChatImage)
+            }
+        }
+        .foregroundStyle(Color.twLabel)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .glassUserBubble(highlighted: highlighted,
+                         failed: message.failed == true)
+    }
+
+    /// Parse the leading `user uploaded file “a & b”` line (web
+    /// composer format) back into attachment names.
+    private var attachmentNames: [String] {
+        guard message.role == "user",
+              let first = (message.text ?? "").components(separatedBy: "\n").first,
+              first.hasPrefix("user uploaded file \u{201C}"),
+              first.hasSuffix("\u{201D}") else { return [] }
+        let inner = first.dropFirst("user uploaded file \u{201C}".count).dropLast()
+        return inner.components(separatedBy: " & ")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Message text minus the attachment announcement line.
+    private var bodyText: String {
+        let text = message.text ?? ""
+        guard !attachmentNames.isEmpty else { return text }
+        let lines = text.components(separatedBy: "\n")
+        return lines.dropFirst()
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var attachmentChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(attachmentNames, id: \.self) { name in
+                    AttachmentChip(client: client, pane: pane, name: name)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var timestampLabel: some View {
+        if let date = Self.parseTimestamp(message.timestamp) {
+            Text(date, format: .dateTime.hour().minute())
+                .font(.caption2.monospaced())
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private static func parseTimestamp(_ raw: String?) -> Date? {
+        guard let raw, !raw.isEmpty else { return nil }
+        if let epoch = Double(raw) {
+            return Date(timeIntervalSince1970: epoch > 1e12 ? epoch / 1000 : epoch)
+        }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = iso.date(from: raw) { return date }
+        iso.formatOptions = [.withInternetDateTime]
+        return iso.date(from: raw)
+    }
+
+    private var roleLabel: String {
+        switch message.role {
+        case "user": return "你"
+        case "assistant": return "助手"
+        case "tool": return "工具"
+        default: return message.role ?? "—"
+        }
+    }
+
+    private var isUser: Bool { message.role == "user" }
+}
+
+struct AttachmentChip: View {
+    let client: APIClient
+    let pane: Pane
+    let name: String
+    @State private var thumb: UIImage?
+    @State private var fullImage: UIImage?
+    @State private var shareURL: URL?
+    @State private var showFull = false
+    @State private var loading = false
+    @State private var error: String?
+
+    private var isImage: Bool {
+        ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif"]
+            .contains((name as NSString).pathExtension.lowercased())
+    }
+
+    var body: some View {
+        Button {
+            Task { await open() }
+        } label: {
+            HStack(spacing: 6) {
+                if let thumb {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                } else if loading {
+                    ProgressView().frame(width: 44, height: 44)
+                } else {
+                    Image(systemName: isImage ? "photo" : "doc")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                }
+                Text(name).font(.caption).lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isImage ? "图片 \(name)，点击放大" : "附件 \(name)，点击下载")
+        .contextMenu {
+            Button {
+                Task { await share() }
+            } label: {
+                Label("分享 / 保存", systemImage: "square.and.arrow.up")
+            }
+        }
+        .task {
+            guard isImage, thumb == nil,
+                  let data = try? await client.uploadThumb(pane: pane, name: name) else { return }
+            thumb = UIImage(data: data)
+        }
+        .fullScreenCover(isPresented: $showFull) {
+            if let fullImage {
+                FullScreenImageView(image: fullImage, title: name, shareURL: shareURL)
+            }
+        }
+        .sheet(item: $shareItem) { item in
+            ShareSheet(url: item.url)
+        }
+        .alert("无法打开", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("好") { error = nil }
+        } message: {
+            Text(error ?? "")
+        }
+    }
+
+    @State private var shareItem: ShareFileItem?
+
+    private func open() async {
+        if isImage {
+            if fullImage == nil {
+                loading = true
+                defer { loading = false }
+                do {
+                    let data = try await client.uploadData(pane: pane, name: name)
+                    guard let image = UIImage(data: data) else {
+                        error = "图片无法解码：\(name)"
+                        return
+                    }
+                    fullImage = image
+                    shareURL = try? await client.downloadUpload(pane: pane, name: name)
+                } catch {
+                    self.error = error.localizedDescription
+                    return
+                }
+            }
+            showFull = true
+        } else {
+            await share()
+        }
+    }
+
+    private func share() async {
+        loading = true
+        defer { loading = false }
+        do {
+            shareItem = ShareFileItem(url: try await client.downloadUpload(pane: pane, name: name))
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+private struct ShareFileItem: Identifiable {
+    let url: URL
+    var id: String { url.path }
+}
+
+private struct ShareSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+
+
+// MARK: - Optimistic bubbles
+
+struct OptimisticMessage: Identifiable {
+    enum State {
+        case sending
+        case submitted
+        case retrying(presses: Int)
+        case failed(String)
+    }
+
+    let id: UUID
+    var text: String
+    var state: State
+    let createdAt: Date
+}
+
+struct OptimisticRow: View {
+    let bubble: OptimisticMessage
+    var onResend: () -> Void
+
+    var body: some View {
+        // Same iMessage bubble as a landed user message.
+        HStack(alignment: .bottom, spacing: 0) {
+            Spacer(minLength: 56)
+            VStack(alignment: .trailing, spacing: 3) {
+                if !bubble.text.isEmpty {
+                    MarkdownView(text: bubble.text)
+                        .foregroundStyle(Color.twLabel)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .glassUserBubble(failed: isFailed)
+                }
+                HStack(spacing: 6) {
+                    statusLabel
+                    Text(bubble.createdAt, format: .dateTime.hour().minute())
+                        .font(.caption2.monospaced()).foregroundStyle(.tertiary)
+                    if case .failed = bubble.state {
+                        Button("重发", action: onResend)
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+            }
+        }
+        .opacity(isPending ? 0.75 : 1)
+    }
+
+    private var isFailed: Bool {
+        if case .failed = bubble.state { return true }
+        return false
+    }
+
+    private var isPending: Bool {
+        switch bubble.state {
+        case .sending, .retrying: return true
+        case .submitted, .failed: return false
+        }
+    }
+
+    @ViewBuilder
+    private var statusLabel: some View {
+        switch bubble.state {
+        case .sending:
+            HStack(spacing: 3) {
+                ProgressView().controlSize(.mini)
+                Text("发送中…")
+            }
+            .font(.caption2).foregroundStyle(.secondary)
+        case .submitted:
+            Label("已提交", systemImage: "checkmark")
+                .font(.caption2).foregroundStyle(.secondary)
+        case .retrying(let presses):
+            HStack(spacing: 3) {
+                ProgressView().controlSize(.mini)
+                Text(presses > 0 ? "服务器重试发送中（第 \(presses) 次）…" : "服务器重试发送中…")
+            }
+            .font(.caption2).foregroundStyle(.orange)
+        case .failed(let reason):
+            Label(reason, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption2).foregroundStyle(.red)
+                .lineLimit(2)
+        }
+    }
+}
+
+// MARK: - Attachment upload with progress
+
+/// URLSession delegate reporting upload byte progress; the task is
+/// driven through a continuation so callers stay async.
+private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    var onProgress: ((Double) -> Void)?
+    var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+    private var received = Data()
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didSendBodyData bytesSent: Int64,
+                    totalBytesSent: Int64,
+                    totalBytesExpectedToSend: Int64) {
+        guard totalBytesExpectedToSend > 0 else { return }
+        onProgress?(Double(totalBytesSent) / Double(totalBytesExpectedToSend))
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        received.append(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        if let error {
+            continuation?.resume(throwing: error)
+        } else if let response = task.response {
+            continuation?.resume(returning: (received, response))
+        } else {
+            continuation?.resume(throwing: APIError.http(0, "上传无响应"))
+        }
+        continuation = nil
+    }
+}
+
+extension APIClient {
+    /// Upload into `<pane cwd>/upload_files/` reporting 0...1
+    /// progress. Files over the single-shot cap fall back to the
+    /// chunked uploader with coarse per-chunk progress.
+    func uploadAttachmentWithProgress(
+        pane: Pane, data: Data, name: String,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> String {
+        var cwd = pane.path ?? ""
+        if cwd.isEmpty {
+            cwd = try await listFiles(pane: pane).path
+        }
+        let directory = cwd.hasSuffix("/") ? cwd + "upload_files" : cwd + "/upload_files"
+        if data.count > 16 * 1024 * 1024 {
+            _ = try await uploadData(pane: pane, data: data, name: name, directory: directory)
+            onProgress(1)
+            return name
+        }
+        var req = try extRequest(
+            "/api/panes/\(pane.encodedId)/files/upload", method: "PUT",
+            query: [URLQueryItem(name: "name", value: name),
+                    URLQueryItem(name: "dir", value: directory),
+                    URLQueryItem(name: "offset", value: "0"),
+                    URLQueryItem(name: "total", value: String(data.count))])
+        req.httpBody = data
+        let delegate = UploadProgressDelegate()
+        delegate.onProgress = onProgress
+        let cfg = URLSessionConfiguration.default
+        cfg.httpCookieStorage = .shared
+        cfg.timeoutIntervalForRequest = 300
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let (body, response) = try await withCheckedThrowingContinuation {
+            (cont: CheckedContinuation<(Data, URLResponse), Error>) in
+            delegate.continuation = cont
+            session.dataTask(with: req).resume()
+        }
+        try extCheck(response, data: body)
+        onProgress(1)
+        return name
+    }
+
+    /// Remove an uploaded attachment (server only allows
+    /// upload_files/ single-level names here).
+    func deleteUpload(pane: Pane, name: String) async throws {
+        var cwd = pane.path ?? ""
+        if cwd.isEmpty {
+            cwd = try await listFiles(pane: pane).path
+        }
+        let directory = cwd.hasSuffix("/") ? cwd + "upload_files" : cwd + "/upload_files"
+        try await extSendVoid(try extRequest(
+            "/api/panes/\(pane.encodedId)/files/upload", method: "DELETE",
+            query: [URLQueryItem(name: "name", value: name),
+                    URLQueryItem(name: "dir", value: directory)]))
+    }
+}
