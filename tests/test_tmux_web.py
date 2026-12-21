@@ -2503,6 +2503,21 @@ class TmuxWebTests(unittest.TestCase):
         self.assertEqual(self.tmux.keys, [])
         self.assertEqual(self.client.post(path, json=[{"pane": "%4", "terms":["a"]}]*9).status_code, 422)
 
+    def test_sidebar_search_han_variants_preserve_text_and_reuse_cache(self):
+        self.login()
+        self.tmux.panes[0].update(provider="hermes")
+        text = "😀後臺回覆：已恢复连接 [build.2]"
+        self.tmux.transcript = mock.Mock(return_value={"messages":[{"text":text}]})
+        def search(terms, cached=True):
+            path = "/api/search/pane-content" + ("?cached_only=1" if cached else "")
+            return self.client.post(path, json=[{"pane":"%4","terms":terms}]).json()["results"][0]["snippet"]
+        self.assertEqual(search(["后台回复", "恢復連接"], False), text)
+        self.assertEqual(search(["后臺*恢復", "[build.2]"]), text)
+        self.assertEqual(search(['"后台回覆：已恢復"']), text)
+        self.assertIsNone(search(["连接*後臺"]))
+        self.assertIsNone(search(["后台*build.3"]))
+        self.assertEqual(self.tmux.transcript.call_count, 1)
+
     def test_concurrent_sidebar_searches_share_a_transcript_read(self):
         from concurrent.futures import ThreadPoolExecutor
         self.tmux.panes[0].update(provider="hermes")

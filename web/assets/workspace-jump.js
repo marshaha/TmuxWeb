@@ -49,7 +49,7 @@ window.TmuxWorkspaceJump = {
       const keep = preserve ? matches[active]?.id : null;
       const query = input.value.trim().toLowerCase();
       const words = query.split(/\s+/).filter(Boolean);
-      const hits = index.filter(item => words.every(w => item.search.includes(w)));
+      const hits = index.filter(item => words.every(w => window.TmuxSearch.contains(item.search,w)));
       if (query) {
         const number = /^#?(\d+)$/.exec(query)?.[1];
         const rank = item => item.ref.toLowerCase() === query ? 0 : item.number === number ? 1 : 2;

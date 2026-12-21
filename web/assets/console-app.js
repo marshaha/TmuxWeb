@@ -2552,7 +2552,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     for(const group of $('model-groups').querySelectorAll('.model-group')){
       let shown=0;
       for(const item of group.querySelectorAll('.model-item')){
-        const hit=!q||item.textContent.toLowerCase().includes(q);
+        const hit=!q||window.TmuxSearch.contains(item.textContent.toLowerCase(),q);
         item.style.display=hit?'':'none';if(hit)shown++;}
       group.style.display=shown?'':'none';
       if(q)group.classList.toggle('open',shown>0);}}
@@ -5079,15 +5079,15 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const eligible = p => p.id !== selected && !dshPane(p.id) && (p.provider || /^(codex|claude|claude-code|hermes|kimi|gemini|opencode)$/i.test(p.command));
     const matches=(panes||[]).filter(p => p?.id && (!addressing || eligible(p))).filter(p=>{
       if(!q)return true;
-      return [p.custom_name,p.title,p.target,p.command,p.session,p.host_name,p.host_id,p.prefix,p.id,paneLabel(p),p.number,...groups(p)]
-        .filter(Boolean).join(' ').toLowerCase().includes(q);
+      return window.TmuxSearch.contains([p.custom_name,p.title,p.target,p.command,p.session,p.host_name,p.host_id,p.prefix,p.id,paneLabel(p),p.number,...groups(p)]
+        .filter(Boolean).join(' ').toLowerCase(),q);
     });
     const rank = p => (String(p.number)===q.replace(/^#/,'') ? 2 : 0) + Number(groups(p).some(name=>mine.includes(name)));
     return matches.sort((a,b)=>rank(b)-rank(a));
   }
   function filterCommandCompletions(query){
     const q=String(query||'').trim().toLowerCase();
-    return inputCommands().filter(c=>!q||c.label.toLowerCase().includes(q)||c.key.includes(q));
+    return inputCommands().filter(c=>!q||window.TmuxSearch.contains(c.label.toLowerCase(),q)||c.key.includes(q));
   }
   const skillPrefixes={codex:'$',hermes:'/skill ',claude:'/',kimi:'/skill:',dsh:'/'};
   function installedSkills(data){
@@ -5156,10 +5156,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }
     const q=query.toLowerCase();
     const skills=(atStart || catalog.inline)?catalog.items.filter(item=>
-      item.label.toLowerCase().includes(q) || item.text.trim().slice(1).toLowerCase().startsWith(q)):[];
+      window.TmuxSearch.contains(item.label.toLowerCase(),q) || item.text.trim().slice(1).toLowerCase().startsWith(q)):[];
     const normalized=q.replaceAll('_','-');
     const commands=atStart?(catalog.commands||[]).filter(item=>
-      item.label.toLowerCase().replaceAll('_','-').includes(normalized)):[];
+      window.TmuxSearch.contains(item.label.toLowerCase().replaceAll('_','-'),normalized)):[];
     return {items:q?commands.concat(skills):skills.concat(commands),hint:catalog.hint};
   }
   function applyCompletion(text,cursor,match,replacement){

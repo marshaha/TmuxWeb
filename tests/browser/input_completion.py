@@ -26,6 +26,7 @@ def main():
             fixture.login()
             panes = [dict(fixture.tmux.panes[0], id=f"%{i}", number=i, provider=providers[(i-1)%4],
                           title=f"pane-{i}-" + "x" * 90) for i in range(1, 9)]
+            panes[1]['title'] = '後臺處理'
             panes[7]['prefix'] = 'robo'
             fixture.tmux.panes = panes
             browser = pw.chromium.launch()
@@ -56,6 +57,9 @@ def main():
                 expect(page.locator("#selected-number")).to_contain_text("1")
                 field = page.locator("#input")
                 selected = page.locator('#input-complete [aria-selected="true"]')
+                field.fill("draft @后台处理")
+                expect(page.locator("#input-complete .complete-item")).to_have_count(1)
+                expect(selected).to_contain_text("後臺處理")
                 field.fill("draft @")
                 for key, index in (("ArrowDown", 1), ("ArrowDown", 2), ("ArrowUp", 1)):
                     field.press(key)

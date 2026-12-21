@@ -262,8 +262,9 @@ def main():
             page.locator("#ts-close").click()
             expect(page.locator("#ts-dialog")).not_to_be_visible()
             assert settings.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
-            page.locator("#q").fill("休眠 唤醒")
+            page.locator("#q").fill("休眠 喚醒")
             expect(page.locator("#results .hit-snippet mark")).to_have_count(2)
+            expect(page.locator("#results .hit-snippet mark").first).to_have_text("唤醒")
             assert page.locator("#results img").count()==0
             assert page.locator("#results").evaluate("el=>el.scrollWidth<=el.clientWidth+1")
             page.locator("#q").press("Escape")

@@ -36,7 +36,7 @@ def main():
     fixture = TmuxWebTests()
     with patch.dict(os.environ, {"TMUX_WEB_SEARCH_CACHE_SECONDS":"0"}):
         fixture.setUp()
-    marker = "MCPHub <img> " + "x" * 190
+    marker = "MCPHub <img> 後臺回覆 " + "x" * 190
     original = fixture.tmux.panes[0]
     panes = [dict(original, id=f"%{i}", pane_pid=str(1000 + i), command="hermes",
                   title="普通会话", provider="hermes", number=369 if i == 442 else i)
@@ -106,11 +106,13 @@ def main():
             field = page.locator("#pane-search")
             count = page.locator("#pane-search-count")
             progress = page.locator("#pane-search-progress")
-            page.evaluate("""() => TmuxPaneCache.saveTranscript('%442', {panePid:'1442', messages:[{text:'browsercached'}]})""")
+            page.evaluate("""() => TmuxPaneCache.saveTranscript('%442', {panePid:'1442', messages:[{text:'browsercached 会话记录'}]})""")
             field.fill("#369 browsercached")
             expect(count).to_have_text("命中 1 个")
             expect(progress).to_contain_text("浏览器缓存命中 1")
             assert not cache_checks and not batches
+            field.fill("#369 會話記錄")
+            expect(page.locator(".pane-search-snippet mark")).to_have_text("会话记录")
             field.fill("#369 bro*cached")
             expect(page.locator(".pane-search-snippet mark")).to_have_count(2)
             assert not cache_checks and not batches
@@ -133,6 +135,8 @@ def main():
             field.fill("#369 mcphub")
             expect(count).to_have_text("命中 1 个")
             assert batches[-1] == ["%442"]
+            field.fill("#369 后台回复")
+            expect(snippet.locator("mark")).to_have_text("後臺回覆")
             field.fill("#369 MCP*<img>")
             expect(snippet.locator("mark")).to_have_count(2)
             assert snippet.locator("img").count()==0
