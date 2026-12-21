@@ -53,7 +53,62 @@ struct SettingsView: View {
                     }
                 }
             }
-            Section("服务器") {
+            Section("功能") {
+                // Moved out of the sidebar … menu (lower-frequency
+                // destinations belong in Settings).
+                NavigationLink {
+                    AdminView(api: api)
+                } label: {
+                    Label("主机与系统", systemImage: "server.rack")
+                }
+                NavigationLink {
+                    AdminDeepView(api: api)
+                } label: {
+                    Label("系统深度", systemImage: "wrench.and.screwdriver")
+                }
+                NavigationLink {
+                    AdminView(api: api, initialSection: .sleep)
+                        .navigationTitle("会话休眠")
+                        .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    Label("会话休眠", systemImage: "moon.zzz")
+                }
+                NavigationLink {
+                    AdminView(api: api, initialSection: .snapshots)
+                        .navigationTitle("对话快照与恢复")
+                        .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    Label("对话快照", systemImage: "clock.arrow.circlepath")
+                }
+                NavigationLink {
+                    ImportedChatsView(api: api)
+                } label: {
+                    Label("导入的分享", systemImage: "square.and.arrow.down")
+                }
+                NavigationLink {
+                    AgentsView(api: api, paneId: nil)
+                } label: {
+                    Label("Agent 调用", systemImage: "arrow.triangle.branch")
+                }
+                NavigationLink {
+                    SharesView(api: api)
+                } label: {
+                    Label("分享链接", systemImage: "link")
+                }
+                NavigationLink {
+                    BotsView(api: api, hosts: [],
+                             onOpenPane: { _ in })
+                } label: {
+                    Label("Bots", systemImage: "person.2")
+                }
+                NavigationLink {
+                    ShareGuestView(serverURL: api.config.baseURL)
+                } label: {
+                    Label("打开分享链接", systemImage: "link.badge.plus")
+                }
+            }
+            Section {
+                DisclosureGroup("服务器信息") {
                 LabeledContent("地址", value: api.config.baseURL.absoluteString)
                 LabeledContent("凭据类型",
                                value: api.config.usesToken ? "API token" : "登录密码")
@@ -61,6 +116,23 @@ struct SettingsView: View {
                 LabeledContent("App 版本", value: Self.appVersion)
                 if let release = settings?.release {
                     LabeledContent("Release", value: release)
+                }
+                                if let hosts = settings?.hosts {
+                    LabeledContent("主机数", value: String(hosts))
+                }
+                if let source = settings?.passwordSource {
+                    LabeledContent("密码来源", value: source)
+                }
+                if let token = settings?.apiToken {
+                    LabeledContent("API token",
+                                   value: token ? "已配置" : "未配置")
+                }
+                if settings == nil && error == nil {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("加载中…").foregroundStyle(.secondary)
+                    }
+                }
                 }
             }
             Section {
@@ -119,67 +191,6 @@ struct SettingsView: View {
                     }
                 }
             }
-            Section("功能") {
-                // Moved out of the sidebar … menu (lower-frequency
-                // destinations belong in Settings).
-                NavigationLink {
-                    AdminView(api: api)
-                } label: {
-                    Label("主机与系统", systemImage: "server.rack")
-                }
-                NavigationLink {
-                    AdminDeepView(api: api)
-                } label: {
-                    Label("系统深度", systemImage: "wrench.and.screwdriver")
-                }
-                NavigationLink {
-                    AdminView(api: api, initialSection: .sleep)
-                        .navigationTitle("会话休眠")
-                        .navigationBarTitleDisplayMode(.inline)
-                } label: {
-                    Label("会话休眠", systemImage: "moon.zzz")
-                }
-                NavigationLink {
-                    AdminView(api: api, initialSection: .snapshots)
-                        .navigationTitle("对话快照与恢复")
-                        .navigationBarTitleDisplayMode(.inline)
-                } label: {
-                    Label("对话快照", systemImage: "clock.arrow.circlepath")
-                }
-                NavigationLink {
-                    ImportedChatsView(api: api)
-                } label: {
-                    Label("导入的分享", systemImage: "square.and.arrow.down")
-                }
-                NavigationLink {
-                    AgentsView(api: api, paneId: nil)
-                } label: {
-                    Label("Agent 调用", systemImage: "arrow.triangle.branch")
-                }
-                NavigationLink {
-                    ShareGuestView(serverURL: api.config.baseURL)
-                } label: {
-                    Label("打开分享链接", systemImage: "link.badge.plus")
-                }
-            }
-            Section("服务端配置") {
-                if let hosts = settings?.hosts {
-                    LabeledContent("主机数", value: String(hosts))
-                }
-                if let source = settings?.passwordSource {
-                    LabeledContent("密码来源", value: source)
-                }
-                if let token = settings?.apiToken {
-                    LabeledContent("API token",
-                                   value: token ? "已配置" : "未配置")
-                }
-                if settings == nil && error == nil {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("加载中…").foregroundStyle(.secondary)
-                    }
-                }
-            }
             Section {
                 Text("账号与数据").font(.headline)
                 Button("修改登录密码") { showingChangePassword = true }
@@ -235,7 +246,7 @@ struct SettingsView: View {
             ChangePasswordView(api: api) {
                 notice = "密码已修改，其他设备需重新登录"
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .refreshable { await load() }
         .task { await load() }

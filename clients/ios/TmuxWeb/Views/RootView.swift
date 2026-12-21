@@ -131,7 +131,7 @@ struct MainTabView: View {
                         }
                     }
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .sheet(isPresented: Binding(
             get: { shareSlug != nil },
@@ -145,14 +145,14 @@ struct MainTabView: View {
                         }
                     }
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .sheet(isPresented: Binding(
             get: { importShareURL != nil },
             set: { if !$0 { importShareURL = nil } })) {
             ImportChatFormView(api: client,
                                initialURL: importShareURL ?? "") {}
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .onChange(of: model.pendingDeepLink) { _, link in
             if let link { consume(link) }
@@ -1087,10 +1087,12 @@ struct PaneListView: View {
         .background(Color.twSystemBackground)
     }
 
-    /// Lower-half controls, directly above the shell bottom
-    /// bar: 主机|项目|Bot segment, then # jump + … on one row.
+    /// Bottom controls: 主机|项目|Bot segment with
+    /// expand/collapse-all on its right. # jump and 更多 are
+    /// gone (search replaces jump; share/bots/projects live
+    /// in Settings 功能).
     private var drawerBottomControls: some View {
-        VStack(spacing: 8) {
+        HStack(spacing: 8) {
             Picker("分组", selection: Binding(
                 get: { groupMode },
                 set: { groupMode = $0 })) {
@@ -1099,27 +1101,22 @@ struct PaneListView: View {
                 }
             }
             .pickerStyle(.segmented)
-            HStack(spacing: 4) {
-                Button { showJump = true } label: {
-                    Label("按编号跳转", systemImage: "number")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .frame(height: 32)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                Spacer()
-                Menu {
-                    drawerMenuItems
-                } label: {
-                    Label("更多", systemImage: "ellipsis")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .frame(height: 32)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("更多")
+            Button { setAllExpanded(true) } label: {
+                Image(systemName: "chevron.down.circle")
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("展开全部")
+            Button { setAllExpanded(false) } label: {
+                Image(systemName: "chevron.right.circle")
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("折叠全部")
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
@@ -1156,7 +1153,7 @@ struct PaneListView: View {
                             }
                         }
                 }
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large])
             }
             .sheet(item: $drawerSheet) { sheet in
                 NavigationStack {
@@ -1169,7 +1166,7 @@ struct PaneListView: View {
                             }
                         }
                 }
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large])
             }
             .sheet(item: $presentedImport) { chat in
                 NavigationStack {
@@ -1180,7 +1177,7 @@ struct PaneListView: View {
                             }
                         }
                 }
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large])
             }
     }
 
@@ -1287,7 +1284,7 @@ struct PaneListView: View {
                         }
                     }
                 }
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large])
             }
     }
 
@@ -1433,7 +1430,7 @@ struct PaneListView: View {
                         importedChats = imported.chats ?? []
                     }
                 }
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large])
             }
             .confirmationDialog("移除「\(removingImport?.displayName ?? "")」？",
                                 isPresented: Binding(
@@ -1474,7 +1471,7 @@ struct PaneListView: View {
                             }
                         }
                 }
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large])
             }
             .confirmationDialog("关闭窗格？", isPresented: Binding(
                 get: { closeCandidate != nil },
@@ -1492,7 +1489,7 @@ struct PaneListView: View {
                     showNewSession = false
                     Task { await load(refresh: true) }
                 }
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large])
             }
             .fullScreenCover(item: $gridPane) { pane in
                 NavigationStack {
@@ -1501,7 +1498,7 @@ struct PaneListView: View {
             }
             .sheet(item: $sheetKind) { kind in
                 sheetContent(kind)
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large])
             }
     }
 
@@ -1516,7 +1513,7 @@ struct PaneListView: View {
             }
             .sheet(item: $botActivity) { target in
                 botActivityContent(target)
-                .presentationDetents([.medium, .large])
+                .presentationDetents([.large])
             }
             .task(id: search) { await sidebarContentSearch() }
             .onChange(of: search) { _, _ in
@@ -3719,7 +3716,7 @@ struct PaneDetailView: View {
                     .navigationTitle("文件")
                     .toolbar { closeButton { showFiles = false } }
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .sheet(isPresented: $showModels) {
             NavigationStack {
@@ -3727,7 +3724,7 @@ struct PaneDetailView: View {
                     .navigationTitle("模型")
                     .toolbar { closeButton { showModels = false } }
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .sheet(isPresented: $showShares) {
             NavigationStack {
@@ -3735,7 +3732,7 @@ struct PaneDetailView: View {
                     .navigationTitle("分享链接")
                     .toolbar { closeButton { showShares = false } }
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .sheet(isPresented: $showActions) {
             NavigationStack {
@@ -3743,7 +3740,7 @@ struct PaneDetailView: View {
                     .navigationTitle("窗格管理")
                     .toolbar { closeButton { showActions = false } }
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .sheet(isPresented: $showGit) {
             NavigationStack {
@@ -3751,7 +3748,7 @@ struct PaneDetailView: View {
                     .navigationTitle("Git")
                     .toolbar { closeButton { showGit = false } }
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .sheet(isPresented: $showHandoff) {
             NavigationStack {
@@ -3759,7 +3756,7 @@ struct PaneDetailView: View {
                     .navigationTitle("交接会话")
                     .toolbar { closeButton { showHandoff = false } }
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .sheet(isPresented: $showDiffReview) {
             NavigationStack {
@@ -3767,7 +3764,7 @@ struct PaneDetailView: View {
                     .navigationTitle("Diff 审查")
                     .toolbar { closeButton { showDiffReview = false } }
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .sheet(isPresented: $showApprovals) {
             NavigationStack {
@@ -3775,7 +3772,7 @@ struct PaneDetailView: View {
                     .navigationTitle("授权管理")
                     .toolbar { closeButton { showApprovals = false } }
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .sheet(isPresented: $showAgents) {
             NavigationStack {
@@ -3783,7 +3780,7 @@ struct PaneDetailView: View {
                     .navigationTitle("Agent 调用")
                     .toolbar { closeButton { showAgents = false } }
             }
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .task {
             if let recents = try? await client.recentList(limit: 50) {

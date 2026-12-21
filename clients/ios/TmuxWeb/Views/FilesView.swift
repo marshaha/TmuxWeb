@@ -178,7 +178,7 @@ struct FilesView: View {
                 }
             }
             .padding()
-            .presentationDetents([.height(180)])
+            .presentationDetents([.large])
         }
         .alert("重命名", isPresented: renamePresented, presenting: renameEntry) { entry in
             TextField("新名称", text: $renameText)

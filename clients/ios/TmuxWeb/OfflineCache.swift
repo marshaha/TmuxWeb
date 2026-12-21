@@ -135,6 +135,36 @@ enum OfflineCache {
              key: transcriptKey(paneId: paneId))
     }
 
+    /// Persist the merged in-memory tail after an incremental
+    /// append. Without this the cache only ever held the last
+    /// full response, so re-entering a chat seeded yesterday's
+    /// tail every time and today's messages had to reload.
+    static func saveTranscriptMessages(paneId: String,
+                                       messages: [ChatMessage],
+                                       provider: String?,
+                                       model: String?,
+                                       hasMore: Bool) {
+        let tail = messages.suffix(transcriptMessageLimit)
+        let rows: [[String: Any]] = tail.map { m in
+            var row: [String: Any] = ["id": m.id]
+            if let v = m.role { row["role"] = v }
+            if let v = m.text { row["text"] = v }
+            if let v = m.timestamp { row["timestamp"] = v }
+            if let v = m.kind { row["kind"] = v }
+            if let v = m.turnFinal { row["turn_final"] = v }
+            if let v = m.failed { row["failed"] = v }
+            return row
+        }
+        var object: [String: Any] = ["messages": rows,
+                                     "has_more": hasMore]
+        if let provider { object["provider"] = provider }
+        if let model { object["model"] = model }
+        if let data = try? JSONSerialization.data(
+            withJSONObject: object) {
+            save(data, key: transcriptKey(paneId: paneId))
+        }
+    }
+
     static func cachedTranscript(paneId: String) -> TranscriptResponse? {
         guard let data = load(key: transcriptKey(paneId: paneId),
                               maxAge: transcriptTTL) else { return nil }

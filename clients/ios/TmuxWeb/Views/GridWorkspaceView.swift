@@ -97,7 +97,7 @@ struct GridWorkspaceView: View {
         .onChange(of: panes.map(\.id)) { _, _ in normalizeSlots() }
         .sheet(item: $pickerSlot) { ref in
             panePicker(slot: ref.index)
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
         }
         .fullScreenCover(item: $maximized) { pane in
             NavigationStack {

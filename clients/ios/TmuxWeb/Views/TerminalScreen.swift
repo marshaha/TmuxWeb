@@ -83,7 +83,7 @@ struct TerminalScreen: View {
                 snippets.append(snippet)
                 TerminalStore.saveSnippets(snippets)
             }
-            .presentationDetents([.medium])
+            .presentationDetents([.large])
         }
         .sheet(isPresented: $showCustomize) {
             NavigationStack {
@@ -105,13 +105,13 @@ struct TerminalScreen: View {
                     }
                 }
             }
-            .presentationDetents([.medium])
+            .presentationDetents([.large])
         }
         .sheet(isPresented: $showPassword) {
             PasswordSendView { password in
                 bridge.sendInput(password + "\r")
             }
-            .presentationDetents([.medium])
+            .presentationDetents([.large])
         }
         .fileImporter(isPresented: $showFileImporter,
                       allowedContentTypes: [.item],
@@ -153,6 +153,10 @@ struct TerminalScreen: View {
         HStack(spacing: 2) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
+                    // Most used first, always on screen:
+                    // enter + ctrl+s without scrolling.
+                    keyButton("enter", "\r")
+                    keyButton("^S", "\u{13}", raw: true)
                     keyButton("esc", "\u{1B}")
                     keyButton("tab", "\t")
                     modButton("ctrl", armed: bridge.ctrlArmed) {
@@ -163,16 +167,12 @@ struct TerminalScreen: View {
                     }
                     keyButton("^C", "\u{03}", raw: true)
                     keyButton("^|", "\u{1C}", raw: true)
-                    keyButton("^S", "\u{13}", raw: true)
                     keyButton("^Z", "\u{1A}", raw: true)
                     if mainArrows {
                         keyButton("←", "\u{1B}[D")
                         keyButton("↑", "\u{1B}[A")
                         keyButton("↓", "\u{1B}[B")
                         keyButton("→", "\u{1B}[C")
-                    }
-                    if mainEnter {
-                        keyButton("enter", "\r")
                     }
                 }
                 .padding(.leading, 6)
