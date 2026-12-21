@@ -806,7 +806,7 @@ struct PaneListView: View {
         .scrollContentBackground(.hidden)
         .background(Color.twGroupedBackground)
         .environment(\.defaultMinListRowHeight, 36)
-        .listSectionSpacing(16)
+        .listSectionSpacing(6)
         .contentMargins(.top, 2, for: .scrollContent)
         // Clear the floating tab bar so the last rows are
         // never half-covered.
