@@ -270,13 +270,26 @@ struct ToolStep: Decodable, Identifiable {
     var name: String
     var status: String?
     var timestamp: String?
+    var returnedAt: String?
+    var program: String?
+    var action: String?
+    var batch: Int?
+    var agents: Int?
     var id: String { name + "|" + (timestamp ?? "") + "|" + (status ?? "") }
-    enum CodingKeys: String, CodingKey { case name, status, timestamp }
+    enum CodingKeys: String, CodingKey {
+        case name, status, timestamp, program, action, batch, agents
+        case returnedAt = "returned_at"
+    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = c.flexibleString(forKey: .name) ?? ""
         status = c.flexibleString(forKey: .status)
         timestamp = c.flexibleString(forKey: .timestamp)
+        returnedAt = c.flexibleString(forKey: .returnedAt)
+        program = c.flexibleString(forKey: .program)
+        action = c.flexibleString(forKey: .action)
+        batch = c.flexibleInt(forKey: .batch)
+        agents = c.flexibleInt(forKey: .agents)
     }
 }
 

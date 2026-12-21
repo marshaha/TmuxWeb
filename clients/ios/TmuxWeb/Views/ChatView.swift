@@ -175,12 +175,6 @@ struct ChatView: View {
                         }
                         let hitIds = searchHitIds
                         let pieces = searchPieces
-                        if let steps = toolSteps, let items = steps.items,
-                           !items.isEmpty,
-                           steps.anchor == nil
-                            || !messages.contains(where: { $0.id == steps.anchor }) {
-                            toolStepsCard(steps)
-                        }
                         ForEach(RelayTimeline.build(messages: messages, calls: relayCalls)) { item in
                             switch item {
                             case .message(let message):
@@ -191,11 +185,6 @@ struct ChatView: View {
                                            highlightStrong: message.id == currentSearchHitId,
                                            onEdit: { draft = $0 })
                                     .id(message.id)
-                                if let steps = toolSteps,
-                                   steps.anchor == message.id,
-                                   let items = steps.items, !items.isEmpty {
-                                    toolStepsCard(steps)
-                                }
                             case .relay(let call):
                                 RelayLedgerCard(client: client, pane: pane, call: call)
                                     .id(item.id)
@@ -221,6 +210,15 @@ struct ChatView: View {
                             .padding(10)
                             .background(Color.orange.opacity(0.08),
                                         in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        // 0.102.0: one activity card at the tail of
+                        // the latest turn only; sending the next
+                        // message (optimistic) removes it at once.
+                        if optimistic.isEmpty, let steps = toolSteps,
+                           let items = steps.items, !items.isEmpty,
+                           steps.anchor == messages.last(where: {
+                               $0.role == "user" })?.id {
+                            toolStepsCard(steps)
                         }
                         if waiting { progressLine }
                         if pane.hasTerminal {
@@ -1426,8 +1424,20 @@ struct ChatView: View {
     @ViewBuilder
     private func toolStepsCard(_ steps: ToolSteps) -> some View {
         let items = Array((steps.items ?? []).suffix(32))
-        if let last = items.last {
+        // Latest actual event; concurrent calls return out of order.
+        let last = items.max {
+            (Self.parseTimestamp($0.returnedAt ?? $0.timestamp) ?? .distantPast)
+                < (Self.parseTimestamp($1.returnedAt ?? $1.timestamp)
+                   ?? .distantPast)
+        }
+        if let last {
             let failed = items.filter { $0.status == "failed" }.count
+            let pending = items.filter { $0.status == "called" }.count
+            let lastAt = Self.parseTimestamp(last.returnedAt ?? last.timestamp)
+            let age = lastAt.map { Int(Date().timeIntervalSince($0)) }
+            let busy = waiting && messages.last?.turnFinal != true
+            let quiet = busy && (age ?? 0) >= 90
+            let state = quiet ? "等待更新" : busy ? "工作中" : "最近活动"
             VStack(alignment: .leading, spacing: 0) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
@@ -1438,21 +1448,25 @@ struct ChatView: View {
                         Image(systemName: toolStepsExpanded
                               ? "chevron.down" : "chevron.right")
                             .font(.caption2.weight(.semibold))
-                        Text("\(steps.truncated == true ? "最近 " : "")\(items.count) 步")
+                        Text(state)
                             .font(.caption.weight(.semibold))
-                        Text(Self.toolStepLabel(last.name))
+                            .foregroundStyle(quiet ? Color.orange
+                                             : busy ? Color.green
+                                             : Color.secondary)
+                        Text(Self.toolStepLabel(last))
                             .font(.caption)
                             .lineLimit(1)
                         Spacer()
-                        if failed > 0 {
-                            Text("\(failed) 项失败")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.red)
-                        } else {
-                            Text(Self.toolStepStatus(last.status))
-                                .font(.caption)
+                        if let age {
+                            Text(Self.toolStepAge(age))
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
+                        Text("\(steps.truncated == true ? "最近 " : "")\(items.count) 步 · \(Self.toolStepStatus(last.status))\(pending > 0 && last.status != "called" ? " · \(pending) 项未返回" : "")\(failed > 0 ? " · \(failed) 项失败" : "")")
+                            .font(.caption2)
+                            .foregroundStyle(failed > 0 ? Color.red
+                                             : Color.secondary)
+                            .lineLimit(1)
                     }
                     .foregroundStyle(.primary)
                     .contentShape(Rectangle())
@@ -1468,15 +1482,16 @@ struct ChatView: View {
                                 .font(.caption2)
                                 .foregroundStyle(step.status == "failed"
                                                  ? Color.red : Color.secondary)
-                            Text(Self.toolStepLabel(step.name))
+                            Text(Self.toolStepLabel(step))
                                 .font(.caption)
                                 .lineLimit(1)
                             Spacer()
-                            Text(Self.toolStepStatus(step.status))
+                            Text(Self.toolStepStatus(step.status)
+                                 + Self.toolStepDuration(step))
                                 .font(.caption2)
                                 .foregroundStyle(step.status == "failed"
                                                  ? Color.red : Color.secondary)
-                            if let at = Self.toolStepTime(step.timestamp) {
+                            if let at = Self.toolStepTime(step.returnedAt ?? step.timestamp) {
                                 Text(at).font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -1503,11 +1518,60 @@ struct ChatView: View {
         return f.string(from: date)
     }
 
-    /// Same label map as Web console-app.js stepLabel.
-    private static func toolStepLabel(_ name: String) -> String {
-        var short = name
-        if short.hasPrefix("functions.") {
-            short = String(short.dropFirst("functions.".count))
+    private static func toolStepAge(_ age: Int) -> String {
+        if age < 3 { return "刚刚" }
+        if age < 60 { return "\(age) 秒前" }
+        if age < 3600 { return "\(age / 60) 分钟前" }
+        return toolStepTime(ISO8601DateFormatter().string(
+            from: Date().addingTimeInterval(-Double(age)))) ?? ""
+    }
+
+    private static func toolStepDuration(_ step: ToolStep) -> String {
+        guard let start = parseTimestamp(step.timestamp),
+              let end = parseTimestamp(step.returnedAt) else { return "" }
+        let seconds = Int(end.timeIntervalSince(start).rounded())
+        return seconds >= 1 ? " · \(seconds)s" : ""
+    }
+
+    /// Same label maps as Web console-app.js stepLabel (0.102.0).
+    private static func toolStepLabel(_ step: ToolStep) -> String {
+        var short = step.name
+        for prefix in ["functions.", "collaboration."] {
+            if short.hasPrefix(prefix) {
+                short = String(short.dropFirst(prefix.count))
+            }
+        }
+        if let program = step.program {
+            let programs: [String: String] = [
+                "python": "运行 Python", "python3": "运行 Python",
+                "node": "运行脚本", "ruby": "运行脚本", "perl": "运行脚本",
+                "bash": "运行脚本", "sh": "运行脚本", "zsh": "运行脚本",
+                "ps": "查看进程", "top": "查看进程", "sleep": "等待",
+                "ls": "列出目录", "head": "读取文件", "cat": "读取文件",
+                "tail": "读取文件", "rg": "搜索内容", "grep": "搜索内容",
+                "find": "查找文件", "make": "构建项目", "cmake": "构建项目",
+                "ninja": "构建项目", "pytest": "运行测试",
+                "curl": "访问网络", "wget": "访问网络",
+                "ssh": "远程连接", "scp": "传输文件",
+            ]
+            return (programs[program] ?? "运行命令") + " · " + program
+        }
+        if short.lowercased() == "process_manage", let action = step.action {
+            let processes: [String: String] = [
+                "wait": "等待进程", "poll": "检查进程", "status": "检查进程",
+                "list": "列出进程", "log": "读取进程日志",
+                "logs": "读取进程日志", "kill": "终止进程",
+                "stop": "停止进程", "read": "读取进程输出",
+                "send": "发送进程输入", "write": "写入进程输入",
+                "submit": "提交进程输入",
+            ]
+            if let label = processes[action] {
+                return label + " · " + action
+            }
+        }
+        if short.lowercased() == "tool_call" {
+            return (step.batch ?? 0) > 1
+                ? "批量调用 \(step.batch ?? 0) 个工具" : "调用工具"
         }
         if short.hasPrefix("mcp__") {
             return "MCP · " + short.dropFirst(5)
@@ -1534,15 +1598,28 @@ struct ChatView: View {
             "web_extract": "读取网页", "fetchurl": "读取网页",
             "todowrite": "更新计划", "todo_write": "更新计划",
             "update_plan": "更新计划", "todo": "更新计划",
-            "task": "委派任务", "agent": "委派任务",
-            "spawn_agent": "委派任务", "delegate_task": "委派任务",
-            "wait": "检查进度", "wait_agent": "检查进度",
-            "write_stdin": "检查进度", "job_output": "检查进度",
+            "task": "派出子 Agent", "agent": "派出子 Agent",
+            "spawn_agent": "派出子 Agent", "delegate_task": "派出子 Agent",
+            "subagent": "派出子 Agent", "launch_agent": "派出子 Agent",
+            "createagent": "派出子 Agent", "runagent": "派出子 Agent",
+            "wait_agent": "等待子 Agent", "waitagent": "等待子 Agent",
+            "taskoutput": "等待子 Agent",
+            "send_input": "通知子 Agent", "send_message": "通知子 Agent",
+            "sendmessage": "通知子 Agent", "followup_task": "通知子 Agent",
+            "resume_agent": "恢复子 Agent",
+            "close_agent": "停止子 Agent", "interrupt_agent": "停止子 Agent",
+            "taskstop": "停止子 Agent",
+            "process_manage": "管理后台进程",
+            "wait": "检查进度", "write_stdin": "检查进度",
+            "job_output": "检查进度",
+            "multi_tool_use.parallel": "批量调用",
+            "image_generation": "生成图片",
         ]
+        let suffix = (step.agents ?? 0) > 1 ? " × \(step.agents ?? 0)" : ""
         if let action = actions[short.lowercased()] {
-            return action + " · " + short
+            return action + suffix + " · " + short
         }
-        return "调用工具 · " + short
+        return "调用工具" + suffix + " · " + short
     }
 
     /// Long-poll loop per CONTRACT.md: sig + since + wait.
