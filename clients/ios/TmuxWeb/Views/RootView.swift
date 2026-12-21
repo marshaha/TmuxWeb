@@ -15,53 +15,85 @@ struct RootView: View {
     }
 }
 
-/// Web console parity shell: home board, global search,
-/// needs-you inbox, settings. Opening a pane from home/search
-/// resolves the full Pane (capabilities etc.) from /api/hosts,
-/// falling back to a bare id pane when the host sweep misses it.
+/// Muse-style shell: the sidebar lives under the main
+/// surface and the two slide against each other — drag right
+/// (left edge) reveals the sidebar, drag/tap left returns to
+/// the conversation. No tab bar, no sidebar button: the
+/// gesture is the navigation. Settings/search/needs/home sit
+/// in the sidebar bottom bar. Cold start goes straight to
+/// the last conversation, or shows the sidebar when there is
+/// none. Wide layouts pin the sidebar open (workbench).
 struct MainTabView: View {
     @Environment(AppModel.self) private var model
     let client: APIClient
-    @State private var openedPane: Pane?
-    @State private var selectedTab = 0
+    @State private var currentPane: Pane?
+    @State private var sidebarOpen = false
+    @State private var dragX: CGFloat = 0
     @State private var shareSlug: String?
     @State private var importShareURL: String?
     @State private var needsBadge = 0
-    @State private var showSidebar = false
+    @State private var page: ShellPage?
+    @State private var restored = false
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
-    @AppStorage("appLayout") private var layoutRaw = AppLayout.auto.rawValue
+    @AppStorage("lastPaneId") private var lastPaneId = ""
 
-    private var theme: AppTheme { AppTheme(rawValue: themeRaw) ?? .warm }
+    enum ShellPage: String, Identifiable {
+        case home, search, needs, settings
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .home: return "主页"
+            case .search: return "搜索"
+            case .needs: return "待处理"
+            case .settings: return "设置"
+            }
+        }
+    }
 
     var body: some View {
         GeometryReader { geo in
-            let layout = AppLayout.effective(width: geo.size.width,
-                                             theme: theme)
-            Group {
-                if layout == .workbench {
-                    workbenchSplit
-                } else {
-                    tabShell(compact: layout == .compact)
-                }
+            let panelW = min(geo.size.width * 0.86, 360)
+            let pinned = geo.size.width > 700
+            let base = (pinned || sidebarOpen) ? panelW : 0
+            let offset = min(max(base + dragX, 0), panelW)
+            ZStack(alignment: .leading) {
+                sidebarColumn(panelW: panelW)
+                mainSurface
+                    .frame(width: geo.size.width,
+                           height: geo.size.height)
+                    .background(Color.twSystemBackground)
+                    .clipShape(RoundedRectangle(
+                        cornerRadius: offset > 0 ? 20 : 0))
+                    .shadow(color: .black.opacity(offset > 0 ? 0.25 : 0),
+                            radius: 16, x: -4)
+                    .offset(x: offset)
+                    .overlay {
+                        if sidebarOpen && !pinned {
+                            // Open state: tap or drag the exposed
+                            // main surface back over the sidebar.
+                            Color.black.opacity(0.18 * offset / panelW)
+                                .onTapGesture { setSidebar(false) }
+                                .gesture(slideGesture(panelW: panelW))
+                        }
+                    }
+                    .overlay(alignment: .leading) {
+                        if !sidebarOpen && !pinned {
+                            edgeHandle(panelW: panelW)
+                        }
+                    }
             }
-            .onChange(of: layout) { _, newLayout in
-                // Compact hides home/search; don't strand selection.
-                if newLayout == .compact && (selectedTab == 0 || selectedTab == 2) {
-                    selectedTab = 3
-                }
-            }
-            // Muse logic: no 窗格 tab — the pane tree lives in
-            // the left drawer, reachable from every tab by the
-            // edge swipe or the sidebar button in each tab bar.
-            .overlay(alignment: .leading) { edgeDrawerHandle }
-            .sessionDrawer(isPresented: $showSidebar) {
-                SessionSwitcherView(client: client, current: nil,
-                                    panes: [],
-                                    onClose: { showSidebar = false }) { pane in
-                    showSidebar = false
-                    openedPane = pane
-                }
+            .ignoresSafeArea(.container, edges: .bottom)
+        }
+        .sheet(item: $page) { page in
+            NavigationStack {
+                pageContent(page)
+                    .navigationTitle(page.title)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("关闭") { self.page = nil }
+                        }
+                    }
             }
         }
         .sheet(isPresented: Binding(
@@ -97,6 +129,7 @@ struct MainTabView: View {
         }
         .task {
             PushManager.shared.clearBadge()
+            await restoreLastPane()
             if let link = model.pendingDeepLink { consume(link) }
             if let paneId = PushManager.shared.pendingPaneId {
                 PushManager.shared.pendingPaneId = nil
@@ -104,101 +137,167 @@ struct MainTabView: View {
             }
             await pollWidgetData()
         }
-        .fullScreenCover(item: $openedPane) { pane in
-            NavigationStack {
-                PaneDetailView(client: client, pane: pane)
+    }
+
+    // MARK: - surfaces
+
+    private func sidebarColumn(panelW: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            SessionSwitcherView(client: client, current: currentPane,
+                                panes: [],
+                                onClose: { setSidebar(false) }) { pane in
+                select(pane)
             }
+            Divider()
+            sidebarBottomBar
         }
+        .frame(width: panelW)
+        .frame(maxHeight: .infinity)
+        .background(Color.twGroupedBackground)
     }
 
-    private struct TabSpec: Identifiable {
-        let tag: Int
-        let title: String
-        let icon: String
-        var id: Int { tag }
-    }
-
-    private var allTabs: [TabSpec] {
-        [TabSpec(tag: 0, title: "主页", icon: "house.fill"),
-         TabSpec(tag: 2, title: "搜索", icon: "magnifyingglass"),
-         TabSpec(tag: 3, title: "待处理", icon: "bell.fill"),
-         TabSpec(tag: 4, title: "设置", icon: "gearshape.fill")]
-    }
-
-    /// Compact (narrow): secondary home/search entries fold away,
-    /// like web compact moving top-bar buttons into 更多. The pane
-    /// tree remains available in the sidebar drawer.
-    private func tabShell(compact: Bool) -> some View {
-        TabView(selection: $selectedTab) {
-            ForEach(allTabs.filter { !compact || ($0.tag != 0 && $0.tag != 2) }) { tab in
-                tabContent(tab.tag)
-                    .tabItem { Label(tab.title, systemImage: tab.icon) }
-                    .tag(tab.tag)
-                    .badge(tab.tag == 3 ? needsBadge : 0)
-            }
+    /// Muse-style bottom bar: home / search / needs / settings
+    /// live in the sidebar, not a tab bar.
+    private var sidebarBottomBar: some View {
+        HStack(spacing: 0) {
+            bottomItem(.home, icon: "house", badge: 0)
+            bottomItem(.search, icon: "magnifyingglass", badge: 0)
+            bottomItem(.needs, icon: "bell", badge: needsBadge)
+            bottomItem(.settings, icon: "gearshape", badge: 0)
         }
+        .padding(.horizontal, 8)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
     }
 
-    /// Workbench (wide): sidebar + detail split instead of tab bar.
-    private var workbenchSplit: some View {
-        NavigationSplitView {
-            List(allTabs) { tab in
-                Button {
-                    selectedTab = tab.tag
-                } label: {
-                    HStack {
-                        Label(tab.title, systemImage: tab.icon)
-                        Spacer()
-                        if tab.tag == 3 && needsBadge > 0 {
-                            Text("\(needsBadge)")
-                                .font(.caption2.weight(.semibold))
+    private func bottomItem(_ target: ShellPage, icon: String,
+                            badge: Int) -> some View {
+        Button { page = target } label: {
+            VStack(spacing: 2) {
+                Image(systemName: icon)
+                    .font(.system(size: 19))
+                    .overlay(alignment: .topTrailing) {
+                        if badge > 0 {
+                            Text("\(badge)")
+                                .font(.system(size: 9, weight: .bold))
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
                                 .background(.red, in: Capsule())
+                                .offset(x: 10, y: -6)
                         }
                     }
-                }
-                .buttonStyle(.plain)
-                .listRowBackground(selectedTab == tab.tag
-                                   ? Color.accentColor.opacity(0.15) : nil)
+                Text(target.title).font(.caption2)
             }
-            .navigationTitle("TmuxWeb")
-        } detail: {
-            tabContent(selectedTab)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(target.title)
+    }
+
+    @ViewBuilder
+    private var mainSurface: some View {
+        NavigationStack {
+            if let pane = currentPane {
+                PaneDetailView(client: client, pane: pane,
+                               onPaneChange: { select($0, close: false) })
+                    .id(pane.id)
+            } else {
+                // No conversation yet: the sidebar is showing;
+                // behind it a quiet placeholder (Muse empty).
+                VStack(spacing: 10) {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.largeTitle).foregroundStyle(.tertiary)
+                    Text("从侧边栏选择一个会话")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
     }
 
     @ViewBuilder
-    private func tabContent(_ tag: Int) -> some View {
-        switch tag {
-        case 2:
-            NavigationStack {
-                SearchView(api: client, onOpenPane: open)
-                    .toolbar { sidebarToolbarItem }
-                    .navigationTitle("搜索")
-                    .navigationBarTitleDisplayMode(.inline)
+    private func pageContent(_ page: ShellPage) -> some View {
+        switch page {
+        case .home:
+            HomeView(api: client, onOpenPane: { id in
+                self.page = nil
+                open(id)
+            })
+        case .search:
+            SearchView(api: client, onOpenPane: { id in
+                self.page = nil
+                open(id)
+            })
+        case .needs:
+            NeedsYouView(client: client)
+        case .settings:
+            SettingsView(api: client, onSignOut: { model.signOut() })
+        }
+    }
+
+    // MARK: - slide gesture
+
+    private func setSidebar(_ open: Bool) {
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.92)) {
+            sidebarOpen = open
+            dragX = 0
+        }
+    }
+
+    /// Follow-finger slide: drag tracks 1:1, release snaps by
+    /// travel + predicted velocity (Muse feel).
+    private func slideGesture(panelW: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 8)
+            .onChanged { value in
+                dragX = value.translation.width
             }
-        case 3:
-            NavigationStack {
-                NeedsYouView(client: client)
-                    .toolbar { sidebarToolbarItem }
-                    .navigationTitle("待处理")
-                    .navigationBarTitleDisplayMode(.inline)
+            .onEnded { value in
+                let base = sidebarOpen ? panelW : 0
+                let projected = base + value.predictedEndTranslation.width
+                setSidebar(projected > panelW * 0.45)
             }
-        case 4:
-            NavigationStack {
-                SettingsView(api: client, onSignOut: { model.signOut() })
-                    .toolbar { sidebarToolbarItem }
-                    .navigationTitle("设置")
-                    .navigationBarTitleDisplayMode(.inline)
-            }
-        default:
-            NavigationStack {
-                HomeView(api: client, onOpenPane: open)
-                    .toolbar { sidebarToolbarItem }
-                    .navigationTitle("主页")
-                    .navigationBarTitleDisplayMode(.inline)
-            }
+    }
+
+    /// Closed state: only the left edge strip starts the slide,
+    /// so chat scrolling, text selection, row swipes and the
+    /// Chat|终端 swipe keep their gestures. Opening is edge-
+    /// first; closing drags anywhere on the exposed surface.
+    private func edgeHandle(panelW: CGFloat) -> some View {
+        Color.clear
+            .frame(width: 24)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(slideGesture(panelW: panelW))
+            .accessibilityHidden(true)
+    }
+
+    // MARK: - selection / startup
+
+    private func select(_ pane: Pane, close: Bool = true) {
+        currentPane = pane
+        lastPaneId = pane.id
+        if close { setSidebar(false) }
+    }
+
+    /// Cold start: straight to the last conversation; with no
+    /// last pane (or it vanished) show the sidebar.
+    private func restoreLastPane() async {
+        guard !restored else { return }
+        restored = true
+        guard !lastPaneId.isEmpty else {
+            sidebarOpen = true
+            return
+        }
+        if let hosts = try? await client.hosts(refresh: false),
+           let pane = hosts.flatMap({ $0.panes ?? [] })
+               .first(where: { $0.id == lastPaneId }) {
+            currentPane = pane
+            sidebarOpen = false
+        } else {
+            sidebarOpen = true
         }
     }
 
@@ -210,15 +309,12 @@ struct MainTabView: View {
         case .share(let slug):
             shareSlug = slug
         case .importShare(let url):
-            selectedTab = 0
             importShareURL = url
         case .needs:
-            selectedTab = 3
+            page = .needs
         }
     }
 
-    /// Keep the home-screen widget fresh: needs-you count +
-    /// most recent pane, via the App Group defaults.
     private func pollWidgetData() async {
         while !Task.isCancelled {
             if let count = try? await client.needsYouCount() {
@@ -235,48 +331,13 @@ struct MainTabView: View {
         }
     }
 
-    /// Left-edge strip: swipe right opens the sidebar drawer
-    /// from any tab (detail has its own handle + button).
-    private var edgeDrawerHandle: some View {
-        Color.clear
-            .frame(width: 24)
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 24)
-                    .onEnded { value in
-                        if value.translation.width > 48,
-                           abs(value.translation.height) < 60 {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                showSidebar = true
-                            }
-                        }
-                    })
-            .accessibilityHidden(true)
-    }
-
-    @ToolbarContentBuilder
-    private var sidebarToolbarItem: some ToolbarContent {
-        twCompactItem(placement: .topBarLeading) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    showSidebar = true
-                }
-            } label: {
-                CompactBarIcon(systemName: "sidebar.left",
-                               secondary: true)
-            }
-            .accessibilityLabel("侧边栏")
-        }
-    }
-
     private func open(_ paneId: String) {
         Task {
             if let hosts = try? await client.hosts(refresh: false),
                let pane = hosts.flatMap({ $0.panes ?? [] }).first(where: { $0.id == paneId }) {
-                openedPane = pane
+                select(pane)
             } else {
-                openedPane = Pane(id: paneId)
+                select(Pane(id: paneId))
             }
         }
     }
@@ -810,7 +871,7 @@ struct PaneListView: View {
         .contentMargins(.top, 2, for: .scrollContent)
         // Clear the floating tab bar so the last rows are
         // never half-covered.
-        .contentMargins(.bottom, 96, for: .scrollContent)
+        .contentMargins(.bottom, 16, for: .scrollContent)
     }
 
     @ToolbarContentBuilder
@@ -818,15 +879,6 @@ struct PaneListView: View {
         twCompactItem(placement: .topBarLeading) {
             // List page only; the drawer has its own header.
             HStack(spacing: 0) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        showSidebar = true
-                    }
-                } label: {
-                    CompactBarIcon(systemName: "sidebar.left",
-                                   secondary: true)
-                }
-                .accessibilityLabel("侧边栏")
                 Button { showJump = true } label: {
                     CompactBarIcon(systemName: "number", secondary: true)
                 }
@@ -931,14 +983,8 @@ struct PaneListView: View {
     /// Drawer header (Muse-style): close ×, 会话, new session.
     private var drawerHeader: some View {
         HStack(spacing: 2) {
-            Button {
-                onCloseEmbedded?()
-            } label: {
-                CompactBarIcon(systemName: "xmark",
-                               secondary: true, width: 32)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("关闭侧边栏")
+            // No close button: slide/tap the main surface
+            // (Muse logic).
             Text("会话").font(.headline)
             Spacer()
             Button { showJump = true } label: {
@@ -3608,6 +3654,9 @@ struct PaneRow: View {
 
 struct PaneDetailView: View {
     let client: APIClient
+    /// Shell sync: pane swaps (switcher) report back so the
+    /// shell persists it as the last conversation.
+    var onPaneChange: ((Pane) -> Void)? = nil
     /// The pane on screen; the session switcher swaps it in place
     /// instead of popping back to the list (web tab, mobile form).
     @State private var currentPane: Pane
@@ -3622,7 +3671,6 @@ struct PaneDetailView: View {
     @State private var showAgents = false
     @State private var showApprovals = false
     @State private var titleAlias: String?
-    @State private var showSwitcher = false
     @State private var detailPanes: [Pane] = []
     @State private var chatTool: ChatToolRequest?
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -3686,56 +3734,19 @@ struct PaneDetailView: View {
                 .overlay(alignment: .bottom) { Divider() }
             }
         }
-        .overlay(alignment: .leading) {
-            if immersive { edgeDrawerHandle }
-        }
         .simultaneousGesture(immersive ? modeSwipe : nil)
         .toolbar {
-            twCompactItem(placement: .topBarLeading) {
-                HStack(spacing: 0) {
-                    Button { dismiss() } label: {
-                        CompactBarIcon(systemName: "chevron.left", width: 26)
-                    }
-                    .accessibilityLabel("返回")
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            showSwitcher = true
-                        }
-                    } label: {
-                        CompactBarIcon(systemName: "sidebar.left",
-                                       secondary: true, width: 27)
-                    }
-                    .accessibilityLabel("侧边栏")
-                }
-            }
             if immersive {
-                // Tappable title = session switcher (long-press too).
+                // Plain title: navigation is the slide gesture
+                // (Muse logic), no sidebar button / chevron.
                 twCompactItem(placement: .principal) {
                     HStack(spacing: 2) {
-                    Button { withAnimation(.easeInOut(duration: 0.25)) { showSwitcher = true } } label: {
-                        HStack(spacing: 3) {
-                            // No #number here: with folder/git in
-                            // the bar the number ate the title's
-                            // last points (ui9: "#37 …", zero title
-                            // glyphs). The number stays in the
-                            // composer placeholder and the drawer.
-                            Text(detailTitle)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .layoutPriority(1)
-                            Image(systemName: "chevron.down")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        }
+                    Text(detailTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                         .frame(maxWidth: 76)
-                    }
-                    .buttonStyle(.plain)
-                    .simultaneousGesture(
-                        LongPressGesture(minimumDuration: 0.4)
-                            .onEnded { _ in withAnimation(.easeInOut(duration: 0.25)) { showSwitcher = true } })
-                    .accessibilityLabel("切换会话")
-                    modeSwitch
+                                        modeSwitch
                     }
                 }
             }
@@ -3794,12 +3805,6 @@ struct PaneDetailView: View {
                     Button { showApprovals = true } label: {
                         Label("授权管理", systemImage: "checkmark.shield")
                     }
-                    if immersive {
-                        Divider()
-                        Button { withAnimation(.easeInOut(duration: 0.25)) { showSwitcher = true } } label: {
-                            Label("切换会话", systemImage: "rectangle.stack")
-                        }
-                    }
                 } label: {
                     CompactBarIcon(systemName: "ellipsis", width: 27)
                 }
@@ -3818,13 +3823,6 @@ struct PaneDetailView: View {
             case .search, .outline, .answer, .models: return
             }
             chatTool = nil
-        }
-        .sessionDrawer(isPresented: $showSwitcher) {
-            SessionSwitcherView(client: client, current: currentPane,
-                                panes: detailPanes,
-                                onClose: { showSwitcher = false }) { pane in
-                switchTo(pane)
-            }
         }
         .sheet(isPresented: $showFiles) {
             NavigationStack {
@@ -3936,29 +3934,6 @@ struct PaneDetailView: View {
         .opacity(enabled ? 1 : 0.35)
     }
 
-    /// Left-edge 20pt strip: rightward drag opens the session
-    /// drawer. The strip is narrow and the drag must travel, so
-    /// the system back gesture (which starts at the very edge
-    /// and pops on release) and message text selection keep
-    /// working; title tap / long-press is the fallback.
-    private var edgeDrawerHandle: some View {
-        Color.clear
-            .frame(width: 20)
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 24)
-                    .onEnded { value in
-                        if value.translation.width > 48,
-                           abs(value.translation.height) < 60 {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                showSwitcher = true
-                            }
-                        }
-                    })
-            .accessibilityHidden(true)
-    }
-
     /// Horizontal swipe switches Chat/终端: left → terminal,
     /// right → chat. Simultaneous so vertical scrolling and
     /// long-press menus are untouched; requires a clearly
@@ -3982,9 +3957,9 @@ struct PaneDetailView: View {
     }
 
     private func switchTo(_ pane: Pane) {
-        withAnimation(.easeInOut(duration: 0.25)) { showSwitcher = false }
         guard pane.id != currentPane.id else { return }
         currentPane = pane
+        onPaneChange?(pane)
         titleAlias = nil
         if !pane.hasChat { tab = .terminal }
         Task {
