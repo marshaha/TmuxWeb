@@ -298,6 +298,10 @@ private struct GridWorkspaceCell: View {
     @State private var tail = ""
     @State private var messages: [ChatMessage] = []
     @State private var error: String?
+    /// Chat mode got a 409 "no structured transcript (yet)" — an
+    /// empty state, not a read failure (same classification as
+    /// ChatView.isEmptySessionError).
+    @State private var chatUnavailable = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -317,68 +321,109 @@ private struct GridWorkspaceCell: View {
         }
     }
 
+    // A grid cell is ~170pt wide: number + title + provider chip +
+    // mode menu + two icon buttons on one row compresses the texts
+    // into vertical character stacks. Non-maximized cells stack the
+    // title row over a controls row; maximized keeps one row.
+    @ViewBuilder
     private var header: some View {
-        HStack(spacing: 6) {
-            Button {
-                onMaximize?()
-            } label: {
-                HStack(spacing: 6) {
-                    if let n = pane.number {
-                        Text("#\(n)").font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    Text(pane.displayTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .foregroundStyle(.primary)
-                    if onMaximize != nil {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
+        if isMaximized {
+            HStack(spacing: 6) {
+                titleButton
+                Spacer(minLength: 4)
+                providerChip
+                modeMenu
+                replaceButton
+                openButton
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                titleButton
+                HStack(spacing: 8) {
+                    providerChip
+                    Spacer(minLength: 4)
+                    modeMenu
+                    replaceButton
+                    openButton
                 }
             }
-            .buttonStyle(.plain)
-            .disabled(onMaximize == nil)
-
-            Spacer(minLength: 4)
-
-            if let provider = pane.provider, !provider.isEmpty {
-                Text(provider).font(.caption2)
-                    .padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(.quaternary, in: Capsule())
-                    .lineLimit(1)
-            }
-
-            Menu {
-                ForEach(GridCellMode.allCases) { candidate in
-                    Button {
-                        onModeChange(candidate)
-                    } label: {
-                        Label(candidate.rawValue,
-                              systemImage: candidate == mode
-                              ? "checkmark" : candidate.systemImage)
-                    }
-                }
-            } label: {
-                Label(mode.rawValue, systemImage: mode.systemImage)
-                    .font(.caption)
-            }
-
-            if let onReplace {
-                Button(action: onReplace) {
-                    Image(systemName: "arrow.left.arrow.right")
-                        .font(.caption)
-                }
-                .accessibilityLabel("更换窗格")
-            }
-
-            Button(action: onOpen) {
-                Image(systemName: "arrow.up.forward.app")
-                    .font(.caption)
-            }
-            .accessibilityLabel("打开窗格")
         }
+    }
+
+    private var titleButton: some View {
+        Button {
+            onMaximize?()
+        } label: {
+            HStack(spacing: 6) {
+                if let n = pane.number {
+                    Text("#\(n)").font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+                Text(pane.displayTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .foregroundStyle(.primary)
+                if onMaximize != nil {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.plain)
+        .disabled(onMaximize == nil)
+    }
+
+    @ViewBuilder
+    private var providerChip: some View {
+        if let provider = pane.provider, !provider.isEmpty {
+            Text(provider).font(.caption2)
+                .padding(.horizontal, 5).padding(.vertical, 1)
+                .background(.quaternary, in: Capsule())
+                .lineLimit(1)
+                .fixedSize()
+        }
+    }
+
+    private var modeMenu: some View {
+        Menu {
+            ForEach(GridCellMode.allCases) { candidate in
+                Button {
+                    onModeChange(candidate)
+                } label: {
+                    Label(candidate.rawValue,
+                          systemImage: candidate == mode
+                          ? "checkmark" : candidate.systemImage)
+                }
+            }
+        } label: {
+            Label(mode.rawValue, systemImage: mode.systemImage)
+                .font(.caption)
+                .fixedSize()
+        }
+    }
+
+    @ViewBuilder
+    private var replaceButton: some View {
+        if let onReplace {
+            Button(action: onReplace) {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.caption)
+            }
+            .accessibilityLabel("更换窗格")
+        }
+    }
+
+    private var openButton: some View {
+        Button(action: onOpen) {
+            Image(systemName: "arrow.up.forward.app")
+                .font(.caption)
+        }
+        .accessibilityLabel("打开窗格")
     }
 
     @ViewBuilder
@@ -419,7 +464,14 @@ private struct GridWorkspaceCell: View {
 
     @ViewBuilder
     private var chatContent: some View {
-        if let error, messages.isEmpty {
+        if chatUnavailable, messages.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("暂无结构化对话").font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("可切换到「尾部」查看实时输出。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        } else if let error, messages.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text(error).font(.caption).foregroundStyle(.red)
                 Text("此窗格可能没有对话记录，可切换到「尾部」查看。")
@@ -465,6 +517,23 @@ private struct GridWorkspaceCell: View {
         role == "user" ? Color.accentColor : Color.secondary
     }
 
+    /// Mirror of ChatView.isEmptySessionError: 409 with a
+    /// not-yet-started / unsupported-transcript detail is an empty
+    /// session, not a read failure — never show it as a raw error.
+    private static func isEmptySessionError(_ error: Error) -> Bool {
+        guard case let APIError.http(code, detail) = error,
+              code == 409 else { return false }
+        let startMessages: Set<String> = [
+            "this session has no messages yet",
+            "Codex transcript not found",
+            "could not determine Claude session id",
+            "Hermes session not found",
+            "could not determine Kimi session id",
+            "structured transcript is not supported for this pane",
+        ]
+        return startMessages.contains(detail)
+    }
+
     private func poll() async {
         while !Task.isCancelled {
             switch mode {
@@ -489,8 +558,14 @@ private struct GridWorkspaceCell: View {
                     }
                     messages = Array(all.suffix(isMaximized ? 20 : 8))
                     error = nil
+                    chatUnavailable = false
                 } catch {
-                    self.error = error.localizedDescription
+                    if Self.isEmptySessionError(error) {
+                        chatUnavailable = true
+                        self.error = nil
+                    } else {
+                        self.error = error.localizedDescription
+                    }
                 }
             case .terminal:
                 return
