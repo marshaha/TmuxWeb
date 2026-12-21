@@ -255,11 +255,20 @@ class HostMaintenanceTests(unittest.TestCase):
                 self.assertEqual(restart("999999999"), "changed")
                 self.assertEqual(run("display-message","-p","-t",pane,"#{pane_pid}"), pid)
                 self.assertEqual(restart(pid), "")
-                for _ in range(50):
-                    if (cwd/"actual").is_file() and "original-id" in (cwd/"actual").read_text():
+                # CI runners can take well over a second to exec the respawned
+                # shell; wait on a deadline instead of a fixed 50x20ms budget,
+                # and tolerate the file appearing mid-write.
+                deadline = time.monotonic() + 10
+                actual = []
+                while time.monotonic() < deadline:
+                    try:
+                        actual = (cwd/"actual").read_text().splitlines()
+                    except OSError:
+                        actual = []
+                    if actual == [str(cwd),"resume","original-id"]:
                         break
                     time.sleep(.02)
-                self.assertEqual((cwd/"actual").read_text().splitlines(), [str(cwd),"resume","original-id"])
+                self.assertEqual(actual, [str(cwd),"resume","original-id"])
                 self.assertNotEqual(run("display-message","-p","-t",pane,"#{pane_pid}"), pid)
             finally:
                 run("kill-server")
