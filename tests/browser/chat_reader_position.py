@@ -20,6 +20,28 @@ def swipe(cdp, page, x, y, dx, dy):
     dispatch("touchEnd", [])
 
 
+def check_notice_navigation(page, width):
+    # An error used to start at y=58 even when tabs pushed the menu down to y=44..81.
+    # Tap the actual coordinates. Locator.tap() could wait for the notice to vanish.
+    notice = page.locator("#error")
+    notice.evaluate("""el => { el.textContent='连接中断，正在重试'; el.style.display='block'; }""")
+    header = page.locator("#chat-navigation").bounding_box()
+    assert notice.bounding_box()["y"] >= header["y"] + header["height"] - 1, width
+    if width == 390:
+        for button in ("#menu", "#chat-corner-menu"):
+            if button == "#chat-corner-menu":
+                page.locator("#input").focus()
+            target = page.locator(button)
+            rect = target.bounding_box()
+            x, y = rect["x"] + rect["width"]/2, rect["y"] + rect["height"]/2
+            assert target.evaluate("(el,pt)=>el.contains(document.elementFromPoint(...pt))", [x,y])
+            page.touchscreen.tap(x, y)
+            expect(page.locator("#drawer-backdrop")).to_be_visible()
+            page.locator("#sidebar-close").tap()
+            expect(notice).to_be_visible()
+    notice.evaluate("""el => { el.textContent=''; el.style.display='none'; }""")
+
+
 def check_mobile_navigation(page, box, composer, reading):
     corner = page.locator("#chat-corner-menu")
     menu = page.locator("#menu")
@@ -130,6 +152,7 @@ def main():
                 page.goto("http://tmuxweb.test/?pane=%254")
                 rows = page.locator("#transcript-messages .chat-message")
                 expect(rows).to_have_count(300)
+                check_notice_navigation(page, width)
                 box = page.locator("#scroll")
                 jump = page.locator("#jump")
                 # Fetch older rows, then continue reading lower down while the server is busy.

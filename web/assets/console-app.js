@@ -1404,6 +1404,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const ask=TmuxDownload.maybe(href,{name,meta:path});
     setFileStatus(`下载 ${name}`);return ask;}
   async function downloadArchive(paths,label){if(!paths.length||!state.selected)return;const button=$('file-zip');if(button)button.disabled=true;setFileStatus(`打包 ${label}…`);try{
+    if(TmuxDownload.isIOSApp){
+      const name=(fileBase(state.filesPath)||'files')+'.zip';
+      const saved=await TmuxDownload.maybe(`/api/panes/${encodeURIComponent(state.selected)}/files/zip`,
+        {name,zip:{base:state.filesPath||'',paths}});
+      setFileStatus(saved?`已分享 ${label}`:'');
+      return;
+    }
     // 先看能不能走直连（TS/局域网）：让浏览器直接下 zip，不让整个包绕一遍 Cloudflare
     const direct=(window.TmuxTransfer&&TmuxTransfer.zipHref)?await TmuxTransfer.zipHref({pane:state.selected,base:state.filesPath||'',paths:paths}).catch(()=>null):null;
     if(direct){TmuxDownload.maybe(direct,{name:`${((state.filesPath||'files').split('/').filter(Boolean).pop())||'files'}.zip`});setFileStatus(`已交给直连下载：${label}`);return;}
@@ -2929,7 +2936,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const download=$('md-download');
     download.href=href+'?download=true';
     download.download=file.name;
-    download.onclick=null;
+    bindPreviewDownload(download,file.name);
     picker.replaceChildren(...row.files.map(f=>new Option(f.name,String(f.index))));
     picker.value=String(index);
     picker.hidden=row.files.length<2;
@@ -3073,6 +3080,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }
     paint(prose);
   }
+  function bindPreviewDownload(downloadButton,name,meta){
+    downloadButton.onclick=event=>{
+      if(!TmuxDownload.isMobile())return;
+      event.preventDefault();
+      TmuxDownload.maybe(downloadButton.href,{name,meta});
+    };
+  }
   async function openMarkdownViewer(href,title){
     const body=$('md-body');
     const view=beginFileViewer();
@@ -3085,12 +3099,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(downloadButton&&path){
       downloadButton.download=markdownViewerName(href);
       downloadButton.setAttribute('href',fileDownloadHref(path));
-      // 移动端：点「下载」先确认，别直接跳进系统预览
-      downloadButton.onclick=event=>{
-        if(!TmuxDownload.isMobile())return;
-        event.preventDefault();
-        TmuxDownload.maybe(fileDownloadHref(path),{name:path.split('/').filter(Boolean).pop()||'文件',meta:path});
-      };
+      bindPreviewDownload(downloadButton,path.split('/').filter(Boolean).pop()||'文件',path);
+    }else if(downloadButton){
+      downloadButton.hidden=true;
+      downloadButton.onclick=null;
+      downloadButton.removeAttribute('href');
     }
     const ext=path.split('.').pop().toLowerCase();
     if(htmlDocument(path)){
