@@ -175,8 +175,13 @@ struct Pane: Decodable, Identifiable, Hashable {
 
     var displayTitle: String {
         if let customName, !customName.isEmpty { return customName }
-        if let title, !title.isEmpty { return title }
-        return windowName ?? session ?? id
+        // Kimi's placeholder title (web 0.104.0): manual/window
+        // name wins over "Greeting".
+        if let title, !title.isEmpty,
+           title.trimmingCharacters(in: .whitespaces) != "Greeting" {
+            return title
+        }
+        return windowName ?? session ?? title ?? id
     }
 
     var isBot: Bool { botChat != nil && !(botChat ?? "").isEmpty }

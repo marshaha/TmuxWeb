@@ -126,6 +126,22 @@ struct SleepDiagnosis: Decodable {
 /// Web sleepLabels (hosts.html), shared by report + diagnosis.
 enum SleepLabels {
     static let table: [String: String] = [
+        // 0.104.0-0.105.0 adoption/preflight diagnostics (web
+        // hosts sleepLabels), so reasons render as text, not keys.
+        "profile_mismatch": "无法核对 Bot 目录或托管版本过旧",
+        "kimi_connecting": "未找到 Kimi 活跃登记，请等连接完成后重试",
+        "privileged": "无法接管提权或容器进程",
+        "hermes_identity": "Hermes 缺少可核对的终端登记或对话记录",
+        "process_unverified": "无法确认独占前台、无子任务及配置目录",
+        "launch_unknown": "无法安全复用启动参数或程序",
+        "already_managed": "已托管，请刷新",
+        "stale_preview": "预检已过期或会话已变化，请重新预检",
+        "hermes_ambiguous": "目录中没有唯一可恢复的 Hermes 对话",
+        "hermes_directory": "启动目录与会话记录不一致",
+        "hermes_conflict": "终端登记与当前 Hermes 进程或数据库不一致",
+        "not_native_cli": "未确认前台进程为原生 Hermes CLI",
+        "kimi_incomplete": "Kimi 上一轮未确认正常结束，请检查中断或未完成的任务",
+        "hermes_workers_unknown": "此版本的 Hermes 缺少后台任务记录，暂不接管或休眠",
         "hermes_text_only": "仅匹配到聊天内容，未确认当前 Hermes 进程",
         "unmanaged": "未托管", "unsupported": "暂不支持",
         "disabled": "已关闭", "warming": "尚未观察满空闲期",
