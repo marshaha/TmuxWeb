@@ -292,7 +292,10 @@
   <!--SIDEBAR_VIEWS-->
     <a id="project-management" href="/?projects=1" hidden>管理项目</a>
     <div class="tree-tools">
-      <input id="pane-search" type="search" placeholder="搜索会话…" aria-label="搜索会话" maxlength="256" autocomplete="off">
+      <search class="pane-search-field">
+        <input id="pane-search" type="search" placeholder="搜索会话…" aria-label="搜索会话" maxlength="256" autocomplete="off">
+        <button type="button" id="pane-search-clear" aria-label="清空搜索" title="清空搜索"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </search>
     <button class="tree-tool" id="tree-expand" type="button" title="展开全部" aria-label="展开全部"><svg class="ico"><use href="#i-tree-open"/></svg></button>
     <button class="tree-tool" id="tree-collapse" type="button" title="折叠全部" aria-label="折叠全部"><svg class="ico"><use href="#i-tree-close"/></svg></button>
   </div>

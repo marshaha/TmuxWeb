@@ -2560,8 +2560,7 @@ class TmuxWebTests(unittest.TestCase):
 
     def test_the_sidebar_has_a_search_box_that_filters_the_pane_tree(self):
         html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text()
-        # the input lives in the header row, right of 会话, between the label
-        # and the expand/collapse buttons — no own row, no custom × button
+        # The clear button lives inside the input area, on the same row as the tree controls.
         tools_start = html.index('<div class="tree-tools">')
         tools = html[tools_start:html.index('</div>', tools_start)]
         self.assertIn('id="pane-search"', tools)
@@ -2569,7 +2568,7 @@ class TmuxWebTests(unittest.TestCase):
         self.assertIn('title="搜索会话信息、最近 500 条聊天；无聊天记录时查最近 200 行终端"', tools)
         self.assertNotIn('id="pane-search-count"', tools, "命中数不在标题行里，单独放树列表上方")
         self.assertIn('id="pane-search-count"', html, "命中数指示保留")
-        self.assertNotIn('pane-search-clear', html, "自定义 × 已去掉：原生 search 清除 + Esc 才是清空路径")
+        self.assertIn('id="pane-search-clear" aria-label="清空搜索"', tools)
         self.assertNotIn('tree-search-clear', html)
         self.assertNotIn('class="tree-search"', html)
         self.assertIn('.tree-tools input{', html, "搜索框沿用侧边栏既有样式")
@@ -2581,8 +2580,6 @@ class TmuxWebTests(unittest.TestCase):
                        "$('pane-search').addEventListener('input'",
                        "event.stopPropagation();clearPaneSearch()"):
             self.assertIn(marker, app)
-        self.assertNotIn("syncPaneSearchClear", app, "× 按钮连同它的 handler 一起删掉")
-        self.assertNotIn("pane-search-clear", app)
         # searching force-opens the matching ancestors at render time only;
         # it must not write state.treeOpen, or clearing would lose the user's
         # manual expand/collapse state

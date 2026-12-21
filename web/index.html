@@ -310,7 +310,12 @@
     <header class="brand"><div><div class="brand-name">TmuxWeb</div><div class="brand-sub">会话</div></div><!--SIDEBAR_NAV--></header>
     <!--SIDEBAR_VIEWS-->
     <div id="project-actions" hidden><button type="button" id="project-create"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>新建项目</button></div>
-    <div class="tree-tools"><input id="pane-search" type="search" placeholder="搜索…" maxlength="256" title="搜索会话信息、最近 500 条聊天；无聊天记录时查最近 200 行终端" autocomplete="off" spellcheck="false" aria-label="搜索会话" aria-describedby="pane-search-progress"><button class="tree-tool" id="tree-expand" type="button" title="展开全部" aria-label="展开全部"><svg class="ico"><use href="#i-tree-open"/></svg></button><button class="tree-tool" id="tree-collapse" type="button" title="折叠全部" aria-label="折叠全部"><svg class="ico"><use href="#i-tree-close"/></svg></button></div><div class="tree-search-count" id="pane-search-count" hidden></div><div class="tree-search-count" id="pane-search-progress" hidden></div><section id="project-editor" aria-labelledby="project-dialog-title" hidden>
+    <div class="tree-tools">
+      <search class="pane-search-field">
+        <input id="pane-search" type="search" placeholder="搜索…" maxlength="256" title="搜索会话信息、最近 500 条聊天；无聊天记录时查最近 200 行终端" autocomplete="off" spellcheck="false" aria-label="搜索会话" aria-describedby="pane-search-progress">
+        <button type="button" id="pane-search-clear" aria-label="清空搜索" title="清空搜索"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </search>
+      <button class="tree-tool" id="tree-expand" type="button" title="展开全部" aria-label="展开全部"><svg class="ico"><use href="#i-tree-open"/></svg></button><button class="tree-tool" id="tree-collapse" type="button" title="折叠全部" aria-label="折叠全部"><svg class="ico"><use href="#i-tree-close"/></svg></button></div><div class="tree-search-count" id="pane-search-count" hidden></div><div class="tree-search-count" id="pane-search-progress" hidden></div><section id="project-editor" aria-labelledby="project-dialog-title" hidden>
       <form id="project-form">
         <h2 id="project-dialog-title" tabindex="-1"></h2>
         <label id="project-name-field">项目名称<input id="project-name" maxlength="64" autocomplete="off"></label>

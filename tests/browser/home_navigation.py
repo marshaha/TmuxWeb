@@ -111,7 +111,11 @@ def main():
                 if path != "/":
                     sidebar.locator("#pane-search").fill('codex ot*er')
                     expect(group.locator("button[data-pane]")).to_have_count(1)
-                    sidebar.locator("#pane-search").fill("")
+                    clear = sidebar.get_by_role("button", name="清空搜索", exact=True)
+                    clear.tap() if width == 390 else clear.click()
+                    expect(sidebar.locator("#pane-search")).to_have_value("")
+                    expect(sidebar.locator("#pane-search")).to_be_focused()
+                    expect(clear).to_be_hidden()
                 assert not sidebar_errors, (path, width, sidebar_errors)
                 sidebar.locator("#host-view").click()
                 expect(settings).to_be_visible()

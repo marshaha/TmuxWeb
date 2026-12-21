@@ -127,6 +127,17 @@ window.TmuxSidebar = {
     window.dispatchEvent(new Event('tmuxweb:sidebar-hosts'));
   }
 };
+// Use the same input path as deleting the text, including cancelling online searches.
+for (const field of document.querySelectorAll('.pane-search-field')) {
+  const input = field.querySelector('input');
+  const clear = field.querySelector('button');
+  clear.addEventListener('mousedown', event => event.preventDefault());
+  clear.addEventListener('click', () => {
+    input.value = '';
+    input.focus({preventScroll:true});
+    input.dispatchEvent(new Event('input', {bubbles:true}));
+  });
+}
 // Keep the collapse button outside the scroller. Plugins append links inside the row.
 for (const frame of document.querySelectorAll('.sidebar-tool-frame')) {
   const row = frame.firstElementChild;

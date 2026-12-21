@@ -112,6 +112,22 @@
 #project-management{align-self:flex-start;margin:0 10px 5px;font-size:12px;color:var(--accent)}
 #sidebar .side-head ~ .tree-tools input{flex:1;min-width:0;border:1px solid var(--line);border-radius:8px;background:var(--card);padding:5px 8px;color:var(--ink);font:inherit}
 
+.pane-search-field {position:relative;display:flex;flex:1;min-width:0;--clear-size:28px}
+#sidebar #pane-search:not(:placeholder-shown) {padding-inline-end:calc(var(--clear-size) + 3px)}
+#pane-search::-webkit-search-cancel-button {display:none}
+#pane-search:placeholder-shown + #pane-search-clear {display:none}
+#pane-search-clear {
+  position:absolute;inset-block:0;inset-inline-end:1px;width:var(--clear-size);padding:0;
+  display:grid;place-items:center;border:0;border-radius:7px;background:transparent;color:var(--muted);cursor:pointer
+}
+#pane-search-clear .ico {width:16px;height:16px;margin:0;stroke:currentColor;stroke-width:2.4}
+#pane-search-clear:is(:hover,:focus-visible) {background:var(--card-hover);color:var(--ink)}
+#pane-search-clear:focus-visible {outline:2px solid var(--accent);outline-offset:-2px}
+@media(pointer:coarse) {
+  .pane-search-field {--clear-size:34px}
+  #sidebar #pane-search {min-height:34px}
+}
+
 #sidebar.browsing-bots > :is(.tree-tools,#tree,#pane-list,#file-panel,#project-management,#project-actions,#project-editor){display:none!important}
 #bot-panel {min-height:0;min-width:0;overflow:auto;flex:1;padding:4px 10px 12px;color:var(--ink)}
 #bot-panel[hidden],#bot-dialog [hidden],#bot-panel nav[hidden] {display:none}

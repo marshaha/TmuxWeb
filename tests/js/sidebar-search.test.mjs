@@ -200,13 +200,15 @@ test('with a prompt, its option text counts as a match field', () => {
 const html = fs.readFileSync(path.join(root, '..', '..', 'web', 'index.html'), 'utf8');
 const base = fs.readFileSync(path.join(root, '..', '..', 'web', 'assets', 'console-base.css'), 'utf8');
 
-test('the input sits in the header row, right of 会话, with no custom clear button', () => {
+test('the clear button is inside the search field before the tree controls', () => {
   const tools = html.indexOf('<div class="tree-tools">');
   const input = html.indexOf('id="pane-search"');
   const expand = html.indexOf('id="tree-expand"');
   assert.notEqual(tools, -1, 'missing .tree-tools row');
-  assert.ok(tools < input && input < expand, 'input must sit between the 会话 label and the expand button');
-  assert.equal(html.includes('pane-search-clear'), false);
+  const clear = html.indexOf('id="pane-search-clear" aria-label="清空搜索"');
+  const end = html.indexOf('</search>', input);
+  assert.ok(tools < input && input < clear && clear < end && end < expand);
+  assert.equal(html.match(/id="pane-search-clear"/g)?.length, 1);
   assert.equal(html.includes('tree-search-clear'), false);
   assert.equal(html.includes('class="tree-search"'), false);
   assert.equal(html.includes('<input id="pane-search" type="search"'), true);
@@ -225,9 +227,7 @@ test('the header input flexes while the label and tree buttons stay fixed', () =
   assert.equal(base.includes('.tree-tools-label{flex:1'), false);
 });
 
-test('clearing needs no custom button: Esc still clears, the input stays type=search', () => {
-  assert.equal(page.includes('syncPaneSearchClear'), false);
-  assert.equal(page.includes('pane-search-clear'), false);
+test('Escape remains available alongside the shared clear button', () => {
   assert.equal(page.includes('function clearPaneSearch()'), true);
   assert.equal(page.includes("event.stopPropagation();clearPaneSearch()"), true);
 });

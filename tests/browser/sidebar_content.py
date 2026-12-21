@@ -104,9 +104,33 @@ def main():
             assert row.locator(":scope > summary").evaluate("e => e.scrollWidth <= e.clientWidth + 1")
             row.evaluate("e => e.classList.remove('stale','offline')")
             field = page.locator("#pane-search")
+            clear = page.locator("#pane-search-clear")
+            expect(clear).to_be_hidden()
             count = page.locator("#pane-search-count")
             progress = page.locator("#pane-search-progress")
             page.evaluate("""() => TmuxPaneCache.saveTranscript('%442', {panePid:'1442', messages:[{text:'browsercached 会话记录'}]})""")
+            field.fill("模拟很长的搜索内容" * 20)
+            expect(clear).to_be_visible()
+            assert clear.evaluate("""button => {
+              const input = document.querySelector('#pane-search');
+              const b = button.getBoundingClientRect(), f = input.getBoundingClientRect();
+              return b.width >= 24 && b.height >= 24 && b.right <= f.right && b.left > f.left
+                && b.top >= f.top && b.bottom <= f.bottom && parseFloat(getComputedStyle(input).paddingRight) >= f.right-b.left;
+            }""")
+            if width == 390:
+                clear.tap()
+            elif width == 1440:
+                field.press("Tab")
+                expect(clear).to_be_focused()
+                clear.press("Enter")
+            else:
+                clear.click()
+            expect(field).to_have_value("")
+            expect(field).to_be_focused()
+            expect(clear).to_be_hidden()
+            expect(count).to_be_hidden()
+            expect(progress).to_be_hidden()
+            check_host_rows(page)
             field.fill("#369 browsercached")
             expect(count).to_have_text("命中 1 个")
             expect(progress).to_contain_text("浏览器缓存命中 1")
@@ -187,6 +211,9 @@ def main():
                 # Ignore a stale response even if the upstream finishes after cancellation.
                 field.fill("pathfixture ")
                 expect(progress).to_contain_text("正在查询 WS")
+                clear.tap()
+                expect(field).to_have_value("")
+                expect(progress).to_be_hidden()
                 field.fill("#369 mcphub")
                 expect(count).to_have_text("命中 1 个")
                 page.evaluate("window.releaseSearch()")
@@ -218,6 +245,7 @@ def main():
             page.wait_for_timeout(2200)
             expect(preview).to_be_hidden()
             field.press("Escape")
+            expect(clear).to_be_hidden()
             expect(field).to_have_value("")
             expect(count).to_be_hidden()
             expect(progress).to_be_hidden()
