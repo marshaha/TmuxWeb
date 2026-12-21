@@ -3805,10 +3805,11 @@ struct PaneDetailView: View {
         // Immersive drops it for the floating pill + swipe.
         .safeAreaInset(edge: .top, spacing: 0) {
             if immersive {
-                // Conversation starts 22pt under the safe area
-                // (was 44 under the nav bar): the floating row
-                // overlaps the top 9pt of the safe area itself.
-                Color.clear.frame(height: 22)
+                // The floating row lives in the top inset
+                // (22pt reserved, was 44 under the nav bar) so
+                // it stays hit-testable; as an overlay the
+                // hidden nav bar swallowed its touches.
+                immersiveTopBar
             } else {
                 Picker("", selection: $tab) {
                     Text("Chat").tag(Tab.chat)
@@ -3823,29 +3824,6 @@ struct PaneDetailView: View {
             }
         }
         .simultaneousGesture(immersive ? modeSwipe : nil)
-        .overlay(alignment: .top) {
-            if immersive {
-                ZStack(alignment: .top) {
-                    // Scrolling text fades out under the island
-                    // instead of colliding with the row/status:
-                    // a gradient, not a solid full-width band.
-                    LinearGradient(
-                        stops: [
-                            .init(color: Color.twSystemBackground,
-                                  location: 0),
-                            .init(color: Color.twSystemBackground
-                                      .opacity(0.92), location: 0.72),
-                            .init(color: Color.twSystemBackground
-                                      .opacity(0), location: 1),
-                        ],
-                        startPoint: .top, endPoint: .bottom)
-                        .frame(height: 104)
-                        .offset(y: -62)
-                        .allowsHitTesting(false)
-                    immersiveTopBar
-                }
-            }
-        }
         .toolbar {
             if !immersive {
             twCompactItem(placement: .topBarTrailing) {
@@ -3990,7 +3968,25 @@ struct PaneDetailView: View {
             toolsMenu
         }
         .padding(.horizontal, 12)
-        .frame(height: 30)
+        .frame(height: 22)
+        .background {
+            // Scrolling text fades out under the island
+            // instead of colliding with the row/status:
+            // a gradient, not a solid full-width band.
+            LinearGradient(
+                stops: [
+                    .init(color: Color.twSystemBackground,
+                          location: 0),
+                    .init(color: Color.twSystemBackground
+                              .opacity(0.92), location: 0.72),
+                    .init(color: Color.twSystemBackground
+                              .opacity(0), location: 1),
+                ],
+                startPoint: .top, endPoint: .bottom)
+                .frame(height: 104)
+                .offset(y: -52)
+                .allowsHitTesting(false)
+        }
         .offset(y: topBarLift)
     }
 
@@ -4000,7 +3996,7 @@ struct PaneDetailView: View {
             .compactMap { $0 as? UIWindowScene }
             .flatMap { $0.windows }
             .first { $0.isKeyWindow }?.safeAreaInsets.top ?? 0
-        return top >= 54 ? -9 : -2
+        return top >= 54 ? -5 : 2
     }
 
     private var toolsMenu: some View {
