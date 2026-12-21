@@ -97,6 +97,7 @@ struct GridWorkspaceView: View {
         .onChange(of: panes.map(\.id)) { _, _ in normalizeSlots() }
         .sheet(item: $pickerSlot) { ref in
             panePicker(slot: ref.index)
+            .presentationDetents([.medium, .large])
         }
         .fullScreenCover(item: $maximized) { pane in
             NavigationStack {
@@ -267,7 +268,8 @@ struct GridWorkspaceView: View {
     }
 
     private func mode(for pane: Pane) -> GridCellMode {
-        GridCellMode(rawValue: modes[pane.id] ?? "") ?? .tail
+        // Default entry is chat; a stored per-pane mode wins.
+        GridCellMode(rawValue: modes[pane.id] ?? "") ?? .chat
     }
 
     private func setMode(_ mode: GridCellMode, for pane: Pane) {

@@ -119,6 +119,49 @@ struct SettingsView: View {
                     }
                 }
             }
+            Section("功能") {
+                // Moved out of the sidebar … menu (lower-frequency
+                // destinations belong in Settings).
+                NavigationLink {
+                    AdminView(api: api)
+                } label: {
+                    Label("主机与系统", systemImage: "server.rack")
+                }
+                NavigationLink {
+                    AdminDeepView(api: api)
+                } label: {
+                    Label("系统深度", systemImage: "wrench.and.screwdriver")
+                }
+                NavigationLink {
+                    AdminView(api: api, initialSection: .sleep)
+                        .navigationTitle("会话休眠")
+                        .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    Label("会话休眠", systemImage: "moon.zzz")
+                }
+                NavigationLink {
+                    AdminView(api: api, initialSection: .snapshots)
+                        .navigationTitle("对话快照与恢复")
+                        .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    Label("对话快照", systemImage: "clock.arrow.circlepath")
+                }
+                NavigationLink {
+                    ImportedChatsView(api: api)
+                } label: {
+                    Label("导入的分享", systemImage: "square.and.arrow.down")
+                }
+                NavigationLink {
+                    AgentsView(api: api, paneId: nil)
+                } label: {
+                    Label("Agent 调用", systemImage: "arrow.triangle.branch")
+                }
+                NavigationLink {
+                    ShareGuestView(serverURL: api.config.baseURL)
+                } label: {
+                    Label("打开分享链接", systemImage: "link.badge.plus")
+                }
+            }
             Section("服务端配置") {
                 if let hosts = settings?.hosts {
                     LabeledContent("主机数", value: String(hosts))
@@ -192,6 +235,7 @@ struct SettingsView: View {
             ChangePasswordView(api: api) {
                 notice = "密码已修改，其他设备需重新登录"
             }
+            .presentationDetents([.medium, .large])
         }
         .refreshable { await load() }
         .task { await load() }
