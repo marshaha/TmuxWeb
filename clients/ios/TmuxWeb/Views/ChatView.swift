@@ -462,6 +462,14 @@ struct ChatView: View {
                         scrollToHit(first.id, proxy: proxy)
                     }
                 }
+            if !searchQuery.isEmpty {
+                Button { searchQuery = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
             Text(searchHits.isEmpty ? "0" : "\(min(searchCursor + 1, searchHits.count))/\(searchHits.count)")
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
