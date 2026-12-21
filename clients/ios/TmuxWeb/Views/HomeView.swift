@@ -10,6 +10,28 @@ struct HomeView: View {
     @State private var home: HomeResponse?
     @State private var error: String?
     @State private var showingNewCard = false
+    @AppStorage("homeFavoritesOpen") private var favoritesOpen = true
+    @AppStorage("homeRecentOpen") private var recentOpen = true
+    @AppStorage("homeCardsOpen") private var cardsOpen = true
+
+    private func sectionHeader(_ title: String, count: Int,
+                               open: Binding<Bool>) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) { open.wrappedValue.toggle() }
+        } label: {
+            HStack(spacing: 4) {
+                Text(title)
+                Text("\(count)").foregroundStyle(.tertiary)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .rotationEffect(.degrees(open.wrappedValue ? 90 : 0))
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title)，\(open.wrappedValue ? "已展开，点击折叠" : "已折叠，点击展开")")
+    }
 
     var body: some View {
         List {
@@ -89,7 +111,8 @@ struct HomeView: View {
     @ViewBuilder
     private var favoritesSection: some View {
         let favorites = home?.favorites ?? []
-        Section("收藏") {
+        Section {
+            if favoritesOpen {
             if favorites.isEmpty {
                 Text("暂无收藏").foregroundStyle(.secondary)
             }
@@ -108,13 +131,17 @@ struct HomeView: View {
                     }
                 }
             }
+            }
+        } header: {
+            sectionHeader("收藏", count: favorites.count, open: $favoritesOpen)
         }
     }
 
     @ViewBuilder
     private var recentSection: some View {
         let recent = home?.recent ?? []
-        Section("最近") {
+        Section {
+            if recentOpen {
             if recent.isEmpty {
                 Text("暂无最近访问").foregroundStyle(.secondary)
             }
@@ -151,13 +178,17 @@ struct HomeView: View {
                     .tint(.orange)
                 }
             }
+            }
+        } header: {
+            sectionHeader("最近", count: recent.count, open: $recentOpen)
         }
     }
 
     @ViewBuilder
     private var cardsSection: some View {
         let cards = home?.cards ?? []
-        Section("卡片") {
+        Section {
+            if cardsOpen {
             if cards.isEmpty {
                 Text("暂无卡片").foregroundStyle(.secondary)
             }
@@ -193,6 +224,9 @@ struct HomeView: View {
                     }
                 }
             }
+            }
+        } header: {
+            sectionHeader("卡片", count: cards.count, open: $cardsOpen)
         }
     }
 

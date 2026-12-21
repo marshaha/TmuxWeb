@@ -3791,6 +3791,9 @@ struct PaneDetailView: View {
         .navigationTitle(detailTitle)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(true)
+        // No full-width bar background: title/icons float over
+        // the conversation right under the Dynamic Island.
+        .toolbarBackground(.hidden, for: .navigationBar)
         .toolbar(immersive ? .hidden : .visible, for: .tabBar)
         // Regular width keeps the segmented row (its own row below
         // the nav bar; as .principal it overlapped on iOS 26).
@@ -3819,7 +3822,7 @@ struct PaneDetailView: View {
                 twCompactItem(placement: .principal) {
                     HStack(spacing: 2) {
                     Text(detailTitle)
-                        .font(.subheadline.weight(.semibold))
+                        .font(.footnote.weight(.semibold))
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(maxWidth: 76)
@@ -3834,12 +3837,12 @@ struct PaneDetailView: View {
                 HStack(spacing: 0) {
                 Button { showFiles = true } label: {
                     CompactBarIcon(systemName: "folder", secondary: true,
-                                   width: 27)
+                                   width: 24)
                 }
                 .accessibilityLabel("文件")
                 Button { showGit = true } label: {
                     CompactBarIcon(systemName: "arrow.triangle.branch",
-                                   secondary: true, width: 27)
+                                   secondary: true, width: 24)
                 }
                 .accessibilityLabel("Git")
                 Menu {
