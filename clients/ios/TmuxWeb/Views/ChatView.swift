@@ -145,6 +145,9 @@ struct ChatView: View {
     @State private var transcriptSessionId: String?
     @State private var relayLedgerKey = ""
 
+    /// Frames of horizontal chip/key rows, so double-tap
+    /// scroll zones never fire from those interactive rows.
+    @State private var chipRowFrames: [CGRect] = []
     @FocusState private var composerFocused: Bool
     @State private var pasteboardHasImage = false
 
@@ -154,9 +157,12 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 if showSearch { searchBar(proxy: proxy) }
+                GeometryReader { geo in
                 ZStack(alignment: .bottomTrailing) {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
+                        Color.clear.frame(height: 1)
+                            .id("chat-top")
                         if hasMore {
                             Button(loadingEarlier ? "加载中…" : "加载更早消息") {
                                 Task { await loadEarlier(proxy: proxy) }
@@ -256,6 +262,33 @@ struct ChatView: View {
                     }
                     .padding(12)
                 }
+                }
+                }
+                // Double-tap plain-text zones: top strip returns
+                // to the first message, bottom strip (just above
+                // the composer) jumps to the latest. Simultaneous
+                // so single taps, scrolling, text selection and
+                // controls keep working; drags starting on chip /
+                // mini-terminal key rows are excluded by frame.
+                .simultaneousGesture(
+                    SpatialTapGesture(count: 2).onEnded { value in
+                        let global = CGPoint(
+                            x: geo.frame(in: .global).minX + value.location.x,
+                            y: geo.frame(in: .global).minY + value.location.y)
+                        guard !chipRowFrames.contains(where: {
+                            $0.insetBy(dx: -4, dy: -4).contains(global)
+                        }) else { return }
+                        if value.location.y <= 52 {
+                            scrollChat(to: "chat-top",
+                                       anchor: .top, proxy: proxy)
+                        } else if value.location.y >= geo.size.height - 64 {
+                            unseenCount = 0
+                            scrollChat(to: "chat-bottom",
+                                       anchor: .bottom, proxy: proxy)
+                        }
+                    })
+                .onPreferenceChange(ChipRowFrameKey.self) {
+                    chipRowFrames = $0
                 }
                 .onChange(of: scrollRequest) {
                     if let target = scrollRequest {
@@ -454,6 +487,20 @@ struct ChatView: View {
         }
     }
 
+    /// Double-tap zone jump; repeat after LazyVStack layout
+    /// settles (same race as search/load-earlier anchors).
+    private func scrollChat(to id: String, anchor: UnitPoint,
+                            proxy: ScrollViewProxy) {
+        withAnimation(.easeInOut(duration: 0.25)) {
+            proxy.scrollTo(id, anchor: anchor)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                proxy.scrollTo(id, anchor: anchor)
+            }
+        }
+    }
+
     private var outlineSheet: some View {
         NavigationStack {
             List(messages.filter { $0.role == "user" }) { message in
@@ -483,11 +530,15 @@ struct ChatView: View {
     private var suggestionBar: some View {
         if draft.hasPrefix("@"), delegateTarget == nil {
             let query = String(draft.dropFirst())
-                .trimmingCharacters(in: .whitespaces).lowercased()
+                .trimmingCharacters(in: .whitespaces)
             let candidates = delegatePanes.filter {
                 $0.id != pane.id &&
-                (query.isEmpty || $0.displayTitle.lowercased().contains(query) ||
-                 ($0.number.map { "#\($0)" } ?? "").contains(query))
+                PaneContentSearch.matchesQuery(
+                    [$0.displayTitle, $0.session ?? "",
+                     $0.windowName ?? "", $0.path ?? "",
+                     $0.number.map { "#\($0)" } ?? ""]
+                        .joined(separator: " "),
+                    query: query)
             }
             if !candidates.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -513,9 +564,9 @@ struct ChatView: View {
                 .reportChipRowFrame()
             }
         } else if draft.hasPrefix("/") || draft.hasPrefix("$") {
-            let query = String(draft.dropFirst()).lowercased()
+            let query = String(draft.dropFirst())
             let matches = skills.filter {
-                query.isEmpty || $0.lowercased().contains(query)
+                PaneContentSearch.matchesQuery($0, query: query)
             }
             if !matches.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {

@@ -15,6 +15,7 @@ struct HandoffView: View {
     let panes: [Pane]
 
     @State private var targetId: String
+    @State private var targetSearch = ""
     @State private var request = ""
     @State private var plan: HandoffPlan?
     @State private var draftText: String?
@@ -35,6 +36,37 @@ struct HandoffView: View {
         panes.filter { $0.id != sourcePane.id }
     }
 
+    /// Unified search syntax (multi-word AND, "phrase", `*`
+    /// ordered pieces, simplified/traditional variants — same
+    /// PaneContentSearch as sidebar/Chat) over title, session,
+    /// window, path, provider, host and #number.
+    private var filteredTargets: [Pane] {
+        let terms = PaneContentSearch.terms(from: targetSearch)
+        guard !terms.isEmpty else { return targets }
+        return targets.filter { pane in
+            terms.allSatisfy { term in
+                if PaneContentSearch.isNumberTerm(term) {
+                    return pane.number.map { term == "#\($0)" } ?? false
+                }
+                return PaneContentSearch.matches(
+                    targetHaystack(pane), terms: [term])
+            }
+        }
+    }
+
+    private func targetHaystack(_ pane: Pane) -> String {
+        [pane.customName, pane.title, pane.session, pane.window,
+         pane.windowName, pane.path, pane.provider, pane.command,
+         pane.hostName, pane.id,
+         pane.number.map { "#\($0)" }]
+            .compactMap { $0 }
+            .joined(separator: " ")
+    }
+
+    private var selectedTarget: Pane? {
+        targets.first { $0.id == targetId }
+    }
+
     private var trimmedRequest: String {
         request.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -52,15 +84,70 @@ struct HandoffView: View {
                     LabeledContent("Session", value: session)
                 }
             }
-            Section("目标") {
+            Section {
                 if targets.isEmpty {
                     Text("没有其他可交接的会话").foregroundStyle(.secondary)
                 } else {
-                    Picker("目标会话", selection: $targetId) {
-                        ForEach(targets) { pane in
-                            Text(targetLabel(pane)).tag(pane.id)
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        TextField("搜索目标会话（多词 / 编号）",
+                                  text: $targetSearch)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        if !targetSearch.isEmpty {
+                            Button {
+                                targetSearch = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清除搜索")
                         }
                     }
+                    if let selectedTarget {
+                        LabeledContent("已选目标",
+                                       value: targetLabel(selectedTarget))
+                            .font(.callout)
+                    }
+                    if filteredTargets.isEmpty {
+                        Text("没有匹配「\(targetSearch)」的会话")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(filteredTargets) { pane in
+                        Button {
+                            targetId = pane.id
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: pane.id == targetId
+                                      ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(pane.id == targetId
+                                                     ? Color.accentColor
+                                                     : Color.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(pane.number.map {
+                                        "#\($0) \(pane.displayTitle)"
+                                    } ?? pane.displayTitle)
+                                        .lineLimit(1)
+                                        .foregroundStyle(.primary)
+                                    Text(targetSubtitle(pane))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } header: {
+                Text("目标")
+            } footer: {
+                if !targets.isEmpty {
+                    Text("共 \(targets.count) 个会话，当前显示 \(filteredTargets.count) 个。支持多词、引号短语、* 跨段与简繁匹配。")
                 }
             }
             Section {
@@ -152,6 +239,15 @@ struct HandoffView: View {
             }
             .disabled(busy)
         }
+    }
+
+    private func targetSubtitle(_ pane: Pane) -> String {
+        var parts = [pane.hostName, pane.session, pane.windowName,
+                     pane.provider, pane.path]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+        if !pane.hasChat { parts.append("无对话记录") }
+        return parts.joined(separator: " · ")
     }
 
     private func targetLabel(_ pane: Pane) -> String {
