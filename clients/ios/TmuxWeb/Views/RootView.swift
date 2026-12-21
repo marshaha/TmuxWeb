@@ -15,8 +15,8 @@ struct RootView: View {
     }
 }
 
-/// Muse-style shell: the sidebar lives under the main
-/// surface and the two slide against each other — drag right
+/// Muse-style shell: sidebar and chat are spliced side by
+/// side on one canvas that translates as a whole — drag right
 /// (left edge) reveals the sidebar, drag/tap left returns to
 /// the conversation. No tab bar, no sidebar button: the
 /// gesture is the navigation. Settings/search/needs/home sit
@@ -54,23 +54,41 @@ struct MainTabView: View {
         GeometryReader { geo in
             let panelW = min(geo.size.width * 0.86, 360)
             let pinned = geo.size.width > 700
+            let mainW = pinned ? geo.size.width - panelW
+                               : geo.size.width
+            // Muse splice: sidebar and chat sit side by side
+            // on one canvas (panelW + mainW wide) and the whole
+            // canvas translates as one piece — no overlay, no
+            // dim, no card shadow. Closed: canvas shifted left
+            // by panelW so only chat shows. Open: shifted to 0
+            // so the sidebar shows with chat's left slice beside
+            // it. Pinned (wide): both fully visible, no slide.
             let base = (pinned || sidebarOpen) ? panelW : 0
-            let offset = min(max(base + dragX, 0), panelW)
-            ZStack(alignment: .leading) {
+            let raw = base + dragX
+            // Rubber-band past either end instead of a hard stop.
+            let offset = raw < 0 ? raw * 0.35
+                : raw > panelW ? panelW + (raw - panelW) * 0.35
+                : raw
+            HStack(spacing: 0) {
                 sidebarColumn(panelW: panelW)
+                    .frame(width: panelW, height: geo.size.height)
                 mainSurface
-                    .frame(width: geo.size.width,
-                           height: geo.size.height)
+                    .frame(width: mainW, height: geo.size.height)
                     .background(Color.twSystemBackground)
-                    .clipShape(RoundedRectangle(
-                        cornerRadius: offset > 0 ? 20 : 0))
-                    .shadow(color: .black.opacity(offset > 0 ? 0.25 : 0),
-                            radius: 16, x: -4)
+                    .overlay(alignment: .leading) {
+                        // Hairline seam where the two surfaces
+                        // splice; fades in as the sidebar opens.
+                        Rectangle()
+                            .fill(Color.primary.opacity(
+                                0.10 * min(max(offset / panelW, 0), 1)))
+                            .frame(width: 0.5)
+                    }
                     .overlay {
                         if sidebarOpen && !pinned {
-                            // Open state: tap or drag the exposed
-                            // main surface back over the sidebar.
-                            Color.black.opacity(0.18 * offset / panelW)
+                            // Open: tap the exposed chat slice to
+                            // slide back; drag it too (below).
+                            Color.clear
+                                .contentShape(Rectangle())
                                 .onTapGesture { setSidebar(false) }
                                 .gesture(slideGesture(panelW: panelW))
                         }
@@ -80,8 +98,19 @@ struct MainTabView: View {
                             edgeHandle(panelW: panelW)
                         }
                     }
-                    .offset(x: offset)
             }
+            .frame(width: panelW + mainW, height: geo.size.height,
+                   alignment: .leading)
+            .offset(x: pinned ? 0 : offset - panelW)
+            // Open state: a horizontal drag starting on the
+            // sidebar itself moves the canvas too (Muse lets
+            // you grab either surface). Simultaneous + direction
+            // lock inside the gesture keeps list scrolling and
+            // row swipes intact.
+            .simultaneousGesture(
+                sidebarOpen && !pinned
+                    ? slideGesture(panelW: panelW, lockDirection: true)
+                    : nil)
         }
         .sheet(item: $page) { page in
             NavigationStack {
@@ -240,33 +269,74 @@ struct MainTabView: View {
     // MARK: - slide gesture
 
     private func setSidebar(_ open: Bool) {
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.92)) {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
             sidebarOpen = open
             dragX = 0
         }
     }
 
-    /// Follow-finger slide: drag tracks 1:1, release snaps by
-    /// travel + predicted velocity (Muse feel).
-    private func slideGesture(panelW: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 8)
+    /// Spliced-canvas slide: the drag moves sidebar+chat as
+    /// one piece, 1:1 with the finger from the first pixel
+    /// (minimumDistance 0 on the edge strip, so there is no
+    /// dead zone), and release springs to the nearer state
+    /// using the flick velocity, not just travel.
+    ///
+    /// lockDirection (grabbing the sidebar / open canvas):
+    /// engage only once the drag is clearly horizontal, so
+    /// vertical list scrolling never fights the canvas.
+    private func slideGesture(panelW: CGFloat,
+                              lockDirection: Bool = false)
+        -> some Gesture {
+        DragGesture(minimumDistance: lockDirection ? 6 : 0,
+                    coordinateSpace: .global)
             .onChanged { value in
-                dragX = value.translation.width
+                if lockDirection {
+                    let dx = abs(value.translation.width)
+                    let dy = abs(value.translation.height)
+                    // Not yet clearly horizontal: stay out.
+                    guard dx > 10, dx > dy * 1.4 else {
+                        if dragX != 0 { dragX = 0 }
+                        return
+                    }
+                }
+                // Direct assignment, no animation transaction:
+                // the canvas is glued to the finger.
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) {
+                    dragX = value.translation.width
+                }
             }
             .onEnded { value in
                 let base = sidebarOpen ? panelW : 0
-                let projected = base + value.predictedEndTranslation.width
-                setSidebar(projected > panelW * 0.45)
+                // Project with flick velocity: a short fast
+                // swipe still flips state, a slow drag past
+                // ~40% settles open (Muse thresholds).
+                let projected = base
+                    + value.predictedEndTranslation.width
+                // Flick estimate from the prediction gap
+                // (predictedEndTranslation - translation).
+                let flick = value.predictedEndTranslation.width
+                    - value.translation.width
+                let open: Bool
+                if flick > 90 {
+                    open = true
+                } else if flick < -90 {
+                    open = false
+                } else {
+                    open = projected > panelW * 0.4
+                }
+                setSidebar(open)
             }
     }
 
-    /// Closed state: only the left edge strip starts the slide,
-    /// so chat scrolling, text selection, row swipes and the
-    /// Chat|终端 swipe keep their gestures. Opening is edge-
-    /// first; closing drags anywhere on the exposed surface.
+    /// Closed state: the left edge strip starts the slide
+    /// (Muse edge-first), so chat scrolling, text selection,
+    /// row swipes and the Chat|终端 swipe keep their
+    /// gestures. 28pt wide, zero dead zone.
     private func edgeHandle(panelW: CGFloat) -> some View {
         Color.clear
-            .frame(width: 24)
+            .frame(width: 28)
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
             .gesture(slideGesture(panelW: panelW))
