@@ -199,9 +199,16 @@ struct HomeFavorite: Decodable, Identifiable, Hashable {
     }
 
     var displayTitle: String {
-        if let title, !title.isEmpty { return title }
-        if let note, !note.isEmpty { return note }
-        return session ?? pane
+        // Server sends empty strings (not null) for a favorite
+        // whose pane is gone; falling through to an empty
+        // session rendered a blank row with only a red dot
+        // (2026-12-21 ui12-home screenshot).
+        for candidate in [title, note, session] {
+            let trimmed = candidate?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return pane.isEmpty ? "离线收藏" : "离线收藏 · \(pane)"
     }
 }
 

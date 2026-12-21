@@ -339,7 +339,7 @@ struct DSHChatView: View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
+                    LazyVStack(alignment: .leading, spacing: 16) {
                         ForEach(rows) { row in
                             DSHRowView(row: row).id(row.seq)
                         }
@@ -358,7 +358,8 @@ struct DSHChatView: View {
                             Text(error).font(.caption).foregroundStyle(.red)
                         }
                     }
-                    .padding()
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
                 }
                 .onChange(of: rows.count) {
                     if let last = rows.last {
@@ -366,19 +367,47 @@ struct DSHChatView: View {
                     }
                 }
             }
-            Divider()
+            // Same floating glass capsule as the pane Chat
+            // composer; the plain rounded-border field read as
+            // a different, older app (ui12-chat screenshot).
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("发送消息", text: $draft, axis: .vertical)
                     .lineLimit(1...5)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
+                    .padding(.vertical, 5)
                 Button {
                     send()
                 } label: {
-                    Image(systemName: "arrow.up.circle.fill").font(.title2)
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(
+                            draft.trimmingCharacters(
+                                in: .whitespacesAndNewlines).isEmpty
+                                ? Color.secondary.opacity(0.4)
+                                : Color.accentColor,
+                            in: Circle())
                 }
                 .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityLabel("发送")
             }
-            .padding(8)
+            .padding(.leading, 16)
+            .padding(.trailing, 6)
+            .padding(.vertical, 6)
+            .background(.regularMaterial,
+                        in: RoundedRectangle(cornerRadius: 24,
+                                             style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 24,
+                                 style: .continuous)
+                    .strokeBorder(Color.secondary.opacity(0.15),
+                                  lineWidth: 0.5)
+            }
+            .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+            .padding(.horizontal, 12)
+            .padding(.top, 4)
+            .padding(.bottom, 8)
         }
         .navigationTitle(session.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
@@ -442,15 +471,19 @@ private struct DSHRowView: View {
         switch row.role {
         case "user":
             HStack {
-                Spacer(minLength: 40)
+                Spacer(minLength: 56)
                 Text(row.text ?? "")
-                    .padding(10)
-                    .background(Color.accentColor.opacity(0.15),
-                                in: RoundedRectangle(cornerRadius: 12))
+                    .font(.system(size: 15.5))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .glassUserBubble()
             }
         case "assistant":
+            // Full Markdown like pane Chat; plain Text left
+            // ## / ** / [text](path) raw on screen
+            // (2026-12-21 ui12-chat screenshot).
             VStack(alignment: .leading, spacing: 4) {
-                Text(row.text ?? "").textSelection(.enabled)
+                MarkdownView(text: row.text ?? "")
                 fileChips
             }
             .frame(maxWidth: .infinity, alignment: .leading)

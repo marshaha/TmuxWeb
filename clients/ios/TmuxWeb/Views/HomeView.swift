@@ -263,7 +263,8 @@ private struct FavoriteRow: View {
                 Text(favorite.displayTitle)
                     .font(.system(size: 15, weight: .medium))
                     .lineLimit(1)
-                if let provider = favorite.provider {
+                if let provider = favorite.provider,
+                   !provider.isEmpty {
                     Text(provider)
                         .font(.caption2)
                         .padding(.horizontal, 5).padding(.vertical, 1)
@@ -283,8 +284,14 @@ private struct FavoriteRow: View {
                 Text(HomeView.plainPreview(preview))
                     .font(.caption).foregroundStyle(.secondary)
                     .lineLimit(2)
-            } else if let path = favorite.path {
+            } else if let path = favorite.path, !path.isEmpty {
                 Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            } else if favorite.status == "offline"
+                        || favorite.status == "missing"
+                        || favorite.status == "dead" {
+                Text("pane 已不在，收藏保留")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
         }
     }

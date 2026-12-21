@@ -930,47 +930,34 @@ struct PaneListView: View {
 
     /// Drawer header (Muse-style): close ×, 会话, new session.
     private var drawerHeader: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 2) {
             Button {
                 onCloseEmbedded?()
             } label: {
-                Image(systemName: "xmark")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 30, height: 30)
-                    .background(Color.secondary.opacity(0.14),
-                                in: Circle())
+                CompactBarIcon(systemName: "xmark",
+                               secondary: true, width: 32)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("关闭侧边栏")
             Text("会话").font(.headline)
             Spacer()
             Button { showJump = true } label: {
-                Image(systemName: "number")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 30, height: 30)
-                    .background(Color.secondary.opacity(0.14),
-                                in: Circle())
+                CompactBarIcon(systemName: "number",
+                               secondary: true, width: 32)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("按编号跳转")
             Menu {
                 drawerMenuItems
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 30, height: 30)
-                    .background(Color.secondary.opacity(0.14),
-                                in: Circle())
+                CompactBarIcon(systemName: "ellipsis",
+                               secondary: true, width: 32)
             }
             .accessibilityLabel("更多")
             Button {
                 showNewSession = true
             } label: {
-                Image(systemName: "plus")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 30, height: 30)
-                    .background(Color.secondary.opacity(0.14),
-                                in: Circle())
+                CompactBarIcon(systemName: "plus", width: 32)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("新建会话")
@@ -1083,8 +1070,13 @@ struct PaneListView: View {
                 NavigationStack {
                     DSHChatView(api: client, session: session)
                         .toolbar {
-                            ToolbarItem(placement: .topBarLeading) {
-                                Button("关闭") { openedDSH = nil }
+                            twCompactItem(placement: .topBarLeading) {
+                                Button { openedDSH = nil } label: {
+                                    CompactBarIcon(
+                                        systemName: "xmark",
+                                        secondary: true, width: 32)
+                                }
+                                .accessibilityLabel("关闭")
                             }
                         }
                 }
