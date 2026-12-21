@@ -5391,6 +5391,23 @@ class TmuxWebTests(unittest.TestCase):
         self.assertTrue(all(result.status_code == 200 for result in results))
         self.assertEqual(calls, [("%4", 300, False)])
 
+    def test_kimi_recovery_does_not_merge_sessions_with_identical_anchors(self):
+        self.login()
+        data = dict(provider="kimi", pane="%4", session_id="session_initial", mtime=1,
+                    messages=[dict(id="m1", role="assistant", text="initial", timestamp=1)])
+        self.tmux.transcript = lambda *args, **kw: dict(data)
+        first = self.client.get("/api/panes/%254/transcript").json()
+        data.update(session_id="session_resumed",
+                    messages=[dict(id="m1", role="assistant", text="resumed", timestamp=1)])
+        query = dict(since="m1", sig=first["signature"])
+        body = self.client.get("/api/panes/%254/transcript", params=query).json()
+        self.assertNotIn("unchanged", body)
+        self.assertEqual(body["messages"][0]["text"], "resumed")
+        data["messages"].append(dict(id="m2", role="assistant", text="tail", timestamp=2))
+        body = self.client.get("/api/panes/%254/transcript", params=query).json()
+        self.assertNotIn("incremental", body)
+        self.assertEqual([m["text"] for m in body["messages"]], ["resumed", "tail"])
+
     def test_same_transcript_message_id_can_be_updated(self):
         self.login()
         path, state, fake = self._fake_session_transcript([

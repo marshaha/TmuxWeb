@@ -131,7 +131,7 @@ class HermesSleepTests(unittest.TestCase):
         def tm(*args):
             return subprocess.check_output([str(shim), *args], cwd=root, text=True, timeout=4).rstrip("\n")
 
-        archive = snapshots.hermes_owner("test-controller")
+        archive = snapshots.launch_supervisor("test-controller", "hermes")
 
         def wait(predicate):
             until = time.monotonic() + 10

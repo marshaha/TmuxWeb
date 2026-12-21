@@ -23,7 +23,7 @@ import time
 import terminal_selection
 import providers
 from terminal_selection import cursor_frame_args
-from tmuxweb import agent_status, host_history
+from tmuxweb import agent_status, host_history, kimi_presence
 from tmuxweb import agent_catalog, hibernation, sleep_bundle, sleep_owner
 import tempfile
 import shlex
@@ -617,7 +617,21 @@ if [ "$provider" = kimi ]; then
   id=""
   found=""
   found_id=""
-  pick_kimi 1
+  # Native presence belongs to the worker, not necessarily the tmux root PID.
+  if command -v python3 >/dev/null 2>&1; then
+    pid=$(${TMUX_BIN:-tmux} display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)
+    marker=$(python3 -I -c __KIMI_PRESENCE__ "$cwd" "$pid" 2>/dev/null) || {
+      [ "$?" = 3 ] && error "this session has no messages yet" 23
+      error "Kimi 会话登记无法核对，请稍后重试" 23
+    }
+    if [ -n "$marker" ]; then
+      folder=${marker%/presence/*}
+      found=$folder/agents/main/wire.jsonl
+      found_id=${folder##*/}
+      [ "${TMUXWEB_STATUS_ONLY:-0}" = 1 ] || printf 'TMUXWEB_PRESENCE%s%s\n' "$sep" "$marker"
+    fi
+  fi
+  [ -n "$found" ] || pick_kimi 1
   [ -n "$found" ] || pick_kimi 0
   file=$found
   id=$found_id
@@ -805,7 +819,8 @@ PYTHON
   exit $?
 fi
 error "no Hermes transcript source on this host (no session jsonl, no sqlite3, no python3)" 24
-""".replace("#{pane_title}", HARNESS_TITLE_FORMAT)
+""".replace("#{pane_title}", HARNESS_TITLE_FORMAT).replace(
+    "__KIMI_PRESENCE__", shlex.quote(Path(kimi_presence.__file__).read_text(encoding="utf-8")))
 
 
 # Follow-up script for a pane whose transcript file is already known: it only
@@ -2271,13 +2286,15 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
             return digest, None
         return digest, self.capture_ansi(pane_id, history)
 
-    def _probe_value(self, paths: list[str]) -> str:
+    def _probe_value(self, paths: list[str], marker="") -> str:
         """Cheap 'did anything change?' fingerprint for the cached transcript files."""
         if not paths:
             return ""
         quoted = " ".join(shlex.quote(path) for path in paths)
         command = (f"stat -c '%Y %s' -- {quoted} 2>/dev/null "
                    f"|| stat -f '%m %z' -- {quoted} 2>/dev/null")
+        if marker:
+            command = "test -f " + shlex.quote(marker) + " || exit 1; " + command
         completed = self.run(command, timeout=15)
         if completed.returncode != 0:
             return ""
@@ -2329,22 +2346,34 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         limit = max(1, min(int(limit), 1000))
         host_id = self.host.get("id") or ""
         key = (host_id, pane_id, limit)
+        state = transcript_state(host_id, pane_id)
+        entry = cache_entry(key)
+        now = time.monotonic()
+        # A file stat alone cannot detect /resume or a reused pane. Invalidate
+        # every page size together, even when the old wire file never changes.
+        identity = tuple(str((pane or {}).get(k) or "") for k in ("pane_pid", "path", "title"))
+        if state and state.get("provider") == "kimi":
+            if (pane and state.get("identity") != identity) or (not state.get("marker") and self._relocation_due(state)):
+                refresh = True
         if refresh:
             drop_transcript_state(host_id, pane_id)
             with TRANSCRIPT_CACHE_LOCK:
-                TRANSCRIPT_CACHE.pop(key, None)
-        entry = cache_entry(key)
-        now = time.monotonic()
+                for old in list(TRANSCRIPT_CACHE):
+                    if old[:2] == key[:2]:
+                        TRANSCRIPT_CACHE.pop(old, None)
+            entry = state = None
+        if entry and entry["data"].get("provider") == "kimi" and (
+                not state or entry["data"].get("session_id") != state.get("session")):
+            entry = None
         if entry:
             if now - entry.get("at", 0) < transcript_ttl(host_id):
                 return copy.deepcopy(entry["data"])
-            if entry.get("probe") and self._probe_value(entry["probe"]) == entry.get("stamp"):
+            if entry.get("probe") and self._probe_value(entry["probe"], entry.get("marker", "")) == entry.get("stamp"):
                 entry["at"] = now
                 data = copy.deepcopy(entry["data"])
                 data["mtime"] = self._probe_mtime(entry["stamp"]) or data.get("mtime", 0)
                 return data
 
-        state = transcript_state(host_id, pane_id)
         header: dict[str, str] = {}
         payload = b""
         poll_started = time.monotonic()
@@ -2386,6 +2415,8 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
             state = {
                 "provider": header.get("TMUXWEB_PROVIDER", ""),
                 "bound": header.get("TMUXWEB_BOUND", "0"),
+                "marker": header.get("TMUXWEB_PRESENCE", ""),
+                "identity": identity,
                 "format": header.get("TMUXWEB_FORMAT", "jsonl"),
                 "session": header.get("TMUXWEB_SESSION", ""),
                 "primary": header.get("TMUXWEB_PRIMARY", ""),
@@ -2428,7 +2459,8 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         probe = [primary] if primary else []
         if primary and header.get("TMUXWEB_FORMAT") == "hermes-rows":
             probe.append(primary + "-wal")
-        store_cache_entry(key, {"data": copy.deepcopy(data), "at": now, "probe": probe, "stamp": stamp})
+        store_cache_entry(key, {"data": copy.deepcopy(data), "at": now, "probe": probe, "stamp": stamp,
+                                "marker": state.get("marker", "")})
         return data
 
     @staticmethod
@@ -2463,6 +2495,8 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         command = (f"sh -c {shlex.quote(REMOTE_TRANSCRIPT_TAIL_SCRIPT)} "
                    f"sh {shlex.quote(state['primary'])} {int(state.get('offset') or 0)}"
                    f" 4194304 {shlex.quote(state.get('pane') or '%0')}")
+        if state.get("marker"):
+            command = "test -f " + shlex.quote(state["marker"]) + " || exit 1; " + command
         completed = self.run(command, timeout=60)
         try:
             header, payload = parse_transcript_response(completed.stdout)

@@ -59,7 +59,7 @@ How the last three are read differs by agent:
 | Claude Code | `~/.claude/sessions/<pid>.json`, matched to the process by its start time. It follows `/clear` and `/resume`. | the same record: only `idle` passes (`busy` is a turn, `shell` a background shell) | the prompt box between the two rules holds only `❯` |
 | Codex | the newest session file of the folder, when the end of its last reply is on screen and no other Codex pane shares the folder | children other than Codex's own helpers and its configured tool servers; the text "background terminal" on screen | the `›` row is empty or shows only the dim hint |
 | Hermes | the foreground process, terminal breadcrumb written after launch, working directory and original SQLite session must agree | the final turn, active leases including parents, compression, delegated work and child processes are checked again before exit | the cursor is in a framed editor with an italic idle example from the installed Hermes locale files |
-| Kimi | the session named on the welcome panel or by the managed client | the session's task roster | the input row is empty |
+| Kimi | native worker registration, with a welcome panel fallback for older clients | the session roster and outstanding background tasks | the input row is empty |
 
 The viewing record is saved next to the home database as
 `sleep-attention.json`, so a service restart does not postpone sleeping by
@@ -77,6 +77,23 @@ another 24 hours. A node with no record yet waits one full day first.
   Input is released only when the agent runs the same conversation again and
   its empty composer is on screen. A start-up prompt of the agent, such as
   Codex's update offer, has to be answered in the terminal first.
+
+## Kimi verification
+
+Kimi Code may start a worker below its TUI. TmuxWeb checks the worker PID,
+host, process age, working directory and session state before using its
+native registration. If registrations conflict, automatic sleep stays blocked.
+Unfinished tasks, incomplete task evidence and wire logs over 64 MiB also
+block automatic sleep. This size limit applies only to the task check.
+The controller can update the probe for its own SSH sessions while leaving
+an existing supervisor running.
+
+Run `python3 tests/fixtures/kimi_native_sleep.py /absolute/path/to/kimi`
+on an isolated test host with tmux. The fixture uses a temporary HOME,
+a private socket and a loopback model stub. It advances only the eligibility
+probe's clock, checks the sleeping transcript, and races three wake requests
+through two cycles. An optional second argument selects an older trusted
+supervisor archive for a compatibility run.
 
 ## Checking one pane
 

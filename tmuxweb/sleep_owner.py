@@ -156,13 +156,24 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
         return dict(phase=phase, session=session, child=child.pid, provider=provider,
                     standard_home=standard_home, started=started)
 
-    def hermes_can_park(sid):
-        if provider != "hermes":
+    def native_can_park(sid):
+        if provider not in ("hermes", "kimi"):
             return True
         # Recheck native facts inside the owner just before publishing a checkpoint.
         # A callback from an old controller cannot evict a new conversation.
         if __package__ in (None, "") and str(Path(__file__).resolve().parents[1]) not in sys.path:
             sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+        if provider == "kimi":
+            from tmuxweb import kimi_presence, hibernation
+            try:
+                live = kimi_presence.locate(Path.home(), os.getcwd(), child.pid)
+                if not live:
+                    return True  # older CLI without native registrations
+                wire = live[1].parents[1] / "agents/main/wire.jsonl"
+                return (live[0] == sid and hibernation.last_clean_completion("kimi", wire) is not None
+                        and hibernation.kimi_tasks_pending(wire) is False)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                return False
         from tmuxweb import hermes_sleep
         def tmux(*args):
             return subprocess.check_output([tmux_program(), *args], text=True, timeout=2).rstrip("\n")
@@ -237,7 +248,7 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
                             sid = msg.get("session")
                             if (msg.get("child") == child.pid and isinstance(sid, str)
                                     and SESSION.fullmatch(sid) and time.monotonic() >= hold_until
-                                    and hermes_can_park(sid) and child.poll() is None
+                                    and native_can_park(sid) and child.poll() is None
                                     and can_park(msg.get("activity"))):
                                 # Publish the exact identity before stopping. A simultaneous visit
                                 # sees either the live child or a wakeable checkpoint.

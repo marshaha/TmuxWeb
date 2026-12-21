@@ -320,7 +320,7 @@ def plan(doc, auto=False):
     return groups
 
 
-def hermes_owner(controller):
+def launch_supervisor(controller, agent):
     """Use a persistent, versioned owner, even from a temporary Web runner."""
     import hashlib
     import pkgutil
@@ -345,8 +345,8 @@ def hermes_owner(controller):
         str(path),
         "own",
         controller,
-        "hermes",
-        json.dumps(providers.get("hermes").resume_template),
+        agent,
+        json.dumps(providers.get(agent).resume_template),
     ]
 
 
@@ -359,10 +359,10 @@ def launch(row, controller=""):
     require(bool(binary), "CLI 不可用")
     # Use tmux's multiple-argument form (execvp), never a saved shell command.
     command = [binary, *providers.get(agent).resume_argv(row["sid"])]
-    if agent == "hermes" and hibernation.supports_launch(command):
+    if agent in ("hermes", "kimi") and hibernation.supports_launch(command):
         # Fixed wrapper preserves the pane and CLI diagnostics on a failed startup.
-        keep = '"$@"; code=$?; printf "\nHermes exited (%s)\n" "$code"; exec "${SHELL:-/bin/sh}"'
-        return ["/bin/sh", "-c", keep, "tmuxweb-resume", *hermes_owner(controller), *command]
+        keep = '"$@"; code=$?; printf "\nHarness exited (%s)\n" "$code"; exec "${SHELL:-/bin/sh}"'
+        return ["/bin/sh", "-c", keep, "tmuxweb-resume", *launch_supervisor(controller, agent), *command]
     return command
 
 

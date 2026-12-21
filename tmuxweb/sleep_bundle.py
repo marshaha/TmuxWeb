@@ -12,7 +12,7 @@ import zipfile
 def archive(snapshots=False):
     root = Path(__file__).resolve().parent.parent
     sources = ["terminal_selection.py", "transcript_reader.py", "agent_prompts.py", "tmuxweb/__init__.py",
-               "tmuxweb/hermes_sleep.py", "tmuxweb/snapshot_identity.py",
+               "tmuxweb/hermes_sleep.py", "tmuxweb/kimi_presence.py", "tmuxweb/snapshot_identity.py",
                "tmuxweb/sleep_owner.py", "tmuxweb/sleep_probe.py", "tmuxweb/hibernation.py",
                "tmuxweb/pane_restart.py", "tmuxweb/harness_maintenance.py", "tmuxweb/agent_status.py"]
     sources += [str(p.relative_to(root)) for p in sorted((root / "providers").glob("*.py"))]
@@ -68,9 +68,21 @@ def invoke(runner, pane, action, *args):
     sha = pane.get("sleep_build") or archive()[0]
     if not re.fullmatch(r"[a-f0-9]{64}", sha):
         raise ValueError("invalid sleep owner archive")
+    # Existing Kimi supervisors speak the same socket protocol. Use the
+    # controller's current probe without replacing the running supervisor.
+    current = archive()[0]
+    upgrade = (action in ("park", "wake") and pane.get("sleep_owner") == "kimi"
+               and pane.get("sleep_controller") and pane["sleep_controller"] == runner.host.get("id")
+               and sha != current)
+    if upgrade:
+        sha = current
     path = '"$HOME/.local/share/tmuxweb/sleep/' + sha + '.pyz"'
     command = 'python3 -I ' + path + ' ' + shlex.join([action, pane["pane_id"], str(pane["pane_pid"]), *map(str,args)])
+    if upgrade:
+        command = "test -f " + path + " || exit 78; " + command
     proc = runner.run(command, timeout=12)
+    if upgrade and proc.returncode == 78 and install(runner):
+        proc = runner.run(command, timeout=12)
     if proc.returncode:
         raise RuntimeError("远程休眠管理程序无法核对此窗格")
     return json.loads(proc.stdout)

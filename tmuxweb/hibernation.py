@@ -137,6 +137,8 @@ def last_clean_completion(provider, path):
 
 def kimi_identity(info, pane, screen):
     """A newer, blank or contradictory welcome must veto an old --session argument."""
+    if info.get("live_session"):
+        return info["live_session"]
     named = info.get("session_id")
     native, _ = pane_restart.kimi_welcome(screen, pane.get("path"), allow_short_path=True)
     if native is None:
@@ -338,6 +340,42 @@ def codex_children(pid, process_table, home, styled):
     return False
 
 
+def kimi_tasks_pending(wire):
+    """A clean prompt may still leave detached shell work behind."""
+    pending = set()
+    with wire.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        if before.st_size > 64 * 1024 * 1024:
+            return None
+        while True:
+            line = stream.readline(4 * 1024 * 1024)
+            if not line:
+                break
+            if not line.endswith(b"\n") or stream.tell() > before.st_size:
+                return None
+            if b'"task.' not in line:
+                continue
+            entry = json.loads(line)
+            if not isinstance(entry, dict):
+                return None
+            kind = entry.get("type")
+            if kind not in ("task.started", "task.terminated"):
+                continue
+            info = entry.get("info")
+            task = info.get("taskId") if isinstance(info, dict) else None
+            if not isinstance(task, str) or not task:
+                return None
+            if kind == "task.started":
+                pending.add(task)
+            elif info.get("status") in ("completed", "failed", "killed", "cancelled", "stopped", "timed_out"):
+                pending.discard(task)
+            else:
+                return None
+        if before.st_mtime_ns != os.fstat(stream.fileno()).st_mtime_ns:
+            return None
+    return bool(pending)
+
+
 def child_evidence(provider, data, session, pid, process_table, *, live=None):
     """A nested harness process vetoes release. A bare ps listing cannot clear in-process agents.
 
@@ -346,10 +384,10 @@ def child_evidence(provider, data, session, pid, process_table, *, live=None):
     children = {}
     for child, (parent, argv) in process_table.items():
         children.setdefault(str(parent), []).append((str(child), argv))
-    pending = [(str(pid), False)]
+    pending = [(str(pid), False, None)]
     seen = set()
     while pending:
-        process, in_agent = pending.pop()
+        process, in_agent, parent_agent = pending.pop()
         if process in seen:
             continue
         seen.add(process)
@@ -361,9 +399,11 @@ def child_evidence(provider, data, session, pid, process_table, *, live=None):
             argv, name = [], None
         if provider == "codex" and in_agent and argv and "/.codex/packages/" in argv[0]:
             continue  # Codex's own app server and code host, not a second agent
-        if name and in_agent:
+        # Kimi Code's TUI forks a native session worker. Only that exact
+        # registered direct child is part of the main harness.
+        if name and in_agent and not (provider == name == parent_agent == "kimi" and process == live):
             return True
-        pending.extend((child, in_agent or bool(name)) for child, _ in children.get(process, ()))
+        pending.extend((child, in_agent or bool(name), name) for child, _ in children.get(process, ()))
     if provider == "claude":
         # "idle" excludes a running turn and background shells ("busy", "shell").
         return None if not isinstance(live, str) else live != "idle"
@@ -380,7 +420,9 @@ def child_evidence(provider, data, session, pid, process_table, *, live=None):
             if meta.get("id") == session and isinstance(meta.get("agents"), dict) and "main" in meta["agents"]:
                 # Historical secondary agents can remain registered. Without a
                 # confirmed terminal outcome treat their presence conservatively.
-                return len(meta["agents"]) > 1
+                if len(meta["agents"]) > 1:
+                    return True
+                return kimi_tasks_pending(wire)
         except (ValueError, TypeError, OSError):
             pass
     return None
