@@ -504,23 +504,27 @@ let source: String
 var resolver: ((String) async -> UIImage?)? = nil
 @State private var localImage: UIImage?
 @State private var failed = false
+@State private var showFull = false
 
 var body: some View {
 Group {
-if source.hasPrefix("http://") || source.hasPrefix("https://"),
-let url = URL(string: source) {
-AsyncImage(url: url) { phase in
-switch phase {
-case .success(let image):
-image.resizable().scaledToFit()
-case .failure:
-placeholder
-default:
-ProgressView().frame(maxWidth:.infinity, minHeight: 80)
+if let localImage {
+Image(uiImage: localImage)
+.resizable()
+.scaledToFit()
+.clipShape(RoundedRectangle(cornerRadius: 10))
+.contentShape(Rectangle())
+.onTapGesture { showFull = true }
+.accessibilityLabel(alt.isEmpty ? "图片，点击放大" : alt)
+.contextMenu {
+if let data = localImage.pngData() {
+ShareLink(item: data,
+          preview: SharePreview(alt.isEmpty ? "图片" : alt,
+                                image: Image(uiImage: localImage))) {
+Label("分享 / 保存", systemImage: "square.and.arrow.up")
 }
 }
-} else if let localImage {
-Image(uiImage: localImage).resizable().scaledToFit()
+}
 } else if failed {
 placeholder
 } else {
@@ -528,13 +532,30 @@ ProgressView().frame(maxWidth:.infinity, minHeight: 80)
 }
 }
 .frame(maxWidth:.infinity, alignment:.leading)
-.task {
-guard !source.hasPrefix("http://"), !source.hasPrefix("https://") else { return }
-if let resolver, let image = await resolver(source) {
+.task { await load() }
+.fullScreenCover(isPresented: $showFull) {
+if let localImage {
+FullScreenImageView(image: localImage,
+                    title: alt.isEmpty ? (source as NSString).lastPathComponent : alt)
+}
+}
+}
+
+private func load() async {
+if source.hasPrefix("http://") || source.hasPrefix("https://") {
+if let url = URL(string: source),
+   let (data, _) = try? await URLSession.shared.data(from: url),
+   let image = UIImage(data: data) {
 localImage = image
 } else {
 failed = true
 }
+return
+}
+if let resolver, let image = await resolver(source) {
+localImage = image
+} else {
+failed = true
 }
 }
 

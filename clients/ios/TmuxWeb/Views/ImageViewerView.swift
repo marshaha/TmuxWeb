@@ -68,3 +68,48 @@ struct ImageViewerView: View {
         lastOffset = .zero
     }
 }
+
+/// Full-screen image presentation: pinch zoom viewer + close +
+/// share/save. `shareURL` is a local temp file when available;
+/// otherwise the in-memory image is shared directly.
+struct FullScreenImageView: View {
+    let image: UIImage
+    var title: String = ""
+    var shareURL: URL? = nil
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ImageViewerView(image: image)
+                .ignoresSafeArea(edges: .bottom)
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            dismiss()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .accessibilityLabel("关闭")
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        if let shareURL {
+                            ShareLink(item: shareURL) {
+                                Image(systemName: "square.and.arrow.up")
+                            }
+                            .accessibilityLabel("分享 / 保存")
+                        } else if let data = image.pngData() {
+                            ShareLink(item: data,
+                                      preview: SharePreview(title.isEmpty ? "图片" : title,
+                                                            image: Image(uiImage: image))) {
+                                Image(systemName: "square.and.arrow.up")
+                            }
+                            .accessibilityLabel("分享 / 保存")
+                        }
+                    }
+                }
+        }
+    }
+}

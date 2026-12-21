@@ -1294,12 +1294,29 @@ extension APIClient {
                        "agent_only": true, "return_result": true]))
     }
 
-    /// Attachment thumbnail bytes: GET /api/panes/{id}/uploads/{name}?thumb=1
-    func uploadThumb(pane: Pane, name: String) async throws -> Data {
+    /// Attachment bytes: GET /api/panes/{id}/uploads/{name}
+    /// (`thumb` asks for the 320px sidecar preview).
+    func uploadData(pane: Pane, name: String, thumb: Bool = false) async throws -> Data {
         let encoded = name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? name
         return try await extSendData(try extRequest(
             "/api/panes/\(pane.encodedId)/uploads/\(encoded)",
-            query: [URLQueryItem(name: "thumb", value: "1")]))
+            query: thumb ? [URLQueryItem(name: "thumb", value: "1")] : []))
+    }
+
+    func uploadThumb(pane: Pane, name: String) async throws -> Data {
+        try await uploadData(pane: pane, name: name, thumb: true)
+    }
+
+    /// Download an uploaded attachment to a temp file for
+    /// ShareLink (share / save to Files or Photos).
+    func downloadUpload(pane: Pane, name: String) async throws -> URL {
+        let data = try await uploadData(pane: pane, name: name)
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tmuxweb-downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent(name.isEmpty ? "file" : name)
+        try data.write(to: dest, options: .atomic)
+        return dest
     }
 }
 
@@ -1338,7 +1355,8 @@ struct MessageRow: View {
                     if let text = message.text, !text.isEmpty {
                         MarkdownView(text: text,
                                      highlightPieces: highlightPieces,
-                                     highlightStrong: highlightStrong)
+                                     highlightStrong: highlightStrong,
+                                     imageResolver: resolveChatImage)
                     }
                 }
                 Spacer()
@@ -1387,7 +1405,8 @@ struct MessageRow: View {
                         if !bodyText.isEmpty {
                             MarkdownView(text: bodyText,
                                          highlightPieces: highlightPieces,
-                                         highlightStrong: highlightStrong)
+                                         highlightStrong: highlightStrong,
+                                         imageResolver: resolveChatImage)
                                 .foregroundStyle(Color.twLabel)
                                 .padding(highlighted ? 8 : 0)
                                 .background(highlighted ? Color.yellow.opacity(0.14) : Color.clear,
@@ -1421,6 +1440,32 @@ struct MessageRow: View {
         }
     }
 
+    /// Markdown local image: absolute / ~/ paths go to the raw
+    /// endpoint as-is (server expands ~ against the pane host),
+    /// relative paths join the pane cwd; a bare file name falls
+    /// back to the uploads endpoint.
+    private func resolveChatImage(_ source: String) async -> UIImage? {
+        let candidates: [String]
+        if source.hasPrefix("/") || source.hasPrefix("~/") {
+            candidates = [source]
+        } else if let base = pane.path, !base.isEmpty {
+            candidates = [base + "/" + source, source]
+        } else {
+            candidates = [source]
+        }
+        for path in candidates {
+            if let data = try? await client.rawFileData(pane: pane, path: path),
+               let image = UIImage(data: data) {
+                return image
+            }
+        }
+        let name = (source as NSString).lastPathComponent
+        if let data = try? await client.uploadData(pane: pane, name: name) {
+            return UIImage(data: data)
+        }
+        return nil
+    }
+
     private func plainHighlighted(_ text: String) -> AttributedString {
         InlineMarkdown.applyingHighlight(
             to: AttributedString(text),
@@ -1441,7 +1486,8 @@ struct MessageRow: View {
             if !bodyText.isEmpty {
                 MarkdownView(text: bodyText,
                              highlightPieces: highlightPieces,
-                             highlightStrong: highlightStrong)
+                             highlightStrong: highlightStrong,
+                             imageResolver: resolveChatImage)
             }
         }
         .foregroundStyle(Color.twLabel)
@@ -1522,6 +1568,11 @@ struct AttachmentChip: View {
     let pane: Pane
     let name: String
     @State private var thumb: UIImage?
+    @State private var fullImage: UIImage?
+    @State private var shareURL: URL?
+    @State private var showFull = false
+    @State private var loading = false
+    @State private var error: String?
 
     private var isImage: Bool {
         ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif"]
@@ -1529,28 +1580,107 @@ struct AttachmentChip: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
-            if let thumb {
-                Image(uiImage: thumb)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 44, height: 44)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-            } else {
-                Image(systemName: isImage ? "photo" : "doc")
-                    .foregroundStyle(.secondary)
+        Button {
+            Task { await open() }
+        } label: {
+            HStack(spacing: 6) {
+                if let thumb {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                } else if loading {
+                    ProgressView().frame(width: 44, height: 44)
+                } else {
+                    Image(systemName: isImage ? "photo" : "doc")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                }
+                Text(name).font(.caption).lineLimit(1)
             }
-            Text(name).font(.caption).lineLimit(1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+        .buttonStyle(.plain)
+        .accessibilityLabel(isImage ? "图片 \(name)，点击放大" : "附件 \(name)，点击下载")
+        .contextMenu {
+            Button {
+                Task { await share() }
+            } label: {
+                Label("分享 / 保存", systemImage: "square.and.arrow.up")
+            }
+        }
         .task {
             guard isImage, thumb == nil,
                   let data = try? await client.uploadThumb(pane: pane, name: name) else { return }
             thumb = UIImage(data: data)
         }
+        .fullScreenCover(isPresented: $showFull) {
+            if let fullImage {
+                FullScreenImageView(image: fullImage, title: name, shareURL: shareURL)
+            }
+        }
+        .sheet(item: $shareItem) { item in
+            ShareSheet(url: item.url)
+        }
+        .alert("无法打开", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("好") { error = nil }
+        } message: {
+            Text(error ?? "")
+        }
     }
+
+    @State private var shareItem: ShareFileItem?
+
+    private func open() async {
+        if isImage {
+            if fullImage == nil {
+                loading = true
+                defer { loading = false }
+                do {
+                    let data = try await client.uploadData(pane: pane, name: name)
+                    guard let image = UIImage(data: data) else {
+                        error = "图片无法解码：\(name)"
+                        return
+                    }
+                    fullImage = image
+                    shareURL = try? await client.downloadUpload(pane: pane, name: name)
+                } catch {
+                    self.error = error.localizedDescription
+                    return
+                }
+            }
+            showFull = true
+        } else {
+            await share()
+        }
+    }
+
+    private func share() async {
+        loading = true
+        defer { loading = false }
+        do {
+            shareItem = ShareFileItem(url: try await client.downloadUpload(pane: pane, name: name))
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+private struct ShareFileItem: Identifiable {
+    let url: URL
+    var id: String { url.path }
+}
+
+private struct ShareSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
 
