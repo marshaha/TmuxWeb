@@ -660,6 +660,7 @@ struct PaneListView: View {
     /// Drawer … menu destinations (the old 窗格 tab toolbar
     /// menu, now presented as sheets from the drawer).
     @State private var drawerSheet: DrawerSheet?
+    @State private var segmentDragX: CGFloat = 0
 
     enum DrawerSheet: String, Identifiable {
         case shares, bots, projects
@@ -1087,20 +1088,16 @@ struct PaneListView: View {
         .background(Color.twSystemBackground)
     }
 
-    /// Bottom controls: 主机|项目|Bot segment with
-    /// expand/collapse-all on its right. # jump and 更多 are
-    /// gone (search replaces jump; share/bots/projects live
-    /// in Settings 功能).
+    /// Bottom controls: 主机|项目|Bot segment with a sliding
+    /// indicator; swipe left/right on this bottom area switches
+    /// mode (drag follows the indicator, release snaps), tap
+    /// also works. Expand/collapse-all on its right. # jump
+    /// and 更多 are gone (search replaces jump; share/bots
+    /// live in Settings 功能). The drag is local to this row
+    /// so it never fights the sidebar canvas slide.
     private var drawerBottomControls: some View {
         HStack(spacing: 8) {
-            Picker("分组", selection: Binding(
-                get: { groupMode },
-                set: { groupMode = $0 })) {
-                ForEach(GroupMode.allCases, id: \.self) {
-                    Text($0.rawValue).tag($0)
-                }
-            }
-            .pickerStyle(.segmented)
+            groupSegment
             Button { setAllExpanded(true) } label: {
                 Image(systemName: "chevron.down.circle")
                     .frame(width: 32, height: 32)
@@ -1122,6 +1119,78 @@ struct PaneListView: View {
         .padding(.top, 8)
         .padding(.bottom, 6)
         .background(Color.twGroupedBackground)
+    }
+
+    private var groupSegment: some View {
+        GeometryReader { geo in
+            let modes = GroupMode.allCases
+            let cellW = geo.size.width / CGFloat(modes.count)
+            let index = modes.firstIndex(of: groupMode) ?? 0
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(Color.twSecondaryBackground)
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(Color.twSystemBackground)
+                    .shadow(color: .black.opacity(0.12),
+                            radius: 3, y: 1)
+                    .frame(width: cellW - 4, height: 28)
+                    .offset(x: CGFloat(index) * cellW + 2
+                            + segmentDragX)
+                HStack(spacing: 0) {
+                    ForEach(modes, id: \.self) { mode in
+                        Button {
+                            withAnimation(.spring(
+                                response: 0.32,
+                                dampingFraction: 0.82)) {
+                                groupMode = mode
+                                segmentDragX = 0
+                            }
+                        } label: {
+                            Text(mode.rawValue)
+                                .font(.subheadline.weight(
+                                    mode == groupMode
+                                        ? .semibold : .regular))
+                                .foregroundStyle(
+                                    mode == groupMode
+                                        ? Color.primary
+                                        : Color.secondary)
+                                .scaleEffect(
+                                    mode == groupMode ? 1.06 : 0.96)
+                                .frame(width: cellW, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(mode.rawValue)
+                        .accessibilityAddTraits(
+                            mode == groupMode
+                                ? [.isSelected] : [])
+                    }
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { value in
+                        let dx = value.translation.width
+                        // Indicator follows, clamped to one cell.
+                        segmentDragX = min(max(dx, -cellW), cellW)
+                    }
+                    .onEnded { value in
+                        let dx = value.translation.width
+                        var next = index
+                        if dx < -28, index < modes.count - 1 {
+                            next = index + 1
+                        } else if dx > 28, index > 0 {
+                            next = index - 1
+                        }
+                        withAnimation(.spring(
+                            response: 0.32,
+                            dampingFraction: 0.82)) {
+                            groupMode = modes[next]
+                            segmentDragX = 0
+                        }
+                    })
+        }
+        .frame(height: 32)
     }
 
     /// Push targets the list page reaches by navigation are
