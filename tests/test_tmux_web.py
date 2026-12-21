@@ -6109,7 +6109,7 @@ class TmuxWebTests(unittest.TestCase):
         self.assertIn("const MOBILE = /Android|iPhone|iPad|iPod", module)
         self.assertIn("function maybe(href, options)", module)
         self.assertIn("if (!MOBILE) { go(href); return Promise.resolve(true); }", module)
-        self.assertIn("window.TmuxDownload = { isMobile, maybe, ask, go };", module)
+        self.assertIn("window.TmuxDownload = { isIOSApp, isMobile, maybe, ask, go };", module)
         self.assertIn(self.client.get("/assets/downloads.css").status_code, (200,))
 
         preview = self.client.get("/preview?pane=%25254").text

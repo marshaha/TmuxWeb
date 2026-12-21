@@ -182,6 +182,10 @@ def main():
                   rows(n){this.onmessage({data:JSON.stringify({type:'snapshot',messages:Array.from(
                     {length:n},(_,i)=>({seq:i,text:'**Markdown** '+i,role:i%2?'user':'assistant',time:1}))})});}
                 }""")
+            if width == 390:
+                page.add_init_script("""Object.defineProperty(navigator,'standalone',{value:true});
+                    navigator.canShare=()=>true;
+                    navigator.share=async ()=>{throw Error("unexpected share")};""")
             page.goto("http://testserver/?pane=dsh%3As1&mode=terminal")
             page.wait_for_function("window.live?.url.endsWith('s1/events')")
             expect(page.locator("#terminal-mode-button")).to_be_hidden()
@@ -238,6 +242,12 @@ def main():
             expect(page.locator("#md-body pre code")).to_have_text("<b>原始代码</b>")
             expect(page.locator("#md-download")).to_have_attribute("href","/api/dsh/sessions/s1/deliveries/501/1?download=true")
             assert dock.evaluate("el=>el.scrollWidth<=el.clientWidth+1")
+            if width == 390:
+                page.locator("#md-download").tap()
+                expect(page.get_by_role("button",name="分享并保存")).to_be_enabled()
+                page.keyboard.press("Escape")
+                expect(page.locator(".dl-sheet")).to_have_count(0)
+                expect(page.locator("#md-viewer")).to_be_visible()
             assert page.locator("#md-close").evaluate("el=>el.scrollWidth<=el.clientWidth+1")
             page.locator("#md-close").click()
             expect(dock).to_be_hidden()
@@ -316,6 +326,12 @@ def main():
             expect(related.locator("a")).to_have_count(3)
             related.get_by_text("report.py").click()
             expect(page.locator("#md-body pre")).to_have_text("print('hello')")
+            if width == 390:
+                page.locator("#md-download").tap()
+                expect(page.get_by_role("button",name="分享并保存")).to_be_enabled()
+                page.keyboard.press("Escape")
+                expect(page.locator(".dl-sheet")).to_have_count(0)
+                expect(page.locator("#md-viewer")).to_be_visible()
             page.locator("#md-close").click()
             related.get_by_text("report.log").click()
             expect(page.locator("#md-path")).to_contain_text("仅预览前 128 KiB")

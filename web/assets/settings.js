@@ -487,6 +487,7 @@
 
   function download(name, data) {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    if (window.TmuxDownload?.isIOSApp) return TmuxDownload.ask({name, blob});
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
@@ -495,6 +496,7 @@
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
+    return true;
   }
 
   function readStore(key, fallback) {
@@ -542,7 +544,8 @@
         bundle.grid = readStore('tmux-grid-v1', null);
         bundle.grid_presets = readStore('tmux-grid-presets-v1', null);
       }
-      download(`tmuxweb-${which}-${stamp}.tmuxweb.json`, await encryptBundle(bundle, password));
+      const saved = await download(`tmuxweb-${which}-${stamp}.tmuxweb.json`, await encryptBundle(bundle, password));
+      if (!saved) { note(out, '未导出文件'); return; }
       const panes = (bundle.grid && bundle.grid.panes || []).length;
       note(out, `已加密导出 ${which === 'grid' ? '分窗布局' : which === 'hosts' ? '服务器配置' : '全部'}`
         + `${hostCount ? `（${hostCount} 台主机）` : ''}${panes ? `（${panes} 个窗口）` : ''}，导入需要同一个密码`, 'good');

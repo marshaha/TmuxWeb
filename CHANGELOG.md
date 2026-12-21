@@ -1,8 +1,15 @@
 # Changelog
 
-## 0.98.1
+## 0.98.2
 
 - 新增 APNs 推送服务端：`POST/DELETE /api/devices/push-token` 注册/注销 iOS 设备、`GET /api/devices` 脱敏列表；needs-you 新条目创建时向已注册设备发推送（标题+摘要，payload 带 pane_id 供点击深链）。配置走环境变量 `APNS_KEY_PATH/APNS_KEY_ID/APNS_TEAM_ID/APNS_BUNDLE_ID/APNS_ENV`，未配置时发送器只记日志不发，注册接口照常可用；410/坏 token 自动清理。传输依赖 `httpx[http2]`（已加入 requirements，缺失时降级 no-op）。本条随 iOS 客户端 PR 分支提交，尚未部署到生产节点。
+- 新增项目改名/删除端点 `PATCH/DELETE /api/pane-projects`：原子改名（无空壳、重名 409、未知 404），删除只删项目不动成员 pane。本条随 iOS 客户端 PR 分支提交，尚未部署到生产节点。
+
+## 0.98.1
+
+- Chat 错误提示跟随聊天区域定位，分页栏展开时不再遮挡左上角的侧边栏按钮。收起顶栏后仍可用悬浮菜单。
+- iPhone 和 iPad 的主屏幕应用内可通过系统分享菜单保存文件，取消或关闭后保留当前聊天。覆盖文件预览、DSH 交付、ZIP 和加密设置导出。超过 32 MB 或系统不支持时提示改用 Safari。
+
 ## 0.98.0
 
 - [会话休眠](docs/session-sleep.md)支持本机和 SSH / WS 主机的标准 Hermes CLI。先校验终端、会话记录、草稿、审批和后台任务，只退出托管的 CLI。打开 Chat 可先读原记录，确认续聊成功再放行输入。
