@@ -1510,8 +1510,9 @@ struct MessageRow: View {
                 Spacer()
             }
         } else {
-            // Muse style: assistant/tool plain full-width text,
-            // user right-aligned soft bubble.
+            // User: right-aligned tinted glass bubble.
+            // Assistant: left-aligned soft neutral bubble.
+            // Tool rows stay plain (label + text).
             Group {
                 if isUser {
                     HStack(alignment: .bottom, spacing: 0) {
@@ -1534,18 +1535,24 @@ struct MessageRow: View {
                                 if message.failed == true { failedLabel }
                             }
                         }
-                        if !bodyText.isEmpty {
-                            MarkdownView(text: bodyText,
-                                         highlightPieces: highlightPieces,
-                                         highlightStrong: highlightStrong,
-                                         imageResolver: resolveChatImage)
-                                .foregroundStyle(Color.twLabel)
-                                .padding(highlighted ? 8 : 0)
-                                .background(highlighted ? Color.yellow.opacity(0.14) : Color.clear,
-                                            in: RoundedRectangle(cornerRadius: 12))
-                        }
-                        if !bodyText.isEmpty {
-                            RelatedFilesView(client: client, pane: pane, text: bodyText)
+                        if message.role == "assistant" {
+                            if !bodyText.isEmpty {
+                                assistantBubble
+                            }
+                        } else {
+                            if !bodyText.isEmpty {
+                                MarkdownView(text: bodyText,
+                                             highlightPieces: highlightPieces,
+                                             highlightStrong: highlightStrong,
+                                             imageResolver: resolveChatImage)
+                                    .foregroundStyle(Color.twLabel)
+                                    .padding(highlighted ? 8 : 0)
+                                    .background(highlighted ? Color.yellow.opacity(0.14) : Color.clear,
+                                                in: RoundedRectangle(cornerRadius: 12))
+                            }
+                            if !bodyText.isEmpty {
+                                RelatedFilesView(client: client, pane: pane, text: bodyText)
+                            }
                         }
                         timestampLabel
                         if message.turnFinal == true {
@@ -1627,6 +1634,29 @@ struct MessageRow: View {
         .padding(.vertical, 9)
         .glassUserBubble(highlighted: highlighted,
                          failed: message.failed == true)
+    }
+
+    /// Left-aligned soft bubble; trailing spacer keeps it
+    /// from spanning the full row like the old plain text.
+    /// File chips live inside the bubble under the reply.
+    private var assistantBubble: some View {
+        HStack(alignment: .bottom, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                MarkdownView(text: bodyText,
+                             highlightPieces: highlightPieces,
+                             highlightStrong: highlightStrong,
+                             imageResolver: resolveChatImage)
+                RelatedFilesView(client: client, pane: pane,
+                                 text: bodyText)
+            }
+            .foregroundStyle(Color.twLabel)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .assistantBubble(highlighted: highlighted,
+                             failed: message.failed == true)
+            Spacer(minLength: 28)
+        }
     }
 
     /// Parse the leading `user uploaded file “a & b”` line (web

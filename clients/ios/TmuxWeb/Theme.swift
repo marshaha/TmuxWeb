@@ -293,3 +293,66 @@ extension View {
                                      failed: failed))
     }
 }
+
+
+/// Assistant reply bubble: same glass language as the user
+/// bubble but quieter and neutral — no accent wash, a faint
+/// secondary-system fill over ultraThinMaterial, hairline rim,
+/// barely-there shadow — so long model replies read as one
+/// soft left-aligned card without competing with the user's
+/// tinted glass. Code blocks / tables keep their own inner
+/// surfaces and horizontal scrolling inside the bubble.
+struct AssistantBubbleModifier: ViewModifier {
+    var highlighted = false
+    var failed = false
+    @Environment(\.colorScheme) private var scheme
+
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: 18, style: .continuous)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                shape.fill(.ultraThinMaterial)
+                    .overlay {
+                        shape.fill(Color.twSecondaryBackground
+                            .opacity(scheme == .dark ? 0.55 : 0.72))
+                    }
+                    .overlay {
+                        shape.fill(LinearGradient(
+                            colors: [
+                                Color.white.opacity(
+                                    scheme == .dark ? 0.07 : 0.28),
+                                Color.white.opacity(0),
+                            ],
+                            startPoint: .top, endPoint: .center))
+                    }
+            }
+            .overlay {
+                if highlighted {
+                    shape.strokeBorder(Color.yellow, lineWidth: 2)
+                } else if failed {
+                    shape.strokeBorder(Color.red.opacity(0.5),
+                                       lineWidth: 1)
+                } else {
+                    shape.strokeBorder(
+                        scheme == .dark
+                            ? Color.white.opacity(0.14)
+                            : Color.black.opacity(0.05),
+                        lineWidth: 0.5)
+                }
+            }
+            .shadow(color: .black.opacity(
+                        scheme == .dark ? 0.18 : 0.04),
+                    radius: 5, y: 1)
+    }
+}
+
+extension View {
+    func assistantBubble(highlighted: Bool = false,
+                         failed: Bool = false) -> some View {
+        modifier(AssistantBubbleModifier(highlighted: highlighted,
+                                         failed: failed))
+    }
+}
