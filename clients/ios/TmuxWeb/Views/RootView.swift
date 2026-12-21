@@ -333,8 +333,14 @@ struct PaneListView: View {
     @State private var search = ""
     @State private var showNewSession = false
     @State private var gridPane: Pane?
-    @State private var groupMode: GroupMode =
-        GroupMode(rawValue: UserDefaults.standard.string(forKey: "sidebarGroupMode") ?? "") ?? .host
+    /// Shared between the list page and the drawer instance:
+    /// switching 主机/项目/Bot happens in the drawer (Muse
+    /// logic), the main list just renders the chosen grouping.
+    @AppStorage("sidebarGroupMode") private var groupModeRaw = GroupMode.host.rawValue
+    private var groupMode: GroupMode {
+        get { GroupMode(rawValue: groupModeRaw) ?? .host }
+        nonmutating set { groupModeRaw = newValue.rawValue }
+    }
     @State private var recents: [HomeRecent] = OfflineCache.cachedRecents() ?? []
     @State private var botTopics: [String: String] = [:]
     @State private var botLimits: [String: Int] = [:]
@@ -562,30 +568,36 @@ struct PaneListView: View {
                     .accessibilityLabel("折叠全部")
                 }
             }
-            HStack(spacing: 8) {
-                Picker("分组", selection: $groupMode) {
-                    ForEach(GroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            // Muse logic: 主机/项目/Bot switching lives in the
+            // left drawer only; the main list page has no segment
+            // tab row, just search (+ workspace tabs when open).
+            if isEmbedded {
+                HStack(spacing: 8) {
+                    Picker("分组", selection: Binding(
+                        get: { groupMode },
+                        set: { groupMode = $0 })) {
+                        ForEach(GroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 168)
+                    if !tabs.isEmpty {
+                        tabStrip
+                    } else {
+                        Spacer()
+                        Text("\(hosts.count) hosts · \(allPanes.count) panes")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 168)
-                if !tabs.isEmpty {
-                    tabStrip
-                } else {
-                    Spacer()
-                    Text("\(hosts.count) hosts · \(allPanes.count) panes")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
+            } else if !tabs.isEmpty {
+                tabStrip
             }
         }
         .padding(.horizontal, 16)
         .padding(.top, 4)
         .padding(.bottom, 10)
         .background(Color.twGroupedBackground)
-        .onChange(of: groupMode) { _, mode in
-            UserDefaults.standard.set(mode.rawValue, forKey: "sidebarGroupMode")
-        }
     }
 
     private var searchField: some View {
@@ -925,6 +937,7 @@ struct PaneListView: View {
             headerBar
             paneList
         }
+        .overlay(alignment: .leading) { edgeDrawerHandle }
         .navigationTitle("TmuxWeb")
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(for: Pane.self) { pane in
@@ -935,6 +948,27 @@ struct PaneListView: View {
             DSHChatView(api: client, session: session)
         }
         .toolbar { listToolbar }
+    }
+
+    /// Left-edge strip: swipe right opens the sidebar drawer
+    /// (Muse logic). Narrow + travel required so list
+    /// scrolling and row swipes keep working.
+    private var edgeDrawerHandle: some View {
+        Color.clear
+            .frame(width: 24)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 24)
+                    .onEnded { value in
+                        if value.translation.width > 48,
+                           abs(value.translation.height) < 60 {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                showSidebar = true
+                            }
+                        }
+                    })
+            .accessibilityHidden(true)
     }
 
     // Modifier chain split into generic wrappers: each chunk
@@ -3868,6 +3902,14 @@ private struct SessionDrawerCover<Content: View>: View {
                     .shadow(color: .black.opacity(0.3),
                             radius: 18, x: 6)
                     .offset(x: shown ? 0 : -(panelWidth + 24))
+                    .gesture(
+                        DragGesture(minimumDistance: 32)
+                            .onEnded { value in
+                                if value.translation.width < -64,
+                                   abs(value.translation.height) < 80 {
+                                    close()
+                                }
+                            })
             }
             .ignoresSafeArea()
         }
