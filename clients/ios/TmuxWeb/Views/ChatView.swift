@@ -263,7 +263,6 @@ struct ChatView: View {
                     .padding(12)
                 }
                 }
-                }
                 // Double-tap plain-text zones: top strip returns
                 // to the first message, bottom strip (just above
                 // the composer) jumps to the latest. Simultaneous
@@ -295,6 +294,7 @@ struct ChatView: View {
                         withAnimation { proxy.scrollTo(target, anchor: .center) }
                         scrollRequest = nil
                     }
+                }
                 }
                 if let error {
                     Text(error).font(.caption).foregroundStyle(.red)
