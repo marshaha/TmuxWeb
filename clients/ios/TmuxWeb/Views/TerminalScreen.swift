@@ -84,7 +84,7 @@ struct TerminalScreen: View {
                         } label: {
                             Image(systemName: "doc.on.clipboard")
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(TerminalKeyButtonStyle())
                         .font(.caption)
                         .accessibilityLabel("粘贴")
                         keyButton("shift tab", "\u{1B}[Z")
@@ -100,8 +100,7 @@ struct TerminalScreen: View {
                 } label: {
                     Image(systemName: "square.grid.2x2")
                 }
-                .buttonStyle(.bordered)
-                .tint(extOpen ? .orange : nil)
+                .buttonStyle(TerminalKeyButtonStyle(armed: extOpen))
                 .font(.caption)
                 .accessibilityLabel("更多按键")
                 Button {
@@ -114,7 +113,7 @@ struct TerminalScreen: View {
                 } label: {
                     Image(systemName: "keyboard")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(TerminalKeyButtonStyle())
                 .font(.caption)
                 .accessibilityLabel("显示或隐藏键盘")
                 .padding(.trailing, 8)
@@ -153,7 +152,7 @@ struct TerminalScreen: View {
                                         of: "\n", with: "\r"))
                             }
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(TerminalKeyButtonStyle())
                         .font(.caption.monospaced())
                         keyButton("del", "\u{1B}[3~")
                     } else if extGroup == "control" {
@@ -192,8 +191,8 @@ struct TerminalScreen: View {
     private func groupButton(_ label: String, _ group: String)
         -> some View {
         Button(label) { extGroup = group }
-            .buttonStyle(.bordered)
-            .tint(extGroup == group ? .orange : nil)
+            .buttonStyle(TerminalKeyButtonStyle(
+                armed: extGroup == group))
             .font(.caption)
     }
 
@@ -201,8 +200,7 @@ struct TerminalScreen: View {
         _ label: String, armed: Bool, action: @escaping () -> Void
     ) -> some View {
         Button(label, action: action)
-            .buttonStyle(.bordered)
-            .tint(armed ? .orange : nil)
+            .buttonStyle(TerminalKeyButtonStyle(armed: armed))
             .font(.caption.monospaced())
     }
 
@@ -212,7 +210,7 @@ struct TerminalScreen: View {
         _ label: String, _ data: String, raw: Bool = false
     ) -> some View {
         Button(label) { bridge.sendKey(data, raw: raw) }
-            .buttonStyle(.bordered)
+            .buttonStyle(TerminalKeyButtonStyle())
             .font(.caption.monospaced())
     }
 }
@@ -421,4 +419,24 @@ struct TerminalRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: TerminalView, context: Context) {}
+}
+
+/// Web .terminal-key density (min-width 34, height 32, 12px
+/// mono, 6px side padding). SwiftUI .bordered pills were far
+/// wider/taller, pushing Esc off the first screenful.
+struct TerminalKeyButtonStyle: ButtonStyle {
+    var armed = false
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, design: .monospaced))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6)
+            .frame(minWidth: 34, minHeight: 32)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(armed || configuration.isPressed
+                        ? Color.orange
+                        : Color.white.opacity(0.12)))
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+    }
 }

@@ -399,7 +399,15 @@ struct ChatView: View {
             TextField("搜索对话…", text: $searchQuery)
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
-                .onChange(of: searchQuery) { searchCursor = 0 }
+                .onChange(of: searchQuery) {
+                    searchCursor = 0
+                    // Typing must land on the first hit, not just
+                    // count it: previously only the chevrons
+                    // scrolled, so a 1/1 hit stayed off-screen.
+                    if let first = searchHits.first {
+                        scrollToHit(first.id, proxy: proxy)
+                    }
+                }
             Text(searchHits.isEmpty ? "0" : "\(min(searchCursor + 1, searchHits.count))/\(searchHits.count)")
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
@@ -423,7 +431,17 @@ struct ChatView: View {
         let hits = searchHits
         guard !hits.isEmpty else { return }
         searchCursor = (searchCursor + delta + hits.count) % hits.count
-        withAnimation { proxy.scrollTo(hits[searchCursor].id, anchor: .center) }
+        scrollToHit(hits[searchCursor].id, proxy: proxy)
+    }
+
+    /// LazyVStack only materializes near-viewport rows, so a
+    /// single scrollTo a far hit can land nowhere; repeat once
+    /// after layout settles (same race loadEarlier anchors for).
+    private func scrollToHit(_ id: String, proxy: ScrollViewProxy) {
+        withAnimation { proxy.scrollTo(id, anchor: .center) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            withAnimation { proxy.scrollTo(id, anchor: .center) }
+        }
     }
 
     private var outlineSheet: some View {
