@@ -71,6 +71,8 @@ struct ChatView: View {
     }
 
     @State private var messages: [ChatMessage] = []
+    @State private var toolSteps: ToolSteps?
+    @State private var toolStepsExpanded = false
     @State private var signature: String?
     @State private var waiting = false
     @State private var draft = ""
@@ -173,6 +175,12 @@ struct ChatView: View {
                         }
                         let hitIds = searchHitIds
                         let pieces = searchPieces
+                        if let steps = toolSteps, let items = steps.items,
+                           !items.isEmpty,
+                           steps.anchor == nil
+                            || !messages.contains(where: { $0.id == steps.anchor }) {
+                            toolStepsCard(steps)
+                        }
                         ForEach(RelayTimeline.build(messages: messages, calls: relayCalls)) { item in
                             switch item {
                             case .message(let message):
@@ -183,6 +191,11 @@ struct ChatView: View {
                                            highlightStrong: message.id == currentSearchHitId,
                                            onEdit: { draft = $0 })
                                     .id(message.id)
+                                if let steps = toolSteps,
+                                   steps.anchor == message.id,
+                                   let items = steps.items, !items.isEmpty {
+                                    toolStepsCard(steps)
+                                }
                             case .relay(let call):
                                 RelayLedgerCard(client: client, pane: pane, call: call)
                                     .id(item.id)
@@ -1408,6 +1421,130 @@ struct ChatView: View {
         }
     }
 
+    /// Compact native tool steps (0.101.0 Web parity): summary
+    /// row, tap expands the last 32 calls with status and time.
+    @ViewBuilder
+    private func toolStepsCard(_ steps: ToolSteps) -> some View {
+        let items = Array((steps.items ?? []).suffix(32))
+        if let last = items.last {
+            let failed = items.filter { $0.status == "failed" }.count
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        toolStepsExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: toolStepsExpanded
+                              ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                        Text("\(steps.truncated == true ? "最近 " : "")\(items.count) 步")
+                            .font(.caption.weight(.semibold))
+                        Text(Self.toolStepLabel(last.name))
+                            .font(.caption)
+                            .lineLimit(1)
+                        Spacer()
+                        if failed > 0 {
+                            Text("\(failed) 项失败")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.red)
+                        } else {
+                            Text(Self.toolStepStatus(last.status))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .foregroundStyle(.primary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if toolStepsExpanded {
+                    Divider().padding(.vertical, 6)
+                    ForEach(Array(items.enumerated()), id: \.offset) { _, step in
+                        HStack(spacing: 6) {
+                            Image(systemName: step.status == "failed"
+                                  ? "xmark" : step.status == "returned"
+                                  ? "checkmark" : "arrow.right")
+                                .font(.caption2)
+                                .foregroundStyle(step.status == "failed"
+                                                 ? Color.red : Color.secondary)
+                            Text(Self.toolStepLabel(step.name))
+                                .font(.caption)
+                                .lineLimit(1)
+                            Spacer()
+                            Text(Self.toolStepStatus(step.status))
+                                .font(.caption2)
+                                .foregroundStyle(step.status == "failed"
+                                                 ? Color.red : Color.secondary)
+                            if let at = Self.toolStepTime(step.timestamp) {
+                                Text(at).font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .padding(10)
+            .background(Color.secondary.opacity(0.08),
+                        in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    private static func toolStepStatus(_ status: String?) -> String {
+        status == "failed" ? "失败" : status == "returned" ? "已返回" : "已调用"
+    }
+
+    private static func toolStepTime(_ raw: String?) -> String? {
+        guard let raw, let date = parseTimestamp(raw) else { return nil }
+        let f = DateFormatter()
+        f.dateFormat = Calendar.current.isDateInToday(date)
+            ? "HH:mm" : "MM-dd HH:mm"
+        return f.string(from: date)
+    }
+
+    /// Same label map as Web console-app.js stepLabel.
+    private static func toolStepLabel(_ name: String) -> String {
+        var short = name
+        if short.hasPrefix("functions.") {
+            short = String(short.dropFirst("functions.".count))
+        }
+        if short.hasPrefix("mcp__") {
+            return "MCP · " + short.dropFirst(5)
+                .replacingOccurrences(of: "__", with: " / ")
+        }
+        let actions: [String: String] = [
+            "bash": "运行命令", "shell": "运行命令", "terminal": "运行命令",
+            "exec_command": "运行命令", "shell_command": "运行命令",
+            "run_command": "运行命令", "execute_command": "运行命令",
+            "read": "读取文件", "readfile": "读取文件", "read_file": "读取文件",
+            "readmediafile": "读取文件", "view_image": "读取文件",
+            "edit": "编辑文件", "editfile": "编辑文件", "edit_file": "编辑文件",
+            "multi_edit": "编辑文件", "multiedit": "编辑文件",
+            "apply_patch": "编辑文件", "patch": "编辑文件",
+            "str_replace_file": "编辑文件", "strreplacefile": "编辑文件",
+            "write": "写入文件", "write_file": "写入文件", "writefile": "写入文件",
+            "glob": "查找文件", "ls": "查找文件",
+            "list_directory": "查找文件", "globdirectory": "查找文件",
+            "grep": "搜索内容", "search": "搜索内容",
+            "search_files": "搜索内容", "file_search": "搜索内容",
+            "websearch": "搜索网页", "web_search": "搜索网页",
+            "searchweb": "搜索网页",
+            "webfetch": "读取网页", "web_fetch": "读取网页",
+            "web_extract": "读取网页", "fetchurl": "读取网页",
+            "todowrite": "更新计划", "todo_write": "更新计划",
+            "update_plan": "更新计划", "todo": "更新计划",
+            "task": "委派任务", "agent": "委派任务",
+            "spawn_agent": "委派任务", "delegate_task": "委派任务",
+            "wait": "检查进度", "wait_agent": "检查进度",
+            "write_stdin": "检查进度", "job_output": "检查进度",
+        ]
+        if let action = actions[short.lowercased()] {
+            return action + " · " + short
+        }
+        return "调用工具 · " + short
+    }
+
     /// Long-poll loop per CONTRACT.md: sig + since + wait.
     /// Unchanged stubs cost a few dozen bytes; incremental responses
     /// append; anything else replaces the list.
@@ -1424,6 +1561,7 @@ struct ChatView: View {
                 if let provider = resp.provider { providerName = provider }
                 if let model = resp.model { modelName = model }
                 if let questions = resp.openQuestions { openQuestions = questions }
+                if let steps = resp.toolSteps { toolSteps = steps }
                 waitingSince = waiting ? Self.parseTimestamp(resp.waitingSince) ?? waitingSince : nil
                 applyResend(resp.resend)
                 if resp.unchanged == true {

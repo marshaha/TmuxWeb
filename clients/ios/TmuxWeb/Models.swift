@@ -264,6 +264,35 @@ struct OpenQuestion: Decodable, Identifiable {
     }
 }
 
+/// Native tool steps for the latest turn (0.101.0, mirrors Web):
+/// names/status/time only, never arguments or output.
+struct ToolStep: Decodable, Identifiable {
+    var name: String
+    var status: String?
+    var timestamp: String?
+    var id: String { name + "|" + (timestamp ?? "") + "|" + (status ?? "") }
+    enum CodingKeys: String, CodingKey { case name, status, timestamp }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = c.flexibleString(forKey: .name) ?? ""
+        status = c.flexibleString(forKey: .status)
+        timestamp = c.flexibleString(forKey: .timestamp)
+    }
+}
+
+struct ToolSteps: Decodable {
+    var anchor: String?
+    var items: [ToolStep]?
+    var truncated: Bool?
+    enum CodingKeys: String, CodingKey { case anchor, items, truncated }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        anchor = c.flexibleString(forKey: .anchor)
+        items = try? c.decode([ToolStep].self, forKey: .items)
+        truncated = c.flexibleBool(forKey: .truncated)
+    }
+}
+
 struct TranscriptResponse: Decodable {
     var messages: [ChatMessage]?
     var signature: String?
@@ -279,6 +308,7 @@ struct TranscriptResponse: Decodable {
     var waitingSince: String?
     var resend: ResendState?
     var openQuestions: [OpenQuestion]?
+    var toolSteps: ToolSteps?
 
     enum CodingKeys: String, CodingKey {
         case messages, signature, unchanged, incremental, waiting, provider, model, resend
@@ -287,6 +317,7 @@ struct TranscriptResponse: Decodable {
         case longPoll = "long_poll"
         case waitingSince = "waiting_since"
         case openQuestions = "open_questions"
+        case toolSteps = "tool_steps"
     }
 
     init(from decoder: Decoder) throws {
@@ -304,6 +335,7 @@ struct TranscriptResponse: Decodable {
         waitingSince = c.flexibleString(forKey: .waitingSince)
         resend = try? c.decode(ResendState.self, forKey: .resend)
         openQuestions = try? c.decode([OpenQuestion].self, forKey: .openQuestions)
+        toolSteps = try? c.decode(ToolSteps.self, forKey: .toolSteps)
     }
 }
 
