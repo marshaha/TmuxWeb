@@ -44,6 +44,8 @@ targets:
       path: TmuxWeb/Info.plist
       properties:
         CFBundleDisplayName: TmuxWeb
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen:
           UIColorName: ""
         CFBundleURLTypes:
@@ -78,5 +80,7 @@ targets:
       path: TmuxWebWidget/Info.plist
       properties:
         CFBundleDisplayName: TmuxWeb
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
