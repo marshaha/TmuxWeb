@@ -78,6 +78,10 @@ struct ChatView: View {
     @State private var waiting = false
     @State private var draft = ""
     @State private var error: String?
+    /// New harness session with no messages yet (web 0.104.0
+    /// transcript notice): show the 开始提问 guide instead of
+    /// a red 409 error. Read failures stay separate errors.
+    @State private var emptySession = false
     @State private var sending = false
     @State private var queueItems: [QueueItem] = []
     @State private var showAnswer = false
@@ -307,6 +311,9 @@ struct ChatView: View {
                         scrollRequest = nil
                     }
                 }
+                }
+                if emptySession && messages.isEmpty && optimistic.isEmpty {
+                    emptySessionNotice
                 }
                 if let error {
                     Text(error).font(.caption).foregroundStyle(.red)
@@ -1706,16 +1713,61 @@ struct ChatView: View {
                     messages.append(contentsOf: new.filter { !known.contains($0.id) })
                 } else if let full = resp.messages {
                     messages = full
+                    emptySession = full.isEmpty
                 }
+                if !messages.isEmpty { emptySession = false }
                 reconcileOptimistic()
                 error = nil
             } catch is CancellationError {
                 return
             } catch {
-                self.error = error.localizedDescription
+                if Self.isEmptySessionError(error) {
+                    emptySession = true
+                    self.error = nil
+                } else {
+                    self.error = error.localizedDescription
+                }
                 try? await Task.sleep(for: .seconds(3))
             }
         }
+    }
+
+    /// Web emptyTranscript: 409 with a not-yet-started message
+    /// (or the EMPTY_SESSION detail) is a new session, not a
+    /// read failure.
+    private static func isEmptySessionError(_ error: Error) -> Bool {
+        guard case let APIError.http(code, detail) = error,
+              code == 409 else { return false }
+        let startMessages: Set<String> = [
+            "this session has no messages yet",
+            "Codex transcript not found",
+            "could not determine Claude session id",
+            "Hermes session not found",
+            "could not determine Kimi session id",
+            "structured transcript is not supported for this pane",
+        ]
+        return startMessages.contains(detail)
+    }
+
+    private var emptySessionNotice: some View {
+        let labels = ["codex": "Codex", "claude": "Claude Code",
+                      "hermes": "Hermes", "kimi": "Kimi"]
+        let agent = providerName ?? pane.provider ?? pane.command
+        let label = agent.flatMap { labels[$0.lowercased()] ?? $0 }
+        return VStack(spacing: 8) {
+            Image(systemName: "bubble.left.and.bubble.right")
+                .font(.largeTitle).foregroundStyle(.tertiary)
+            Text(label.map { "新的 \($0) 对话" } ?? "新对话")
+                .font(.headline)
+            Text("这是一个新会话。在下方提问，或告诉我你想完成什么。")
+                .font(.subheadline).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button("开始提问") { composerFocused = true }
+                .buttonStyle(.borderedProminent)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 16)
     }
 }
 

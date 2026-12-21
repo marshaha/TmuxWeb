@@ -750,7 +750,10 @@ struct PaneListView: View {
     private func paneTitle(_ pane: Pane) -> String {
         if let custom = pane.customName, !custom.isEmpty { return custom }
         if let alias = recentAliases[pane.id] { return alias }
-        if let title = pane.title, !title.isEmpty { return title }
+        if let title = pane.title, !title.isEmpty,
+           title.trimmingCharacters(in: .whitespaces) != "Greeting" {
+            return title
+        }
         return pane.windowName ?? pane.session ?? pane.id
     }
 
