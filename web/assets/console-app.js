@@ -432,7 +432,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const started=performance.now();
     const response=await fetch(url,{credentials:'same-origin',signal});
     if(response.status===401){location='/login';throw new Error('登录已失效');}
-    if(!response.ok){let detail=`HTTP ${response.status}`;try{detail=(await response.json()).detail||detail;}catch{}throw new Error(detail);}
+    if(!response.ok){let detail=`HTTP ${response.status}`;try{detail=(await response.json()).detail||detail;}catch{}throw Object.assign(new Error(detail),{status:response.status});}
     const total=Number(response.headers.get('content-length')||0);
     if(!response.body||typeof response.body.getReader!=='function'){
       const text=await response.text();onProgress&&onProgress({received:text.length,total:total||text.length,elapsed:(performance.now()-started)/1000});
@@ -769,7 +769,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   // 顶栏上这个名字：有收藏标签时显示标签，否则是 tmux 窗口名。双击改名时两处都写，
   // 保证改完标题立刻跟着变（收藏标签优先，不同步的话会出现"改了没反应"）。
   function paneDisplayName(pane){
-    return pane.custom_name || window.TmuxRecents?.nameFor?.(pane.id) || pane.title || '';
+    return window.TmuxRecents?.displayName?.(pane) || pane.custom_name || window.TmuxRecents?.nameFor?.(pane.id) || pane.title || '';
   }
   function paintChatTitle(){
     const title=$('selected-title');
@@ -2079,7 +2079,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       seen.add(pane.id);
       const alias=window.TmuxRecents?.nameFor(pane.id)||'';
       const hay=paneSearchHaystack(pane,host)+' '+[alias,host.hostname,pane.index,pane.pane_id].filter(v=>v!=null).join(' ').toLowerCase();
-      const title=alias||pane.title||pane.target||pane.id;
+      const title=paneDisplayName(pane)||pane.target||pane.id;
       const location=[host.name||host.id,pane.number?paneLabel(pane):pane.id,pane.target,live?'':'不在当前列表'].filter(Boolean).join(' · ');
       rows.push({id:pane.id,title,location,number:pane.number,hay,live});
     }
@@ -2475,7 +2475,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
       }else if(!anchor){
         await refreshHost(hostId);
         const pane=state.panes.find(item=>item.host_id===hostId && item.session===result.session.session);
-        if(pane)selectPane(pane.id);
+        if(pane){
+          launchingPane=agent?{id:pane.id,agent,until:Date.now()+60000}:null;
+          selectPane(pane.id);
+        }
       }
       const bits=[anchor?`已在 ${result.session.session} 新建 pane`:`已创建会话 ${result.session.session}`];
       if(result.session.created_dir)bits.push('已新建目录');
@@ -4151,8 +4154,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
         else {refreshSenderLedger();syncProgress();}
       }
     }catch(e){if(read !== transcriptRead || selection!==paneSelection)return;
-      if(e.message===EMPTY_SESSION && state.selected===id && !relayView && state.transcripts.has(id)){
-        dropStaleTranscript(id);nextDelay=5000;}
+      if(emptyTranscript(id,e) && state.selected===id && !relayView){
+        if(state.transcripts.has(id))dropStaleTranscript(id);
+        else showTranscriptNotice(id);
+        nextDelay=5000;}
       else nextDelay=planReadRecovery(e.message);}
     finally{
       if (transcriptRead === read) {
@@ -4417,12 +4422,24 @@ import {marked} from '/assets/marked.esm.js?v=1';
   let connectingSelection=null;
   const transcriptNotice=$('transcript-notice');
   $('empty-screen').onclick=()=>setMode('terminal');
+  $('empty-ask')?.addEventListener('click',()=>input.focus());
+  const startMessages=new Set(['Codex transcript not found','could not determine Claude session id',
+    'Hermes session not found','could not determine Kimi session id','structured transcript is not supported for this pane']);
+  function emptyTranscript(id,error){
+    if(error.status && error.status!==409)return false;
+    if(error.message===EMPTY_SESSION)return true;
+    return !!launchingAgent(id) && (startMessages.has(error.message) ||
+      (error.status===409 && error.message==='HTTP 409'));
+  }
   function showTranscriptNotice(id,error=''){
     hideLoadCard();
     const pane=state.panes.find(item=>item.id===id);
-    const label=pane?.provider || launchingAgent(id) || pane?.command || '会话';
-    const title=error?'暂时无法读取对话':label+' · 等待首条消息';
-    const detail=error || '在下方发送消息，对话记录会自动显示。';
+    const agent=pane?.provider || launchingAgent(id) || pane?.command;
+    const label=({codex:'Codex',claude:'Claude Code',hermes:'Hermes',kimi:'Kimi'})[agent] || agent;
+    const title=error?'暂时无法读取对话':label?'新的 '+label+' 对话':'新对话';
+    const detail=error || '这是一个新会话。在下方提问，或告诉我你想完成什么。';
+    if($('empty-ask'))$('empty-ask').hidden=!!error||input.disabled||input.readOnly;
+    if(!error)clearReadRecovery();
     const heading=$('transcript-notice-title'),description=$('transcript-notice-detail');
     if(heading.textContent!==title)heading.textContent=title;
     if(description.textContent!==detail)description.textContent=detail;
@@ -4504,12 +4521,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
       state.transcriptTimer=setTimeout(()=>refreshTranscript(id),1000);
     }catch(e){
       if(read!==transcriptRead||selection!==paneSelection||view!==relayView||state.selected!==id||state.mode!=='chat')return;
-      if(e.message===EMPTY_SESSION && (cached||state.transcripts.has(id))){dropStaleTranscript(id);cached=null;}
+      if(emptyTranscript(id,e) && (cached||state.transcripts.has(id))){dropStaleTranscript(id);cached=null;}
       if(cached){retryTranscript(id,planReadRecovery(e.message),cached);return;}
       if(isAgentPane(id)||launchingAgent(id)||retrying){
-        const waiting=e.message==='this session has no messages yet' ||
-          (launchingAgent(id) && ['Codex transcript not found','could not determine Claude session id',
-            'Hermes session not found','could not determine Kimi session id','structured transcript is not supported for this pane'].includes(e.message));
+        const waiting=emptyTranscript(id,e);
         showError('');showTranscriptNotice(id,waiting?'':e.message);
         retryTranscript(id,waiting?5000:planReadRecovery(e.message,false));return;
       }
@@ -5308,7 +5323,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       ?filterPaneCompletions(state.panes,completeMatch.query,state.selected,projectMap,addressing).map(p=>{
         const address=p.number?paneLabel(p):p.id;
         const groups=projectMap.get(p.id)||[];
-        return {kind:'pane',id:p.id,text:'@'+address.replace(/^#/,'')+' ',label:p.custom_name||p.title||p.target||p.id,
+        return {kind:'pane',id:p.id,text:'@'+address.replace(/^#/,'')+' ',label:paneDisplayName(p)||p.target||p.id,
           sub:[address,p.host_name||p.host_id,p.command,...groups].filter(Boolean).join(' · ')};
       })
       :skills.items.concat(filterCommandCompletions(completeMatch.query).map(c=>({kind:'command',label:c.label,text:c.text,sub:c.text})));

@@ -410,21 +410,26 @@ def child_evidence(provider, data, session, pid, process_table, *, live=None):
     if provider == "codex":
         return live if type(live) is bool else None
     if provider == "kimi" and session and data.get("path") and str(pid) in process_table:
-        wire = Path(data["path"])
-        if wire.parts[-3:] != ("agents", "main", "wire.jsonl") or wire.parents[2].name != session:
-            return None
-        state = wire.parents[2] / "state.json"
-        try:
-            with state.open("rb") as stream:
-                meta = json.loads(stream.read(TAIL_LIMIT + 1))
-            if meta.get("id") == session and isinstance(meta.get("agents"), dict) and "main" in meta["agents"]:
-                # Historical secondary agents can remain registered. Without a
-                # confirmed terminal outcome treat their presence conservatively.
-                if len(meta["agents"]) > 1:
-                    return True
-                return kimi_tasks_pending(wire)
-        except (ValueError, TypeError, OSError):
-            pass
+        return kimi_children(data["path"], session)
+    return None
+
+
+def kimi_children(path, session):
+    wire = Path(path)
+    if wire.parts[-3:] != ("agents", "main", "wire.jsonl") or wire.parents[2].name != session:
+        return None
+    state = wire.parents[2] / "state.json"
+    try:
+        with state.open("rb") as stream:
+            meta = json.loads(stream.read(TAIL_LIMIT + 1))
+        if meta.get("id") == session and isinstance(meta.get("agents"), dict) and "main" in meta["agents"]:
+            # Historical secondary agents can remain registered. Without a
+            # confirmed terminal outcome treat their presence conservatively.
+            if len(meta["agents"]) > 1:
+                return True
+            return kimi_tasks_pending(wire)
+    except (ValueError, TypeError, OSError):
+        pass
     return None
 
 

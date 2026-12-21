@@ -25,7 +25,7 @@ with (home/'runs').open("a") as log:
     print(json.dumps(sys.argv[1:]),file=log)
 tty=os.ttyname(0).strip("/").replace("/","-")
 sid=SID if "--resume" not in sys.argv else sys.argv[sys.argv.index("--resume")+1]
-(home/".hermes/terminal-sessions"/("tty-"+tty)).write_text(json.dumps(dict(session_id=sid,cwd=str(home),ts=time.time())))
+(Path(os.environ.get("HERMES_HOME",home/".hermes"))/"terminal-sessions"/("tty-"+tty)).write_text(json.dumps(dict(session_id=sid,cwd=os.getcwd(),ts=time.time())))
 print("\\x1b[2J\\x1b[H"+COMPOSER+"\\x1b[2;3H",end="",flush=True)
 time.sleep(120)
 """
@@ -107,7 +107,15 @@ class HermesSleepTests(unittest.TestCase):
     def test_local_owner(self):
         self.roundtrip(remote=False)
 
-    def roundtrip(self, remote):
+    @unittest.skipUnless(shutil.which("tmux"), "requires private tmux")
+    def test_bot_native_profile_roundtrip(self):
+        self.roundtrip(remote=False, bot=True)
+
+    @unittest.skipUnless(shutil.which("tmux") and Path("/proc/self/stat").exists(), "requires Linux tmux")
+    def test_explicit_takeover_and_guarded_resume(self):
+        self.roundtrip(remote=False, bot=True, adopt=True)
+
+    def roundtrip(self, remote, bot=False, adopt=False):
         from tmux_web import TmuxBackend, TmuxError
 
         root = self.root
@@ -122,7 +130,25 @@ class HermesSleepTests(unittest.TestCase):
         )
         for key in ("TMUX", "TMUX_PANE", "HERMES_HOME"):
             os.environ.pop(key, None)
-        fake = root / "hermes"
+        cwd = root
+        if bot:
+            from tmuxweb import bot_home
+            ident, chat = "a"*24, "b"*24
+            cwd = bot_home.chat_path(ident, chat)
+            cwd.mkdir(parents=True)
+            base = bot_home.directory(ident)
+            (base/"bot.json").write_text(json.dumps(dict(id=ident,agent="hermes",name="fake")))
+            profile = root/".hermes/profiles"/("tmuxweb-"+ident+"-12345678")
+            (profile/"terminal-sessions").mkdir(parents=True)
+            (base/".hermes").symlink_to(profile)
+            with sqlite3.connect(profile/"state.db") as other:
+                self.db.backup(other)
+                other.execute("UPDATE sessions SET cwd=?", (str(cwd),))
+            self.db.execute("DELETE FROM messages")
+            self.db.commit()
+            os.environ["HERMES_HOME"] = str(profile)
+        fake = root / (".local/bin/hermes" if adopt else "hermes")
+        fake.parent.mkdir(exist_ok=True, parents=True)
         fake.write_text(
             "#!" + sys.executable + "\nSID=" + repr(SID) + "\nCOMPOSER=" + repr(COMPOSER) + "\n" + FAKE
         )
@@ -142,6 +168,8 @@ class HermesSleepTests(unittest.TestCase):
             self.fail("Timed out waiting for private fixture")
 
         supervisor = archive if remote else TmuxBackend.sleep_supervisor(["hermes", "--yolo"])
+        if adopt:
+            supervisor = []
         pane = tm(
             "new-session",
             "-d",
@@ -149,7 +177,7 @@ class HermesSleepTests(unittest.TestCase):
             "-F",
             "#{pane_id}",
             "-c",
-            str(root),
+            str(cwd),
             *supervisor,
             str(fake),
             "--yolo",
@@ -159,6 +187,9 @@ class HermesSleepTests(unittest.TestCase):
         try:
             pid = tm("display-message", "-pt", pane, "#{pane_pid}")
             target = dict(id=pane, pane_pid=pid)
+            if bot:
+                target["bot_chat"] = ident + "/" + chat
+                tm("set-option", "-p", "-t", pane, "@tmuxweb_bot_chat", target["bot_chat"])
 
             def invoke(action, *args, advance=False):
                 clock = "import sys,runpy,time;t=time.time();time.time=lambda:t+172800;sys.argv=sys.argv[1:];runpy.run_path(sys.argv[0],run_name='__main__')"
@@ -170,13 +201,41 @@ class HermesSleepTests(unittest.TestCase):
                 )
 
             wait(lambda: (root / "runs").exists() and "☤" in tm("capture-pane", "-pt", pane))
+            if adopt:
+                from tmuxweb import sleep_adoption
+                backend = TmuxBackend()
+                backend._run = lambda *args, **kwargs: tm(*args)
+                backend.needs_input_many = lambda panes: {}
+                original = backend.validate_pane(pane)
+                with patch("tmuxweb.sleep_adoption.agent_catalog.probe_local",
+                           return_value=[dict(name="hermes",path=str(fake))]):
+                    reasons, plan = sleep_adoption.probe(backend, original, "hermes", now=time.time()+172800,
+                        last_visit=None, foreground=False, queued=False, delegated=False, waiting=False)
+                self.assertEqual(reasons, [])
+                self.assertFalse((root/"runs").read_text().count("--yolo") > 1)
+                now = int(time.time())
+                revision = sleep_adoption.revision(b"secret", plan, now)
+                self.assertFalse(sleep_adoption.matches(b"secret", plan, revision, now+301))
+                self.assertFalse(sleep_adoption.matches(b"secret", dict(plan, sid="changed"), revision, now))
+                tm("set-option", "-p", "-t", pane, "@tmuxweb_sleep", "hermes/")
+                from tmuxweb import pane_restart
+                with self.assertRaisesRegex(pane_restart.RestartResumeError, "已变化"):
+                    sleep_adoption.execute(backend, plan, timeout=1)
+                tm("set-option", "-pu", "-t", pane, "@tmuxweb_sleep")
+                current = sleep_adoption.execute(backend, plan, timeout=8)
+                self.assertNotEqual(current["pane_pid"], pid)
+                self.assertEqual(json.loads((root/"runs").read_text().splitlines()[1]), ["--yolo","--resume",SID])
+                return
             owner = sleep_owner.exchange(target, "status")
             self.assertEqual(hs.inspect(target, owner, tm).get("session"), SID, hs.inspect(target, owner, tm))
+            if bot:
+                mismatch = dict(owner, profile_id=[1,2])
+                self.assertEqual(hs.inspect(target, mismatch, tm)["reason"], "profile_mismatch")
             if remote:
                 self.assertEqual(invoke("park", "test-controller")["reason"], "idle_window")
             else:
                 backend = TmuxBackend()
-                target.update(sleep_session=SID, sleep_owner="hermes", path=str(root))
+                target.update(sleep_session=SID, sleep_owner="hermes", path=str(cwd))
 
                 def checked(*args, **kwargs):
                     self.assertIn(args[0], ("display-message", "capture-pane"))

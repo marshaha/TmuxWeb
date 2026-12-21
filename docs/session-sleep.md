@@ -25,8 +25,10 @@ recorded when the schedule was installed. Reapply an older schedule to
 install the updated runner.
 
 Hermes supports the standard user data directory and plain interactive
-launches, including `--yolo` and one explicit `--resume` or `-r` ID. Bot
-profiles, custom homes and gateway processes stay outside this workflow.
+launches, including `--yolo` and one explicit `--resume` or `-r` ID. Local Bot
+profiles are checked against the Bot's Chat directory and the supervisor's
+original data directory. Custom homes and gateway processes stay outside
+this workflow.
 The supervisor signals only its own foreground CLI and leaves the shared
 gateway running.
 
@@ -94,6 +96,22 @@ a private socket and a loopback model stub. It advances only the eligibility
 probe's clock, checks the sleeping transcript, and races three wake requests
 through two cycles. An optional second argument selects an older trusted
 supervisor archive for a compatibility run.
+
+## Bringing existing sessions under supervision
+
+In **服务器管理 → 会话休眠 → 未托管会话**, use **预检本机** or check one row.
+The check is read-only. It applies the same idle period as automatic sleep
+and requires a local Linux Hermes or Kimi foreground process, an identified
+native session and no other active jobs. A missing Kimi registration or a
+missing Hermes terminal record blocks takeover. An ordinary interactive
+shell with a running job is left alone.
+
+Select eligible rows individually and confirm **接管所选** within five minutes.
+The server rechecks each row, restarts the CLI in that pane with its original
+session ID, then checks the new supervisor and the native session. Unverified
+results require a terminal check. No automatic retries or mass adoption run
+on service upgrade. Old Bot supervisors without profile verification need
+an explicit restart after the original session can be identified.
 
 ## Checking one pane
 

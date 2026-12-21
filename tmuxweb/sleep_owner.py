@@ -46,6 +46,14 @@ def tmux_program():
                  if os.access(path, os.X_OK)), "tmux")
 
 
+def profile_identity(path):
+    try:
+        info = path.stat()
+        return [info.st_dev, info.st_ino]
+    except OSError:
+        return None
+
+
 def endpoint(pid):
     if not re.fullmatch(r"[1-9][0-9]{0,10}", str(pid)):
         raise ValueError("invalid pane process")
@@ -119,6 +127,11 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
     started = time.time()
     standard_home = (not os.environ.get("HERMES_HOME") or
                      Path(os.environ["HERMES_HOME"]).resolve() == (Path.home()/".hermes").resolve())
+    profile = None
+    if provider in ("kimi", "hermes"):
+        key, folder = ("KIMI_CODE_HOME", ".kimi-code") if provider == "kimi" else ("HERMES_HOME", ".hermes")
+        profile = Path(os.environ.get(key) or Path.home() / folder)
+    identity = profile_identity(profile) if profile else None
     child = subprocess.Popen(command, preexec_fn=foreground_group)
     phase, session, wake_requested = "awake", "", False
     saved_tty = None
@@ -154,7 +167,7 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
 
     def status():
         return dict(phase=phase, session=session, child=child.pid, provider=provider,
-                    standard_home=standard_home, started=started)
+                    standard_home=standard_home, started=started, profile_id=identity)
 
     def native_can_park(sid):
         if provider not in ("hermes", "kimi"):
@@ -163,21 +176,31 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
         # A callback from an old controller cannot evict a new conversation.
         if __package__ in (None, "") and str(Path(__file__).resolve().parents[1]) not in sys.path:
             sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+        def tmux(*args):
+            return subprocess.check_output([tmux_program(), *args], text=True, timeout=2).rstrip("\n")
+        bot = tmux("display-message", "-p", "-t", pane, "#{@tmuxweb_bot_chat}")
+        if bot and (not identity or profile_identity(profile) != identity):
+            return False
         if provider == "kimi":
             from tmuxweb import kimi_presence, hibernation
             try:
-                live = kimi_presence.locate(Path.home(), os.getcwd(), child.pid)
+                if bot:
+                    from tmuxweb import bot_home
+                    expected = bot_home.sleep_profile(dict(bot_chat=bot, path=os.getcwd()), provider)
+                    if profile_identity(expected) != identity:
+                        return False
+                elif profile.resolve() != (Path.home() / ".kimi-code").resolve():
+                    return False
+                live = kimi_presence.locate(profile.parent, os.getcwd(), child.pid)
                 if not live:
                     return True  # older CLI without native registrations
                 wire = live[1].parents[1] / "agents/main/wire.jsonl"
                 return (live[0] == sid and hibernation.last_clean_completion("kimi", wire) is not None
                         and hibernation.kimi_tasks_pending(wire) is False)
-            except (ValueError, OSError, subprocess.SubprocessError):
+            except (ImportError, ValueError, OSError, subprocess.SubprocessError):
                 return False
         from tmuxweb import hermes_sleep
-        def tmux(*args):
-            return subprocess.check_output([tmux_program(), *args], text=True, timeout=2).rstrip("\n")
-        current = dict(id=pane,pane_pid=tmux("display-message","-p","-t",pane,"#{pane_pid}"))
+        current = dict(id=pane, bot_chat=bot, pane_pid=tmux("display-message","-p","-t",pane,"#{pane_pid}"))
         facts = hermes_sleep.inspect(current,status(),tmux)
         return (facts.get("session")==sid and facts.get("children") is False
                 and 0 < (facts.get("completed") or 0) <= time.time()-7200)

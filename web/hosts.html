@@ -71,6 +71,10 @@
 #sleep-panel .panel-body summary{cursor:pointer;padding:12px 0;font-size:14px}
 #sleep-panel .panel-body details{border-top:1px solid var(--line)}
 .sleep-line{display:flex;align-items:center;gap:8px;justify-content:space-between;overflow-wrap:anywhere}
+.sleep-actions{flex-wrap:wrap;justify-content:flex-start}
+.sleep-choice:not([hidden]){display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer;color:var(--ink)}
+.sleep-choice input{width:18px;height:18px;flex:none;margin:0;accent-color:var(--accent)}
+#sleep-progress{overflow-wrap:anywhere}
 .sleep-line strong{min-width:0}
 .sleep-line button{flex:none;min-height:36px;padding:6px 12px;background:var(--card);border:1px solid var(--line);color:var(--ink);border-radius:10px;font-size:13px;cursor:pointer}
 .sleep-line button:disabled{opacity:.55}
@@ -154,7 +158,9 @@
 <p class="hint" id="sleep-scan"></p>
 <ol class="history-list" id="sleep-managed" aria-label="已托管会话"></ol>
 <details><summary id="sleep-other-label">未托管会话</summary>
-<p class="hint">在 TmuxWeb 新建或使用「重启续聊」可接入支持的启动方式。Hermes 暂时无法核实草稿与后台任务，保留运行。</p>
+<p class="hint">本机 Linux 的 Hermes 和 Kimi 可逐项预检。预检只读，勾选并确认后才重启续聊。远端会话请到所属主机操作。</p>
+<div class="sleep-line sleep-actions"><button type="button" id="sleep-check-all" disabled>预检本机</button><button type="button" id="sleep-adopt" disabled>接管所选</button></div>
+<div id="sleep-progress" class="hint" role="status"></div>
 <ol class="history-list" id="sleep-other" aria-label="未托管会话"></ol></details>
 <details><summary>休眠与唤醒记录</summary>
 <p class="hint">仅显示状态变化，最近 256 条。休眠前 RSS 是进程组占用的估计值，包含共享内存。</p>
@@ -510,6 +516,10 @@ ${esc(s.sessions)} 会话 · ${esc(s.panes)} 窗格 · ${esc(s.bound)} 个对话
   }
 })();
 const sleepLabels={
+  profile_mismatch:'无法核对 Bot 目录或托管版本过旧',kimi_connecting:'未找到 Kimi 活跃登记，请等连接完成后重试',
+  privileged:'无法接管提权或容器进程',hermes_identity:'Hermes 缺少可核对的终端登记或对话记录',
+  process_unverified:'无法确认独占前台、无子任务及配置目录',launch_unknown:'无法安全复用启动参数或程序',
+  already_managed:'已托管，请刷新',stale_preview:'预检已过期或会话已变化，请重新预检',
   hermes_text_only:'仅匹配到聊天内容，未确认当前 Hermes 进程',
   unmanaged:'未托管',unsupported:'暂不支持',disabled:'已关闭',warming:'尚未观察满空闲期',
   pending:'等待轮询',idle_window:'空闲时间不足',checkpoint:'已保存，等待确认',activity_unknown:'活动时间未知',
@@ -526,6 +536,86 @@ const sleepLabels={
 function sleepReasons(reasons){
   return (reasons||[]).map(key=>sleepLabels[key]||key).join('、');
 }
+const adoptionRows=new Map();
+let adoptionBusy=false;
+function syncAdoption(){
+  const rows=[...adoptionRows.values()];
+  const count=rows.filter(r=>r.box.checked).length;
+  $('sleep-check-all').disabled=adoptionBusy||!rows.length;
+  $('sleep-adopt').disabled=adoptionBusy||!count;
+  $('sleep-adopt').textContent=count?'接管所选 ('+count+')':'接管所选';
+  for(const r of rows){
+    r.check.disabled=adoptionBusy;
+    r.box.disabled=adoptionBusy||!r.revision;
+  }
+}
+function adoptionRow(row,line,li){
+  const name=(row.number?'#'+row.number:row.id)+' · '+row.provider;
+  const check=document.createElement('button'),note=document.createElement('div');
+  const label=document.createElement('label'),box=document.createElement('input');
+  check.type='button';
+  check.textContent='预检';
+  check.setAttribute('aria-label','预检 '+name);
+  label.className='sleep-choice';
+  label.hidden=true;
+  box.type='checkbox';
+  box.setAttribute('aria-label','接管 '+name);
+  box.onchange=syncAdoption;
+  label.append(box,'重启续聊并接管');
+  note.setAttribute('role','status');
+  line.append(check);
+  li.append(note,label);
+  const item={id:row.id,name,check,box,label,note,revision:''};
+  adoptionRows.set(row.id,item);
+  check.onclick=()=>runAdoption([item],false);
+}
+async function runAdoption(rows,confirm){
+  if(!rows.length||adoptionBusy||$('sleep-refresh').disabled)return;
+  const status=$('sleep-progress');
+  adoptionBusy=true;
+  $('sleep-refresh').disabled=true;
+  syncAdoption();
+  let success=0;
+  try{
+    if(confirm){
+      const dialog=$('snap-confirm');
+      $('snap-title').textContent='接管 '+rows.length+' 个会话？';
+      $('snap-description').textContent='将逐个重启 CLI 并恢复原对话。状态变化时跳过。'+rows.map(r=>r.name).join('、');
+      dialog.returnValue='';
+      const accepted=new Promise(resolve=>dialog.addEventListener('close',()=>resolve(dialog.returnValue==='ok'),{once:true}));
+      dialog.showModal();
+      if(!await accepted)return;
+    }
+    for(const [index,r] of rows.entries()){
+      const body={pane:r.id};
+      if(confirm)Object.assign(body,{confirm:true,revision:r.revision});
+      r.revision='';
+      r.box.checked=false;
+      r.label.hidden=true;
+      status.textContent=(confirm?'接管':'预检')+' '+(index+1)+'/'+rows.length+' · '+r.name;
+      r.note.textContent=confirm?'正在复核并恢复…':'检查中…';
+      try{
+        const d=await api('/api/hibernation/adopt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+        if(d.adopted){
+          r.note.textContent='已托管，原会话已核实';
+          success++;
+        }else if(!confirm&&d.revision){
+          r.revision=d.revision;
+          r.label.hidden=false;
+          r.note.textContent='通过预检 · 5 分钟内有效';
+          success++;
+        }else r.note.textContent=sleepReasons(d.reasons)||'未通过复核';
+      }catch(e){r.note.textContent=e.message;}
+    }
+    status.textContent=(confirm?'确认已托管 ':'通过预检 ')+success+'/'+rows.length+(confirm?' · 刷新查看最新列表':'');
+  }finally{
+    adoptionBusy=false;
+    $('sleep-refresh').disabled=false;
+    syncAdoption();
+  }
+}
+$('sleep-check-all').onclick=()=>runAdoption([...adoptionRows.values()],false);
+$('sleep-adopt').onclick=()=>runAdoption([...adoptionRows.values()].filter(r=>r.box.checked),true);
 function sleepItem(row,history){
   const li=document.createElement('li'), title=document.createElement('strong'), note=document.createElement('div');
   const host=row.host==='localhost'?'':(hosts.find(h=>h.id===row.host)?.name||row.host)+' ';
@@ -537,13 +627,16 @@ function sleepItem(row,history){
   }else{
     if(row.idle!=null)parts.unshift('窗格空闲 '+(row.idle<3600?Math.floor(row.idle/60)+' 分钟':Math.floor(row.idle/3600)+' 小时'));
     if(row.checked)parts.push('检查于 '+checkedTime(row.checked));
-    if(row.provider==='hermes'&&row.state==='unmanaged')parts.push('标准会话可在空闲时通过「重启续聊」接入托管');
+    if(row.state==='unmanaged'&&!['hermes','kimi'].includes(row.provider))parts.push('请使用「重启续聊」');
   }
   note.textContent=parts.filter(Boolean).join(' · ');
   const line=document.createElement('div');
   line.className='sleep-line';
   line.append(title);
   li.append(line,note);
+  if(!history&&row.host==='localhost'&&row.state==='unmanaged'&&['hermes','kimi'].includes(row.provider)){
+    adoptionRow(row,line,li);
+  }
   if(!history&&row.host==='localhost'&&row.managed&&['pending','blocked','error','foreground','idle_window','warming'].includes(row.state)){
     const check=document.createElement('button'), result=document.createElement('div');
     check.type='button';
@@ -576,6 +669,8 @@ async function refreshSleep(){
     if(d.last_error)info.push('最近异常 '+checkedTime(d.last_error));
     if(d.storage_error)info.push('诊断记录存取失败');
     $('sleep-scan').textContent=info.join(' · ');
+    adoptionRows.clear();
+    $('sleep-progress').textContent='';
     $('sleep-other-label').textContent='未托管会话（'+(d.panes.length-d.managed)+'）';
     for(const [id,rows,empty] of [['sleep-managed',d.panes.filter(r=>r.managed),'暂无托管会话'],
         ['sleep-other',d.panes.filter(r=>!r.managed),'暂无未托管会话'],['sleep-events',d.events,'暂无状态变化']]){
@@ -583,6 +678,7 @@ async function refreshSleep(){
       list.replaceChildren(...rows.map(row=>sleepItem(row,id==='sleep-events')));
       if(!rows.length)list.textContent=empty;
     }
+    syncAdoption();
   }catch(e){status.textContent='读取失败 · '+e.message;}
   finally{btn.disabled=false;}
 }

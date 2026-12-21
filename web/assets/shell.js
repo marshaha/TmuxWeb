@@ -42,7 +42,7 @@
   function paneRow(pane, projectHost = null) {
     const status = state.states.get(pane.id) || 'unknown';
     const starred = state.favorites.has(pane.id);
-    const title = pane.custom_name || pane.title || `pane ${pane.index ?? ''} · ${pane.command || ''}`;
+    const title = window.TmuxRecents?.displayName?.(pane, false) || pane.custom_name || pane.title || `pane ${pane.index ?? ''} · ${pane.command || ''}`;
     const name = !projectHost && pane.number ? '#'+pane.number+' · '+title : title;
     const ref = projectHost ? window.TmuxSidebar.projectPaneRef(pane, projectHost) : '';
     const need = state.needs.get(pane.id);
@@ -443,7 +443,7 @@
         panes: () => state.hosts.flatMap(host => (host.panes || []).map(pane => ({
           ...pane, host_id:pane.host_id || host.id, host_name:pane.host_name || host.name || host.id,
         }))),
-        titleFor: pane => pane.custom_name || window.TmuxRecents?.customLabel?.(pane.id) || pane.title,
+        titleFor: pane => window.TmuxRecents?.displayName?.(pane, false) || pane.custom_name || window.TmuxRecents?.customLabel?.(pane.id) || pane.title,
         labelFor: pane => (pane.prefix || '') + '#' + pane.number,
         recent: () => window.TmuxRecents?.recentIds?.() || [],
         selected: () => null,

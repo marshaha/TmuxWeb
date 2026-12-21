@@ -55,6 +55,32 @@ class KimiPresenceTests(unittest.TestCase):
         data.update(session_id="session_old")
         self.assertIsNone(hibernation.live_session("kimi", info, data, dict(pane_pid="10"), ""))
 
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "Linux takeover")
+    def test_bot_takeover_requires_live_registration_and_no_draft(self):
+        from unittest.mock import Mock
+        from tmuxweb import sleep_adoption as adoption
+        cli = Mock()
+        pane = dict(id="%10", pane_pid="10", command="kimi", path=str(self.home), bot_chat="bot/chat", activity=1)
+        cli.restart_info.return_value = dict(provider="kimi",pane_pid="10",argv=["kimi","--auto"])
+        cli.sleep_supervisor.return_value = ["fake-owner"]
+        cli.needs_input_many.return_value = {}
+        def probe(text):
+            cli._run.side_effect = ["10 0 1 2 1 1", "╭────╮\n│ › "+text+" │\n╰────╯"]
+            return adoption.probe(cli, pane, "kimi", now=time.time()+172800, queued=False, delegated=False,
+                                  waiting=False, foreground=False, last_visit=None)
+        with (patch.object(adoption.bot_home, "sleep_profile", return_value=self.home/".kimi-code"),
+              patch.object(adoption, "process_chain", return_value=[("10","9"),("12","99")]),
+              patch.object(adoption.agent_catalog, "probe_local", return_value=[dict(name="kimi",path="/bin/kimi")]),
+              patch.object(kimi_presence, "locate", return_value=(self.sid,self.marker,"12")) as live):
+            reasons, plan = probe("")
+            self.assertEqual(reasons, [])
+            live.assert_called_once_with(self.home, str(self.home), "10")
+            self.assertIn("--auto --session " + self.sid, plan["respawn"][-2])
+            self.assertIn("draft", probe("text")[0])
+            live.side_effect = kimi_presence.NotReady
+            self.assertEqual(probe(""), (["kimi_connecting"], None))
+            cli.restart_resume.assert_not_called()
+
     def test_unrelated_stale_or_conflicting_worker_never_selects_neighbor(self):
         original = json.loads(self.marker.read_text())
         for change in (dict(hostname="other-host"), dict(startedAt=1), dict(pid=13), dict(version=2)):

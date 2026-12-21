@@ -73,7 +73,7 @@ from tmuxweb import agent_status
 from tmuxweb import agent_catalog
 from tmuxweb import agent_models, search_query
 import agent_skills
-from tmuxweb import pane_restart, harness_maintenance, hibernation, sleep_owner, sleep_history, hermes_sleep
+from tmuxweb import pane_restart, harness_maintenance, hibernation, sleep_owner, sleep_history, hermes_sleep, sleep_adoption
 from tmuxweb import compression
 from tmuxweb import bot_mailbox
 import agent_prompts
@@ -662,7 +662,7 @@ class TmuxBackend:
         if directory:
             args += ["-c", directory]
         if command:
-            supervisor = [] if bot and bot["agent"]=="hermes" else self.sleep_supervisor(command)
+            supervisor = self.sleep_supervisor(command)
             args += [agent_catalog.session_shell(command, keep_open, bot["agent"] if bot else trust_agent, directory,
                                                  supervisor=supervisor)]
         try:
@@ -905,7 +905,7 @@ class TmuxBackend:
             raise pane_restart.RestartResumeError("当前 harness 与 Bot 不匹配")
         options = {"environment": bot_home.environment(bound[0]), "cwd": str(bound[1])} if bound else {}
         command = pane_restart.guarded_respawn(pane_id, pane["pane_pid"], argv, agent_catalog.probe_local(),
-                                               supervisor=[] if bound and argv[0]=="hermes" else self.sleep_supervisor(argv), **options)
+                                               supervisor=self.sleep_supervisor(argv), **options)
         if self._run(*command).strip():
             raise pane_restart.RestartResumeError("窗格进程已变化，请刷新")
         invalidate_process_table()
@@ -1179,7 +1179,11 @@ class TmuxBackend:
                     screen = self._run("capture-pane", "-pJ", "-t", pane["id"], timeout=3)
                     live, _ = pane_restart.kimi_welcome(screen, pane.get("path"), allow_short_path=True)
                     try:
-                        registration = kimi_presence.locate(Path.home(), pane.get("path"), reply["child"])
+                        profile = bot_home.sleep_profile(pane, "kimi")
+                        if pane.get("bot_chat") and (not reply.get("profile_id")
+                                or reply["profile_id"] != sleep_owner.profile_identity(profile)):
+                            return reply
+                        registration = kimi_presence.locate(profile.parent, pane.get("path"), reply["child"])
                         if registration:
                             live = registration[0]
                     except (ValueError, OSError, subprocess.SubprocessError):
@@ -1585,6 +1589,13 @@ class BatchPane(BaseModel):
     pane: str = Field(pattern=r"^%[0-9]+$", max_length=24)
     provider: str = Field(max_length=24)
     pid: str = Field(default="", pattern=r"^[0-9]*$", max_length=24)
+
+
+class SleepAdoptionRequest(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    pane: str = Field(pattern=r"^%[0-9]{1,10}$")
+    confirm: bool = False
+    revision: str = Field(default="", max_length=80)
 
 
 class SnapshotRequest(BaseModel):
@@ -9608,19 +9619,32 @@ def create_app(
                 live, table = None, None
                 source, identity_screen = pane, screen
                 if provider == "kimi":
-                    registration = kimi_presence.locate(Path.home(), pane.get("path"), pane.get("pane_pid"))
+                    profile = bot_home.sleep_profile(pane, "kimi")
+                    try:
+                        registration = kimi_presence.locate(profile.parent, pane.get("path"), pane.get("pane_pid"))
+                    except kimi_presence.NotReady:
+                        registration = None
+                        failure = "kimi_connecting"
+                    except ValueError:
+                        registration = None
+                        failure = "session_unverified"
                     if registration:
                         info = dict(info, live_session=registration[0])
                         live = registration[2]
                     elif pane.get("sleep_owner") and "Welcome to Kimi Code!" not in screen:
                         identity_screen = tmux.capture(actual, 5000, pane=pane)
                     sid = hibernation.kimi_identity(info, pane, identity_screen)
-                    if sid:
+                    if not registration and not info.get("session_id") and re.search(
+                            r"(?m)^ *│ +Session: +│ *$", identity_screen) and failure != "session_unverified":
+                        failure = "kimi_no_session"
+                    elif not sid:
+                        failure = failure or "session_unverified"
+                    elif pane.get("bot_chat") and pane.get("sleep_owner"):
+                        owner = sleep_owner.exchange(pane, "status")
+                        if not owner.get("profile_id") or owner["profile_id"] != sleep_owner.profile_identity(profile):
+                            failure = "profile_mismatch"
+                    if not failure:
                         source = dict(pane, sleep_owner=provider, sleep_session=sid)
-                    else:
-                        failure = ("kimi_no_session" if sid == "" and not info.get("session_id")
-                                   and re.search(r"(?m)^ *│ +Session: +│ *$", identity_screen)
-                                   else "session_unverified")
                 data = {}
                 if not failure:
                     try:
@@ -9691,6 +9715,70 @@ def create_app(
             result["reasons"].insert(0, failure)
             result.update(eligible=False, candidate=False, status="blocked")
         return result, pane, session
+
+    adoption_key = secrets.token_bytes(32)
+
+    def adoption_check(ref, confirm, token):
+        pane = tmux.validate_pane(ref)
+        provider = pane_provider(pane)
+        try:
+            reasons, plan = sleep_adoption.probe(
+                tmux, pane, provider, now=time.time(), last_visit=home.last_visit(ref),
+                foreground=chat_attention.active(ref), delegated=calls_store.unsettled_for(ref),
+                waiting=inbox_store.has_open_request(ref),
+                queued=any(item.state in ("pending", "sending") for item in queue_store.list(ref)))
+        except pane_restart.RestartResumeError:
+            reasons, plan = ["launch_unknown"], None
+        except (*hermes_sleep.ERRORS, RuntimeError):
+            LOGGER.debug("cannot inspect unmanaged pane %s", ref, exc_info=True)
+            reasons, plan = ["probe_failed"], None
+        if not plan:
+            return {"reasons": reasons}
+        if not confirm:
+            return {"reasons": [], "revision": sleep_adoption.revision(adoption_key, plan, int(time.time()))}
+        if not sleep_adoption.matches(adoption_key, plan, token, time.time()):
+            return {"reasons": ["stale_preview"]}
+        # Recheck controller-side vetoes after native probes and before the guarded tmux command.
+        veto = sleep_veto(ref, restarting=True)
+        if veto:
+            return {"reasons": [veto]}
+        current = sleep_adoption.execute(tmux, plan)
+        invalidate_process_table()
+        sleep_log.record(current, "awake")
+        sleep_inventory.clear()
+        return {"adopted": True}
+
+    @app.post("/api/hibernation/adopt")
+    async def adopt_sleep_owner(request: Request, payload: SleepAdoptionRequest):
+        require_auth(request)
+        if request.scope.get("tmuxweb.share") or request.headers.get("sec-fetch-site") == "cross-site":
+            raise HTTPException(403, "请在所属主机的管理员页面操作")
+        if payload.confirm != bool(payload.revision):
+            raise HTTPException(422, "需先预检，再确认接管")
+        ref = payload.pane
+        if (ref in restarting_panes or harness_jobs.get("localhost", {}).get("running")
+                or harness_batches.get("localhost", {}).get("running")):
+            raise HTTPException(409, "已有维护任务，请稍后重试")
+        if hibernation_slots.locked():
+            raise HTTPException(429, "休眠检查繁忙，请稍后重试")
+        if payload.confirm:
+            restarting_panes.add(ref)
+
+        async def run():
+            try:
+                async with hibernation_slots:
+                    return await asyncio.to_thread(adoption_check, ref, payload.confirm, payload.revision)
+            except pane_restart.RestartResumeError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except (*hermes_sleep.ERRORS, RuntimeError) as exc:
+                raise HTTPException(503, "无法核对窗格状态，请刷新检查") from exc
+            finally:
+                if payload.confirm:
+                    restarting_panes.discard(ref)
+
+        task = asyncio.create_task(run())
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return await asyncio.shield(task)
 
     def sleep_report():
         now = time.time()
@@ -12780,8 +12868,8 @@ def create_app(
             except (ValueError, OSError):
                 sleep_log.record(pane, "error", ["owner_unavailable"])
 
-    def sleep_veto(ref):
-        if ref in restarting_panes:
+    def sleep_veto(ref, *, restarting=False):
+        if not restarting and ref in restarting_panes:
             return "restarting"
         if chat_attention.active(ref) is not False:
             return "foreground"

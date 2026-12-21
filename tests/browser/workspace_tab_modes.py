@@ -18,6 +18,8 @@ def main():
             local = dict(fixture.tmux.panes[0], id="%4", number=4, provider="codex", title="同名窗口")
             remote = dict(local, id="node~%4", prefix="node")
             siblings = [dict(local, id=f"%{n}", number=n) for n in range(5,13)]
+            siblings[0].update(provider="kimi", title="Greeting", window_name="model-demo", custom_name="")
+            siblings[1].update(provider="kimi", title="Greeting", window_name="other", custom_name="手动名称")
             hosts = [{"id":"localhost", "panes":[local,*siblings]}, {"id":"node", "panes":[remote]}]
             browser = pw.chromium.launch()
             for width in (1440,1180,1024,900,834,768,390):
@@ -73,6 +75,8 @@ def main():
 
                 page.goto("http://tmuxweb.test/?pane=%254&mode=chat")
                 mode(page,"%4","chat")
+                expect(page.locator('#workspace-tabs [data-open="%5"]')).to_contain_text("model-demo")
+                expect(page.locator('#workspace-tabs [data-open="%6"]')).to_contain_text("手动名称")
                 if width>=1024:
                     # Full screen is the whole page with the sidebar folded; the sidebar opens again inside it.
                     full=page.locator('#fullscreen')
@@ -129,9 +133,16 @@ def main():
                 mode(page,"node~%4","chat")
                 expect(page.locator('#input')).to_have_value('保留这份草稿')
                 page.reload()
+                before_reload_attach=len(sockets)
                 mode(page,"node~%4","chat")
                 activate('#workspace-tabs [data-open="%4"]')
                 mode(page,"%4","terminal")
+                # The mode button updates before the lazy xterm import and socket handshake.
+                # Wait for this page's connection before simulating background suspension.
+                for _ in range(200):
+                    if len(sockets)>before_reload_attach: break
+                    page.wait_for_timeout(25)
+                assert len(sockets)==before_reload_attach+1, sockets
                 assert '/ws/terminal/node~%4' not in sockets and '/ws/terminal/%4' in sockets, sockets
                 if width in (1440,390):
                     page.evaluate("""() => {
@@ -156,6 +167,8 @@ def main():
                     mode(other,"%4","chat")
                     mode(page,"%4","terminal")
                     other.close()
+                    page.bring_to_front()
+                    page.wait_for_function("!document.hidden && document.hasFocus()")
                 activate('#workspace-tabs [data-dismiss="%4"]')
                 mode(page,"node~%4","chat")
                 page.goto("http://tmuxweb.test/?pane=%254")
