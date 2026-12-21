@@ -188,7 +188,7 @@ struct TerminalScreen: View {
                 Image(systemName: "square.grid.2x2")
                     .font(.system(size: 17))
                     .foregroundStyle(theme.accent)
-                    .frame(width: 44, height: 40)
+                    .frame(width: 40, height: 40)
                     .background(padOpen ? theme.accent.opacity(0.18)
                                          : Color.clear,
                                 in: RoundedRectangle(cornerRadius: 6))
@@ -1120,9 +1120,12 @@ struct TerminalKeyButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 14, design: .monospaced))
+            .lineLimit(1)
+            .minimumScaleFactor(0.55)
+            .allowsTightening(true)
             .foregroundStyle(accent)
             .frame(minWidth: 34, minHeight: 36)
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 1)
             .background(
                 RoundedRectangle(cornerRadius: 6)
                     .fill(armed || configuration.isPressed
