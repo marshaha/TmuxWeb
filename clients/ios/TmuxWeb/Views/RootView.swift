@@ -15,7 +15,7 @@ struct RootView: View {
     }
 }
 
-/// Web console parity shell: home board, pane list, global search,
+/// Web console parity shell: home board, global search,
 /// needs-you inbox, settings. Opening a pane from home/search
 /// resolves the full Pane (capabilities etc.) from /api/hosts,
 /// falling back to a bare id pane when the host sweep misses it.
@@ -27,6 +27,7 @@ struct MainTabView: View {
     @State private var shareSlug: String?
     @State private var importShareURL: String?
     @State private var needsBadge = 0
+    @State private var showSidebar = false
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
     @AppStorage("appLayout") private var layoutRaw = AppLayout.auto.rawValue
@@ -47,7 +48,19 @@ struct MainTabView: View {
             .onChange(of: layout) { _, newLayout in
                 // Compact hides home/search; don't strand selection.
                 if newLayout == .compact && (selectedTab == 0 || selectedTab == 2) {
-                    selectedTab = 1
+                    selectedTab = 3
+                }
+            }
+            // Muse logic: no 窗格 tab — the pane tree lives in
+            // the left drawer, reachable from every tab by the
+            // edge swipe or the sidebar button in each tab bar.
+            .overlay(alignment: .leading) { edgeDrawerHandle }
+            .sessionDrawer(isPresented: $showSidebar) {
+                SessionSwitcherView(client: client, current: nil,
+                                    panes: [],
+                                    onClose: { showSidebar = false }) { pane in
+                    showSidebar = false
+                    openedPane = pane
                 }
             }
         }
@@ -107,15 +120,14 @@ struct MainTabView: View {
 
     private var allTabs: [TabSpec] {
         [TabSpec(tag: 0, title: "主页", icon: "house.fill"),
-         TabSpec(tag: 1, title: "窗格", icon: "rectangle.stack.fill"),
          TabSpec(tag: 2, title: "搜索", icon: "magnifyingglass"),
          TabSpec(tag: 3, title: "待处理", icon: "bell.fill"),
          TabSpec(tag: 4, title: "设置", icon: "gearshape.fill")]
     }
 
     /// Compact (narrow): secondary home/search entries fold away,
-    /// like web compact moving top-bar buttons into 更多. Pane-list
-    /// search remains available in the 窗格 tab.
+    /// like web compact moving top-bar buttons into 更多. The pane
+    /// tree remains available in the sidebar drawer.
     private func tabShell(compact: Bool) -> some View {
         TabView(selection: $selectedTab) {
             ForEach(allTabs.filter { !compact || ($0.tag != 0 && $0.tag != 2) }) { tab in
@@ -159,29 +171,31 @@ struct MainTabView: View {
     @ViewBuilder
     private func tabContent(_ tag: Int) -> some View {
         switch tag {
-        case 1:
-            PaneListView(client: client)
         case 2:
             NavigationStack {
                 SearchView(api: client, onOpenPane: open)
+                    .toolbar { sidebarToolbarItem }
                     .navigationTitle("搜索")
                     .navigationBarTitleDisplayMode(.inline)
             }
         case 3:
             NavigationStack {
                 NeedsYouView(client: client)
+                    .toolbar { sidebarToolbarItem }
                     .navigationTitle("待处理")
                     .navigationBarTitleDisplayMode(.inline)
             }
         case 4:
             NavigationStack {
                 SettingsView(api: client, onSignOut: { model.signOut() })
+                    .toolbar { sidebarToolbarItem }
                     .navigationTitle("设置")
                     .navigationBarTitleDisplayMode(.inline)
             }
         default:
             NavigationStack {
                 HomeView(api: client, onOpenPane: open)
+                    .toolbar { sidebarToolbarItem }
                     .navigationTitle("主页")
                     .navigationBarTitleDisplayMode(.inline)
             }
@@ -196,7 +210,7 @@ struct MainTabView: View {
         case .share(let slug):
             shareSlug = slug
         case .importShare(let url):
-            selectedTab = 1
+            selectedTab = 0
             importShareURL = url
         case .needs:
             selectedTab = 3
@@ -218,6 +232,41 @@ struct MainTabView: View {
                     recentPaneId: recent?.pane)
             }
             try? await Task.sleep(for: .seconds(30))
+        }
+    }
+
+    /// Left-edge strip: swipe right opens the sidebar drawer
+    /// from any tab (detail has its own handle + button).
+    private var edgeDrawerHandle: some View {
+        Color.clear
+            .frame(width: 24)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 24)
+                    .onEnded { value in
+                        if value.translation.width > 48,
+                           abs(value.translation.height) < 60 {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                showSidebar = true
+                            }
+                        }
+                    })
+            .accessibilityHidden(true)
+    }
+
+    @ToolbarContentBuilder
+    private var sidebarToolbarItem: some ToolbarContent {
+        twCompactItem(placement: .topBarLeading) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    showSidebar = true
+                }
+            } label: {
+                CompactBarIcon(systemName: "sidebar.left",
+                               secondary: true)
+            }
+            .accessibilityLabel("侧边栏")
         }
     }
 
@@ -294,8 +343,8 @@ struct ServerSetupView: View {
     }
 }
 
-/// The one sidebar tree, shared by the 窗格 tab and the session
-/// drawer (web: the same sidebar DOM slides in on mobile).
+/// The one sidebar tree, shown in the session drawer
+/// (web: the same sidebar DOM slides in on mobile).
 /// Embedded mode is the drawer form: a clean Muse-style column
 /// (own header + search field + segments, NO NavigationStack,
 /// large title, searchable or toolbar of its own — stacking a
@@ -410,6 +459,34 @@ struct PaneListView: View {
     /// bot 管理 / imported-share message page.
     @State private var showBotsManage = false
     @State private var presentedImport: ImportedChat?
+    /// Drawer … menu destinations (the old 窗格 tab toolbar
+    /// menu, now presented as sheets from the drawer).
+    @State private var drawerSheet: DrawerSheet?
+
+    enum DrawerSheet: String, Identifiable {
+        case shares, needs, bots, grid, projects, dsh, admin,
+             adminDeep, sleep, snapshots, imports, gridWorkspace,
+             agents, shareGuest
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .shares: return "分享链接"
+            case .needs: return "待处理"
+            case .bots: return "Bots"
+            case .grid: return "网格"
+            case .projects: return "项目"
+            case .dsh: return "结构化聊天"
+            case .admin: return "主机与系统"
+            case .adminDeep: return "系统深度"
+            case .sleep: return "会话休眠"
+            case .snapshots: return "对话快照与恢复"
+            case .imports: return "导入的分享"
+            case .gridWorkspace: return "网格工作区"
+            case .agents: return "Agent 调用"
+            case .shareGuest: return "打开分享链接"
+            }
+        }
+    }
 
     struct PendingBotChat {
         var key: String
@@ -555,7 +632,7 @@ struct PaneListView: View {
         VStack(spacing: 8) {
             HStack(spacing: 10) {
                 searchField
-                if !isEmbedded {
+                Group {
                     Button { setAllExpanded(true) } label: {
                         Image(systemName: "chevron.down.circle")
                             .font(.subheadline).foregroundStyle(.secondary)
@@ -866,6 +943,25 @@ struct PaneListView: View {
             .accessibilityLabel("关闭侧边栏")
             Text("会话").font(.headline)
             Spacer()
+            Button { showJump = true } label: {
+                Image(systemName: "number")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 30, height: 30)
+                    .background(Color.secondary.opacity(0.14),
+                                in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("按编号跳转")
+            Menu {
+                drawerMenuItems
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 30, height: 30)
+                    .background(Color.secondary.opacity(0.14),
+                                in: Circle())
+            }
+            .accessibilityLabel("更多")
             Button {
                 showNewSession = true
             } label: {
@@ -881,6 +977,89 @@ struct PaneListView: View {
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .padding(.bottom, 4)
+    }
+
+    @ViewBuilder
+    private var drawerMenuItems: some View {
+        Button { drawerSheet = .shares } label: {
+            Label("分享链接", systemImage: "link")
+        }
+        Button { drawerSheet = .needs } label: {
+            Label("待处理", systemImage: "bell")
+        }
+        Button { drawerSheet = .bots } label: {
+            Label("Bots", systemImage: "person.2")
+        }
+        Button { drawerSheet = .grid } label: {
+            Label("网格", systemImage: "square.grid.2x2")
+        }
+        Button { drawerSheet = .projects } label: {
+            Label("项目", systemImage: "folder.badge.gearshape")
+        }
+        Button { drawerSheet = .dsh } label: {
+            Label("结构化聊天",
+                  systemImage: "bubble.left.and.bubble.right")
+        }
+        Button { drawerSheet = .admin } label: {
+            Label("主机与系统", systemImage: "server.rack")
+        }
+        Button { drawerSheet = .adminDeep } label: {
+            Label("系统深度", systemImage: "wrench.and.screwdriver")
+        }
+        Button { drawerSheet = .sleep } label: {
+            Label("会话休眠", systemImage: "moon.zzz")
+        }
+        Button { drawerSheet = .snapshots } label: {
+            Label("对话快照", systemImage: "clock.arrow.circlepath")
+        }
+        Button { drawerSheet = .imports } label: {
+            Label("导入的分享", systemImage: "square.and.arrow.down")
+        }
+        Button { drawerSheet = .gridWorkspace } label: {
+            Label("网格工作区", systemImage: "rectangle.split.2x2")
+        }
+        Button { drawerSheet = .agents } label: {
+            Label("Agent 调用",
+                  systemImage: "arrow.triangle.branch")
+        }
+        Button { drawerSheet = .shareGuest } label: {
+            Label("打开分享链接", systemImage: "link.badge.plus")
+        }
+    }
+
+    @ViewBuilder
+    private func drawerSheetContent(_ sheet: DrawerSheet) -> some View {
+        switch sheet {
+        case .shares: SharesView(api: client)
+        case .needs: NeedsYouView(client: client)
+        case .bots:
+            BotsView(api: client, hosts: hosts,
+                     onOpenPane: openPaneById)
+        case .grid:
+            GridView(client: client, panes: allPanes) { pane in
+                drawerSheet = nil
+                openPane(pane)
+            }
+        case .projects:
+            ProjectsView(api: client, panes: allPanes,
+                         onOpenPane: openPaneById)
+        case .dsh: DSHListView(api: client)
+        case .admin: AdminView(api: client)
+        case .adminDeep: AdminDeepView(api: client)
+        case .sleep:
+            AdminView(api: client, initialSection: .sleep)
+        case .snapshots:
+            AdminView(api: client, initialSection: .snapshots)
+        case .imports: ImportedChatsView(api: client)
+        case .gridWorkspace:
+            GridWorkspaceView(client: client, panes: allPanes) { pane in
+                drawerSheet = nil
+                openPane(pane)
+            }
+        case .agents: AgentsView(api: client, paneId: nil)
+        case .shareGuest:
+            ShareGuestView(serverURL: client.config.baseURL)
+        }
     }
 
     /// Drawer column: header + compact header bar + tree on a
@@ -916,6 +1095,18 @@ struct PaneListView: View {
                         .toolbar {
                             ToolbarItem(placement: .topBarLeading) {
                                 Button("关闭") { showBotsManage = false }
+                            }
+                        }
+                }
+            }
+            .sheet(item: $drawerSheet) { sheet in
+                NavigationStack {
+                    drawerSheetContent(sheet)
+                        .navigationTitle(sheet.title)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("关闭") { drawerSheet = nil }
                             }
                         }
                 }
@@ -3820,7 +4011,7 @@ struct PaneDetailView: View {
 
 /// Session sidebar — the web session tab in mobile form,
 /// presented as a left drawer (see sessionDrawer). This is the
-/// same tree as the 窗格 tab (PaneListView embedded mode), not a
+/// same tree (PaneListView embedded mode), not a
 /// separate flat list: search, 主机/项目/Bot segments,
 /// recents/favorites and workspace tabs all come from there,
 /// the current pane highlights with a checkmark, and tapping a
