@@ -3222,6 +3222,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function syncProgress(){
     const box=$('agent-progress'),dot=$('status-dot');
     const working=state.mode==='chat'&&!!state.selected&&agentWorking();
+    syncStepActivity(working);
     // the strip sits above the composer: thinking while the agent reasons, idle otherwise
     if(box){
       // 加载中优先：这时候 remote 的状态还没到，显示 idle/thinking 都是假的
@@ -3674,7 +3675,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const pad=value=>String(value).padStart(2,'0'),now=new Date();
     return `${d.toDateString()===now.toDateString()?'':`${pad(d.getMonth()+1)}-${pad(d.getDate())} `}${pad(d.getHours())}:${pad(d.getMinutes())}`;
   };
-  // Only native tool names reach this view. Never try to recover arguments from text.
+  // Summarize typed metadata only. Tool output and free text are never activity signals.
   const toolActions=new Map([
     ['运行命令',['bash','shell','terminal','exec_command','shell_command','run_command','execute_command']],
     ['读取文件',['read','readfile','read_file','readmediafile','view_image']],
@@ -3682,30 +3683,73 @@ import {marked} from '/assets/marked.esm.js?v=1';
     ['写入文件',['write','write_file','writefile']],['查找文件',['glob','ls','list_directory','globdirectory']],
     ['搜索内容',['grep','search','search_files','file_search']],['搜索网页',['websearch','web_search','searchweb']],
     ['读取网页',['webfetch','web_fetch','web_extract','fetchurl']],['更新计划',['todowrite','todo_write','update_plan','todo']],
-    ['委派任务',['task','agent','spawn_agent','delegate_task']],['检查进度',['wait','wait_agent','write_stdin','job_output']]
+    ['派出子 Agent',['task','agent','spawn_agent','delegate_task','subagent','launch_agent','createagent','runagent']],
+    ['等待子 Agent',['wait_agent','waitagent','taskoutput']],['通知子 Agent',['send_input','send_message','sendmessage','followup_task']],
+    ['恢复子 Agent',['resume_agent']],['停止子 Agent',['close_agent','interrupt_agent','taskstop']],
+    ['管理后台进程',['process_manage']],['检查进度',['wait','write_stdin','job_output']],
+    ['批量调用',['tool_call','multi_tool_use.parallel']],['生成图片',['image_generation']]
   ].flatMap(([label,names])=>names.map(name=>[name,label])));
-  function stepLabel(name){
-    const short=name.replace(/^functions\./,'');
+  const programLabels=new Map([
+    ['运行 Python',['python','python3']],['运行脚本',['node','ruby','perl','bash','sh','zsh']],
+    ['查看进程',['ps','top']],['等待',['sleep']],['列出目录',['ls']],['读取文件',['head','cat','tail']],
+    ['搜索内容',['rg','grep']],['查找文件',['find']],['构建项目',['make','cmake','ninja']],
+    ['运行测试',['pytest']],['访问网络',['curl','wget']],['远程连接',['ssh']],['传输文件',['scp']]
+  ].flatMap(([label,names])=>names.map(name=>[name,label])));
+  const processLabels=new Map(Object.entries({wait:'等待进程',poll:'检查进程',status:'检查进程',list:'列出进程',
+    log:'读取进程日志',logs:'读取进程日志',kill:'终止进程',stop:'停止进程',read:'读取进程输出',
+    send:'发送进程输入',write:'写入进程输入',submit:'提交进程输入'}));
+  function stepLabel(step){
+    const short=step.name.replace(/^(functions|collaboration)\./,''),key=short.toLowerCase();
     if(short.startsWith('mcp__'))return 'MCP · '+short.slice(5).replaceAll('__',' / ');
-    const action=toolActions.get(short.toLowerCase());
-    return action?action+' · '+short:'调用工具 · '+short;
+    if(step.program)return (programLabels.get(step.program)||'运行命令')+' · '+step.program;
+    if(key==='process_manage' && processLabels.has(step.action))return processLabels.get(step.action)+' · '+step.action;
+    if(key==='tool_call')return step.batch>1?'批量调用 '+step.batch+' 个工具':'调用工具';
+    const action=toolActions.get(key);
+    return (action||'调用工具')+(step.agents>1?' × '+step.agents:'')+' · '+short;
+  }
+  const stepTime=step=>messageDate(step.returned_at)||messageDate(step.timestamp);
+  const stepStatus=step=>step.status==='failed'?'失败':step.status==='returned'?'已返回':'已调用';
+  function syncStepActivity(working){
+    const node=$('transcript-messages')?.lastElementChild;
+    if(!node?.classList.contains('tool-steps'))return;
+    const stamp=Number(node.dataset.activity);
+    const age=stamp?Math.floor((Date.now()-stamp)/1000):null;
+    const busy=working&&!state.hibernated&&!state.needsInput?.has(state.selected)&&!state.transcriptMessages.at(-1)?.turn_final;
+    // A missing return is not a heartbeat. Keep long silences visible even
+    // when the pane still reports busy or the remote connection stalls.
+    const quiet=busy&&age>=90;
+    const label=quiet?'等待更新':busy?'工作中':'最近活动';
+    const time=age===null?'':age<0||age>=3600?clockTime(stamp):age<3?'刚刚':age<60?age+' 秒前':Math.floor(age/60)+' 分钟前';
+    node.classList.toggle('is-working',busy&&!quiet);
+    const badge=node.querySelector('.tool-state'),at=node.querySelector('.tool-age');
+    if(badge.textContent!==label)badge.textContent=label;
+    if(at.textContent!==time)at.textContent=time;
   }
   function updateToolSteps(node,steps){
-    const items=steps.items.slice(-32),last=items[items.length-1];
+    const items=steps.items.slice(-32);
+    // Concurrent calls may return out of order. Show the latest actual event.
+    const last=items.reduce((a,b)=>{
+      const at=stepTime(a),bt=stepTime(b);
+      return at&&bt&&at>bt?a:b;
+    });
     const failed=items.filter(step=>step.status==='failed').length;
-    const status=step=>step.status==='failed'?'失败':step.status==='returned'?'已返回':'已调用';
-    // Preserve the disclosure itself (including focus and open state) on every poll.
+    const pending=items.filter(step=>step.status==='called').length;
     if(!node){
       node=document.createElement('details');
       node.className='tool-steps';
-      node.innerHTML='<summary></summary><ol aria-label="工具调用记录"></ol>';
+      node.innerHTML='<summary></summary><ol aria-label="工具与子 Agent 调用记录"></ol>';
     }
+    node.dataset.activity=stepTime(last)?.getTime()||'';
     node.querySelector('summary').innerHTML=
-      `<span class="tool-count">${steps.truncated?'最近 ':''}${items.length} 步</span><span class="chat-activity-text">${esc(stepLabel(last.name))}</span>`+
-      (failed?`<span class="tool-failure">${failed} 项失败</span>`:`<span>${status(last)}</span>`);
+      `<span class="tool-state"></span><span class="chat-activity-text">${esc(stepLabel(last))}</span><time class="tool-age"></time>`+
+      `<span class="tool-meta"><span class="tool-count">${steps.truncated?'最近 ':''}${items.length} 步</span> · ${stepStatus(last)}`+
+      (pending&&last.status!=='called'?` · ${pending} 项未返回`:'')+
+      (failed?` · <span class="tool-failure">${failed} 项失败</span>`:'')+'</span>';
     node.querySelector('ol').innerHTML=items.map(step=>{
-      const at=clockTime(step.timestamp);
-      return `<li class="chat-activity-row${step.status==='failed'?' tool-failure':''}"><span class="tool-name">${esc(stepLabel(step.name))}</span><span>${status(step)}</span>${at?`<time>${esc(at)}</time>`:''}</li>`;
+      const at=clockTime(step.returned_at||step.timestamp);
+      const start=messageDate(step.timestamp),end=messageDate(step.returned_at);
+      const duration=start&&end&&end-start>=1000?Math.round((end-start)/1000)+'s':'';
+      return `<li class="chat-activity-row${step.status==='failed'?' tool-failure':''}"><span class="tool-name">${esc(stepLabel(step))}</span><span>${stepStatus(step)}${duration?' · '+duration:''}</span>${at?`<time>${esc(at)}</time>`:''}</li>`;
     }).join('');
     return node;
   }
@@ -3826,7 +3870,15 @@ import {marked} from '/assets/marked.esm.js?v=1';
       next.set(id,item);ordered.push(item.node);
     }
     const activity=!relayView?.history && !dshPane(state.selected) && state.transcripts.get(state.selected)?.toolSteps;
-    const steps=Array.isArray(activity?.items)&&activity.items.length&&activity.items.every(x=>typeof x?.name==='string')?activity:null;
+    let latestUser=null;
+    if(activity){
+      for(let i=state.transcriptMessages.length-1;i>=0;i--){
+        if(state.transcriptMessages[i].role==='user'){latestUser=state.transcriptMessages[i];break;}
+      }
+    }
+    const composing=pendingTail.some(([,m])=>!['failed','unsubmitted'].includes(m.status));
+    const steps=!composing && Array.isArray(activity?.items) && activity.items.length &&
+      (activity.anchor??null)===(latestUser?.id??null) && activity.items.every(x=>typeof x?.name==='string')?activity:null;
     // Reserve an explicit allowance. Operational rows never consume message slots.
     if(steps)budget=Math.max(0,budget-160);
     const wireTurns=relayTurns(formal);
@@ -3842,7 +3894,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(msg.role==='user'||msg.role==='assistant')nextRole=msg.role;
     }
     for(let index=0;index<=formal.length;index++){
-      if(steps && (steps.anchor==null?index===0:index>0 && formal[index-1].id===steps.anchor)){
+      if(steps && index===formal.length){
         const id='tool-steps:'+String(steps.anchor),revision=JSON.stringify(steps);
         if(!state.messageText.has(id)){
           let item=before.get(id);
@@ -3894,6 +3946,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       }
     }
     state.renderedMessages=next;
+    if(steps)syncStepActivity(agentWorking());
     host.classList.add('active');$('message-shell').hidden=true;
     if(changed){enhancePathsLazy(host,true);if(PERF_MODE)watchVisibility(host);clientTrace(messages,'update');}
     if(relayView?.sender && state.renderedMessages.has(relayView.sender.id)){
@@ -5699,6 +5752,9 @@ try{localStorage.removeItem('tmux-files-mode');}catch{}syncVisualViewport();if(l
     closeChatReply();
     window.TmuxPrompt?.inspect(()=>state.mode==='chat'&&!dshPane(state.selected)?state.selected:null,'',0,afterTerminal);
   };
+  setInterval(()=>{
+    if(!document.hidden&&state.mode==='chat'&&state.transcripts.get(state.selected)?.toolSteps)syncStepActivity(agentWorking());
+  },3000);
   setInterval(()=>{if(!document.hidden){syncNativeForm(true);refreshPaneStates();}},9000);
   // 子 agent 调用图：只在抽屉打开时轮询
   if(window.TmuxAgents)TmuxAgents.mount({getPane:()=>state.selected, findPane:ref=>{

@@ -797,16 +797,20 @@ color:var(--muted);font-size:11px;cursor:pointer;line-height:1}
 
 /* Inline execution history shares DSH's compact activity rows. */
 .tool-steps{box-sizing:border-box;min-width:0;max-width:100%;margin:0 0 12px;padding:0 4px;color:var(--muted);font-size:12.5px;line-height:1.5}
-.tool-steps summary{display:flex;align-items:center;gap:8px;min-width:0;width:fit-content;max-width:100%;box-sizing:border-box;min-height:32px;padding:3px 8px;border-radius:9px;list-style:none;cursor:pointer;white-space:nowrap}
+.tool-steps summary{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto;align-items:center;gap:1px 8px;min-width:0;width:fit-content;max-width:100%;box-sizing:border-box;min-height:32px;padding:3px 8px;border-radius:9px;list-style:none;cursor:pointer;white-space:nowrap}
 .tool-steps summary::-webkit-details-marker{display:none}
 .tool-steps summary::before{content:"";width:6px;height:6px;flex:none;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);margin-right:2px}
 .tool-steps[open] summary::before{transform:rotate(45deg)}
 .tool-steps summary:hover,.tool-steps[open] summary{background:color-mix(in srgb,currentColor 7%,transparent)}
 .tool-steps summary:focus-visible{outline:2px solid currentColor;outline-offset:1px}
-.tool-steps .tool-count{color:var(--ink);font-weight:600}
+.tool-steps .tool-state{font-weight:600;color:var(--ink)}
+.tool-steps.is-working .tool-state{color:var(--accent)}
+.tool-steps .tool-age{font-variant-numeric:tabular-nums}
+.tool-steps .tool-meta{grid-column:2/-1;white-space:normal;font-size:11.5px}
+.tool-steps .tool-count{font-weight:600}
 .tool-steps .tool-failure{color:var(--danger,#c0392b);border-left-color:currentColor}
 .tool-steps ol{margin:5px 0 0 10px;padding:0;list-style:none}
-.tool-steps .chat-activity-row{padding-block:3px}
+.tool-steps .chat-activity-row{padding-block:3px;flex-wrap:wrap;row-gap:0}
 .tool-steps .tool-name{flex:1;min-width:0;overflow-wrap:anywhere}
 .tool-steps .chat-activity-row span+span{flex:none;white-space:nowrap;font-size:11.5px}
 @media(pointer:coarse){.tool-steps summary{min-height:40px}}

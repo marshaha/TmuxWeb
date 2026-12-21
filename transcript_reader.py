@@ -583,6 +583,57 @@ def tool_failed(result):
             or any(type(result.get(k)) is int and result[k] != 0 for k in ("exit_code", "exitCode")))
 
 
+# Keep the wire format categorical. Never forward argv, free text, paths or
+# agent prompts, even from the remote SQLite query.
+PROGRAMS = "python python3 node ruby perl bash sh zsh ls cat head tail sed awk grep rg find ps top git make cmake ninja npm pnpm cargo go pytest curl wget ssh scp sleep docker pip uv".split()
+PROCESS_ACTIONS = "list poll log logs wait status kill stop send write submit read".split()
+AGENT_TOOLS = ("task", "agent", "spawn_agent", "delegate_task", "subagent", "launch_agent", "createagent", "runagent")
+
+
+def step_args(value):
+    if isinstance(value, str) and len(value) <= 262144:
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def step_metadata(name, raw):
+    short = name.lower().split(".")[-1]
+    if short not in AGENT_TOOLS + ("terminal", "exec_command", "shell_command", "bash", "shell",
+                                  "process_manage", "tool_call", "wait_agent"):
+        return name, {}
+    args = step_args(raw)
+    calls = args.get("calls")
+    if short == "tool_call" and isinstance(calls, list) and calls:
+        if len(calls) > 1:
+            return name, {"batch": len(calls)}
+        nested = calls[0]
+        if isinstance(nested, dict) and isinstance(nested.get("name"), str):
+            name = nested["name"]
+            short = name.lower().split(".")[-1]
+            args = step_args(nested.get("arguments"))
+    if short in AGENT_TOOLS or short == "wait_agent":
+        tasks = args.get("tasks" if short != "wait_agent" else "ids")
+        if isinstance(tasks, list) and tasks:
+            return name, {"agents": len(tasks)}
+    if short == "process_manage" and args.get("action") in PROCESS_ACTIONS:
+        return name, {"action": args["action"]}
+    if short in ("terminal", "exec_command", "shell_command", "bash", "shell"):
+        command = args.get("command") or args.get("cmd")
+        if isinstance(command, str):
+            first = command[:64].split(None, 1)
+            if first and first[0] in PROGRAMS:
+                return name, {"program": first[0]}
+    return name, {}
+
+
+def step_time(stamp):
+    if type(stamp) in (float, int) or (isinstance(stamp, str) and len(stamp) <= 40):
+        return stamp
+
+
 class ToolSteps(object):
     """Bounded, single-pass pairing across forward and reverse transcript readers."""
     def __init__(self, reverse=False):
@@ -600,10 +651,13 @@ class ToolSteps(object):
             self.rows.clear()
             self.truncated = False
 
-    def call(self, key, name, stamp):
+    def call(self, key, name, stamp, args=None, metadata=None):
         if self.closed or not isinstance(name, str) or not isinstance(key, str) or not key or len(key) > 512:
             return
-        if key in self.calls or name.lower().split(".")[-1] in QUESTION_TOOLS:
+        if key in self.calls:
+            return
+        name, details = step_metadata(name, args)
+        if name.lower().split(".")[-1] in QUESTION_TOOLS:
             return
         if len(self.rows) >= STEP_LIMIT:
             self.truncated = True
@@ -613,27 +667,38 @@ class ToolSteps(object):
             self.calls.pop(self.rows.popleft(), None)
         # No input, output, command, free-form description or model reasoning.
         safe = name if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,119}", name) else "tool"
-        row = dict(name=safe, status=self.results.pop(key, "called"))
-        if type(stamp) in (float, int) or (isinstance(stamp, str) and len(stamp) <= 40):
+        row = dict(name=safe, status="called", **details)
+        if metadata:
+            for field, allowed in (("program", PROGRAMS), ("action", PROCESS_ACTIONS)):
+                if metadata.get(field) in allowed:
+                    row[field] = metadata[field]
+            for field in ("batch", "agents"):
+                count = metadata.get(field)
+                if type(count) is int and 0 < count <= 262144:
+                    row[field] = count
+        if step_time(stamp) is not None:
             row["timestamp"] = stamp
+        row.update(self.results.pop(key, {}))
         self.calls[key] = row
         self.rows.append(key)
 
-    def result(self, key, failed):
+    def result(self, key, failed, stamp=None):
         if self.closed or not isinstance(key, str) or not key or len(key) > 512:
             return
-        status = "failed" if failed else "returned"
+        result = {"status": "failed" if failed else "returned"}
+        if step_time(stamp) is not None:
+            result["returned_at"] = stamp
         if self.reverse:
             if len(self.results) < STEP_LIMIT * 2:
-                self.results.setdefault(key, status)
+                self.results.setdefault(key, result)
         elif key in self.calls:
-            self.calls[key]["status"] = status
+            self.calls[key].update(result)
 
     def openai(self, message, stamp):
         if self.closed or not isinstance(message, dict):
             return
         if message.get("role") == "tool":
-            self.result(message.get("tool_call_id"), tool_failed(message))
+            self.result(message.get("tool_call_id"), tool_failed(message), stamp)
             return
         if message.get("role") != "assistant":
             return
@@ -649,7 +714,7 @@ class ToolSteps(object):
             if isinstance(call, dict):
                 fn = call.get("function") or call
                 if isinstance(fn, dict):
-                    self.call(call.get("id"), fn.get("name"), stamp)
+                    self.call(call.get("id"), fn.get("name"), stamp, fn.get("arguments"))
 
     def attach(self, messages):
         if not self.rows or not messages:
@@ -693,9 +758,9 @@ def parse_claude(lines, limit, session_id="", mtime=0):
                 if not isinstance(block, dict):
                     continue
                 if role == "assistant" and block.get("type") == "tool_use":
-                    steps.call(block.get("id"), block.get("name"), event.get("timestamp"))
+                    steps.call(block.get("id"), block.get("name"), event.get("timestamp"), block.get("input"))
                 if role == "user" and block.get("type") == "tool_result":
-                    steps.result(block.get("tool_use_id"), tool_failed(block))
+                    steps.result(block.get("tool_use_id"), tool_failed(block), event.get("timestamp"))
         if not uuid:
             continue
         if role == "assistant" and isinstance(content, list):
@@ -815,12 +880,12 @@ def parse_codex(lines, limit, session_id="", mtime=0):
             continue
         kind = payload.get("type")
         if kind in ("function_call", "custom_tool_call"):
-            steps.call(payload.get("call_id"), payload.get("name"), event.get("timestamp"))
+            steps.call(payload.get("call_id"), payload.get("name"), event.get("timestamp"), payload.get("arguments"))
         elif kind in ("web_search_call", "local_shell_call", "image_generation_call"):
             key = payload.get("call_id") or payload.get("id")
             steps.call(key, kind[:-5], event.get("timestamp"))
             if payload.get("status") in ("completed", "failed", "cancelled"):
-                steps.result(key, tool_failed(payload))
+                steps.result(key, tool_failed(payload), event.get("timestamp"))
         elif kind in ("function_call_output", "custom_tool_call_output"):
             output = payload.get("output")
             failed = tool_failed(payload) or tool_failed(output)
@@ -828,7 +893,7 @@ def parse_codex(lines, limit, session_id="", mtime=0):
                 # Only the runner's exit-code envelope, never words in stdout.
                 match = re.search(r"(?m)^Process exited with code (-?\d+)\r?$", output[:320].split("Output:",1)[0])
                 failed = failed or bool(match and match.group(1) != "0")
-            steps.result(payload.get("call_id"), failed)
+            steps.result(payload.get("call_id"), failed, event.get("timestamp"))
         if payload.get("type") == "function_call" and payload.get("name") in (
                 "request_user_input", "request_user_input_async", "functions.request_user_input",
                 "functions.request_user_input_async"):
@@ -1026,9 +1091,11 @@ def parse_kimi(lines, limit, session_id="", mtime=0):
             if not isinstance(inner, dict):
                 continue
             if inner.get("type") == "tool.call":
-                steps.call(inner.get("toolCallId"), inner.get("name"), _kimi_time(event.get("time")))
+                steps.call(inner.get("toolCallId"), inner.get("name"), _kimi_time(event.get("time")),
+                           inner.get("args") or inner.get("argsRaw"))
             elif inner.get("type") == "tool.result":
-                steps.result(inner.get("toolCallId"), tool_failed(inner) or tool_failed(inner.get("result")))
+                steps.result(inner.get("toolCallId"), tool_failed(inner) or tool_failed(inner.get("result")),
+                             _kimi_time(event.get("time")))
             if inner.get("type") != "content.part":
                 continue
             part = inner.get("part") or {}
@@ -1120,24 +1187,51 @@ WITH chat AS (
            CASE WHEN role='assistant' AND length(tool_calls)<=262144 THEN tool_calls END AS calls,
            CASE WHEN role='tool' THEN substr(content,1,4096) END AS result
     FROM messages WHERE session_id=?1 AND active=1 ORDER BY id DESC LIMIT 96
-), events AS (
-    SELECT id, role, timestamp, tool_call_id AS call_id, tool_name AS name,
-           CASE WHEN json_valid(result) THEN
-              json_extract(result,'$.is_error')=1 OR json_extract(result,'$.isError')=1
-              OR json_extract(result,'$.exit_code')!=0 OR json_extract(result,'$.success')=0
-              OR length(json_extract(result,'$.error'))>0 END AS failed, 0 AS idx
-    FROM recent WHERE role='tool'
-    UNION ALL
-    SELECT r.id, 'call', r.timestamp, json_extract(j.value,'$.id'),
-           coalesce(json_extract(j.value,'$.function.name'),json_extract(j.value,'$.name')), 0, j.key
+), raw_calls AS (
+    SELECT r.id, r.timestamp, j.key AS idx, json_extract(j.value,'$.id') AS call_id,
+           coalesce(json_extract(j.value,'$.function.name'),json_extract(j.value,'$.name')) AS name,
+           coalesce(json_extract(j.value,'$.function.arguments'),json_extract(j.value,'$.arguments')) AS raw
     FROM recent r JOIN json_each(CASE WHEN json_valid(r.calls) THEN r.calls ELSE '[]' END) j
     WHERE j.type='object' AND j.key < 64
+), normalized AS (
+    SELECT id, timestamp, idx, call_id, name, CASE WHEN json_valid(raw) THEN raw END AS args
+    FROM raw_calls
+), unwrapped AS (
+    SELECT id, timestamp, idx, call_id,
+           CASE WHEN name='tool_call' AND json_array_length(args,'$.calls')=1
+                THEN coalesce(json_extract(args,'$.calls[0].name'),name) ELSE name END AS name,
+           CASE WHEN name='tool_call' AND json_array_length(args,'$.calls')=1
+                THEN json_extract(args,'$.calls[0].arguments') ELSE args END AS raw
+    FROM normalized
+), calls AS (
+    SELECT id, timestamp, idx, call_id, name, CASE WHEN json_valid(raw) THEN raw END AS args
+    FROM unwrapped
+), details AS (
+    SELECT id, timestamp, idx, call_id, name,
+           CASE WHEN name='terminal' THEN ltrim(substr(json_extract(args,'$.command'),1,64)) END AS cmd,
+           CASE WHEN name='process_manage' THEN json_extract(args,'$.action') END AS action,
+           CASE WHEN name='tool_call' THEN json_array_length(args,'$.calls') END AS batch,
+           CASE WHEN name='delegate_task' THEN json_array_length(args,'$.tasks') END AS agents
+    FROM calls
+    -- Keep the optimizer from repeatedly expanding the JSON expressions above.
+    LIMIT -1 OFFSET 0
 )
-SELECT id, role, content, timestamp, turn_final, NULL AS call_id, NULL AS name, NULL AS failed, -1 AS idx FROM chat
+SELECT id, role, content, timestamp, turn_final, NULL AS call_id, NULL AS name, NULL AS failed,
+       -1 AS idx, NULL AS program, NULL AS action, NULL AS batch, NULL AS agents FROM chat
 UNION ALL
-SELECT id, role, NULL, timestamp, 0, substr(call_id,1,512), substr(name,1,120), failed, idx FROM events
+SELECT id, role, NULL, timestamp, 0, substr(tool_call_id,1,512), substr(tool_name,1,120),
+       CASE WHEN json_valid(result) THEN
+           json_extract(result,'$.is_error')=1 OR json_extract(result,'$.isError')=1
+           OR json_extract(result,'$.exit_code')!=0 OR json_extract(result,'$.success')=0
+           OR length(json_extract(result,'$.error'))>0 END, 0, NULL, NULL, NULL, NULL
+FROM recent WHERE role='tool'
+UNION ALL
+SELECT id, 'call', NULL, timestamp, 0, substr(call_id,1,512), substr(name,1,120), 0, idx,
+       CASE WHEN substr(cmd,1,instr(cmd||' ',' ')-1) IN __PROGRAMS__ THEN substr(cmd,1,instr(cmd||' ',' ')-1) END,
+       CASE WHEN action IN __ACTIONS__ THEN action END, batch, agents
+FROM details
 ORDER BY id DESC, idx DESC
-"""
+""".replace("__PROGRAMS__", str(tuple(PROGRAMS))).replace("__ACTIONS__", str(tuple(PROCESS_ACTIONS)))
 
 
 def hermes_rows(connection, sid, limit):
@@ -1146,7 +1240,7 @@ def hermes_rows(connection, sid, limit):
              if {"finish_reason", "tool_calls"} <= columns else "0")
     if {"tool_calls", "tool_call_id", "tool_name"} <= columns:
         try:
-            return connection.execute(HERMES_STEPS_SQL.replace("__FINAL__", final), (sid, limit)).fetchall()
+            return connection.execute(HERMES_STEPS_SQL.replace("__FINAL__", final), {"1": sid, "2": limit}).fetchall()
         except sqlite3.OperationalError as exc:
             if "no such function: json" not in str(exc) and "no such table: json" not in str(exc):
                 raise
@@ -1180,12 +1274,12 @@ def parse_hermes_rows(rows, limit, session_id="", mtime=0):
             break
         if role == "tool":
             key = row.get("call_id") or row.get("tool_call_id") or "row-" + str(row.get("id"))
-            steps.result(key, bool(row.get("failed")) or tool_failed(row))
+            steps.result(key, bool(row.get("failed")) or tool_failed(row), row.get("timestamp"))
             # Some Hermes versions persist just the tool result and its name.
             if key not in declared and (row.get("name") or row.get("tool_name")):
                 steps.call(key, row.get("name") or row.get("tool_name"), row.get("timestamp"))
         elif role == "call":
-            steps.call(row.get("call_id"), row.get("name"), row.get("timestamp"))
+            steps.call(row.get("call_id"), row.get("name"), row.get("timestamp"), metadata=row)
         elif role == "assistant":
             steps.openai(row, row.get("timestamp"))
     messages = [

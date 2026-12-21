@@ -79,6 +79,32 @@ class ToolStepTests(unittest.TestCase):
                   dict(role="tool",tool_call_id="a",content="PRIVATE")]
         self.check(parse("hermes", events), [("terminal","returned")])
 
+    def test_program_names_agent_count_and_out_of_order_returns(self):
+        def event(stamp, kind, **kw):
+            return dict(timestamp=stamp, type="response_item", payload=dict(type=kind, **kw))
+        data = parse("codex", [
+            event(1, "message", role="user", content="go", id="u"),
+            event(2, "function_call", call_id="a", name="exec_command", arguments='{"cmd":"python3 PRIVATE"}'),
+            event(3, "function_call", call_id="b", name="wait_agent", arguments='{"ids":["PRIVATE","PRIVATE"]}'),
+            event(4, "function_call_output", call_id="b", output="PRIVATE"),
+            event(5, "function_call_output", call_id="a", output="PRIVATE")])
+        self.check(data, [("exec_command","returned"), ("wait_agent","returned")])
+        a, b = data["tool_steps"]["items"]
+        self.assertEqual((a["program"], a["returned_at"], b["agents"], b["returned_at"]), ("python3",5,2,4))
+
+    def test_hermes_grouped_tools_and_privacy(self):
+        calls = [dict(name="process_manage", arguments={"action":"wait", "session_id":"PRIVATE"})]
+        def wrapped(key, nested):
+            return dict(id=key, function=dict(name="tool_call", arguments=json.dumps({"calls":nested})))
+        data = parse("hermes", [dict(role="user",content="go"),
+                               dict(role="assistant",tool_calls=[wrapped("a",calls), wrapped("b",calls*2)]),
+                               dict(role="tool",tool_call_id="a",timestamp=43,content="PRIVATE")])
+        self.check(data, [("process_manage","returned"),("tool_call","called")])
+        a,b = data["tool_steps"]["items"]
+        self.assertEqual((a["action"],a["returned_at"],b["batch"]), ("wait",43,2))
+        self.assertNotIn("PRIVATE", str(tr.step_metadata("terminal", dict(command="PRIVATE echo"))))
+        self.assertNotIn("PRIVATE", str(tr.step_metadata("process_manage", dict(action="PRIVATE"))))
+
     def test_hermes_sqlite_local_and_remote_metadata_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -91,18 +117,27 @@ class ToolStepTests(unittest.TestCase):
                     CREATE TABLE messages(id INTEGER PRIMARY KEY,role,content,tool_calls,tool_call_id,
                         tool_name,finish_reason,timestamp,session_id DEFAULT 's1',active DEFAULT 1);
                 """)
+                wrapper = dict(id="c",function=dict(name="tool_call", arguments=json.dumps(dict(
+                    calls=[dict(name="process_manage",arguments=dict(action="poll",session_id="PRIVATE"))]))))
+                terminal = dict(id="a",function=dict(name="terminal",arguments='{"command":"python3 PRIVATE"}'))
                 con.executemany("insert into messages(role,content,tool_calls,tool_call_id,tool_name) values (?,?,?,?,?)",[
                     ("user","hello",None,None,None),
-                    ("assistant","",json.dumps([call("a","terminal"),call("b","read_file")]),None,None),
+                    ("assistant","",json.dumps([terminal,call("b","read_file"),wrapper]),None,None),
                     ("tool",'{"exit_code":1,"output":"PRIVATE"}',None,"a","terminal"),
+                    ("tool","PRIVATE",None,"c","process_manage"),
                     ("assistant","answer",None,None,None)])
+                con.execute("UPDATE messages SET timestamp=id")
                 con.row_factory = sqlite3.Row
                 raw = [dict(x) for x in tr.hermes_rows(con,"s1",2)]
                 self.assertNotIn("PRIVATE",json.dumps(raw))
-            expected = [("terminal","failed"),("read_file","called")]
+            expected = [("terminal","failed"),("read_file","called"),("process_manage","returned")]
+            self.assertIn(("process_manage", "poll"), [(x["name"],x["action"]) for x in raw])
+            self.assertIn("python3", [x["program"] for x in raw])
             data = tr.read_hermes(home,"/example",2,hint="s1")
             self.assertEqual([r["text"] for r in data["messages"]],["hello","answer"])
             self.check(data, expected)
+            last = data["tool_steps"]["items"][-1]
+            self.assertEqual((last["action"],last["timestamp"],last["returned_at"]),("poll",2,4))
             # Exercise shell expansion and the generated SQL used on macOS,
             # even when this test host lacks the sqlite3 command-line program.
             script = remote_hosts.REMOTE_TRANSCRIPT_SCRIPT
@@ -117,6 +152,8 @@ with sqlite3.connect('file:'+sys.argv[-2]+'?mode=ro',uri=True) as db:
             shell = 'sid=s1; limit=2; sqlite_bin="$HOME/sqlite3"; emit() { cat; }\n' + part
             result = subprocess.run(["sh","-c",shell],capture_output=True,check=True,env=dict(os.environ,HOME=tmp))
             self.assertNotIn(b"PRIVATE", result.stdout)
+            self.assertIn(b"poll", result.stdout)
+            self.assertIn(b"python3", result.stdout)
             self.check(tr.parse_hermes_rows(json.loads(result.stdout),2,"s1"),expected)
             # Exercise the literal remote Python fallback over a private database.
             source = remote_hosts.REMOTE_TRANSCRIPT_SCRIPT.split("<<'PYTHON'\n")[-1].split("\nPYTHON\n")[0]
