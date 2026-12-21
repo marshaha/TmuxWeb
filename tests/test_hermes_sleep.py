@@ -94,6 +94,53 @@ class HermesSleepTests(unittest.TestCase):
         self.db.commit()
         self.assertTrue(hs.database(SID, str(self.root), time.time())["children"])
 
+    def test_bot_draft_requires_bound_profile_and_italic_hint_at_edge(self):
+        profile = self.root/("tmuxweb-"+"a"*24+"-"+"b"*12)
+        prefix = profile.name+" "
+        cursor = len(prefix)+2
+        def editor(hint, extra=0):
+            edge = "─"*(cursor+len(hint)+extra)
+            return edge+"\n"+prefix+"❯ \033[3m"+hint+"\033[0m\n"+edge+"\n ☤ test"
+        clipped = editor(HINT[:18])
+        self.assertIs(hs.draft(clipped, cursor, 1, profile=profile), False)
+        self.assertIs(hs.draft(editor(HINT), cursor, 1, profile=profile), False)
+        self.assertIs(hs.draft(clipped, cursor, 1, profile=self.root), None)
+        self.assertIs(hs.draft(clipped, cursor+1, 1, profile=profile), True)
+        self.assertIs(hs.draft(clipped.replace("\033[3m",""), cursor, 1, profile=profile), True)
+        self.assertIsNone(hs.draft(editor(HINT[:18],1),cursor,1,profile=profile))
+
+    @unittest.skipUnless(hasattr(time, "CLOCK_BOOTTIME"), "Linux takeover")
+    def test_legacy_requires_database_handle_live_turns_and_no_breadcrumb(self):
+        from tmuxweb import sleep_adoption as adoption
+        from unittest.mock import Mock
+        proc = self.root/"proc"
+        home = self.root/".hermes"
+        (proc/"23/fd").mkdir(parents=True)
+        (proc/"23/cwd").symlink_to(self.root)
+        pane = dict(id="%17",pane_pid="22",path=str(self.root))
+        tm = Mock()
+        self.db.execute("ALTER TABLE sessions ADD COLUMN end_reason")
+        self.db.execute("UPDATE sessions SET last_activity_at=?",(time.time(),))
+        self.db.commit()
+        def probe():
+            return adoption.older_hermes(tm,pane,home,proc)
+        with (patch.object(adoption.hermes_forms,"foreground_cli",return_value=("/dev/pts/1","23","1",[])),
+              patch.object(snapshot_identity.Native,"screen_id",return_value=SID) as screen):
+            self.assertFalse(probe()[1])
+            (proc/"23/fd/8").symlink_to(home/"state.db")
+            self.assertEqual(probe()[1]["session_id"], SID)
+            screen.return_value=None
+            self.assertFalse(probe()[1])
+            screen.return_value=SID
+            self.db.execute("UPDATE sessions SET ended_at=1,end_reason='agent_close'")
+            self.db.commit()
+            self.assertFalse(probe()[1])
+            self.db.execute("UPDATE sessions SET end_reason='startup_orphan_reap'")
+            self.db.commit()
+            self.assertEqual(probe()[1]["session_id"], SID)
+            (home/"terminal-sessions/tty-dev-pts-1").write_text("{}")
+            self.assertEqual(probe()[0],"hermes_conflict")
+
     def test_editor_and_wake_identity(self):
         self.assertIs(hs.draft(COMPOSER, 2, 1), False)
         for screen in (

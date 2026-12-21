@@ -105,11 +105,70 @@ def completed_record(provider, record):
     return False
 
 
+def kimi_maintenance(entry):
+    """Only known background events that cannot introduce a prompt or a tool turn."""
+    kind = entry.get("type")
+    if kind in ("mcp.tools_discovered", "mcp.server_failed", "mcp.server_failure_resolved",
+                "changeNotifier.snapshot"):
+        return True
+    if kind == "file_history.checkpoint":
+        return entry.get("phase") == "end" and entry.get("agentId") == "main"
+    if kind == "context.append_message":
+        msg = entry.get("message")
+        return (isinstance(msg, dict) and msg.get("role") == "user" and not msg.get("toolCalls")
+                and msg.get("origin") == {"kind": "injection", "variant": "skills_change"})
+    return False
+
+
+def kimi_completion(stream, stat):
+    """Scan backwards in blocks; large tool inventories can follow an idle turn.
+    Bound worst-case work, and reject an incomplete row or concurrent change.
+    """
+    size = stat.st_size
+    offset, fragments = size, []
+    while offset > 0 and size - offset < 4 * 1024 * 1024:
+        amount = min(offset, TAIL_LIMIT)
+        offset -= amount
+        stream.seek(offset)
+        chunk = stream.read(amount)
+        if len(chunk) != amount or (offset + amount == size and not chunk.endswith(b"\n")):
+            return None
+        if offset and b"\n" not in chunk:
+            fragments.append(chunk)
+            continue
+        lines = chunk.split(b"\n")
+        if fragments:
+            lines[-1] += b"".join(reversed(fragments))
+            fragments.clear()
+        if offset:
+            fragments.append(lines.pop(0))
+        for raw in reversed(lines):
+            if not raw.strip():
+                continue
+            entry = json.loads(raw)
+            if not isinstance(entry, dict):
+                return None
+            if kimi_maintenance(entry):
+                continue
+            if not completed_record("kimi", entry) or os.fstat(stream.fileno()).st_mtime_ns != stat.st_mtime_ns:
+                return None
+            # A skill refresh can touch the wire for months without a new prompt.
+            # Use native event time only for a completed main prompt.
+            stamp = entry.get("time")
+            if (entry.get("type") == "prompt.completed" and entry.get("agentId") == "main"
+                    and type(stamp) is int and 10**12 <= stamp <= stat.st_mtime * 1000 + 1000):
+                return stamp / 1000
+            return stat.st_mtime
+    return None
+
+
 def last_clean_completion(provider, path):
     """File mtime is a conservative lower bound on time since the last activity."""
     try:
         with Path(path).open("rb") as stream:
             stat = os.fstat(stream.fileno())
+            if provider == "kimi":
+                return kimi_completion(stream, stat)
             stream.seek(max(0, stat.st_size - TAIL_LIMIT))
             if stat.st_size > TAIL_LIMIT:
                 stream.readline(TAIL_LIMIT)

@@ -78,6 +78,37 @@ class HibernationTests(unittest.TestCase):
             self.assertIsNone(h.child_evidence("kimi",data,"session-other","10",table))
             self.assertTrue(h.child_evidence("codex",{},"session-xyz","10",dict(table, **{"11":("10","codex")})))
 
+    def test_kimi_maintenance_does_not_replace_last_completed_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w = Path(tmp)/"wire.jsonl"
+            done = dict(type="prompt.completed", agentId="main", time=1700000000000, reason="completed")
+            tools = dict(type="mcp.tools_discovered", names=["x"*180000])
+            refresh = dict(type="context.append_message",
+                           message=dict(role="user",origin=dict(kind="injection",variant="skills_change")))
+            def last(*rows):
+                w.write_text("".join(json.dumps(row)+"\n" for row in rows))
+                return h.last_clean_completion("kimi", w)
+            self.assertEqual(last(done, tools, refresh, tools), 1700000000)
+            for event in (dict(type="prompt.aborted"), dict(type="unknown"), dict(type="prompt.started"),
+                          dict(type="context.append_message", message=dict(role="user")),
+                          dict(done,reason="cancelled"), dict(type="task.started")):
+                self.assertIsNone(last(done, event, tools))
+            self.assertIsNone(last(tools, refresh))
+
+    def test_expired_plain_receipts_never_expire_tasks(self):
+        store = AgentCallStore(":memory:")
+        self.addCleanup(store.close)
+        for kind, task in (("message",False),("task",True)):
+            call = store.start(kind, "%2", "test", source="message", delegate=task,
+                               return_session="session-A" if task else "")
+            store.progress(call.id, "submitted")
+            store.finish(call.id)
+            self.assertTrue(store.unsettled_for(kind))
+            with store._connection:
+                store._connection.execute("UPDATE calls SET created=created-90000 WHERE id=?", (call.id,))
+            self.assertEqual(store.unsettled_for(kind),task)
+            self.assertEqual(store.get(call.id).received_at,0)
+
     def test_late_async_return_keeps_both_sides_awake(self):
         store = AgentCallStore(":memory:")
         try:

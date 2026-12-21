@@ -102,9 +102,19 @@ supervisor archive for a compatibility run.
 In **服务器管理 → 会话休眠 → 未托管会话**, use **预检本机** or check one row.
 The check is read-only. It applies the same idle period as automatic sleep
 and requires a local Linux Hermes or Kimi foreground process, an identified
-native session and no other active jobs. A missing Kimi registration or a
-missing Hermes terminal record blocks takeover. An ordinary interactive
-shell with a running job is left alone.
+native session and no other active jobs. When an older Hermes has no
+terminal breadcrumb, explicit takeover requires an open handle to the exact
+database, a foreground CLI, a unique resumable conversation in the working
+directory and recent turns matching the screen. An existing conflicting
+registration always blocks takeover. The gateway may mark an older row
+`startup_orphan_reap` and leave it resumable. Kimi without presence must
+match the native welcome ID, directory, worker lifetime and recent turns.
+Neither fallback grants permission to answer prompts or auto-restart a pane.
+
+Takeover replaces the pane's CLI and shell. Shell-local environment changes
+will be lost. Shells with other jobs stay untouched. Ordinary message
+receipts stop holding sleep after their 24-hour tracking window. Unfinished
+delegations and unconfirmed asynchronous returns still keep both sides awake.
 
 Select eligible rows individually and confirm **接管所选** within five minutes.
 The server rechecks each row, restarts the CLI in that pane with its original

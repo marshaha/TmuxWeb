@@ -42,8 +42,8 @@ def _cli_args(process, home, *, strict):
     return None
 
 
-def _terminal_owner(pid, home, *, children=False, proc=Path("/proc"), profile_home=None):
-    """Bind the pane tty, foreground process group and breadcrumb lifetime."""
+def foreground_cli(pid, home, *, children=False, proc=Path("/proc")):
+    """The single native Hermes CLI bound to the foreground tty, independent of any conversation."""
     try:
         pid = str(int(pid))
         tty = os.readlink(proc/pid/"fd/0")
@@ -69,6 +69,18 @@ def _terminal_owner(pid, home, *, children=False, proc=Path("/proc"), profile_ho
         if len(matches) != 1:
             return None
         child, ticks, args = matches[0]
+        return tty, child, ticks, args
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _terminal_owner(pid, home, *, children=False, proc=Path("/proc"), profile_home=None):
+    """Bind the pane tty, foreground process group and breadcrumb lifetime."""
+    current = foreground_cli(pid, home, children=children, proc=proc)
+    if not current:
+        return None
+    try:
+        tty, child, ticks, args = current
         key = "tty-" + tty.strip("/").replace("/", "-")
         data = json.loads(((profile_home or home)/".hermes/terminal-sessions"/key).read_text())
         boot = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)

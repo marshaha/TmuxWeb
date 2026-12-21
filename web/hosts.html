@@ -520,6 +520,9 @@ const sleepLabels={
   privileged:'无法接管提权或容器进程',hermes_identity:'Hermes 缺少可核对的终端登记或对话记录',
   process_unverified:'无法确认独占前台、无子任务及配置目录',launch_unknown:'无法安全复用启动参数或程序',
   already_managed:'已托管，请刷新',stale_preview:'预检已过期或会话已变化，请重新预检',
+  hermes_ambiguous:'目录中没有唯一可恢复的 Hermes 对话',hermes_directory:'启动目录与会话记录不一致',
+  hermes_conflict:'终端登记与当前 Hermes 进程或数据库不一致',not_native_cli:'未确认前台进程为原生 Hermes CLI',
+  kimi_incomplete:'Kimi 上一轮未确认正常结束，请检查中断或未完成的任务',
   hermes_workers_unknown:'此版本的 Hermes 缺少后台任务记录，暂不接管或休眠',
   hermes_text_only:'仅匹配到聊天内容，未确认当前 Hermes 进程',
   unmanaged:'未托管',unsupported:'暂不支持',disabled:'已关闭',warming:'尚未观察满空闲期',
@@ -581,7 +584,7 @@ async function runAdoption(rows,confirm){
     if(confirm){
       const dialog=$('snap-confirm');
       $('snap-title').textContent='接管 '+rows.length+' 个会话？';
-      $('snap-description').textContent='将逐个重启 CLI 并恢复原对话。状态变化时跳过。'+rows.map(r=>r.name).join('、');
+      $('snap-description').textContent='将逐个替换所选窗格内的 CLI 和启动它的 shell，恢复原对话。临时环境设置不会保留。状态变化时跳过。'+rows.map(r=>r.name).join('、');
       dialog.returnValue='';
       const accepted=new Promise(resolve=>dialog.addEventListener('close',()=>resolve(dialog.returnValue==='ok'),{once:true}));
       dialog.showModal();

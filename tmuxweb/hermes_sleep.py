@@ -33,11 +33,17 @@ def examples(root):
     return result
 
 
-def draft(styled, x, y):
+def draft(styled, x, y, *, profile=None):
     lines = styled.splitlines()
     if y < 1 or y + 2 >= len(lines):
         return None
     top, edit, bottom, status = [h.STYLE.sub("", v).strip() for v in lines[y - 1 : y + 3]]
+    prefix = ""
+    if profile and edit.startswith(profile.name + " ❯"):
+        if not re.fullmatch(r"tmuxweb-[a-f0-9]{24}-[a-z0-9_]{8,16}", profile.name):
+            return None
+        prefix = profile.name + " "
+        edit = edit[len(prefix):]
     if not (
         top.startswith("────")
         and re.fullmatch("─{6,}", bottom)
@@ -46,11 +52,18 @@ def draft(styled, x, y):
         and not any(h.STYLE.sub("", line).strip() for line in lines[y + 3 :])
     ):
         return None
-    if x != 2:
+    if x != len(prefix) + 2:
         return True
     if not re.search(r"❯ \x1b\[3m", lines[y]):
         return True if edit != "❯" else None
-    if edit[1:].strip() in examples(Path.home() / ".hermes/hermes-agent"):
+    hint = edit[1:].strip()
+    known = examples(Path.home() / ".hermes/hermes-agent")
+    if hint in known:
+        return False
+    # Hermes clips its italic example at the right edge of narrow Bot panes.
+    # Never accept a free-standing partial match or user-typed text.
+    if (prefix and len(hint) >= 16 and len(h.STYLE.sub("", lines[y])) == len(bottom)
+            and sum(example.startswith(hint) for example in known) == 1):
         return False
     return None
 
@@ -191,7 +204,7 @@ def inspect(pane, owner, tmux, *, ready=False):
             if not owner.get("profile_id") or sleep_owner.profile_identity(profile) != owner["profile_id"]:
                 return {"reason": "profile_mismatch"}
         styled = tmux("capture-pane", "-p", "-e", "-t", pane["id"])
-        editor = draft(styled, int(x), int(y)) if visible == "1" else None
+        editor = draft(styled, int(x), int(y), profile=profile) if visible == "1" else None
         if editor is not False:
             return {"draft": editor, "reason": "draft" if editor else "draft_unknown"}
         if not only_child(owner["child"], tty, ready=ready):

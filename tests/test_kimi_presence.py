@@ -78,8 +78,32 @@ class KimiPresenceTests(unittest.TestCase):
             self.assertIn("--auto --session " + self.sid, plan["respawn"][-2])
             self.assertIn("draft", probe("text")[0])
             live.side_effect = kimi_presence.NotReady
+            cli.restart_info.return_value["session_id"] = self.sid
             self.assertEqual(probe(""), (["kimi_connecting"], None))
             cli.restart_resume.assert_not_called()
+
+    def test_pre_registry_session_requires_exact_active_worker_and_recent_turns(self):
+        from tmuxweb import sleep_adoption as adoption
+        from unittest.mock import Mock
+        from uuid import uuid4
+        sid = "session_"+str(uuid4())
+        marker = self.register(sid,"12")
+        pane = dict(id="%7",pane_pid="10",path=self.cwd)
+        screen = ("│ ▐█▛█▛█▌ Welcome to Kimi Code! │\n│ Directory: /work │\n"
+                  f"│ Session: {sid} │\n│ Model: test │\n│ Version: 2.8.1 │")
+        def read():
+            return adoption.older_kimi(Mock(), pane, self.home/".kimi-code", screen)
+        self.assertEqual(read()[0],"kimi_connecting")
+        marker.unlink()
+        marker.parent.rmdir()
+        with (patch.object(kimi_presence,"processes",return_value={"12":1}) as workers,
+              patch.object(snapshot_identity,"matches_turns",return_value=True) as match):
+            self.assertEqual(read()[1][0],sid)
+            match.return_value=False
+            self.assertEqual(read()[0],"session_unverified")
+            match.return_value=True
+            workers.return_value={"12":1,"13":1}
+            self.assertEqual(read()[0],"kimi_connecting")
 
     def test_unrelated_stale_or_conflicting_worker_never_selects_neighbor(self):
         original = json.loads(self.marker.read_text())

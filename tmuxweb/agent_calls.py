@@ -311,15 +311,17 @@ class AgentCallStore:
             return {"revision":digest, "calls":calls}
 
     def unsettled_for(self, pane: str) -> bool:
-        """Both ends of a delegation stay awake through the async return receipt."""
+        """Do not expire real tasks or returns. Plain message receipts use the
+        same one-day window as pending_recipients, without changing their history."""
         with self._lock:
             return self._connection.execute("""
                 SELECT 1 FROM calls WHERE (parent=? OR child=?) AND
                 (status NOT IN ('ok','error','timeout') OR
                  (status='ok' AND (task_stage NOT IN ('','delivered','failed')
                       OR return_state NOT IN ('','received','inline')
-                      OR (source='message' AND progress='submitted' AND received_at=0))))
-                 LIMIT 1""", (pane, pane)).fetchone() is not None
+                      OR (source='message' AND progress='submitted' AND received_at=0
+                          AND created>=?))))
+                 LIMIT 1""", (pane, pane, time.time()-86400)).fetchone() is not None
 
     def pending_recipients(self):
         with self._lock:

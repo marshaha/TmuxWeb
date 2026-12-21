@@ -524,6 +524,10 @@ class TmuxWebTests(unittest.TestCase):
         with (patch("tmux_web.sleep_adoption.probe", return_value=([],plan)) as probe,
               patch("tmux_web.sleep_adoption.execute", return_value=dict(pane, sleep_owner="kimi")) as execute,
               patch("tmux_web.hibernation.Attention.active", return_value=False)):
+            assessment = self.client.get("/api/panes/%254/hibernation").json()
+            self.assertTrue(assessment["candidate"])
+            self.assertFalse(assessment["eligible"])
+            self.assertNotIn("revision",assessment)
             preview = self.client.post(url, json=body).json()
             self.assertNotIn("private", str(preview))
             confirm = dict(body, confirm=True, revision=preview["revision"])

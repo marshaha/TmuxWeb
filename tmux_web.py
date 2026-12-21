@@ -9582,6 +9582,11 @@ def create_app(
     def inspect_hibernation(ref, actual):
         pane = pane_or_404(ref)
         provider = pane_provider(pane)
+        if not pane.get("sleep_owner") and provider in ("hermes", "kimi"):
+            reasons, plan = adoption_probe(ref, pane, provider)
+            # The checks agree with the adoption panel. This is never permission to park.
+            return dict(provider=provider, managed=False, eligible=False, candidate=bool(plan),
+                        status="unmanaged", reasons=reasons, idle_seconds=hibernation.IDLE_SECONDS), pane, None
         now = time.time()
         recent = home.last_visit(ref)
         queued = any(item.state in ("pending", "sending") for item in queue_store.list(ref))
@@ -9718,20 +9723,22 @@ def create_app(
 
     adoption_key = secrets.token_bytes(32)
 
-    def adoption_check(ref, confirm, token):
-        pane = tmux.validate_pane(ref)
-        provider = pane_provider(pane)
+    def adoption_probe(ref, pane, provider):
         try:
-            reasons, plan = sleep_adoption.probe(
+            return sleep_adoption.probe(
                 tmux, pane, provider, now=time.time(), last_visit=home.last_visit(ref),
                 foreground=chat_attention.active(ref), delegated=calls_store.unsettled_for(ref),
                 waiting=inbox_store.has_open_request(ref),
                 queued=any(item.state in ("pending", "sending") for item in queue_store.list(ref)))
         except pane_restart.RestartResumeError:
-            reasons, plan = ["launch_unknown"], None
+            return ["launch_unknown"], None
         except (*hermes_sleep.ERRORS, RuntimeError):
             LOGGER.debug("cannot inspect unmanaged pane %s", ref, exc_info=True)
-            reasons, plan = ["probe_failed"], None
+            return ["probe_failed"], None
+
+    def adoption_check(ref, confirm, token):
+        pane = tmux.validate_pane(ref)
+        reasons, plan = adoption_probe(ref, pane, pane_provider(pane))
         if not plan:
             return {"reasons": reasons}
         if not confirm:
