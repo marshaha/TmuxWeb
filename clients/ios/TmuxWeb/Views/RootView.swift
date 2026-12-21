@@ -3845,11 +3845,11 @@ struct PaneDetailView: View {
         // Immersive drops it for the floating pill + swipe.
         .safeAreaInset(edge: .top, spacing: 0) {
             if immersive {
-                // The floating row lives in the top inset
-                // (22pt reserved, was 44 under the nav bar) so
-                // it stays hit-testable; as an overlay the
-                // hidden nav bar swallowed its touches.
-                immersiveTopBar
+                // Reserve 22pt (was 44 under the nav bar); the
+                // row itself overlays with zIndex below, since
+                // Chat's ScrollView extends under the inset and
+                // swallowed the row's touches there.
+                Color.clear.frame(height: 22)
             } else {
                 Picker("", selection: $tab) {
                     Text("Chat").tag(Tab.chat)
@@ -3866,6 +3866,11 @@ struct PaneDetailView: View {
         .simultaneousGesture(immersive ? modeSwipe : nil)
         .onPreferenceChange(ChipRowFrameKey.self) {
             chipRowFrame = $0
+        }
+        .overlay(alignment: .top) {
+            if immersive {
+                immersiveTopBar.zIndex(100)
+            }
         }
         .toolbar {
             if !immersive {
@@ -4020,7 +4025,7 @@ struct PaneDetailView: View {
             toolsMenu
         }
         .padding(.horizontal, 12)
-        .frame(height: 22)
+        .frame(height: 30)
         .background {
             // Scrolling text fades out under the island
             // instead of colliding with the row/status:
@@ -4048,7 +4053,7 @@ struct PaneDetailView: View {
             .compactMap { $0 as? UIWindowScene }
             .flatMap { $0.windows }
             .first { $0.isKeyWindow }?.safeAreaInsets.top ?? 0
-        return top >= 54 ? -5 : 2
+        return top >= 54 ? -9 : -2
     }
 
     private var toolsMenu: some View {
