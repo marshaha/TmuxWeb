@@ -778,18 +778,19 @@ struct PaneListView: View {
 
     @ViewBuilder
     private var listSections: some View {
+        // Web order: the tree first (hosts + imported shares,
+        // projects, or the bot panel), 最近 below the tree.
+        // No favorites section — web favorites are the per-row
+        // star and the home board.
         if groupMode == .bot {
             botSection
+        } else if groupMode == .host {
+            hostSections
+            importedSection
         } else {
-            if search.isEmpty { recentsSection }
-            favoritesSection
-            if groupMode == .host {
-                hostSections
-                importedSection
-            } else {
-                projectSections
-            }
+            projectSections
         }
+        recentsSection
     }
 
     private var paneList: some View {
@@ -1915,9 +1916,14 @@ struct PaneListView: View {
             let dsh = filteredDSHSessions(host)
             let hasDSH = !dsh.isEmpty
                 || (!isSearching && !(host.dshWorkspaces ?? []).isEmpty)
-            if !panes.isEmpty || hasDSH {
+            if !isSearching || !panes.isEmpty || hasDSH {
                 Section {
-                    if isExpanded("host:\(host.id)", default: host.isOnline) {
+                    if isExpanded("host:\(host.id)", default: false) {
+                        // Web: dsh chats render before the tmux
+                        // sessions inside the host.
+                        if hasDSH {
+                            dshGroup(host: host, sessions: dsh)
+                        }
                         let groups = sessionGroups(panes)
                         let shown = cappedCount(key: "host:\(host.id)",
                                                 total: groups.count)
@@ -1926,9 +1932,6 @@ struct PaneListView: View {
                         }
                         moreRowsButton(key: "host:\(host.id)",
                                        total: groups.count, shown: shown)
-                        if hasDSH {
-                            dshGroup(host: host, sessions: dsh)
-                        }
                     }
                 } header: {
                     HStack(spacing: 6) {
@@ -1946,8 +1949,11 @@ struct PaneListView: View {
                             .accessibilityLabel(host.isOnline
                                                 ? "连接可达" : "连接不可达")
                         collapseHeader(key: "host:\(host.id)", title: host.displayName,
-                                       count: panes.count, panes: panes,
-                                       defaultExpanded: host.isOnline)
+                                       count: (host.panes ?? []).count,
+                                       countText: host.listingState == "unavailable"
+                                           ? "待获取" : nil,
+                                       panes: panes,
+                                       defaultExpanded: false)
                         if let badge = host.statusBadge {
                             Text(badge).font(.caption)
                                 .foregroundStyle(host.isOnline
@@ -1979,16 +1985,15 @@ struct PaneListView: View {
     private func sessionRow(host: Host, group: SessionGroup) -> some View {
         let key = "session:\(host.id)/\(group.name)"
         Button {
-            toggle(key, default: true)
+            toggle(key, default: false)
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: isExpanded(key, default: true)
+                Image(systemName: isExpanded(key, default: false)
                       ? "chevron.down" : "chevron.right")
                     .font(.caption2).foregroundStyle(.secondary)
                     .frame(width: 12)
                 Text(group.name)
                     .font(.system(size: 15, weight: .medium)).lineLimit(1)
-                aggregateDot(group.panes)
                 Spacer()
                 Text("\(windowGroups(group.panes).count) windows")
                     .font(.caption2.monospaced()).foregroundStyle(.tertiary)
@@ -2029,7 +2034,7 @@ struct PaneListView: View {
                 Label("在此会话新建窗格", systemImage: "plus.rectangle")
             }
         }
-        if isExpanded(key, default: true) {
+        if isExpanded(key, default: false) {
             let windows = windowGroups(group.panes)
             let shown = cappedCount(key: key, total: windows.count)
             ForEach(Array(windows.prefix(shown)), id: \.key) { win in
@@ -2046,12 +2051,12 @@ struct PaneListView: View {
 
     @ViewBuilder
     private func windowRow(host: Host, session: String, win: WindowGroup) -> some View {
-        let key = "window:\(host.id)/\(session)/\(win.key)"
+        let key = "window:\(host.id)/\(session)/\(win.key):\(win.name)"
         Button {
-            toggle(key, default: true)
+            toggle(key, default: false)
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: isExpanded(key, default: true)
+                Image(systemName: isExpanded(key, default: false)
                       ? "chevron.down" : "chevron.right")
                     .font(.caption2).foregroundStyle(.secondary)
                     .frame(width: 12)
@@ -2067,7 +2072,6 @@ struct PaneListView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("改窗口名")
-                aggregateDot(win.panes)
                 Text("\(win.panes.count)")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -2083,7 +2087,7 @@ struct PaneListView: View {
                 Label("改窗口名", systemImage: "pencil")
             }
         }
-        if isExpanded(key, default: true) {
+        if isExpanded(key, default: false) {
             let shown = cappedCount(key: key, total: win.panes.count)
             ForEach(Array(win.panes.prefix(shown))) { pane in
                 paneLink(pane).padding(.leading, 16)
@@ -2647,9 +2651,9 @@ struct PaneListView: View {
             PaneContentSearch.matches(
                 chat.displayName + " " + (chat.url ?? ""), terms: terms)
         }
-        if !isSearching || !chats.isEmpty {
+        if !chats.isEmpty {
             Section {
-                if isExpanded("imported-chats", default: true) {
+                if isExpanded("imported-chats", default: false) {
                     if chats.isEmpty {
                         Text("暂无导入的分享，点 + 粘贴链接导入")
                             .font(.caption).foregroundStyle(.secondary)
@@ -2666,7 +2670,7 @@ struct PaneListView: View {
                 HStack(spacing: 6) {
                     collapseHeader(key: "imported-chats", title: "导入的分享",
                                    count: chats.count, panes: [],
-                                   defaultExpanded: true)
+                                   defaultExpanded: false)
                     Button {
                         showImportShare = true
                     } label: {
@@ -2998,6 +3002,7 @@ struct PaneListView: View {
     }
 
     private func collapseHeader(key: String, title: String, count: Int,
+                                countText: String? = nil,
                                 panes: [Pane], defaultExpanded: Bool) -> some View {
         Button {
             toggle(key, default: defaultExpanded)
@@ -3011,7 +3016,7 @@ struct PaneListView: View {
                 Text(title).font(.footnote.weight(.semibold))
                     .foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
-                Text("\(count)").font(.caption2.monospaced())
+                Text(countText ?? "\(count)").font(.caption2.monospaced())
                     .foregroundStyle(.tertiary)
             }
             .contentShape(Rectangle())
@@ -3040,26 +3045,35 @@ struct PaneListView: View {
         var isBotGroup: Bool
     }
 
-    /// Non-bot panes group by tmux session; bot chats get their
-    /// own per-bot groups (botGroups). Needs-input panes sort to
-    /// the top of their session.
+    /// Web host tree: every pane groups by owner session in API
+    /// order (bot sessions included; only dsh chats render
+    /// separately, before the sessions). Needs-input panes sort
+    /// to the top of their window only (windowGroups).
     private func sessionGroups(_ panes: [Pane]) -> [SessionGroup] {
         var order: [String] = []
         var byName: [String: [Pane]] = [:]
-        for pane in panes where !pane.isBot {
-            let name = pane.session ?? "默认"
+        for pane in panes {
+            let name = ownerSession(pane)
             if byName[name] == nil { order.append(name) }
             byName[name, default: []].append(pane)
         }
         return order.map {
-            SessionGroup(name: $0, panes: sortedNeedsFirst(byName[$0] ?? []),
+            SessionGroup(name: $0, panes: byName[$0] ?? [],
                          isBotGroup: false)
         }
     }
 
+    /// Web ownerSession: a federated pane id (host~node~%N)
+    /// prefixes the session with the node segment.
+    private func ownerSession(_ pane: Pane) -> String {
+        let parts = pane.id.split(separator: "~")
+        let session = pane.session ?? "默认"
+        return parts.count == 3 ? "\(parts[1])/\(session)" : session
+    }
+
     struct WindowGroup {
         var label: String {
-            name.isEmpty || name.hasPrefix("窗口 ") ? key : "\(key): \(name)"
+            name.isEmpty ? key : "\(key): \(name)"
         }
         var key: String
         var name: String
@@ -3070,25 +3084,29 @@ struct PaneListView: View {
         var order: [String] = []
         var byKey: [String: [Pane]] = [:]
         for pane in panes {
-            let key = pane.window ?? "?"
+            // Web key: window index + window name, so same-index
+            // windows with different names stay separate groups.
+            let key = "\(pane.window ?? "?"):\(pane.windowName ?? "")"
             if byKey[key] == nil { order.append(key) }
             byKey[key, default: []].append(pane)
         }
         return order.map { key in
-            let rows = byKey[key] ?? []
-            let name = rows.first?.windowName.flatMap { $0.isEmpty ? nil : $0 }
-                ?? "窗口 \(key)"
-            return WindowGroup(key: key, name: name, panes: rows)
+            let rows = sortedNeedsFirst(byKey[key] ?? [])
+            let index = rows.first?.window ?? "?"
+            let name = rows.first?.windowName ?? ""
+            return WindowGroup(key: index, name: name, panes: rows)
         }
     }
 
+    /// Web leaf order: needs-input first, otherwise API order
+    /// (stable — no renumbering sort).
     private func sortedNeedsFirst(_ panes: [Pane]) -> [Pane] {
-        panes.sorted { a, b in
-            let na = statuses[a.id]?.needsInput == true
-            let nb = statuses[b.id]?.needsInput == true
+        panes.enumerated().sorted { a, b in
+            let na = statuses[a.element.id]?.needsInput == true
+            let nb = statuses[b.element.id]?.needsInput == true
             if na != nb { return na }
-            return (a.number ?? Int.max) < (b.number ?? Int.max)
-        }
+            return a.offset < b.offset
+        }.map(\.element)
     }
 
     private var filteredPanes: [Pane] {
