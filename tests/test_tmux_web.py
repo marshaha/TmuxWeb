@@ -6095,6 +6095,26 @@ class TmuxWebTests(unittest.TestCase):
             self.assertIn("info.via === 'search' && info.relative", script)
             self.assertIn("子目录 · ${info.relative}", script)
 
+    def test_relative_path_found_under_remote_home_hidden_dir(self):
+        """agent 报 skills/gkb/SKILL.md，真实位置在远端 home 的隐藏目录深处。"""
+        self.login()
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root, "home", "agent")
+            deep = home / ".hermes" / "skills" / "gkb"
+            deep.mkdir(parents=True)
+            (deep / "SKILL.md").write_text("# gkb")
+            work = home / "workspace"
+            work.mkdir()
+            self.tmux.panes[0]["path"] = str(work)
+            endpoint = "/api/panes/%254/files/stat"
+            hit = self.client.get(endpoint, params={"path": "skills/gkb/SKILL.md"}).json()
+            self.assertTrue(hit["exists"], hit)
+            self.assertEqual(hit["path"], str(deep / "SKILL.md"))
+            # ~/ 按 pane 所在 home 展开，不是服务端 home
+            tilde = self.client.get(endpoint, params={"path": "~/.hermes/skills/gkb/SKILL.md"}).json()
+            self.assertTrue(tilde["exists"], tilde)
+            self.assertEqual(tilde["path"], str(deep / "SKILL.md"))
+
     def test_mobile_downloads_ask_before_opening(self):
         """移动端下载必须先确认：iOS 直接打开下载链接会跳进没有返回按钮的预览。"""
         self.login()

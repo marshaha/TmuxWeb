@@ -1021,7 +1021,7 @@ class TmuxBackend:
             depth = 0 if current == root else _os.path.relpath(current, root).count(_os.sep) + 1
             if depth >= max_depth:
                 dirs[:] = []
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in skip)
+            dirs[:] = sorted(d for d in dirs if d not in skip)
             visited += 1
             if visited > 4000:
                 break
@@ -10049,12 +10049,20 @@ def create_app(
             hit_cache = STAT_CACHE.get(cache_key)
             if hit_cache and time.monotonic() - hit_cache[0] < STAT_CACHE_TTL:
                 return copy.deepcopy(hit_cache[1])
-            raw = os.path.expanduser(path.strip())
+            # 远端 pane 的 home 从 pane 路径推（/home/<user>/…、/Users/<user>/…），
+            # 不能用服务端自己的 expanduser——那是另一台机器的家目录。
+            home_match = re.search(r"/(?:home|Users)/[^/]+", base)
+            remote_home = base[:home_match.end()] if home_match else os.path.expanduser("~")
+            typed = path.strip()
+            if typed == "~" or typed.startswith("~/"):
+                raw = remote_home + typed[1:]
+            else:
+                raw = os.path.expanduser(typed)
             if os.path.isabs(raw):
                 candidates = [os.path.normpath(raw)]
             else:
                 bases = [base or ".", os.path.dirname(base.rstrip("/")) if base else "",
-                         os.path.expanduser("~")]
+                         remote_home]
                 candidates = []
                 for directory in bases:
                     if not directory:
@@ -10087,16 +10095,20 @@ def create_app(
                 if base_dir and raw.startswith(prefix):
                     searches.append((base_dir, os.path.relpath(raw, base_dir)))
                 else:
-                    tail = "/".join([part for part in raw.split("/") if part][-2:])
+                    tail = "/".join([part for part in raw.split("/") if part][-3:])
                     if tail.count("/") >= 1:
                         searches.append((base_dir or "/", tail))
+                        if remote_home and remote_home != base_dir:
+                            searches.append((remote_home, tail))
             else:
                 searches = [(item, raw) for item in bases if item][:2]
+                if remote_home and remote_home not in [a for a, _ in searches]:
+                    searches.append((remote_home, raw))
             if not found and any(suffix.count("/") >= 1 for _anchor, suffix in searches):
                 for anchor, suffix in searches:
                     if suffix.count("/") < 1:
                         continue
-                    hits = await asyncio.to_thread(transport.find_suffix, anchor, suffix)
+                    hits = await asyncio.to_thread(transport.find_suffix, anchor, suffix, 8 if anchor == remote_home else 4)
                     if not hits:
                         continue
                     best = hits[0]

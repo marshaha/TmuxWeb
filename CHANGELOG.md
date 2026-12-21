@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.98.3
+
+- Chat 文件路径解析修复：`~/` 按 pane 所在主机 home（从 pane 路径推 `/home/<user>`、`/Users/<user>`）展开，不再用服务端 home；相对路径后缀搜索新增 home 锚点并加深到 8 层，本地搜索不再剪掉隐藏目录，`skills/gkb/SKILL.md` 这类藏在 `~/.hermes/skills/…` 的相对路径能找到。iOS 端相对路径先拼 pane cwd（与 Web 对齐）、失败再试原始相对形式，报错带实际尝试路径。本条随 iOS 客户端 PR 分支提交，尚未部署到生产节点。
+
 ## 0.98.2
 
 - 新增 APNs 推送服务端：`POST/DELETE /api/devices/push-token` 注册/注销 iOS 设备、`GET /api/devices` 脱敏列表；needs-you 新条目创建时向已注册设备发推送（标题+摘要，payload 带 pane_id 供点击深链）。配置走环境变量 `APNS_KEY_PATH/APNS_KEY_ID/APNS_TEAM_ID/APNS_BUNDLE_ID/APNS_ENV`，未配置时发送器只记日志不发，注册接口照常可用；410/坏 token 自动清理。传输依赖 `httpx[http2]`（已加入 requirements，缺失时降级 no-op）。本条随 iOS 客户端 PR 分支提交，尚未部署到生产节点。

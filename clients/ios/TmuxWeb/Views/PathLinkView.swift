@@ -145,10 +145,27 @@ struct PathDispatch {
     mutating func open(client: APIClient, pane: Pane, path: String) async {
         busy = true
         defer { busy = false }
+        // Align with Web path-links.js: relative paths join the pane
+        // cwd before stat; ~/ and absolute go as typed (server
+        // expands ~ against the pane host's home). If the joined
+        // probe misses, retry the raw relative form so the server
+        // can probe its other bases (parent/home/suffix search).
+        var attempts = [path]
+        if !path.hasPrefix("/"), !path.hasPrefix("~/"), path != "~",
+           let cwd = pane.path, !cwd.isEmpty {
+            attempts = [cwd.hasSuffix("/") ? cwd + path : cwd + "/" + path, path]
+        }
         do {
-            let stat = try await client.fileStat(pane: pane, path: path)
-            guard stat.exists, let resolved = stat.path else {
-                error = "路径不存在：\(path)"
+            var stat: FileStat?
+            var tried: [String] = []
+            for attempt in attempts {
+                let result = try await client.fileStat(pane: pane, path: attempt)
+                tried.append(result.path ?? attempt)
+                stat = result
+                if result.exists { break }
+            }
+            guard let stat, stat.exists, let resolved = stat.path else {
+                error = "路径不存在：\(path)\n已尝试：\(tried.joined(separator: "、"))"
                 return
             }
             if stat.isDirectory {
