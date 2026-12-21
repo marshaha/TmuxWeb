@@ -57,7 +57,12 @@ struct BotsView: View {
                                 creatingOnHost = host
                             } label: {
                                 Label("新建 Bot", systemImage: "plus")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
                             }
+                            .buttonStyle(.plain)
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                         }
                     } else if loading {
                         HStack { ProgressView(); Text("加载中…").foregroundStyle(.secondary) }

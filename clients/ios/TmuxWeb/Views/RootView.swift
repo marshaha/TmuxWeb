@@ -2916,14 +2916,17 @@ struct PaneListView: View {
                                count: ungrouped.count, panes: ungrouped, defaultExpanded: true)
             }
         }
-        Section {
-            Button {
-                newProjectText = ""
-                showNewProject = true
-            } label: {
-                Label("新建项目", systemImage: "folder.badge.plus")
-            }
+        Button {
+            newProjectText = ""
+            showNewProject = true
+        } label: {
+            Label("新建项目", systemImage: "plus")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
         }
+        .buttonStyle(.plain)
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
     }
 
     private func projectHeader(name: String, panes: [Pane]) -> some View {
