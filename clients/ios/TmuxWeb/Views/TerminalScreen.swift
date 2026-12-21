@@ -676,11 +676,11 @@ struct TerminalScreen: View {
 struct TerminalTheme: Identifiable {
     let id: String
     let name: String
-    let background: Color
-    let foreground: Color
-    let accent: Color
+    let background: SwiftUI.Color
+    let foreground: SwiftUI.Color
+    let accent: SwiftUI.Color
 
-    var keyBarBackground: Color {
+    var keyBarBackground: SwiftUI.Color {
         background.opacity(0.96)
     }
     var uiBackground: UIColor { UIColor(background) }
@@ -688,54 +688,54 @@ struct TerminalTheme: Identifiable {
 
     static let termiusDark = TerminalTheme(
         id: "termius-dark", name: "Termius Dark",
-        background: Color(hex: 0x0A0F0B),
-        foreground: Color(hex: 0xD7E8D0),
-        accent: Color(hex: 0x3DDC68))
+        background: SwiftUI.Color(hex: 0x0A0F0B),
+        foreground: SwiftUI.Color(hex: 0xD7E8D0),
+        accent: SwiftUI.Color(hex: 0x3DDC68))
     static let termiusLight = TerminalTheme(
         id: "termius-light", name: "Termius Light",
-        background: Color(hex: 0xF7F7F2),
-        foreground: Color(hex: 0x1E2A1E),
-        accent: Color(hex: 0x128A43))
+        background: SwiftUI.Color(hex: 0xF7F7F2),
+        foreground: SwiftUI.Color(hex: 0x1E2A1E),
+        accent: SwiftUI.Color(hex: 0x128A43))
     static let flexokiDark = TerminalTheme(
         id: "flexoki-dark", name: "Flexoki Dark",
-        background: Color(hex: 0x100F0F),
-        foreground: Color(hex: 0xCECDC3),
-        accent: Color(hex: 0x879A39))
+        background: SwiftUI.Color(hex: 0x100F0F),
+        foreground: SwiftUI.Color(hex: 0xCECDC3),
+        accent: SwiftUI.Color(hex: 0x879A39))
     static let flexokiLight = TerminalTheme(
         id: "flexoki-light", name: "Flexoki Light",
-        background: Color(hex: 0xFFFCF0),
-        foreground: Color(hex: 0x100F0F),
-        accent: Color(hex: 0x66800B))
+        background: SwiftUI.Color(hex: 0xFFFCF0),
+        foreground: SwiftUI.Color(hex: 0x100F0F),
+        accent: SwiftUI.Color(hex: 0x66800B))
     static let kanagawa = TerminalTheme(
         id: "kanagawa", name: "Kanagawa",
-        background: Color(hex: 0x1F1F28),
-        foreground: Color(hex: 0xDCD7BA),
-        accent: Color(hex: 0x98BB6C))
+        background: SwiftUI.Color(hex: 0x1F1F28),
+        foreground: SwiftUI.Color(hex: 0xDCD7BA),
+        accent: SwiftUI.Color(hex: 0x98BB6C))
     static let dracula = TerminalTheme(
         id: "dracula", name: "Dracula",
-        background: Color(hex: 0x282A36),
-        foreground: Color(hex: 0xF8F8F2),
-        accent: Color(hex: 0x50FA7B))
+        background: SwiftUI.Color(hex: 0x282A36),
+        foreground: SwiftUI.Color(hex: 0xF8F8F2),
+        accent: SwiftUI.Color(hex: 0x50FA7B))
     static let nord = TerminalTheme(
         id: "nord", name: "Nord",
-        background: Color(hex: 0x2E3440),
-        foreground: Color(hex: 0xD8DEE9),
-        accent: Color(hex: 0xA3BE8C))
+        background: SwiftUI.Color(hex: 0x2E3440),
+        foreground: SwiftUI.Color(hex: 0xD8DEE9),
+        accent: SwiftUI.Color(hex: 0xA3BE8C))
     static let solarizedDark = TerminalTheme(
         id: "solarized-dark", name: "Solarized Dark",
-        background: Color(hex: 0x002B36),
-        foreground: Color(hex: 0x93A1A1),
-        accent: Color(hex: 0x859900))
+        background: SwiftUI.Color(hex: 0x002B36),
+        foreground: SwiftUI.Color(hex: 0x93A1A1),
+        accent: SwiftUI.Color(hex: 0x859900))
     static let gruvbox = TerminalTheme(
         id: "gruvbox", name: "Gruvbox",
-        background: Color(hex: 0x282828),
-        foreground: Color(hex: 0xEBDBB2),
-        accent: Color(hex: 0xB8BB26))
+        background: SwiftUI.Color(hex: 0x282828),
+        foreground: SwiftUI.Color(hex: 0xEBDBB2),
+        accent: SwiftUI.Color(hex: 0xB8BB26))
     static let catppuccin = TerminalTheme(
         id: "catppuccin", name: "Catppuccin",
-        background: Color(hex: 0x1E1E2E),
-        foreground: Color(hex: 0xCDD6F4),
-        accent: Color(hex: 0xA6E3A1))
+        background: SwiftUI.Color(hex: 0x1E1E2E),
+        foreground: SwiftUI.Color(hex: 0xCDD6F4),
+        accent: SwiftUI.Color(hex: 0xA6E3A1))
 
     static let all: [TerminalTheme] = [
         .termiusDark, .termiusLight, .flexokiDark, .flexokiLight,
@@ -748,7 +748,7 @@ struct TerminalTheme: Identifiable {
     }
 }
 
-private extension Color {
+private extension SwiftUI.Color {
     init(hex: UInt32) {
         self.init(
             red: Double((hex >> 16) & 0xFF) / 255,
@@ -1125,7 +1125,7 @@ struct TerminalRepresentable: UIViewRepresentable {
 /// or armed (sticky ctrl/alt) gets a faint green wash.
 struct TerminalKeyButtonStyle: ButtonStyle {
     var armed = false
-    var accent: Color = TerminalTheme.termiusDark.accent
+    var accent: SwiftUI.Color = TerminalTheme.termiusDark.accent
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 14, design: .monospaced))
