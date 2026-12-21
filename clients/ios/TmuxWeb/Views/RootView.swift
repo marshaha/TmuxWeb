@@ -36,6 +36,7 @@ struct MainTabView: View {
     @State private var page: ShellPage?
     @State private var restored = false
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @AppStorage("lastPaneId") private var lastPaneId = ""
 
     enum ShellPage: String, Identifiable {
@@ -228,7 +229,19 @@ struct MainTabView: View {
 
     @ViewBuilder
     private var mainSurface: some View {
-        NavigationStack {
+        // Compact: no NavigationStack — PaneDetail hides the
+        // nav bar there, and the hidden bar still swallowed
+        // touches on the floating top row (ui17 taps dead).
+        // Regular width keeps the stack + native bar.
+        if sizeClass == .compact {
+            mainContent
+        } else {
+            NavigationStack { mainContent }
+        }
+    }
+
+    @ViewBuilder
+    private var mainContent: some View {
             if let pane = currentPane {
                 PaneDetailView(client: client, pane: pane,
                                onPaneChange: { select($0, close: false) })
@@ -244,7 +257,6 @@ struct MainTabView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        }
     }
 
     @ViewBuilder
@@ -3984,7 +3996,7 @@ struct PaneDetailView: View {
                 ],
                 startPoint: .top, endPoint: .bottom)
                 .frame(height: 104)
-                .offset(y: -52)
+                .offset(y: -21)
                 .allowsHitTesting(false)
         }
         .offset(y: topBarLift)
