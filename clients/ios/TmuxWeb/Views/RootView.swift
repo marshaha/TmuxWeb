@@ -82,7 +82,6 @@ struct MainTabView: View {
                     }
                     .offset(x: offset)
             }
-            .ignoresSafeArea(.container, edges: .bottom)
         }
         .sheet(item: $page) { page in
             NavigationStack {
