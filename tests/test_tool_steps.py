@@ -95,6 +95,9 @@ class ToolStepTests(unittest.TestCase):
     def test_short_previews_are_bounded_and_sensitive_values_are_skipped(self):
         self.assertEqual(tr.step_preview("ReadFile", {"path":r"C:\Users\alice\src\report.py"}), "report.py")
         self.assertEqual(tr.step_preview("exec_command", {"cmd":"python3 /home/alice/run.py --check"}), "python3 run.py --check")
+        self.assertEqual(tr.step_preview("exec", {"command":"git diff --stat"}), "git diff --stat")
+        self.assertEqual(tr.step_metadata("exec", {"command":"git diff --stat"}),
+                         ("exec", {"preview":"git diff --stat", "program":"git"}))
         self.assertEqual(tr.step_preview("Agent", {"description":"查看日志", "prompt":"PRIVATE"}), "查看日志")
         self.assertEqual(tr.step_preview("delegate_task", {"tasks":[{"goal":"核对数据"*30}]}), "核对数据"*13+"核对数…")
         for tool,args in (("Shell",{"command":"git status --token=abc"}),

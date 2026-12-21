@@ -604,7 +604,8 @@ def step_preview(name, args):
     if not isinstance(name, str) or not isinstance(args, dict):
         return None
     kind = name.lower().split(".")[-1]
-    if kind in ("terminal", "exec_command", "shell_command", "bash", "shell"):
+    if kind in ("terminal", "exec", "exec_command", "shell_command", "run_command",
+                "execute_command", "bash", "shell"):
         source = "command"
         value = args.get("command") or args.get("cmd")
     elif kind in ("read", "read_file", "readfile", "readmediafile", "view_image", "write", "writefile",
@@ -677,7 +678,8 @@ def step_metadata(name, raw):
             details["agents"] = len(tasks)
     if short == "process_manage" and args.get("action") in PROCESS_ACTIONS:
         return name, {"action": args["action"]}
-    if short in ("terminal", "exec_command", "shell_command", "bash", "shell"):
+    if short in ("terminal", "exec", "exec_command", "shell_command", "run_command",
+                 "execute_command", "bash", "shell"):
         command = args.get("command") or args.get("cmd")
         if isinstance(command, str):
             first = command[:64].split(None, 1)
@@ -1272,7 +1274,8 @@ WITH chat AS (
     FROM unwrapped
 ), details AS (
     SELECT id, timestamp, idx, call_id, name, __PREVIEW__ AS preview,
-           CASE WHEN name='terminal' THEN ltrim(substr(json_extract(args,'$.command'),1,64)) END AS cmd,
+           CASE WHEN name IN ('terminal','exec','exec_command','shell_command','run_command','execute_command','bash','shell')
+                THEN ltrim(substr(coalesce(json_extract(args,'$.command'),json_extract(args,'$.cmd')),1,64)) END AS cmd,
            CASE WHEN name='process_manage' THEN json_extract(args,'$.action') END AS action,
            CASE WHEN name='tool_call' THEN json_array_length(args,'$.calls') END AS batch,
            CASE WHEN name='delegate_task' THEN json_array_length(args,'$.tasks') END AS agents
