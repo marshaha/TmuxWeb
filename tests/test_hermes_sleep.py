@@ -83,6 +83,17 @@ class HermesSleepTests(unittest.TestCase):
         self.assertIsNone(facts()["completed"])
         self.assertFalse(hs.database(SID, "/other", time.time()))
 
+    def test_legacy_database_cannot_certify_no_workers(self):
+        self.db.execute("DROP TABLE worker_executions")
+        self.db.commit()
+        facts = hs.database(SID, str(self.root), time.time())
+        self.assertEqual(facts["reason"], "hermes_workers_unknown")
+        self.assertIsNone(facts["children"])
+        self.assertEqual(hs.database(SID, str(self.root), time.time(), ready=True)["session"], SID)
+        self.db.execute("INSERT INTO session_turn_leases VALUES(?,?)", (SID, time.time()+30))
+        self.db.commit()
+        self.assertTrue(hs.database(SID, str(self.root), time.time())["children"])
+
     def test_editor_and_wake_identity(self):
         self.assertIs(hs.draft(COMPOSER, 2, 1), False)
         for screen in (

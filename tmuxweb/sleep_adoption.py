@@ -83,6 +83,8 @@ def probe(tmux, pane, provider, *, now, queued, delegated, waiting, foreground, 
         data = hermes_sleep.database(sid, cwd, now, profile=profile)
         if not data:
             return ["session_unverified"], None
+        if data.get("reason"):
+            return [data["reason"]], None
         draft = hermes_sleep.draft(styled, int(sample[3]), int(sample[4])) if sample[5] == "1" else None
         completed, children = data["completed"], data["children"]
         waiting = waiting or hermes_sleep.waiting(pane)

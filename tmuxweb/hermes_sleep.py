@@ -131,8 +131,9 @@ def database(sid, cwd, now, ready=False, *, profile=None):
              OR origin_session_id IN family OR origin_ui_session_id IN family OR origin_session IN family)
              AND (COALESCE(state,'') NOT IN ('completed','failed','cancelled')
                   OR COALESCE(delivery_state,'') NOT IN ('delivered','discarded'))""")
-        busy = busy or has("""SELECT 1 FROM worker_executions WHERE session_id IN family
-                          AND COALESCE(status,'') NOT IN ('completed','failed','cancelled')""")
+        if "worker_executions" in tables:
+            busy = busy or has("""SELECT 1 FROM worker_executions WHERE session_id IN family
+                              AND COALESCE(status,'') NOT IN ('completed','failed','cancelled')""")
         busy = busy or has("""SELECT 1 FROM sessions WHERE parent_session_id IN family AND source='subagent'
                             AND ended_at IS NULL""")
         if "resumable_subagents" in tables:
@@ -140,6 +141,9 @@ def database(sid, cwd, now, ready=False, *, profile=None):
                 """SELECT 1 FROM resumable_subagents, family WHERE instr(record_json,family.id)>0
                                 AND COALESCE(state,'') NOT IN ('completed','failed','cancelled','stopped')"""
             )
+        if not busy and "worker_executions" not in tables:
+            # Older Hermes installations lack this ledger. Absence is not proof of idleness.
+            return dict(session=sid, completed=completed, children=None, reason="hermes_workers_unknown")
         return dict(session=sid, completed=completed, children=busy)
 
 
