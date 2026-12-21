@@ -66,7 +66,6 @@ struct MainTabView: View {
                         cornerRadius: offset > 0 ? 20 : 0))
                     .shadow(color: .black.opacity(offset > 0 ? 0.25 : 0),
                             radius: 16, x: -4)
-                    .offset(x: offset)
                     .overlay {
                         if sidebarOpen && !pinned {
                             // Open state: tap or drag the exposed
@@ -81,6 +80,7 @@ struct MainTabView: View {
                             edgeHandle(panelW: panelW)
                         }
                     }
+                    .offset(x: offset)
             }
             .ignoresSafeArea(.container, edges: .bottom)
         }
@@ -710,17 +710,20 @@ struct PaneListView: View {
             // left drawer only; the main list page has no segment
             // tab row, just search (+ workspace tabs when open).
             if isEmbedded {
-                HStack(spacing: 8) {
-                    Picker("分组", selection: Binding(
-                        get: { groupMode },
-                        set: { groupMode = $0 })) {
-                        ForEach(GroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 168)
-                    if !tabs.isEmpty {
-                        tabStrip
-                    } else {
+                // Web workspace tabs, mobile form: segment on
+                // its own row, open tabs as a full-width chip
+                // row under it — never squeezed beside the
+                // segment, never eating main-surface space.
+                Picker("分组", selection: Binding(
+                    get: { groupMode },
+                    set: { groupMode = $0 })) {
+                    ForEach(GroupMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                if !tabs.isEmpty {
+                    tabStrip
+                } else {
+                    HStack {
                         Spacer()
                         Text("\(hosts.count) hosts · \(allPanes.count) panes")
                             .font(.caption2.monospaced())
