@@ -3761,6 +3761,7 @@ struct PaneDetailView: View {
     @State private var titleAlias: String?
     @State private var detailPanes: [Pane] = []
     @State private var chatTool: ChatToolRequest?
+    @State private var chipRowFrame: CGRect = .zero
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.dismiss) private var dismiss
 
@@ -3801,7 +3802,9 @@ struct PaneDetailView: View {
         }
         // Rebuild chat/terminal state wholesale on switcher swap.
         .id(currentPane.id)
-        .navigationTitle(detailTitle)
+        .navigationTitle(currentPane.number.map {
+            "#\($0) \(detailTitle)"
+        } ?? detailTitle)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(true)
         // Immersive: no native nav bar at all. Its 44pt row sits
@@ -3836,6 +3839,9 @@ struct PaneDetailView: View {
             }
         }
         .simultaneousGesture(immersive ? modeSwipe : nil)
+        .onPreferenceChange(ChipRowFrameKey.self) {
+            chipRowFrame = $0
+        }
         .toolbar {
             if !immersive {
             twCompactItem(placement: .topBarTrailing) {
@@ -3959,6 +3965,15 @@ struct PaneDetailView: View {
     /// conversation shows through everywhere else.
     private var immersiveTopBar: some View {
         HStack(spacing: 4) {
+            // Own number first, never truncated (cross-window
+            // addressing); the name truncates after it.
+            if let number = currentPane.number {
+                Text("#\(number)")
+                    .font(.footnote.weight(.bold))
+                    .foregroundStyle(Color.accentColor)
+                    .fixedSize()
+                    .layoutPriority(1)
+            }
             Text(detailTitle)
                 .font(.footnote.weight(.semibold))
                 .lineLimit(1)
@@ -4096,11 +4111,16 @@ struct PaneDetailView: View {
     /// horizontal, long travel, and rightward swipes must not
     /// start in the back-gesture edge strip.
     private var modeSwipe: some Gesture {
-        DragGesture(minimumDistance: 48)
+        DragGesture(minimumDistance: 48, coordinateSpace: .global)
             .onEnded { value in
                 let dx = value.translation.width
                 let dy = value.translation.height
-                guard abs(dx) > 84, abs(dy) < 52,
+                // Drags starting on the chip rows above the
+                // composer only scroll that row, never switch
+                // mode (their horizontal scroll is the point).
+                guard !chipRowFrame.insetBy(dx: -4, dy: -4)
+                        .contains(value.startLocation),
+                      abs(dx) > 84, abs(dy) < 52,
                       abs(dx) > abs(dy) * 1.8 else { return }
                 if dx < 0, tab == .chat {
                     withAnimation(.easeInOut(duration: 0.18)) { tab = .terminal }

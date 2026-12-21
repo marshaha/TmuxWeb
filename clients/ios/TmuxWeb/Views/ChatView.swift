@@ -16,6 +16,31 @@ struct ChatToolRequest: Equatable {
     let action: ChatToolAction
 }
 
+/// Global frame of the horizontal chip rows above the composer
+/// (suggestions / quick phrases / tools / attachments / model).
+/// PaneDetail reads it to keep drags starting on those rows
+/// from triggering the Chat|终端 mode swipe — dragging there
+/// must only scroll the chip row.
+struct ChipRowFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        value = value.isEmpty ? next : value.union(next)
+    }
+}
+
+extension View {
+    func reportChipRowFrame() -> some View {
+        background {
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: ChipRowFrameKey.self,
+                    value: geo.frame(in: .global))
+            }
+        }
+    }
+}
+
 struct ChatView: View {
     let client: APIClient
     let pane: Pane
@@ -452,6 +477,7 @@ struct ChatView: View {
                     .padding(.vertical, 6)
                 }
                 .background(.ultraThinMaterial)
+                .reportChipRowFrame()
             }
         } else if draft.hasPrefix("/") || draft.hasPrefix("$") {
             let query = String(draft.dropFirst()).lowercased()
@@ -476,6 +502,7 @@ struct ChatView: View {
                     .padding(.vertical, 6)
                 }
                 .background(.ultraThinMaterial)
+                .reportChipRowFrame()
             }
         }
     }
@@ -532,6 +559,7 @@ struct ChatView: View {
             .padding(.vertical, 6)
         }
         .background(.ultraThinMaterial)
+        .reportChipRowFrame()
     }
 
     // MARK: - Attachments
@@ -578,6 +606,7 @@ struct ChatView: View {
             .padding(.vertical, 6)
         }
         .background(.ultraThinMaterial)
+        .reportChipRowFrame()
     }
 
     private func addPhotos(_ items: [PhotosPickerItem]) async {
@@ -702,6 +731,7 @@ struct ChatView: View {
             .padding(.vertical, 6)
         }
         .background(.ultraThinMaterial)
+        .reportChipRowFrame()
     }
 
     /// Immersive composer: one row — + (attachments/tools),
@@ -986,6 +1016,7 @@ struct ChatView: View {
         }
         .padding(.horizontal, 10)
         .padding(.top, 6)
+        .reportChipRowFrame()
     }
 
     private var chipText: String {
