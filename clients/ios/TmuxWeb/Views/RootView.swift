@@ -30,6 +30,11 @@ struct MainTabView: View {
     @State private var currentPane: Pane?
     @State private var sidebarOpen = false
     @State private var dragX: CGFloat = 0
+    /// Direction lock for the open-canvas slide: once a touch
+    /// reads vertical it is rejected for its whole lifetime;
+    /// horizontal takeover needs |dx| > 2|dy|.
+    @State private var slideRejected = false
+    @State private var slideEngaged = false
     @State private var shareSlug: String?
     @State private var importShareURL: String?
     @State private var needsBadge = 0
@@ -304,12 +309,23 @@ struct MainTabView: View {
                     coordinateSpace: .global)
             .onChanged { value in
                 if lockDirection {
-                    let dx = abs(value.translation.width)
-                    let dy = abs(value.translation.height)
-                    // Not yet clearly horizontal: stay out.
-                    guard dx > 10, dx > dy * 1.4 else {
-                        if dragX != 0 { dragX = 0 }
-                        return
+                    if slideRejected { return }
+                    if !slideEngaged {
+                        let dx = abs(value.translation.width)
+                        let dy = abs(value.translation.height)
+                        // Vertical intent first: reject this
+                        // touch entirely, never take over later
+                        // in the same drag (sidebar list scroll
+                        // kept flipping to Chat).
+                        if dy > 8, dy >= dx {
+                            slideRejected = true
+                            if dragX != 0 { dragX = 0 }
+                            return
+                        }
+                        // Horizontal takeover only on a clearly
+                        // near-horizontal start.
+                        guard dx > 12, dx > dy * 2 else { return }
+                        slideEngaged = true
                     }
                 }
                 // Direct assignment, no animation transaction:
@@ -321,6 +337,15 @@ struct MainTabView: View {
                 }
             }
             .onEnded { value in
+                if lockDirection {
+                    let engaged = slideEngaged
+                    slideEngaged = false
+                    slideRejected = false
+                    if !engaged {
+                        if dragX != 0 { dragX = 0 }
+                        return
+                    }
+                }
                 let base = sidebarOpen ? panelW : 0
                 // Project with flick velocity: a short fast
                 // swipe still flips state, a slow drag past

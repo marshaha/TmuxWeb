@@ -109,6 +109,9 @@ struct ChatView: View {
     @State private var limit = 200
     @State private var hasMore = false
     @State private var loadingEarlier = false
+    /// Anchor being restored after load-earlier; while set,
+    /// count changes must not scroll to bottom.
+    @State private var restoringAnchor: String?
     @State private var atBottom = true
     @State private var unseenCount = 0
     @State private var lastSeenCount = 0
@@ -209,7 +212,9 @@ struct ChatView: View {
                     .padding(.bottom, 10)
                 }
                 .onChange(of: messages.count) { _, newCount in
-                    if atBottom {
+                    if restoringAnchor != nil {
+                        lastSeenCount = newCount
+                    } else if atBottom {
                         if !showSearch {
                             withAnimation { proxy.scrollTo("chat-bottom", anchor: .bottom) }
                         }
@@ -220,7 +225,7 @@ struct ChatView: View {
                 }
                 .onChange(of: messages.last?.text?.count) {
                     // Streaming growth of the last message.
-                    if atBottom && !showSearch {
+                    if atBottom && !showSearch && restoringAnchor == nil {
                         proxy.scrollTo("chat-bottom", anchor: .bottom)
                     }
                 }
@@ -1047,11 +1052,19 @@ struct ChatView: View {
         }
     }
 
-    /// Double the window (200 → 400 → 500) and restore the anchor.
+    /// Double the window (200 → 400 → 500) and stay put: the
+    /// previously-first message keeps its place so the user
+    /// can keep scrolling up from where they were, instead of
+    /// being thrown to the last message. The count-change
+    /// bottom-scroll is suppressed while restoring, and the
+    /// anchor scroll repeats after layout settles (a single
+    /// immediate scrollTo races LazyVStack layout and loses).
     private func loadEarlier(proxy: ScrollViewProxy) async {
         guard hasMore, !loadingEarlier else { return }
         loadingEarlier = true
         let anchor = messages.first?.id
+        restoringAnchor = anchor
+        atBottom = false
         limit = min(500, limit * 2)
         signature = nil
         if let resp = try? await client.transcriptCaching(
@@ -1061,9 +1074,20 @@ struct ChatView: View {
             hasMore = resp.hasMore ?? hasMore
             signature = resp.signature ?? signature
             if let anchor {
-                proxy.scrollTo(anchor, anchor: .top)
+                for delay in [0, 80, 250] {
+                    if delay > 0 {
+                        try? await Task.sleep(
+                            for: .milliseconds(delay))
+                    }
+                    var t = Transaction()
+                    t.disablesAnimations = true
+                    withTransaction(t) {
+                        proxy.scrollTo(anchor, anchor: .top)
+                    }
+                }
             }
         }
+        restoringAnchor = nil
         loadingEarlier = false
     }
 
