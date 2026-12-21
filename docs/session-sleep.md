@@ -143,6 +143,14 @@ a conversation but the terminal binding could not be confirmed. The
 process keeps running. Unrecognized terminal themes and unavailable
 database tables also block automatic sleep.
 
+Hermes may run a background command through its gateway, outside the pane's
+process tree. The preflight and sleep checks read the profile's bounded
+`processes.json` registry, including ownership by a conversation before
+compression. A live PID with matching kernel start time reports
+`hermes_background`. An unreadable registry or an unverifiable matching
+command reports `hermes_background_unknown`. Both keep the CLI awake. The
+registry is never edited, and the checks do not run during wake verification.
+
 The controller keeps the latest 256 observed transitions in
 `sleep-history.json` beside the home database (mode 0600). Events contain the
 pane reference, process generation, harness, time, phase, reason codes and

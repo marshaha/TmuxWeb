@@ -3,6 +3,8 @@
 from contextlib import closing
 from functools import lru_cache
 import json
+import os
+import stat
 from pathlib import Path
 import re
 import sqlite3
@@ -98,6 +100,56 @@ def only_child(pid, tty, *, ready=False):
     return found
 
 
+def background_processes(profile, family, *, proc=Path("/proc")):
+    """Check gateway-launched commands outside the pane's process group.
+    Only exact ownership fields count. Never return command text or process IDs.
+    """
+    checkpoint = profile / "processes.json"
+    limit = 2 * 1024 * 1024
+    try:
+        fd = os.open(checkpoint, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False  # Never created or empty registry.
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                return None
+            raw = f.read(limit + 1)
+            current = checkpoint.stat()
+            if (len(raw) != info.st_size or not os.path.samestat(info, current)
+                    or current.st_mtime_ns != info.st_mtime_ns):
+                return None
+        entries = json.loads(raw)
+        if not isinstance(entries, list):
+            return None
+        unknown = False
+        for row in entries:
+            if not isinstance(row, dict):
+                return None
+            owners = [row.get(k) for k in ("parent_session_id", "owner_task_id", "task_id", "session_key")]
+            if not any(owner in family for owner in owners if isinstance(owner, str) and owner):
+                if not any(isinstance(owner, str) and owner for owner in owners):
+                    unknown = True
+                continue
+            pid, ticks = row.get("pid"), row.get("host_start_time")
+            if (row.get("pid_scope") != "host" or type(pid) is not int or pid <= 0
+                    or type(ticks) is not int or ticks <= 0 or not proc.is_dir()):
+                unknown = True
+                continue
+            try:
+                fields = (proc / str(pid) / "stat").read_bytes().rsplit(b")", 1)[1].split()
+            except FileNotFoundError:
+                continue
+            if int(fields[19]) == ticks and fields[0] not in (b"Z", b"X"):
+                return True
+        return None if unknown else False
+    except (OSError, ValueError, IndexError, RecursionError):
+        return None
+
+
 def database(sid, cwd, now, ready=False, *, profile=None):
     """All reads share one SQLite snapshot including WAL. Missing evidence blocks release."""
     if profile is not None and (profile / "state.db").is_symlink():
@@ -135,6 +187,12 @@ def database(sid, cwd, now, ready=False, *, profile=None):
 
         def has(query, *params):
             return db.execute(lineage + query + " LIMIT 1", (sid, *params)).fetchone() is not None
+
+        family = {r[0] for r in db.execute(lineage + "SELECT id FROM family", (sid,))}
+        commands = background_processes(profile or Path.home() / ".hermes", family)
+        if commands is not False:
+            reason = "hermes_background" if commands else "hermes_background_unknown"
+            return dict(session=sid, completed=completed, children=commands, reason=reason)
 
         busy = has("SELECT 1 FROM session_turn_leases WHERE conversation_id IN family AND expires_at>=?", now)
         busy = busy or has(

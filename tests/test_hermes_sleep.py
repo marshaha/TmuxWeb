@@ -83,6 +83,34 @@ class HermesSleepTests(unittest.TestCase):
         self.assertIsNone(facts()["completed"])
         self.assertFalse(hs.database(SID, "/other", time.time()))
 
+    @unittest.skipUnless(Path("/proc/self/stat").is_file(), "Linux process identity")
+    def test_gateway_command_blocks_sleep_for_family_only_not_wake(self):
+        checkpoint = self.root/".hermes/processes.json"
+        ticks = int(Path("/proc/self/stat").read_bytes().rsplit(b")", 1)[1].split()[19])
+        row = dict(parent_session_id="old-parent", pid_scope="host", pid=os.getpid(),
+                   host_start_time=ticks, command="private")
+        def check(**changes):
+            checkpoint.write_text(json.dumps([dict(row, **changes)]))
+            return hs.database(SID, str(self.root), time.time())
+        self.assertEqual(check()["reason"], "hermes_background")
+        self.assertTrue(check(parent_session_id=SID)["children"])
+        self.assertFalse(check(parent_session_id=SID+"x")["children"])
+        self.assertFalse(check(host_start_time=ticks+1)["children"])
+        self.assertEqual(check(pid_scope="sandbox")["reason"], "hermes_background_unknown")
+        self.assertIsNone(check(pid=True)["children"])
+        self.assertIsNone(check(host_start_time=None)["children"])
+        self.assertEqual(hs.database(SID, str(self.root), time.time(), ready=True), {"session": SID})
+
+    def test_process_checkpoint_bad_data_is_never_idle(self):
+        home = self.root/".hermes"
+        checkpoint = home/"processes.json"
+        for raw in ("{", "{}", "[null]", "[{}]", " "*(2*1024*1024)+"[]"):
+            checkpoint.write_text(raw)
+            self.assertIsNone(hs.background_processes(home, {SID}))
+        checkpoint.unlink()
+        checkpoint.symlink_to(home/"state.db")
+        self.assertIsNone(hs.background_processes(home, {SID}))
+
     def test_legacy_database_cannot_certify_no_workers(self):
         self.db.execute("DROP TABLE worker_executions")
         self.db.commit()
