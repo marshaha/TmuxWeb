@@ -3824,7 +3824,27 @@ struct PaneDetailView: View {
         }
         .simultaneousGesture(immersive ? modeSwipe : nil)
         .overlay(alignment: .top) {
-            if immersive { immersiveTopBar }
+            if immersive {
+                ZStack(alignment: .top) {
+                    // Scrolling text fades out under the island
+                    // instead of colliding with the row/status:
+                    // a gradient, not a solid full-width band.
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.twSystemBackground,
+                                  location: 0),
+                            .init(color: Color.twSystemBackground
+                                      .opacity(0.92), location: 0.72),
+                            .init(color: Color.twSystemBackground
+                                      .opacity(0), location: 1),
+                        ],
+                        startPoint: .top, endPoint: .bottom)
+                        .frame(height: 104)
+                        .offset(y: -62)
+                        .allowsHitTesting(false)
+                    immersiveTopBar
+                }
+            }
         }
         .toolbar {
             if !immersive {
