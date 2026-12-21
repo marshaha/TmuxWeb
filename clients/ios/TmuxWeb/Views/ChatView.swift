@@ -22,10 +22,13 @@ struct ChatToolRequest: Equatable {
 /// from triggering the Chat|终端 mode swipe — dragging there
 /// must only scroll the chip row.
 struct ChipRowFrameKey: PreferenceKey {
-    static var defaultValue: CGRect = .zero
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        let next = nextValue()
-        value = value.isEmpty ? next : value.union(next)
+    /// Individual row frames, not their union: the mini
+    /// terminal key row sits far above the composer rows, and
+    /// a union would swallow the whole Chat mode-swipe area.
+    static var defaultValue: [CGRect] = []
+    static func reduce(value: inout [CGRect],
+                       nextValue: () -> [CGRect]) {
+        value.append(contentsOf: nextValue())
     }
 }
 
@@ -35,7 +38,7 @@ extension View {
             GeometryReader { geo in
                 Color.clear.preference(
                     key: ChipRowFrameKey.self,
-                    value: geo.frame(in: .global))
+                    value: [geo.frame(in: .global)])
             }
         }
     }
@@ -125,9 +128,13 @@ struct ChatView: View {
     @State private var showModels = false
     @State private var nowTick = Date()
 
-    // Live tail while busy.
+    // Mini terminal preview (Web #live-tail): always present
+    // in Chat, collapsed by default, polls only while expanded.
     @State private var tailText = ""
-    @State private var tailExpanded = true
+    @State private var tailExpanded = false
+    @State private var tailError: String?
+    @State private var tailKeyQueue: [String] = []
+    @State private var tailKeySending = false
 
     // Native (Kimi screen) queue.
     @State private var nativeQueue: NativeQueue?
@@ -196,11 +203,14 @@ struct ChatView: View {
                             .background(Color.orange.opacity(0.08),
                                         in: RoundedRectangle(cornerRadius: 10))
                         }
-                        if waiting {
-                            progressLine
-                            if !tailText.isEmpty {
-                                LiveTailView(text: tailText, expanded: $tailExpanded)
-                            }
+                        if waiting { progressLine }
+                        if pane.hasTerminal {
+                            LiveTailView(
+                                text: tailText,
+                                expanded: $tailExpanded,
+                                sending: tailKeySending,
+                                error: tailError,
+                                onKey: { enqueueTailKey($0) })
                         }
                         Color.clear.frame(height: 1)
                             .id("chat-bottom")
@@ -1056,16 +1066,55 @@ struct ChatView: View {
         catalog = try? await client.modelCatalog(pane: pane)
     }
 
+    /// Mini preview polling: only while expanded (Web cancels
+    /// its tail loop on collapse / mode switch; switching to
+    /// the full-screen terminal destroys this view and cancels
+    /// the task, so the two never poll or input at once).
     private func pollTail() async {
         while !Task.isCancelled {
-            if waiting {
-                if let text = try? await client.tail(pane: pane, lines: 12) {
-                    tailText = text
+            if tailExpanded && pane.hasTerminal {
+                do {
+                    tailText = try await client.tail(pane: pane, lines: 12)
+                    tailError = nil
+                } catch {
+                    if tailText.isEmpty {
+                        tailText = "暂时无法读取终端，稍后重试"
+                    }
+                    tailError = error.localizedDescription
                 }
                 try? await Task.sleep(for: .milliseconds(1500))
             } else {
-                tailText = ""
-                try? await Task.sleep(for: .seconds(2))
+                // Short nap so expanding starts polling promptly
+                // without fetching while collapsed.
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+        }
+    }
+
+    /// Web queueTailInput: keys are sent strictly in tap order
+    /// through REST /key; a failure drops the rest of the queue
+    /// and surfaces instead of silently swallowing input.
+    private func enqueueTailKey(_ key: String) {
+        tailKeyQueue.append(key)
+        guard !tailKeySending else { return }
+        tailKeySending = true
+        Task {
+            while !tailKeyQueue.isEmpty {
+                let next = tailKeyQueue.removeFirst()
+                do {
+                    try await client.sendKey(pane: pane, key: next)
+                    tailError = nil
+                } catch {
+                    tailKeyQueue.removeAll()
+                    tailError = error.localizedDescription
+                }
+            }
+            tailKeySending = false
+            // Refresh immediately so the key's effect is visible
+            // without waiting for the next poll tick.
+            if tailExpanded,
+               let text = try? await client.tail(pane: pane, lines: 12) {
+                tailText = text
             }
         }
     }

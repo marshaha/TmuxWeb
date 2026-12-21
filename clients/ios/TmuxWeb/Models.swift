@@ -183,6 +183,10 @@ struct Pane: Decodable, Identifiable, Hashable {
 
     var hasChat: Bool { capabilities?.transcript ?? (provider != nil) }
 
+    /// Web live-tail availability: shown unless the pane
+    /// explicitly reports no terminal capability.
+    var hasTerminal: Bool { capabilities?.terminal != false }
+
     /// Pane ids carry host scope (`%12`, `host~%12`) and must be
     /// percent-encoded as a single path segment.
     var encodedId: String {
