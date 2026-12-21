@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.100.1
+
+- 修复 iOS 终端快捷键盘消失：按键条改为终端模式常显（此前只在软键盘弹出通知时出现，带键盘从 Chat 切到终端时不再触发），按键集合/顺序/行为严格对齐 Web 端（主行 ↑↓←→ Enter Tab Esc ctrl alt ^C 粘贴 shift tab，右侧固定更多/键盘；扩展垫导航/控制/符号三组，ctrl/alt 粘滞组合）。
+
 ## 0.100.0
 
 - 新增原生 iOS 客户端（`clients/ios`，SwiftUI + SwiftTerm，共享 `clients/CONTRACT.md` API 契约；Android/Windows/macOS/Linux 选型见 `clients/`）：Muse 式拼接侧边栏与 Chat 左右滑动切换（主机/项目/Bot/最近/收藏/workspace tabs 在侧边栏，主机排列严格对齐 Web，无底部 Tab 栏，冷启动直达上次对话）；Chat 全屏沉浸（标题先显示自身编号、Chat|终端小分段贴灵动岛下方无整行背景、玻璃气泡、Markdown/图片/生成文件预览下载、作答卡、composer 附件/skills/快捷语/@委派）；终端、文件、Git、模型、分享、待处理、休眠、快照、DSH 结构化聊天、统一搜索、离线缓存与深链。App 版本号与本发布号一致，设置页可见。
