@@ -75,7 +75,7 @@ from tmuxweb import agent_models, search_query
 import agent_skills
 from tmuxweb import pane_restart, harness_maintenance, hibernation, sleep_owner, sleep_history, hermes_sleep, sleep_adoption
 from tmuxweb import compression
-from tmuxweb import bot_mailbox
+from tmuxweb import bot_mailbox, bot_relay
 import agent_prompts
 import terminal_selection
 from tmuxweb import host_history, needs_you_inbox
@@ -2627,8 +2627,14 @@ def create_app(
     ensure_share_schema(share_connection)
     # Bots outside TmuxWeb: what agents here ask them waits in a mailbox they collect over HTTP.
     mailbox = bot_mailbox.Mailbox(share_connection, share_lock)
+    external_routes = bot_relay.Store(mailbox)
     mailbox_waiters: dict[str, asyncio.Future] = {}
     mailbox_news: dict[str, asyncio.Event] = {}
+    def signal_mailbox(name):
+        event = mailbox_news.pop(name, None)
+        if event:
+            event.set()
+
     mailbox_tasks: set = set()
     mailbox_flushing = asyncio.Lock()
     # Named in each notice so that two servers with a bot of the same name can be told apart.
@@ -6299,6 +6305,7 @@ def create_app(
                 raise McpToolError(str(exc)) from exc
         if name == "list_agents":
             peers = await asyncio.to_thread(pane_states_cached, 3.0, 30.0, True)
+            peers = peers + await asyncio.to_thread(external_peers)
             if not arguments.get("include_non_agents", False):
                 peers = [peer for peer in peers if peer.get("provider")]
             return {"agents": [
@@ -6639,6 +6646,8 @@ def create_app(
     def require_mcp_auth(request: Request) -> dict | None:
         # LAN-only deployments can skip the bearer header: TMUX_WEB_MCP_AUTH=off
         header = request.headers.get("authorization", "").split(None, 1)
+        if len(header) == 2 and header[0].lower() == "bearer" and header[1].startswith("twbot_"):
+            return dict(external_routes.authenticate(header[1]), kind="external_bot")
         if len(header) == 2 and header[0].lower() == "bearer" and header[1].startswith("twrelay_"):
             grant = fed_nodes.verify_relay(header[1])
             if not grant or request.method != "POST":
@@ -6658,6 +6667,7 @@ def create_app(
         """Streamable-HTTP MCP endpoint: agents point a URL here instead of spawning python3."""
         grant = require_mcp_auth(request)
         child_relay = grant is not None and grant.get("kind") == "host_relay"
+        external = grant is not None and grant.get("kind") == "external_bot"
         try:
             if grant is None:
                 payload = await request.json()
@@ -6707,6 +6717,8 @@ def create_app(
         if method == "ping":
             return reply({})
         if method == "tools/list":
+            if external:
+                return reply({"tools": bot_relay.schemas()})
             if child_relay:
                 return reply({"tools": host_relay.schemas(f"{grant['target_prefix']}#{grant['target_number']}")})
             if grant is not None:
@@ -6716,7 +6728,14 @@ def create_app(
         if method == "tools/call":
             params = payload.get("params") or {}
             try:
-                if child_relay:
+                if external:
+                    if not isinstance(params, dict):
+                        raise McpToolError("422: invalid bot tool request")
+                    try:
+                        result = await external_tool(grant, params.get("name"), params.get("arguments", {}))
+                    except HTTPException as exc:
+                        raise mcp_http_error(exc) from exc
+                elif child_relay:
                     result = await scoped_relay_tool(grant, params)
                 elif grant is not None:
                     if not isinstance(params, dict) or params.get("name") != "send_file":
@@ -9276,6 +9295,8 @@ def create_app(
         groups = defaultdict(list)
         for row in await asyncio.to_thread(receipts.due):
             groups[row["child"]].append(row)
+        for row in await asyncio.to_thread(external_routes.due):
+            groups[row["child"]].append(row)
         slots = asyncio.Semaphore(3)
         async def reconcile(child, rows):
             try:
@@ -9283,7 +9304,11 @@ def create_app(
                     pane = await asyncio.to_thread(pane_or_404, child)
                     data = await read_pane_transcript(child, pane, 300, False)
                 for row in rows:
-                    await asyncio.to_thread(receipts.observe, row, data)
+                    if "bot" in row:
+                        if await asyncio.to_thread(external_routes.observe, row, data):
+                            signal_mailbox(row["bot"])
+                    else:
+                        await asyncio.to_thread(receipts.observe, row, data)
             except (HTTPException, RuntimeError, OSError, ValueError, federation.FederationError):
                 LOGGER.debug("Async receipt target unavailable", exc_info=True)
         await asyncio.gather(*(reconcile(child, rows) for child, rows in groups.items()))
@@ -9294,6 +9319,7 @@ def create_app(
             try:
                 if time.monotonic() >= cleanup:
                     await asyncio.to_thread(receipts.purge)
+                    await asyncio.to_thread(external_routes.purge)
                     cleanup = time.monotonic() + 600
                 await check_scoped_receipts()
             except Exception:
@@ -11901,7 +11927,7 @@ def create_app(
                                                             needs_reply=needs_reply))
         if waiter is not None:
             mailbox_waiters[ident] = waiter
-        mailbox_news.setdefault(name, asyncio.Event()).set()
+        signal_mailbox(name)
         bot = await asyncio.to_thread(mailbox.get, name)
         if bot and bot["notify_email"]:
             # The notice was stored with the request; sending it is not this caller's wait.
@@ -12017,8 +12043,8 @@ def create_app(
 
     def bot_caller(request, name):
         header = request.headers.get("authorization", "").split(None, 1)
-        bot = mailbox.verify(name, header[1]) if len(header) == 2 and header[0].lower() == "bearer" else None
-        if bot is None:
+        bot = external_routes.authenticate(header[1]) if len(header) == 2 and header[0].lower() == "bearer" else None
+        if not bot or bot["name"] != name:
             raise HTTPException(401, "机器人凭证无效")
         return bot
 
@@ -12102,7 +12128,10 @@ def create_app(
         """Hand a claimed, unanswered request back to pending (a claimant that died)."""
         require_auth(request)
         try:
-            return {"released": await asyncio.to_thread(mailbox.release, name, ident)}
+            released = await asyncio.to_thread(mailbox.release, name, ident)
+            if released:
+                signal_mailbox(name)
+            return {"released": released}
         except KeyError as exc:
             raise HTTPException(404, "没有这条请求") from exc
 
@@ -12140,6 +12169,7 @@ def create_app(
         require_auth(request)
         if not await asyncio.to_thread(mailbox.remove, name):
             raise HTTPException(404, "没有这个外部机器人")
+        signal_mailbox(name)
         for ident in [key for key, waiter in mailbox_waiters.items() if waiter.done()]:
             mailbox_waiters.pop(ident, None)
         return {"removed": True}
@@ -12151,7 +12181,6 @@ def create_app(
         deadline = time.monotonic() + max(0, min(wait, 50))
         while True:
             news = mailbox_news.setdefault(name, asyncio.Event())
-            news.clear()
             items = await asyncio.to_thread(mailbox.take, name)
             left = deadline - time.monotonic()
             if items or left <= 0:
@@ -12160,10 +12189,20 @@ def create_app(
                 await asyncio.wait_for(news.wait(), left)
             bot_caller(request, name)
 
+    external_tool = bot_relay.install(
+        app, store=external_routes, mailbox=mailbox, news=mailbox_news, require_auth=require_auth,
+        caller=bot_caller, reply=mailbox_reply, resolve=resolve_pane_ref, federated=fed_node, identify=pane_provider,
+        capture=capture_prompt, transcript=read_pane_transcript, locks=relay_locks, local=tmux,
+        limit=min(upload_limit, int(os.environ.get("TMUXWEB_SEND_FILE_MAX") or 64 * 1024 * 1024)), log=relay_log)
+
     @app.get("/bot/{name}/api/requests")
-    async def external_bot_pending(request: Request, name: str, after: str = "0", limit: int = 20):
+    async def external_bot_pending(request: Request, name: str, after: str = "0", limit: int = 20, wait: int = 0):
         """Requests nobody has claimed yet. Reading changes nothing; `next` continues the list."""
-        bot_caller(request, name)
+        row = bot_caller(request, name)
+        if wait:
+            result = await external_tool(row, "receive",
+                                         dict(after=after, limit=limit, wait=wait))
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
         if not after.isdigit() or len(after) > 18:
             raise HTTPException(422, "after 须是上一页返回的 next")
         items, following = await asyncio.to_thread(mailbox.pending, name, int(after), limit)
@@ -12227,7 +12266,7 @@ def create_app(
             return {"description": description, "content": {"application/json": {"schema": schema}}}
         return JSONResponse({
             "openapi": "3.1.0",
-            "info": {"title": "TmuxWeb bot mailbox", "version": "2", "x-tmuxweb-release": RELEASE_VERSION,
+            "info": {"title": "TmuxWeb bot relay", "version": "3", "x-tmuxweb-release": RELEASE_VERSION,
                      "description": "Requests that agents in TmuxWeb sent to this bot. Send the bot token as a Bearer "
                                     "token and a User-Agent of your own. A request is pending, then claimed, then replied. "
                                     "A notice mail carries only a request id: read the task here."},
@@ -12235,10 +12274,12 @@ def create_app(
             "components": {"securitySchemes": {"botToken": {"type": "http", "scheme": "bearer"}}},
             "security": [{"botToken": []}],
             "paths": {
+                **bot_relay.paths(),
                 "/requests": {"get": {
                     "operationId": "listRequests",
                     "summary": "List pending requests, oldest first. Reading changes nothing.",
                     "parameters": [
+                        {"name": "wait", "in": "query", "schema": {"type": "integer", "minimum": 0, "maximum": 50}},
                         {"name": "after", "in": "query", "required": False, "schema": {"type": "string", "default": "0"},
                          "description": "The `next` value of the previous page."},
                         {"name": "limit", "in": "query", "required": False,

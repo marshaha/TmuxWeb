@@ -66,6 +66,13 @@ def main():
                 if url.path.endswith("/restart-resume"):
                     writes.append(url.path)
                     return req.fulfill(json={"session_id":"original-session"})
+                if url.path == "/api/ext-bots/dot/relay":
+                    if req.request.method=="PUT":
+                        data=req.request.post_data_json
+                        assert data["target"]=="#618" and data["tools"] in (["send_agent","send_file"],[])
+                        if data["tools"]:
+                            return req.fulfill(json={"agents":[dict(data,provider="hermes")]})
+                    return req.fulfill(json={"agents":[]})
                 if url.path.startswith("/api/ext-bots"):
                     response = client.request(req.request.method, url.path, content=req.request.post_data_buffer,
                                               headers={"Content-Type":"application/json"})
@@ -233,6 +240,20 @@ def main():
             row=page.locator('#ts-bots [data-bot="dot"]')
             expect(row).to_contain_text("信箱是空的")
             assert row.evaluate("e=>e.getBoundingClientRect().right<=innerWidth") and access.evaluate("e=>e.getBoundingClientRect().right<=innerWidth")
+            row.get_by_text("Relay 权限",exact=True).click()
+            expect(row).to_contain_text("尚未授权任何会话")
+            row.get_by_label("目标 Agent 编号").fill("618")
+            row.get_by_label("发送与委派").focus()
+            page.keyboard.press("Space")
+            row.get_by_text("上传文件",exact=True).click()
+            page.once("dialog",lambda dialog:dialog.accept())
+            row.get_by_role("button",name="授权此会话").click()
+            expect(row).to_contain_text("#618 · hermes · 发送与委派、上传文件")
+            assert row.evaluate("""r=>[r,...r.querySelectorAll('button,label,fieldset,summary,.ts-route')].every(el=>
+                el.scrollWidth<=el.clientWidth+1 && el.getBoundingClientRect().right<=innerWidth+1)""")
+            page.once("dialog",lambda dialog:dialog.accept())
+            row.get_by_role("button",name="撤销").click()
+            expect(row).to_contain_text("已撤销")
             # A bot that is not always running is woken by mail: the sending account, then the bot's address.
             expect(row).to_contain_text("未设邮件通知")
             page.locator("#ts-mail-host").fill("smtp.163.com")

@@ -8,6 +8,39 @@ MAX_PENDING = 16
 MAX_REPLY = 20000
 
 
+def match_reply(row, transcript):
+    session = transcript.get("session_id")
+    if not session:
+        return
+    result = ""
+    if session != row["target_session"]:
+        state = "target_changed"
+    else:
+        prefix = "TMUXWEB_REPLY_" + row["marker"] + ":"
+        for msg in transcript.get("messages") or []:
+            body = msg.get("text")
+            if msg.get("role") != "assistant" or not isinstance(body, str) or not body.strip().startswith(prefix):
+                continue
+            raw = body.strip()[len(prefix):].strip()
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(parsed, (str, dict, list)):
+                continue
+            result = parsed.strip() if isinstance(parsed, str) else raw
+            if not result:
+                continue
+            if len(result) > MAX_REPLY or any(ord(c)<32 and c not in "\n\t" or ord(c)==127 for c in result):
+                state, result = "invalid_reply", ""
+            else:
+                state = "ready"
+            break
+        else:
+            return
+    return state, result
+
+
 class RelayReceipts:
     def __init__(self, nodes):
         self.nodes = nodes
@@ -83,35 +116,10 @@ class RelayReceipts:
                 (SELECT 1 FROM host_relay_grants g WHERE g.id=grant_id AND g.expires_at>?)""", (time.time(),))
 
     def observe(self, row, transcript):
-        session = transcript.get("session_id")
-        if not session:
+        match = match_reply(row, transcript)
+        if not match:
             return
-        result = ""
-        if session != row["target_session"]:
-            state = "target_changed"
-        else:
-            prefix = "TMUXWEB_REPLY_" + row["marker"] + ":"
-            for msg in transcript.get("messages") or []:
-                body = msg.get("text")
-                if msg.get("role") != "assistant" or not isinstance(body, str) or not body.strip().startswith(prefix):
-                    continue
-                raw = body.strip()[len(prefix):].strip()
-                try:
-                    parsed = json.loads(raw)
-                except (ValueError, RecursionError):
-                    continue
-                if not isinstance(parsed, (str, dict, list)):
-                    continue
-                result = parsed.strip() if isinstance(parsed, str) else raw
-                if not result:
-                    continue
-                if len(result) > MAX_REPLY or any(ord(c)<32 and c not in "\n\t" or ord(c)==127 for c in result):
-                    state, result = "invalid_reply", ""
-                else:
-                    state = "ready"
-                break
-            else:
-                return
+        state, result = match
         with self.lock, self.db:
             self.db.execute("""UPDATE host_receipts SET state=?,result=? WHERE call=? AND
                 state IN ('dispatching','waiting','uncertain')""", (state, result, row["call"]))

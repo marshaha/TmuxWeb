@@ -54,7 +54,9 @@ class BotMailboxTests(unittest.TestCase):
         # The description needs no token and holds none.
         spec = self.bot.get("/bot/dot/api/openapi.json").json()
         self.assertEqual({op["operationId"] for path in spec["paths"].values() for op in path.values()},
-                         {"listRequests", "readRequest", "claimRequest", "replyToRequest", "readInbox"})
+                         {"listRequests", "readRequest", "claimRequest", "replyToRequest", "readInbox",
+                          "list_agents", "send_agent", "ask_agent", "receive", "claim_request", "reply",
+                          "task_status", "send_file"})
         self.assertEqual(self.owner.delete("/api/ext-bots/dot").json(), {"removed": True})
         self.assertEqual(self.bot.get("/bot/dot/api/inbox", headers={"Authorization": "Bearer " + made["token"]}).status_code, 401)
 

@@ -108,6 +108,16 @@
   .ts-plugin[data-bot] .ts-plugin-main{flex:1 1 100%}
   .ts-bot-mail{flex:1 1 170px;min-width:0;height:30px;padding:0 10px;border:1px solid var(--line,#dddcd5);border-radius:9px;
     background:var(--card);color:var(--ink);font:inherit;font-size:12.5px;outline:none}
+  .ts-relay{flex:1 1 100%;min-width:0;font-size:12px;border-top:1px solid var(--line);padding-top:8px;overflow-wrap:anywhere}
+  .ts-relay summary{cursor:pointer;font-weight:600;padding:5px 0}
+  .ts-relay fieldset{border:0;min-inline-size:0;padding:6px 0;margin:0}
+  .ts-relay legend{padding:0;font-weight:600}
+  .ts-relay .ts-choice{display:inline-flex;align-items:center;gap:5px;min-height:36px;margin-right:10px}
+  .ts-relay .ts-choice input{width:16px;height:16px;margin:0;accent-color:var(--accent)}
+  .ts-relay .ts-field{margin-top:8px}
+  .ts-relay .ts-route{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-block:6px}
+  .ts-route span{flex:1 1 120px;min-width:0}
+  .ts-plugin[data-bot] .ts-btn{flex:none;white-space:nowrap;max-width:100%}
   .ts-bot-mail:focus{border-color:var(--accent,#c96442)}
   .ts-bot-mail.bad{border-color:var(--bad,#b3261e)}
   .ts-plugin-name{font-weight:650;font-size:13px}
@@ -304,7 +314,7 @@
         <span class="ts-tail"><span class="ts-hint" id="ts-bots-count"></span><span class="ts-caret" aria-hidden="true"></span></span>
       </button>
       <div class="ts-panel" id="ts-bots-panel" hidden>
-        <p class="ts-hint">登记一个 TmuxWeb 之外的机器人（如云端助手）。这里的 agent 可以用它的编号向它提问；机器人通过 HTTP 取走请求并答复。</p>
+        <p class="ts-hint">机器人可通过 MCP 或 HTTP 收件和答复。邮件和 Webhook 可选。主动联系 Agent 需单独授权。</p>
         <div class="ts-plugins" id="ts-bots"></div>
         <label class="ts-field">名字（小写字母、数字、连字符）
           <input id="ts-bot-name" type="text" maxlength="24" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="dot">
@@ -902,6 +912,44 @@
   }
 
   // ---------------------------------------------------------------- external bots
+  const relayLabels = {send_agent:'发送与委派', ask_agent:'提问', send_file:'上传文件'};
+  async function botRoutes(panel, action, revoke) {
+    if (panel.dataset.busy) return;
+    const name = panel.closest('[data-bot]').dataset.bot;
+    const url = '/api/ext-bots/'+encodeURIComponent(name)+'/relay';
+    const state = panel.querySelector('[data-route-note]');
+    const input = panel.querySelector('[data-route-number]');
+    const checks = [...panel.querySelectorAll('input[type=checkbox]')];
+    let options;
+    if (action) {
+      const target = revoke || '#'+input.value.trim().replace(/^#/, '');
+      const tools = revoke ? [] : checks.filter(c=>c.checked).map(c=>c.value);
+      if (!/^#[1-9][0-9]{0,4}$/.test(target)) return note(state, '请输入有效的 Agent 编号', 'bad');
+      if (!revoke && !tools.length) return note(state, '请至少勾选一项权限', 'bad');
+      if (!confirm(revoke ? `撤销 ${name} 对 ${target} 的授权？` :
+          `允许 ${name} 对 ${target} 执行以下操作？\n${tools.map(k=>relayLabels[k]).join('、')}\n将替换此目标原有的权限。`)) return;
+      options={method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({target,tools})};
+    }
+    panel.dataset.busy='1';
+    panel.querySelector('fieldset').disabled=true;
+    panel.querySelectorAll('button').forEach(b=>b.disabled=true);
+    note(state, action?'正在核对授权…':'读取中…');
+    try {
+      const result=await api(url,options);
+      panel.querySelector('[data-routes]').innerHTML=result.agents.length ? result.agents.map(row=>
+        `<div class="ts-route"><span>${esc(row.target)} · ${esc(row.provider)} · ${esc(row.tools.map(k=>relayLabels[k]).join('、'))}</span>
+        <button type="button" class="ts-btn danger" data-revoke="${esc(row.target)}">撤销</button></div>`).join('') :
+        '<p class="ts-hint">尚未授权任何会话</p>';
+      if(action) {input.value=''; checks.forEach(c=>c.checked=false);}
+      note(state, action?(revoke?'已撤销':'已授权'):'', 'good');
+    } catch (e) {note(state,e.message,'bad');}
+    finally {
+      delete panel.dataset.busy;
+      panel.querySelector('fieldset').disabled=false;
+      panel.querySelectorAll('button').forEach(b=>b.disabled=false);
+    }
+  }
+
   function renderBots(list) {
     const count = $('ts-bots-count');
     if (count) count.textContent = list.length ? `${list.length} 个` : '';
@@ -919,6 +967,19 @@
         ${bot.notify_email ? `<button class="ts-btn" type="button" data-bot-test="${esc(bot.name)}">测试通知</button>` : ''}
         ${bot.notify_email && bot.notified ? `<button class="ts-btn" type="button" data-bot-again="${esc(bot.name)}" title="把最近一条请求的通知邮件原样再发一次，用来检查机器人不会重复处理">重发上次通知</button>` : ''}
         <button class="ts-btn danger" type="button" data-bot-remove="${esc(bot.name)}">移除</button>
+        <details class="ts-relay">
+          <summary>Relay 权限</summary>
+          <p class="ts-hint">MCP 地址 <code>${esc(location.origin)}/mcp</code>，使用此机器人的凭证。</p>
+          <div data-routes></div>
+          <label class="ts-field">目标 Agent 编号<input type="text" inputmode="numeric" autocomplete="off"
+            maxlength="6" placeholder="#618" data-route-number></label>
+          <fieldset><legend>允许的操作</legend>
+            ${Object.entries(relayLabels).map(([key,text])=>`<label class="ts-choice"><input type="checkbox" value="${key}">${text}</label>`).join('')}
+          </fieldset>
+          <p class="ts-hint">仅授权可信机器人。目标 Agent 可能执行命令。重新授权或撤销后，原任务结果将不可查询。</p>
+          <div class="ts-btns"><button type="button" class="ts-btn primary" data-route-add>授权此会话</button></div>
+          <p role="status" class="ts-state" data-route-note></p>
+        </details>
       </div>`).join('') : '<p class="ts-hint">还没有登记外部机器人。</p>';
   }
 
@@ -1022,6 +1083,9 @@
         body: JSON.stringify({name, webhook_url: $('ts-bot-webhook').value.trim(),
           notify_email: $('ts-bot-email').value.trim()})});
       const lines = [`TmuxWeb 信箱（外部机器人 ${made.name}，编号 #${made.number}）`,
+        'MCP: ' + location.origin + '/mcp （使用下方 Bearer，仅可访问授权目标）',
+        '长轮询: GET ' + made.base + '/requests?wait=45 （收到后再领取）',
+        'WebSocket: ' + made.base.replace(/^http/, 'ws') + '/ws （在请求头带凭证）',
         '接口说明 (OpenAPI): ' + made.base + '/openapi.json',
         '认证: Authorization: Bearer ' + made.token,
         '每个请求请带自定义 User-Agent（例如 ' + made.name + '-bot/1.0）。',
@@ -1495,10 +1559,16 @@
     $('ts-bots').addEventListener('input', event => {
       if (event.target.matches('[data-bot-email]')) checkBotEmail(event.target);
     });
+    $('ts-bots').addEventListener('toggle', event => {
+      if(event.target.matches('.ts-relay') && event.target.open) botRoutes(event.target,false);
+    },true);
     $('ts-bots').addEventListener('keydown', event => {
+      if(event.key==='Enter' && event.target.matches('[data-route-number]')) event.preventDefault();
       if (event.key === 'Enter' && event.target.matches('[data-bot-email]')) { event.preventDefault(); setBotEmail(event.target); }
     });
     $('ts-bots').addEventListener('click', event => {
+      const access = event.target.closest('[data-route-add],[data-revoke]');
+      if(access) return botRoutes(access.closest('.ts-relay'), true, access.dataset.revoke);
       const button = event.target.closest('[data-bot-remove]');
       if (button) removeBot(button.dataset.botRemove);
       const save = event.target.closest('[data-bot-email-save]');

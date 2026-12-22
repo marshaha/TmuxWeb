@@ -1,0 +1,476 @@
+"""Restricted external relay. Bot tokens never acquire a general MCP caller identity."""
+import asyncio
+import hashlib
+import json
+import os
+import re
+import secrets
+import time
+from typing import Literal
+
+from fastapi import HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, ValidationError
+
+import relay
+from tmuxweb import bot_mailbox, mcp_file_grants, relay_receipts, hibernation
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS ext_routes(
+ bot TEXT NOT NULL, handle TEXT NOT NULL, grant_id TEXT UNIQUE NOT NULL,
+ target TEXT NOT NULL, pid TEXT NOT NULL, cwd TEXT NOT NULL,
+ provider TEXT NOT NULL, session TEXT NOT NULL, tools TEXT NOT NULL,
+ PRIMARY KEY(bot, handle));
+CREATE TABLE IF NOT EXISTS ext_tasks(
+ bot TEXT NOT NULL, request_id TEXT NOT NULL, grant_id TEXT NOT NULL, digest TEXT NOT NULL,
+ child TEXT NOT NULL, target_session TEXT NOT NULL, marker TEXT UNIQUE NOT NULL,
+ state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', created REAL NOT NULL, due REAL NOT NULL,
+ PRIMARY KEY(bot,request_id));
+CREATE INDEX IF NOT EXISTS ext_task_due ON ext_tasks(due)
+ WHERE state IN ('waiting','uncertain','dispatching');
+CREATE TRIGGER IF NOT EXISTS ext_bot_cleanup AFTER DELETE ON ext_bots BEGIN
+ DELETE FROM ext_routes WHERE bot=OLD.name;
+ DELETE FROM ext_tasks WHERE bot=OLD.name;
+END;
+CREATE TRIGGER IF NOT EXISTS ext_route_cleanup AFTER DELETE ON ext_routes BEGIN
+ UPDATE ext_tasks SET state='revoked',result='' WHERE grant_id=OLD.grant_id;
+END;
+CREATE UNIQUE INDEX IF NOT EXISTS ext_token_index ON ext_bots(token_hash);
+"""
+
+
+class Params(BaseModel, extra="forbid", strict=True):
+    pass
+
+
+class Target(Params):
+    target: str = Field(pattern=r"^#[1-9][0-9]{0,4}$")
+
+
+class Access(Target):
+    tools: list[Literal["send_agent", "ask_agent", "send_file"]] = Field(max_length=3)
+
+
+class Status(Params):
+    request_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{8,80}$")
+
+
+class Send(Status, Target):
+    text: str = Field(min_length=1, max_length=20000)
+    return_result: bool = False
+
+
+class Ask(Status, Target):
+    question: str = Field(min_length=1, max_length=20000)
+    timeout: int = Field(default=45, ge=1, le=240)
+
+
+class Receive(Params):
+    wait: int = Field(default=0, ge=0, le=50)
+    limit: int = Field(default=20, ge=1, le=50)
+    after: str = Field(default="0", pattern=r"^[0-9]{1,18}$")
+
+
+class Claim(Params):
+    id: str = Field(pattern=r"^[0-9a-f]{16}$")
+    lease: int = Field(default=1800, ge=60, le=86400)
+
+
+class Reply(Params):
+    id: str = Field(pattern=r"^[0-9a-f]{16}$")
+    claim_token: str = Field(pattern=r"^[0-9a-f]{32}$")
+    text: str = Field(min_length=1, max_length=100000)
+
+
+class File(Target):
+    name: str = Field(min_length=1, max_length=255)
+    content: str
+
+
+TOOLS = {
+    "list_agents": (Params, "List only the agent handles and tools authorized for this bot."),
+    "receive": (Receive, "Long poll pending requests without consuming them. Claim by id before processing."),
+    "claim_request": (Claim, "Lease a request. Skip it on conflict. Keep claim_token for reply."),
+    "reply": (Reply, "Reply to a claimed request. Reuse the same text for retries."),
+    "send_agent": (Send, "Send once. Use a unique request_id, reuse it on retry. Set return_result for an async result."),
+    "ask_agent": (Ask, "Ask and wait. On timeout use task_status with the same request_id, do not resubmit."),
+    "task_status": (Status, "Get your request's status and its verified answer, never a terminal preview."),
+    "send_file": (File, "Deliver base64 bytes under upload_files without overwriting files or sending keys."),
+}
+
+
+def schemas():
+    return [dict(name=name, description=detail, inputSchema=model.model_json_schema())
+            for name, (model, detail) in TOOLS.items()]
+
+
+def paths():
+    return {"/relay/" + tool["name"]: {"post": {
+        "operationId": tool["name"], "summary": tool["description"],
+        "requestBody": {"required": True, "content": {"application/json": {"schema": tool["inputSchema"]}}},
+        "responses": {"200": {"description": "Relay result", "content": {"application/json": {
+            "schema": {"type": "object", "additionalProperties": True}}}},
+            "403": {"description": "Not granted"}, "409": {"description": "Busy, stale or conflicting request"}}}}
+        for tool in schemas()}
+
+
+class Store:
+    def __init__(self, mailbox):
+        self.db, self.lock = mailbox.db, mailbox.lock
+        with self.lock:
+            self.db.executescript(SCHEMA)
+
+    def authenticate(self, token):
+        if not bot_mailbox.TOKEN.fullmatch(token):
+            raise HTTPException(401, "Invalid bot credential")
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        with self.lock, self.db:
+            row = self.db.execute("SELECT name,seen FROM ext_bots WHERE token_hash=?", (digest,)).fetchone()
+            if not row:
+                raise HTTPException(401, "Invalid bot credential")
+            if time.time() - row["seen"] > 30:
+                self.db.execute("UPDATE ext_bots SET seen=? WHERE token_hash=?", (time.time(), digest))
+        return dict(name=row["name"], digest=digest)
+
+    def check(self, bot):
+        # Caller holds the shared SQLite lock.
+        if not self.db.execute("SELECT 1 FROM ext_bots WHERE name=? AND token_hash=?",
+                               (bot["name"], bot["digest"])).fetchone():
+            raise HTTPException(401, "Bot credential revoked")
+
+    def validate(self, bot):
+        with self.lock:
+            self.check(bot)
+
+    def routes(self, bot):
+        with self.lock:
+            self.check(bot)
+            return [dict(target=r["handle"], handle=r["handle"], provider=r["provider"], tools=json.loads(r["tools"]))
+                    for r in self.db.execute("SELECT handle,provider,tools FROM ext_routes WHERE bot=? ORDER BY handle",
+                                             (bot["name"],))]
+
+    def update(self, bot, access, binding):
+        with self.lock, self.db:
+            self.check(bot)
+            previous = self.db.execute("SELECT target,pid,cwd,provider,session,tools FROM ext_routes WHERE bot=? AND handle=?",
+                                       (bot["name"], access.target)).fetchone()
+            tools = json.dumps(sorted(set(access.tools)))
+            if binding and previous and tuple(previous) == (*binding, tools):
+                return
+            self.db.execute("DELETE FROM ext_routes WHERE bot=? AND handle=?", (bot["name"], access.target))
+            if binding:
+                self.db.execute("""INSERT INTO ext_routes(bot,handle,grant_id,target,pid,cwd,provider,session,tools)
+                    VALUES(?,?,?,?,?,?,?,?,?)""", (bot["name"], access.target, secrets.token_hex(16),
+                    *binding, tools))
+
+    def route(self, bot, handle, tool):
+        with self.lock:
+            self.check(bot)
+            row = self.db.execute("SELECT * FROM ext_routes WHERE bot=? AND handle=?",
+                                  (bot["name"], handle)).fetchone()
+            if not row or tool not in json.loads(row["tools"]):
+                raise HTTPException(403, "Target or tool not granted")
+            return dict(row)
+
+    def task(self, bot, rid, digest=None):
+        with self.lock:
+            self.check(bot)
+            row = self.db.execute("""SELECT t.*,r.handle FROM ext_tasks t LEFT JOIN ext_routes r
+                ON t.grant_id=r.grant_id WHERE t.bot=? AND t.request_id=? AND t.created>=?""",
+                (bot["name"], rid, time.time()-bot_mailbox.KEEP)).fetchone()
+        if not row:
+            return None
+        if not row["handle"] or (digest and row["digest"] != digest):
+            raise HTTPException(409, "Request ID belongs to a different or revoked request")
+        return dict(request_id=rid, target=row["handle"], status=row["state"],
+                    **({"reply":row["result"]} if row["state"] == "ready" else {}))
+
+    def reserve(self, bot, route, rid, digest, wants_reply):
+        now = time.time()
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.check(bot)
+            if not self.db.execute("SELECT 1 FROM ext_routes WHERE grant_id=?", (route["grant_id"],)).fetchone():
+                raise HTTPException(403, "Route revoked")
+            self.db.execute("DELETE FROM ext_tasks WHERE created<?", (now-bot_mailbox.KEEP,))
+            if self.db.execute("SELECT 1 FROM ext_tasks WHERE bot=? AND request_id=?",
+                               (bot["name"], rid)).fetchone():
+                raise HTTPException(409, "Already reserved, check task_status")
+            count, pending = self.db.execute("""SELECT COUNT(*), COUNT(CASE WHEN state IN
+                ('dispatching','waiting','uncertain') THEN 1 END) FROM ext_tasks WHERE bot=?""",
+                (bot["name"],)).fetchone()
+            if count >= 4096 or pending >= relay_receipts.MAX_PENDING:
+                raise HTTPException(429, "Too many bot tasks")
+            marker = secrets.token_hex(12)
+            self.db.execute("""INSERT INTO ext_tasks(bot,request_id,grant_id,digest,child,target_session,
+                marker,state,created,due) VALUES(?,?,?,?,?,?,?,'dispatching',?,?)""",
+                (bot["name"], rid, route["grant_id"], digest, route["target"], route["session"], marker, now, now+(3 if wants_reply else bot_mailbox.KEEP)))
+            return marker
+
+    def dispatched(self, marker, state):
+        with self.lock, self.db:
+            self.db.execute("UPDATE ext_tasks SET state=? WHERE marker=? AND state='dispatching'", (state, marker))
+
+    def purge(self):
+        with self.lock, self.db:
+            cutoff = time.time()-bot_mailbox.KEEP
+            self.db.execute("DELETE FROM ext_tasks WHERE created<?", (cutoff,))
+            self.db.execute("DELETE FROM ext_requests WHERE created<?", (cutoff,))
+
+    def due(self):
+        now = time.time()
+        with self.lock, self.db:
+            rows = self.db.execute("""SELECT * FROM ext_tasks WHERE due<=?
+                AND state IN ('dispatching','waiting','uncertain') ORDER BY due LIMIT 16""", (now,)).fetchall()
+            for r in rows:
+                if now-r["created"] >= bot_mailbox.KEEP:
+                    self.db.execute("DELETE FROM ext_tasks WHERE marker=?", (r["marker"],))
+                else:
+                    self.db.execute("UPDATE ext_tasks SET due=? WHERE marker=?",
+                                    (now+min(90, 5+(now-r["created"])/10), r["marker"]))
+            return [dict(r) for r in rows if now-r["created"] < bot_mailbox.KEEP]
+
+    def observe(self, row, transcript):
+        match = relay_receipts.match_reply(row, transcript)
+        if not match:
+            return False
+        state, result = match
+        with self.lock, self.db:
+            if not self.db.execute("""UPDATE ext_tasks SET state=?,result=? WHERE marker=?
+                    AND state IN ('dispatching','waiting','uncertain')""", (state,result,row["marker"])).rowcount:
+                return False
+            # A completion notice contains no answer. Revocation also revokes access to a ready answer.
+            self.db.execute("""INSERT INTO ext_requests(id,bot,text,needs_reply,created)
+                VALUES(?,?,?,0,?)""", (secrets.token_hex(8), row["bot"], json.dumps(
+                    dict(event="task_status", request_id=row["request_id"], status=state)), time.time()))
+        return True
+
+
+def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, federated, identify, capture,
+            transcript, locks, local, limit, log):
+    """Install the bot-only HTTP surface and return the same dispatcher for MCP."""
+    def owner(request, name):
+        require_auth(request)
+        if request.scope.get("tmuxweb.share") or request.headers.get("sec-fetch-site") == "cross-site":
+            raise HTTPException(403, "仅管理员可以管理外部机器人")
+        row = mailbox.get(name)
+        if not row:
+            raise HTTPException(404, "没有这个外部机器人")
+        return dict(name=name, digest=row["token_hash"])
+
+    def identity(handle, pane, session):
+        ref = resolve(handle)
+        pid = str(pane.get("pane_pid") or "")
+        cwd = pane.get("path") or ""
+        provider = identify(pane)
+        if (pane.get("id") != ref or not re.fullmatch(r"(?:[a-f0-9]+~)?%[0-9]+", ref)
+                or not pid.isdigit() or not os.path.isabs(cwd) or not session
+                or provider not in ("codex", "claude", "kimi", "hermes")
+                or pane.get("command") in ("sudo", "docker", "podman", "bash", "sh", "zsh", "fish")):
+            raise HTTPException(409, "需要正在运行、已建立对话的直属 Agent 窗格")
+        return ref, pid, cwd, provider, session
+
+    async def inspect(handle, *, sending):
+        try:
+            ref = resolve(handle)
+            if (not re.fullmatch(r"(?:[a-f0-9]+~)?%[0-9]+", ref)
+                    or ("~" in ref and federated(ref.split("~", 1)[0]) is not None)):
+                raise HTTPException(409, "目标必须是直属主机上的 Agent")
+            prompt, screen, pane, transport, actual = await capture(ref)
+            data = await transcript(ref, pane, 1, True, target=(transport, actual))
+            binding = identity(handle, pane, data.get("session_id"))
+            if sending and (data.get("waiting") or prompt or not screen.strip()
+                            or relay.classify(screen) == "busy"
+                            or hibernation.visible_draft(binding[3], screen) is True
+                            or relay.at_shell_prompt(pane.get("command"), screen)):
+                raise HTTPException(409, "目标忙碌、等待输入或状态不明")
+            return binding, pane, transport, actual
+        except (OSError, RuntimeError, ValueError, KeyError):
+            raise HTTPException(409, "无法验证目标 Agent 身份") from None
+
+    @app.get("/api/ext-bots/{name}/relay")
+    async def grants(request: Request, name: str):
+        return {"agents": store.routes(owner(request, name))}
+
+    @app.put("/api/ext-bots/{name}/relay")
+    async def grant(request: Request, name: str, access: Access):
+        bot = owner(request, name)
+        binding = (await inspect(access.target, sending=False))[0] if access.tools else None
+        store.update(bot, access, binding)
+        log.appendleft(dict(at=time.time(), source="bot-access", target=access.target,
+                            status="granted" if binding else "revoked", question=name, elapsed=0))
+        return {"agents": store.routes(bot)}
+
+    def credential(request, name):
+        return caller(request, name)
+
+    async def receive(bot, args):
+        deadline = time.monotonic() + args.wait
+        while True:
+            event = news.setdefault(bot["name"], asyncio.Event())
+            items, following = await asyncio.to_thread(mailbox.pending, bot["name"], int(args.after), args.limit)
+            store.validate(bot)  # Revalidate after a long wait, including deletion and re-registration.
+            left = deadline-time.monotonic()
+            if items or left <= 0:
+                return {"requests": items, "next": following}
+            try:
+                await asyncio.wait_for(event.wait(), left)
+            except asyncio.TimeoutError:
+                pass
+
+    def task(bot, rid):
+        result = store.task(bot, rid)
+        if not result:
+            raise HTTPException(404, "Unknown request")
+        return result
+
+    async def submit(bot, tool, args):
+        grant = store.route(bot, args.target, tool)
+        asking = tool == "ask_agent"
+        text = (args.question if asking else args.text).strip()
+        wants = asking or args.return_result
+        if not text or any(ord(c) < 32 and c not in "\n\t" or ord(c)==127 for c in text):
+            raise HTTPException(422, "Invalid message")
+        digest = hashlib.sha256(json.dumps([tool, args.target, text, wants]).encode()).hexdigest()
+        rid = args.request_id
+        result = store.task(bot, rid, digest)
+        if not result:
+            lock = locks.setdefault(grant["target"], asyncio.Lock())
+            if lock.locked():
+                raise HTTPException(409, "Target in use, retry with the same request_id")
+            async with lock:
+                binding, pane, transport, actual = await inspect(args.target, sending=True)
+                if binding != tuple(grant[k] for k in ("target","pid","cwd","provider","session")):
+                    raise HTTPException(409, "Target changed, renew permission")
+                marker = store.reserve(bot, grant, rid, digest, wants)
+                source = "external " + bot["name"]
+                message = (relay.build_prompt(text, marker, source) if wants
+                           else f"[TMUXWEB_RELAY · {source}]\n{text}")
+                state = "uncertain"
+                try:
+                    sent = await asyncio.to_thread(transport.send, actual, message, True, pane=pane)
+                    if sent is not False:
+                        state = "waiting" if wants else "submitted"
+                except (RuntimeError, ValueError, OSError):
+                    pass  # The transport may already have pasted this request.
+                finally:
+                    store.dispatched(marker, state)
+                    log.appendleft(dict(at=time.time(), target=grant["target"], source=source, status=state,
+                                        question=rid, elapsed=0))
+                result = task(bot, rid)
+        if asking:
+            deadline = time.monotonic()+args.timeout
+            while result["status"] in ("dispatching","waiting","uncertain"):
+                event = news.setdefault(bot["name"], asyncio.Event())
+                result = task(bot, rid)
+                left = deadline-time.monotonic()
+                if left <= 0 or result["status"] not in ("dispatching","waiting","uncertain"):
+                    break
+                try:
+                    await asyncio.wait_for(event.wait(), left)
+                except asyncio.TimeoutError:
+                    result = task(bot, rid)
+                    break
+        return result
+
+    async def upload(bot, args):
+        grant = store.route(bot, args.target, "send_file")
+        try:
+            name, data = await asyncio.to_thread(mcp_file_grants.arguments, grant, args.model_dump(), limit)
+            binding, pane, transport, _ = await inspect(args.target, sending=False)
+            if (binding != tuple(grant[k] for k in ("target","pid","cwd","provider","session"))
+                    or store.route(bot, args.target, "send_file")["grant_id"] != grant["grant_id"]):
+                raise HTTPException(409, "Target changed, renew permission")
+            if transport is not local and not hasattr(transport, "run"):
+                raise HTTPException(403, "Unsupported receiver")
+            out = await asyncio.to_thread(mcp_file_grants.deliver, grant, pane,
+                                          None if transport is local else transport, name, data)
+            return dict(target=args.target, name=name, size=out["size"], sha256=out["sha256"])
+        except (OSError, ValueError, RuntimeError):
+            raise HTTPException(409, "Invalid file, unavailable receiver or duplicate name") from None
+
+    async def dispatch(bot, tool, values):
+        if not isinstance(tool, str) or tool not in TOOLS:
+            raise HTTPException(403, "Tool not available to external bots")
+        try:
+            args = TOOLS[tool][0].model_validate(values)
+        except ValidationError:
+            raise HTTPException(422, "Invalid tool arguments") from None
+        name = bot["name"]
+        store.validate(bot)
+        if tool == "list_agents":
+            return {"agents": store.routes(bot)}
+        if tool == "receive":
+            return await receive(bot, args)
+        if tool == "task_status":
+            return task(bot, args.request_id)
+        if tool == "send_file":
+            return await upload(bot, args)
+        if tool in ("send_agent", "ask_agent"):
+            try:
+                return await submit(bot, tool, args)
+            except HTTPException as exc:
+                if exc.status_code in (404,503):
+                    raise HTTPException(409, "Target unavailable") from None
+                raise
+        try:
+            if tool == "claim_request":
+                return mailbox.claim(name, args.id, args.lease)
+            if not args.text.strip():
+                raise HTTPException(422, "Empty reply")
+            duplicate, how = await reply(name, args.id, args.text.strip(), args.claim_token)
+            return dict(status="recorded", handoff=how, duplicate=duplicate)
+        except KeyError:
+            raise HTTPException(404, "Unknown request") from None
+        except (bot_mailbox.Taken, bot_mailbox.Stale, ValueError):
+            raise HTTPException(409, "Claim or reply conflict") from None
+
+    @app.post("/bot/{name}/api/relay/{tool}")
+    async def call(request: Request, name: str, tool: str):
+        bot = credential(request, name)
+        maximum = 4*((limit+2)//3)+16384 if tool=="send_file" else 512*1024
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body)+len(chunk)>maximum:
+                raise HTTPException(413, "Payload too large")
+            body.extend(chunk)
+        try:
+            values = json.loads(body)
+        except (ValueError, RecursionError):
+            raise HTTPException(422, "Invalid JSON") from None
+        result = await dispatch(bot, tool, values)
+        return JSONResponse(result, headers={"Cache-Control":"no-store"})
+
+    @app.websocket("/bot/{name}/api/ws")
+    async def stream(socket: WebSocket, name: str):
+        # No URL tokens, no terminal stream. One reader can never consume another's work.
+        try:
+            bot = credential(socket, name)
+        except HTTPException:
+            await socket.close(code=4401)
+            return
+        await socket.accept()
+        closed = asyncio.create_task(socket.receive())
+        try:
+            while True:
+                event = news.setdefault(name, asyncio.Event())
+                store.validate(bot)
+                items, _ = mailbox.pending(name, 0, 1)
+                await socket.send_json({"event":"mailbox", "pending":bool(items)})
+                tick = asyncio.create_task(event.wait())
+                try:
+                    await asyncio.wait((closed,tick),timeout=30,return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    tick.cancel()
+                if closed.done():
+                    if closed.result().get("type") != "websocket.disconnect":
+                        await socket.close(code=1008)
+                    return
+        except HTTPException:
+            await socket.close(code=4401)
+        except (WebSocketDisconnect, OSError):
+            pass
+        finally:
+            closed.cancel()
+
+    return dispatch
