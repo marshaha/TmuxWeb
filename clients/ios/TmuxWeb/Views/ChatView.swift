@@ -149,15 +149,12 @@ struct ChatView: View {
     /// rest on the bottom); nil while dematerialized.
     @State private var bottomDistance: CGFloat?
     @State private var repinGeneration = 0
-    /// System scroll position pinned to the bottom edge.
-    /// scrollTo("chat-bottom") on a LazyVStack whose bottom
-    /// sentinel was never materialized is a no-op (user log
-    /// 0.108.10: msgs=37 pinned=true, dist=nil through every
-    /// repin, blank chat). ScrollPosition(edge:) +
-    /// defaultScrollAnchor(.bottom) make the system
-    /// materialize the bottom first instead of estimating
-    /// its way there from the top.
-    @State private var scrollPosition = ScrollPosition(edge: .bottom)
+    // Bottom positioning: defaultScrollAnchor(.bottom)
+    // materializes the bottom first; scrollTo(sentinel)
+    // alone on an unmaterialized LazyVStack bottom is a
+    // no-op (user log 0.108.10 dist=nil through every
+    // repin). ScrollPosition(edge:) would be cleaner but
+    // is iOS 18+; deployment target is 17.
     /// Tracked from keyboard notifications so refocus can
     /// tell "focused and keyboard up" (no-op) from "focused
     /// but keyboard resigned" (needs the toggle).
@@ -247,11 +244,14 @@ struct ChatView: View {
         for delay in delays {
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + delay) {
-                // Edge, not the sentinel id: the sentinel may
-                // not be materialized, and scrollTo an
-                // unmaterialized LazyVStack id silently does
-                // nothing (dist stayed nil in the user log).
-                scrollPosition.scrollTo(edge: .bottom)
+                // Last message id, not only the sentinel:
+                // targeting a real row forces its
+                // materialization; the sentinel alone may
+                // never materialize (dist=nil in user log).
+                if let last = messages.last {
+                    proxy.scrollTo(last.id, anchor: .bottom)
+                }
+                proxy.scrollTo("chat-bottom", anchor: .bottom)
             }
         }
         verifyRepin(proxy: proxy, generation: generation,
@@ -282,11 +282,10 @@ struct ChatView: View {
                 pinnedToBottom = false
                 return
             }
-            if attempt == 0, let last = messages.last {
-                scrollPosition.scrollTo(id: last.id, anchor: .bottom)
-            } else {
-                scrollPosition.scrollTo(edge: .bottom)
+            if let last = messages.last {
+                proxy.scrollTo(last.id, anchor: .bottom)
             }
+            proxy.scrollTo("chat-bottom", anchor: .bottom)
             verifyRepin(proxy: proxy, generation: generation,
                         attempt: attempt + 1, after: 0.5)
         }
@@ -382,17 +381,15 @@ struct ChatView: View {
                     .padding(.bottom, 10)
                 }
                 .defaultScrollAnchor(.bottom)
-                .scrollPosition($scrollPosition)
                 // Entering any chat lands on the latest
-                // message: defaultScrollAnchor(.bottom) +
-                // ScrollPosition(edge: .bottom) materialize
-                // the bottom first. The previous no-anchor +
-                // scrollTo(sentinel) design left dist=nil
-                // forever when the sentinel never
+                // message: defaultScrollAnchor(.bottom)
+                // materializes the bottom first. The previous
+                // no-anchor + scrollTo(sentinel) design left
+                // dist=nil forever when the sentinel never
                 // materialized (blank chat, user log
-                // 0.108.10); repin now scrolls to the edge,
-                // and keyboard-inset flaps no longer toggle
-                // focus (see refocusComposer).
+                // 0.108.10); repin targets the last message
+                // id, and keyboard-inset flaps no longer
+                // toggle focus (see refocusComposer).
                 .onPreferenceChange(ChatBottomFrameKey.self) { maxY in
                     // Geometry, not sentinel appear/disappear:
                     // distance from sentinel to viewport
@@ -529,7 +526,7 @@ struct ChatView: View {
                         lastSeenCount = newCount
                     } else if atBottom || pinnedToBottom {
                         if !showSearch {
-                            withAnimation { scrollPosition.scrollTo(edge: .bottom) }
+                            withAnimation { proxy.scrollTo("chat-bottom", anchor: .bottom) }
                         }
                     } else if newCount > lastSeenCount {
                         unseenCount += newCount - lastSeenCount
@@ -540,14 +537,14 @@ struct ChatView: View {
                     // Streaming growth of the last message.
                     if (atBottom || pinnedToBottom) && !showSearch
                         && restoringAnchor == nil {
-                        scrollPosition.scrollTo(edge: .bottom)
+                        proxy.scrollTo("chat-bottom", anchor: .bottom)
                     }
                 }
                 .onChange(of: optimistic.count) {
                     pinnedToBottom = true
                     atBottom = true
                     unseenCount = 0
-                    withAnimation { scrollPosition.scrollTo(edge: .bottom) }
+                    withAnimation { proxy.scrollTo("chat-bottom", anchor: .bottom) }
                 }
                 if !atBottom && !pinnedToBottom {
                     Button {

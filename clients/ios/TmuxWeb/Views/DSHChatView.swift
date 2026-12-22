@@ -334,11 +334,10 @@ struct DSHChatView: View {
     @State private var draft = ""
     @State private var error: String?
     @State private var sending = false
-    @State private var scrollPosition = ScrollPosition(edge: .bottom)
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollViewReader { _ in
+            ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
                         ForEach(rows) { row in
@@ -363,19 +362,22 @@ struct DSHChatView: View {
                     .padding(.vertical, 12)
                 }
                 .defaultScrollAnchor(.bottom)
-                .scrollPosition($scrollPosition)
                 // Entering a DSH chat also lands on the
                 // latest message (same as pane Chat).
                 .onAppear {
                     for delay in [0.0, 0.15, 0.45] {
                         DispatchQueue.main.asyncAfter(
                             deadline: .now() + delay) {
-                            scrollPosition.scrollTo(edge: .bottom)
+                            if let last = rows.last {
+                                proxy.scrollTo(last.seq, anchor: .bottom)
+                            }
                         }
                     }
                 }
                 .onChange(of: rows.count) {
-                    withAnimation { scrollPosition.scrollTo(edge: .bottom) }
+                    if let last = rows.last {
+                        withAnimation { proxy.scrollTo(last.seq, anchor: .bottom) }
+                    }
                 }
             }
             // Same floating glass capsule as the pane Chat
