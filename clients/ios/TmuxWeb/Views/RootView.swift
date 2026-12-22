@@ -302,7 +302,14 @@ struct MainTabView: View {
                 }
             } label: {
                 VStack(spacing: 2) {
-                    Image(systemName: "rectangle.3.group")
+                    // rectangle.stack: layered groups, same
+                    // outline weight as house / bell /
+                    // gearshape beside it (rectangle.3.group
+                    // read as three clunky boxes); filled
+                    // while the segment row is showing.
+                    Image(systemName: segmentVisible
+                          ? "rectangle.stack.fill"
+                          : "rectangle.stack")
                         .font(.system(size: 19))
                     Text("分组").font(.caption2)
                 }

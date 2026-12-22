@@ -7,7 +7,7 @@ import Foundation
 //   /api/fed/nodes[/{id}/probe], /api/fed/policy, /api/fed/tokens[/{id}]
 //   /api/plugins[/{name}/enable|disable]   (plugin_api.py)
 //   /api/tunnel[/start|/stop]
-//   /api/ext-bots[/{name}[/notify-test|/renotify]]
+//   /api/ext-bots[/{name}[/notify-test|/renotify|/relay]]
 //   /api/hosts/{host}/harnesses
 // One-time secrets (fed token plaintext, ext-bot token/secret) only
 // ever appear in the create response; callers must show them at once.
@@ -571,6 +571,34 @@ struct ExtBotsResponse: Decodable {
     enum CodingKeys: String, CodingKey { case bots, mail, server }
 }
 
+/// One relay grant: external bot may contact agent session
+/// `target` ("#618") with `tools` (send_agent / ask_agent /
+/// send_file). GET/PUT /api/ext-bots/{name}/relay both answer
+/// `{agents: [...]}`; PUT with tools=[] revokes.
+struct BotRelayGrant: Decodable, Identifiable {
+    var target: String
+    var provider: String?
+    var tools: [String]
+    var id: String { target }
+    enum CodingKeys: String, CodingKey { case target, provider, tools }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        target = c.flexibleString(forKey: .target) ?? ""
+        provider = c.flexibleString(forKey: .provider)
+        tools = (try? c.decode([String].self, forKey: .tools)) ?? []
+    }
+}
+
+struct BotRelayResponse: Decodable {
+    var agents: [BotRelayGrant]
+    enum CodingKeys: String, CodingKey { case agents }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        agents = (try? c.decode([BotRelayGrant].self,
+                                 forKey: .agents)) ?? []
+    }
+}
+
 struct HarnessRow: Decodable, Identifiable {
     var name: String
     var installed: Bool?
@@ -756,6 +784,24 @@ extension APIClient {
         try await twSend(twRequest(
             "/api/ext-bots/\(adminEncode(name))/renotify",
             method: "POST", jsonBody: [:]))
+    }
+
+    func botRelay(name: String) async throws -> [BotRelayGrant] {
+        let r: BotRelayResponse = try await twSend(twRequest(
+            "/api/ext-bots/\(adminEncode(name))/relay"))
+        return r.agents
+    }
+
+    /// Grant (or, with tools=[], revoke) one target session;
+    /// replaces that session's previous tools only. Answers
+    /// the full grant list after the change.
+    func setBotRelay(name: String, target: String,
+                     tools: [String]) async throws -> [BotRelayGrant] {
+        let r: BotRelayResponse = try await twSend(twRequest(
+            "/api/ext-bots/\(adminEncode(name))/relay",
+            method: "PUT",
+            jsonBody: ["target": target, "tools": tools]))
+        return r.agents
     }
 
     func harnesses(host: String) async throws -> [HarnessRow] {

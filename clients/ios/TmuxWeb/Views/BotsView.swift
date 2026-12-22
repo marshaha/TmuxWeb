@@ -17,6 +17,11 @@ struct BotsView: View {
     @State private var error: String?
     @State private var creatingOnHost: Host?
     @State private var selectedBot: BotSelection?
+    /// External bots (mailbox / relay), distinct from the
+    /// per-host bots above: relay grants key on these names.
+    @State private var extBots: [ExtBotRow] = []
+    @State private var extBotsLoaded = false
+    @State private var relayBot: ExtBotRow?
 
     private struct BotSelection: Identifiable {
         let host: Host
@@ -82,15 +87,56 @@ struct BotsView: View {
                     }
                 }
             }
+
+            Section {
+                ForEach(extBots) { bot in
+                    Button {
+                        relayBot = bot
+                    } label: {
+                        HStack {
+                            Image(systemName: "arrow.left.arrow.right")
+                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(bot.name)
+                                        .foregroundStyle(.primary)
+                                    if let n = bot.number {
+                                        Text("#\(n)")
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Text("Relay 权限")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption).foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+                if extBots.isEmpty {
+                    Text(extBotsLoaded
+                         ? "暂无外部机器人"
+                         : "加载中…")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("外部机器人")
+            } footer: {
+                Text("给外部机器人授权可联系的 Agent 会话"
+                     + "（发送与委派 / 提问 / 上传文件）。")
+            }
         }
         .overlay {
-            if effectiveHosts.isEmpty && !loading && error == nil {
+            if effectiveHosts.isEmpty && extBots.isEmpty && !loading && error == nil {
                 VStack(spacing: 8) {
                     Image(systemName: "person.2.slash")
                         .font(.largeTitle).foregroundStyle(.tertiary)
                     Text("暂无主机").foregroundStyle(.secondary)
                 }
-            } else if effectiveHosts.isEmpty && loading {
+            } else if effectiveHosts.isEmpty && extBots.isEmpty && loading {
                 ProgressView("加载主机…")
             }
         }
@@ -131,11 +177,29 @@ struct BotsView: View {
                 }
             }
         }
+
+        .sheet(item: $relayBot) { bot in
+            NavigationStack {
+                BotRelayView(api: api, botName: bot.name)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("关闭") { relayBot = nil }
+                        }
+                    }
+            }
+        }
     }
 
     private func load() async {
         loading = true
         defer { loading = false }
+        // External bots load independently: a failure here
+        // must not blank the per-host bot list (and the
+        // settings entry, hosts: [], must not go white).
+        if let response = try? await api.extBots() {
+            extBots = response.bots ?? []
+        }
+        extBotsLoaded = true
         // Settings passes hosts: [] — fetch them here instead
         // of rendering an empty (white) list.
         if hosts.isEmpty && loadedHosts.isEmpty {
