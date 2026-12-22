@@ -12,7 +12,6 @@ struct SettingsView: View {
     var onOpenPane: ((String) -> Void)?
 
     @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
-    @AppStorage("modeSwipeEnabled") private var modeSwipeEnabled = true
     @AppStorage("listDensity") private var densityRaw = ListDensity.compact.rawValue
     @AppStorage("sidebarWidthLandscape") private var sidebarWidthLandscape = 300.0
     @State private var settings: ServerSettings?
@@ -240,9 +239,6 @@ struct SettingsView: View {
                                        dampingFraction: 0.85),
                                value: sidebarWidthLandscape)
                 }
-                Toggle("左右滑动切换 Chat/终端", isOn: $modeSwipeEnabled)
-                Text("关闭后只能点顶栏 Chat|终端分段切换；输入框与快捷键区域始终不触发滑动切换。")
-                    .font(.caption2).foregroundStyle(.secondary)
                 Picker("布局", selection: Binding(
                     get: { prefs["layout"] ?? AppLayout.stored.rawValue },
                     set: { value in
