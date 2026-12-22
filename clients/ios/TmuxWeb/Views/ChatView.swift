@@ -419,7 +419,10 @@ struct ChatView: View {
             AppLog.log("scroll", "repin-sample pane=\(pane.id) "
                        + "msgs=\(messages.count) attempt=\(attempt) "
                        + "dist=\(dist.map { String(Int($0)) } ?? "nil")")
-            if let dist, dist <= 240 { return }
+            // Negative-large dist = offset past the real
+            // content end (LazyVStack estimated contentSize
+            // overshoot): blank viewport, not success.
+            if let dist, dist >= -80, dist <= 240 { return }
             if attempt >= 3 {
                 AppLog.log("scroll", "repin-verify-fail pane=\(pane.id) "
                            + "msgs=\(messages.count) dist="
@@ -463,9 +466,22 @@ struct ChatView: View {
             }
             atBottom = nowAtBottom
         }
-        if pinnedToBottom, distance > Self.bottomThreshold,
-           !showSearch, restoringAnchor == nil,
+        if distance < -80,
            scrollBox.scrollView?.isDragging != true {
+            // Offset sits past the real content end:
+            // estimated contentSize shrank after tail rows
+            // materialized, leaving a blank viewport
+            // (carryseed ui40: enter chat black, swipe
+            // reveals latest). Clamp back to the true
+            // bottom immediately, pinned or not.
+            AppLog.log("scroll", "clamp-past-bottom "
+                       + "pane=\(pane.id) dist=\(Int(distance)) "
+                       + "msgs=\(messages.count)")
+            scrollBox.scrollToBottom()
+        } else if pinnedToBottom,
+                  distance > Self.bottomThreshold,
+                  !showSearch, restoringAnchor == nil,
+                  scrollBox.scrollView?.isDragging != true {
             scrollBox.scrollToBottom()
         }
     }
