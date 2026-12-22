@@ -193,6 +193,7 @@ struct ChatView: View {
     /// scroll zones never fire from those interactive rows.
     @State private var chipRowFrames: [CGRect] = []
     @FocusState private var composerFocused: Bool
+    @Environment(\.scenePhase) private var scenePhase
     @State private var pasteboardHasImage = false
 
     private var draftKey: String { "draft-\(pane.id)" }
@@ -772,6 +773,34 @@ struct ChatView: View {
             }
         }
         .onAppear { refocusComposer() }
+        .onChange(of: scenePhase) { _, phase in
+            AppLog.log("scene", "phase=\(phase) pane=\(pane.id) "
+                       + "focused=\(composerFocused) "
+                       + "kbVisible=\(keyboardVisible)")
+            if phase == .background {
+                // Keyboard notifications do not fire reliably
+                // across backgrounding; the tracked flag goes
+                // stale-true and refocus would no-op against
+                // a blank IME window on return.
+                keyboardVisible = false
+            } else if phase == .active, composerFocused {
+                // Tap input, background a while, return: IME
+                // area white (keyboard window not restored,
+                // esp. third-party IMEs). Force a fresh
+                // resign/re-raise cycle once foregrounded.
+                keyboardVisible = false
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.35) {
+                    if composerFocused {
+                        composerFocused = false
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 0.12) {
+                            composerFocused = true
+                        }
+                    }
+                }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(
             for: .refocusComposer)) { _ in
             refocusComposer()

@@ -2,7 +2,7 @@
 
 ## 0.108.11
 
-- iOS Chat 白屏根因修复（用户日志 0.108.10：msgs=37 pinned=true、多次 repin 但 dist=nil 始终、视口 703→662；%566 视口塌陷 46pt、键盘 willShow/willHide 高频抖动）：LazyVStack 底部哨兵未物化时 scrollTo(哨兵) 是 no-op，改系统级定位——defaultScrollAnchor(.bottom) 让底部先物化（ScrollPosition(edge:) 为 iOS 18 API、部署目标 17 不可用），repin 以最后一条消息 id 强制物化并在校验时重试（dist 采样日志 repin-sample / dist nil↔值跃迁）；refocusComposer 不再无条件 toggle 收/升键盘（focused 且键盘已升起直接 no-op），消除视口高度抖动与 repin 风暴；视口塌陷帧（<80pt）只记日志不 repin。DSH 结构化聊天同改。横屏侧边栏可划出（整面方向锁定右滑，不再只靠 28pt 边缘条），宽度可在设置「布局与偏好」调节（220–420pt，实时预览横屏分栏比例）。App 版本 0.108.11。
+- iOS Chat 白屏根因修复（用户日志 0.108.10：msgs=37 pinned=true、多次 repin 但 dist=nil 始终、视口 703→662；%566 视口塌陷 46pt、键盘 willShow/willHide 高频抖动）：LazyVStack 底部哨兵未物化时 scrollTo(哨兵) 是 no-op，改系统级定位——defaultScrollAnchor(.bottom) 让底部先物化（ScrollPosition(edge:) 为 iOS 18 API、部署目标 17 不可用），repin 以最后一条消息 id 强制物化并在校验时重试（dist 采样日志 repin-sample / dist nil↔值跃迁）；refocusComposer 不再无条件 toggle 收/升键盘（focused 且键盘已升起直接 no-op），消除视口高度抖动与 repin 风暴；视口塌陷帧（<80pt）只记日志不 repin。DSH 结构化聊天同改。输入法白屏修复：切后台再回来键盘窗口不恢复（第三方输入法区域空白）时，scenePhase 回到 active 强制 resign/重新升起键盘，键盘可见标志不再跨后台陈旧。横屏侧边栏可划出（整面方向锁定右滑，不再只靠 28pt 边缘条），宽度可在设置「布局与偏好」调节（220–420pt，实时预览横屏分栏比例）。App 版本 0.108.11。
 
 ## 0.108.10
 
