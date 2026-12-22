@@ -43,6 +43,54 @@ enum CanvasGestureExclusion {
             suppressed = false
         }
     }
+
+    // Deterministic half of the exclusion: horizontal
+    // scrollers register their global frame, and the canvas
+    // gesture rejects any touch whose startLocation lands
+    // inside one. The suppress flag alone raced the canvas
+    // gesture (both simultaneous, order unspecified): on a
+    // fast drag the canvas engaged past its 12pt threshold
+    // before the chips row set the flag, and even after the
+    // flag landed, onEnded still flipped sidebar/chat from
+    // the predicted translation. Start-point geometry has
+    // no race — the touch is rejected from its first event.
+    private static var frames: [String: CGRect] = [:]
+    static func register(_ id: String, frame: CGRect) {
+        frames[id] = frame
+    }
+    static func contains(_ point: CGPoint) -> Bool {
+        frames.values.contains {
+            $0.insetBy(dx: -2, dy: -6).contains(point)
+        }
+    }
+}
+
+private struct ExcludedFrameKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect],
+                       nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+extension View {
+    /// Marks a horizontal scroller (workspace chips row,
+    /// group segment) as canvas-gesture-excluded: touches
+    /// starting inside it scroll/switch locally and never
+    /// move the spliced sidebar/chat canvas.
+    func canvasGestureExcluded(_ id: String) -> some View {
+        background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: ExcludedFrameKey.self,
+                    value: [id: geo.frame(in: .global)])
+            })
+        .onPreferenceChange(ExcludedFrameKey.self) { frames in
+            for (key, frame) in frames {
+                CanvasGestureExclusion.register(key, frame: frame)
+            }
+        }
+    }
 }
 import UIKit
 
@@ -51,6 +99,10 @@ extension Notification.Name {
     /// so Chat can re-activate its composer (the keyboard is
     /// resigned while the sidebar is open).
     static let refocusComposer = Notification.Name("refocusComposer")
+    /// Workspace tab ids changed (sidebar chips row or the
+    /// landscape tab strip above Chat); userInfo["tabs"].
+    static let workspaceTabsChanged =
+        Notification.Name("workspaceTabsChanged")
 }
 
 struct RootView: View {
@@ -97,6 +149,15 @@ struct MainTabView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var sizeClass
     @AppStorage("lastPaneId") private var lastPaneId = ""
+    /// Landscape workspace tab strip (Web-style horizontal
+    /// tabs above Chat); ids mirror the sidebar chips row.
+    @State private var tabIds: [String] =
+        OfflineCache.cachedTabs()
+        ?? UserDefaults.standard.stringArray(
+            forKey: "workspaceTabs") ?? []
+    @State private var tabPanes: [Pane] =
+        (OfflineCache.cachedHosts() ?? [])
+        .flatMap { $0.panes ?? [] }
 
     enum ShellPage: String, Identifiable {
         case home, search, grid, needs, settings
@@ -114,8 +175,16 @@ struct MainTabView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let panelW = min(geo.size.width * 0.86, 360)
-            let pinned = geo.size.width > 700
+            let landscape = geo.size.width > geo.size.height
+            // Landscape: narrower Web-PC-like sidebar, and it
+            // still collapses with the same slide logic as
+            // portrait (pinning it open in landscape left no
+            // way to reclaim the width). Only wide portrait
+            // (iPad) pins.
+            let panelW = landscape
+                ? min(geo.size.width * 0.36, 300)
+                : min(geo.size.width * 0.86, 360)
+            let pinned = !landscape && geo.size.width > 700
             let mainW = pinned ? geo.size.width - panelW
                                : geo.size.width
             // Muse splice: sidebar and chat sit side by side
@@ -255,6 +324,25 @@ struct MainTabView: View {
                 open(paneId)
             }
         }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .workspaceTabsChanged)) { note in
+            if let ids = note.userInfo?["tabs"] as? [String],
+               ids != tabIds {
+                tabIds = ids
+            }
+        }
+        .onChange(of: currentPane?.id) { _, _ in
+            // Sidebar may have recorded a tab while closed.
+            let ids = UserDefaults.standard.stringArray(
+                forKey: "workspaceTabs") ?? tabIds
+            if ids != tabIds { tabIds = ids }
+            Task {
+                if let hosts = try? await client.hosts(
+                    refresh: false) {
+                    tabPanes = hosts.flatMap { $0.panes ?? [] }
+                }
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { PushManager.shared.clearBadge() }
         }
@@ -372,11 +460,22 @@ struct MainTabView: View {
 
     @ViewBuilder
     private var mainContent: some View {
-            if let pane = currentPane {
-                PaneDetailView(client: client, pane: pane,
-                               onPaneChange: { select($0, close: false) })
-                    .id(pane.id)
-            } else {
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                // Landscape: Web-style horizontal workspace
+                // tabs above Chat (portrait keeps them in
+                // the sidebar chips row only).
+                if geo.size.width > geo.size.height,
+                   currentPane != nil, !tabIds.isEmpty {
+                    landscapeTabStrip
+                    Divider()
+                }
+                if let pane = currentPane {
+                    PaneDetailView(
+                        client: client, pane: pane,
+                        onPaneChange: { select($0, close: false) })
+                        .id(pane.id)
+                } else {
                 // No conversation yet: the sidebar is showing;
                 // behind it a quiet placeholder (Muse empty).
                 VStack(spacing: 10) {
@@ -386,7 +485,85 @@ struct MainTabView: View {
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
+        }
+    }
+
+    /// Web-style horizontal workspace tabs above Chat in
+    /// landscape; same ids/order/active marking as the
+    /// sidebar chips row, kept in sync by notification.
+    private var landscapeTabStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(tabIds, id: \.self) { paneId in
+                    let pane = tabPanes.first { $0.id == paneId }
+                    let isActive = paneId == currentPane?.id
+                    HStack(spacing: 4) {
+                        Button { open(paneId) } label: {
+                            HStack(spacing: 4) {
+                                if let n = pane?.number {
+                                    Text("#\(n)")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.tertiary)
+                                }
+                                Text(pane?.displayTitle ?? paneId)
+                                    .font(.caption.weight(
+                                        isActive ? .semibold
+                                                 : .regular))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 140,
+                                           alignment: .leading)
+                            }
+                            .foregroundStyle(
+                                isActive ? Color.accentColor
+                                         : Color.primary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(
+                            isActive ? [.isSelected] : [])
+                        Button { removeLandscapeTab(paneId) } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭标签")
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        isActive
+                            ? Color.accentColor.opacity(0.14)
+                            : Color.twTertiaryFill,
+                        in: Capsule())
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
+        .background(Color.twGroupedBackground)
+        // Dragging the tab strip scrolls tabs only; it must
+        // never slide the sidebar canvas (same exclusion as
+        // the sidebar chips row).
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    CanvasGestureExclusion.suppress()
+                }
+                .onEnded { _ in
+                    CanvasGestureExclusion.releaseSoon()
+                })
+        .canvasGestureExcluded("landscapeTabs")
+    }
+
+    private func removeLandscapeTab(_ paneId: String) {
+        tabIds.removeAll { $0 == paneId }
+        UserDefaults.standard.set(tabIds, forKey: "workspaceTabs")
+        OfflineCache.saveTabs(tabIds)
+        NotificationCenter.default.post(
+            name: .workspaceTabsChanged, object: nil,
+            userInfo: ["tabs": tabIds])
     }
 
     @ViewBuilder
@@ -461,8 +638,16 @@ struct MainTabView: View {
         DragGesture(minimumDistance: lockDirection ? 6 : 0,
                     coordinateSpace: .global)
             .onChanged { value in
-                if CanvasGestureExclusion.suppressed {
+                if CanvasGestureExclusion.suppressed
+                    || CanvasGestureExclusion.contains(
+                        value.startLocation) {
+                    // Reject the whole touch and disengage:
+                    // leaving slideEngaged set let onEnded
+                    // flip sidebar/chat on release even
+                    // though the drag itself was suppressed
+                    // (workspace chips row on device).
                     slideRejected = true
+                    slideEngaged = false
                     if dragX != 0 { dragX = 0 }
                     return
                 }
@@ -495,10 +680,17 @@ struct MainTabView: View {
                 }
             }
             .onEnded { value in
+                if slideRejected {
+                    // Excluded / vertical touch: never flip
+                    // state from its predicted translation.
+                    slideEngaged = false
+                    slideRejected = false
+                    if dragX != 0 { dragX = 0 }
+                    return
+                }
                 if lockDirection {
                     let engaged = slideEngaged
                     slideEngaged = false
-                    slideRejected = false
                     if !engaged {
                         if dragX != 0 { dragX = 0 }
                         return
@@ -1351,6 +1543,7 @@ struct PaneListView: View {
                     })
         }
         .frame(height: 32)
+        .canvasGestureExcluded("groupSegment")
     }
 
     /// Push targets the list page reaches by navigation are
@@ -1752,6 +1945,15 @@ struct PaneListView: View {
             .sessionDrawer(isPresented: $showSidebar) {
                 sidebarContent
             }
+            .onReceive(NotificationCenter.default.publisher(
+                for: .workspaceTabsChanged)) { note in
+                // Landscape tab strip edits mirror here so a
+                // removed tab does not resurrect in chips.
+                if let ids = note.userInfo?["tabs"] as? [String],
+                   ids != tabs {
+                    tabs = ids
+                }
+            }
     }
 
     var body: some View {
@@ -1894,6 +2096,9 @@ struct PaneListView: View {
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in CanvasGestureExclusion.suppress() }
                 .onEnded { _ in CanvasGestureExclusion.releaseSoon() })
+        // Start-point exclusion (see CanvasGestureExclusion):
+        // the flag above alone raced the canvas gesture.
+        .canvasGestureExcluded("workspaceChips")
         .onAppear {
             // Keep the active tab in view (drawer opens on the
             // current pane's tab, which may sit off-screen).
@@ -1925,6 +2130,7 @@ struct PaneListView: View {
         tabs.removeAll { removed.contains($0) }
         UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
         OfflineCache.saveTabs(tabs)
+        postTabsChanged()
         syncTabs(remove: removed)
     }
 
@@ -3411,12 +3617,19 @@ struct PaneListView: View {
         UserDefaults.standard.set(lastSeenCompletion, forKey: "lastSeenCompletion")
     }
 
+    private func postTabsChanged() {
+        NotificationCenter.default.post(
+            name: .workspaceTabsChanged, object: nil,
+            userInfo: ["tabs": tabs])
+    }
+
     private func recordTab(_ paneId: String) {
         tabs.removeAll { $0 == paneId }
         tabs.append(paneId)
         if tabs.count > 10 { tabs.removeFirst(tabs.count - 10) }
         UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
         OfflineCache.saveTabs(tabs)
+        postTabsChanged()
         syncTabs(visit: paneId)
     }
 
@@ -3424,6 +3637,7 @@ struct PaneListView: View {
         tabs.removeAll { $0 == paneId }
         UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
         OfflineCache.saveTabs(tabs)
+        postTabsChanged()
         syncTabs(remove: [paneId])
     }
 
