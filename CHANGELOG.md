@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.108.11
+
+- iOS Chat 白屏根因修复（用户日志 0.108.10：msgs=37 pinned=true、多次 repin 但 dist=nil 始终、视口 703→662；%566 视口塌陷 46pt、键盘 willShow/willHide 高频抖动）：LazyVStack 底部哨兵未物化时 scrollTo(哨兵) 是 no-op，改系统级定位——ScrollPosition(edge: .bottom) + defaultScrollAnchor(.bottom) 让底部先物化，repin 滚 edge 并在校验时以最后一条消息 id 强制物化重试（dist 采样日志 repin-sample / dist nil↔值跃迁）；refocusComposer 不再无条件 toggle 收/升键盘（focused 且键盘已升起直接 no-op），消除视口高度抖动与 repin 风暴；视口塌陷帧（<80pt）只记日志不 repin。DSH 结构化聊天同改。App 版本 0.108.11。
+
 ## 0.108.10
 
 - iOS 诊断日志与一键反馈（白屏复现定位）：App 本地滚动日志（512KB 轮转）记录决策链——Chat 进入/消息数变化、transcript 全量/增量/空页忽略/错误与回落、滚动 atBottom/pinned/哨兵距离/repin 与校验失败、键盘显示隐藏高度/输入框焦点/视口高度；只记计数与几何，不记消息全文，写入与上传双重脱敏（token/password/Bearer 抹除）。设置「功能」新增「日志反馈」：预览尾部、一键上传到服务器（POST /api/client-logs，服务端再脱敏限 256KB 落盘 client-logs/ 并返回日志编号）、分享日志、清空。App 版本 0.108.10。

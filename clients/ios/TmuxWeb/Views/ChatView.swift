@@ -149,6 +149,19 @@ struct ChatView: View {
     /// rest on the bottom); nil while dematerialized.
     @State private var bottomDistance: CGFloat?
     @State private var repinGeneration = 0
+    /// System scroll position pinned to the bottom edge.
+    /// scrollTo("chat-bottom") on a LazyVStack whose bottom
+    /// sentinel was never materialized is a no-op (user log
+    /// 0.108.10: msgs=37 pinned=true, dist=nil through every
+    /// repin, blank chat). ScrollPosition(edge:) +
+    /// defaultScrollAnchor(.bottom) make the system
+    /// materialize the bottom first instead of estimating
+    /// its way there from the top.
+    @State private var scrollPosition = ScrollPosition(edge: .bottom)
+    /// Tracked from keyboard notifications so refocus can
+    /// tell "focused and keyboard up" (no-op) from "focused
+    /// but keyboard resigned" (needs the toggle).
+    @State private var keyboardVisible = false
     @State private var lastViewportHeight: CGFloat = 0
     @State private var unseenCount = 0
     @State private var lastSeenCount = 0
@@ -192,6 +205,18 @@ struct ChatView: View {
     /// responder (send tap, sheet, generation completing), so
     /// toggle through false on the next runloop turn.
     private func refocusComposer() {
+        // Toggling through false unconditionally resigns and
+        // re-raises the keyboard on every call (appear, send,
+        // generation end, sidebar return): willHide/willShow
+        // churn, viewport height flapping 703<->352 and
+        // collapsing through 46pt frames (user log %566),
+        // each flap firing another repin storm. Only toggle
+        // when focus is claimed but the keyboard is down.
+        if composerFocused && keyboardVisible { return }
+        if !composerFocused {
+            composerFocused = true
+            return
+        }
         composerFocused = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
             composerFocused = true
@@ -222,21 +247,48 @@ struct ChatView: View {
         for delay in delays {
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + delay) {
-                proxy.scrollTo("chat-bottom", anchor: .bottom)
+                // Edge, not the sentinel id: the sentinel may
+                // not be materialized, and scrollTo an
+                // unmaterialized LazyVStack id silently does
+                // nothing (dist stayed nil in the user log).
+                scrollPosition.scrollTo(edge: .bottom)
             }
         }
-        let verifyAfter = (delays.max() ?? 0) + 0.6
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + verifyAfter) {
-            if pinnedToBottom, generation == repinGeneration,
-               bottomDistance == nil
-                || (bottomDistance ?? 0) > 240 {
+        verifyRepin(proxy: proxy, generation: generation,
+                    attempt: 0,
+                    after: (delays.max() ?? 0) + 0.6)
+    }
+
+    /// Sample dist after a repin; while the sentinel is
+    /// still unmaterialized or far below, escalate: last
+    /// message id (forces its materialization), then edge
+    /// again. Only after retries give up and unpin so
+    /// 回到最新 reappears instead of stranding pill-less.
+    private func verifyRepin(proxy: ScrollViewProxy,
+                             generation: Int, attempt: Int,
+                             after delay: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard pinnedToBottom, generation == repinGeneration
+            else { return }
+            AppLog.log("scroll", "repin-sample pane=\(pane.id) "
+                       + "msgs=\(messages.count) attempt=\(attempt) "
+                       + "dist=\(bottomDistance.map { String(Int($0)) } ?? "nil")")
+            if let dist = bottomDistance, dist <= 240 { return }
+            if attempt >= 3 {
                 AppLog.log("scroll", "repin-verify-fail pane=\(pane.id) "
                            + "msgs=\(messages.count) dist="
                            + "\(bottomDistance.map { String(Int($0)) } ?? "nil")"
                            + " -> unpin, pill shows")
                 pinnedToBottom = false
+                return
             }
+            if attempt == 0, let last = messages.last {
+                scrollPosition.scrollTo(id: last.id, anchor: .bottom)
+            } else {
+                scrollPosition.scrollTo(edge: .bottom)
+            }
+            verifyRepin(proxy: proxy, generation: generation,
+                        attempt: attempt + 1, after: 0.5)
         }
     }
 
@@ -329,19 +381,29 @@ struct ChatView: View {
                     .padding(.top, 14)
                     .padding(.bottom, 10)
                 }
+                .defaultScrollAnchor(.bottom)
+                .scrollPosition($scrollPosition)
                 // Entering any chat lands on the latest
-                // message, not the top of the cached tail:
-                // re-assert after first layout / fresh load
-                // replaces the cache. No defaultScrollAnchor:
-                // bottom anchoring + keyboard inset changes
-                // left the LazyVStack scrolled past its
-                // content (blank chat + 回到最新 on tap-input).
+                // message: defaultScrollAnchor(.bottom) +
+                // ScrollPosition(edge: .bottom) materialize
+                // the bottom first. The previous no-anchor +
+                // scrollTo(sentinel) design left dist=nil
+                // forever when the sentinel never
+                // materialized (blank chat, user log
+                // 0.108.10); repin now scrolls to the edge,
+                // and keyboard-inset flaps no longer toggle
+                // focus (see refocusComposer).
                 .onPreferenceChange(ChatBottomFrameKey.self) { maxY in
                     // Geometry, not sentinel appear/disappear:
                     // distance from sentinel to viewport
                     // bottom decides atBottom. Nil = sentinel
                     // dematerialized (scrolled far up).
                     guard let maxY else {
+                        if bottomDistance != nil {
+                            AppLog.log("scroll", "dist ->nil pane=\(pane.id) "
+                                       + "msgs=\(messages.count) "
+                                       + "pinned=\(pinnedToBottom)")
+                        }
                         bottomDistance = nil
                         atBottom = false
                         return
@@ -350,6 +412,11 @@ struct ChatView: View {
                     // Throttle state writes: this fires per
                     // scroll frame, and every write re-renders
                     // the whole timeline build.
+                    if bottomDistance == nil {
+                        AppLog.log("scroll", "dist nil->\(Int(distance)) "
+                                   + "pane=\(pane.id) msgs=\(messages.count) "
+                                   + "pinned=\(pinnedToBottom)")
+                    }
                     if bottomDistance == nil
                         || abs(distance - (bottomDistance ?? 0)) > 8 {
                         bottomDistance = distance
@@ -380,6 +447,7 @@ struct ChatView: View {
                     let h = (note.userInfo?[
                         UIResponder.keyboardFrameEndUserInfoKey]
                         as? CGRect)?.height ?? -1
+                    keyboardVisible = true
                     AppLog.log("keyboard", "willShow pane=\(pane.id) "
                                + "kbH=\(Int(h)) msgs=\(messages.count) "
                                + "pinned=\(pinnedToBottom) "
@@ -387,6 +455,7 @@ struct ChatView: View {
                 }
                 .onReceive(NotificationCenter.default.publisher(
                     for: UIResponder.keyboardWillHideNotification)) { _ in
+                    keyboardVisible = false
                     AppLog.log("keyboard", "willHide pane=\(pane.id) "
                                + "msgs=\(messages.count) pinned=\(pinnedToBottom)")
                 }
@@ -415,6 +484,19 @@ struct ChatView: View {
                     // history survives rotation. Threshold
                     // debounces the per-frame height values
                     // during the keyboard animation.
+                    // Transient collapse frames (46pt in the
+                    // %566 log) come from keyboard/safe-area
+                    // animation churn; repinning into a
+                    // collapsed viewport strands the stack.
+                    // Log and wait for a real height.
+                    if newHeight < 80 {
+                        AppLog.log("scroll", "viewport-collapse "
+                                   + "\(Int(lastViewportHeight))->\(Int(newHeight)) "
+                                   + "pane=\(pane.id) msgs=\(messages.count) "
+                                   + "pinned=\(pinnedToBottom) dist="
+                                   + "\(bottomDistance.map { String(Int($0)) } ?? "nil")")
+                        return
+                    }
                     guard abs(newHeight - lastViewportHeight) > 40
                     else { return }
                     AppLog.log("scroll", "viewportH \(Int(lastViewportHeight))"
@@ -447,7 +529,7 @@ struct ChatView: View {
                         lastSeenCount = newCount
                     } else if atBottom || pinnedToBottom {
                         if !showSearch {
-                            withAnimation { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+                            withAnimation { scrollPosition.scrollTo(edge: .bottom) }
                         }
                     } else if newCount > lastSeenCount {
                         unseenCount += newCount - lastSeenCount
@@ -458,14 +540,14 @@ struct ChatView: View {
                     // Streaming growth of the last message.
                     if (atBottom || pinnedToBottom) && !showSearch
                         && restoringAnchor == nil {
-                        proxy.scrollTo("chat-bottom", anchor: .bottom)
+                        scrollPosition.scrollTo(edge: .bottom)
                     }
                 }
                 .onChange(of: optimistic.count) {
                     pinnedToBottom = true
                     atBottom = true
                     unseenCount = 0
-                    withAnimation { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+                    withAnimation { scrollPosition.scrollTo(edge: .bottom) }
                 }
                 if !atBottom && !pinnedToBottom {
                     Button {
