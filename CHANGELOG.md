@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.108.7
+
+- iOS 进入任何 Chat（窗格 Chat 与 DSH 结构化聊天）默认定位到最后一条消息：ScrollView 底部初始锚点 + 首帧/缓存刷新后复位到底，不再停在缓存尾巴顶部。App 版本 0.108.7。
+
 ## 0.108.6
 
 - iOS 横屏 workspace tabs 条加 zIndex，不再被 Chat 顶栏渐隐带溢出覆盖到几乎不可见。App 版本 0.108.6。

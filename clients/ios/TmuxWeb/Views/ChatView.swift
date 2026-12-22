@@ -254,6 +254,24 @@ struct ChatView: View {
                     .padding(.top, 14)
                     .padding(.bottom, 10)
                 }
+                // Entering any chat lands on the latest
+                // message, not the top of the cached tail:
+                // anchor the initial position to the bottom
+                // and re-assert after first layout / fresh
+                // load replaces the cache (scrollTo alone
+                // raced LazyVStack layout and lost).
+                .defaultScrollAnchor(.bottom)
+                .onAppear {
+                    for delay in [0.0, 0.15, 0.45] {
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + delay) {
+                            if atBottom {
+                                proxy.scrollTo(
+                                    "chat-bottom", anchor: .bottom)
+                            }
+                        }
+                    }
+                }
                 .onChange(of: messages.count) { _, newCount in
                     if restoringAnchor != nil {
                         lastSeenCount = newCount
