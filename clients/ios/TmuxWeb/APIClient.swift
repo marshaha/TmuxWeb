@@ -132,6 +132,20 @@ final class APIClient {
         return resp.version ?? "?"
     }
 
+    /// One-tap diagnostic log upload (Settings → 日志反馈).
+    /// Log is sanitized client-side and again server-side;
+    /// returns the server-side log id to quote in feedback.
+    func uploadClientLog(_ report: String) async throws -> String {
+        struct R: Decodable { var id: String? }
+        let version = Bundle.main.infoDictionary?[
+            "CFBundleShortVersionString"] as? String ?? "?"
+        let resp: R = try await send(try request(
+            "/api/client-logs", method: "POST",
+            jsonBody: ["app_version": version, "platform": "ios",
+                       "log": report]))
+        return resp.id ?? "?"
+    }
+
     // MARK: - panes & chat
 
     func hosts(refresh: Bool = false, host: String? = nil) async throws -> [Host] {

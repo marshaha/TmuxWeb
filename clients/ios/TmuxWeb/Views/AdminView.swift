@@ -1238,7 +1238,7 @@ private struct ExtBotsAdminView: View {
     }
 }
 
-private struct ExtBotFormView: View {
+struct ExtBotFormView: View {
     let api: APIClient
     let onDone: (ExtBotRow?) -> Void
     @Environment(\.dismiss) private var dismiss

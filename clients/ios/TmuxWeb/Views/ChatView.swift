@@ -211,6 +211,9 @@ struct ChatView: View {
     /// user being stranded away from the bottom pill-less.
     private func repinToLatest(proxy: ScrollViewProxy,
                                delays: [Double]) {
+        AppLog.log("scroll", "repin pane=\(pane.id) msgs=\(messages.count) "
+                   + "dist=\(bottomDistance.map { String(Int($0)) } ?? "nil") "
+                   + "delays=\(delays)")
         pinnedToBottom = true
         atBottom = true
         unseenCount = 0
@@ -228,6 +231,10 @@ struct ChatView: View {
             if pinnedToBottom, generation == repinGeneration,
                bottomDistance == nil
                 || (bottomDistance ?? 0) > 240 {
+                AppLog.log("scroll", "repin-verify-fail pane=\(pane.id) "
+                           + "msgs=\(messages.count) dist="
+                           + "\(bottomDistance.map { String(Int($0)) } ?? "nil")"
+                           + " -> unpin, pill shows")
                 pinnedToBottom = false
             }
         }
@@ -349,6 +356,9 @@ struct ChatView: View {
                     }
                     let nowAtBottom = distance <= Self.bottomThreshold
                     if nowAtBottom != atBottom {
+                        AppLog.log("scroll", "atBottom=\(nowAtBottom) "
+                                   + "pane=\(pane.id) msgs=\(messages.count) "
+                                   + "dist=\(Int(distance)) pinned=\(pinnedToBottom)")
                         if nowAtBottom {
                             unseenCount = 0
                             pinnedToBottom = true
@@ -357,12 +367,32 @@ struct ChatView: View {
                     }
                 }
                 .onAppear {
+                    AppLog.log("chat", "appear pane=\(pane.id) "
+                               + "msgs=\(messages.count) pinned=\(pinnedToBottom) "
+                               + "viewportH=\(Int(geo.size.height))")
                     if pinnedToBottom {
                         repinToLatest(proxy: proxy,
                                       delays: [0.0, 0.15, 0.45])
                     }
                 }
+                .onReceive(NotificationCenter.default.publisher(
+                    for: UIResponder.keyboardWillShowNotification)) { note in
+                    let h = (note.userInfo?[
+                        UIResponder.keyboardFrameEndUserInfoKey]
+                        as? CGRect)?.height ?? -1
+                    AppLog.log("keyboard", "willShow pane=\(pane.id) "
+                               + "kbH=\(Int(h)) msgs=\(messages.count) "
+                               + "pinned=\(pinnedToBottom) "
+                               + "dist=\(bottomDistance.map { String(Int($0)) } ?? "nil")")
+                }
+                .onReceive(NotificationCenter.default.publisher(
+                    for: UIResponder.keyboardWillHideNotification)) { _ in
+                    AppLog.log("keyboard", "willHide pane=\(pane.id) "
+                               + "msgs=\(messages.count) pinned=\(pinnedToBottom)")
+                }
                 .onChange(of: composerFocused) { _, focused in
+                    AppLog.log("keyboard", "focus=\(focused) pane=\(pane.id) "
+                               + "msgs=\(messages.count) pinned=\(pinnedToBottom)")
                     // Tap-input blank screen: keyboard inset
                     // shrinks the viewport and the lazy stack
                     // can be left showing empty space past the
@@ -387,6 +417,10 @@ struct ChatView: View {
                     // during the keyboard animation.
                     guard abs(newHeight - lastViewportHeight) > 40
                     else { return }
+                    AppLog.log("scroll", "viewportH \(Int(lastViewportHeight))"
+                               + "->\(Int(newHeight)) pane=\(pane.id) "
+                               + "msgs=\(messages.count) pinned=\(pinnedToBottom) "
+                               + "dist=\(bottomDistance.map { String(Int($0)) } ?? "nil")")
                     lastViewportHeight = newHeight
                     if pinnedToBottom && !showSearch
                         && restoringAnchor == nil {
@@ -405,7 +439,10 @@ struct ChatView: View {
                                       delays: [0.1, 0.35])
                     }
                 }
-                .onChange(of: messages.count) { _, newCount in
+                .onChange(of: messages.count) { oldCount, newCount in
+                    AppLog.log("chat", "msgs \(oldCount)->\(newCount) "
+                               + "pane=\(pane.id) atBottom=\(atBottom) "
+                               + "pinned=\(pinnedToBottom)")
                     if restoringAnchor != nil {
                         lastSeenCount = newCount
                     } else if atBottom || pinnedToBottom {
@@ -1937,10 +1974,18 @@ struct ChatView: View {
                     }
                 } else if resp.incremental == true, let new = resp.messages {
                     let known = Set(messages.map(\.id))
-                    messages.append(contentsOf: new.filter { !known.contains($0.id) })
+                    let fresh = new.filter { !known.contains($0.id) }
+                    if !fresh.isEmpty {
+                        AppLog.log("transcript", "incremental pane=\(pane.id) "
+                                   + "added=\(fresh.count) total="
+                                   + "\(messages.count + fresh.count)")
+                    }
+                    messages.append(contentsOf: fresh)
                 } else if let full = resp.messages {
                     if full.isEmpty, !messages.isEmpty,
                        resp.hasMore == true {
+                        AppLog.log("transcript", "empty-page-ignored "
+                                   + "pane=\(pane.id) keeping=\(messages.count)")
                         // Inconsistent empty page (has_more
                         // with no messages): keep what is on
                         // screen instead of blanking the chat;
@@ -1948,6 +1993,11 @@ struct ChatView: View {
                         // empty session arrives as 409 below or
                         // as empty with has_more false.
                     } else {
+                        if full.count != messages.count {
+                            AppLog.log("transcript", "full pane=\(pane.id) "
+                                       + "msgs \(messages.count)->\(full.count) "
+                                       + "hasMore=\(resp.hasMore ?? false)")
+                        }
                         messages = full
                         emptySession = full.isEmpty
                     }
@@ -1972,6 +2022,9 @@ struct ChatView: View {
                 // landed after init) so a failing server
                 // still shows the last known transcript
                 // under a small error hint (ui37).
+                AppLog.log("transcript", "error pane=\(pane.id) "
+                           + "msgs=\(messages.count) "
+                           + "detail=\(error.localizedDescription)")
                 if Self.isEmptySessionError(error) {
                     // 409 new-session keeps its grey guide;
                     // no cache reseed (the cache may belong
