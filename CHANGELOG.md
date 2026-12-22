@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.108.17
+
+- iOS 网格页手势返回 + 长按预览 Markdown 统一：全屏页支持左边缘右滑返回（iOS 基础手势，方向锁定不与页内横滚/代码块冲突），左滑关闭保留；网格页去掉左上角 ×，靠手势返回。长按「预览」不再裸露 Markdown 源码：优先拉结构化 transcript 以 Chat/网格同款 MarkdownView 渲染（角色标签+本地图片解析），无结构化对话时尾部输出也走 MarkdownView。App 版本 0.108.17。
+
 ## 0.108.16
 
 - iOS 移除 Chat/终端左右滑动切换（真机误触发太多）：删除 PaneDetailView 的 mode swipe 手势及设置中的开关，只保留顶栏 Chat|终端按钮切换；侧边栏拼接滑动、workspace tabs 横滚等其他手势不变。App 版本 0.108.16。
