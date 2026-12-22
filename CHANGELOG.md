@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.108.6
+
+- iOS 横屏 workspace tabs 条加 zIndex，不再被 Chat 顶栏渐隐带溢出覆盖到几乎不可见。App 版本 0.108.6。
+
 ## 0.108.5
 
 - iOS 修复 chips 行手势排除 frame 在侧边栏打开后 x 坐标陈旧（画布滑动是渲染 offset，preference 不重发）：排除判定改用 offset 不变的 y 带 + 侧边栏表面范围，chips 行/分组分段起始拖动绝不翻页。App 版本 0.108.5。

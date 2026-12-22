@@ -483,7 +483,11 @@ struct MainTabView: View {
                 // the sidebar chips row only).
                 if geo.size.width > geo.size.height,
                    currentPane != nil, !tabIds.isEmpty {
+                    // zIndex: PaneDetail's top fade gradient
+                    // overflows upward over this strip and
+                    // painted it near-invisible (ui36).
                     landscapeTabStrip
+                        .zIndex(2)
                     Divider()
                 }
                 if let pane = currentPane {
