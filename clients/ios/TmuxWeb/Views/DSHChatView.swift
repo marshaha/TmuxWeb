@@ -334,6 +334,7 @@ struct DSHChatView: View {
     @State private var draft = ""
     @State private var error: String?
     @State private var sending = false
+    @State private var scrollBox = ChatScrollBox()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -360,6 +361,9 @@ struct DSHChatView: View {
                     }
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
+                    .background {
+                        ChatScrollBridge(box: scrollBox) { _ in }
+                    }
                 }
                 .defaultScrollAnchor(.bottom)
                 // Entering a DSH chat also lands on the
@@ -368,14 +372,16 @@ struct DSHChatView: View {
                     for delay in [0.0, 0.15, 0.45] {
                         DispatchQueue.main.asyncAfter(
                             deadline: .now() + delay) {
-                            if let last = rows.last {
+                            if !scrollBox.scrollToBottom(),
+                               let last = rows.last {
                                 proxy.scrollTo(last.seq, anchor: .bottom)
                             }
                         }
                     }
                 }
                 .onChange(of: rows.count) {
-                    if let last = rows.last {
+                    if !scrollBox.scrollToBottom(animated: true),
+                       let last = rows.last {
                         withAnimation { proxy.scrollTo(last.seq, anchor: .bottom) }
                     }
                 }

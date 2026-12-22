@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.108.12
+
+- iOS 后台输入处理参考 Muse：进后台前（scenePhase active→inactive）若正在输入框编辑，先退出输入框并记住光标位置（草稿本就逐字持久化），拉回前台后再弹起输入法并恢复光标；进后台前不在输入区，拉回后也不进入输入区。替代 0.108.11 的回前台强制 resign/重升键盘（持 first responder 跨挂起正是第三方输入法区域白屏的形状）；后台期间生成完成等 refocus 不再试图升键盘。日志新增 background-resign / cursor-restored 决策记录。横屏改为 Web PC 分栏：侧边栏与右侧 Chat 上方横向 tab 同时存在，侧边栏划出时 Chat 收缩到剩余宽度（tab 条完整可见可点，不再被推出右边缘截断），横屏点选会话侧边栏保持打开。白屏换机制（新日志 msgs=58 dist 全程 nil、分步 repin attempt 0–3 全 nil verify-fail）：哨兵几何根本不报，废弃哨兵偏好+scrollTo(哨兵)，改 UIKit 桥接实测 backing UIScrollView 的 contentOffset/contentSize 算距底，repin/流式跟随直接 setContentOffset 到真实内容底部，pinned 时内容增长自动重座；DSH 聊天同改。App 版本 0.108.12。
+
 ## 0.108.11
 
 - iOS Chat 白屏根因修复（用户日志 0.108.10：msgs=37 pinned=true、多次 repin 但 dist=nil 始终、视口 703→662；%566 视口塌陷 46pt、键盘 willShow/willHide 高频抖动）：LazyVStack 底部哨兵未物化时 scrollTo(哨兵) 是 no-op，改系统级定位——defaultScrollAnchor(.bottom) 让底部先物化（ScrollPosition(edge:) 为 iOS 18 API、部署目标 17 不可用），repin 以最后一条消息 id 强制物化并在校验时重试（dist 采样日志 repin-sample / dist nil↔值跃迁）；refocusComposer 不再无条件 toggle 收/升键盘（focused 且键盘已升起直接 no-op），消除视口高度抖动与 repin 风暴；视口塌陷帧（<80pt）只记日志不 repin。DSH 结构化聊天同改。输入法白屏修复：切后台再回来键盘窗口不恢复（第三方输入法区域空白）时，scenePhase 回到 active 强制 resign/重新升起键盘，键盘可见标志不再跨后台陈旧。横屏侧边栏可划出（整面方向锁定右滑，不再只靠 28pt 边缘条），宽度可在设置「布局与偏好」调节（220–420pt，实时预览横屏分栏比例）。App 版本 0.108.11。
