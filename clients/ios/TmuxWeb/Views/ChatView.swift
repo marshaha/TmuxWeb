@@ -240,6 +240,20 @@ struct ChatView: View {
     @State private var blankRecoveries = 0
     @State private var renderGeneration = 0
     @State private var showBlankHint = false
+    /// Non-lazy tail window: only the latest N messages
+    /// render, in a plain VStack, so every rendered row
+    /// is materialized and contentSize is real — no
+    /// LazyVStack height estimation to land the offset
+    /// past the content end on enter/switch/rotate
+    /// (ui40/ui41 blank, manual swipe revealed content).
+    /// 加载更早 expands the window; search shows all.
+    @State private var tailWindow = 40
+    private var displayedMessages: [ChatMessage] {
+        if showSearch || tailWindow >= messages.count {
+            return messages
+        }
+        return Array(messages.suffix(tailWindow))
+    }
     // Bottom positioning: defaultScrollAnchor(.bottom)
     // materializes the bottom first; scrollTo(sentinel)
     // alone on an unmaterialized LazyVStack bottom is a
@@ -561,12 +575,31 @@ struct ChatView: View {
                 GeometryReader { geo in
                 ZStack(alignment: .bottomTrailing) {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 16) {
                         Color.clear.frame(height: 1)
                             .id("chat-top")
-                        if hasMore {
+                        if hasMore || tailWindow < messages.count {
                             Button(loadingEarlier ? "加载中…" : "加载更早消息") {
-                                Task { await loadEarlier(proxy: proxy) }
+                                if tailWindow < messages.count {
+                                    // Reveal already-loaded
+                                    // history first, anchored
+                                    // on the current first row.
+                                    let anchor = displayedMessages.first?.id
+                                    restoringAnchor = anchor
+                                    tailWindow += 40
+                                    if let anchor {
+                                        DispatchQueue.main.asyncAfter(
+                                            deadline: .now() + 0.1) {
+                                            proxy.scrollTo(anchor,
+                                                           anchor: .top)
+                                            restoringAnchor = nil
+                                        }
+                                    } else {
+                                        restoringAnchor = nil
+                                    }
+                                } else {
+                                    Task { await loadEarlier(proxy: proxy) }
+                                }
                             }
                             .font(.caption)
                             .disabled(loadingEarlier)
@@ -574,7 +607,7 @@ struct ChatView: View {
                         }
                         let hitIds = searchHitIds
                         let pieces = searchPieces
-                        ForEach(RelayTimeline.build(messages: messages, calls: relayCalls)) { item in
+                        ForEach(RelayTimeline.build(messages: displayedMessages, calls: relayCalls)) { item in
                             switch item {
                             case .message(let message):
                                 MessageRow(client: client, pane: pane, message: message,
@@ -789,7 +822,7 @@ struct ChatView: View {
                     .padding(12)
                 }
                 if showBlankHint {
-                    Text("检测到空白，已自动恢复")
+                    Text("检测到空白，正在恢复…")
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
