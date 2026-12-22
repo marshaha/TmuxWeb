@@ -3982,7 +3982,8 @@ def create_app(
         return {"ok": True}
 
     @app.post("/api/client-logs")
-    async def client_logs(payload: ClientLogRequest):
+    async def client_logs(request: Request, payload: ClientLogRequest):
+        require_auth(request)
         """One-tap iOS diagnostic log upload (Settings → 日志反馈).
 
         Sanitized again server-side (credentials redacted),

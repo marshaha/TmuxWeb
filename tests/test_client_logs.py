@@ -31,7 +31,8 @@ class ClientLogTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200, resp.text)
         log_id = resp.json()["id"]
         path = os.path.join(self.dir, log_id + ".log")
-        text = open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
         self.assertIn("msgs=42", text)
         self.assertNotIn("supersecret", text)
         self.assertNotIn("abcdef0123456789", text)
