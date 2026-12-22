@@ -2,7 +2,7 @@
 
 ## 0.108.12
 
-- iOS 后台输入处理参考 Muse：进后台前（scenePhase active→inactive）若正在输入框编辑，先退出输入框并记住光标位置（草稿本就逐字持久化），拉回前台后再弹起输入法并恢复光标；进后台前不在输入区，拉回后也不进入输入区。替代 0.108.11 的回前台强制 resign/重升键盘（持 first responder 跨挂起正是第三方输入法区域白屏的形状）；后台期间生成完成等 refocus 不再试图升键盘。日志新增 background-resign / cursor-restored 决策记录。横屏改为 Web PC 分栏：侧边栏与右侧 Chat 上方横向 tab 同时存在，侧边栏划出时 Chat 收缩到剩余宽度（tab 条完整可见可点，不再被推出右边缘截断），横屏点选会话侧边栏保持打开。App 版本 0.108.12。
+- iOS 后台输入处理参考 Muse：进后台前（scenePhase active→inactive）若正在输入框编辑，先退出输入框并记住光标位置（草稿本就逐字持久化），拉回前台后再弹起输入法并恢复光标；进后台前不在输入区，拉回后也不进入输入区。替代 0.108.11 的回前台强制 resign/重升键盘（持 first responder 跨挂起正是第三方输入法区域白屏的形状）；后台期间生成完成等 refocus 不再试图升键盘。日志新增 background-resign / cursor-restored 决策记录。横屏改为 Web PC 分栏：侧边栏与右侧 Chat 上方横向 tab 同时存在，侧边栏划出时 Chat 收缩到剩余宽度（tab 条完整可见可点，不再被推出右边缘截断），横屏点选会话侧边栏保持打开。白屏换机制（新日志 msgs=58 dist 全程 nil、分步 repin attempt 0–3 全 nil verify-fail）：哨兵几何根本不报，废弃哨兵偏好+scrollTo(哨兵)，改 UIKit 桥接实测 backing UIScrollView 的 contentOffset/contentSize 算距底，repin/流式跟随直接 setContentOffset 到真实内容底部，pinned 时内容增长自动重座；DSH 聊天同改。App 版本 0.108.12。
 
 ## 0.108.11
 

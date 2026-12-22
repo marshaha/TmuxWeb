@@ -33,18 +33,100 @@ struct ChipRowFrameKey: PreferenceKey {
     }
 }
 
-/// Bottom sentinel's maxY in the chat viewport coordinate
-/// space, for distance-to-bottom geometry. The old test was
-/// the 1pt sentinel's onAppear/onDisappear alone: keyboard /
-/// rotation insets and an expanded live tail pushed it out
-/// of the LazyVStack materialization window while the user
-/// was on the latest message, so 回到最新 showed at the
-/// bottom and covered the tail (ui38-tap-input).
-struct ChatBottomFrameKey: PreferenceKey {
-    static var defaultValue: CGFloat? = nil
-    static func reduce(value: inout CGFloat?,
-                       nextValue: () -> CGFloat?) {
-        value = nextValue() ?? value
+/// Real scroll metrics from the UIScrollView backing the
+/// SwiftUI ScrollView. Sentinel-geometry reporting proved
+/// unreliable in the field: user log msgs=58 had dist=nil
+/// through every stepped repin attempt 0-3 (the 1pt
+/// sentinel inside the LazyVStack never materialized, so
+/// its preference never fired and scrollTo(sentinel) was a
+/// no-op landing on blank). contentOffset/contentSize are
+/// always real, and setting the offset directly cannot
+/// miss. ScrollPosition is iOS 18+; target is 17.
+final class ChatScrollBox {
+    weak var scrollView: UIScrollView?
+
+    /// Distance from the visible bottom to the content
+    /// bottom; nil only before the bridge attaches.
+    var distanceToBottom: CGFloat? {
+        guard let sv = scrollView else { return nil }
+        return sv.contentSize.height
+            - (sv.contentOffset.y + sv.bounds.height
+               - sv.adjustedContentInset.bottom)
+    }
+
+    @discardableResult
+    func scrollToBottom(animated: Bool = false) -> Bool {
+        guard let sv = scrollView else { return false }
+        let y = max(-sv.adjustedContentInset.top,
+                    sv.contentSize.height - sv.bounds.height
+                        + sv.adjustedContentInset.bottom)
+        sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: y),
+                            animated: animated)
+        return true
+    }
+}
+
+/// Attaches to the enclosing UIScrollView and reports
+/// offset/content-size changes via KVO (delegate belongs
+/// to SwiftUI; KVO does not disturb it).
+struct ChatScrollBridge: UIViewRepresentable {
+    let box: ChatScrollBox
+    let onMetrics: (CGFloat) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        context.coordinator.onMetrics = onMetrics
+        DispatchQueue.main.async {
+            context.coordinator.attach(from: view, box: box)
+        }
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        context.coordinator.onMetrics = onMetrics
+        if box.scrollView == nil {
+            DispatchQueue.main.async {
+                context.coordinator.attach(from: view, box: box)
+            }
+        }
+    }
+
+    final class Coordinator {
+        var onMetrics: ((CGFloat) -> Void)?
+        private var observations: [NSKeyValueObservation] = []
+        private weak var attached: UIScrollView?
+
+        func attach(from view: UIView, box: ChatScrollBox) {
+            var current: UIView? = view.superview
+            while let v = current, !(v is UIScrollView) {
+                current = v.superview
+            }
+            guard let sv = current as? UIScrollView,
+                  attached !== sv else { return }
+            attached = sv
+            box.scrollView = sv
+            observations = [
+                sv.observe(\.contentOffset, options: [.new]) {
+                    [weak self] sv, _ in self?.report(sv)
+                },
+                sv.observe(\.contentSize, options: [.new]) {
+                    [weak self] sv, _ in self?.report(sv)
+                },
+            ]
+            report(sv)
+        }
+
+        private func report(_ sv: UIScrollView) {
+            let dist = sv.contentSize.height
+                - (sv.contentOffset.y + sv.bounds.height
+                   - sv.adjustedContentInset.bottom)
+            DispatchQueue.main.async { [weak self] in
+                self?.onMetrics?(dist)
+            }
+        }
     }
 }
 
@@ -149,6 +231,7 @@ struct ChatView: View {
     /// rest on the bottom); nil while dematerialized.
     @State private var bottomDistance: CGFloat?
     @State private var repinGeneration = 0
+    @State private var scrollBox = ChatScrollBox()
     // Bottom positioning: defaultScrollAnchor(.bottom)
     // materializes the bottom first; scrollTo(sentinel)
     // alone on an unmaterialized LazyVStack bottom is a
@@ -285,15 +368,18 @@ struct ChatView: View {
     private static let bottomThreshold: CGFloat = 48
 
     /// Programmatic return to the latest message: pin
-    /// intent first (pill hides immediately), scroll after
-    /// each layout settle, then verify geometry — if the
-    /// sentinel is still far below (re-pin lost to lazy
-    /// layout), unpin so 回到最新 reappears instead of the
-    /// user being stranded away from the bottom pill-less.
+    /// intent first (pill hides immediately), then set the
+    /// backing UIScrollView's contentOffset to the real
+    /// content bottom after each layout settle. Direct
+    /// offset cannot miss the way scrollTo(sentinel) did
+    /// when the sentinel never materialized (msgs=58 log:
+    /// dist=nil through every stepped attempt). As lazy
+    /// rows materialize near the bottom contentSize grows,
+    /// so each delayed pass re-reads it and re-seats.
     private func repinToLatest(proxy: ScrollViewProxy,
                                delays: [Double]) {
         AppLog.log("scroll", "repin pane=\(pane.id) msgs=\(messages.count) "
-                   + "dist=\(bottomDistance.map { String(Int($0)) } ?? "nil") "
+                   + "dist=\(scrollBox.distanceToBottom.map { String(Int($0)) } ?? "nil") "
                    + "delays=\(delays)")
         pinnedToBottom = true
         atBottom = true
@@ -301,34 +387,15 @@ struct ChatView: View {
         repinGeneration += 1
         let generation = repinGeneration
         for delay in delays {
-            // Stepped jumps, not one far scrollTo: from
-            // scrolled-up, a single scrollTo(last) on a
-            // LazyVStack with variable-height Markdown rows
-            // lands past the content on estimated heights
-            // and never corrects — blank chat, dist=nil
-            // (repro #635: scroll up, tap 回到最新, almost
-            // always white). Hopping through intermediate
-            // rows materializes each segment and refines
-            // the height estimate before the final jump.
-            let ids = messages.map(\.id)
-            let fractions = [0.5, 0.75, 0.9, 1.0]
-            for (step, fraction) in fractions.enumerated() {
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + delay
-                        + Double(step) * 0.07) {
-                    guard generation == repinGeneration,
-                          pinnedToBottom else { return }
-                    if fraction >= 1.0 {
-                        if let last = ids.last {
-                            proxy.scrollTo(last, anchor: .bottom)
-                        }
-                        proxy.scrollTo("chat-bottom",
-                                       anchor: .bottom)
-                    } else if !ids.isEmpty {
-                        let idx = min(ids.count - 1,
-                                      Int(Double(ids.count)
-                                          * fraction))
-                        proxy.scrollTo(ids[idx], anchor: .top)
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + delay) {
+                guard generation == repinGeneration,
+                      pinnedToBottom else { return }
+                if !scrollBox.scrollToBottom() {
+                    // Bridge not attached yet (first frames):
+                    // fall back to the last message id.
+                    if let last = messages.last?.id {
+                        proxy.scrollTo(last, anchor: .bottom)
                     }
                 }
             }
@@ -338,52 +405,68 @@ struct ChatView: View {
                     after: (delays.max() ?? 0) + 0.6)
     }
 
-    /// Sample dist after a repin; while the sentinel is
-    /// still unmaterialized or far below, escalate: last
-    /// message id (forces its materialization), then edge
-    /// again. Only after retries give up and unpin so
-    /// 回到最新 reappears instead of stranding pill-less.
+    /// Verify with measured distance, not sentinel
+    /// geometry. Still far: re-seat the offset (content
+    /// may have grown as rows materialized). Only after
+    /// retries give up and unpin so 回到最新 reappears.
     private func verifyRepin(proxy: ScrollViewProxy,
                              generation: Int, attempt: Int,
                              after delay: Double) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             guard pinnedToBottom, generation == repinGeneration
             else { return }
+            let dist = scrollBox.distanceToBottom
             AppLog.log("scroll", "repin-sample pane=\(pane.id) "
                        + "msgs=\(messages.count) attempt=\(attempt) "
-                       + "dist=\(bottomDistance.map { String(Int($0)) } ?? "nil")")
-            if let dist = bottomDistance, dist <= 240 { return }
+                       + "dist=\(dist.map { String(Int($0)) } ?? "nil")")
+            if let dist, dist <= 240 { return }
             if attempt >= 3 {
                 AppLog.log("scroll", "repin-verify-fail pane=\(pane.id) "
                            + "msgs=\(messages.count) dist="
-                           + "\(bottomDistance.map { String(Int($0)) } ?? "nil")"
+                           + "\(dist.map { String(Int($0)) } ?? "nil")"
                            + " -> unpin, pill shows")
                 pinnedToBottom = false
                 return
             }
-            // Retry with the same stepped hops.
-            let ids = messages.map(\.id)
-            for (step, fraction) in [0.6, 0.85, 1.0].enumerated() {
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + Double(step) * 0.07) {
-                    guard generation == repinGeneration,
-                          pinnedToBottom else { return }
-                    if fraction >= 1.0 {
-                        if let last = ids.last {
-                            proxy.scrollTo(last, anchor: .bottom)
-                        }
-                        proxy.scrollTo("chat-bottom",
-                                       anchor: .bottom)
-                    } else if !ids.isEmpty {
-                        let idx = min(ids.count - 1,
-                                      Int(Double(ids.count)
-                                          * fraction))
-                        proxy.scrollTo(ids[idx], anchor: .top)
-                    }
-                }
+            if !scrollBox.scrollToBottom(),
+               let last = messages.last?.id {
+                proxy.scrollTo(last, anchor: .bottom)
             }
             verifyRepin(proxy: proxy, generation: generation,
                         attempt: attempt + 1, after: 0.5)
+        }
+    }
+
+    /// Measured distance from the scroll bridge. Updates
+    /// atBottom/pill state; while pinned, content growth
+    /// (streaming, tail expansion, keyboard inset) that
+    /// leaves us short of the bottom re-seats the offset
+    /// directly instead of scheduling another repin storm.
+    private func handleScrollMetrics(_ distance: CGFloat) {
+        if bottomDistance == nil {
+            AppLog.log("scroll", "dist nil->\(Int(distance)) "
+                       + "pane=\(pane.id) msgs=\(messages.count) "
+                       + "pinned=\(pinnedToBottom)")
+        }
+        if bottomDistance == nil
+            || abs(distance - (bottomDistance ?? 0)) > 8 {
+            bottomDistance = distance
+        }
+        let nowAtBottom = distance <= Self.bottomThreshold
+        if nowAtBottom != atBottom {
+            AppLog.log("scroll", "atBottom=\(nowAtBottom) "
+                       + "pane=\(pane.id) msgs=\(messages.count) "
+                       + "dist=\(Int(distance)) pinned=\(pinnedToBottom)")
+            if nowAtBottom {
+                unseenCount = 0
+                pinnedToBottom = true
+            }
+            atBottom = nowAtBottom
+        }
+        if pinnedToBottom, distance > Self.bottomThreshold,
+           !showSearch, restoringAnchor == nil,
+           scrollBox.scrollView?.isDragging != true {
+            scrollBox.scrollToBottom()
         }
     }
 
@@ -463,69 +546,26 @@ struct ChatView: View {
                         }
                         Color.clear.frame(height: 1)
                             .id("chat-bottom")
-                            .background {
-                                GeometryReader { sentinel in
-                                    Color.clear.preference(
-                                        key: ChatBottomFrameKey.self,
-                                        value: sentinel.frame(
-                                            in: .named("chatViewport")).maxY)
-                                }
-                            }
                     }
                     .padding(.horizontal, 18)
                     .padding(.top, 14)
                     .padding(.bottom, 10)
+                    // Inside the scroll content so the
+                    // bridge's superview chain reaches the
+                    // backing UIScrollView.
+                    .background {
+                        ChatScrollBridge(box: scrollBox) { distance in
+                            handleScrollMetrics(distance)
+                        }
+                    }
                 }
                 .defaultScrollAnchor(.bottom)
                 // Entering any chat lands on the latest
-                // message: defaultScrollAnchor(.bottom)
-                // materializes the bottom first. The previous
-                // no-anchor + scrollTo(sentinel) design left
-                // dist=nil forever when the sentinel never
-                // materialized (blank chat, user log
-                // 0.108.10); repin targets the last message
-                // id, and keyboard-inset flaps no longer
-                // toggle focus (see refocusComposer).
-                .onPreferenceChange(ChatBottomFrameKey.self) { maxY in
-                    // Geometry, not sentinel appear/disappear:
-                    // distance from sentinel to viewport
-                    // bottom decides atBottom. Nil = sentinel
-                    // dematerialized (scrolled far up).
-                    guard let maxY else {
-                        if bottomDistance != nil {
-                            AppLog.log("scroll", "dist ->nil pane=\(pane.id) "
-                                       + "msgs=\(messages.count) "
-                                       + "pinned=\(pinnedToBottom)")
-                        }
-                        bottomDistance = nil
-                        atBottom = false
-                        return
-                    }
-                    let distance = maxY - geo.size.height
-                    // Throttle state writes: this fires per
-                    // scroll frame, and every write re-renders
-                    // the whole timeline build.
-                    if bottomDistance == nil {
-                        AppLog.log("scroll", "dist nil->\(Int(distance)) "
-                                   + "pane=\(pane.id) msgs=\(messages.count) "
-                                   + "pinned=\(pinnedToBottom)")
-                    }
-                    if bottomDistance == nil
-                        || abs(distance - (bottomDistance ?? 0)) > 8 {
-                        bottomDistance = distance
-                    }
-                    let nowAtBottom = distance <= Self.bottomThreshold
-                    if nowAtBottom != atBottom {
-                        AppLog.log("scroll", "atBottom=\(nowAtBottom) "
-                                   + "pane=\(pane.id) msgs=\(messages.count) "
-                                   + "dist=\(Int(distance)) pinned=\(pinnedToBottom)")
-                        if nowAtBottom {
-                            unseenCount = 0
-                            pinnedToBottom = true
-                        }
-                        atBottom = nowAtBottom
-                    }
-                }
+                // message; distance/atBottom and re-seating
+                // come from the backing UIScrollView's real
+                // contentOffset/contentSize via the bridge,
+                // not sentinel geometry (msgs=58 log: dist
+                // nil through every repin attempt).
                 .onAppear {
                     AppLog.log("chat", "appear pane=\(pane.id) "
                                + "msgs=\(messages.count) pinned=\(pinnedToBottom) "
@@ -622,7 +662,7 @@ struct ChatView: View {
                         lastSeenCount = newCount
                     } else if atBottom || pinnedToBottom {
                         if !showSearch {
-                            withAnimation { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+                            if !scrollBox.scrollToBottom(animated: true) { proxy.scrollTo("chat-bottom", anchor: .bottom) }
                         }
                     } else if newCount > lastSeenCount {
                         unseenCount += newCount - lastSeenCount
@@ -633,14 +673,14 @@ struct ChatView: View {
                     // Streaming growth of the last message.
                     if (atBottom || pinnedToBottom) && !showSearch
                         && restoringAnchor == nil {
-                        proxy.scrollTo("chat-bottom", anchor: .bottom)
+                        if !scrollBox.scrollToBottom() { proxy.scrollTo("chat-bottom", anchor: .bottom) }
                     }
                 }
                 .onChange(of: optimistic.count) {
                     pinnedToBottom = true
                     atBottom = true
                     unseenCount = 0
-                    withAnimation { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+                    if !scrollBox.scrollToBottom(animated: true) { proxy.scrollTo("chat-bottom", anchor: .bottom) }
                 }
                 if !atBottom && !pinnedToBottom {
                     Button {
@@ -685,7 +725,6 @@ struct ChatView: View {
                         .allowsHitTesting(false)
                 }
                 }
-                .coordinateSpace(name: "chatViewport")
                 // User drag toward history unpins; layout
                 // changes alone never do. Simultaneous so
                 // scrolling itself is untouched.
