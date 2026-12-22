@@ -33,6 +33,21 @@ struct ChipRowFrameKey: PreferenceKey {
     }
 }
 
+/// Bottom sentinel's maxY in the chat viewport coordinate
+/// space, for distance-to-bottom geometry. The old test was
+/// the 1pt sentinel's onAppear/onDisappear alone: keyboard /
+/// rotation insets and an expanded live tail pushed it out
+/// of the LazyVStack materialization window while the user
+/// was on the latest message, so 回到最新 showed at the
+/// bottom and covered the tail (ui38-tap-input).
+struct ChatBottomFrameKey: PreferenceKey {
+    static var defaultValue: CGFloat? = nil
+    static func reduce(value: inout CGFloat?,
+                       nextValue: () -> CGFloat?) {
+        value = nextValue() ?? value
+    }
+}
+
 extension View {
     func reportChipRowFrame() -> some View {
         background {
@@ -123,6 +138,18 @@ struct ChatView: View {
     /// count changes must not scroll to bottom.
     @State private var restoringAnchor: String?
     @State private var atBottom = true
+    /// Intent to stay on the latest message, separate from
+    /// the sentinel's momentary visibility: layout changes
+    /// (keyboard, rotation, tail expansion, error banner)
+    /// re-pin only while pinned; a user drag toward history
+    /// unpins. Pill shows only when neither pinned nor
+    /// geometrically at the bottom.
+    @State private var pinnedToBottom = true
+    /// Sentinel maxY minus viewport height (about -10 at
+    /// rest on the bottom); nil while dematerialized.
+    @State private var bottomDistance: CGFloat?
+    @State private var repinGeneration = 0
+    @State private var lastViewportHeight: CGFloat = 0
     @State private var unseenCount = 0
     @State private var lastSeenCount = 0
 
@@ -168,6 +195,41 @@ struct ChatView: View {
         composerFocused = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
             composerFocused = true
+        }
+    }
+
+    /// Sentinel within this many points of the viewport
+    /// bottom counts as at the bottom (bottom padding is
+    /// 10; the slack absorbs tail-card height settling).
+    private static let bottomThreshold: CGFloat = 48
+
+    /// Programmatic return to the latest message: pin
+    /// intent first (pill hides immediately), scroll after
+    /// each layout settle, then verify geometry — if the
+    /// sentinel is still far below (re-pin lost to lazy
+    /// layout), unpin so 回到最新 reappears instead of the
+    /// user being stranded away from the bottom pill-less.
+    private func repinToLatest(proxy: ScrollViewProxy,
+                               delays: [Double]) {
+        pinnedToBottom = true
+        atBottom = true
+        unseenCount = 0
+        repinGeneration += 1
+        let generation = repinGeneration
+        for delay in delays {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + delay) {
+                proxy.scrollTo("chat-bottom", anchor: .bottom)
+            }
+        }
+        let verifyAfter = (delays.max() ?? 0) + 0.6
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + verifyAfter) {
+            if pinnedToBottom, generation == repinGeneration,
+               bottomDistance == nil
+                || (bottomDistance ?? 0) > 240 {
+                pinnedToBottom = false
+            }
         }
     }
 
@@ -247,8 +309,14 @@ struct ChatView: View {
                         }
                         Color.clear.frame(height: 1)
                             .id("chat-bottom")
-                            .onAppear { atBottom = true; unseenCount = 0 }
-                            .onDisappear { atBottom = false }
+                            .background {
+                                GeometryReader { sentinel in
+                                    Color.clear.preference(
+                                        key: ChatBottomFrameKey.self,
+                                        value: sentinel.frame(
+                                            in: .named("chatViewport")).maxY)
+                                }
+                            }
                     }
                     .padding(.horizontal, 18)
                     .padding(.top, 14)
@@ -261,15 +329,37 @@ struct ChatView: View {
                 // bottom anchoring + keyboard inset changes
                 // left the LazyVStack scrolled past its
                 // content (blank chat + 回到最新 on tap-input).
-                .onAppear {
-                    for delay in [0.0, 0.15, 0.45] {
-                        DispatchQueue.main.asyncAfter(
-                            deadline: .now() + delay) {
-                            if atBottom {
-                                proxy.scrollTo(
-                                    "chat-bottom", anchor: .bottom)
-                            }
+                .onPreferenceChange(ChatBottomFrameKey.self) { maxY in
+                    // Geometry, not sentinel appear/disappear:
+                    // distance from sentinel to viewport
+                    // bottom decides atBottom. Nil = sentinel
+                    // dematerialized (scrolled far up).
+                    guard let maxY else {
+                        bottomDistance = nil
+                        atBottom = false
+                        return
+                    }
+                    let distance = maxY - geo.size.height
+                    // Throttle state writes: this fires per
+                    // scroll frame, and every write re-renders
+                    // the whole timeline build.
+                    if bottomDistance == nil
+                        || abs(distance - (bottomDistance ?? 0)) > 8 {
+                        bottomDistance = distance
+                    }
+                    let nowAtBottom = distance <= Self.bottomThreshold
+                    if nowAtBottom != atBottom {
+                        if nowAtBottom {
+                            unseenCount = 0
+                            pinnedToBottom = true
                         }
+                        atBottom = nowAtBottom
+                    }
+                }
+                .onAppear {
+                    if pinnedToBottom {
+                        repinToLatest(proxy: proxy,
+                                      delays: [0.0, 0.15, 0.45])
                     }
                 }
                 .onChange(of: composerFocused) { _, focused in
@@ -277,22 +367,48 @@ struct ChatView: View {
                     // shrinks the viewport and the lazy stack
                     // can be left showing empty space past the
                     // content. Re-pin to the latest message
-                    // once the keyboard animation settles.
+                    // once the keyboard animation settles;
+                    // pinning first hides 回到最新 at once
+                    // instead of leaving it over the tail
+                    // until the sentinel reappears.
                     if focused {
-                        for delay in [0.35, 0.7] {
-                            DispatchQueue.main.asyncAfter(
-                                deadline: .now() + delay) {
-                                unseenCount = 0
-                                proxy.scrollTo(
-                                    "chat-bottom", anchor: .bottom)
-                            }
-                        }
+                        repinToLatest(proxy: proxy,
+                                      delays: [0.35, 0.7])
+                    }
+                }
+                .onChange(of: geo.size.height) { _, newHeight in
+                    // Rotation / keyboard already up: viewport
+                    // height changed under a pinned chat
+                    // (landscape ui37 sat at the cached tail
+                    // top, 加载更早消息 over blank space).
+                    // Re-pin only on pinned intent, so reading
+                    // history survives rotation. Threshold
+                    // debounces the per-frame height values
+                    // during the keyboard animation.
+                    guard abs(newHeight - lastViewportHeight) > 40
+                    else { return }
+                    lastViewportHeight = newHeight
+                    if pinnedToBottom && !showSearch
+                        && restoringAnchor == nil {
+                        repinToLatest(proxy: proxy,
+                                      delays: [0.1, 0.4])
+                    }
+                }
+                .onChange(of: tailExpanded) { _, _ in
+                    // Expanding the live tail grows content
+                    // below the latest message; stay pinned
+                    // to the true bottom instead of stranding
+                    // the sentinel under the composer with
+                    // 回到最新 covering the tail.
+                    if pinnedToBottom {
+                        repinToLatest(proxy: proxy,
+                                      delays: [0.1, 0.35])
                     }
                 }
                 .onChange(of: messages.count) { _, newCount in
                     if restoringAnchor != nil {
                         lastSeenCount = newCount
-                    } else if atBottom {
+                    } else if atBottom || pinnedToBottom {
                         if !showSearch {
                             withAnimation { proxy.scrollTo("chat-bottom", anchor: .bottom) }
                         }
@@ -303,17 +419,21 @@ struct ChatView: View {
                 }
                 .onChange(of: messages.last?.text?.count) {
                     // Streaming growth of the last message.
-                    if atBottom && !showSearch && restoringAnchor == nil {
+                    if (atBottom || pinnedToBottom) && !showSearch
+                        && restoringAnchor == nil {
                         proxy.scrollTo("chat-bottom", anchor: .bottom)
                     }
                 }
                 .onChange(of: optimistic.count) {
+                    pinnedToBottom = true
+                    atBottom = true
+                    unseenCount = 0
                     withAnimation { proxy.scrollTo("chat-bottom", anchor: .bottom) }
                 }
-                if !atBottom {
+                if !atBottom && !pinnedToBottom {
                     Button {
-                        unseenCount = 0
-                        withAnimation { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+                        repinToLatest(proxy: proxy,
+                                      delays: [0.0, 0.35])
                     } label: {
                         Label(unseenCount > 0 ? "回到最新 · \(unseenCount) 条新消息" : "回到最新",
                               systemImage: "arrow.down.circle.fill")
@@ -324,7 +444,47 @@ struct ChatView: View {
                     }
                     .padding(12)
                 }
+                if let error {
+                    // Overlay, not a VStack row: an in-flow
+                    // error line shrank the scroll viewport
+                    // (landscape + keyboard left ~one line of
+                    // chat, ui37) and its appearing/disappearing
+                    // on each 3s poll retry shifted content.
+                    // Messages are never cleared on fetch
+                    // failure; say so when they are on screen.
+                    Text(messages.isEmpty
+                         ? error
+                         : "已保留当前消息 · \(error)")
+                        .font(.caption2)
+                        .foregroundStyle(messages.isEmpty
+                                         ? Color.red : Color.orange)
+                        .lineLimit(2)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial,
+                                    in: Capsule())
+                        .shadow(radius: 3)
+                        .frame(maxWidth: 280, alignment: .leading)
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity,
+                               alignment: .bottomLeading)
+                        .padding(.leading, 12)
+                        .padding(.bottom, 12)
+                        .allowsHitTesting(false)
                 }
+                }
+                .coordinateSpace(name: "chatViewport")
+                // User drag toward history unpins; layout
+                // changes alone never do. Simultaneous so
+                // scrolling itself is untouched.
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 12)
+                        .onChanged { value in
+                            if value.translation.height > 24,
+                               pinnedToBottom {
+                                pinnedToBottom = false
+                            }
+                        })
                 // Double-tap plain-text zones: top strip returns
                 // to the first message, bottom strip (just above
                 // the composer) jumps to the latest. Simultaneous
@@ -340,12 +500,12 @@ struct ChatView: View {
                             $0.insetBy(dx: -4, dy: -4).contains(global)
                         }) else { return }
                         if value.location.y <= 52 {
+                            pinnedToBottom = false
                             scrollChat(to: "chat-top",
                                        anchor: .top, proxy: proxy)
                         } else if value.location.y >= geo.size.height - 64 {
-                            unseenCount = 0
-                            scrollChat(to: "chat-bottom",
-                                       anchor: .bottom, proxy: proxy)
+                            repinToLatest(proxy: proxy,
+                                          delays: [0.0, 0.35])
                         }
                     })
                 .onPreferenceChange(ChipRowFrameKey.self) {
@@ -353,6 +513,7 @@ struct ChatView: View {
                 }
                 .onChange(of: scrollRequest) {
                     if let target = scrollRequest {
+                        pinnedToBottom = false
                         withAnimation { proxy.scrollTo(target, anchor: .center) }
                         scrollRequest = nil
                     }
@@ -360,11 +521,6 @@ struct ChatView: View {
                 }
                 if emptySession && messages.isEmpty && optimistic.isEmpty {
                     emptySessionNotice
-                }
-                if let error {
-                    Text(error).font(.caption).foregroundStyle(.red)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal)
                 }
                 if !queueItems.isEmpty || !(nativeQueue?.items.isEmpty ?? true) { queueBar }
                 suggestionBar
@@ -570,6 +726,7 @@ struct ChatView: View {
     /// single scrollTo a far hit can land nowhere; repeat once
     /// after layout settles (same race loadEarlier anchors for).
     private func scrollToHit(_ id: String, proxy: ScrollViewProxy) {
+        pinnedToBottom = false
         withAnimation { proxy.scrollTo(id, anchor: .center) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
             withAnimation { proxy.scrollTo(id, anchor: .center) }
@@ -1315,11 +1472,14 @@ struct ChatView: View {
         let anchor = anchorMessage?.id
         restoringAnchor = anchor
         atBottom = false
+        pinnedToBottom = false
         limit = min(500, limit * 2)
         signature = nil
         if let resp = try? await client.transcriptCaching(
             pane: pane, signature: nil, since: nil, wait: 0, limit: limit),
-           let full = resp.messages {
+           let full = resp.messages, !full.isEmpty {
+            // An empty page must not wipe the displayed
+            // transcript (same guard as pollLoop).
             messages = full
             hasMore = resp.hasMore ?? hasMore
             signature = resp.signature ?? signature
@@ -1779,8 +1939,18 @@ struct ChatView: View {
                     let known = Set(messages.map(\.id))
                     messages.append(contentsOf: new.filter { !known.contains($0.id) })
                 } else if let full = resp.messages {
-                    messages = full
-                    emptySession = full.isEmpty
+                    if full.isEmpty, !messages.isEmpty,
+                       resp.hasMore == true {
+                        // Inconsistent empty page (has_more
+                        // with no messages): keep what is on
+                        // screen instead of blanking the chat;
+                        // the next poll retries. A genuinely
+                        // empty session arrives as 409 below or
+                        // as empty with has_more false.
+                    } else {
+                        messages = full
+                        emptySession = full.isEmpty
+                    }
                 }
                 if !messages.isEmpty { emptySession = false }
                 if resp.unchanged != true, !messages.isEmpty {
@@ -1794,10 +1964,35 @@ struct ChatView: View {
             } catch is CancellationError {
                 return
             } catch {
+                // Fetch failure (500/409/network) never
+                // clears displayed messages. If nothing is
+                // on screen yet, fall back to the cached
+                // tail (it may have been seeded empty by a
+                // poisoned cache write before this fix, or
+                // landed after init) so a failing server
+                // still shows the last known transcript
+                // under a small error hint (ui37).
                 if Self.isEmptySessionError(error) {
+                    // 409 new-session keeps its grey guide;
+                    // no cache reseed (the cache may belong
+                    // to the pane's previous session).
                     emptySession = true
                     self.error = nil
                 } else {
+                    if messages.isEmpty,
+                       let cached = OfflineCache.cachedTranscript(
+                           paneId: pane.id),
+                       let cachedMessages = cached.messages,
+                       !cachedMessages.isEmpty {
+                        messages = cachedMessages
+                        hasMore = cached.hasMore ?? hasMore
+                        if providerName == nil {
+                            providerName = cached.provider
+                        }
+                        if modelName == nil {
+                            modelName = cached.model
+                        }
+                    }
                     self.error = error.localizedDescription
                 }
                 try? await Task.sleep(for: .seconds(3))

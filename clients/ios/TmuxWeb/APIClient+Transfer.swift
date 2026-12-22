@@ -47,7 +47,13 @@ extension APIClient {
         let data = try await extSendData(try extRequest(
             "/api/panes/\(pane.encodedId)/transcript", query: q))
         let resp = try JSONDecoder().decode(TranscriptResponse.self, from: data)
-        if resp.messages != nil, resp.incremental != true, resp.unchanged != true {
+        // Never cache an empty page over a good tail: a 200
+        // with messages=[] + has_more=true (or a transient
+        // empty read) poisoned the seed, so the next entry
+        // painted 加载更早消息 over a blank chat and a
+        // following 500 left nothing to fall back to (ui37).
+        if let messages = resp.messages, !messages.isEmpty,
+           resp.incremental != true, resp.unchanged != true {
             OfflineCache.saveTranscriptData(paneId: pane.id, data: data)
         }
         return resp

@@ -4310,20 +4310,30 @@ struct PaneDetailView: View {
                 stops: [
                     .init(color: Color.twSystemBackground,
                           location: 0),
-                    // Row is 21pt tall centred in this 84pt
-                    // gradient offset -21: opaque through the
-                    // row, fade done ~10pt below it. The old
-                    // 104pt band faded 20pt into the content
-                    // and sliced the first visible line in
-                    // half at rest (ui30-open / terminal).
+                    // Row is 21pt tall; this 74pt gradient
+                    // offset -26 spans rowTop-52.5…rowTop+21.5,
+                    // i.e. its fade ends AT the row's bottom
+                    // edge (= the Chat viewport's top edge),
+                    // never inside the content. The previous
+                    // 84pt/-21 band ended ~10pt below the row,
+                    // so at rest scrolled to the bottom the
+                    // first visible line sat in the fade and
+                    // was sliced in half under the title
+                    // (ui38-chat-enter; 0.106.3 had already
+                    // shortened a 104pt band that faded 20pt
+                    // into the content — do not re-extend).
+                    // A line crossing the viewport top now
+                    // hard-clips there, like any scroll view,
+                    // and the title (lifted 5pt) never
+                    // overlaps the content area.
                     .init(color: Color.twSystemBackground
-                              .opacity(0.96), location: 0.88),
+                              .opacity(0.96), location: 0.92),
                     .init(color: Color.twSystemBackground
                               .opacity(0), location: 1),
                 ],
                 startPoint: .top, endPoint: .bottom)
-                .frame(height: 84)
-                .offset(y: -21)
+                .frame(height: 74)
+                .offset(y: -26)
                 .allowsHitTesting(false)
         }
         .offset(y: topBarLift)
