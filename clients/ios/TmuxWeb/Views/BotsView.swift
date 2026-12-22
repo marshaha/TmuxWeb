@@ -22,6 +22,23 @@ struct BotsView: View {
     @State private var extBots: [ExtBotRow] = []
     @State private var extBotsLoaded = false
     @State private var relayBot: ExtBotRow?
+    @State private var extExpanded = true
+    @State private var botsExpanded = true
+    @State private var creatingExtBot = false
+    @State private var extSecret: [(label: String, value: String)]?
+
+    /// Only bots that actually exist, flattened across hosts —
+    /// no per-server sections full of blanks.
+    private var existingBots: [BotSelection] {
+        effectiveHosts.flatMap { host in
+            (catalogs[host.id]?.bots ?? []).map {
+                BotSelection(host: host, bot: $0)
+            }
+        }
+    }
+    private var creatableHosts: [Host] {
+        effectiveHosts.filter { catalogs[$0.id]?.allowBotCreate ?? true }
+    }
 
     private struct BotSelection: Identifiable {
         let host: Host
@@ -34,99 +51,110 @@ struct BotsView: View {
             if let error {
                 Section { Text(error).foregroundStyle(.red) }
             }
-            ForEach(effectiveHosts) { host in
-                Section {
-                    let catalog = catalogs[host.id]
-                    if let catalog {
-                        ForEach(catalog.bots) { bot in
-                            Button {
-                                selectedBot = BotSelection(host: host, bot: bot)
-                            } label: {
-                                HStack {
-                                    Image(systemName: "cpu")
-                                        .foregroundStyle(.secondary)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(bot.displayName).foregroundStyle(.primary)
-                                        if let agent = bot.agent {
-                                            Text(agent).font(.caption)
+
+            // External bots first, collapsible.
+            Section {
+                DisclosureGroup(isExpanded: $extExpanded) {
+                    ForEach(extBots) { bot in
+                        Button {
+                            relayBot = bot
+                        } label: {
+                            HStack {
+                                Image(systemName: "arrow.left.arrow.right")
+                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(bot.name)
+                                            .foregroundStyle(.primary)
+                                        if let n = bot.number {
+                                            Text("#\(n)")
+                                                .font(.caption.monospaced())
                                                 .foregroundStyle(.secondary)
                                         }
                                     }
-                                    Spacer()
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption).foregroundStyle(.tertiary)
+                                    Text("Relay 权限")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                 }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption).foregroundStyle(.tertiary)
                             }
                         }
-                        if catalog.bots.isEmpty {
-                            Text("暂无 Bot").font(.caption).foregroundStyle(.secondary)
-                        }
-                        if catalog.allowBotCreate ?? true {
-                            Button {
-                                creatingOnHost = host
-                            } label: {
-                                Label("新建 Bot", systemImage: "plus")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                        }
-                    } else if loading {
-                        HStack { ProgressView(); Text("加载中…").foregroundStyle(.secondary) }
-                    } else {
-                        Text("未加载").font(.caption).foregroundStyle(.secondary)
                     }
-                } header: {
-                    HStack {
-                        Text(host.displayName)
-                        if !host.isOnline {
-                            Text("离线").foregroundStyle(.orange)
-                        }
+                    if extBots.isEmpty {
+                        Text(extBotsLoaded ? "暂无外部机器人" : "加载中…")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
-                }
-            }
-
-            Section {
-                ForEach(extBots) { bot in
                     Button {
-                        relayBot = bot
+                        creatingExtBot = true
                     } label: {
-                        HStack {
-                            Image(systemName: "arrow.left.arrow.right")
-                                .foregroundStyle(.secondary)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(bot.name)
-                                        .foregroundStyle(.primary)
-                                    if let n = bot.number {
-                                        Text("#\(n)")
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                Text("Relay 权限")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption).foregroundStyle(.tertiary)
-                        }
+                        Label("创建新外部机器人", systemImage: "plus")
+                            .font(.subheadline)
                     }
+                } label: {
+                    Label("外部机器人（\(extBots.count)）",
+                          systemImage: "arrow.left.arrow.right")
+                        .font(.headline)
                 }
-                if extBots.isEmpty {
-                    Text(extBotsLoaded
-                         ? "暂无外部机器人"
-                         : "加载中…")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("外部机器人")
             } footer: {
                 Text("给外部机器人授权可联系的 Agent 会话"
                      + "（发送与委派 / 提问 / 上传文件）。")
+            }
+
+            // Created bots: only existing ones, flat, collapsible.
+            Section {
+                DisclosureGroup(isExpanded: $botsExpanded) {
+                    ForEach(existingBots) { entry in
+                        Button {
+                            selectedBot = entry
+                        } label: {
+                            HStack {
+                                Image(systemName: "cpu")
+                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.bot.displayName)
+                                        .foregroundStyle(.primary)
+                                    Text([entry.bot.agent, entry.host.displayName]
+                                            .compactMap { $0 }
+                                            .joined(separator: " · "))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption).foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+                    if existingBots.isEmpty {
+                        Text(loading ? "加载中…" : "暂无机器人")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if creatableHosts.count == 1, let host = creatableHosts.first {
+                        Button {
+                            creatingOnHost = host
+                        } label: {
+                            Label("创建新机器人", systemImage: "plus")
+                                .font(.subheadline)
+                        }
+                    } else if creatableHosts.count > 1 {
+                        Menu {
+                            ForEach(creatableHosts) { host in
+                                Button(host.displayName) {
+                                    creatingOnHost = host
+                                }
+                            }
+                        } label: {
+                            Label("创建新机器人", systemImage: "plus")
+                                .font(.subheadline)
+                        }
+                    }
+                } label: {
+                    Label("已创建机器人（\(existingBots.count)）",
+                          systemImage: "cpu")
+                        .font(.headline)
+                }
             }
         }
         .overlay {
@@ -178,6 +206,29 @@ struct BotsView: View {
             }
         }
 
+        .sheet(isPresented: $creatingExtBot) {
+            ExtBotFormView(api: api) { made in
+                creatingExtBot = false
+                if let made {
+                    var items: [(label: String, value: String)] = []
+                    if let t = made.token {
+                        items.append((label: "Token（\(made.name)）", value: t))
+                    }
+                    if let sec = made.webhookSecret {
+                        items.append((label: "Webhook 签名密钥", value: sec))
+                    }
+                    if let b = made.base {
+                        items.append((label: "API 基址", value: b))
+                    }
+                    if !items.isEmpty { extSecret = items }
+                }
+                Task { await load() }
+            }
+        }
+        .sheet(isPresented: Binding(get: { extSecret != nil },
+                                     set: { if !$0 { extSecret = nil } })) {
+            SecretRevealView(title: "机器人凭据", items: extSecret ?? [])
+        }
         .sheet(item: $relayBot) { bot in
             NavigationStack {
                 BotRelayView(api: api, botName: bot.name)
