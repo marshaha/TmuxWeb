@@ -126,9 +126,13 @@
   .ts-targets em{flex:none;margin-left:auto;font-style:normal;color:var(--muted);font-size:11px}
   .ts-targets small{color:var(--muted);font-size:11px}
   .ts-targets p{padding:10px;margin:0}
-  .ts-picked{display:flex;gap:5px;flex-wrap:wrap;margin-top:6px}
-  .ts-picked button{font:inherit;color:var(--ink);border:1px solid var(--line);border-radius:20px;
-    background:var(--card);min-height:32px;cursor:pointer;padding:0 10px}
+  .ts-pick-actions{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-top:6px}
+  .ts-pick-actions [data-route-more]{border-style:dashed}
+  .ts-picked{display:flex;gap:6px;flex-wrap:wrap;max-height:132px;overflow:auto}
+  .ts-picked:not(:empty){margin-top:6px;padding:3px}
+  .ts-picked button{display:flex;align-items:center;gap:8px;white-space:nowrap;font:inherit;color:var(--ink);
+    border:1px solid var(--line);border-radius:12px;background:var(--card);min-height:38px;cursor:pointer;padding:0 10px}
+  .ts-picked button span{color:var(--muted)}
   .ts-route span{flex:1 1 120px;min-width:0}
   .ts-plugin[data-bot] .ts-btn{flex:none;white-space:nowrap;max-width:100%}
   .ts-bot-mail:focus{border-color:var(--accent,#c96442)}
@@ -932,9 +936,19 @@
 
   function showPicked(panel) {
     const picked = pickedRoutes(panel);
+    panel.querySelector('[data-picked-count]').textContent = picked.length ? `待授权 ${picked.length} 个` : '可选多个会话';
     panel.querySelector('.ts-picked').innerHTML = picked.map(target=>
-      `<button type="button" data-unpick="${target}" aria-label="取消选择 ${target}">${target} ×</button>`).join('');
+      `<button type="button" data-unpick="${target}" aria-label="移除待选 ${target}"><b>${target}</b><span>移除 ×</span></button>`).join('');
     panel.querySelector('[data-route-add]').textContent = picked.length ? `授权所选（${picked.length}）` : '授权所选';
+  }
+
+  function continuePicking(panel, focus) {
+    const search = panel.querySelector('[data-route-number]');
+    if (search.value) {
+      search.value = '';
+      filterRoutes(panel);
+    }
+    if (focus) search.focus();
   }
 
   function filterRoutes(panel) {
@@ -986,7 +1000,7 @@
     for (const row of panel.querySelectorAll('.ts-targets label')) {
       row.querySelector('em').hidden = !granted.has('#'+row.dataset.number);
     }
-    panel.querySelector('[data-routes]').innerHTML=agents.length ? agents.map(row=>
+    panel.querySelector('[data-routes]').innerHTML=agents.length ? `<strong>已授权 ${agents.length} 个</strong>` + agents.map(row=>
       `<div class="ts-route"><span>${esc(row.target)} · ${esc(row.provider)} · ${esc(row.tools.map(k=>relayLabels[k]).join('、'))}</span>
       <button type="button" class="ts-btn danger" data-revoke="${esc(row.target)}">撤销</button></div>`).join('') :
       '<p class="ts-hint">尚未授权任何会话</p>';
@@ -1062,16 +1076,20 @@
         <button class="ts-btn" type="button" data-bot-email-save="${esc(bot.name)}" disabled>保存</button>
         ${bot.notify_email ? `<button class="ts-btn" type="button" data-bot-test="${esc(bot.name)}">测试通知</button>` : ''}
         ${bot.notify_email && bot.notified ? `<button class="ts-btn" type="button" data-bot-again="${esc(bot.name)}" title="把最近一条请求的通知邮件原样再发一次，用来检查机器人不会重复处理">重发上次通知</button>` : ''}
-        <button class="ts-btn danger" type="button" data-bot-remove="${esc(bot.name)}">移除</button>
+        <button class="ts-btn danger" type="button" data-bot-remove="${esc(bot.name)}">移除机器人</button>
         <details class="ts-relay">
           <summary>Relay 权限</summary>
           <p class="ts-hint">MCP 地址 <code>${esc(location.origin)}/mcp</code>，使用此机器人的凭证。</p>
           <div data-routes></div>
-          <fieldset><legend>目标会话 · 可多选</legend>
+          <fieldset><legend>目标会话</legend>
+            <div class="ts-pick-actions">
+              <span aria-live="polite" data-picked-count>可选多个会话</span>
+              <button type="button" class="ts-btn" data-route-more>＋ 继续添加</button>
+            </div>
+            <div class="ts-picked"></div>
             <label class="ts-field">搜索会话<input type="search" autocomplete="off" spellcheck="false"
               placeholder="#618、618、名称、主机或工具" data-route-number></label>
             <div class="ts-targets"><p>读取会话中…</p></div>
-            <div class="ts-picked"></div>
             <small aria-live="polite" data-route-count></small>
           </fieldset>
           <fieldset><legend>允许的操作</legend>
@@ -1660,7 +1678,11 @@
     $('ts-bots').addEventListener('input', event => {
       if (event.target.matches('[data-bot-email]')) checkBotEmail(event.target);
       if (event.target.matches('[data-route-number]')) filterRoutes(event.target.closest('.ts-relay'));
-      if (event.target.matches('[data-target]')) showPicked(event.target.closest('.ts-relay'));
+      if (event.target.matches('[data-target]')) {
+        const panel = event.target.closest('.ts-relay');
+        showPicked(panel);
+        if (event.target.checked) continuePicking(panel, false);
+      }
     });
     $('ts-bots').addEventListener('toggle', event => {
       if(event.target.matches('.ts-relay') && event.target.open) botRoutes(event.target,false);
@@ -1676,19 +1698,20 @@
         if (query && box) {
           box.checked=true;
           showPicked(panel);
-          event.target.value='';
-          filterRoutes(panel);
+          continuePicking(panel, true);
         }
       }
       if (event.key === 'Enter' && event.target.matches('[data-bot-email]')) { event.preventDefault(); setBotEmail(event.target); }
     });
     $('ts-bots').addEventListener('click', event => {
+      const more = event.target.closest('[data-route-more]');
+      if (more) return continuePicking(more.closest('.ts-relay'), true);
       const remove = event.target.closest('[data-unpick]');
       if (remove) {
         const panel = remove.closest('.ts-relay');
         panel.querySelector(`[data-target][value="${remove.dataset.unpick}"]`).checked=false;
         showPicked(panel);
-        panel.querySelector('[data-route-number]').focus();
+        panel.querySelector('[data-route-more]').focus();
         return;
       }
       const access = event.target.closest('[data-route-add],[data-revoke]');
