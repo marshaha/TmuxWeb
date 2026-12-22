@@ -666,6 +666,7 @@ struct ChatView: View {
                                       delays: [0.0, 0.15, 0.45])
                     }
                 }
+                .task { await blankWatchdog(proxy: proxy) }
                 .onReceive(NotificationCenter.default.publisher(
                     for: UIResponder.keyboardWillShowNotification)) { note in
                     let h = (note.userInfo?[
@@ -1042,7 +1043,6 @@ struct ChatView: View {
             // next message needs no manual tap to activate.
             if !nowWaiting { refocusComposer() }
         }
-        .task { await blankWatchdog(proxy: proxy) }
         .task { await pollLoop() }
         .task { await pollRelayLedger() }
         .task { await pollQueue() }
