@@ -58,9 +58,25 @@ enum CanvasGestureExclusion {
     static func register(_ id: String, frame: CGRect) {
         frames[id] = frame
     }
-    static func contains(_ point: CGPoint) -> Bool {
-        frames.values.contains {
-            $0.insetBy(dx: -2, dy: -6).contains(point)
+    static func contains(_ point: CGPoint,
+                         panelW: CGFloat,
+                         sidebarOpen: Bool) -> Bool {
+        frames.values.contains { frame in
+            let rect = frame.insetBy(dx: -2, dy: -6)
+            if rect.contains(point) { return true }
+            // The registered frame goes stale in x: the
+            // canvas slide is a render offset, so the
+            // preference does not re-emit when the sidebar
+            // opens and the frame keeps its closed-state x
+            // (carryseed drag on the chips row still flipped
+            // to Chat). The y band is offset-invariant, and
+            // a touch starting in that band on the sidebar
+            // surface (x <= panelW) is on the chips row /
+            // segment, so reject by band + surface.
+            return sidebarOpen
+                && point.x <= panelW
+                && point.y >= rect.minY
+                && point.y <= rect.maxY
         }
     }
 }
@@ -467,7 +483,11 @@ struct MainTabView: View {
                 // the sidebar chips row only).
                 if geo.size.width > geo.size.height,
                    currentPane != nil, !tabIds.isEmpty {
+                    // zIndex: PaneDetail's top fade gradient
+                    // overflows upward over this strip and
+                    // painted it near-invisible (ui36).
                     landscapeTabStrip
+                        .zIndex(2)
                     Divider()
                 }
                 if let pane = currentPane {
@@ -640,7 +660,8 @@ struct MainTabView: View {
             .onChanged { value in
                 if CanvasGestureExclusion.suppressed
                     || CanvasGestureExclusion.contains(
-                        value.startLocation) {
+                        value.startLocation, panelW: panelW,
+                        sidebarOpen: sidebarOpen) {
                     // Reject the whole touch and disengage:
                     // leaving slideEngaged set let onEnded
                     // flip sidebar/chat on release even
