@@ -43,6 +43,54 @@ enum CanvasGestureExclusion {
             suppressed = false
         }
     }
+
+    // Deterministic half of the exclusion: horizontal
+    // scrollers register their global frame, and the canvas
+    // gesture rejects any touch whose startLocation lands
+    // inside one. The suppress flag alone raced the canvas
+    // gesture (both simultaneous, order unspecified): on a
+    // fast drag the canvas engaged past its 12pt threshold
+    // before the chips row set the flag, and even after the
+    // flag landed, onEnded still flipped sidebar/chat from
+    // the predicted translation. Start-point geometry has
+    // no race — the touch is rejected from its first event.
+    private static var frames: [String: CGRect] = [:]
+    static func register(_ id: String, frame: CGRect) {
+        frames[id] = frame
+    }
+    static func contains(_ point: CGPoint) -> Bool {
+        frames.values.contains {
+            $0.insetBy(dx: -2, dy: -6).contains(point)
+        }
+    }
+}
+
+private struct ExcludedFrameKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect],
+                       nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+extension View {
+    /// Marks a horizontal scroller (workspace chips row,
+    /// group segment) as canvas-gesture-excluded: touches
+    /// starting inside it scroll/switch locally and never
+    /// move the spliced sidebar/chat canvas.
+    func canvasGestureExcluded(_ id: String) -> some View {
+        background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: ExcludedFrameKey.self,
+                    value: [id: geo.frame(in: .global)])
+            })
+        .onPreferenceChange(ExcludedFrameKey.self) { frames in
+            for (key, frame) in frames {
+                CanvasGestureExclusion.register(key, frame: frame)
+            }
+        }
+    }
 }
 import UIKit
 
@@ -461,8 +509,16 @@ struct MainTabView: View {
         DragGesture(minimumDistance: lockDirection ? 6 : 0,
                     coordinateSpace: .global)
             .onChanged { value in
-                if CanvasGestureExclusion.suppressed {
+                if CanvasGestureExclusion.suppressed
+                    || CanvasGestureExclusion.contains(
+                        value.startLocation) {
+                    // Reject the whole touch and disengage:
+                    // leaving slideEngaged set let onEnded
+                    // flip sidebar/chat on release even
+                    // though the drag itself was suppressed
+                    // (workspace chips row on device).
                     slideRejected = true
+                    slideEngaged = false
                     if dragX != 0 { dragX = 0 }
                     return
                 }
@@ -495,10 +551,17 @@ struct MainTabView: View {
                 }
             }
             .onEnded { value in
+                if slideRejected {
+                    // Excluded / vertical touch: never flip
+                    // state from its predicted translation.
+                    slideEngaged = false
+                    slideRejected = false
+                    if dragX != 0 { dragX = 0 }
+                    return
+                }
                 if lockDirection {
                     let engaged = slideEngaged
                     slideEngaged = false
-                    slideRejected = false
                     if !engaged {
                         if dragX != 0 { dragX = 0 }
                         return
@@ -1351,6 +1414,7 @@ struct PaneListView: View {
                     })
         }
         .frame(height: 32)
+        .canvasGestureExcluded("groupSegment")
     }
 
     /// Push targets the list page reaches by navigation are
@@ -1894,6 +1958,9 @@ struct PaneListView: View {
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in CanvasGestureExclusion.suppress() }
                 .onEnded { _ in CanvasGestureExclusion.releaseSoon() })
+        // Start-point exclusion (see CanvasGestureExclusion):
+        // the flag above alone raced the canvas gesture.
+        .canvasGestureExcluded("workspaceChips")
         .onAppear {
             // Keep the active tab in view (drawer opens on the
             // current pane's tab, which may sit off-screen).
