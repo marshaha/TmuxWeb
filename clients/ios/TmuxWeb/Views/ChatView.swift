@@ -242,16 +242,36 @@ struct ChatView: View {
         repinGeneration += 1
         let generation = repinGeneration
         for delay in delays {
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + delay) {
-                // Last message id, not only the sentinel:
-                // targeting a real row forces its
-                // materialization; the sentinel alone may
-                // never materialize (dist=nil in user log).
-                if let last = messages.last {
-                    proxy.scrollTo(last.id, anchor: .bottom)
+            // Stepped jumps, not one far scrollTo: from
+            // scrolled-up, a single scrollTo(last) on a
+            // LazyVStack with variable-height Markdown rows
+            // lands past the content on estimated heights
+            // and never corrects — blank chat, dist=nil
+            // (repro #635: scroll up, tap 回到最新, almost
+            // always white). Hopping through intermediate
+            // rows materializes each segment and refines
+            // the height estimate before the final jump.
+            let ids = messages.map(\.id)
+            let fractions = [0.5, 0.75, 0.9, 1.0]
+            for (step, fraction) in fractions.enumerated() {
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + delay
+                        + Double(step) * 0.07) {
+                    guard generation == repinGeneration,
+                          pinnedToBottom else { return }
+                    if fraction >= 1.0 {
+                        if let last = ids.last {
+                            proxy.scrollTo(last, anchor: .bottom)
+                        }
+                        proxy.scrollTo("chat-bottom",
+                                       anchor: .bottom)
+                    } else if !ids.isEmpty {
+                        let idx = min(ids.count - 1,
+                                      Int(Double(ids.count)
+                                          * fraction))
+                        proxy.scrollTo(ids[idx], anchor: .top)
+                    }
                 }
-                proxy.scrollTo("chat-bottom", anchor: .bottom)
             }
         }
         verifyRepin(proxy: proxy, generation: generation,
@@ -282,10 +302,27 @@ struct ChatView: View {
                 pinnedToBottom = false
                 return
             }
-            if let last = messages.last {
-                proxy.scrollTo(last.id, anchor: .bottom)
+            // Retry with the same stepped hops.
+            let ids = messages.map(\.id)
+            for (step, fraction) in [0.6, 0.85, 1.0].enumerated() {
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + Double(step) * 0.07) {
+                    guard generation == repinGeneration,
+                          pinnedToBottom else { return }
+                    if fraction >= 1.0 {
+                        if let last = ids.last {
+                            proxy.scrollTo(last, anchor: .bottom)
+                        }
+                        proxy.scrollTo("chat-bottom",
+                                       anchor: .bottom)
+                    } else if !ids.isEmpty {
+                        let idx = min(ids.count - 1,
+                                      Int(Double(ids.count)
+                                          * fraction))
+                        proxy.scrollTo(ids[idx], anchor: .top)
+                    }
+                }
             }
-            proxy.scrollTo("chat-bottom", anchor: .bottom)
             verifyRepin(proxy: proxy, generation: generation,
                         attempt: attempt + 1, after: 0.5)
         }
