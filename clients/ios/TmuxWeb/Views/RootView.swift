@@ -6,6 +6,35 @@ import SwiftUI
 /// (minimumDistance 0, before the canvas gesture's 12pt
 /// takeover threshold); the canvas gesture rejects the
 /// touch when it sees it.
+/// Sidebar list density (Settings, live preview there).
+enum ListDensity: String, CaseIterable, Identifiable {
+    case compact = "紧凑"
+    case standard = "标准"
+    case comfortable = "宽松"
+    var id: String { rawValue }
+    var rowHeight: CGFloat {
+        switch self {
+        case .compact: return 30
+        case .standard: return 36
+        case .comfortable: return 44
+        }
+    }
+    var sectionSpacing: CGFloat {
+        switch self {
+        case .compact: return 3
+        case .standard: return 6
+        case .comfortable: return 10
+        }
+    }
+    var rowVerticalPadding: CGFloat {
+        switch self {
+        case .compact: return 3
+        case .standard: return 6
+        case .comfortable: return 9
+        }
+    }
+}
+
 enum CanvasGestureExclusion {
     static var suppressed = false
     static func suppress() { suppressed = true }
@@ -697,6 +726,10 @@ struct PaneListView: View {
     /// logic), the main list just renders the chosen grouping.
     @AppStorage("sidebarGroupMode") private var groupModeRaw = GroupMode.host.rawValue
     @AppStorage("sidebarSegmentVisible") private var segmentVisible = false
+    @AppStorage("listDensity") private var densityRaw = ListDensity.compact.rawValue
+    private var density: ListDensity {
+        ListDensity(rawValue: densityRaw) ?? .compact
+    }
     private var groupMode: GroupMode {
         get { GroupMode(rawValue: groupModeRaw) ?? .host }
         nonmutating set { groupModeRaw = newValue.rawValue }
@@ -799,7 +832,7 @@ struct PaneListView: View {
         var message: String
     }
 
-    enum GroupMode: String, CaseIterable { case host = "主机", project = "项目", bot = "Bot" }
+    enum GroupMode: String, CaseIterable { case host = "主机", project = "项目", recent = "最近", bot = "Bot" }
     struct BotActivityTarget: Identifiable {
         var host: Host
         var group: BotGroup
@@ -1058,10 +1091,13 @@ struct PaneListView: View {
         } else if groupMode == .host {
             hostSections
             importedSection
+        } else if groupMode == .recent {
+            // 最近 is its own tab (left of Bot); pinned-first
+            // logic inside recentsSection is unchanged.
+            recentsSection
         } else {
             projectSections
         }
-        recentsSection
     }
 
     private var paneList: some View {
@@ -1076,8 +1112,8 @@ struct PaneListView: View {
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(Color.twGroupedBackground)
-        .environment(\.defaultMinListRowHeight, 36)
-        .listSectionSpacing(6)
+        .environment(\.defaultMinListRowHeight, density.rowHeight)
+        .listSectionSpacing(density.sectionSpacing)
         .contentMargins(.top, 2, for: .scrollContent)
         // Clear the floating tab bar so the last rows are
         // never half-covered.
@@ -1956,7 +1992,7 @@ struct PaneListView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+        .listRowInsets(EdgeInsets(top: density.rowVerticalPadding, leading: 16, bottom: density.rowVerticalPadding, trailing: 16))
         .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
         .listRowBackground(
             isCurrent(entry.pane)
