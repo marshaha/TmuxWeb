@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.108.16
+
+- iOS 移除 Chat/终端左右滑动切换（真机误触发太多）：删除 PaneDetailView 的 mode swipe 手势及设置中的开关，只保留顶栏 Chat|终端按钮切换；侧边栏拼接滑动、workspace tabs 横滚等其他手势不变。App 版本 0.108.16。
+
 ## 0.108.15
 
 - iOS 后台拉回输入法闪退修复（真机必现：拉回时输入法拉起又退出闪一下）：恢复改单次状态机——generation 令牌保证每次后台只调度一次恢复，恢复 in-flight 窗口内 refocusComposer（onAppear/生成完成/侧边栏通知）一律跳过，不再在 focus=true 与 willShow 之间 toggle 收/升键盘；scenePhase 回 active 且无待恢复时不再无条件 resign（此前前台抖动的第二次 active 边会把刚拉起的输入法退出）；inactive 抖动不覆盖 pending 恢复。日志新增 restore-scheduled/fired/deferred、active-no-resume、refocus-skipped-* 决策记录。App 版本 0.108.15。

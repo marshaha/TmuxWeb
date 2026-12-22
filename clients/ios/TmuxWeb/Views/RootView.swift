@@ -4097,8 +4097,6 @@ struct PaneDetailView: View {
     @State private var titleAlias: String?
     @State private var detailPanes: [Pane] = []
     @State private var chatTool: ChatToolRequest?
-    @State private var chipRowFrames: [CGRect] = []
-    @AppStorage("modeSwipeEnabled") private var modeSwipeEnabled = true
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.dismiss) private var dismiss
 
@@ -4166,7 +4164,7 @@ struct PaneDetailView: View {
         .toolbar(immersive ? .hidden : .visible, for: .tabBar)
         // Regular width keeps the segmented row (its own row below
         // the nav bar; as .principal it overlapped on iOS 26).
-        // Immersive drops it for the floating pill + swipe.
+        // Immersive uses the top Chat|终端 buttons only.
         .safeAreaInset(edge: .top, spacing: 0) {
             if !immersive {
                 Picker("", selection: $tab) {
@@ -4180,10 +4178,6 @@ struct PaneDetailView: View {
                 .padding(.horizontal)
                 .padding(.vertical, 4)
             }
-        }
-        .simultaneousGesture(immersive && modeSwipeEnabled ? modeSwipe : nil)
-        .onPreferenceChange(ChipRowFrameKey.self) {
-            chipRowFrames = $0
         }
         .toolbar {
             // Chat top bar is title + Chat|终端 only; tools live
@@ -4458,35 +4452,6 @@ struct PaneDetailView: View {
         .buttonStyle(.plain)
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.35)
-    }
-
-    /// Horizontal swipe switches Chat/终端: left → terminal,
-    /// right → chat. Simultaneous so vertical scrolling and
-    /// long-press menus are untouched; requires a clearly
-    /// horizontal, long travel, and rightward swipes must not
-    /// start in the back-gesture edge strip.
-    private var modeSwipe: some Gesture {
-        DragGesture(minimumDistance: 48, coordinateSpace: .global)
-            .onEnded { value in
-                let dx = value.translation.width
-                let dy = value.translation.height
-                // Drags starting on the chip rows above the
-                // composer only scroll that row, never switch
-                // mode (their horizontal scroll is the point).
-                guard !chipRowFrames.contains(where: {
-                          $0.insetBy(dx: -4, dy: -4)
-                              .contains(value.startLocation)
-                      }),
-                      abs(dx) > 84, abs(dy) < 52,
-                      abs(dx) > abs(dy) * 1.8 else { return }
-                if dx < 0, tab == .chat {
-                    withAnimation(.easeInOut(duration: 0.18)) { tab = .terminal }
-                } else if dx > 0, tab == .terminal,
-                          value.startLocation.x > 28,
-                          currentPane.hasChat {
-                    withAnimation(.easeInOut(duration: 0.18)) { tab = .chat }
-                }
-            }
     }
 
     private func switchTo(_ pane: Pane) {
