@@ -109,6 +109,11 @@ struct Pane: Decodable, Identifiable, Hashable {
     var command: String?
     var path: String?
     var provider: String?
+    /// Federation prefix ("" / nil for local + direct hosts);
+    /// relay candidates exclude prefixed panes, like web.
+    var prefix: String?
+    /// tmux target string (session:window.pane), for search.
+    var target: String?
     var botChat: String?
     /// tmux pane_pid (stringly-typed); harness restart-batch
     /// identity check needs it, like web harness-maintenance.
@@ -141,7 +146,7 @@ struct Pane: Decodable, Identifiable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, number, session, window, index, title, command, path, provider, capabilities, active
+        case id, number, session, window, index, title, command, path, provider, prefix, target, capabilities, active
         case hostId = "host_id"
         case hostName = "host_name"
         case windowName = "window_name"
@@ -167,6 +172,8 @@ struct Pane: Decodable, Identifiable, Hashable {
         command = c.flexibleString(forKey: .command)
         path = c.flexibleString(forKey: .path)
         provider = c.flexibleString(forKey: .provider)
+        prefix = c.flexibleString(forKey: .prefix)
+        target = c.flexibleString(forKey: .target)
         botChat = c.flexibleString(forKey: .botChat)
         panePid = c.flexibleString(forKey: .panePid)
         active = c.flexibleBool(forKey: .active)
