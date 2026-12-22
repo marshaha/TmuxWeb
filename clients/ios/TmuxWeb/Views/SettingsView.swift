@@ -13,6 +13,7 @@ struct SettingsView: View {
 
     @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
     @AppStorage("modeSwipeEnabled") private var modeSwipeEnabled = true
+    @AppStorage("listDensity") private var densityRaw = ListDensity.compact.rawValue
     @State private var settings: ServerSettings?
     @State private var version: String?
     @State private var baselineVersion: String?
@@ -155,6 +156,38 @@ struct SettingsView: View {
                 Text("与 Web 控制台共用同一偏好，切换会同步到服务器（/api/prefs）。")
             }
             Section("布局与偏好") {
+                Picker("列表密度", selection: $densityRaw) {
+                    ForEach(ListDensity.allCases) { d in
+                        Text(d.rawValue).tag(d.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                // Live preview: sample rows at the chosen density.
+                VStack(spacing: (ListDensity(rawValue: densityRaw)
+                                 ?? .compact).sectionSpacing) {
+                    ForEach(["#32 codex_tmuxweb", "#580 规划小托福评测",
+                             "#52 kimi"], id: \.self) { title in
+                        HStack(spacing: 10) {
+                            Circle().fill(.green)
+                                .frame(width: 8, height: 8)
+                            Text(title).font(.system(size: 15,
+                                                     weight: .medium))
+                                .lineLimit(1)
+                            Spacer()
+                            Text("localhost").font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(height: (ListDensity(rawValue: densityRaw)
+                                        ?? .compact).rowHeight)
+                        .background(Color.twSecondaryGroupedBackground,
+                                    in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+                .animation(.spring(response: 0.3, dampingFraction: 0.85),
+                           value: densityRaw)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                          bottom: 6, trailing: 16))
                 Toggle("左右滑动切换 Chat/终端", isOn: $modeSwipeEnabled)
                 Text("关闭后只能点顶栏 Chat|终端分段切换；输入框与快捷键区域始终不触发滑动切换。")
                     .font(.caption2).foregroundStyle(.secondary)
