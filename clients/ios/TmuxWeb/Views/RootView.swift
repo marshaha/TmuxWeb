@@ -150,6 +150,9 @@ struct MainTabView: View {
     @State private var currentPane: Pane?
     @State private var sidebarOpen = false
     @AppStorage("sidebarSegmentVisible") private var segmentVisible = false
+    /// Landscape sidebar width (pt), Settings slider with
+    /// live preview; portrait keeps its proportion.
+    @AppStorage("sidebarWidthLandscape") private var sidebarWidthLandscape = 300.0
     @State private var dragX: CGFloat = 0
     /// Direction lock for the open-canvas slide: once a touch
     /// reads vertical it is rejected for its whole lifetime;
@@ -198,7 +201,8 @@ struct MainTabView: View {
             // way to reclaim the width). Only wide portrait
             // (iPad) pins.
             let panelW = landscape
-                ? min(geo.size.width * 0.36, 300)
+                ? min(max(CGFloat(sidebarWidthLandscape), 200),
+                      geo.size.width * 0.65)
                 : min(geo.size.width * 0.86, 360)
             let pinned = !landscape && geo.size.width > 700
             let mainW = pinned ? geo.size.width - panelW
@@ -260,8 +264,14 @@ struct MainTabView: View {
             // you grab either surface). Simultaneous + direction
             // lock inside the gesture keeps list scrolling and
             // row swipes intact.
+            // Landscape closed: the 28pt edge strip alone did
+            // not reliably start the slide on device (nav
+            // stack + tab strip above Chat), so the whole
+            // surface also accepts a direction-locked
+            // rightward drag in landscape. Excluded rows
+            // (tabs/chips) still reject by start point.
             .simultaneousGesture(
-                sidebarOpen && !pinned
+                !pinned && (sidebarOpen || landscape)
                     ? slideGesture(panelW: panelW, lockDirection: true)
                     : nil)
         }
