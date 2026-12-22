@@ -305,6 +305,17 @@ struct ChatView: View {
     /// IME; leaving while not editing returns still not
     /// editing. Set only on the active->inactive edge.
     @State private var resumeComposerOnForeground = false
+    /// Single-restore state machine (0.108.15, foreground
+    /// IME flash 必现): exactly one scheduled restore per
+    /// backgrounding, identified by generation. Extra
+    /// scenePhase flaps around foregrounding (keyboard
+    /// window, app-switcher dismissal) must neither
+    /// schedule a second restore nor resign the one that
+    /// just raised — the old else-branch resigned on any
+    /// later active transition, and refocusComposer's
+    /// toggle could fire between focus=true and willShow.
+    @State private var restoreGeneration = 0
+    @State private var restoreInFlightUntil: Date?
     @State private var savedComposerCursor: Int?
     @State private var pasteboardHasImage = false
 
@@ -366,6 +377,25 @@ struct ChatView: View {
         // return restores focus only if it was held when
         // leaving, per the scenePhase handler below.
         guard scenePhase == .active else { return }
+        // A foreground restore owns focus right now: any
+        // refocus trigger landing between its focus=true
+        // and the keyboard's willShow would see focused &&
+        // !keyboardVisible and toggle false->true, which
+        // is exactly the raise-then-exit flash on return.
+        if let until = restoreInFlightUntil, Date() < until {
+            AppLog.log("keyboard", "refocus-skipped-restore-inflight "
+                       + "pane=\(pane.id) focused=\(composerFocused) "
+                       + "kbVisible=\(keyboardVisible)")
+            return
+        }
+        // Restore scheduled but not yet fired: let the
+        // scene handler raise it once, not onAppear /
+        // waiting / notification racing ahead of it.
+        if resumeComposerOnForeground {
+            AppLog.log("keyboard", "refocus-skipped-restore-pending "
+                       + "pane=\(pane.id)")
+            return
+        }
         // Toggling through false unconditionally resigns and
         // re-raises the keyboard on every call (appear, send,
         // generation end, sidebar return): willHide/willShow
@@ -1022,9 +1052,19 @@ struct ChatView: View {
                 // window came back blank (third-party IME
                 // white area). Draft text already persists
                 // per keystroke.
-                resumeComposerOnForeground = composerFocused
-                savedComposerCursor = composerFocused
-                    ? captureComposerCursor() : nil
+                // Flap guard: an inactive edge landing while
+                // a restore is still pending (focused is
+                // false only because we resigned on the way
+                // out) must not overwrite resume=true with
+                // false and lose the restore.
+                if resumeComposerOnForeground {
+                    AppLog.log("keyboard", "background-resign-skipped-pending "
+                               + "pane=\(pane.id)")
+                } else {
+                    resumeComposerOnForeground = composerFocused
+                    savedComposerCursor = composerFocused
+                        ? captureComposerCursor() : nil
+                }
                 if composerFocused {
                     composerFocused = false
                 }
@@ -1041,29 +1081,63 @@ struct ChatView: View {
                 // flag goes stale across suspension.
                 keyboardVisible = false
             } else if phase == .active {
-                keyboardVisible = false
                 if resumeComposerOnForeground {
                     // Was editing when leaving: raise the
-                    // IME again and put the cursor back.
+                    // IME exactly once and put the cursor
+                    // back. Consume the flag and bump the
+                    // generation before scheduling so flap
+                    // transitions cannot schedule a second
+                    // restore; the in-flight window blocks
+                    // refocus toggles until willShow lands.
                     resumeComposerOnForeground = false
+                    restoreGeneration += 1
+                    let generation = restoreGeneration
+                    restoreInFlightUntil =
+                        Date().addingTimeInterval(1.2)
+                    keyboardVisible = false
+                    AppLog.log("keyboard", "restore-scheduled "
+                               + "pane=\(pane.id) gen=\(generation)")
                     DispatchQueue.main.asyncAfter(
                         deadline: .now() + 0.35) {
+                        guard generation == restoreGeneration
+                        else { return }
                         guard scenePhase == .active else {
+                            // Left again before firing: re-arm
+                            // for the next foregrounding.
                             resumeComposerOnForeground = true
+                            restoreInFlightUntil = nil
+                            AppLog.log("keyboard", "restore-deferred "
+                                       + "pane=\(pane.id) gen=\(generation)")
                             return
                         }
+                        AppLog.log("keyboard", "restore-fired "
+                                   + "pane=\(pane.id) gen=\(generation) "
+                                   + "focused=\(composerFocused)")
                         composerFocused = true
                         for delay in [0.25, 0.6] {
                             DispatchQueue.main.asyncAfter(
                                 deadline: .now() + delay) {
+                                guard generation
+                                    == restoreGeneration,
+                                      scenePhase == .active
+                                else { return }
                                 restoreComposerCursor()
                             }
                         }
                     }
                 } else {
-                    // Was not editing when leaving: returning
-                    // must not enter the composer.
-                    composerFocused = false
+                    // Was not editing when leaving (or this
+                    // is a flap active edge after the single
+                    // restore already fired): do NOT resign
+                    // here. FocusState already reflects
+                    // not-editing; the old unconditional
+                    // composerFocused=false on every active
+                    // transition is what raised-then-exited
+                    // the IME 必现 on return.
+                    AppLog.log("keyboard", "active-no-resume "
+                               + "pane=\(pane.id) "
+                               + "focused=\(composerFocused) "
+                               + "kbVisible=\(keyboardVisible)")
                 }
             }
         }
