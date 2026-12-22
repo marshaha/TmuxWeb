@@ -414,7 +414,7 @@ struct MainTabView: View {
     private func sidebarColumn(panelW: CGFloat) -> some View {
         VStack(spacing: 0) {
             SessionSwitcherView(client: client, current: currentPane,
-                                panes: [],
+                                panes: [], sidebarVisible: sidebarOpen,
                                 onClose: { setSidebar(false) }) { pane in
                 select(pane)
             }
@@ -965,6 +965,10 @@ struct PaneListView: View {
     /// drawer; highlighted with a checkmark in the tree and as
     /// the active workspace tab.
     var embeddedCurrent: Pane? = nil
+    /// Drawer visibility from the shell canvas: opening the
+    /// sidebar from Chat reveals the current pane (web
+    /// inheritance — expand its session/window and locate it).
+    var sidebarVisible = false
     /// Drawer only: pane tap handler. Non-nil selects embedded
     /// mode.
     var onSelectEmbedded: ((Pane) -> Void)? = nil
@@ -1364,9 +1368,17 @@ struct PaneListView: View {
     }
 
     private var paneList: some View {
+        ScrollViewReader { proxy in
         List {
             listHeaderRows
             listSections
+        }
+        .onChange(of: sidebarVisible) { _, visible in
+            if visible { revealCurrent(proxy: proxy) }
+        }
+        .onChange(of: embeddedCurrent?.id) { _, _ in
+            if sidebarVisible { revealCurrent(proxy: proxy) }
+        }
         }
         // Orca/Muse language: grouped rounded cards on a
         // grouped background, sections separated by whitespace
@@ -3406,6 +3418,62 @@ struct PaneListView: View {
         .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
         .listRowBackground(paneRowBackground(pane))
         .contextMenu { paneMenu(pane) }
+        .id("pane-row-" + pane.id)
+    }
+
+    /// Web inheritance: opening the sidebar from Chat expands
+    /// the current pane's host/session/window (and its project /
+    /// bot group in those modes) and scrolls it into view,
+    /// instead of landing wherever the tree was left.
+    private func revealCurrent(proxy: ScrollViewProxy) {
+        guard isEmbedded, let current = embeddedCurrent else { return }
+        expandPath(to: current)
+        // Let the expansion render + the canvas slide settle,
+        // then locate; a second pass covers row-budget paging
+        // materializing late.
+        for delay in [0.4, 0.9] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                withAnimation(.easeInOut(duration: 0.3)) {
+                    proxy.scrollTo("pane-row-" + current.id,
+                                   anchor: .center)
+                }
+            }
+        }
+    }
+
+    private func expandPath(to pane: Pane) {
+        guard let host = hosts.first(where: {
+            ($0.panes ?? []).contains { $0.id == pane.id }
+        }) else { return }
+        var keys = ["host:\(host.id)"]
+        let session = ownerSession(pane)
+        keys.append("session:\(host.id)/\(session)")
+        keys.append("window:\(host.id)/\(session)/\(pane.window ?? "?"):\(pane.windowName ?? "")")
+        if pane.isBot {
+            let botId = (pane.botChat ?? "").split(separator: "/")
+                .first.map(String.init) ?? ""
+            keys.append("bot:\(host.id)/\(botId)")
+            let limitKey = "bot:\(host.id)/\(botId)"
+            if (botLimits[limitKey] ?? 8) < 1000 {
+                botLimits[limitKey] = 1000
+            }
+        }
+        for name in projects.projects(of: pane.id) {
+            keys.append("project:\(name)")
+        }
+        if projects.projects(of: pane.id).isEmpty {
+            keys.append("project:__none")
+        }
+        keys.append("recents")
+        for key in keys {
+            expanded.remove(key + "=0")
+            expanded.insert(key + "=1")
+            // Row-budget paging must not cap the located row out.
+            treeLimits[key] = 10000
+        }
+        treeLimits["hosts"] = 10000
+        UserDefaults.standard.set(Array(expanded),
+                                  forKey: "sidebarExpanded")
     }
 
     @ViewBuilder
@@ -4182,6 +4250,8 @@ struct PaneDetailView: View {
     @State private var showAgents = false
     @State private var showApprovals = false
     @State private var titleAlias: String?
+    @State private var showTitleRename = false
+    @State private var titleRenameText = ""
     @State private var detailPanes: [Pane] = []
     @State private var chatTool: ChatToolRequest?
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -4293,6 +4363,24 @@ struct PaneDetailView: View {
             case .search, .outline, .answer, .models: return
             }
             chatTool = nil
+        }
+        .alert("改对话名", isPresented: $showTitleRename) {
+            TextField("对话名称", text: $titleRenameText)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                let name = titleRenameText.trimmingCharacters(
+                    in: .whitespaces)
+                Task {
+                    if (try? await client.renameConversation(
+                        paneId: currentPane.id, name: name)) != nil {
+                        currentPane.customName = name.isEmpty
+                            ? nil : name
+                        titleAlias = nil
+                    }
+                }
+            }
+        } message: {
+            Text("留空恢复默认名称。")
         }
         .sheet(isPresented: $showFiles) {
             NavigationStack {
@@ -4406,6 +4494,13 @@ struct PaneDetailView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: 200, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) {
+                    titleRenameText = currentPane.customName
+                        ?? detailTitle
+                    showTitleRename = true
+                }
+                .accessibilityHint("双击改对话名")
             modeSwitch
             Spacer(minLength: 0)
             // Chat: title + Chat|终端 only, tools in composer +.
@@ -4597,11 +4692,13 @@ struct SessionSwitcherView: View {
     /// its own hosts (OfflineCache paints first, poll refreshes),
     /// so the caller's pane snapshot is no longer rendered.
     let panes: [Pane]
+    var sidebarVisible = false
     var onClose: (() -> Void)?
     let onSelect: (Pane) -> Void
 
     var body: some View {
         PaneListView(client: client, embeddedCurrent: current,
+                     sidebarVisible: sidebarVisible,
                      onSelectEmbedded: onSelect,
                      onCloseEmbedded: onClose)
     }
