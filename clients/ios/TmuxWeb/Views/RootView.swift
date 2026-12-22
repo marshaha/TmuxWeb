@@ -1,6 +1,13 @@
 import SwiftUI
 import UIKit
 
+extension Notification.Name {
+    /// Posted when the canvas slides back to the conversation
+    /// so Chat can re-activate its composer (the keyboard is
+    /// resigned while the sidebar is open).
+    static let refocusComposer = Notification.Name("refocusComposer")
+}
+
 struct RootView: View {
     @Environment(AppModel.self) private var model
 
@@ -39,6 +46,7 @@ struct MainTabView: View {
     @State private var importShareURL: String?
     @State private var needsBadge = 0
     @State private var page: ShellPage?
+    @State private var pageDragX: CGFloat = 0
     @State private var restored = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -120,18 +128,50 @@ struct MainTabView: View {
                     ? slideGesture(panelW: panelW, lockDirection: true)
                     : nil)
         }
-        .sheet(item: $page) { page in
+        // Full-screen pages, not sheets: a .large sheet still
+        // leaves the dimmed strip + rounded top (ui30-settings
+        // proved it after being reported as 全屏). Swipe left
+        // slides the page away back to the conversation; the
+        // small × is the explicit exit, no 关闭 pill.
+        .fullScreenCover(item: $page) { page in
             NavigationStack {
                 pageContent(page)
                     .navigationTitle(page.title)
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("关闭") { self.page = nil }
+                        twCompactItem(placement: .topBarLeading) {
+                            Button { self.page = nil } label: {
+                                CompactBarIcon(systemName: "xmark",
+                                               secondary: true)
+                            }
+                            .accessibilityLabel("关闭")
                         }
                     }
             }
-            .presentationDetents([.large])
+            .background(Color.twGroupedBackground)
+            .offset(x: pageDragX)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24)
+                    .onChanged { value in
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        // Direction lock: vertical scrolls and
+                        // horizontal rows keep their touches;
+                        // only a clear leftward drag moves it.
+                        if dx < 0 && abs(dx) > abs(dy) * 2 {
+                            pageDragX = dx
+                        }
+                    }
+                    .onEnded { value in
+                        if pageDragX < -80 {
+                            self.page = nil
+                        }
+                        withAnimation(.spring(response: 0.3,
+                                              dampingFraction: 0.85)) {
+                            pageDragX = 0
+                        }
+                    })
+            .onAppear { resignKeyboard() }
         }
         .sheet(isPresented: Binding(
             get: { shareSlug != nil },
@@ -296,7 +336,26 @@ struct MainTabView: View {
 
     // MARK: - slide gesture
 
+    private func resignKeyboard() {
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil, from: nil, for: nil)
+    }
+
     private func setSidebar(_ open: Bool) {
+        // The spliced canvas keeps Chat alive under the
+        // sidebar, so its keyboard would stay up and squeeze
+        // the sidebar into the top half (ui30-sidebar).
+        // Resign on open; hand focus back on return so the
+        // composer is active without a manual tap.
+        if open {
+            resignKeyboard()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                NotificationCenter.default.post(
+                    name: .refocusComposer, object: nil)
+            }
+        }
         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
             sidebarOpen = open
             dragX = 0
@@ -3909,16 +3968,19 @@ struct PaneDetailView: View {
                 stops: [
                     .init(color: Color.twSystemBackground,
                           location: 0),
-                    // Row sits at 0.60...0.80 of this 104pt
-                    // gradient: stay near-opaque through the
-                    // row, fade in the 20pt below it.
+                    // Row is 21pt tall centred in this 84pt
+                    // gradient offset -21: opaque through the
+                    // row, fade done ~10pt below it. The old
+                    // 104pt band faded 20pt into the content
+                    // and sliced the first visible line in
+                    // half at rest (ui30-open / terminal).
                     .init(color: Color.twSystemBackground
-                              .opacity(0.96), location: 0.80),
+                              .opacity(0.96), location: 0.88),
                     .init(color: Color.twSystemBackground
                               .opacity(0), location: 1),
                 ],
                 startPoint: .top, endPoint: .bottom)
-                .frame(height: 104)
+                .frame(height: 84)
                 .offset(y: -21)
                 .allowsHitTesting(false)
         }

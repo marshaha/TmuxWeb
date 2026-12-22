@@ -251,7 +251,7 @@ struct ChatView: View {
                             .onDisappear { atBottom = false }
                     }
                     .padding(.horizontal, 18)
-                    .padding(.top, 4)
+                    .padding(.top, 14)
                     .padding(.bottom, 10)
                 }
                 .onChange(of: messages.count) { _, newCount in
@@ -428,6 +428,10 @@ struct ChatView: View {
             }
         }
         .onAppear { refocusComposer() }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .refocusComposer)) { _ in
+            refocusComposer()
+        }
         .onChange(of: waiting) { _, nowWaiting in
             // Generation finished: hand the keyboard back so the
             // next message needs no manual tap to activate.
