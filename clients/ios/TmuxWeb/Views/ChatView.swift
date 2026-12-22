@@ -232,6 +232,28 @@ struct ChatView: View {
     @State private var bottomDistance: CGFloat?
     @State private var repinGeneration = 0
     @State private var scrollBox = ChatScrollBox()
+    /// Blank-screen self-check: message rows currently
+    /// materialized/on screen. msgs>0 with zero visible
+    /// sustained = the UI knows it shows nothing.
+    @State private var visibleMessageIds: Set<String> = []
+    @State private var blankSince: Date?
+    @State private var blankRecoveries = 0
+    @State private var renderGeneration = 0
+    @State private var showBlankHint = false
+    /// Non-lazy tail window: only the latest N messages
+    /// render, in a plain VStack, so every rendered row
+    /// is materialized and contentSize is real — no
+    /// LazyVStack height estimation to land the offset
+    /// past the content end on enter/switch/rotate
+    /// (ui40/ui41 blank, manual swipe revealed content).
+    /// 加载更早 expands the window; search shows all.
+    @State private var tailWindow = 40
+    private var displayedMessages: [ChatMessage] {
+        if showSearch || tailWindow >= messages.count {
+            return messages
+        }
+        return Array(messages.suffix(tailWindow))
+    }
     // Bottom positioning: defaultScrollAnchor(.bottom)
     // materializes the bottom first; scrollTo(sentinel)
     // alone on an unmaterialized LazyVStack bottom is a
@@ -419,7 +441,10 @@ struct ChatView: View {
             AppLog.log("scroll", "repin-sample pane=\(pane.id) "
                        + "msgs=\(messages.count) attempt=\(attempt) "
                        + "dist=\(dist.map { String(Int($0)) } ?? "nil")")
-            if let dist, dist <= 240 { return }
+            // Negative-large dist = offset past the real
+            // content end (LazyVStack estimated contentSize
+            // overshoot): blank viewport, not success.
+            if let dist, dist >= -80, dist <= 240 { return }
             if attempt >= 3 {
                 AppLog.log("scroll", "repin-verify-fail pane=\(pane.id) "
                            + "msgs=\(messages.count) dist="
@@ -463,10 +488,83 @@ struct ChatView: View {
             }
             atBottom = nowAtBottom
         }
-        if pinnedToBottom, distance > Self.bottomThreshold,
-           !showSearch, restoringAnchor == nil,
+        if distance < -80,
            scrollBox.scrollView?.isDragging != true {
+            // Offset sits past the real content end:
+            // estimated contentSize shrank after tail rows
+            // materialized, leaving a blank viewport
+            // (carryseed ui40: enter chat black, swipe
+            // reveals latest). Clamp back to the true
+            // bottom immediately, pinned or not.
+            AppLog.log("scroll", "clamp-past-bottom "
+                       + "pane=\(pane.id) dist=\(Int(distance)) "
+                       + "msgs=\(messages.count)")
             scrollBox.scrollToBottom()
+        } else if pinnedToBottom,
+                  distance > Self.bottomThreshold,
+                  !showSearch, restoringAnchor == nil,
+                  scrollBox.scrollView?.isDragging != true {
+            scrollBox.scrollToBottom()
+        }
+    }
+
+    /// Self-check loop: messages exist but none visible
+    /// for >1.2s while foregrounded = blank screen.
+    /// Escalate recovery: clamp offset to true bottom,
+    /// scrollTo last message, then force re-render of
+    /// the stack. Every step logged for one-tap feedback.
+    private func blankWatchdog(proxy: ScrollViewProxy) async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard scenePhase == .active, !messages.isEmpty,
+                  lastViewportHeight >= 80 || lastViewportHeight == 0
+            else { blankSince = nil; continue }
+            if !visibleMessageIds.isEmpty {
+                if blankSince != nil {
+                    AppLog.log("blank", "recovered pane=\(pane.id) "
+                               + "visible=\(visibleMessageIds.count) "
+                               + "msgs=\(messages.count) "
+                               + "recoveries=\(blankRecoveries)")
+                }
+                blankSince = nil
+                blankRecoveries = 0
+                continue
+            }
+            if blankSince == nil {
+                blankSince = Date()
+                continue
+            }
+            guard Date().timeIntervalSince(blankSince!) > 1.2
+            else { continue }
+            blankRecoveries += 1
+            AppLog.log("blank", "detected pane=\(pane.id) "
+                       + "msgs=\(messages.count) visible=0 "
+                       + "dist=\(scrollBox.distanceToBottom.map { String(Int($0)) } ?? "nil") "
+                       + "attempt=\(blankRecoveries)")
+            showBlankHint = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                showBlankHint = false
+            }
+            switch blankRecoveries {
+            case 1:
+                if !scrollBox.scrollToBottom(),
+                   let last = messages.last?.id {
+                    proxy.scrollTo(last, anchor: .bottom)
+                }
+            case 2:
+                if let last = messages.last?.id {
+                    proxy.scrollTo(last, anchor: .bottom)
+                }
+                scrollBox.scrollToBottom()
+            default:
+                renderGeneration += 1
+                blankRecoveries = 0
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.3) {
+                    scrollBox.scrollToBottom()
+                }
+            }
+            blankSince = Date()
         }
     }
 
@@ -477,12 +575,31 @@ struct ChatView: View {
                 GeometryReader { geo in
                 ZStack(alignment: .bottomTrailing) {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 16) {
                         Color.clear.frame(height: 1)
                             .id("chat-top")
-                        if hasMore {
+                        if hasMore || tailWindow < messages.count {
                             Button(loadingEarlier ? "加载中…" : "加载更早消息") {
-                                Task { await loadEarlier(proxy: proxy) }
+                                if tailWindow < messages.count {
+                                    // Reveal already-loaded
+                                    // history first, anchored
+                                    // on the current first row.
+                                    let anchor = displayedMessages.first?.id
+                                    restoringAnchor = anchor
+                                    tailWindow += 40
+                                    if let anchor {
+                                        DispatchQueue.main.asyncAfter(
+                                            deadline: .now() + 0.1) {
+                                            proxy.scrollTo(anchor,
+                                                           anchor: .top)
+                                            restoringAnchor = nil
+                                        }
+                                    } else {
+                                        restoringAnchor = nil
+                                    }
+                                } else {
+                                    Task { await loadEarlier(proxy: proxy) }
+                                }
                             }
                             .font(.caption)
                             .disabled(loadingEarlier)
@@ -490,7 +607,7 @@ struct ChatView: View {
                         }
                         let hitIds = searchHitIds
                         let pieces = searchPieces
-                        ForEach(RelayTimeline.build(messages: messages, calls: relayCalls)) { item in
+                        ForEach(RelayTimeline.build(messages: displayedMessages, calls: relayCalls)) { item in
                             switch item {
                             case .message(let message):
                                 MessageRow(client: client, pane: pane, message: message,
@@ -500,6 +617,12 @@ struct ChatView: View {
                                            highlightStrong: message.id == currentSearchHitId,
                                            onEdit: { draft = $0 })
                                     .id(message.id)
+                                    .onAppear {
+                                        visibleMessageIds.insert(message.id)
+                                    }
+                                    .onDisappear {
+                                        visibleMessageIds.remove(message.id)
+                                    }
                             case .relay(let call):
                                 RelayLedgerCard(client: client, pane: pane, call: call)
                                     .id(item.id)
@@ -558,6 +681,7 @@ struct ChatView: View {
                             handleScrollMetrics(distance)
                         }
                     }
+                    .id(renderGeneration)
                 }
                 .defaultScrollAnchor(.bottom)
                 // Entering any chat lands on the latest
@@ -575,6 +699,7 @@ struct ChatView: View {
                                       delays: [0.0, 0.15, 0.45])
                     }
                 }
+                .task { await blankWatchdog(proxy: proxy) }
                 .onReceive(NotificationCenter.default.publisher(
                     for: UIResponder.keyboardWillShowNotification)) { note in
                     let h = (note.userInfo?[
@@ -695,6 +820,19 @@ struct ChatView: View {
                             .shadow(radius: 3)
                     }
                     .padding(12)
+                }
+                if showBlankHint {
+                    Text("检测到空白，正在恢复…")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .shadow(radius: 3)
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity,
+                               alignment: .top)
+                        .padding(.top, 8)
+                        .allowsHitTesting(false)
                 }
                 if let error {
                     // Overlay, not a VStack row: an in-flow
