@@ -8,7 +8,18 @@ enum APIError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .unauthorized: return "凭据失效，请重新配置服务器"
-        case .http(let code, let detail): return "服务器返回 \(code)：\(detail)"
+        case .http(let code, let detail):
+            // Empty body (bare 500 from a proxy / crashed
+            // handler) must not render as the truncated
+            // "服务器返回 500：" seen in ui37.
+            let trimmed = detail.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return code == 0
+                    ? "请求失败（服务器无详情），请稍后重试"
+                    : "服务器返回 \(code)（无详情），请稍后重试"
+            }
+            return "服务器返回 \(code)：\(trimmed)"
         case .badURL: return "服务器地址无效"
         }
     }

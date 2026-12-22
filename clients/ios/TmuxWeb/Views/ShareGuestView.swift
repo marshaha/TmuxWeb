@@ -353,7 +353,13 @@ struct ShareGuestError: LocalizedError {
     var status: Int?
     var message: String
     var errorDescription: String? {
-        if let status { return "服务器返回 \(status)：\(message)" }
+        if let status {
+            let trimmed = message.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            return trimmed.isEmpty
+                ? "服务器返回 \(status)（无详情），请稍后重试"
+                : "服务器返回 \(status)：\(trimmed)"
+        }
         return message
     }
 }
