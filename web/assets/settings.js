@@ -116,6 +116,19 @@
   .ts-relay .ts-choice input{width:16px;height:16px;margin:0;accent-color:var(--accent)}
   .ts-relay .ts-field{margin-top:8px}
   .ts-relay .ts-route{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-block:6px}
+  .ts-relay input[type=search]{min-width:0;width:100%;color:var(--ink)}
+  .ts-targets{max-height:min(216px,32vh);overflow:auto;border-radius:10px;background:var(--card);border:1px solid var(--line)}
+  .ts-targets label:not([hidden]){display:flex;align-items:center;gap:8px;padding:6px 10px;min-height:44px;box-sizing:border-box;cursor:pointer}
+  .ts-targets label:has(:checked){background:color-mix(in srgb,var(--accent) 12%,transparent)}
+  .ts-targets input{flex:none;width:16px;height:16px;margin:0;accent-color:var(--accent)}
+  .ts-targets span{display:grid;min-width:0;gap:2px}
+  .ts-targets b,.ts-targets small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ts-targets em{flex:none;margin-left:auto;font-style:normal;color:var(--muted);font-size:11px}
+  .ts-targets small{color:var(--muted);font-size:11px}
+  .ts-targets p{padding:10px;margin:0}
+  .ts-picked{display:flex;gap:5px;flex-wrap:wrap;margin-top:6px}
+  .ts-picked button{font:inherit;color:var(--ink);border:1px solid var(--line);border-radius:20px;
+    background:var(--card);min-height:32px;cursor:pointer;padding:0 10px}
   .ts-route span{flex:1 1 120px;min-width:0}
   .ts-plugin[data-bot] .ts-btn{flex:none;white-space:nowrap;max-width:100%}
   .ts-bot-mail:focus{border-color:var(--accent,#c96442)}
@@ -913,40 +926,123 @@
 
   // ---------------------------------------------------------------- external bots
   const relayLabels = {send_agent:'发送与委派', ask_agent:'提问', send_file:'上传文件'};
+  function pickedRoutes(panel) {
+    return [...panel.querySelectorAll('[data-target]:checked')].map(box=>box.value);
+  }
+
+  function showPicked(panel) {
+    const picked = pickedRoutes(panel);
+    panel.querySelector('.ts-picked').innerHTML = picked.map(target=>
+      `<button type="button" data-unpick="${target}" aria-label="取消选择 ${target}">${target} ×</button>`).join('');
+    panel.querySelector('[data-route-add]').textContent = picked.length ? `授权所选（${picked.length}）` : '授权所选';
+  }
+
+  function filterRoutes(panel) {
+    const query = panel.querySelector('[data-route-number]').value.trim().toLowerCase();
+    const terms = window.TmuxSearch?.tokens(query) ?? query.split(/\s+/);
+    const list = panel.querySelector('.ts-targets');
+    if (!list.querySelector('p')) return;
+    let count = 0;
+    for (const row of list.querySelectorAll('label')) {
+      const match = terms.every(term=>/^#?\d+$/.test(term)
+        ? row.dataset.number.startsWith(term.replace(/^#/, ''))
+        : (window.TmuxSearch?.matches(row.searchText,term) ?? row.searchText.includes(term)));
+      row.hidden = !match;
+      if (match) count++;
+    }
+    list.scrollTop = 0;
+    list.querySelector('p').hidden = count > 0;
+    panel.querySelector('[data-route-count]').textContent = count ? `找到 ${count} 个会话` : '';
+  }
+
+  function routeChoices(panel, hosts) {
+    const selected = new Set(pickedRoutes(panel));
+    const list = panel.querySelector('.ts-targets');
+    const rows = [];
+    for (const host of hosts) {
+      if (host.kind === 'fed' || host.status === 'offline') continue;
+      for (const p of host.panes || []) {
+        if (p.prefix || !/^[1-9]\d{0,4}$/.test(p.number) || !['hermes','kimi','codex','claude'].includes(p.provider)) continue;
+        const target = '#'+p.number;
+        const title = window.TmuxRecents?.displayName?.(p) || p.custom_name || p.title || p.session || p.target;
+        const detail = [host.name || host.id,p.session,p.provider].filter(Boolean).join(' · ');
+        const row = document.createElement('label');
+        row.dataset.number = p.number;
+        row.searchText = [target,title,detail,p.custom_name,p.title,p.window_name,p.target,p.path].join(' ').toLowerCase();
+        row.innerHTML = `<input type="checkbox" data-target value="${target}" ${selected.has(target)?'checked':''}>
+          <span><b>${target} · ${esc(title || p.provider)}</b><small>${esc(detail)}</small></span><em hidden>已授权</em>`;
+        rows.push(row);
+      }
+    }
+    const empty = document.createElement('p');
+    empty.textContent = '没有匹配的会话。仅显示本机和直属主机的 Agent。';
+    list.replaceChildren(...rows.sort((a,b)=>b.dataset.number-a.dataset.number),empty);
+    filterRoutes(panel);
+    showPicked(panel);
+  }
+
+  function renderRoutes(panel, agents) {
+    const granted = new Set(agents.map(agent=>agent.target));
+    for (const row of panel.querySelectorAll('.ts-targets label')) {
+      row.querySelector('em').hidden = !granted.has('#'+row.dataset.number);
+    }
+    panel.querySelector('[data-routes]').innerHTML=agents.length ? agents.map(row=>
+      `<div class="ts-route"><span>${esc(row.target)} · ${esc(row.provider)} · ${esc(row.tools.map(k=>relayLabels[k]).join('、'))}</span>
+      <button type="button" class="ts-btn danger" data-revoke="${esc(row.target)}">撤销</button></div>`).join('') :
+      '<p class="ts-hint">尚未授权任何会话</p>';
+  }
+
   async function botRoutes(panel, action, revoke) {
     if (panel.dataset.busy) return;
     const name = panel.closest('[data-bot]').dataset.bot;
     const url = '/api/ext-bots/'+encodeURIComponent(name)+'/relay';
     const state = panel.querySelector('[data-route-note]');
-    const input = panel.querySelector('[data-route-number]');
-    const checks = [...panel.querySelectorAll('input[type=checkbox]')];
-    let options;
+    const checks = [...panel.querySelectorAll('.ts-choice input')];
+    const targets = revoke ? [revoke] : pickedRoutes(panel);
+    const tools = revoke ? [] : checks.filter(c=>c.checked).map(c=>c.value);
     if (action) {
-      const target = revoke || '#'+input.value.trim().replace(/^#/, '');
-      const tools = revoke ? [] : checks.filter(c=>c.checked).map(c=>c.value);
-      if (!/^#[1-9][0-9]{0,4}$/.test(target)) return note(state, '请输入有效的 Agent 编号', 'bad');
+      if (!targets.length) return note(state, '请先勾选目标会话', 'bad');
       if (!revoke && !tools.length) return note(state, '请至少勾选一项权限', 'bad');
-      if (!confirm(revoke ? `撤销 ${name} 对 ${target} 的授权？` :
-          `允许 ${name} 对 ${target} 执行以下操作？\n${tools.map(k=>relayLabels[k]).join('、')}\n将替换此目标原有的权限。`)) return;
-      options={method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({target,tools})};
+      if (!confirm(revoke ? `撤销 ${name} 对 ${revoke} 的授权？` :
+          `允许 ${name} 联系 ${targets.join('、')}？\n${tools.map(k=>relayLabels[k]).join('、')}\n仅替换所选会话原有的权限。`)) return;
     }
     panel.dataset.busy='1';
-    panel.querySelector('fieldset').disabled=true;
-    panel.querySelectorAll('button').forEach(b=>b.disabled=true);
+    panel.querySelectorAll('fieldset,button').forEach(b=>b.disabled=true);
     note(state, action?'正在核对授权…':'读取中…');
     try {
-      const result=await api(url,options);
-      panel.querySelector('[data-routes]').innerHTML=result.agents.length ? result.agents.map(row=>
-        `<div class="ts-route"><span>${esc(row.target)} · ${esc(row.provider)} · ${esc(row.tools.map(k=>relayLabels[k]).join('、'))}</span>
-        <button type="button" class="ts-btn danger" data-revoke="${esc(row.target)}">撤销</button></div>`).join('') :
-        '<p class="ts-hint">尚未授权任何会话</p>';
-      if(action) {input.value=''; checks.forEach(c=>c.checked=false);}
-      note(state, action?(revoke?'已撤销':'已授权'):'', 'good');
+      if (!action) {
+        const hosts = window.TmuxSidebar?.hosts;
+        const directory = hosts?.length ? Promise.resolve({hosts}) : api('/api/hosts');
+        const [access, catalog] = await Promise.allSettled([api(url), directory]);
+        if (catalog.status === 'fulfilled') routeChoices(panel,catalog.value.hosts);
+        else panel.querySelector('.ts-targets').textContent = '会话列表加载失败，请重新展开。';
+        if (access.status === 'rejected') throw access.reason;
+        renderRoutes(panel,access.value.agents);
+        return note(state,'');
+      }
+      const failed = [];
+      let latest;
+      for (const [index,target] of targets.entries()) {
+        if (!revoke) note(state,`正在授权 ${target}（${index+1}/${targets.length}）`);
+        try {
+          latest = await api(url,{method:'PUT',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({target,tools})});
+          const box = panel.querySelector(`[data-target][value="${target}"]`);
+          if (box) box.checked = false;
+        } catch (error) { failed.push(target+' '+error.message); }
+      }
+      if (latest) renderRoutes(panel,latest.agents);
+      showPicked(panel);
+      if (!revoke) {
+        panel.querySelector('[data-route-number]').value='';
+        filterRoutes(panel);
+      }
+      if (failed.length) return note(state,`成功 ${targets.length-failed.length}/${targets.length}，未完成 ${failed.join('、')}`, 'bad');
+      note(state, revoke?'已撤销':`已授权 ${targets.length} 个会话，可继续添加`, 'good');
     } catch (e) {note(state,e.message,'bad');}
     finally {
       delete panel.dataset.busy;
-      panel.querySelector('fieldset').disabled=false;
-      panel.querySelectorAll('button').forEach(b=>b.disabled=false);
+      panel.querySelectorAll('fieldset,button').forEach(b=>b.disabled=false);
     }
   }
 
@@ -971,13 +1067,18 @@
           <summary>Relay 权限</summary>
           <p class="ts-hint">MCP 地址 <code>${esc(location.origin)}/mcp</code>，使用此机器人的凭证。</p>
           <div data-routes></div>
-          <label class="ts-field">目标 Agent 编号<input type="text" inputmode="numeric" autocomplete="off"
-            maxlength="6" placeholder="#618" data-route-number></label>
+          <fieldset><legend>目标会话 · 可多选</legend>
+            <label class="ts-field">搜索会话<input type="search" autocomplete="off" spellcheck="false"
+              placeholder="#618、618、名称、主机或工具" data-route-number></label>
+            <div class="ts-targets"><p>读取会话中…</p></div>
+            <div class="ts-picked"></div>
+            <small aria-live="polite" data-route-count></small>
+          </fieldset>
           <fieldset><legend>允许的操作</legend>
             ${Object.entries(relayLabels).map(([key,text])=>`<label class="ts-choice"><input type="checkbox" value="${key}">${text}</label>`).join('')}
           </fieldset>
           <p class="ts-hint">仅授权可信机器人。目标 Agent 可能执行命令。重新授权或撤销后，原任务结果将不可查询。</p>
-          <div class="ts-btns"><button type="button" class="ts-btn primary" data-route-add>授权此会话</button></div>
+          <div class="ts-btns"><button type="button" class="ts-btn primary" data-route-add>授权所选</button></div>
           <p role="status" class="ts-state" data-route-note></p>
         </details>
       </div>`).join('') : '<p class="ts-hint">还没有登记外部机器人。</p>';
@@ -1558,15 +1659,38 @@
     $('ts-mail-save').addEventListener('click', saveMail);
     $('ts-bots').addEventListener('input', event => {
       if (event.target.matches('[data-bot-email]')) checkBotEmail(event.target);
+      if (event.target.matches('[data-route-number]')) filterRoutes(event.target.closest('.ts-relay'));
+      if (event.target.matches('[data-target]')) showPicked(event.target.closest('.ts-relay'));
     });
     $('ts-bots').addEventListener('toggle', event => {
       if(event.target.matches('.ts-relay') && event.target.open) botRoutes(event.target,false);
     },true);
     $('ts-bots').addEventListener('keydown', event => {
-      if(event.key==='Enter' && event.target.matches('[data-route-number]')) event.preventDefault();
+      if (event.key==='Enter' && !event.isComposing && event.target.matches('[data-route-number]')) {
+        event.preventDefault();
+        const panel = event.target.closest('.ts-relay');
+        const query = event.target.value.trim();
+        const visible = [...panel.querySelectorAll('label:not([hidden]) > [data-target]')];
+        const exact = visible.find(box=>box.value==='#'+query.replace(/^#/, ''));
+        const box = /^#?\d+$/.test(query) ? exact : visible.length===1 && visible[0];
+        if (query && box) {
+          box.checked=true;
+          showPicked(panel);
+          event.target.value='';
+          filterRoutes(panel);
+        }
+      }
       if (event.key === 'Enter' && event.target.matches('[data-bot-email]')) { event.preventDefault(); setBotEmail(event.target); }
     });
     $('ts-bots').addEventListener('click', event => {
+      const remove = event.target.closest('[data-unpick]');
+      if (remove) {
+        const panel = remove.closest('.ts-relay');
+        panel.querySelector(`[data-target][value="${remove.dataset.unpick}"]`).checked=false;
+        showPicked(panel);
+        panel.querySelector('[data-route-number]').focus();
+        return;
+      }
       const access = event.target.closest('[data-route-add],[data-revoke]');
       if(access) return botRoutes(access.closest('.ts-relay'), true, access.dataset.revoke);
       const button = event.target.closest('[data-bot-remove]');

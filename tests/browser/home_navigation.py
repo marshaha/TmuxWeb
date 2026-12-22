@@ -20,6 +20,8 @@ def main():
             sidebar_errors = []
             page.on("pageerror", lambda error: sidebar_errors.append(str(error)) if "projectPaneRef" in str(error) else None)
             writes = []
+            grants = {}
+            attempts = []
             version_reads = []
             job = {}
             batch = {}
@@ -45,9 +47,9 @@ def main():
                     return req.fulfill(json={"names":["回归"],"memberships":{"test-node~%100":["回归"]}})
                 if url.path == "/api/hosts":
                     return req.fulfill(json={"hosts":[{"id":"test-node","name":"Test node",
-                        "panes":[{"id":"test-node~%99","provider":"codex","session":"test","title":"A"*100},
-                                 {"id":"test-node~%100","provider":"codex","session":"other"},
-                                 {"id":"test-node~%101","provider":"hermes","session":"hermes"}]}]})
+                        "panes":[{"id":"test-node~%99","provider":"codex","number":61,"session":"test","title":"A"*100},
+                                 {"id":"test-node~%100","provider":"codex","number":125,"session":"other","custom_name":"編譯服務"},
+                                 {"id":"test-node~%101","provider":"hermes","number":618,"session":"hermes"}]}]})
                 if url.path == "/api/hosts/test-node/harnesses":
                     if req.request.method == "POST":
                         writes.append(req.request.post_data_json)
@@ -69,10 +71,16 @@ def main():
                 if url.path == "/api/ext-bots/dot/relay":
                     if req.request.method=="PUT":
                         data=req.request.post_data_json
-                        assert data["target"]=="#618" and data["tools"] in (["send_agent","send_file"],[])
+                        target=data["target"]
+                        attempts.append(target)
+                        assert target in ("#618","#125","#61") and data["tools"] in (["send_agent","send_file"],[])
+                        if target=="#125" and attempts.count(target)==1:
+                            return req.fulfill(status=409,json={"detail":"目标已变化"})
                         if data["tools"]:
-                            return req.fulfill(json={"agents":[dict(data,provider="hermes")]})
-                    return req.fulfill(json={"agents":[]})
+                            grants[target]=dict(data,provider="hermes" if target=="#618" else "codex")
+                        else:
+                            grants.pop(target,None)
+                    return req.fulfill(json={"agents":list(grants.values())})
                 if url.path.startswith("/api/ext-bots"):
                     response = client.request(req.request.method, url.path, content=req.request.post_data_buffer,
                                               headers={"Content-Type":"application/json"})
@@ -240,20 +248,58 @@ def main():
             row=page.locator('#ts-bots [data-bot="dot"]')
             expect(row).to_contain_text("信箱是空的")
             assert row.evaluate("e=>e.getBoundingClientRect().right<=innerWidth") and access.evaluate("e=>e.getBoundingClientRect().right<=innerWidth")
+            page.evaluate("""() => window.TmuxSidebar.hosts.push(
+                {kind:'fed',panes:[{number:618,provider:'codex',title:'duplicate'}]},
+                {kind:'local',panes:[{number:619,command:'bash'}]})""")
             row.get_by_text("Relay 权限",exact=True).click()
             expect(row).to_contain_text("尚未授权任何会话")
-            row.get_by_label("目标 Agent 编号").fill("618")
+            search=row.get_by_label("搜索会话")
+            search.fill("61")
+            expect(row.locator("[data-target]:visible")).to_have_count(2)
+            search.press("Enter")
+            expect(row.get_by_label("取消选择 #61",exact=True)).to_be_visible()
+            row.get_by_label("取消选择 #61",exact=True).click()
+            search.fill("#618")
+            found=row.locator("[data-target]:visible")
+            expect(found).to_have_count(1)
+            if width==390:
+                found.tap()
+            else:
+                found.click()
+            search.fill("test 编译")
+            expect(found).to_have_count(1)
+            search.press("Enter")
+            expect(row.locator(".ts-picked button")).to_have_count(2)
+            search.fill("no-such-window")
+            expect(row).to_contain_text("没有匹配的会话")
+            search.fill("618")
+            expect(found).to_be_checked()
+            assert not attempts
             row.get_by_label("发送与委派").focus()
             page.keyboard.press("Space")
             row.get_by_text("上传文件",exact=True).click()
-            page.once("dialog",lambda dialog:dialog.accept())
-            row.get_by_role("button",name="授权此会话").click()
+            def confirm_grants():
+                page.once("dialog",lambda dialog:dialog.accept())
+                row.get_by_role("button",name="授权所选").click()
+            confirm_grants()
             expect(row).to_contain_text("#618 · hermes · 发送与委派、上传文件")
-            assert row.evaluate("""r=>[r,...r.querySelectorAll('button,label,fieldset,summary,.ts-route')].every(el=>
+            expect(row).to_contain_text("#125 目标已变化")
+            expect(row.locator(".ts-picked button")).to_have_count(1)
+            confirm_grants()
+            expect(row).to_contain_text("已授权 1 个会话")
+            assert attempts.count("#618")==1 and attempts.count("#125")==2
+            search.fill("61")
+            search.press("Enter")
+            confirm_grants()
+            expect(row.locator(".ts-route")).to_have_count(3)
+            expect(row.locator(".ts-targets em:visible")).to_have_count(3)
+            assert set(grants)=={"#618","#125","#61"}
+            assert row.evaluate("""r=>[r,...r.querySelectorAll('button,label,fieldset,summary,.ts-route,.ts-targets')].every(el=>
                 el.scrollWidth<=el.clientWidth+1 && el.getBoundingClientRect().right<=innerWidth+1)""")
             page.once("dialog",lambda dialog:dialog.accept())
-            row.get_by_role("button",name="撤销").click()
+            row.locator(".ts-route").filter(has_text="#618").get_by_role("button",name="撤销").click()
             expect(row).to_contain_text("已撤销")
+            assert set(grants)=={"#125","#61"}
             # A bot that is not always running is woken by mail: the sending account, then the bot's address.
             expect(row).to_contain_text("未设邮件通知")
             page.locator("#ts-mail-host").fill("smtp.163.com")

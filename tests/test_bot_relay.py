@@ -71,6 +71,25 @@ class BotRelayTests(unittest.TestCase):
         self.assertEqual(self.mcp("list_agents",{},self.register("other")),{"agents":[]})
         self.assertEqual(self.tm.sent,[])
 
+    def test_multiple_targets_keep_independent_permissions(self):
+        self.tm.panes.append(dict(self.tm.panes[0], id="%5", session="second", pane_pid="4040405"))
+        hosts = self.owner.get("/api/hosts?refresh=1").json()["hosts"]
+        second = next("#"+str(p["number"]) for h in hosts for p in h.get("panes",[]) if p["id"]=="%5")
+        first = self.handle
+        self.grant("ask_agent")
+        self.handle = second
+        self.grant("send_agent")
+        routes = self.mcp("list_agents",{})["agents"]
+        self.assertEqual({r["handle"]:r["tools"] for r in routes},
+                         {first:["ask_agent"], second:["send_agent"]})
+        self.assertEqual(self.call("send_agent",**self.task).status_code,403)
+        self.handle = first
+        self.grant()
+        self.assertEqual([r["handle"] for r in self.mcp("list_agents",{})["agents"]], [second])
+        sent = self.call("send_agent",target=second,text="status",request_id="second-only")
+        self.assertEqual(sent.json().get("status"),"submitted",sent.text)
+        self.assertEqual([row[0] for row in self.tm.sent], ["%5"])
+
     def test_retry_result_isolation_and_revocation(self):
         self.grant("send_agent")
         first=self.mcp("send_agent",self.task)
