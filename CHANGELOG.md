@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.108.15
+
+- iOS 后台拉回输入法闪退修复（真机必现：拉回时输入法拉起又退出闪一下）：恢复改单次状态机——generation 令牌保证每次后台只调度一次恢复，恢复 in-flight 窗口内 refocusComposer（onAppear/生成完成/侧边栏通知）一律跳过，不再在 focus=true 与 willShow 之间 toggle 收/升键盘；scenePhase 回 active 且无待恢复时不再无条件 resign（此前前台抖动的第二次 active 边会把刚拉起的输入法退出）；inactive 抖动不覆盖 pending 恢复。日志新增 restore-scheduled/fired/deferred、active-no-resume、refocus-skipped-* 决策记录。App 版本 0.108.15。
+
 ## 0.108.14
 
 - iOS Chat 尾部窗口非懒渲染（ui41：自检能检出空白但自动恢复无效，进入/切换/旋转自动定位全落空白，手动下滑才见内容）：只渲染最新 40 条于普通 VStack，行全部物化、contentSize 真实，不再有 LazyVStack 高度估算把 offset 推过内容末端；「加载更早消息」先展开窗口（锚定当前首行）再拉服务端历史，搜索时显示全部。白屏提示文案改「正在恢复…」。App 版本 0.108.14。
