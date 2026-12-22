@@ -20,16 +20,20 @@ var highlightStrong = false
 /// the server; nil renders a placeholder. http(s) images load
 /// directly and never hit the resolver.
 var imageResolver: ((String) async -> UIImage?)? = nil
+/// Narrow-cell rendering (grid workspace ~170pt): smaller type,
+/// tighter spacing/indent; code and tables already scroll
+/// horizontally so they never break the cell layout.
+var compact = false
 
 var body: some View {
-VStack(alignment:.leading, spacing: 5) {
+VStack(alignment:.leading, spacing: compact ? 3 : 5) {
 ForEach(Array(MarkdownBlock.parse(text).enumerated()), id: \.offset) { _, block in
 blockView(block)
 }
 }
 .frame(maxWidth:.infinity, alignment:.leading)
-.font(.system(size: 15.5))
-.lineSpacing(3)
+.font(.system(size: compact ? 12 : 15.5))
+.lineSpacing(compact ? 1.5 : 3)
 }
 
 @ViewBuilder
@@ -47,23 +51,25 @@ Text(inline(content))
 case .code(let language, let code):
 CodeBlockView(language: language, code: code,
               highlightPieces: highlightPieces,
-              highlightStrong: highlightStrong)
+              highlightStrong: highlightStrong,
+              compact: compact)
 case .image(let alt, let source):
 MarkdownImageView(alt: alt, source: source, resolver: imageResolver)
 case .table(let header, let rows):
 TableBlockView(header: header, rows: rows,
                highlightPieces: highlightPieces,
-               highlightStrong: highlightStrong)
+               highlightStrong: highlightStrong,
+               compact: compact)
 case .listItem(let marker, let content, let indent):
 HStack(alignment:.top, spacing: 6) {
 Text(marker)
-.font(.system(size: 14).monospaced())
+.font(.system(size: compact ? 11 : 14).monospaced())
 .foregroundStyle(.secondary)
 Text(inline(content))
 .textSelection(.enabled)
 .frame(maxWidth:.infinity, alignment:.leading)
 }
-.padding(.leading, CGFloat(indent) * 16)
+.padding(.leading, CGFloat(indent) * (compact ? 10 : 16))
 case .quote(let content):
 HStack(alignment:.top, spacing: 8) {
 Rectangle()
@@ -85,6 +91,13 @@ InlineMarkdown.attributed(content, highlight: highlightPieces,
 }
 
 private func headingFont(_ level: Int) -> Font {
+if compact {
+switch level {
+case 1: return.system(size: 15, weight: .semibold)
+case 2: return.system(size: 13.5, weight: .semibold)
+default: return.system(size: 12.5, weight: .semibold)
+}
+}
 switch level {
 case 1: return.title3.weight(.semibold)
 case 2: return.system(size: 17, weight: .semibold)
@@ -99,6 +112,7 @@ let language: String?
 let code: String
 var highlightPieces: [String] = []
 var highlightStrong = false
+var compact = false
 @State private var copied = false
 @State private var showSource = false
 @State private var mermaidFailed = false
@@ -142,9 +156,9 @@ ScrollView(.horizontal, showsIndicators: false) {
 Text(InlineMarkdown.applyingHighlight(
 to: CodeHighlighter.highlighted(code, language: language),
 pieces: highlightPieces, strong: highlightStrong))
-.font(.caption.monospaced())
+.font(.system(size: compact ? 10.5 : 12).monospaced())
 .textSelection(.enabled)
-.padding(.horizontal, 8)
+.padding(.horizontal, compact ? 6 : 8)
 .padding(.bottom, 8)
 }
 }
@@ -159,6 +173,7 @@ let header: [String]
 let rows: [[String]]
 var highlightPieces: [String] = []
 var highlightStrong = false
+var compact = false
 @State private var copied = false
 
 var body: some View {
@@ -199,9 +214,10 @@ RoundedRectangle(cornerRadius: 6)
 private func cellView(_ cell: String, header: Bool) -> some View {
 Text(InlineMarkdown.attributed(cell, highlight: highlightPieces,
                                strong: highlightStrong))
-.font(header ? .caption.weight(.semibold) : .caption)
-.padding(.horizontal, 8)
-.padding(.vertical, 4)
+.font(header ? Font.system(size: compact ? 10.5 : 12, weight: .semibold)
+      : Font.system(size: compact ? 10.5 : 12))
+.padding(.horizontal, compact ? 5 : 8)
+.padding(.vertical, compact ? 3 : 4)
 .frame(maxWidth:.infinity, alignment:.leading)
 .background(header ? Color.secondary.opacity(0.12) : Color.clear)
 .overlay {

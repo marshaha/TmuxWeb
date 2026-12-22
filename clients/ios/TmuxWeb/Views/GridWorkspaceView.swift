@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // Grid workspace: fixed layout presets (1x2 / 2x2 / 2x3, columns x
 // rows) with one pane per cell. Each cell switches between a live
@@ -487,10 +488,15 @@ private struct GridWorkspaceCell: View {
                             Text(roleLabel(pair.element.role))
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(roleColor(pair.element.role))
-                            Text(pair.element.text ?? "")
-                                .font(.caption)
-                                .lineLimit(isMaximized ? nil : 4)
-                                .textSelection(.enabled)
+                            // Same Markdown renderer as Chat
+                            // (bold/code/tables/lists), compact
+                            // in the narrow cell so code blocks
+                            // and tables scroll instead of
+                            // breaking the layout.
+                            MarkdownView(
+                                text: pair.element.text ?? "",
+                                imageResolver: resolveGridImage,
+                                compact: !isMaximized)
                         }
                     }
                 }
@@ -502,6 +508,31 @@ private struct GridWorkspaceCell: View {
     private var tailDisplay: String {
         if let error, tail.isEmpty { return error }
         return tail.isEmpty ? "（无输出）" : tail
+    }
+
+    /// Markdown local image, same resolution as Chat: absolute /
+    /// ~/ as-is, relative joins the pane cwd, bare name falls
+    /// back to the uploads endpoint.
+    private func resolveGridImage(_ source: String) async -> UIImage? {
+        let candidates: [String]
+        if source.hasPrefix("/") || source.hasPrefix("~/") {
+            candidates = [source]
+        } else if let base = pane.path, !base.isEmpty {
+            candidates = [base + "/" + source, source]
+        } else {
+            candidates = [source]
+        }
+        for path in candidates {
+            if let data = try? await client.rawFileData(pane: pane, path: path),
+               let image = UIImage(data: data) {
+                return image
+            }
+        }
+        let name = (source as NSString).lastPathComponent
+        if let data = try? await client.uploadData(pane: pane, name: name) {
+            return UIImage(data: data)
+        }
+        return nil
     }
 
     private func roleLabel(_ role: String?) -> String {
