@@ -232,6 +232,14 @@ struct ChatView: View {
     @State private var bottomDistance: CGFloat?
     @State private var repinGeneration = 0
     @State private var scrollBox = ChatScrollBox()
+    /// Blank-screen self-check: message rows currently
+    /// materialized/on screen. msgs>0 with zero visible
+    /// sustained = the UI knows it shows nothing.
+    @State private var visibleMessageIds: Set<String> = []
+    @State private var blankSince: Date?
+    @State private var blankRecoveries = 0
+    @State private var renderGeneration = 0
+    @State private var showBlankHint = false
     // Bottom positioning: defaultScrollAnchor(.bottom)
     // materializes the bottom first; scrollTo(sentinel)
     // alone on an unmaterialized LazyVStack bottom is a
@@ -486,6 +494,66 @@ struct ChatView: View {
         }
     }
 
+    /// Self-check loop: messages exist but none visible
+    /// for >1.2s while foregrounded = blank screen.
+    /// Escalate recovery: clamp offset to true bottom,
+    /// scrollTo last message, then force re-render of
+    /// the stack. Every step logged for one-tap feedback.
+    private func blankWatchdog(proxy: ScrollViewProxy) async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard scenePhase == .active, !messages.isEmpty,
+                  lastViewportHeight >= 80 || lastViewportHeight == 0
+            else { blankSince = nil; continue }
+            if !visibleMessageIds.isEmpty {
+                if blankSince != nil {
+                    AppLog.log("blank", "recovered pane=\(pane.id) "
+                               + "visible=\(visibleMessageIds.count) "
+                               + "msgs=\(messages.count) "
+                               + "recoveries=\(blankRecoveries)")
+                }
+                blankSince = nil
+                blankRecoveries = 0
+                continue
+            }
+            if blankSince == nil {
+                blankSince = Date()
+                continue
+            }
+            guard Date().timeIntervalSince(blankSince!) > 1.2
+            else { continue }
+            blankRecoveries += 1
+            AppLog.log("blank", "detected pane=\(pane.id) "
+                       + "msgs=\(messages.count) visible=0 "
+                       + "dist=\(scrollBox.distanceToBottom.map { String(Int($0)) } ?? "nil") "
+                       + "attempt=\(blankRecoveries)")
+            showBlankHint = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                showBlankHint = false
+            }
+            switch blankRecoveries {
+            case 1:
+                if !scrollBox.scrollToBottom(),
+                   let last = messages.last?.id {
+                    proxy.scrollTo(last, anchor: .bottom)
+                }
+            case 2:
+                if let last = messages.last?.id {
+                    proxy.scrollTo(last, anchor: .bottom)
+                }
+                scrollBox.scrollToBottom()
+            default:
+                renderGeneration += 1
+                blankRecoveries = 0
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.3) {
+                    scrollBox.scrollToBottom()
+                }
+            }
+            blankSince = Date()
+        }
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
@@ -516,6 +584,12 @@ struct ChatView: View {
                                            highlightStrong: message.id == currentSearchHitId,
                                            onEdit: { draft = $0 })
                                     .id(message.id)
+                                    .onAppear {
+                                        visibleMessageIds.insert(message.id)
+                                    }
+                                    .onDisappear {
+                                        visibleMessageIds.remove(message.id)
+                                    }
                             case .relay(let call):
                                 RelayLedgerCard(client: client, pane: pane, call: call)
                                     .id(item.id)
@@ -574,6 +648,7 @@ struct ChatView: View {
                             handleScrollMetrics(distance)
                         }
                     }
+                    .id(renderGeneration)
                 }
                 .defaultScrollAnchor(.bottom)
                 // Entering any chat lands on the latest
@@ -711,6 +786,19 @@ struct ChatView: View {
                             .shadow(radius: 3)
                     }
                     .padding(12)
+                }
+                if showBlankHint {
+                    Text("检测到空白，已自动恢复")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .shadow(radius: 3)
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity,
+                               alignment: .top)
+                        .padding(.top, 8)
+                        .allowsHitTesting(false)
                 }
                 if let error {
                     // Overlay, not a VStack row: an in-flow
@@ -954,6 +1042,7 @@ struct ChatView: View {
             // next message needs no manual tap to activate.
             if !nowWaiting { refocusComposer() }
         }
+        .task { await blankWatchdog(proxy: proxy) }
         .task { await pollLoop() }
         .task { await pollRelayLedger() }
         .task { await pollQueue() }

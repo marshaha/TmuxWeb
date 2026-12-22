@@ -2,7 +2,7 @@
 
 ## 0.108.13
 
-- iOS 进 Chat 空白视口钳制（carryseed ui40 复现：冷启 #32、侧边栏进 #4 正文全黑，下滑才见最新；点回到最新空白）：LazyVStack 估算 contentSize 在尾部行物化后收缩，contentOffset 落在真实内容末尾之外。实测 dist 负大值（past-bottom）立即钳回真实底部，repin 校验不再把负大 dist 当成功。App 版本 0.108.13。
+- iOS 进 Chat 空白视口钳制（carryseed ui40 复现：冷启 #32、侧边栏进 #4 正文全黑，下滑才见最新；点回到最新空白）：LazyVStack 估算 contentSize 在尾部行物化后收缩，contentOffset 落在真实内容末尾之外。实测 dist 负大值（past-bottom）立即钳回真实底部，repin 校验不再把负大 dist 当成功。白屏自检：可见消息数为 0 且 msgs>0 持续 1.2s 判定白屏，自动恢复升级（钳偏移→定位最后一条→强制重渲染）+日志（blank detected/recovered）+「检测到空白，已自动恢复」提示。App 版本 0.108.13。
 
 ## 0.108.12
 
