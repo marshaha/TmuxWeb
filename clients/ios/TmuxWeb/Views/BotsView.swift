@@ -9,6 +9,10 @@ struct BotsView: View {
     var onOpenPane: (String) -> Void
 
     @State private var catalogs: [String: HostAgents] = [:]
+    @State private var loadedHosts: [Host] = []
+    private var effectiveHosts: [Host] {
+        hosts.isEmpty ? loadedHosts : hosts
+    }
     @State private var loading = false
     @State private var error: String?
     @State private var creatingOnHost: Host?
@@ -25,7 +29,7 @@ struct BotsView: View {
             if let error {
                 Section { Text(error).foregroundStyle(.red) }
             }
-            ForEach(hosts) { host in
+            ForEach(effectiveHosts) { host in
                 Section {
                     let catalog = catalogs[host.id]
                     if let catalog {
@@ -79,6 +83,17 @@ struct BotsView: View {
                 }
             }
         }
+        .overlay {
+            if effectiveHosts.isEmpty && !loading && error == nil {
+                VStack(spacing: 8) {
+                    Image(systemName: "person.2.slash")
+                        .font(.largeTitle).foregroundStyle(.tertiary)
+                    Text("暂无主机").foregroundStyle(.secondary)
+                }
+            } else if effectiveHosts.isEmpty && loading {
+                ProgressView("加载主机…")
+            }
+        }
         .navigationTitle("Bots")
         .refreshable { await load() }
         .task { await load() }
@@ -121,8 +136,18 @@ struct BotsView: View {
     private func load() async {
         loading = true
         defer { loading = false }
+        // Settings passes hosts: [] — fetch them here instead
+        // of rendering an empty (white) list.
+        if hosts.isEmpty && loadedHosts.isEmpty {
+            do {
+                loadedHosts = try await api.hosts()
+            } catch {
+                self.error = error.localizedDescription
+                return
+            }
+        }
         var failures: [String] = []
-        for host in hosts {
+        for host in effectiveHosts {
             do {
                 catalogs[host.id] = try await api.hostAgents(host: host.id)
             } catch {

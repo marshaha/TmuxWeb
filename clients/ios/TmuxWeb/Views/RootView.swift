@@ -1,4 +1,20 @@
 import SwiftUI
+
+/// Touches starting on horizontal scrollers inside the
+/// sidebar (workspace chips, group segment) must not move
+/// the spliced canvas. Those rows set this on touch-down
+/// (minimumDistance 0, before the canvas gesture's 12pt
+/// takeover threshold); the canvas gesture rejects the
+/// touch when it sees it.
+enum CanvasGestureExclusion {
+    static var suppressed = false
+    static func suppress() { suppressed = true }
+    static func releaseSoon() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            suppressed = false
+        }
+    }
+}
 import UIKit
 
 extension Notification.Name {
@@ -36,6 +52,7 @@ struct MainTabView: View {
     let client: APIClient
     @State private var currentPane: Pane?
     @State private var sidebarOpen = false
+    @AppStorage("sidebarSegmentVisible") private var segmentVisible = false
     @State private var dragX: CGFloat = 0
     /// Direction lock for the open-canvas slide: once a touch
     /// reads vertical it is rejected for its whole lifetime;
@@ -81,9 +98,15 @@ struct MainTabView: View {
             // it. Pinned (wide): both fully visible, no slide.
             let base = (pinned || sidebarOpen) ? panelW : 0
             let raw = base + dragX
-            // Rubber-band past either end instead of a hard stop.
-            let offset = raw < 0 ? raw * 0.35
-                : raw > panelW ? panelW + (raw - panelW) * 0.35
+            // Bounded rubber-band: past either end the canvas
+            // yields at most 28pt, never a growing white edge
+            // (continued swipe past open showed a huge blank
+            // column). Asymptotic so it still feels elastic.
+            let rubber: (CGFloat) -> CGFloat = { over in
+                28 * over / (over + 56)
+            }
+            let offset = raw < 0 ? -rubber(-raw)
+                : raw > panelW ? panelW + rubber(raw - panelW)
                 : raw
             HStack(spacing: 0) {
                 sidebarColumn(panelW: panelW)
@@ -240,7 +263,28 @@ struct MainTabView: View {
     private var sidebarBottomBar: some View {
         HStack(spacing: 0) {
             bottomItem(.home, icon: "house", badge: 0)
-            bottomItem(.search, icon: "magnifyingglass", badge: 0)
+            // Search page entry retired (sidebar search field
+            // covers it): this button toggles the
+            // 主机|项目|Bot segment row above the bottom bar.
+            Button {
+                withAnimation(.spring(response: 0.32,
+                                      dampingFraction: 0.85)) {
+                    segmentVisible.toggle()
+                }
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: "rectangle.3.group")
+                        .font(.system(size: 19))
+                    Text("分组").font(.caption2)
+                }
+                .foregroundStyle(segmentVisible
+                                 ? Color.accentColor : .secondary)
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("主机项目 Bot 分组")
+            .accessibilityAddTraits(segmentVisible ? [.isSelected] : [])
             bottomItem(.grid, icon: "square.grid.2x2", badge: 0)
             bottomItem(.needs, icon: "bell", badge: needsBadge)
             bottomItem(.settings, icon: "gearshape", badge: 0)
@@ -330,7 +374,11 @@ struct MainTabView: View {
         case .needs:
             NeedsYouView(client: client)
         case .settings:
-            SettingsView(api: client, onSignOut: { model.signOut() })
+            SettingsView(api: client, onSignOut: { model.signOut() },
+                             onOpenPane: { id in
+                                 self.page = nil
+                                 open(id)
+                             })
         }
     }
 
@@ -377,6 +425,11 @@ struct MainTabView: View {
         DragGesture(minimumDistance: lockDirection ? 6 : 0,
                     coordinateSpace: .global)
             .onChanged { value in
+                if CanvasGestureExclusion.suppressed {
+                    slideRejected = true
+                    if dragX != 0 { dragX = 0 }
+                    return
+                }
                 if lockDirection {
                     if slideRejected { return }
                     if !slideEngaged {
@@ -643,6 +696,7 @@ struct PaneListView: View {
     /// switching 主机/项目/Bot happens in the drawer (Muse
     /// logic), the main list just renders the chosen grouping.
     @AppStorage("sidebarGroupMode") private var groupModeRaw = GroupMode.host.rawValue
+    @AppStorage("sidebarSegmentVisible") private var segmentVisible = false
     private var groupMode: GroupMode {
         get { GroupMode(rawValue: groupModeRaw) ?? .host }
         nonmutating set { groupModeRaw = newValue.rawValue }
@@ -1087,6 +1141,20 @@ struct PaneListView: View {
     private var drawerHeader: some View {
         HStack(spacing: 6) {
             Text("会话").font(.headline)
+            Button { setAllExpanded(true) } label: {
+                Image(systemName: "chevron.down.circle")
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).foregroundStyle(.secondary)
+            .accessibilityLabel("展开全部")
+            Button { setAllExpanded(false) } label: {
+                Image(systemName: "chevron.right.circle")
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).foregroundStyle(.secondary)
+            .accessibilityLabel("折叠全部")
             Spacer()
             Text("\(hosts.count) hosts · \(allPanes.count) panes")
                 .font(.caption2.monospaced())
@@ -1141,8 +1209,12 @@ struct PaneListView: View {
             drawerHeader
             headerBar
             paneList
-            Divider()
-            drawerBottomControls
+            if segmentVisible {
+                Divider()
+                drawerBottomControls
+                    .transition(.move(edge: .bottom)
+                        .combined(with: .opacity))
+            }
         }
         .background(Color.twSystemBackground)
     }
@@ -1155,29 +1227,11 @@ struct PaneListView: View {
     /// live in Settings 功能). The drag is local to this row
     /// so it never fights the sidebar canvas slide.
     private var drawerBottomControls: some View {
-        HStack(spacing: 8) {
-            groupSegment
-            Button { setAllExpanded(true) } label: {
-                Image(systemName: "chevron.down.circle")
-                    .frame(width: 32, height: 32)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .accessibilityLabel("展开全部")
-            Button { setAllExpanded(false) } label: {
-                Image(systemName: "chevron.right.circle")
-                    .frame(width: 32, height: 32)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .accessibilityLabel("折叠全部")
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
-        .background(Color.twGroupedBackground)
+        groupSegment
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+            .background(Color.twGroupedBackground)
     }
 
     private var groupSegment: some View {
@@ -1226,6 +1280,10 @@ struct PaneListView: View {
                     }
                 }
             }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in CanvasGestureExclusion.suppress() }
+                    .onEnded { _ in CanvasGestureExclusion.releaseSoon() })
             .gesture(
                 DragGesture(minimumDistance: 12)
                     .onChanged { value in
@@ -1787,6 +1845,12 @@ struct PaneListView: View {
             .padding(.trailing, 16)
             .padding(.vertical, 1)
         }
+        // Dragging the chips row scrolls chips only; it must
+        // never flip sidebar/chat.
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in CanvasGestureExclusion.suppress() }
+                .onEnded { _ in CanvasGestureExclusion.releaseSoon() })
         .onAppear {
             // Keep the active tab in view (drawer opens on the
             // current pane's tab, which may sit off-screen).
