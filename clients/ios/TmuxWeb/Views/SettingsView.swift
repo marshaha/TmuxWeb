@@ -9,6 +9,7 @@ import UIKit
 struct SettingsView: View {
     let api: APIClient
     var onSignOut: () -> Void
+    var onOpenPane: ((String) -> Void)?
 
     @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
     @AppStorage("modeSwipeEnabled") private var modeSwipeEnabled = true
@@ -97,7 +98,7 @@ struct SettingsView: View {
                 }
                 NavigationLink {
                     BotsView(api: api, hosts: [],
-                             onOpenPane: { _ in })
+                             onOpenPane: { onOpenPane?($0) })
                 } label: {
                     Label("Bots", systemImage: "person.2")
                 }
