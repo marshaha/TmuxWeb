@@ -104,6 +104,11 @@ struct SettingsView: View {
                     Label("Bots", systemImage: "person.2")
                 }
                 NavigationLink {
+                    LogFeedbackView(api: api)
+                } label: {
+                    Label("日志反馈", systemImage: "doc.text.magnifyingglass")
+                }
+                NavigationLink {
                     ShareGuestView(serverURL: api.config.baseURL)
                 } label: {
                     Label("打开分享链接", systemImage: "link.badge.plus")
@@ -514,6 +519,76 @@ private struct ChangePasswordView: View {
                 self.error = error.localizedDescription
             }
             busy = false
+        }
+    }
+}
+
+
+/// One-tap diagnostic feedback: preview the sanitized log,
+/// upload it to the server (returns an id to quote), share
+/// it, or clear it. Log holds counts/geometry/state only —
+/// no tokens, no message text.
+struct LogFeedbackView: View {
+    let api: APIClient
+    @State private var preview = ""
+    @State private var busy = false
+    @State private var notice: String?
+    @State private var error: String?
+
+    var body: some View {
+        List {
+            Section {
+                Button {
+                    Task { await upload() }
+                } label: {
+                    Label(busy ? "上传中…" : "一键上传日志到服务器",
+                          systemImage: "arrow.up.doc")
+                }
+                .disabled(busy || preview.isEmpty)
+                ShareLink(item: AppLog.report()) {
+                    Label("分享日志", systemImage: "square.and.arrow.up")
+                }
+                Button(role: .destructive) {
+                    AppLog.clear()
+                    preview = ""
+                    notice = "日志已清空"
+                } label: {
+                    Label("清空日志", systemImage: "trash")
+                }
+            } footer: {
+                Text("日志只记滚动/键盘/消息数/错误等决策链，"
+                     + "不含 token 与消息全文，上传与分享前都会脱敏。"
+                     + "白屏复现后先来这里一键上传，再把返回的日志编号发给开发者。")
+            }
+            if let notice {
+                Section { Text(notice).foregroundStyle(.green) }
+            }
+            if let error {
+                Section { Text(error).foregroundStyle(.red) }
+            }
+            Section("日志预览（尾部）") {
+                Text(preview.isEmpty ? "暂无日志" : String(preview.suffix(6000)))
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+            }
+        }
+        .navigationTitle("日志反馈")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { preview = AppLog.readAll() }
+        .refreshable { preview = AppLog.readAll() }
+    }
+
+    private func upload() async {
+        busy = true
+        defer { busy = false }
+        do {
+            let id = try await api.uploadClientLog(AppLog.report())
+            notice = "已上传，日志编号 \(id)"
+            error = nil
+            AppLog.log("feedback", "uploaded id=\(id)")
+            preview = AppLog.readAll()
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 }

@@ -1880,6 +1880,12 @@ class ClientTraceRequest(BaseModel):
     note: str = ""
 
 
+class ClientLogRequest(BaseModel):
+    app_version: str = ""
+    platform: str = ""
+    log: str = ""
+
+
 class ExecRequest(BaseModel):
     """一口气跑完一条命令并拿到输出 —— 给远程调试的 agent 用（比抢一个交互 shell 快得多）。"""
     command: str = Field(min_length=1, max_length=20000)
@@ -3974,6 +3980,33 @@ def create_app(
             "render pane=%s last_id=%s rendered=%s note=%s",
             payload.pane or "-", payload.last_id or "-", payload.rendered, payload.note or "-")
         return {"ok": True}
+
+    @app.post("/api/client-logs")
+    async def client_logs(payload: ClientLogRequest):
+        """One-tap iOS diagnostic log upload (Settings → 日志反馈).
+
+        Sanitized again server-side (credentials redacted),
+        capped, stored under client-logs/ next to the server
+        code; returns an id the user can quote for analysis.
+        """
+        text = payload.log[-262144:]
+        text = re.sub(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+",
+                      "<redacted>", text)
+        text = re.sub(
+            r"(?i)(token|password|secret|api[_-]?key|authorization)"
+            r"\s*[:=]\s*\S+", r"\1=<redacted>", text)
+        log_id = (time.strftime("%Y%m%d-%H%M%S")
+                  + "-" + secrets.token_hex(3))
+        folder = Path(os.environ.get("TMUX_WEB_CLIENT_LOG_DIR")
+                      or BASE_DIR / "client-logs")
+        folder.mkdir(exist_ok=True)
+        header = (f"app_version={payload.app_version[:32]} "
+                  f"platform={payload.platform[:32]}\n")
+        (folder / f"{log_id}.log").write_text(
+            header + text, encoding="utf-8")
+        logging.getLogger("uvicorn.error").info(
+            "client-log id=%s bytes=%d", log_id, len(text))
+        return {"ok": True, "id": log_id}
 
     @app.get("/api/media/proxy")
     async def media_proxy(request: Request, url: str = Query(..., min_length=8, max_length=4096)):
