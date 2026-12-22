@@ -14,6 +14,7 @@ struct SettingsView: View {
     @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
     @AppStorage("modeSwipeEnabled") private var modeSwipeEnabled = true
     @AppStorage("listDensity") private var densityRaw = ListDensity.compact.rawValue
+    @AppStorage("sidebarWidthLandscape") private var sidebarWidthLandscape = 300.0
     @State private var settings: ServerSettings?
     @State private var version: String?
     @State private var baselineVersion: String?
@@ -193,6 +194,52 @@ struct SettingsView: View {
                            value: densityRaw)
                 .listRowInsets(EdgeInsets(top: 6, leading: 16,
                                           bottom: 6, trailing: 16))
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("横屏侧边栏宽度")
+                        Spacer()
+                        Text("\(Int(sidebarWidthLandscape)) pt")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $sidebarWidthLandscape,
+                           in: 220...420, step: 10)
+                    // Live preview: sidebar/chat split at the
+                    // chosen width (scaled to the row).
+                    GeometryReader { geo in
+                        let scale = geo.size.width / 844
+                        HStack(spacing: 0) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("会话").font(.caption2.weight(.semibold))
+                                ForEach(["#32 codex", "#618 a100",
+                                         "#580 小托福"], id: \.self) { t in
+                                    Text(t).font(.caption2)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                            }
+                            .padding(6)
+                            .frame(width: CGFloat(sidebarWidthLandscape) * scale,
+                                   alignment: .leading)
+                            .background(Color.twTertiaryFill)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Chat").font(.caption2.weight(.semibold))
+                                Text("最后一条消息…")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                            .padding(6)
+                            .frame(maxWidth: .infinity,
+                                   alignment: .leading)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    .frame(height: 72)
+                    .animation(.spring(response: 0.3,
+                                       dampingFraction: 0.85),
+                               value: sidebarWidthLandscape)
+                }
                 Toggle("左右滑动切换 Chat/终端", isOn: $modeSwipeEnabled)
                 Text("关闭后只能点顶栏 Chat|终端分段切换；输入框与快捷键区域始终不触发滑动切换。")
                     .font(.caption2).foregroundStyle(.secondary)

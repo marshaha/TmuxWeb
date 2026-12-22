@@ -361,6 +361,7 @@ struct DSHChatView: View {
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
                 }
+                .defaultScrollAnchor(.bottom)
                 // Entering a DSH chat also lands on the
                 // latest message (same as pane Chat).
                 .onAppear {
@@ -368,8 +369,7 @@ struct DSHChatView: View {
                         DispatchQueue.main.asyncAfter(
                             deadline: .now() + delay) {
                             if let last = rows.last {
-                                proxy.scrollTo(
-                                    last.seq, anchor: .bottom)
+                                proxy.scrollTo(last.seq, anchor: .bottom)
                             }
                         }
                     }

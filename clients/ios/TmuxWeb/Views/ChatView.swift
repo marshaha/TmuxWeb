@@ -149,6 +149,16 @@ struct ChatView: View {
     /// rest on the bottom); nil while dematerialized.
     @State private var bottomDistance: CGFloat?
     @State private var repinGeneration = 0
+    // Bottom positioning: defaultScrollAnchor(.bottom)
+    // materializes the bottom first; scrollTo(sentinel)
+    // alone on an unmaterialized LazyVStack bottom is a
+    // no-op (user log 0.108.10 dist=nil through every
+    // repin). ScrollPosition(edge:) would be cleaner but
+    // is iOS 18+; deployment target is 17.
+    /// Tracked from keyboard notifications so refocus can
+    /// tell "focused and keyboard up" (no-op) from "focused
+    /// but keyboard resigned" (needs the toggle).
+    @State private var keyboardVisible = false
     @State private var lastViewportHeight: CGFloat = 0
     @State private var unseenCount = 0
     @State private var lastSeenCount = 0
@@ -183,6 +193,7 @@ struct ChatView: View {
     /// scroll zones never fire from those interactive rows.
     @State private var chipRowFrames: [CGRect] = []
     @FocusState private var composerFocused: Bool
+    @Environment(\.scenePhase) private var scenePhase
     @State private var pasteboardHasImage = false
 
     private var draftKey: String { "draft-\(pane.id)" }
@@ -192,6 +203,18 @@ struct ChatView: View {
     /// responder (send tap, sheet, generation completing), so
     /// toggle through false on the next runloop turn.
     private func refocusComposer() {
+        // Toggling through false unconditionally resigns and
+        // re-raises the keyboard on every call (appear, send,
+        // generation end, sidebar return): willHide/willShow
+        // churn, viewport height flapping 703<->352 and
+        // collapsing through 46pt frames (user log %566),
+        // each flap firing another repin storm. Only toggle
+        // when focus is claimed but the keyboard is down.
+        if composerFocused && keyboardVisible { return }
+        if !composerFocused {
+            composerFocused = true
+            return
+        }
         composerFocused = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
             composerFocused = true
@@ -220,23 +243,89 @@ struct ChatView: View {
         repinGeneration += 1
         let generation = repinGeneration
         for delay in delays {
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + delay) {
-                proxy.scrollTo("chat-bottom", anchor: .bottom)
+            // Stepped jumps, not one far scrollTo: from
+            // scrolled-up, a single scrollTo(last) on a
+            // LazyVStack with variable-height Markdown rows
+            // lands past the content on estimated heights
+            // and never corrects — blank chat, dist=nil
+            // (repro #635: scroll up, tap 回到最新, almost
+            // always white). Hopping through intermediate
+            // rows materializes each segment and refines
+            // the height estimate before the final jump.
+            let ids = messages.map(\.id)
+            let fractions = [0.5, 0.75, 0.9, 1.0]
+            for (step, fraction) in fractions.enumerated() {
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + delay
+                        + Double(step) * 0.07) {
+                    guard generation == repinGeneration,
+                          pinnedToBottom else { return }
+                    if fraction >= 1.0 {
+                        if let last = ids.last {
+                            proxy.scrollTo(last, anchor: .bottom)
+                        }
+                        proxy.scrollTo("chat-bottom",
+                                       anchor: .bottom)
+                    } else if !ids.isEmpty {
+                        let idx = min(ids.count - 1,
+                                      Int(Double(ids.count)
+                                          * fraction))
+                        proxy.scrollTo(ids[idx], anchor: .top)
+                    }
+                }
             }
         }
-        let verifyAfter = (delays.max() ?? 0) + 0.6
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + verifyAfter) {
-            if pinnedToBottom, generation == repinGeneration,
-               bottomDistance == nil
-                || (bottomDistance ?? 0) > 240 {
+        verifyRepin(proxy: proxy, generation: generation,
+                    attempt: 0,
+                    after: (delays.max() ?? 0) + 0.6)
+    }
+
+    /// Sample dist after a repin; while the sentinel is
+    /// still unmaterialized or far below, escalate: last
+    /// message id (forces its materialization), then edge
+    /// again. Only after retries give up and unpin so
+    /// 回到最新 reappears instead of stranding pill-less.
+    private func verifyRepin(proxy: ScrollViewProxy,
+                             generation: Int, attempt: Int,
+                             after delay: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard pinnedToBottom, generation == repinGeneration
+            else { return }
+            AppLog.log("scroll", "repin-sample pane=\(pane.id) "
+                       + "msgs=\(messages.count) attempt=\(attempt) "
+                       + "dist=\(bottomDistance.map { String(Int($0)) } ?? "nil")")
+            if let dist = bottomDistance, dist <= 240 { return }
+            if attempt >= 3 {
                 AppLog.log("scroll", "repin-verify-fail pane=\(pane.id) "
                            + "msgs=\(messages.count) dist="
                            + "\(bottomDistance.map { String(Int($0)) } ?? "nil")"
                            + " -> unpin, pill shows")
                 pinnedToBottom = false
+                return
             }
+            // Retry with the same stepped hops.
+            let ids = messages.map(\.id)
+            for (step, fraction) in [0.6, 0.85, 1.0].enumerated() {
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + Double(step) * 0.07) {
+                    guard generation == repinGeneration,
+                          pinnedToBottom else { return }
+                    if fraction >= 1.0 {
+                        if let last = ids.last {
+                            proxy.scrollTo(last, anchor: .bottom)
+                        }
+                        proxy.scrollTo("chat-bottom",
+                                       anchor: .bottom)
+                    } else if !ids.isEmpty {
+                        let idx = min(ids.count - 1,
+                                      Int(Double(ids.count)
+                                          * fraction))
+                        proxy.scrollTo(ids[idx], anchor: .top)
+                    }
+                }
+            }
+            verifyRepin(proxy: proxy, generation: generation,
+                        attempt: attempt + 1, after: 0.5)
         }
     }
 
@@ -329,19 +418,27 @@ struct ChatView: View {
                     .padding(.top, 14)
                     .padding(.bottom, 10)
                 }
+                .defaultScrollAnchor(.bottom)
                 // Entering any chat lands on the latest
-                // message, not the top of the cached tail:
-                // re-assert after first layout / fresh load
-                // replaces the cache. No defaultScrollAnchor:
-                // bottom anchoring + keyboard inset changes
-                // left the LazyVStack scrolled past its
-                // content (blank chat + 回到最新 on tap-input).
+                // message: defaultScrollAnchor(.bottom)
+                // materializes the bottom first. The previous
+                // no-anchor + scrollTo(sentinel) design left
+                // dist=nil forever when the sentinel never
+                // materialized (blank chat, user log
+                // 0.108.10); repin targets the last message
+                // id, and keyboard-inset flaps no longer
+                // toggle focus (see refocusComposer).
                 .onPreferenceChange(ChatBottomFrameKey.self) { maxY in
                     // Geometry, not sentinel appear/disappear:
                     // distance from sentinel to viewport
                     // bottom decides atBottom. Nil = sentinel
                     // dematerialized (scrolled far up).
                     guard let maxY else {
+                        if bottomDistance != nil {
+                            AppLog.log("scroll", "dist ->nil pane=\(pane.id) "
+                                       + "msgs=\(messages.count) "
+                                       + "pinned=\(pinnedToBottom)")
+                        }
                         bottomDistance = nil
                         atBottom = false
                         return
@@ -350,6 +447,11 @@ struct ChatView: View {
                     // Throttle state writes: this fires per
                     // scroll frame, and every write re-renders
                     // the whole timeline build.
+                    if bottomDistance == nil {
+                        AppLog.log("scroll", "dist nil->\(Int(distance)) "
+                                   + "pane=\(pane.id) msgs=\(messages.count) "
+                                   + "pinned=\(pinnedToBottom)")
+                    }
                     if bottomDistance == nil
                         || abs(distance - (bottomDistance ?? 0)) > 8 {
                         bottomDistance = distance
@@ -380,6 +482,7 @@ struct ChatView: View {
                     let h = (note.userInfo?[
                         UIResponder.keyboardFrameEndUserInfoKey]
                         as? CGRect)?.height ?? -1
+                    keyboardVisible = true
                     AppLog.log("keyboard", "willShow pane=\(pane.id) "
                                + "kbH=\(Int(h)) msgs=\(messages.count) "
                                + "pinned=\(pinnedToBottom) "
@@ -387,6 +490,7 @@ struct ChatView: View {
                 }
                 .onReceive(NotificationCenter.default.publisher(
                     for: UIResponder.keyboardWillHideNotification)) { _ in
+                    keyboardVisible = false
                     AppLog.log("keyboard", "willHide pane=\(pane.id) "
                                + "msgs=\(messages.count) pinned=\(pinnedToBottom)")
                 }
@@ -415,6 +519,19 @@ struct ChatView: View {
                     // history survives rotation. Threshold
                     // debounces the per-frame height values
                     // during the keyboard animation.
+                    // Transient collapse frames (46pt in the
+                    // %566 log) come from keyboard/safe-area
+                    // animation churn; repinning into a
+                    // collapsed viewport strands the stack.
+                    // Log and wait for a real height.
+                    if newHeight < 80 {
+                        AppLog.log("scroll", "viewport-collapse "
+                                   + "\(Int(lastViewportHeight))->\(Int(newHeight)) "
+                                   + "pane=\(pane.id) msgs=\(messages.count) "
+                                   + "pinned=\(pinnedToBottom) dist="
+                                   + "\(bottomDistance.map { String(Int($0)) } ?? "nil")")
+                        return
+                    }
                     guard abs(newHeight - lastViewportHeight) > 40
                     else { return }
                     AppLog.log("scroll", "viewportH \(Int(lastViewportHeight))"
@@ -656,6 +773,34 @@ struct ChatView: View {
             }
         }
         .onAppear { refocusComposer() }
+        .onChange(of: scenePhase) { _, phase in
+            AppLog.log("scene", "phase=\(phase) pane=\(pane.id) "
+                       + "focused=\(composerFocused) "
+                       + "kbVisible=\(keyboardVisible)")
+            if phase == .background {
+                // Keyboard notifications do not fire reliably
+                // across backgrounding; the tracked flag goes
+                // stale-true and refocus would no-op against
+                // a blank IME window on return.
+                keyboardVisible = false
+            } else if phase == .active, composerFocused {
+                // Tap input, background a while, return: IME
+                // area white (keyboard window not restored,
+                // esp. third-party IMEs). Force a fresh
+                // resign/re-raise cycle once foregrounded.
+                keyboardVisible = false
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.35) {
+                    if composerFocused {
+                        composerFocused = false
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 0.12) {
+                            composerFocused = true
+                        }
+                    }
+                }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(
             for: .refocusComposer)) { _ in
             refocusComposer()
