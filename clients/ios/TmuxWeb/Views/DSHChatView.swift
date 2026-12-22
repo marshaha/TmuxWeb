@@ -363,7 +363,6 @@ struct DSHChatView: View {
                 }
                 // Entering a DSH chat also lands on the
                 // latest message (same as pane Chat).
-                .defaultScrollAnchor(.bottom)
                 .onAppear {
                     for delay in [0.0, 0.15, 0.45] {
                         DispatchQueue.main.asyncAfter(

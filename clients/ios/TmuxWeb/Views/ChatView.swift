@@ -256,16 +256,33 @@ struct ChatView: View {
                 }
                 // Entering any chat lands on the latest
                 // message, not the top of the cached tail:
-                // anchor the initial position to the bottom
-                // and re-assert after first layout / fresh
-                // load replaces the cache (scrollTo alone
-                // raced LazyVStack layout and lost).
-                .defaultScrollAnchor(.bottom)
+                // re-assert after first layout / fresh load
+                // replaces the cache. No defaultScrollAnchor:
+                // bottom anchoring + keyboard inset changes
+                // left the LazyVStack scrolled past its
+                // content (blank chat + 回到最新 on tap-input).
                 .onAppear {
                     for delay in [0.0, 0.15, 0.45] {
                         DispatchQueue.main.asyncAfter(
                             deadline: .now() + delay) {
                             if atBottom {
+                                proxy.scrollTo(
+                                    "chat-bottom", anchor: .bottom)
+                            }
+                        }
+                    }
+                }
+                .onChange(of: composerFocused) { _, focused in
+                    // Tap-input blank screen: keyboard inset
+                    // shrinks the viewport and the lazy stack
+                    // can be left showing empty space past the
+                    // content. Re-pin to the latest message
+                    // once the keyboard animation settles.
+                    if focused {
+                        for delay in [0.35, 0.7] {
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + delay) {
+                                unseenCount = 0
                                 proxy.scrollTo(
                                     "chat-bottom", anchor: .bottom)
                             }
