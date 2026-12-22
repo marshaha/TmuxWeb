@@ -205,8 +205,6 @@ struct MainTabView: View {
                       geo.size.width * 0.65)
                 : min(geo.size.width * 0.86, 360)
             let pinned = !landscape && geo.size.width > 700
-            let mainW = pinned ? geo.size.width - panelW
-                               : geo.size.width
             // Muse splice: sidebar and chat sit side by side
             // on one canvas (panelW + mainW wide) and the whole
             // canvas translates as one piece — no overlay, no
@@ -226,6 +224,19 @@ struct MainTabView: View {
             let offset = raw < 0 ? -rubber(-raw)
                 : raw > panelW ? panelW + rubber(raw - panelW)
                 : raw
+            // Landscape is Web-PC split view: sidebar and
+            // the right Chat (with its horizontal tab
+            // strip above it) coexist — as the sidebar
+            // reveals, Chat takes exactly the remaining
+            // width instead of sliding off the right edge
+            // clipped, so tabs stay fully visible and
+            // tappable while the sidebar is open.
+            // Portrait keeps the full-width splice.
+            let mainW = pinned
+                ? geo.size.width - panelW
+                : landscape
+                    ? geo.size.width - min(max(offset, 0), panelW)
+                    : geo.size.width
             HStack(spacing: 0) {
                 sidebarColumn(panelW: panelW)
                     .frame(width: panelW, height: geo.size.height)
@@ -241,9 +252,13 @@ struct MainTabView: View {
                             .frame(width: 0.5)
                     }
                     .overlay {
-                        if sidebarOpen && !pinned {
-                            // Open: tap the exposed chat slice to
-                            // slide back; drag it too (below).
+                        if sidebarOpen && !pinned && !landscape {
+                            // Portrait open: tap the exposed
+                            // chat slice to slide back; drag
+                            // it too (below). Landscape split
+                            // view has no tap shield — Chat and
+                            // its tab strip stay interactive
+                            // beside the sidebar.
                             Color.clear
                                 .contentShape(Rectangle())
                                 .onTapGesture { setSidebar(false) }
@@ -767,7 +782,15 @@ struct MainTabView: View {
     private func select(_ pane: Pane, close: Bool = true) {
         currentPane = pane
         lastPaneId = pane.id
-        if close { setSidebar(false) }
+        // Landscape split view: picking a conversation
+        // keeps the sidebar beside Chat (Web PC); only
+        // portrait slides back to the conversation.
+        let landscape = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?.windows.first
+            .map { $0.bounds.width > $0.bounds.height }
+            ?? false
+        if close && !landscape { setSidebar(false) }
     }
 
     /// Cold start: straight to the last conversation; with no
