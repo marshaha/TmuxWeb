@@ -194,6 +194,13 @@ struct ChatView: View {
     @State private var chipRowFrames: [CGRect] = []
     @FocusState private var composerFocused: Bool
     @Environment(\.scenePhase) private var scenePhase
+    /// Muse-style background handling: leaving the
+    /// foreground while editing resigns the composer first
+    /// (remembering the cursor), returning re-raises the
+    /// IME; leaving while not editing returns still not
+    /// editing. Set only on the active->inactive edge.
+    @State private var resumeComposerOnForeground = false
+    @State private var savedComposerCursor: Int?
     @State private var pasteboardHasImage = false
 
     private var draftKey: String { "draft-\(pane.id)" }
@@ -202,7 +209,58 @@ struct ChatView: View {
     /// FocusState is a no-op when the system resigned first
     /// responder (send tap, sheet, generation completing), so
     /// toggle through false on the next runloop turn.
+    /// The live UIKit text input behind the SwiftUI
+    /// composer, for cursor capture/restore across
+    /// backgrounding (SwiftUI TextField on iOS 17 exposes
+    /// no selection API).
+    private func currentTextInput() -> UITextInput? {
+        func search(_ view: UIView) -> UITextInput? {
+            if view.isFirstResponder,
+               let input = view as? UITextInput {
+                return input
+            }
+            for sub in view.subviews {
+                if let found = search(sub) { return found }
+            }
+            return nil
+        }
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene
+            else { continue }
+            for window in windowScene.windows {
+                if let found = search(window) { return found }
+            }
+        }
+        return nil
+    }
+
+    private func captureComposerCursor() -> Int? {
+        guard let input = currentTextInput(),
+              let range = input.selectedTextRange
+        else { return nil }
+        return input.offset(from: input.beginningOfDocument,
+                            to: range.start)
+    }
+
+    private func restoreComposerCursor() {
+        guard let saved = savedComposerCursor,
+              let input = currentTextInput() else { return }
+        let clamped = min(max(saved, 0), draft.utf16.count)
+        guard let pos = input.position(
+            from: input.beginningOfDocument, offset: clamped),
+              let range = input.textRange(from: pos, to: pos)
+        else { return }
+        input.selectedTextRange = range
+        AppLog.log("keyboard", "cursor-restored pane=\(pane.id) "
+                   + "offset=\(clamped) draftLen=\(draft.count)")
+    }
+
     private func refocusComposer() {
+        // Never raise the IME from the background (e.g.
+        // generation finishing while away): foreground
+        // return restores focus only if it was held when
+        // leaving, per the scenePhase handler below.
+        guard scenePhase == .active else { return }
         // Toggling through false unconditionally resigns and
         // re-raises the keyboard on every call (appear, send,
         // generation end, sidebar return): willHide/willShow
@@ -773,31 +831,62 @@ struct ChatView: View {
             }
         }
         .onAppear { refocusComposer() }
-        .onChange(of: scenePhase) { _, phase in
-            AppLog.log("scene", "phase=\(phase) pane=\(pane.id) "
+        .onChange(of: scenePhase) { oldPhase, phase in
+            AppLog.log("scene", "phase=\(oldPhase)->\(phase) "
+                       + "pane=\(pane.id) "
                        + "focused=\(composerFocused) "
-                       + "kbVisible=\(keyboardVisible)")
-            if phase == .background {
-                // Keyboard notifications do not fire reliably
-                // across backgrounding; the tracked flag goes
-                // stale-true and refocus would no-op against
-                // a blank IME window on return.
+                       + "kbVisible=\(keyboardVisible) "
+                       + "resume=\(resumeComposerOnForeground)")
+            if oldPhase == .active, phase == .inactive {
+                // Muse-style: on the way to the background,
+                // leave the composer first and remember the
+                // cursor, instead of holding first responder
+                // across suspension — the held keyboard
+                // window came back blank (third-party IME
+                // white area). Draft text already persists
+                // per keystroke.
+                resumeComposerOnForeground = composerFocused
+                savedComposerCursor = composerFocused
+                    ? captureComposerCursor() : nil
+                if composerFocused {
+                    composerFocused = false
+                }
                 keyboardVisible = false
-            } else if phase == .active, composerFocused {
-                // Tap input, background a while, return: IME
-                // area white (keyboard window not restored,
-                // esp. third-party IMEs). Force a fresh
-                // resign/re-raise cycle once foregrounded.
+                AppLog.log("keyboard", "background-resign "
+                           + "pane=\(pane.id) "
+                           + "resume=\(resumeComposerOnForeground) "
+                           + "cursor="
+                           + "\(savedComposerCursor.map(String.init) ?? "nil") "
+                           + "draftLen=\(draft.count)")
+            } else if phase == .background {
+                // Keep the resume decision from the
+                // active->inactive edge; only the keyboard
+                // flag goes stale across suspension.
                 keyboardVisible = false
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
-                    if composerFocused {
-                        composerFocused = false
-                        DispatchQueue.main.asyncAfter(
-                            deadline: .now() + 0.12) {
-                            composerFocused = true
+            } else if phase == .active {
+                keyboardVisible = false
+                if resumeComposerOnForeground {
+                    // Was editing when leaving: raise the
+                    // IME again and put the cursor back.
+                    resumeComposerOnForeground = false
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.35) {
+                        guard scenePhase == .active else {
+                            resumeComposerOnForeground = true
+                            return
+                        }
+                        composerFocused = true
+                        for delay in [0.25, 0.6] {
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + delay) {
+                                restoreComposerCursor()
+                            }
                         }
                     }
+                } else {
+                    // Was not editing when leaving: returning
+                    // must not enter the composer.
+                    composerFocused = false
                 }
             }
         }
