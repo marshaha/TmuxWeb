@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.108.20
+
+- iOS Chat 输入框 + 菜单改可滚动 sheet：旧 SwiftUI Menu 约 15 项锚在底部，永远拉到最底、上面选不中拖上去也弹回。改 List sheet（中/大 detent）自由滚动每行可点，动作在 sheet 关闭后执行避免呈现被吞。App 版本 0.108.20。
+
 ## 0.108.19
 
 - iOS Chat 状态条移到输入框下面：空间受限的下条做成居中紧凑一行，小动画头像（idle 绿色呼吸光晕、thinking 三点环绕+核心脉冲，类似 Muse 中间头像）+ idle / thinking… provider · model + 耗时。App 版本 0.108.19。
