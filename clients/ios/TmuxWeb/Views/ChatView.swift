@@ -290,6 +290,17 @@ struct ChatView: View {
     @State private var tailKeyQueue: [String] = []
     @State private var tailKeySending = false
 
+    // Shell-chat (Web 0.109.0): plain shell panes render the
+    // capture as command/output chat; screenStatus mirrors
+    // Web screenStatus （已同步/画面有更新/画面暂无变化/重连中…).
+    @State private var shellCapture = ""
+    @State private var screenStatus = ""
+    @State private var screenChangedAt: Date?
+    private var isShellChatPane: Bool {
+        ShellChat.isShellCommand(pane.command)
+            && (pane.provider ?? "").isEmpty && messages.isEmpty
+    }
+
     // Native (Kimi screen) queue.
     @State private var nativeQueue: NativeQueue?
 
@@ -693,6 +704,10 @@ struct ChatView: View {
                                $0.role == "user" })?.id {
                             toolStepsCard(steps)
                         }
+                        if isShellChatPane {
+                            ShellChatView(command: pane.command,
+                                          capture: shellCapture)
+                        }
                         if pane.hasTerminal {
                             LiveTailView(
                                 text: tailText,
@@ -811,6 +826,13 @@ struct ChatView: View {
                     if pinnedToBottom {
                         repinToLatest(proxy: proxy,
                                       delays: [0.1, 0.35])
+                    }
+                }
+                .onChange(of: shellCapture) {
+                    if pinnedToBottom && !showSearch {
+                        if !scrollBox.scrollToBottom() {
+                            proxy.scrollTo("chat-bottom", anchor: .bottom)
+                        }
                     }
                 }
                 .onChange(of: messages.count) { oldCount, newCount in
@@ -942,7 +964,8 @@ struct ChatView: View {
                     }
                 }
                 }
-                if emptySession && messages.isEmpty && optimistic.isEmpty {
+                if emptySession && messages.isEmpty && optimistic.isEmpty
+                    && !isShellChatPane {
                     emptySessionNotice
                 }
                 if !queueItems.isEmpty || !(nativeQueue?.items.isEmpty ?? true) { queueBar }
@@ -953,7 +976,6 @@ struct ChatView: View {
                 if showComposerTools { composerToolsRow }
                 if !immersive { modelChip }
                 composer
-                statusLine
             }
         }
         .background(Color.twSystemBackground)
@@ -1797,9 +1819,15 @@ struct ChatView: View {
             RoundedRectangle(cornerRadius: 24)
                 .strokeBorder(Color.twSeparator, lineWidth: 0.5)
         }
+        // Status lives in the composer frame itself (no
+        // separate strip below): the label is embedded in
+        // the top edge, breaking the line; part of the top
+        // line is green when idle, orange while thinking
+        // with … roaming along it.
+        .overlay { composerStatusFrame }
         .shadow(color: .black.opacity(0.08), radius: 10, y: 2)
         .padding(.horizontal, 12)
-        .padding(.top, 4)
+        .padding(.top, 10)
         .padding(.bottom, 6)
         .reportChipRowFrame()
     }
@@ -1930,66 +1958,75 @@ struct ChatView: View {
 
     // MARK: - Progress / model chip / tail / paging
 
-    /// Compact status strip BELOW the composer (the strip
-    /// under the input capsule is space-limited, so it stays
-    /// one short centered line): a small animated orb like
-    /// Muse's center avatar — slow green breathing when
-    /// idle, orbiting dots + pulse while thinking — beside
-    /// idle / thinking… provider · model + elapsed.
-    private var statusLine: some View {
-        HStack(spacing: 6) {
-            statusOrb
-            if waiting {
-                Text(progressText).foregroundStyle(.blue)
-                    .lineLimit(1).truncationMode(.tail)
-            } else {
-                Text("idle").foregroundStyle(.secondary)
+    /// Status embedded in the composer frame's top edge:
+    /// label centered on the line (line breaks around it),
+    /// top-line segments green when idle / orange while
+    /// thinking, with … dots roaming the top line. No
+    /// separate strip below the composer.
+    private var composerStatusFrame: some View {
+        GeometryReader { geo in
+            let color: Color = waiting ? .orange : .green
+            ZStack(alignment: .top) {
+                // Coloured segments of the top line, either
+                // side of the embedded label.
+                HStack(spacing: 0) {
+                    Rectangle().fill(color)
+                        .frame(width: 52, height: 1.6)
+                    Spacer()
+                    Rectangle().fill(color)
+                        .frame(width: 52, height: 1.6)
+                }
+                .padding(.horizontal, 30)
+                .offset(y: -0.8)
+                if waiting {
+                    // … roaming along the top line.
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+                        let t = ctx.date.timeIntervalSinceReferenceDate
+                        let span = max(geo.size.width - 90, 60)
+                        let phase = CGFloat(t.truncatingRemainder(dividingBy: 2.6) / 2.6)
+                        HStack(spacing: 3) {
+                            ForEach(0..<3, id: \.self) { i in
+                                Circle().fill(Color.orange)
+                                    .frame(width: 3.2, height: 3.2)
+                                    .opacity(0.45 + 0.55 * abs(sin(t * 3 + Double(i) * 0.7)))
+                            }
+                        }
+                        .position(x: 45 + phase * span, y: 0)
+                    }
+                }
+                // Embedded label: page-background fill masks
+                // the border behind it, so the line breaks.
+                HStack(spacing: 5) {
+                    Circle().fill(color)
+                        .frame(width: 5.5, height: 5.5)
+                    Text(statusFrameText)
+                        .lineLimit(1).truncationMode(.tail)
+                    if waiting, let waitingSince {
+                        Text(elapsedText(since: waitingSince))
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(waiting ? Color.orange : Color.secondary)
+                .padding(.horizontal, 7)
+                .background(Color.twSystemBackground)
+                .frame(maxWidth: geo.size.width * 0.72)
+                .offset(y: -7)
             }
-            if waiting, let waitingSince {
-                Text(elapsedText(since: waitingSince))
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-            }
+            .frame(width: geo.size.width, height: geo.size.height,
+                   alignment: .top)
         }
-        .font(.caption2)
-        .frame(maxWidth: .infinity)
-        .frame(height: 20)
-        .padding(.bottom, 2)
-        .accessibilityLabel(waiting ? progressText : "idle")
+        .allowsHitTesting(false)
+        .accessibilityLabel(waiting ? progressText : statusFrameText)
     }
 
-    private var statusOrb: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
-            let t = ctx.date.timeIntervalSinceReferenceDate
-            ZStack {
-                if waiting {
-                    // Orbiting dots around a pulsing core.
-                    ForEach(0..<3, id: \.self) { i in
-                        let angle = t * 2.4 + Double(i) * 2.094
-                        Circle()
-                            .fill(Color.blue.opacity(0.85))
-                            .frame(width: 3.5, height: 3.5)
-                            .offset(x: CGFloat(cos(angle)) * 6,
-                                    y: CGFloat(sin(angle)) * 6)
-                    }
-                    Circle()
-                        .fill(Color.purple.opacity(0.9))
-                        .frame(width: 6, height: 6)
-                        .scaleEffect(1 + 0.25 * sin(t * 4))
-                } else {
-                    // Slow breathing halo + steady core.
-                    Circle()
-                        .fill(Color.green.opacity(0.25))
-                        .frame(width: 14, height: 14)
-                        .scaleEffect(0.8 + 0.2 * (0.5 + 0.5 * sin(t * 1.6)))
-                    Circle()
-                        .fill(Color.green.opacity(0.8))
-                        .frame(width: 6, height: 6)
-                }
-            }
-            .frame(width: 16, height: 16)
+    private var statusFrameText: String {
+        if waiting { return progressText }
+        if isShellChatPane && !screenStatus.isEmpty {
+            return screenStatus
         }
-        .accessibilityHidden(true)
+        return "idle"
     }
 
     private var progressText: String {
@@ -2046,7 +2083,27 @@ struct ChatView: View {
     /// the task, so the two never poll or input at once).
     private func pollTail() async {
         while !Task.isCancelled {
-            if tailExpanded && pane.hasTerminal {
+            if isShellChatPane && pane.hasTerminal {
+                // Shell-chat capture: reuse the tail endpoint
+                // (no extra server polling surface); Web uses
+                // its existing capture WebSocket the same way.
+                do {
+                    let text = try await client.tail(
+                        pane: pane, lines: 200)
+                    if text != shellCapture {
+                        let first = shellCapture.isEmpty
+                        shellCapture = text
+                        screenChangedAt = Date()
+                        screenStatus = first ? "已同步" : "画面有更新"
+                    } else if let changed = screenChangedAt,
+                              Date().timeIntervalSince(changed) > 4.5 {
+                        screenStatus = "画面暂无变化"
+                    }
+                } catch {
+                    screenStatus = "重连中…"
+                }
+                try? await Task.sleep(for: .milliseconds(1500))
+            } else if tailExpanded && pane.hasTerminal {
                 do {
                     tailText = try await client.tail(pane: pane, lines: 12)
                     tailError = nil
