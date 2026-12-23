@@ -77,3 +77,18 @@ test('terminal cursor distinguishes an editable line from submitted history',()=
   assert.equal(parse('zsh','# ordinary comment\n$ echo test')[0].text,'# ordinary comment');
   assert.equal(parse('zsh','user@host:~$ cat docs\n$ example\nuser@host:~$')[1].text,'$ example');
 });
+
+test('Bash, csh, tcsh and BeanShell recognize their own prompts only',()=>{
+  for(const [job,head,example] of [['bash','bash-5.1$','echo hi'],['bsh','bsh %','print(7);'],
+    ['java','bsh %','print(7);'],['bsd-csh','%','echo hi'],['csh','node%','echo hi'],
+    ['tcsh','>','echo hi'],['sh','$','echo hi']]){
+    const text=head+' '+example+'   \nhi   \n'+head+'     \n';
+    const blocks=parse(job,text,{x:head.length+1,below:0,command:job});
+    assert.deepEqual(blocks.map(b=>b.kind),['command','output','ready'],job);
+    assert.equal(blocks[0].text,example);
+  }
+  assert.equal(parse('java','$ echo hi\nhi\n$ '),null);
+  assert.equal(parse('bash','> quoted example\n> more'),null);
+  for (const label of ['API token:', 'Enter passcode:', '请输入验证码：','SSH private key:'])
+    assert.equal(scope.TmuxShellChat.interaction(label),'password');
+});

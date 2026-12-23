@@ -663,6 +663,10 @@ class EndpointTests(unittest.TestCase):
             if code == 200:
                 self.assertEqual(frame.json()["cursor"]["below"],1)
 
+        body={"observed":"a"*64,"answer":"y"}
+        self.assertEqual(self.client.post("/api/fed/panes/%254/shell-answer",headers=headers,json=body).status_code,403)
+        self.assertEqual(self.client.post("/api/fed/panes/%255/shell-answer",headers=headers,json=body).status_code,403)
+
     def test_skill_catalog_delegates_and_checks_pane_scope(self):
         from unittest.mock import patch
         self.store.add("skills", "sk", "http://node.invalid", "", "fed_x.y")

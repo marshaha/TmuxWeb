@@ -24,7 +24,7 @@ import time
 import terminal_selection
 import providers
 from terminal_selection import cursor_frame_args
-from tmuxweb import agent_status, host_history, kimi_presence
+from tmuxweb import shell_prompt, agent_status, host_history, kimi_presence
 from tmuxweb import agent_catalog, hibernation, sleep_bundle, sleep_owner
 import tempfile
 import shlex
@@ -181,23 +181,14 @@ def screen_args(pane_id, history, visible_only=False):
     if not PANE_ID_RE.fullmatch(pane_id):
         raise ValueError("invalid pane id")
     info = ("TW-CURSOR #{cursor_x} #{cursor_y} #{pane_height} #{cursor_flag} "
-            "#{pane_in_mode} #{alternate_on} #{pane_current_command}")
+            "#{pane_in_mode} #{alternate_on} #{pane_current_command} #{pane_id} #{pane_pid} #{pid}")
     scroll = () if visible_only else ("-S", str(-max(20, min(history, 5000))))
     return ("display-message", "-p", "-t", pane_id, info, ";",
             "capture-pane", "-p", "-J", "-e", "-t", pane_id, *scroll)
 
 
 def unpack_screen(raw):
-    header, sep, content = raw.partition("\n")
-    if not sep or not header.startswith("TW-CURSOR "):
-        return raw, None
-    match = re.fullmatch(r"TW-CURSOR (\d{1,5}) (\d{1,5}) (\d{1,5}) 1 0 0 ([\w.-]{1,80})", header)
-    if not match:
-        return content, None
-    x, y, height = map(int, match.groups()[:3])
-    # -J joins wrapped physical rows. Only compare the unwrapped blank rows
-    # *below* the cursor, never index a scrollback line by cursor_y.
-    return content, ({"x": x, "below": height - y - 1, "command": match[4]} if y < height else None)
+    return shell_prompt.screen(raw, ANSI_RE)
 
 
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
@@ -2359,6 +2350,19 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         if result.returncode:
             raise RuntimeError("remote screen capture failed")
         return unpack_screen(result.stdout.decode(errors="replace"))
+
+    def answer_shell(self, pane_id, observed, answer, pane):
+        capture = "${TMUX_BIN:-tmux} " + shlex.join(screen_args(pane_id, 20, True))
+        result = self.run(capture, timeout=self.capture_timeout or 10)
+        if result.returncode:
+            raise RuntimeError("remote screen capture failed")
+        args = shell_prompt.answer_args(pane_id, result.stdout.decode(errors="replace"), ANSI_RE, observed, answer)
+        if not args:
+            return False
+        result = self.run(sleep_bundle.input_guard(pane_id) + "${TMUX_BIN:-tmux} " + shlex.join(args))
+        if result.returncode:
+            raise RuntimeError("remote prompt submission failed")
+        return not result.stdout.strip()
 
     def snapshot_ansi(self, pane_id, history=5000, known_digest=None, pane=None):
         digest = self.capture_digest(pane_id, history)

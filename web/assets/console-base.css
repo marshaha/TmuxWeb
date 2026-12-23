@@ -823,6 +823,19 @@ color:var(--muted);font-size:11px;cursor:pointer;line-height:1}
   font:inherit;color:var(--ink);border:1px solid var(--line);border-radius:12px;background:var(--card);cursor:pointer}
 #message-shell [hidden]{display:none}
 .shell-chat{max-width:900px;margin-inline:auto}
+.shell-answer{box-sizing:border-box;min-width:0;width:min(100%,42rem);margin:1rem auto;
+  border:1px solid var(--line);border-radius:1rem;padding:.75rem;background:var(--card);color:var(--ink)}
+.shell-answer legend{font-size:.9375rem;font-weight:600;max-width:100%;padding:0 .3rem;overflow-wrap:anywhere;white-space:normal}
+.shell-answer-controls{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}
+.shell-answer-controls :is(label,button,.shell-answer-input){display:flex;align-items:center;justify-content:center;
+  box-sizing:border-box;min-width:0;max-width:100%;min-height:2.75rem;gap:.3rem;border:1px solid var(--line);
+  border-radius:.75rem;white-space:normal;overflow-wrap:anywhere;font:inherit;padding:.45rem .65rem;color:inherit;background:var(--card)}
+.shell-answer input[type=radio]{accent-color:var(--accent);margin:0;flex:none}
+.shell-answer label:has(:checked){border-color:var(--accent);color:var(--accent)}
+.shell-answer button.shell-confirm{margin-inline-start:auto;color:var(--accent);font-weight:600}
+.shell-answer-input{flex:1 1 13rem;font-size:1rem}
+.shell-answer :disabled{opacity:.6}
+.shell-answer-status:not(:empty){display:block;margin-top:.4rem;color:var(--muted);font-size:.875rem;overflow-wrap:anywhere}
 .shell-chat .chat-message>:is(.chat-bubble,.assistant-body){min-width:0;box-sizing:border-box;max-width:94%}
 .shell-chat .chat-message.user>.chat-bubble{background:var(--bubble)}
 .shell-chat .chat-message pre,.shell-chat .chat-message pre code{

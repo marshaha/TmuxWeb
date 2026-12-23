@@ -2313,6 +2313,19 @@ class TmuxWebTests(unittest.TestCase):
         self.assertFalse(pane["capabilities"]["transcript"])
         self.assertTrue(pane["capabilities"]["share"])
 
+    def test_shell_answer_checks_login_and_deduplicates_submissions(self):
+        url="/api/panes/%254/shell-answer"
+        body={"observed":"a"*64,"answer":"y"}
+        with patch.object(self.tmux,"answer_shell",return_value=True) as send:
+            self.assertEqual(self.client.post(url,json=body).status_code,401)
+            self.login()
+            self.assertEqual(self.client.post(url,json=body).status_code,200)
+            self.assertEqual(self.client.post(url,json=body).status_code,409)
+            self.assertEqual(send.call_count,1)
+            send.return_value=False
+            self.assertEqual(self.client.post(url,json=dict(body,observed="b"*64)).status_code,409)
+            self.assertEqual(self.tmux.sent,[])
+
     def test_cursor_only_change_reaches_screen_without_an_extra_capture(self):
         backend = TmuxBackend()
         frames = ["TW-CURSOR 2 22 24 1 0 0 zsh\n$ echo\n\n", "TW-CURSOR 6 22 24 1 0 0 zsh\n$ echo\n\n"]

@@ -4587,13 +4587,19 @@ import {marked} from '/assets/marked.esm.js?v=1';
     state.capturePainted=performance.now();
     const pane=state.panes.find(p=>p.id===state.selected);
     const text=trimCapture(content);
-    shellChat ||= window.TmuxShellChat.create(term,renderRawCapture,fitCapture);
+    shellChat ||= window.TmuxShellChat.create(term,renderRawCapture,fitCapture,(observed,answer)=>{
+      if(!capturePane||state.selected!==capturePane||state.mode!=='chat'||document.hidden||
+          state.ws?.readyState!==WebSocket.OPEN||state.capturePending||passwordLock)
+        throw Object.assign(new Error(),{status:409});
+      return api('/api/panes/'+encodeURIComponent(capturePane)+'/shell-answer',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({observed,answer})});
+    });
     const plain=stripAnsi(text);
     const changed=shellChat.paint(pane?.command,text,plain,cursor);
     if(changed||!state.screenStatus){
-      const hint=window.TmuxShellChat.interaction(plain)||shellChat.inputState;
+      const hint=cursor?.sensitive?'password':window.TmuxShellChat.interaction(plain)||cursor?.question?.kind||shellChat.inputState;
       lockShellPassword(hint==='password');
-      const label={ready:'Shell 等待输入',draft:'命令编辑中',password:'等待密码 · 请在终端输入',confirm:'可能在等待确认 · Y/N',continue:'可能在等待按键'}[hint];
+      const label={text:'等待输入',ready:'Shell 等待输入',draft:'命令编辑中',password:'等待密码 · 请在终端输入',confirm:'可能在等待确认 · Y/N',continue:'可能在等待按键'}[hint];
       setScreenStatus(label||(state.screenStatus?'画面有更新':'已同步'));
       if(!label)state.screenTimer=setTimeout(()=>setScreenStatus('画面暂无变化'),4500);
     }
@@ -4611,6 +4617,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function stopCapture(pause=false){
     clearTimeout(state.screenTimer);
     state.screenStatus='';
+    shellChat?.dismiss();
     if(!pause){lockShellPassword(false);capturePane=null;shellChat?.reset();}
     clearTimeout(captureRetry);captureRetry=null;
     clearTimeout(state.captureTimer);state.captureTimer=null;
@@ -4646,6 +4653,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     };
     ws.onclose=()=>{
       if(!current())return;
+      shellChat?.dismiss();
       state.ws=null;setScreenStatus('重连中…');$('status-dot').className='status-dot';$('status-text').textContent='重连中…';
       captureRetry=setTimeout(openCapture,1500);
     };

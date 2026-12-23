@@ -590,6 +590,30 @@ class RemoteHostTests(unittest.TestCase):
                 self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
                 self.assertLess(len(str(path)), 108)
 
+    def test_shell_questions_require_matching_cursor_and_explicit_label(self):
+        from tmuxweb import shell_prompt
+        def frame(line, job="bash", x=None, below=0):
+            width = len(line) if x is None else x
+            return f"TW-CURSOR {width} 0 {below+1} 1 0 0 {job} %9 123 456\n{line}  \n"
+        for label,kind,answer,job in [("Name: ", "text", "demo", "bsd-csh"),
+                                     ("Continue? [y/N] ", "confirm", "n", "bash"),
+                                     ("Press Enter to continue", "continue", "", "tcsh")]:
+            raw=frame(label,job)
+            q=remote_hosts.unpack_screen(raw)[1]["question"]
+            self.assertEqual(q["kind"],kind)
+            build=lambda data, value: shell_prompt.answer_args("%9",data,remote_hosts.ANSI_RE,q["id"],value)
+            args=build(raw,answer)
+            self.assertIn("send-keys -t %9 -H "+(answer+"\r").encode().hex(" "),args)
+            self.assertIsNone(build(raw.replace("123 456","124 456"),answer))
+            self.assertIsNone(build(raw.replace(label,"Password: "),answer))
+            with self.assertRaises(ValueError):
+                build(raw,"bad;\n")
+        for raw in [frame("Name: ",x=0),frame("Name: ",below=1),frame("Name: ",job="vim"),
+                    frame("Password: "),frame("Enter API token: "),frame("Continue? [y/N] n"),
+                    frame("echo Continue? [y/N] ",job="codex"),frame("$ echo Continue? [y/N] "),
+                    frame("Project name: ")+ "done\n"]:
+            self.assertNotIn("question",remote_hosts.unpack_screen(raw)[1],raw)
+
     def test_cursor_screen_ignores_hidden_copy_and_alternate_modes(self):
         for flags in ("0 0 0","1 1 0","1 0 1","1 0 "):
             text, cursor = remote_hosts.unpack_screen("TW-CURSOR 3 1 20 "+flags+" bash\nresult")

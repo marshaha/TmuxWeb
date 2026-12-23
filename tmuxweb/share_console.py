@@ -40,6 +40,7 @@ _FORWARDED = [
     ("POST", _PANE + "/queue/[A-Za-z0-9_-]{1,64}/mode", "input"),
     ("DELETE", _PANE + "/queue/[A-Za-z0-9_-]{1,64}", "input"),
     ("POST", _PANE + "/input", "input"),
+    ("POST", _PANE + "/shell-answer", "input"),
     ("POST", _PANE + "/interrupt", "input"),
     ("POST", _PANE + "/key", "input"),
     ("POST", _PANE + "/prompt/choose", "input"),

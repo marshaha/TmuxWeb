@@ -922,6 +922,11 @@ class FedTransport:
         data = self.client._get(f"/api/fed/panes/{quoted}/capture?history={int(history)}&color=1&cursor=1")
         return data.get("content") or "", data.get("cursor")
 
+    def answer_shell(self, pane_id, observed, answer, pane):
+        path = "/api/fed/panes/" + urllib.parse.quote(pane_id, safe="") + "/shell-answer"
+        body = json.dumps({"observed": observed, "answer": answer}).encode()
+        return self.client._post_once(path, body, 15).get("status") == "sent"
+
     def _capture_all(self, pane_ids, history: int) -> dict:
         """并发抓屏：子节点是 HTTP 一跳一跳抓的，串行 26 个 pane 要 8 秒，扫一轮状态就废了。"""
         wanted = list(pane_ids)

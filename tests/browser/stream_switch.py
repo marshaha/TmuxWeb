@@ -24,7 +24,7 @@ def main():
         for width in (1440, 1180, 1024, 900, 834, 768, 390):
             page = browser.new_page(viewport={"width": width, "height": 844}, has_touch=width==390,
                                     service_workers="block")
-            reads, errors, opened = [], [], []
+            reads, errors, opened, answers = [], [], [], []
             page.on("pageerror", lambda error: errors.append(str(error)))
 
             def route(r):
@@ -37,6 +37,11 @@ def main():
                     return r.fulfill(json={"hosts":[dict(id="abc123", name="Example", kind="ssh", panes=panes)]})
                 if shell in path:
                     reads.append(path)
+                if path.endswith("/shell-answer"):
+                    answers.append(r.request.post_data_json)
+                    if len(answers)==3:
+                        return r.fulfill(status=409,json={"detail":"stale"})
+                    return r.fulfill(json={"status":"sent"})
                 if path.endswith("/transcript"):
                     if shell in path:
                         return r.fulfill(status=409, json={"detail":"no transcript"})
@@ -142,6 +147,40 @@ def main():
             expect(page.locator("#input")).to_be_editable()
             screen("$ sudo tool\nContinue? [Y/n] y\ndone\n$ ")
             expect(label).to_have_text("画面有更新")
+            assert not any(path.endswith(("/input","/key")) for path in reads)
+            def ask(question,kind,tag,job="bash"):
+                screen("bash-5.1$ ./ask\n"+question+"  \n",
+                       {"x":len(question)+1, "below":0, "command":job,
+                        "question":{"kind":kind,"label":question,"id":tag*64}})
+            ask("Continue? [Y/n]","confirm","a")
+            card=page.locator(".shell-answer")
+            expect(card).to_be_visible()
+            expect(card.locator("button")).to_be_disabled()
+            card.locator("label").first.click()
+            card.locator("label").last.click()
+            assert not answers
+            assert card.evaluate("""el=>[el,...el.querySelectorAll('button,label,legend')]
+                .every(r=>r.scrollWidth<=r.clientWidth+1 && r.getBoundingClientRect().right<=innerWidth+1)""")
+            activate(".shell-confirm")
+            expect(card).to_contain_text("已发送")
+            assert answers==[{"observed":"a"*64,"answer":"n"}]
+            ask("Name:","text","b","bsd-csh")
+            entry=card.locator("input[type=text]")
+            entry.fill("demo")
+            assert entry.evaluate("el=>el.getBoundingClientRect().right<=innerWidth+1")
+            assert len(answers)==1
+            activate(".shell-confirm")
+            expect(card).to_contain_text("已发送")
+            assert answers[-1]=={"observed":"b"*64,"answer":"demo"}
+            ask("Press Enter to continue","continue","c","tcsh")
+            expect(card).to_contain_text("按回车继续")
+            activate(".shell-confirm")
+            expect(card).to_contain_text("画面已变化")
+            assert answers[-1]=={"observed":"c"*64,"answer":""}
+            ask("Password:","text","d")
+            expect(label).to_contain_text("等待密码")
+            expect(card).to_have_count(0)
+            assert page.locator("#input").evaluate("el=>el.readOnly")
             assert not any(path.endswith(("/input","/key")) for path in reads)
             screen("$ run --verbose | cat -n | echo 'done'\noutput\n"*249)
             expect(chat_view.locator("article")).to_have_count(498)

@@ -36,7 +36,7 @@ import chat_ipc
 import claude_chat
 import kimi_acp
 from tmuxweb import kimi_presence
-from tmuxweb import bot_home, bot_workspace, share_console
+from tmuxweb import bot_home, bot_workspace, share_console, shell_prompt
 from tmuxweb import agent_calls
 from tmuxweb import chat_handoff
 from tmuxweb import event_log
@@ -1010,6 +1010,12 @@ class TmuxBackend:
     def capture_screen(self, pane_id, history, *, visible_only=False):
         return unpack_screen(self._run(*screen_args(pane_id, history, visible_only)))
 
+    def answer_shell(self, pane_id, observed, answer, pane):
+        self.guard_sleep_input(pane)
+        raw = self._run(*screen_args(pane_id, 20, True), timeout=3)
+        args = shell_prompt.answer_args(pane_id, raw, ANSI_RE, observed, answer)
+        return bool(args) and not self._run(*args, timeout=3).strip()
+
     def snapshot_ansi(self, pane_id, history=5000, known_digest=None, pane=None):
         if pane is None:
             self.validate_pane(pane_id)
@@ -1695,6 +1701,11 @@ class ExternalBotReply(BaseModel):
 class RelayChatAsk(RelayChatMessage):
     # Cloud bots give an HTTP call well under a minute; the answer can be collected later.
     wait: int = Field(default=45, ge=5, le=120)
+
+
+class ShellAnswer(BaseModel):
+    observed: str = Field(pattern=r"^[0-9a-f]{64}$")
+    answer: str = Field(max_length=128)
 
 
 class InputRequest(BaseModel):
@@ -4483,6 +4494,44 @@ def create_app(
         except (TmuxError, RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
             raise HTTPException(503, "暂时无法读取选项") from exc
         return JSONResponse({"pane": actual, "menu": menu}, headers={"Cache-Control":"private, no-store"})
+
+    shell_claims = OrderedDict()
+
+    async def answer_shell(pane_id, payload):
+        pane = await asyncio.to_thread(pane_or_404, pane_id)
+        transport, actual = pane_transport(pane_id)
+        key = (pane_id, payload.observed)
+        now = time.monotonic()
+        if not hasattr(transport, "answer_shell") or shell_claims.get(key, 0) > now:
+            raise HTTPException(409, "提示已处理或已变化，请查看当前画面")
+        shell_claims[key] = now + 30
+        shell_claims.move_to_end(key)
+        if len(shell_claims) > 512:
+            shell_claims.popitem(last=False)
+        try:
+            ok = await asyncio.to_thread(transport.answer_shell, actual, payload.observed, payload.answer, pane)
+        except ValueError as exc:
+            shell_claims.pop(key, None)
+            raise HTTPException(422, "请输入普通文字、数字或路径") from exc
+        except federation.FederationAccessError as exc:
+            raise HTTPException(403, "子节点未开放输入权限") from exc
+        except federation.FederationConflict as exc:
+            raise HTTPException(409, "远端提示已变化，请查看当前画面") from exc
+        except (TmuxError, RuntimeError, OSError, federation.FederationError, subprocess.TimeoutExpired) as exc:
+            raise HTTPException(503, "未能确认提交，请检查终端") from exc
+        if not ok:
+            raise HTTPException(409, "提示已变化，请查看当前画面")
+        return {"status": "sent"}
+
+    @app.post("/api/panes/{pane_id}/shell-answer")
+    async def shell_answer(request: Request, pane_id: str, payload: ShellAnswer):
+        require_auth(request)
+        return await answer_shell(resolve_pane_ref(pane_id), payload)
+
+    @app.post("/api/fed/panes/{pane_id}/shell-answer")
+    async def fed_shell_answer(request: Request, pane_id: str, payload: ShellAnswer):
+        actual = fed_pane_or_403(require_fed(request, "input"), pane_id)
+        return await answer_shell(actual, payload)
 
     @app.post("/api/fed/panes/{pane_id}/input")
     async def fed_input(request: Request, pane_id: str, payload: InputRequest):
