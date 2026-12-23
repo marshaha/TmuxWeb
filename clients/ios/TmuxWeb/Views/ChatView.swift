@@ -1563,47 +1563,6 @@ struct ChatView: View {
         NavigationStack {
             List {
                 Section {
-                    plusRow("文件", "folder") {
-                        toolRequest = ChatToolRequest(action: .files)
-                    }
-                    plusRow("Git", "arrow.triangle.branch") {
-                        toolRequest = ChatToolRequest(action: .git)
-                    }
-                    plusRow("分享", "link") {
-                        toolRequest = ChatToolRequest(action: .share)
-                    }
-                    plusRow("模型 · \(chipText)", "cpu") {
-                        showModels = true
-                    }
-                }
-                Section {
-                    plusRow("在对话中搜索", "magnifyingglass") {
-                        showSearch = true
-                    }
-                    plusRow("用户轮次大纲", "list.bullet.indent") {
-                        showOutline = true
-                    }
-                    plusRow("检查待作答提问", "questionmark.bubble") {
-                        showAnswer = true
-                    }
-                    plusRow("窗格管理", "slider.horizontal.3") {
-                        toolRequest = ChatToolRequest(action: .actions)
-                    }
-                    plusRow("交接会话", "arrowshape.turn.up.right") {
-                        toolRequest = ChatToolRequest(action: .handoff)
-                    }
-                    plusRow("Diff 审查", "doc.text.magnifyingglass") {
-                        toolRequest = ChatToolRequest(action: .diff)
-                    }
-                    plusRow("Agent 调用",
-                            "point.3.connected.trianglepath.dotted") {
-                        toolRequest = ChatToolRequest(action: .agents)
-                    }
-                    plusRow("授权管理", "checkmark.shield") {
-                        toolRequest = ChatToolRequest(action: .approvals)
-                    }
-                }
-                Section {
                     plusRow("选文件", "doc") { showFileImporter = true }
                     plusRow("选图片", "photo") { showPhotoPicker = true }
                     if pasteboardHasImage {
@@ -1611,13 +1570,16 @@ struct ChatView: View {
                             pasteImage()
                         }
                     }
+                    plusRow("模型管理 · \(chipText)", "cpu") {
+                        showModels = true
+                    }
                     plusRow(showComposerTools ? "收起工具行" : "快捷语 / 命令",
                             "slider.horizontal.3") {
                         showComposerTools.toggle()
                     }
                 }
             }
-            .navigationTitle("附件与工具")
+            .navigationTitle("附件与模型")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
