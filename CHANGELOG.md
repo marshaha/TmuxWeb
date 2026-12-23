@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.108.29
+
+- 修复远端 `$HOME` 目录 shell word 与测试期望不一致（HomeDirectoryWordTests 2 FAIL）：余段统一单引号拼成 `"$HOME"'/workspace'`（此前 `shlex.quote` 对安全余段不加引号），含单引号路径正确转义。App 版本 0.108.29。
+
 ## 0.108.28
 
 - iOS 侧边栏新建入口（对齐 Web 会话对话框）：tmux session 行（如 sysenv）右侧加 +，在该会话内新建对话，工作目录预填该 session 当前路径（active pane 的 path）可改，窗口名可选（空默认工具名/shell），走 POST /api/panes/{id}/windows 带 path/full_access；Bot 会话不显示（走 Bot 区 +）。服务器/host 行右侧 + 新建会话预选该主机、工作目录默认预填 `$HOME/workspace` 可改（此前 + 不预选主机、路径为空）。服务端展开 `$HOME`/`${HOME}`：本机 create_session 展开为本机 home，SSH 远端拼 `"$HOME"`+引号余段由远端 shell 展开其 home（`~/` 同理，trust 目录换 `~` 形式），联邦转发对端本地展开——不再建字面 `$HOME` 目录。App 版本 0.108.28。

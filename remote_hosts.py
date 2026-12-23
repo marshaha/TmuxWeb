@@ -157,7 +157,11 @@ def home_directory_word(directory: str) -> str:
         if directory == prefix:
             return '"$HOME"'
         if directory.startswith(prefix + "/"):
-            return '"$HOME"' + shlex.quote(directory[len(prefix):])
+            # Always single-quote the remainder: shlex.quote leaves a
+            # safe remainder like /workspace bare, which is valid shell
+            # but not the documented "$HOME"'/workspace' shape.
+            remainder = directory[len(prefix):]
+            return '"$HOME"\'' + remainder.replace("'", "'\\''") + "'"
     return shlex.quote(directory)
 
 
