@@ -102,6 +102,18 @@
   .ts-swatch{width:16px;height:16px;border-radius:50%;flex:none}
   .ts-plugin{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--line,#dddcd5);
     border-radius:12px;background:var(--surface2)}
+  .ts-plugin[data-plugin="translate"]{flex-wrap:wrap}
+  .ts-translation{flex:1 1 100%;min-width:0;overflow-wrap:anywhere}
+  .tr-options{display:grid;gap:10px;min-width:0;margin:0;border:0;padding:10px 0 0;border-top:1px solid var(--line);font-size:13px}
+  .tr-options legend{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .tr-options label,.tr-options [data-custom]:not([hidden]){display:grid;gap:5px;min-width:0}
+  .tr-options label:has(input[type=checkbox]){display:flex;align-items:center;min-height:30px}
+  .tr-options input:not([type=checkbox]),.tr-options .ts-select{box-sizing:border-box;min-width:0;width:100%;min-height:36px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;color:var(--ink);background:var(--card);font-size:14px}
+  .tr-pick{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+  .tr-pick select{flex:1 1 130px}
+  .tr-options .ts-btn{min-height:36px;height:auto;white-space:normal;padding-block:6px}
+  .tr-options [hidden]{display:none}
+  @media (max-width:600px){.tr-options input:not([type=checkbox]),.tr-options .ts-select{font-size:16px}}
   .ts-plugin.off{background:var(--surface2)}
   .ts-plugin-main{flex:1;min-width:0}
   .ts-plugin[data-bot]{flex-wrap:wrap}
@@ -903,6 +915,7 @@
   const esc = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
   function renderPlugins(list) {
+    window.TmuxTranslation?.plugins(list);
     const box = $('ts-plugins');
     if (!box) return;
     const count = $('ts-plugins-count');
@@ -925,7 +938,10 @@
           aria-checked="${row.enabled ? 'true' : 'false'}"
           title="${row.enabled ? '停用' : '启用'}" aria-label="${row.enabled ? '停用' : '启用'} ${esc(row.display_name || row.name)}"
           ${row.error && !row.loaded ? 'disabled' : ''}></button>
+        ${row.name==='translate'&&row.enabled&&window.TmuxTranslation?'<div class="ts-translation"></div>':''}
       </div>`).join('');
+    const translation=box.querySelector('.ts-translation');
+    if(translation)window.TmuxTranslation.settings(translation);
   }
 
   // ---------------------------------------------------------------- external bots
@@ -1242,13 +1258,16 @@
     }
   }
 
+  let pluginLoad = 0;
   async function loadPlugins() {
+    const id = ++pluginLoad;
     const box = $('ts-plugins');
     if (!box) return;
     try {
       const data = await api('/api/plugins');
-      renderPlugins(data.plugins || []);
+      if (id === pluginLoad) renderPlugins(data.plugins || []);
     } catch (error) {
+      if (id !== pluginLoad) return;
       box.innerHTML = `<p class="ts-state bad">读取插件失败：${esc(error.message)}</p>`;
     }
   }
@@ -1562,7 +1581,11 @@
       if (!$('harness-host').options.length) mountMaintenance();
     });
     harness.addEventListener('toggle', () => harness.open ? mountMaintenance() : maintenance?.pause());
-    dialog.addEventListener('close', () => {harness.open = false; maintenance?.pause();});
+    dialog.addEventListener('close', () => {
+      harness.open = false;
+      maintenance?.pause();
+      dialog.querySelector('.ts-translation')?.replaceChildren();
+    });
     window.addEventListener('tmuxweb:sidebar-hosts', () => {
       if (harness.open && dialog.open) maintenance?.setHosts(window.TmuxSidebar.hosts);
     });
@@ -1575,7 +1598,7 @@
                 ['ts-theme-toggle', 'ts-theme-panel']];
     for (const [toggleId] of sections) $(toggleId).onclick = () => {
       toggleSection(toggleId);
-      if (toggleId === 'ts-plugin-toggle' && !$('ts-plugin-panel').hidden) loadPlugins();
+      // open() already loads the list. A second response would replace in-progress edits.
     };
     for (const button of dialog.querySelectorAll('[data-ts-tab]')) {
       button.onclick = () => selectTab(button.dataset.tsTab);

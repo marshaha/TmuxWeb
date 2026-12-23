@@ -1,0 +1,8 @@
+name = "translate"
+display_name = "智能翻译"
+version = "1.0.0"
+api = 1
+entry = "plugin.py"
+description = "Chat 发出前译为英文，回复可手动或自动译为中文。"
+default_enabled = true
+permissions = []

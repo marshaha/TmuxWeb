@@ -38,6 +38,7 @@
       const response = await fetch('/api/plugins', { credentials: 'same-origin' });
       if (!response.ok) return;                       // logged out or no plugin API: nothing to add
       const data = await response.json();
+      if (Array.isArray(data.plugins)) window.TmuxTranslation?.plugins(data.plugins);
       mount(Array.isArray(data.buttons) ? data.buttons : []);
     } catch {
       /* a sidebar button is never worth an error banner */

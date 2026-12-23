@@ -71,7 +71,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const hex=Array.from(bytes,n=>n.toString(16).padStart(2,'0')).join('');
     return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-');
   }
-  async function sendDsh(id,text){
+  async function sendDsh(id,text,draft=text){
     let attempt=dshAttempts.get(id);
     const files=composerFiles?.snapshot() || [];
     if(!dshReady || attempt?.busy || files.some(f=>!f.receipt || f.pane!==id) || (!text.trim() && !files.length))return;
@@ -89,9 +89,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
         headers:{'Content-Type':'application/json','X-Tmuxweb-Dsh':'chat'},
         body:JSON.stringify({id:attempt.id,text,...(receipts.length?{receipts}:{})})});
       if(res.accepted!==true)throw Error();
-      if(state.drafts.get(id)===text)state.drafts.delete(id);
+      if(state.drafts.get(id)===draft)state.drafts.delete(id);
       if(state.selected===id){
-        if(input.value===text){input.value='';input.style.height='auto';}
+        if(input.value===draft){input.value='';input.style.height='auto';}
         if(files.length)composerFiles.consume(files);
         if(res.command)setSendState(res.note || ('/'+res.command+(res.ok?' 已执行':' 未成功')),res.ok?'ok':'bad');
         else setSendState('dsh 已接收','ok');
@@ -1814,9 +1814,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
     queueState.timer=setTimeout(()=>{if(state.selected&&!document.hidden)loadQueue().then(()=>scheduleQueuePoll(4000));},ms);
   }
   async function enqueueMessage(text){
-    const data=await api(queueUrl(),{method:'POST',headers:{'Content-Type':'application/json'},
+    const url=queueUrl();
+    const data=await api(url,{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({text,submit:true,mode:'queue'})});
-    queueState.items=(await api(queueUrl())).items||[];
+    if(url!==queueUrl())return data;
+    const current=await api(url).catch(()=>null);
+    if(!current||url!==queueUrl())return data;
+    queueState.items=current.items||[];
     renderQueueStrip();scheduleQueuePoll(2000);
     return data;
   }
@@ -2687,6 +2691,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }
     const resend=event.target.closest('[data-resend]');
     if(resend){event.preventDefault();resendPending(resend.dataset.resend);return;}
+    const translate=event.target.closest('[data-translate]');
+    if(translate){event.preventDefault();translation?.show(translate);return;}
     const messageCopy=event.target.closest('[data-msg-copy]');
     if(messageCopy){const text=(state.messageText&&state.messageText.get(messageCopy.dataset.msgCopy))||'';copyText(text,messageCopy);return;}
     // 再次发送（借自 Open WebUI 的 regenerate/edit）：只把原文填回输入框，
@@ -3228,6 +3234,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const box=$('agent-progress'),dot=$('status-dot');
     const working=state.mode==='chat'&&!!state.selected&&agentWorking();
     syncStepActivity(working);
+    translation?.sync();
     // the strip sits above the composer: thinking while the agent reasons, idle otherwise
     if(box){
       // 加载中优先：这时候 remote 的状态还没到，显示 idle/thinking 都是假的
@@ -3793,7 +3800,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
       return '<article class="chat-message assistant" data-id="'+esc(message.id)+'"><div class="assistant-body"><strong>提问记录</strong><pre class="interaction-text">'+htmlEscape(message.text)+'</pre></div></article>';
     }
     const clock=message.relay_return || wire || message.relay_receipt ? '' : clockTime(message.timestamp);
-    const copy=`<div class="msg-actions">${clock?`<span class="msg-time">${esc(clock)}</span>`:''}${msgResendButton(message)}<button class="msg-copy" type="button" data-msg-copy="${esc(message.id)}" title="复制整条消息（含代码/表格源码）">复制全部</button></div>`;
+    const translate=message.role==='assistant'&&!message.relay_return&&!wire&&!globalThis.TmuxShare&&message.text
+      ? `<button class="msg-copy" type="button" data-translate="${esc(message.id)}" title="用翻译模型译为中文">翻译</button>`:'';
+    const copy=`<div class="msg-actions">${clock?`<span class="msg-time">${esc(clock)}</span>`:''}${msgResendButton(message)}<button class="msg-copy" type="button" data-msg-copy="${esc(message.id)}" title="复制整条消息（含代码/表格源码）">复制全部</button>${translate}</div>`;
     if(message.relay_return){
       const route=message.relay_return,atChild=message.role==='assistant';
       const card=relayCard(route,message,atChild?'委派回复':'委派回复 · 本会话已接收',atChild,plain,{reply:true,body:route.body});
@@ -3966,6 +3975,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       }
     }
     state.renderedMessages=next;
+    translation?.sync();
     if(steps)syncStepActivity(agentWorking());
     host.classList.add('active');$('message-shell').hidden=true;
     if(changed){enhancePathsLazy(host,true);if(PERF_MODE)watchVisibility(host);clientTrace(messages,'update');}
@@ -5249,21 +5259,66 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if (state.selected === caller) setSendState(error.message+' · 草稿已保留，请核对任务记录','bad');
     } finally { sendingTasks.delete(caller); if(state.selected===caller)syncSendButton(); }
   }
+  const translation=window.TmuxTranslation?.attach({
+    latest(){
+      if(!state.selected||state.mode!=='chat'||relayView?.history||state.waiting||agentWorking()||
+         !translatablePane(state.selected))return null;
+      const last=state.transcriptMessages.at(-1);
+      if(last?.role!=='assistant')return null;
+      return state.renderedMessages?.get(String(last.id))?.node.querySelector('[data-translate]')||null;
+    },
+    source:id=>state.messageText?.get(id),
+    notice:message=>toast(message,4200),
+    follow(){if(state.stick!==false)scroll.scrollTop=scroll.scrollHeight;}
+  });
+  function translatablePane(id){
+    if(dshPane(id))return true;
+    const pane=state.panes.find(item=>item.id===id);
+    const provider=pane?.provider||state.transcriptProvider||pane?.command||'';
+    return /^(codex|claude|claude-code|hermes|kimi|opencode|gemini|workbuddy|qwen)(?:\.exe)?$/i.test(provider);
+  }
+  const translating=new Set();
   async function sendInput(){
     if(passwordLock){toast('密码请在终端输入',3000);return;}
     // 附件先上传到 <pane 目录>/upload_files，消息前面补一行 "user uploaded file “a & b”"
     const prompt=attachmentsPrompt();
     const typed=input.value;
-    const text=prompt?(typed.trim()?`${prompt}\n\n${typed}`:prompt):typed;
     const pane=state.selected;
-    if(dshPane(pane))return sendDsh(pane,typed);
+    if(!pane||translating.has(pane)||attachmentsPending())return;
     const recipient=taskRecipients.get(pane);
-    if(pane && recipient) return sendDelegation(pane,recipient,typed);
-    if(!pane||!text.trim()||attachmentsPending())return;
-    if(waitingForKimiCache()){
+    if(recipient)return sendDelegation(pane,recipient,typed);
+    if(!dshPane(pane)&&waitingForKimiCache()){
       setSendState('草稿已保留，请先处理 Kimi 缓存选择','bad');
       return;
     }
+    let content=typed;
+    if(state.mode==='chat'&&translatablePane(pane)){
+      const job=window.TmuxTranslation?.outgoing(typed);
+      if(job){
+        const selection=paneSelection,session=state.transcriptSession;
+        const files=composerFiles?.snapshot()||[];
+        translating.add(pane);setSendState('正在翻译为英文…');
+        try{
+          content=await job;
+          if(selection!==paneSelection||state.selected!==pane)return;
+          const now=composerFiles?.snapshot()||[];
+          if(input.value!==typed||state.mode!=='chat'||passwordLock||taskRecipients.has(pane)||
+            !translatablePane(pane)||waitingForKimiCache()||attachmentsPending()||attachmentsPrompt()!==prompt||
+            (session&&session!==state.transcriptSession)||now.length!==files.length||
+            now.some((f,i)=>f.receipt!==files[i].receipt)){
+            setSendState('内容或会话已变化，未发送','bad');return;
+          }
+        }catch(error){
+          if(selection===paneSelection){
+            setSendState('英译失败，草稿已保留','bad');toast(error.message,4200);
+          }
+          return;
+        }finally{translating.delete(pane);}
+      }
+    }
+    if(dshPane(pane))return sendDsh(pane,content,typed);
+    const text=prompt?(content.trim()?`${prompt}\n\n${content}`:prompt):content;
+    if(!text.trim())return;
     // 条带在按 Enter 这一刻就收起来（以前等 POST 回来才清，那一秒图片还留着）
     // agent 正忙：排到服务端队列，等这一轮结束自动发（以前是直接塞进去，容易被吞）
     if(typed.startsWith('[TmuxWeb handoff v1 ') && (state.waiting || prompt)){
@@ -5271,13 +5326,17 @@ import {marked} from '/assets/marked.esm.js?v=1';
       return;
     }
     if(!prompt&&state.waiting){
+      const selection=paneSelection;
+      translating.add(pane);
       try{
         const data=await enqueueMessage(text);
+        if(selection!==paneSelection||input.value!==typed)return;
         input.value='';input.style.height='auto';send.disabled=!state.selected;
         setSendState(`已排队（${data.pending}）`,'ok');
         toast('已排队，这一轮结束会自动发出',3000);
         if(!isMobile())input.focus();
       }catch(error){showError(error.message);setSendState('排队失败','bad');}
+      finally{translating.delete(pane);}
       return;
     }
     const attachments=prompt?takeAttachments():[];

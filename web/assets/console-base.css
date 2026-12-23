@@ -848,3 +848,14 @@ color:var(--muted);font-size:11px;cursor:pointer;line-height:1}
 .shell-chat .shell-context{font:0.75rem/1.5 ui-monospace,monospace;white-space:normal;
   color:var(--muted);overflow-wrap:anywhere;margin-block-end:0.25rem}
 .shell-chat .shell-prompt{color:var(--muted);font:12px/1.6 ui-monospace,monospace;overflow-wrap:anywhere}
+
+/* Translations use the original footer. Keep both the message and its copy source intact. */
+html:not(.translation-enabled) [data-translate]{display:none}
+.msg-actions .msg-copy[data-translate]::before{content:"文";mask:none;background:none;font-weight:650;font-size:12px;line-height:14px}
+.msg-actions [data-translate][data-phase=done]{color:var(--accent)}
+.assistant-body > .chat-translation{
+  white-space:pre-wrap;overflow-wrap:anywhere;margin-top:12px;padding:10px 0 0;
+  border-top:1px dashed var(--line);color:var(--ink);line-height:1.7;
+}
+.assistant-body.translation-only > :not(.chat-translation,.msg-actions){display:none}
+.assistant-body.translation-only > .chat-translation{margin:0;padding:0;border:0}
