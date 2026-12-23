@@ -393,7 +393,7 @@
       <div role="status"><b id="transcript-notice-title"></b><p id="transcript-notice-detail"></p></div>
       <button type="button" id="empty-ask" hidden>开始提问</button>
       <button type="button" id="empty-screen">打开终端</button>
-    </section><div id="transcript-messages"></div><article class="chat-message assistant" id="native-form" hidden aria-labelledby="native-form-title"><div class="assistant-body"><h3 id="native-form-title"></h3><select id="native-request" aria-label="选择待处理请求" hidden></select><form hidden aria-labelledby="native-form-title"><div class="native-fields"></div><button type="submit">提交全部答案</button></form><p role="status"></p><button id="native-open-terminal" class="native-terminal" type="button" aria-controls="live-tail-surface live-keys-nav">展开实时终端</button></div></article></div><aside id="relay-receipts" aria-label="发出的中继消息" hidden></aside><div class="message-shell" id="message-shell" hidden><div class="agent-label"><span class="agent-mark" id="agent-mark">T</span><span id="agent-name">tmux</span></div><div class="terminal-frame"><pre class="capture-output" id="terminal"></pre></div></div><article class="chat-message assistant" id="cursor-chat" hidden aria-labelledby="cursor-chat-question">
+    </section><div id="transcript-messages"></div><article class="chat-message assistant" id="native-form" hidden aria-labelledby="native-form-title"><div class="assistant-body"><h3 id="native-form-title"></h3><select id="native-request" aria-label="选择待处理请求" hidden></select><form hidden aria-labelledby="native-form-title"><div class="native-fields"></div><button type="submit">提交全部答案</button></form><p role="status"></p><button id="native-recheck" type="button" hidden>重新核对</button><button id="native-open-terminal" class="native-terminal" type="button" aria-controls="live-tail-surface live-keys-nav">展开实时终端</button></div></article></div><aside id="relay-receipts" aria-label="发出的中继消息" hidden></aside><div class="message-shell" id="message-shell" hidden><div class="agent-label"><span class="agent-mark" id="agent-mark">T</span><span id="agent-name">tmux</span></div><div class="terminal-frame"><pre class="capture-output" id="terminal"></pre></div></div><article class="chat-message assistant" id="cursor-chat" hidden aria-labelledby="cursor-chat-question">
 <div class="assistant-body"><h3 id="cursor-chat-question"></h3><pre id="terminal-position-summary" hidden></pre><ol aria-label="终端选项"></ol><small id="cursor-chat-passive">根据终端画面识别 · 仅供查看</small>
 <form id="terminal-position" hidden aria-labelledby="cursor-chat-question">
 <fieldset><legend>先选好，再同步到终端。最终确认在终端完成。</legend><div class="position-options"></div></fieldset>
@@ -646,6 +646,7 @@
   .prompt-toggle-hint{flex:1 1 auto;min-width:0;color:var(--muted);font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .prompt-foot{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px;min-height:22px}
   .prompt-state{flex:1 1 34px;min-width:0;overflow-wrap:anywhere;color:var(--muted);font-size:11px}
+  .prompt-foot:has(#prompt-card-recheck:not([hidden])) .prompt-state{flex-basis:100%;order:-1}
   .prompt-state.bad{color:var(--danger)}
   .prompt-btn{flex:none;height:24px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--muted);font:600 11px/1 inherit;cursor:pointer}
   .prompt-btn:hover{border-color:var(--accent);color:var(--accent)}
@@ -674,7 +675,7 @@
     <button class="prompt-btn" type="button" data-nav="BTab" aria-label="上一题">⇤</button>
     <button class="prompt-btn" type="button" data-nav="Tab" aria-label="下一题">Tab ⇥</button>
   </div>
-  <div class="prompt-foot"><button class="prompt-btn" id="prompt-card-confirm" type="button" aria-label="确认当前选项" hidden>确认选择</button><span class="prompt-state" id="prompt-card-state"></span><span class="prompt-timeout" id="prompt-card-timeout"></span><button class="prompt-btn" id="prompt-card-terminal" type="button">实时作答</button></div>
+  <div class="prompt-foot"><button class="prompt-btn" id="prompt-card-confirm" type="button" aria-label="确认当前选项" hidden>确认选择</button><span class="prompt-state" id="prompt-card-state" role="status"></span><button type="button" class="prompt-btn" id="prompt-card-recheck" hidden>重新核对</button><span class="prompt-timeout" id="prompt-card-timeout"></span><button class="prompt-btn" id="prompt-card-terminal" type="button">实时作答</button></div>
   <details class="prompt-raw" id="prompt-card-raw-wrap" hidden><summary>屏幕原文</summary><pre id="prompt-card-raw"></pre></details>
 </div>
 <section id="chat-reply-panel" class="prompt-card" hidden aria-label="实时作答">

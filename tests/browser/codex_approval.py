@@ -169,7 +169,7 @@ def main():
                 panel = page.locator("#interaction-inline #chat-reply-panel")
                 expect(panel).to_be_hidden()
                 assert not submissions and not fixture.tmux.keys
-                card.get_by_role("button",name="确认当前选项").click()
+                card.get_by_role("button",name="在 Codex 中确认").click()
                 expect(panel.locator("iframe")).to_be_visible()
                 expect(panel).to_contain_text("批准并记住命令前缀")
                 assert not submissions and not fixture.tmux.keys

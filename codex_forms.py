@@ -244,7 +244,8 @@ async def bound_approvals(home, pane, pid, snapshot, submission, rpc, channel, r
     resumed = (await rpc("thread/resume", {"threadId": thread, "excludeTurns": True}))["thread"]
     if resumed.get("id") != thread or resumed.get("cwd") != cwd:
         return {"status": "closed"}
-    await channel.wait_replay()
+    if await channel.wait_replay() is False:
+        return {"status": "unavailable"}
     files = any(r["method"] == "item/fileChange/requestApproval" for r in channel.pending.values())
     turns = (await rpc("thread/turns/list", {"threadId": thread, "limit": 1,
                                              "itemsView": "full" if files else "notLoaded"}))["data"]
@@ -324,7 +325,8 @@ async def exchange(home, pane, pid, snapshot, submission, rpc, channel=None):
             return {"status": "closed"}
         # Replay is sent on this connection after resume. A subsequent RPC
         # gives in-flight replay/resolution messages a chance to arrive.
-        await channel.wait_replay()
+        if await channel.wait_replay() is False:
+            return {"status": "unavailable"}
         live = (await rpc("thread/turns/list", {"threadId":thread, "limit":1, "itemsView":"notLoaded"}))["data"]
         if not live or live[0].get("id") != turn or live[0].get("status") != "inProgress":
             return {"status": "closed"}
@@ -534,11 +536,13 @@ class RequestChannel:
 
     async def wait_replay(self):
         try:
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(2):
                 while not self.pending and not self.resolved:
                     await self.receive()
+            return True
         except TimeoutError:
-            pass
+            # No replay is not an authoritative close. No answer has been sent.
+            return False
 
     async def answer(self, thread, rid, result):
         await self.ws.send(json.dumps({"id": rid, "result": result}))

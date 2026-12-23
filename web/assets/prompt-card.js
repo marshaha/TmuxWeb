@@ -36,9 +36,32 @@
     return data?.source === 'codex_command_approval' && !!data.revision;
   }
 
-  function observeCodexScreen(pane, screen, notice = null, checked = false) {
+  let suspended = false;
+
+  function pauseApproval(on) {
+    suspended = on;
+    $('confirm').disabled = on;
+    $('recheck').hidden = !on;
+    $('state').textContent = on ? '核对中断，选择已保留。' : '';
+    onNavigation?.();
+  }
+
+  function observeCodexScreen(pane, screen, notice = null, checked = false, unavailable = false) {
     if (pane !== paneNow()) return;
-    const changed = checked !== hookChecked || observedScreen === null || screenNotice?.revision !== notice?.revision || screenNotice?.selected !== notice?.selected ||
+    if (unavailable && codexCard(current) && (!screen || screen === current.screen_revision)) {
+      if (!suspended) pauseApproval(true);
+      return;
+    }
+    const recovering = suspended && screen !== null;
+    if (recovering) {
+      if (actionable(notice) && notice.revision === current.revision && screen === current.screen_revision) {
+        pauseApproval(false);
+      } else {
+        manual = false;
+        hide();
+      }
+    }
+    const changed = recovering || checked !== hookChecked || observedScreen === null || screenNotice?.revision !== notice?.revision || screenNotice?.selected !== notice?.selected ||
       screenNotice?.navigation?.snapshot !== notice?.navigation?.snapshot;
     hookChecked = checked;
     screenNotice = notice;
@@ -72,6 +95,7 @@
     if (cursorMessage) cursorMessage.hidden = true;
     window.TmuxTerminalSelection?.clear();
     current = null;
+    suspended = false;
     onNavigation?.();
   }
 
@@ -81,6 +105,9 @@
   }
 
   function paintCursor() {
+    const terminal = codexCard(current) && (!actionable(current) || current.options[cursor]?.native_only);
+    $('confirm').textContent = terminal ? '在 Codex 中确认' : '确认选择';
+    $('confirm').setAttribute('aria-label', terminal ? '在 Codex 中确认' : '确认当前选项');
     [...$('options').children].forEach((button, index) => {
       const selected = (actionable(current) || codexCard(current)) && index === cursor;
       const radio = button.querySelector?.('input[type="radio"]');
@@ -97,6 +124,10 @@
     // A manual refresh can finish just after the user selects an option.
     if (!data.revision || data.revision !== current?.revision) cursor = data.selected || 0;
     current = data;
+    suspended = false;
+    $('confirm').disabled = false;
+    $('recheck').hidden = true;
+    $('recheck').disabled = false;
     currentScreen = screen;
     if (cursorMessage) {
       window.TmuxTerminalSelection?.sync(data, paneNow());
@@ -220,6 +251,10 @@
 
   function showStatus(found) {
     if (!automatic || !paneNow() || sending || reading || followTimer || document.hidden) return;
+    if (suspended) {
+      if (document.getElementById('native-form')?.matches('[data-open][data-command]')) hide();
+      return;
+    }
     if (hookChecked && screenNotice?.source === 'codex_screen_notice' && codexCard(found)) found = screenNotice;
     if (actionable(screenNotice) && codexCard(screenNotice) && screenNotice.screen_revision === observedScreen) found = screenNotice;
     if (codexCard(found) && observedScreen !== null && found.screen_revision && found.screen_revision !== observedScreen) found = null;
@@ -258,7 +293,7 @@
     if (suppressed === lastStatus && Date.now() < reshowAt) return;
     manual = false;
     render(found);
-    if (['cursor_menu_notice', 'codex_screen_notice'].includes(found.source)) return;
+    if (actionable(found) || codexCard(found) || ['cursor_menu_notice', 'codex_screen_notice'].includes(found.source)) return;
     const expires = Date.now() + timeoutMs;
     const tick = () => {
       const seconds = Math.max(0, Math.ceil((expires - Date.now()) / 1000));
@@ -273,7 +308,7 @@
     }, timeoutMs);
   }
 
-  async function inspect(getter = paneNow, previousRevision = '', attempt = 0, afterTerminal = false) {
+  async function inspect(getter = paneNow, previousRevision = '', attempt = 0, afterTerminal = false, force = false) {
     paneNow = getter;
     const pane = paneNow();
     if (!pane || sending) return;
@@ -282,11 +317,13 @@
     reading?.abort();
     const request = new AbortController();
     reading = request;
+    const deadline = setTimeout(() => request.abort(), 25000);
+    $('recheck').disabled = true;
     const version = epoch;
     const active = () => version === epoch && paneNow() === pane && reading === request;
     manual = true;
     try {
-      const fresh = previousRevision || afterTerminal ? '&fresh=true' : '';
+      const fresh = previousRevision || afterTerminal || force ? '&fresh=true' : '';
       const response = await fetch(`/api/panes/${encodeURIComponent(pane)}/prompt?inspect=true${fresh}`,
         {credentials: 'same-origin', signal: request.signal});
       const data = await response.json();
@@ -308,17 +345,25 @@
       }
       if (actionable(current)) focusedOption()?.focus();
     } catch (error) {
-      if (active()) render({kind: 'screen', title: '读取交互失败', hint: error.message, options: []});
+      if (active()) {
+        if (!suspended) render({kind: 'screen', title: '读取交互失败', hint: error.message, options: []});
+        $('recheck').hidden = false;
+      }
     } finally {
-      if (reading === request) reading = null;
+      clearTimeout(deadline);
+      if (reading === request) {
+        reading = null;
+        $('recheck').disabled = false;
+      }
     }
   }
 
   async function submit(action) {
     const pane = paneNow(), saved = current, screen = currentScreen, version = epoch;
+    const selected = cursor;
     const viaTerminal = codexCard(saved) && Number.isInteger(action.index) &&
       (!actionable(saved) || saved.options[action.index]?.native_only);
-    if (!pane || (!actionable(saved) && !viaTerminal) || sending) return;
+    if (suspended || !pane || (!actionable(saved) && !viaTerminal) || sending) return;
     sending = true;
     reading?.abort();
     reading = null;
@@ -327,29 +372,40 @@
     if (action.key && saved.question_count > 1) {
       render({kind: 'navigating', title: '正在切换题目…', options: []});
       $().focus({preventScroll: true});
-    } else hide();
+    } else render({kind: 'navigating', title: viaTerminal ? '正在核对终端…' : '正在提交，请稍候…', options: []});
+    const request = new AbortController();
+    const deadline = setTimeout(() => request.abort(), 30000);
     try {
       if (viaTerminal) {
         const response = await fetch(`/api/panes/${encodeURIComponent(pane)}/prompt?inspect=true&fresh=true`,
-          {credentials: 'same-origin', cache: 'no-store'});
+          {credentials: 'same-origin', cache: 'no-store', signal: request.signal});
         const data = await response.json();
         if (epoch !== version || paneNow() !== pane) return;
         if (!response.ok) throw new Error(data.detail || 'HTTP ' + response.status);
         if (data.prompt?.revision !== saved.revision) {
           throw new Error('这条命令审批已结束或已更换。');
         }
+        hide();
         const label = saved.options[action.index].label;
         document.getElementById('chat-reply-panel')?.dispatchEvent(new CustomEvent('open-reply', {detail: {label}}));
         return;
       }
       const response = await fetch(`/api/panes/${encodeURIComponent(pane)}/prompt/choose`, {
-        method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
+        method: 'POST', signal: request.signal, credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({...action, revision: saved.revision}),
       });
       const data = await response.json();
       if (epoch !== version || paneNow() !== pane) return;
+      if (!response.ok && response.status === 503 && codexCard(saved)) {
+        manual = false;
+        suppressed = '';
+        render({...saved, selected}, screen);
+        pauseApproval(true);
+        return;
+      }
       if (!response.ok) throw new Error(data.detail || 'HTTP ' + response.status);
       manual = false;
+      if (!action.key || !(saved.question_count > 1)) hide();
       if (codexCard(saved)) notify?.('已发送「' + saved.options[action.index].label + '」');
       if (saved.options[action.index]?.opens_input) {
         document.getElementById('chat-reply-panel')?.dispatchEvent(new Event('open-reply'));
@@ -359,9 +415,13 @@
     } catch (error) {
       if (epoch === version && paneNow() === pane) {
         manual = true;
-        render({kind: 'screen', title: '请重新查看当前交互', hint: error.message, options: []}, screen);
+        const hint = request.signal.aborted ? '请求超时，请先核对当前状态。' : error.message;
+        render({kind: 'screen', title: '请重新查看当前交互', hint, options: []}, screen);
+        $('recheck').disabled = false;
+        $('recheck').hidden = false;
       }
     } finally {
+      clearTimeout(deadline);
       if (epoch === version) {
         sending = false;
         onNavigation?.();
@@ -384,7 +444,7 @@
   }
 
   function navigation() {
-    return actionable(current) && !sending ? {prompt: current, cursor} : null;
+    return actionable(current) && !suspended && !sending ? {prompt: current, cursor} : null;
   }
 
   function navigateLive(key, revision) {
@@ -394,6 +454,7 @@
   function bind() {
     if (bound) return;
     bound = true;
+    $('recheck').onclick = () => inspect(paneNow, '', 0, false, true);
     $('confirm').onclick = () => submit({index: cursor});
     $('close').onclick = () => {
       suppressed = current?.revision || lastStatus;

@@ -142,6 +142,11 @@ class CodexFormTests(unittest.TestCase):
             self.assertEqual(card["questions"][0]["choices"], ["仅批准这一次", "拒绝此次命令"])
             self.assertIn("/repo/subdir", card["questions"][0]["description"])
             post = {"revision": card["revision"], "answers": {"decision": {"indices": [0]}}}
+            chan.wait_replay.return_value = False
+            self.assertEqual(form()["status"], "unavailable")
+            self.assertEqual(form(post)["status"], "unavailable")
+            chan.answer.assert_not_awaited()
+            chan.wait_replay.return_value = True
             for field, bad in (("command", "python3  check.py"), ("command", "/usr/local/bin/zsh -lc 'python3 check.py' && echo unexpected"), ("turnId", "old"), ("threadId", "other"),
                                ("kind", "writeStdin"), ("additionalPermissions", {"network": True}),
                                ("availableDecisions", ["acceptForSession", "cancel"])):

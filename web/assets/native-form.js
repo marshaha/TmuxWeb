@@ -5,6 +5,40 @@
   const form = box.querySelector('form'), fields = box.querySelector('.native-fields');
   const title = box.querySelector('h3'), note = box.querySelector('[role=status]');
   const send = form.querySelector('button');
+  const recheck = document.getElementById('native-recheck');
+  let paused = false, missingAt = 0;
+  const uncertain = new Set();
+  function lock(locked) {
+    paused = locked;
+    chooser.disabled = locked;
+    send.disabled = locked;
+    for (const group of fields.children) group.disabled = locked;
+  }
+  function pause(message) {
+    lock(true);
+    recheck.hidden = false;
+    note.textContent = message;
+  }
+  function markUncertain(revision) {
+    uncertain.add(revision);
+    if (uncertain.size > 64) uncertain.delete(uncertain.values().next().value);
+    resume();
+  }
+  function resume() {
+    missingAt = 0;
+    if (uncertain.has(current.revision)) {
+      pause('提交结果待核对，已暂停重复提交。可重新核对或查看终端。');
+      return;
+    }
+    lock(false);
+    recheck.hidden = true;
+    note.textContent = '已核对当前请求，选择已保留。请确认后提交。';
+  }
+  recheck.onclick = () => {
+    if (!pane || busy || reading || !current || !paused) return;
+    lastRead = 0;
+    void sync(pane, null, true, true, provider, access);
+  };
   let pane = '', current = null, notice = '', epoch = 0, reading = false, busy = false;
   let provider = 'Hermes', access = '';
   let completed = '', draft = {}, lastRead = 0;
@@ -50,6 +84,8 @@
     box.dispatchEvent(new Event('native-form-change'));
   }
   function status(message) {
+    recheck.hidden = true;
+    missingAt = 0;
     chooser.hidden = true;
     form.hidden = true;
     title.textContent = provider + ' 交互';
@@ -113,27 +149,34 @@
       fields.append(group);
     }
     send.textContent = next.kind === 'approval' ? '提交审批决定' : '提交全部答案';
-    send.disabled = false;
+    lock(false);
+    missingAt = 0;
+    recheck.hidden = true;
     form.hidden = false;
     box.hidden = false;
     note.textContent = provider === 'Codex' && next.kind !== 'approval' ? '可先改选。提交后，答案会作为聊天消息发回本轮对话。' : '可修改选项，确认后提交';
     box.toggleAttribute('data-command',next.approval_type==='command');
+    if (uncertain.has(next.revision)) resume();
     markOpen(next.revision);
   }
   async function call(method, body) {
-    const res = await fetch('/api/panes/'+encodeURIComponent(pane)+'/native-form', {
-      method, credentials:'same-origin', cache:'no-store',
-      ...(body ? {headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {})
-    });
-    if (!res.ok) throw new Error('无法读取原生请求');
-    return res.json();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), method === 'POST' ? 35000 : 30000);
+    try {
+      const res = await fetch('/api/panes/'+encodeURIComponent(pane)+'/native-form', {
+        method, credentials:'same-origin', cache:'no-store', signal:controller.signal,
+        ...(body ? {headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {})
+      });
+      if (!res.ok) throw new Error('无法读取原生请求');
+      return await res.json();
+    } finally { clearTimeout(timer); }
   }
   form.addEventListener('keydown', event => {
     if (event.key === 'Enter' && event.target.matches('input')) event.preventDefault();
   });
   form.onsubmit = async event => {
     event.preventDefault();
-    if (event.submitter !== send || busy || !current) return;
+    if (event.submitter !== send || busy || paused || !current) return;
     const missing = current.questions.findIndex(q => !draft[q.id]?.indices.length && !draft[q.id]?.other?.trim());
     if (missing >= 0) {
       note.textContent = '请回答第 ' + (missing + 1) + ' 题';
@@ -145,9 +188,10 @@
     const version = ++epoch, revision = current.revision, approval = current.kind === 'approval';
     reading = false;
     busy = true;
+    recheck.disabled = false;
     chooser.disabled = true;
-    send.disabled = true;
-    for (const group of fields.children) group.disabled = true;
+    lock(true);
+    note.textContent = '正在提交，请稍候…';
     try {
       const result = await call('POST', {revision, answers:draft});
       if (version !== epoch) return;
@@ -156,20 +200,27 @@
         current = null;
         storeDraft(revision, null);
         status(result.status === 'resolved' ? (approval ? '审批已结束' : provider === 'Codex' ? '回答已发送到本轮 Codex 对话' : '已回答') : '本题已结束或已由其他设备处理');
+      } else if (result.status === 'invalid') {
+        lock(false);
+        note.textContent = '请检查各题的选择';
+      } else if (result.status === 'unavailable') {
+        pause('暂时无法核对请求，选择已保留。请重新核对。');
       } else {
-        note.textContent = result.status === 'invalid' ? '请检查各题的选择' : '还未确认结果，请查看实时终端';
+        markUncertain(revision);
       }
-    } catch { if (version === epoch) note.textContent = '连接中断，提交结果待核对'; }
+    } catch {
+      if (version === epoch) {
+        markUncertain(revision);
+      }
+    }
     finally {
       if (version === epoch) {
         busy = false;
-        chooser.disabled = false;
+        chooser.disabled = paused && !!current;
         if (queue.length > 1 && completed === revision) {
           lastRead = 0;
           void sync(pane, null, true, true, provider, access);
         }
-        send.disabled = false;
-        for (const group of fields.children) group.disabled = false;
       }
     }
   };
@@ -183,6 +234,9 @@
       queue = []; chooser.hidden = true; chooser.disabled = false;
       pane = id; notice = key; current = null; completed = ''; reading = false; busy = false;
       box.hidden = true;
+      missingAt = 0; paused = false;
+      recheck.disabled = false;
+      recheck.hidden = true;
       markOpen('');
       poll = true;
     }
@@ -203,6 +257,7 @@
     lastRead = Date.now();
     const version = epoch;
     reading = true;
+    recheck.disabled = true;
     try {
       const result = await call('GET');
       if (version !== epoch || busy) return;
@@ -219,19 +274,32 @@
         const selected = next || forms[0];
         setQueue(forms, selected.revision);
         if (completed !== selected.revision && current?.revision !== selected.revision) render(selected);
+        else if (current && paused) resume();
         if (requested) target = null;
+      } else if (current && result.status !== 'closed') {
+        pause('暂时无法核对请求，选择已保留。连接恢复后会自动核对。');
+      } else if (current && (!missingAt || Date.now() - missingAt < 3000)) {
+        // A single capture during a resize can lose the live footer.
+        missingAt ||= Date.now();
+        pause('暂未找到原请求，正在核对是否已结束。');
       } else if (!completed) {
         const wasOpen = !!current;
+        if (current) uncertain.delete(current.revision);
         current = null;
         if (signal?.source === 'codex_screen_notice') { box.hidden = true; markOpen(''); }
         else if (wasOpen || signal) status(wasOpen && result.status === 'closed' ? '本题已结束或已由其他设备处理' : '请在实时终端作答');
         else box.hidden = true;
       }
     } catch {
-      if (version === epoch && !busy && !completed) { if (signal?.source === 'codex_screen_notice') { box.hidden = true; markOpen(''); }
-        else if (current || signal) status('暂时无法核对题目，请查看实时终端');
-        current = null; }
-    } finally { if (version === epoch) reading = false; }
+      if (version !== epoch || busy || completed) return;
+      if (current) pause('读取中断，选择已保留。连接恢复后会自动核对。');
+      else if (signal && signal.source !== 'codex_screen_notice') status('暂时无法核对题目，请查看实时终端');
+    } finally {
+      if (version === epoch) {
+        reading = false;
+        recheck.disabled = false;
+      }
+    }
   }
   window.TmuxNativeForm = {sync, focusRequest(id, revision) {
     target = revision ? {pane:id, revision} : null;

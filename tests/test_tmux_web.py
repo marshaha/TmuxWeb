@@ -4604,6 +4604,16 @@ class TmuxWebTests(unittest.TestCase):
         card = preview()
         self.assertTrue(card["verified"])
         self.assertTrue(card["options"][1]["native_only"])
+        def delayed(panes, timeout):
+            raise TimeoutError()
+        self.tmux.needs_input_many = delayed
+        delayed_tail = self.client.get(tail).json()
+        self.assertFalse(delayed_tail["codex_hook_checked"])
+        self.assertTrue(delayed_tail["codex_hook_unavailable"])
+        self.assertEqual(self.client.get(path + "?inspect=true&fresh=true").status_code, 503)
+        self.assertEqual(choose(card, 0).status_code, 503)
+        self.assertEqual(self.tmux.keys, [])
+        self.tmux.needs_input_many = pending
         self.assertEqual(choose(card, 1).status_code, 422)
         event["tool_input"]["command"] = "another command"
         self.assertTrue(preview()["read_only"])

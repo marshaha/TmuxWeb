@@ -13,7 +13,7 @@ const source = fs.readFileSync(
 const CARD_IDS = ['prompt-card', 'prompt-card-title', 'prompt-card-hint',
   'prompt-card-nav', 'prompt-card-options', 'prompt-card-toggles', 'prompt-card-state',
   'prompt-card-screen-choices', 'prompt-card-confirm', 'prompt-card-close', 'prompt-card-terminal', 'prompt-card-timeout',
-  'prompt-card-raw', 'prompt-card-raw-wrap'];
+  'prompt-card-recheck', 'prompt-card-raw', 'prompt-card-raw-wrap'];
 
 function makeElement(tag = 'div') {
   const el = {
@@ -27,6 +27,7 @@ function makeElement(tag = 'div') {
     onclick: null,
     _listeners: {},
     _classSet: new Set(),
+    removeAttribute(key) { delete el[key]; },
     setAttribute(key, value) { el[key] = value; },
     addEventListener(type, fn) { (el._listeners[type] ||= []).push(fn); },
     appendChild(child) { el.children.push(child); return child; },
@@ -156,7 +157,8 @@ test('a verified choice is sent once with its revision, including while the firs
   assert.equal(chooseCalls(calls).length, 0);
   doc._byId['prompt-card-confirm'].onclick();
   doc._byId['prompt-card-confirm'].onclick();
-  assert.equal(card().hidden, true);
+  assert.equal(card().hidden, false);
+  assert.match(doc._byId['prompt-card-title'].textContent, /正在提交/);
   assert.deepEqual(chooseCalls(calls).map(c => JSON.parse(c.options.body)), [{index: 1, revision: 'r1'}]);
   finish({ok: true, json: async () => ({ok: true})});
   await flush();
@@ -196,10 +198,10 @@ test('timeout, cooldown, and manual close never answer or schedule another scree
   api.configure({timeoutMs: 2000, reshowCooldownMs: 5000});
   api.start(() => '%1', () => MENU);
   assert.equal(card().hidden, false);
-  clock.advance(2000);
-  assert.equal(card().hidden, true);
-  api.showStatus(MENU);
-  assert.equal(card().hidden, true);
+  api.navigateLive('ArrowDown', MENU.revision);
+  clock.advance(302000);
+  assert.equal(card().hidden, false);
+  assert.equal(api.navigation().cursor, 1);
   clock.advance(5000);
   api.showStatus(MENU);
   assert.equal(card().hidden, false);
@@ -287,4 +289,40 @@ test('an idle tail retires a manually inspected approval even if the older statu
   api.observeCodexScreen('%1', 'frame');
   api.showStatus(preview);
   assert.equal(card().hidden, false);
+});
+
+
+test('a failed live read locks Codex until the exact request returns', () => {
+  const {api, calls, doc, card} = loadCard();
+  const approval = {...MENU, source:'codex_command_approval', screen_revision:'frame'};
+  api.start(() => '%1', () => approval);
+  api.observeCodexScreen('%1','frame',approval,true);
+  api.navigateLive('ArrowDown', approval.revision);
+  for (const screen of ['', 'frame']) {
+    api.observeCodexScreen('%1',screen,null,false,true);
+    api.showStatus(approval);
+    assert.equal(card().hidden,false);
+    assert.equal(api.navigation(),null);
+    assert.equal(doc._byId['prompt-card-confirm'].disabled,true);
+    doc._byId['prompt-card-confirm'].onclick();
+    assert.equal(calls.length,0);
+    api.observeCodexScreen('%1','frame',approval,true);
+    assert.equal(api.navigation().cursor,1);
+  }
+  api.observeCodexScreen('%1','',null,false,true);
+  api.observeCodexScreen('%1','other');
+  assert.equal(card().hidden,true);
+});
+
+test('recheck after a timeout fetches current state without repeating the decision', async () => {
+  const {api, calls, clock, doc} = loadCard({chooseHandler: (url, options) =>
+    new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(Error('timeout'))))});
+  api.start(() => '%1', () => MENU);
+  doc._byId['prompt-card-confirm'].onclick();
+  clock.advance(31000);
+  await flush();
+  assert.equal(doc._byId['prompt-card-recheck'].hidden, false);
+  await doc._byId['prompt-card-recheck'].onclick();
+  assert.match(calls.at(-1).url, /fresh=true/);
+  assert.equal(chooseCalls(calls).length,1);
 });

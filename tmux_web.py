@@ -500,8 +500,9 @@ def pane_hook_notices(transport, descriptor, timeout):
         else:
             return []
         return notices if isinstance(notices, list) else []
-    except (RuntimeError, OSError, ValueError):
-        return []
+    except (RuntimeError, OSError, ValueError, federation.FederationError):
+        # A transport failure says nothing about whether the approval ended.
+        return None
 
 
 def codex_screen_notice(text, menu):
@@ -9202,6 +9203,8 @@ def create_app(
             transport, actual = pane_transport(pane_id)
             descriptor = _pane_needs_input_descriptor(dict(pane, provider=pane_provider(pane)))
             notices = pane_hook_notices(transport, descriptor, timeout=5)
+            if notices is None and descriptor["provider"] == "codex":
+                raise HTTPException(status_code=503, detail="暂时无法核对 Codex 审批请求，请重新核对")
             text = transport.capture(actual, 80, pane=pane, visible_only=True)
             found = native_interaction(dict(pane, id=pane_id, provider=descriptor["provider"]),
                                        text, notices or [], inspect_screen=True)
@@ -9259,10 +9262,11 @@ def create_app(
         transport, actual = pane_transport(pane_id, prefer_agent=True)
         if isinstance(transport, federation.FedTransport):
             path = "/api/fed/panes/" + quote(actual, safe="") + "/native-form"
+            # Allow for the owner's 8s Codex exchange plus network latency.
+            # Resolve failover before submitting, never resend an uncertain write.
             if submission is None:
-                return transport.client._get(path)
-            return transport.client._call("POST", path, json.dumps(submission).encode(),
-                                          {"Content-Type": "application/json"})
+                return transport.client._get(path, timeout=13)
+            return transport.client._post_once(path, json.dumps(submission).encode(), 15)
         pane = pane_or_404(pane_id, prefer_agent=True)
         pid = str(pane.get("pane_pid") or "")
         adapter = providers.get(pane_provider(pane))
@@ -9279,7 +9283,7 @@ def create_app(
                 try:
                     return await asyncio.to_thread(native_form_on_host, pane_id, submission)
                 except (RuntimeError, ValueError, OSError, subprocess.SubprocessError, federation.FederationError):
-                    return {"status": "unavailable"}
+                    return {"status": "unconfirmed" if submission is not None else "unavailable"}
 
         def invalidate():
             form_cache.pop(pane_id, None)
@@ -9302,7 +9306,8 @@ def create_app(
             def cache_if_current(done):
                 if form_reads.get(pane_id) is done:
                     form_reads.pop(pane_id, None)
-                    if not done.cancelled() and done.exception() is None:
+                    if (not done.cancelled() and done.exception() is None
+                            and isinstance(done.result(), dict) and done.result().get("status") in ("open", "closed")):
                         form_cache[pane_id] = (time.monotonic()+3, done.result())
                         form_cache.move_to_end(pane_id)
                         if len(form_cache) > 128:
@@ -10239,7 +10244,9 @@ def create_app(
                 if inspect_cursor and pane.get("pane_pid"):
                     descriptor = _pane_needs_input_descriptor(dict(pane, provider="codex"))
                     notices = pane_hook_notices(transport, descriptor, timeout=2)
-                    result["codex_hook_checked"] = True
+                    result["codex_hook_checked"] = notices is not None
+                    if notices is None:
+                        result["codex_hook_unavailable"] = True
                     if notices:
                         verified = native_interaction(dict(pane, id=pane_id, provider="codex"), plain, notices)
                         if verified and verified.get("verified"):

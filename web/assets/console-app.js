@@ -4350,7 +4350,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         const cacheWait=notice?.blocking_reason==='kimi_cache_expiry';
         if(loop.cacheWait!==cacheWait){loop.cacheWait=cacheWait;syncProgress();}
         if(positionGeneration===window.TmuxTerminalSelection?.generation())
-          window.TmuxPrompt?.observeCodexScreen(id, data.codex_screen_revision || '', notice, data.codex_hook_checked===true);
+          window.TmuxPrompt?.observeCodexScreen(id, data.codex_screen_revision || '', notice, data.codex_hook_checked===true, data.codex_hook_unavailable===true);
         const noticeRevision=notice?.revision || '';
         if((loop.noticeRevision || '')!==noticeRevision)window.TmuxNeedsYouInbox?.noticeChanged();
         loop.noticeRevision=noticeRevision;
@@ -4375,9 +4375,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
         }
         loop.followup=null;
         $('codex-followup-key').hidden=true;
+        if(positionGeneration===window.TmuxTerminalSelection?.generation())
+          window.TmuxPrompt?.observeCodexScreen(id, '', null, false, true);
         window.TmuxPrompt?.showStatus(currentInteraction());
         showApprovalHint(false);
-        if(positionGeneration===window.TmuxTerminalSelection?.generation())window.TmuxPrompt?.observeCodexScreen(id, '');
         tailNav.disabled=true;
         loop.keys.length=0;
         pre.textContent='暂时无法读取终端，稍后重试';
