@@ -270,7 +270,7 @@ struct ResendState: Decodable {
     }
 }
 
-struct OpenQuestion: Decodable, Identifiable {
+struct OpenQuestion: Decodable, Identifiable, Equatable {
     var id: String
     var text: String?
 
@@ -285,7 +285,7 @@ struct OpenQuestion: Decodable, Identifiable {
 
 /// Native tool steps for the latest turn (0.101.0, mirrors Web):
 /// names/status/time only, never arguments or output.
-struct ToolStep: Decodable, Identifiable {
+struct ToolStep: Decodable, Identifiable, Equatable {
     var name: String
     var status: String?
     var timestamp: String?
@@ -314,7 +314,7 @@ struct ToolStep: Decodable, Identifiable {
     }
 }
 
-struct ToolSteps: Decodable {
+struct ToolSteps: Decodable, Equatable {
     var anchor: String?
     var items: [ToolStep]?
     var truncated: Bool?
@@ -658,7 +658,7 @@ struct StatusResponse: Decodable {
 
 // MARK: - message queue
 
-struct QueueItem: Decodable, Identifiable {
+struct QueueItem: Decodable, Identifiable, Equatable {
     var id: String
     var pane: String?
     var text: String?
@@ -695,7 +695,7 @@ struct QueueItem: Decodable, Identifiable {
 }
 
 /// Kimi's own screen queue (providers/kimi_screen.native_queue).
-struct NativeQueue: Decodable {
+struct NativeQueue: Decodable, Equatable {
     var items: [String]
     var steer: Bool
 

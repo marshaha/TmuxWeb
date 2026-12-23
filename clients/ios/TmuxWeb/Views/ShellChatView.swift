@@ -462,9 +462,19 @@ struct ShellChatView: View, Equatable {
         // scroll/keyboard state churn must not re-run the regex
         // suite over the whole scrollback.
         .task(id: parseKey) {
-            blocks = ShellChat.parse(
-                command: command,
-                plainText: ShellChat.plain(capture), cursor: cursor)
+            // Regex suite over up to 800 capture lines runs off
+            // the main thread; WS frames arrive ~1.4/s while a
+            // shell is active and must not fight typing/scroll.
+            let cmd = command
+            let cap = capture
+            let cur = cursor
+            let parsed = await Task.detached(priority: .userInitiated) {
+                ShellChat.parse(command: cmd,
+                                plainText: ShellChat.plain(cap),
+                                cursor: cur)
+            }.value
+            guard !Task.isCancelled else { return }
+            blocks = parsed
             parsedKey = parseKey
         }
     }

@@ -260,7 +260,7 @@ struct ChatView: View {
     /// past the content end on enter/switch/rotate
     /// (ui40/ui41 blank, manual swipe revealed content).
     /// 加载更早 expands the window; search shows all.
-    @State private var tailWindow = 40
+    @State private var tailWindow = 24
     private var displayedMessages: [ChatMessage] {
         if showSearch || tailWindow >= messages.count {
             return messages
@@ -2182,13 +2182,22 @@ struct ChatView: View {
                             CaptureFrame.self, from: data),
                           frame.type == "capture",
                           let content = frame.content else { continue }
-                    shellCursor = frame.cursor
+                    if frame.cursor != shellCursor {
+                        shellCursor = frame.cursor
+                    }
+                    // Unchanged frame: skip plain/interaction
+                    // scan over the whole capture.
+                    if content == shellCapture, !first {
+                        continue
+                    }
                     let plain = ShellChat.plain(content)
                     let hint = frame.cursor?.sensitive == true
                         ? "password"
                         : ShellChat.interaction(plain)
                     let questionKind = frame.cursor?.question?.kind
-                    shellPasswordLocked = hint == "password"
+                    if shellPasswordLocked != (hint == "password") {
+                        shellPasswordLocked = hint == "password"
+                    }
                     if content != shellCapture {
                         shellCapture = content
                         screenChangedAt = Date()
@@ -2201,15 +2210,13 @@ struct ChatView: View {
                         : questionKind == "confirm" ? "等待确认 · Y/N"
                         : questionKind == "continue" ? "等待按键"
                         : nil
-                    if let label {
-                        screenStatus = label
-                    } else if first {
-                        screenStatus = "已同步"
-                    } else if let changed = screenChangedAt,
-                              Date().timeIntervalSince(changed) > 4.5 {
-                        screenStatus = "画面暂无变化"
-                    } else {
-                        screenStatus = "画面有更新"
+                    let status = label
+                        ?? (first ? "已同步"
+                            : (screenChangedAt.map {
+                                Date().timeIntervalSince($0) > 4.5
+                               } == true ? "画面暂无变化" : "画面有更新"))
+                    if status != screenStatus {
+                        screenStatus = status
                     }
                     first = false
                 }
@@ -2238,8 +2245,10 @@ struct ChatView: View {
                 try? await Task.sleep(for: .milliseconds(500))
             } else if tailExpanded && pane.hasTerminal {
                 do {
-                    tailText = try await client.tail(pane: pane, lines: 12)
-                    tailError = nil
+                    let fresh = try await client.tail(
+                        pane: pane, lines: 12)
+                    if fresh != tailText { tailText = fresh }
+                    if tailError != nil { tailError = nil }
                 } catch {
                     if tailText.isEmpty {
                         tailText = "暂时无法读取终端，稍后重试"
@@ -2408,8 +2417,13 @@ struct ChatView: View {
 
     private func refreshQueue() async {
         if let resp = try? await client.queueFull(pane: pane) {
-            queueItems = resp.items ?? []
-            nativeQueue = resp.native
+            // Guarded assignment: @State set to an equal value
+            // still invalidates the whole Chat body (4s poll).
+            let items = resp.items ?? []
+            if items != queueItems { queueItems = items }
+            if resp.native != nativeQueue {
+                nativeQueue = resp.native
+            }
         }
     }
 
@@ -2530,7 +2544,9 @@ struct ChatView: View {
                     pane: pane, session: session, first: first,
                     hasMore: hasMore, revision: relayRevision) {
                     if let revision = result.revision { relayRevision = revision }
-                    if let calls = result.calls { relayCalls = calls }
+                    if let calls = result.calls, calls != relayCalls {
+                        relayCalls = calls
+                    }
                 }
             }
             try? await Task.sleep(for: .seconds(9))
@@ -2760,14 +2776,32 @@ struct ChatView: View {
                     since: firstRead ? nil : messages.last?.id,
                     wait: firstRead ? 0 : 20, limit: limit)
                 firstRead = false
-                signature = resp.signature ?? signature
-                if let sessionId = resp.sessionId { transcriptSessionId = sessionId }
-                waiting = resp.waiting ?? waiting
-                if let hasMore = resp.hasMore { self.hasMore = hasMore }
-                if let provider = resp.provider { providerName = provider }
-                if let model = resp.model { modelName = model }
-                if let questions = resp.openQuestions { openQuestions = questions }
-                if let steps = resp.toolSteps { toolSteps = steps }
+                // Guard every assignment: equal-value @State
+                // writes still re-render the whole chat, and
+                // long-poll returns are frequent while streaming.
+                if let sig = resp.signature, sig != signature {
+                    signature = sig
+                }
+                if let sessionId = resp.sessionId,
+                   sessionId != transcriptSessionId {
+                    transcriptSessionId = sessionId
+                }
+                if let w = resp.waiting, w != waiting { waiting = w }
+                if let hasMore = resp.hasMore, hasMore != self.hasMore {
+                    self.hasMore = hasMore
+                }
+                if let provider = resp.provider,
+                   provider != providerName { providerName = provider }
+                if let model = resp.model, model != modelName {
+                    modelName = model
+                }
+                if let questions = resp.openQuestions,
+                   questions != openQuestions {
+                    openQuestions = questions
+                }
+                if let steps = resp.toolSteps, steps != toolSteps {
+                    toolSteps = steps
+                }
                 waitingSince = waiting ? Self.parseTimestamp(resp.waitingSince) ?? waitingSince : nil
                 applyResend(resp.resend)
                 if resp.unchanged == true {
@@ -2802,16 +2836,25 @@ struct ChatView: View {
                                        + "msgs \(messages.count)->\(full.count) "
                                        + "hasMore=\(resp.hasMore ?? false)")
                         }
-                        messages = full
+                        if full != messages { messages = full }
                         emptySession = full.isEmpty
                     }
                 }
                 if !messages.isEmpty { emptySession = false }
                 if resp.unchanged != true, !messages.isEmpty {
-                    OfflineCache.saveTranscriptMessages(
-                        paneId: pane.id, messages: messages,
-                        provider: providerName, model: modelName,
-                        hasMore: hasMore)
+                    // JSON + atomic write off the main thread;
+                    // streaming returns made this per-frame.
+                    let snapshot = messages
+                    let paneId = pane.id
+                    let provider = providerName
+                    let model = modelName
+                    let more = hasMore
+                    Task.detached(priority: .utility) {
+                        OfflineCache.saveTranscriptMessages(
+                            paneId: paneId, messages: snapshot,
+                            provider: provider, model: model,
+                            hasMore: more)
+                    }
                 }
                 reconcileOptimistic()
                 error = nil

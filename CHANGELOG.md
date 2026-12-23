@@ -2,7 +2,7 @@
 
 ## 0.110.3
 
-- iOS 修复 Chat 输入框打字卡顿：根因是 draft 每击键重跑整个 Chat body，非懒尾部约 40 条消息逐块重做 inline Markdown 解析、代码高亮与只读 UITextView 的 NSAttributedString 重建/全量比较，另有每秒 tick 整页重渲染与时间线逐条新建日期 formatter。消息行与 shell 对话改 Equatable 跳过未变化重渲染；inline Markdown、代码高亮、ANSI 与时间戳解析加内容缓存；SelectableText 未变化不重建；秒级 tick 只在 thinking 时运行，剪贴板状态改打开 + 菜单时采样。App 版本 0.110.3。
+- iOS 修复 Chat 输入框打字卡顿：根因是 draft 每击键重跑整个 Chat body，非懒尾部约 40 条消息逐块重做 inline Markdown 解析、代码高亮与只读 UITextView 的 NSAttributedString 重建/全量比较，另有每秒 tick 整页重渲染与时间线逐条新建日期 formatter。消息行与 shell 对话改 Equatable 跳过未变化重渲染；inline Markdown、代码高亮、ANSI 与时间戳解析加内容缓存；SelectableText 未变化不重建；秒级 tick 只在 thinking 时运行，剪贴板状态改打开 + 菜单时采样。全局打开卡顿一并修：气泡去 ultraThinMaterial 改实色半透明（约 40 个毛玻璃气泡的 backdrop 采样）、初始尾窗 40→24、长轮询/队列/账本/WS 抓屏赋值加相等守卫、transcript 缓存落盘与 shell 正则解析移出主线程、未变化抓屏帧跳过全文扫描。App 版本 0.110.3。
 
 ## 0.110.2
 
