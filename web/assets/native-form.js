@@ -93,7 +93,9 @@
     box.hidden = false;
     markOpen('');
   }
+  let prefixInput = null;
   function render(next) {
+    prefixInput = null;
     completed = '';
     current = next;
     provider = next.provider || 'Hermes';
@@ -135,6 +137,16 @@
         group.append(label);
         controls.push(input);
       }
+      if (next.approval_type === 'command' && next.prefix_choice && question.id === 'decision') {
+        // Ephemeral only. Never persist a permission amendment in a draft or pass its index to the native API.
+        const label = document.createElement('label');
+        prefixInput = document.createElement('input');
+        prefixInput.type = 'radio';
+        prefixInput.name = 'native-question-' + position;
+        prefixInput.addEventListener('change', () => { read(); remember(); });
+        label.append(prefixInput, document.createTextNode('批准并记住命令前缀 · ' + next.prefix_choice.prefix));
+        group.append(label);
+      }
       if (question.other) {
         otherInput = document.createElement('textarea');
         otherInput.rows = 2;
@@ -171,6 +183,9 @@
       return await res.json();
     } finally { clearTimeout(timer); }
   }
+  form.addEventListener('change', () => {
+    if (prefixInput) send.textContent = prefixInput.checked ? '批准并记住前缀' : '提交审批决定';
+  });
   form.addEventListener('keydown', event => {
     if (event.key === 'Enter' && event.target.matches('input')) event.preventDefault();
   });
@@ -178,7 +193,8 @@
     event.preventDefault();
     if (event.submitter !== send || busy || paused || !current) return;
     const missing = current.questions.findIndex(q => !draft[q.id]?.indices.length && !draft[q.id]?.other?.trim());
-    if (missing >= 0) {
+    const prefix = prefixInput?.checked && current.prefix_choice;
+    if (!prefix && missing >= 0) {
       note.textContent = '请回答第 ' + (missing + 1) + ' 题';
       const group = fields.children[missing];
       const control = group.querySelector('textarea:not([hidden])') || group.querySelector('input');
@@ -193,7 +209,8 @@
     lock(true);
     note.textContent = '正在提交，请稍候…';
     try {
-      const result = await call('POST', {revision, answers:draft});
+      const result = prefix ? await window.TmuxTerminalSelection.confirmCommand(pane, prefix.position, 1)
+        : await call('POST', {revision, answers:draft});
       if (version !== epoch) return;
       if (result.status === 'resolved' || result.status === 'closed') {
         completed = revision;
@@ -208,9 +225,13 @@
       } else {
         markUncertain(revision);
       }
-    } catch {
+    } catch (error) {
       if (version === epoch) {
-        markUncertain(revision);
+        if (prefix && error.beforeSubmit) pause(error.message);
+        else {
+          markUncertain(revision);
+          if (prefix) note.textContent = error.message;
+        }
       }
     }
     finally {
@@ -274,7 +295,14 @@
         const selected = next || forms[0];
         setQueue(forms, selected.revision);
         if (completed !== selected.revision && current?.revision !== selected.revision) render(selected);
-        else if (current && paused) resume();
+        else if (current) {
+          if (current.prefix_choice?.position.state !== selected.prefix_choice?.position.state) {
+            render(selected);
+          } else {
+            current = selected;
+            if (paused) resume();
+          }
+        }
         if (requested) target = null;
       } else if (current && result.status !== 'closed') {
         pause('暂时无法核对请求，选择已保留。连接恢复后会自动核对。');

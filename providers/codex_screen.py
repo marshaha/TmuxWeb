@@ -1,4 +1,4 @@
-"""Numbered menus rendered by the foreground Codex TUI. Keys move the highlight only."""
+"""Numbered menus rendered by the foreground Codex TUI. Only a complete command approval allows Enter."""
 import re
 
 import agent_prompts
@@ -56,7 +56,8 @@ def parse(rows, plain):
         details.append(" ".join(desc))
     if len(selected) != 1:
         return None
-    summary = ""
+    summary = revision = ""
+    anchors = [header, choices[selected[0]], end]
     if footer == APPROVE:
         text = "\n".join(plain[header:end+1])
         approval = agent_prompts.codex_command_approval(text)
@@ -65,6 +66,13 @@ def parse(rows, plain):
         summary = "\n".join(row.strip() for row in plain[header+1:choices[0]] if row.strip())
         if not summary or len(summary) > 2000:
             return None
+        # Bind the entire visible command and all choices, including wrapped prefixes.
+        # Keep the final tmux predicates bounded. A clipped command stays preview-only.
+        anchors = [i for i in nonempty if i >= header]
+        if (len(anchors) <= 24 and all(len(plain[i]) <= 180 for i in anchors)
+                and sum(plain[i].lstrip().startswith("$ ") for i in anchors) == 1
+                and not any(token in summary for token in ("…", "... omitted", "… truncated"))):
+            revision = approval["revision"]
         labels = [o["label"] for o in approval["options"]]
         details = [("" if n == 0 else o.get("description","")) for n,o in enumerate(approval["options"])]
     if any(len(desc) > 400 for desc in details):
@@ -72,7 +80,8 @@ def parse(rows, plain):
     marked = choices[selected[0]]
     context = [title, plain[header+1:choices[0]], details, choices, footer]
     return Layout(title, labels, selected[0], None, [], context, marked, "^› [0-9]",
-                  [header, marked, end], details, summary)
+                  anchors if revision else [header, marked, end], details, summary,
+                  confirmable=bool(revision), command_revision=revision)
 
 
 def _question(rows, plain, occupied):

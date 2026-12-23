@@ -46,7 +46,7 @@ def run(payload):
     if not nav.HASH.fullmatch(state) or not nav.HASH.fullmatch(operation):
         raise ValueError("invalid screen or operation")
     confirm = payload.get("confirm_cache") is True
-    menu, _ = nav.locked_reconcile(pane + "/" + pid, read, send, state, target, checked, operation=operation, confirm_cache=confirm)
+    menu, _ = nav.locked_reconcile(pane + "/" + pid, read, send, state, target, checked, operation=operation, confirm_cache=confirm, capture=capture)
     return {"confirmed": True} if confirm else menu.evidence()
 
 

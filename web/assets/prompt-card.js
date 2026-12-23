@@ -28,6 +28,8 @@
   let reshowAt = 0;
 
   function actionable(data) {
+    if (codexCard(data) && data.read_only === false && data.position?.confirm_cache === true &&
+        data.position.command_revision && data.position.command_revision === data.screen_revision) return true;
     return data?.verified === true && ['hermes_clarify', 'codex_command_approval'].includes(data.source)
       && data.read_only === false && !!data.revision;
   }
@@ -62,7 +64,8 @@
       }
     }
     const changed = recovering || checked !== hookChecked || observedScreen === null || screenNotice?.revision !== notice?.revision || screenNotice?.selected !== notice?.selected ||
-      screenNotice?.navigation?.snapshot !== notice?.navigation?.snapshot;
+      screenNotice?.navigation?.snapshot !== notice?.navigation?.snapshot ||
+      screenNotice?.position?.snapshot !== notice?.position?.snapshot;
     hookChecked = checked;
     screenNotice = notice;
     observedScreen = screen ?? null;
@@ -105,9 +108,10 @@
   }
 
   function paintCursor() {
-    const terminal = codexCard(current) && (!actionable(current) || current.options[cursor]?.native_only);
-    $('confirm').textContent = terminal ? '在 Codex 中确认' : '确认选择';
-    $('confirm').setAttribute('aria-label', terminal ? '在 Codex 中确认' : '确认当前选项');
+    const terminal = codexCard(current) && (!actionable(current) || (current.options[cursor]?.native_only && !current.position));
+    const remember = codexCard(current) && current.options.length === 3 && cursor === 1 && !terminal;
+    $('confirm').textContent = terminal ? '在 Codex 中确认' : remember ? '批准并记住前缀' : '确认选择';
+    $('confirm').setAttribute('aria-label', terminal ? '在 Codex 中确认' : remember ? '批准并记住前缀' : '确认当前选项');
     [...$('options').children].forEach((button, index) => {
       const selected = (actionable(current) || codexCard(current)) && index === cursor;
       const radio = button.querySelector?.('input[type="radio"]');
@@ -215,7 +219,7 @@
         text.appendChild(description);
       }
       button.appendChild(text);
-      if (codexCard(data) && (!actionable(data) || option.native_only)) {
+      if (codexCard(data) && (!actionable(data) || (option.native_only && !data.position))) {
         const link = document.createElement('span');
         link.className = 'prompt-meta';
         link.textContent = '实时确认 ›';
@@ -278,6 +282,15 @@
     if (manual && current?.kind === 'notice' && !actionable(current) && actionable(found)) {
       // The hook remained open after a terminal resize. Restore its verified choices.
       render(found);
+      return;
+    }
+    if (codexCard(current) && current.revision === found.revision && (current.position || found.position)) {
+      // Tickets rotate every ten seconds. Preserve the draft only for the same viewport.
+      if (current.position?.state === found.position?.state) current.position = found.position;
+      else {
+        current = null;
+        render(found);
+      }
       return;
     }
     if (manual && current && (lastStatus === previous || current.revision === lastStatus)) return;
@@ -361,7 +374,9 @@
   async function submit(action) {
     const pane = paneNow(), saved = current, screen = currentScreen, version = epoch;
     const selected = cursor;
-    const viaTerminal = codexCard(saved) && Number.isInteger(action.index) &&
+    const guarded = codexCard(saved) && saved.position && actionable(saved) && Number.isInteger(action.index) &&
+      (!saved.verified || saved.options[action.index]?.native_only);
+    const viaTerminal = !guarded && codexCard(saved) && Number.isInteger(action.index) &&
       (!actionable(saved) || saved.options[action.index]?.native_only);
     if (suspended || !pane || (!actionable(saved) && !viaTerminal) || sending) return;
     sending = true;
@@ -376,6 +391,14 @@
     const request = new AbortController();
     const deadline = setTimeout(() => request.abort(), 30000);
     try {
+      if (guarded) {
+        await window.TmuxTerminalSelection.confirmCommand(pane, saved.position, action.index);
+        if (epoch !== version || paneNow() !== pane) return;
+        manual = false;
+        hide();
+        notify?.('已提交「' + saved.options[action.index].label + '」');
+        return;
+      }
       if (viaTerminal) {
         const response = await fetch(`/api/panes/${encodeURIComponent(pane)}/prompt?inspect=true&fresh=true`,
           {credentials: 'same-origin', cache: 'no-store', signal: request.signal});

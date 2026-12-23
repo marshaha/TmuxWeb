@@ -154,5 +154,44 @@
       }
     }
   });
-  window.TmuxTerminalSelection = {sync, clear, generation: () => generation};
+  // Never retry this POST or convert its failure to a native decision.
+  async function confirmCommand(pane, position, target) {
+    if (!position?.command_revision || !position.confirm_cache) throw Error('请重新核对命令');
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 30000);
+    const base = '/api/panes/' + encodeURIComponent(pane);
+    let submitted = false;
+    try {
+      // Tickets are deliberately short-lived. After a long pause only renew the identical selection.
+      const read = await fetch(base + '/tail?lines=12&color=1', {
+        credentials: 'same-origin', cache: 'no-store', signal: controller.signal
+      });
+      const fresh = read.ok && (await read.json()).codex_position_approval?.position;
+      if (!fresh || fresh.state !== position.state || fresh.command_revision !== position.command_revision) {
+        throw Error('命令或选项已变化，未提交。请重新核对。');
+      }
+      submitted = true;
+      const response = await fetch(base + '/position', {
+        method: 'POST', credentials: 'same-origin', signal: controller.signal,
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({state: fresh.state, snapshot: fresh.snapshot, target, confirm_cache: true})
+      });
+      const result = await response.json();
+      if (!response.ok || result.pane !== pane || result.confirmed !== true) {
+        throw Error(typeof result.detail === 'string' ? result.detail : '未能确认审批结果，请核对终端');
+      }
+      return {status: 'resolved'};
+    } catch (error) {
+      if (!submitted) {
+        const failure = Error('未能核对原命令和当前选项，未提交。请重新核对。');
+        failure.beforeSubmit = true;
+        throw failure;
+      }
+      if (controller.signal.aborted || error instanceof TypeError) throw Error('提交结果未知，请核对终端，勿重复提交。');
+      throw error;
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+  window.TmuxTerminalSelection = {sync, clear, confirmCommand, generation: () => generation};
 })();

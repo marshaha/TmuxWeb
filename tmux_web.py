@@ -9197,17 +9197,34 @@ def create_app(
     prompt_sent: OrderedDict[str, tuple[str, float]] = OrderedDict()
     prompt_capture_slots = asyncio.Semaphore(8)
 
-    async def capture_prompt(pane_id: str) -> tuple:
+    def command_card(prompt, notice):
+        """Offer guarded keys only for the same physical menu, never from a text match alone."""
+        nav = (notice or {}).get("navigation")
+        if (not nav or not prompt or prompt.get("source") != "codex_command_approval"
+                or not nav.get("command_revision") or nav["command_revision"] != prompt.get("screen_revision")
+                or notice["selected"] != prompt["selected"]
+                or notice["choices"] != [o["label"] for o in prompt["options"]]):
+            return None
+        card = dict(prompt, position=nav, read_only=False,
+                    hint="选好后确认。记住前缀将允许今后匹配的命令。"
+                    if len(prompt["options"]) == 3 else "选好后确认，提交时会重新核对终端。")
+        if not prompt.get("verified"):
+            card["revision"] = "command-" + nav["state"]
+        return card
+
+    async def capture_prompt(pane_id: str, *, inspect_position=False) -> tuple:
         def capture():
             pane = pane_or_404(pane_id)
             transport, actual = pane_transport(pane_id)
             descriptor = _pane_needs_input_descriptor(dict(pane, provider=pane_provider(pane)))
             notices = pane_hook_notices(transport, descriptor, timeout=5)
-            if notices is None and descriptor["provider"] == "codex":
-                raise HTTPException(status_code=503, detail="暂时无法核对 Codex 审批请求，请重新核对")
             text = transport.capture(actual, 80, pane=pane, visible_only=True)
             found = native_interaction(dict(pane, id=pane_id, provider=descriptor["provider"]),
                                        text, notices or [], inspect_screen=True)
+            if inspect_position and (found or {}).get("source") == "codex_command_approval":
+                found = command_card(found, cursor_notice(transport, actual, pane, text, pane_id)) or found
+            if notices is None and descriptor["provider"] == "codex" and not (found or {}).get("position"):
+                raise HTTPException(status_code=503, detail="暂时无法核对 Codex 审批请求，请重新核对")
             return found, text, pane, transport, actual
 
         async with prompt_capture_slots:
@@ -9222,7 +9239,7 @@ def create_app(
         if task is None:
             async def refresh():
                 try:
-                    found, text, *_ = await capture_prompt(pane_id)
+                    found, text, *_ = await capture_prompt(pane_id, inspect_position=True)
                     result = (found, text)
                     # An action invalidates a read started before its capture.
                     if prompt_reads.get(pane_id) is asyncio.current_task():
@@ -9273,7 +9290,22 @@ def create_app(
         if not pid.isdigit() or not adapter or not adapter.native_form:
             return {"status": "closed"}
         options = bot_home.status_options(pane) if transport is tmux and adapter.name in ("codex","hermes") else {}
-        return adapter.native_form(transport, tmux, actual, pid, pane_provider, submission, **options)
+        result = adapter.native_form(transport, tmux, actual, pid, pane_provider, submission, **options)
+        form = result.get("form") if isinstance(result, dict) else None
+        if (submission is None and form and form.get("approval_type") == "command"
+                and form.get("screen_revision") and len(result.get("forms") or [form]) == 1):
+            # Native approvals can represent accept/decline but the displayed prefix belongs to the TUI.
+            try:
+                evidence = owner_menu(transport, actual, pane, pane_id, True)
+                notice = terminal_selection.from_evidence(evidence, True)
+                nav = (notice or {}).get("navigation") or {}
+                descriptions = (notice or {}).get("descriptions") or []
+                if (nav.get("command_revision") == form["screen_revision"] and len(descriptions) == 3
+                        and descriptions[1]):
+                    form["prefix_choice"] = {"prefix": descriptions[1], "position": nav}
+            except (RuntimeError, OSError, ValueError, subprocess.SubprocessError, federation.FederationError):
+                LOGGER.debug("No guarded prefix selection for %s", pane_id, exc_info=True)
+        return result
 
     async def native_form_for(pane_id, submission=None):
         pane_id = resolve_pane_ref(pane_id)
@@ -9344,7 +9376,7 @@ def create_app(
         try:
             pane_id = resolve_pane_ref(pane_id)
             if fresh:
-                found, text, *_ = await capture_prompt(pane_id)
+                found, text, *_ = await capture_prompt(pane_id, inspect_position=True)
             else:
                 found, text = await read_prompt(pane_id)
         except (TmuxError, RuntimeError, OSError, ValueError) as exc:
@@ -10270,9 +10302,18 @@ def create_app(
             notice = codex_native_notice(ANSI_RE.sub("", raw))
             if notice:
                 result[notice["source"]] = notice
-        if inspect_cursor and "codex_verified_approval" not in result:
+        if inspect_cursor:
             notice = cursor_notice(transport, actual, pane, raw[-32768:], pane_id)
-            if notice:
+            if notice and result.get("codex_screen_revision"):
+                prompt = result.get("codex_verified_approval") or dict(menu, screen_revision=menu["revision"])
+                card = command_card(prompt, notice)
+                if card:
+                    result["codex_position_approval"] = card
+            if notice and "codex_verified_approval" not in result and "codex_position_approval" not in result:
+                # A stale tail must not expose an alternate submission path for a different command.
+                if (notice.get("navigation") or {}).get("command_revision"):
+                    notice = dict(notice)
+                    notice.pop("navigation")
                 result["cursor_menu_notice"] = notice
         return result
 
@@ -10340,7 +10381,8 @@ def create_app(
 
                     menu, _ = await asyncio.to_thread(terminal_selection.locked_reconcile, actual+"/"+str(pid),
                                                       read, transport.position_key, payload.state, payload.target,
-                                                      payload.checked, operation=operation, confirm_cache=confirm)
+                                                      payload.checked, operation=operation, confirm_cache=confirm,
+                                                      capture=lambda: transport.cursor_frame(actual))
                     evidence = menu.evidence()
                 else:
                     raise HTTPException(409, "请在实时终端操作当前菜单")

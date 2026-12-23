@@ -90,6 +90,7 @@ class Menu:
     blocking_reason: str = ""
     confirmable: bool = False
     submit: int | None = None
+    command_revision: str = ""
 
     @property
     def guardable(self):
@@ -113,6 +114,8 @@ class Menu:
             # The field keeps its first name on the wire: hosts and child nodes exchange it.
             if self.confirmable:
                 result["navigation"]["confirm_cache"] = True
+            if self.command_revision:
+                result["navigation"]["command_revision"] = self.command_revision
             if self.submit is not None:
                 result["navigation"]["submit"] = self.submit
         else:
@@ -179,6 +182,9 @@ def from_evidence(evidence, allow_navigation):
                   navigation={k: nav[k] for k in ("identity", "snapshot", "state", "checked", "locked")})
     if nav.get("confirm_cache") is True:
         notice["navigation"]["confirm_cache"] = True
+        revision = nav.get("command_revision")
+        if isinstance(revision, str) and HASH.fullmatch(revision) and checked is None and count in (2, 3):
+            notice["navigation"]["command_revision"] = revision
         submit = nav.get("submit")
         if checked is not None and type(submit) is int and submit in locked:
             notice["navigation"]["submit"] = submit
@@ -244,7 +250,7 @@ def inspect(frame, pane_id, pid, provider, *, owner=False):
         unavailable = "overlapping_menu"
     return Menu(lines[0], parsed.title, labels, parsed.selected, parsed.checked, parsed.locked, identity,
                 parsed.guard_row, parsed.pattern, guards, [value[:400] for value in parsed.descriptions], parsed.summary, parsed.caret_bound, unavailable, parsed.blocking_reason,
-                parsed.confirmable, parsed.submit)
+                parsed.confirmable, parsed.submit, parsed.command_revision)
 
 
 def sample(capture, pane_id, pid, provider, *, owner):
@@ -424,7 +430,31 @@ def _claim_operation(fd, operation):
         raise OSError("terminal navigation receipt incomplete")
 
 
-def locked_reconcile(pane_ref, read, send, snapshot, target, checked, validate=None, *, operation=None, confirm_cache=False):
+def command_departed(menu, capture):
+    """Observe the approval leaving a stable viewport. Never retry Enter."""
+    deadline = time.monotonic() + 1.4
+    cleared = 0
+    before = menu.meta.split()
+    while time.monotonic() < deadline:
+        time.sleep(.065)
+        lines = capture().splitlines()
+        after = lines[0].split() if lines else []
+        if (len(lines) != int(before[3]) + 2 or lines[0] != lines[-1] or len(after) != 10
+                or before[:4] != after[:4] or before[7:] != after[7:]):
+            cleared = 0
+            continue
+        text = SGR.sub("", "\n".join(lines[1:-1])).strip()
+        if not text or codex_screen.APPROVE in text or "Yes, proceed (y)" in text:
+            cleared = 0
+            continue
+        cleared += 1
+        if cleared >= 2:
+            return
+    raise Changed("已发送确认键，尚未核实审批是否结束。请查看终端，勿重复提交。")
+
+
+def locked_reconcile(pane_ref, read, send, snapshot, target, checked, validate=None, *, operation=None,
+                     confirm_cache=False, capture=None):
     # OS releases the lock even on worker exit. Bounded stripes also cover multiple ASGI workers.
     # SSH, WS and the local service can have separate /tmp namespaces. The pane
     # owner's state directory is shared and test harnesses supply a private HOME.
@@ -449,9 +479,14 @@ def locked_reconcile(pane_ref, read, send, snapshot, target, checked, validate=N
                 _claim_operation(fd, operation)
                 first_write = False
             if confirm_cache and key == "Enter":
+                if menu.command_revision and not capture:
+                    raise Changed("无法核对终端结果")
                 _claim_operation(fd, digest(["cache-enter", menu.identity]))
             return send(menu, key)
 
-        return reconcile(read, send_once, snapshot, target, checked, validate, confirm_cache=confirm_cache)
+        result = reconcile(read, send_once, snapshot, target, checked, validate, confirm_cache=confirm_cache)
+        if confirm_cache and result[0].command_revision:
+            command_departed(result[0], capture)
+        return result
     finally:
         os.close(fd)

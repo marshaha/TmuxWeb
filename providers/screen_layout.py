@@ -23,3 +23,4 @@ class Layout:
     confirmable: bool = False
     # Index of a trailing Submit/Next row that a multi-select answer is confirmed on.
     submit: int | None = None
+    command_revision: str = ""

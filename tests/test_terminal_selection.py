@@ -84,6 +84,137 @@ class MenuBackend(FakeTmux):
         return nav.inspect(self.cursor_frame("%4"), "%4", self.pid, "kimi")
 
 
+class CommandBackend(MenuBackend):
+    def __init__(self):
+        super().__init__()
+        self.panes[0].update(command="codex", provider="codex")
+        self.capture_ansi = super().capture
+        self.command = "printf fixture"
+        self.stuck = False
+
+    def capture(self, *args, **kwargs):
+        return nav.SGR.sub("", super().capture(*args, **kwargs))
+
+    def cursor_frame(self, target):
+        assert target == "%4"
+        rows = [" \x1b[1mWould you like to run the following command?\x1b[0m",
+                "  $ " + self.command]
+        choices = ["Yes, proceed (y)", "Yes, and don't ask again for commands that start with `printf` (p)",
+                   "No, and tell Codex what to do differently (esc)"]
+        for index, label in enumerate(choices):
+            rows.append(("› " if self.selected == index else "  ") + str(index+1) + ". " + label)
+        rows.append("  \x1b[2mPress enter to confirm or esc to cancel")
+        if not self.live:
+            rows = ["› Ask Codex"] + [""]*(len(rows)-1)
+        return viewport(rows, cursor=0, foreground="codex").replace("%4 123 ", "%4 "+self.pid+" ")
+
+    def position_key(self, menu, key):
+        nav.guarded_key_args(menu, key)
+        if key == "Enter":
+            self.position_keys.append(key)
+            self.live = self.stuck
+            return True
+        return super().position_key(menu, key)
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self):
+        stamp = patch.object(nav.runtime_identity, "foreground_stamp", return_value="fixture/1")
+        stamp.start()
+        self.addCleanup(stamp.stop)
+        self.backend = CommandBackend()
+        store, self.grants = memory_stores()
+        self.client = TestClient(federation_app(self.backend, store, self.grants))
+        self.client.post("/login", data={"password":"unit-test-admin-password"})
+        self.base = "/api/panes/%254"
+
+    def payload(self, target):
+        data = self.client.get(self.base+"/tail?color=1").json()
+        card = data["codex_position_approval"]
+        self.assertFalse(card.get("verified"))
+        self.assertFalse(card["read_only"])
+        self.assertEqual(card["position"]["command_revision"], card["screen_revision"])
+        self.assertEqual(card["options"][1]["description"], "printf")
+        p = card["position"]
+        return {"state":p["state"], "snapshot":p["snapshot"], "confirm_cache":True, "target":target}
+
+    def test_no_hook_prefix_moves_only_after_confirm_and_refuses_replay(self):
+        body = self.payload(1)
+        manual = self.client.get(self.base+"/prompt?inspect=true&fresh=true").json()["prompt"]
+        self.assertEqual(manual["position"]["state"], body["state"])
+        self.assertEqual(self.backend.position_keys, [])
+        response = self.client.post(self.base+"/position", json=body)
+        self.assertTrue(response.json().get("confirmed"), response.text)
+        self.assertEqual(self.client.post(self.base+"/position", json=body).status_code, 409)
+        self.assertEqual(self.backend.position_keys, ["Down","Enter"])
+
+    def test_native_request_only_offers_prefix_for_the_same_command(self):
+        data = self.client.get(self.base+"/tail?color=1").json()["codex_position_approval"]
+        for screen in ("unrelated", data["screen_revision"]):
+            form = {"approval_type":"command", "screen_revision":screen, "revision":"native"}
+            with patch("codex_forms.on_host", return_value={"status":"open","form":form}):
+                # Native writes invalidate the read cache. The stub never sends a key.
+                self.client.post(self.base+"/native-form",json={"revision":"0"*64,"answers":{"decision":{"indices":[0]}}})
+                result = self.client.get(self.base+"/native-form").json()["form"]
+            if screen == "unrelated":
+                self.assertNotIn("prefix_choice", result)
+            else:
+                self.assertEqual(result["prefix_choice"]["prefix"],"printf")
+                self.assertEqual(result["prefix_choice"]["position"]["state"], data["position"]["state"])
+        self.assertEqual(self.backend.position_keys, [])
+
+    def test_changed_command_selection_or_foreground_does_not_receive_keys(self):
+        body = self.payload(0)
+        path = self.base+"/position"
+        self.backend.command = "printf other"
+        self.assertEqual(self.client.post(path,json=body).status_code,409)
+        self.backend.command = "printf fixture"
+        self.backend.selected = 1
+        self.assertEqual(self.client.post(path,json=body).status_code,409)
+        self.backend.selected = 0
+        with patch.object(nav.runtime_identity, "foreground_stamp", return_value="fixture/2"):
+            self.assertEqual(self.client.post(path,json=body).status_code,409)
+        self.assertEqual(self.backend.position_keys, [])
+
+    def test_no_retry_when_approval_stays_open(self):
+        body = self.payload(0)
+        self.backend.stuck = True
+        for _ in range(2):
+            self.assertEqual(self.client.post(self.base+"/position", json=body).status_code,409)
+        self.assertEqual(self.backend.position_keys, ["Enter"])
+
+    def test_federated_command_keeps_input_scope_and_can_decline(self):
+        self.client.post("/api/fed/policy",json={"input":True})
+        def headers(scopes):
+            token = self.grants.issue("parent", scopes, ["%4"], 600)["token"]
+            return {"Authorization":"Bearer "+token}
+        view, write = headers(["view"]), headers(["view","input"])
+        base = "/api/fed/panes/%254"
+        data = self.client.get(base+"/cursor-menu",headers=write).json()["menu"]["navigation"]
+        body = {"state":data["state"], "snapshot":data["snapshot"], "target":2, "confirm_cache":True}
+        self.assertEqual(self.client.post(base+"/position",json=body,headers=view).status_code,403)
+        self.assertEqual(self.backend.position_keys, [])
+        parent, nodes, _ = make_client()
+        parent.post("/login",data={"password":"unit-test-admin-password"})
+        nodes.add("child","child","http://fixture.invalid","",write["Authorization"].split()[1])
+        pane = nodes.listing()[0]["id"] + "~%254"
+        writes = []
+        def get(peer, path, timeout=None):
+            return self.client.get(path, headers=write).json()
+        def call(peer, method, path, data, head, **kwargs):
+            self.assertTrue(kwargs["once"])
+            writes.append(path)
+            return self.client.request(method,path,headers=write,json=json.loads(data)).json()
+        with patch.object(federation.FedClient,"_get",get), patch.object(federation.FedClient,"_call",call):
+            tail = parent.get(f"/api/panes/{pane}/tail?color=1").json()
+            ticket = tail["codex_position_approval"]["position"]
+            body.update(snapshot=ticket["snapshot"], state=ticket["state"])
+            reply = parent.post(f"/api/panes/{pane}/position",json=body)
+            self.assertTrue(reply.json().get("confirmed"),reply.text)
+        self.assertEqual(writes,[base+"/position"])
+        self.assertEqual(self.backend.position_keys, ["Down", "Down", "Enter"])
+
+
 class RecognitionTests(unittest.TestCase):
     def test_kimi_question_and_multi_preserve_identity_and_confirmed_checks(self):
         for checks in (None, [False, True, False, False]):

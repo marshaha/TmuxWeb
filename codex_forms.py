@@ -260,7 +260,8 @@ async def bound_approvals(home, pane, pid, snapshot, submission, rpc, channel, r
         return hook_matches(row, r, raw.get(r["params"]["itemId"]))
     forms = []
     live_rows = hook_rows(home, pane, pid)
-    if snapshot()[2] != cwd:
+    current_screen, _, current_cwd = snapshot()
+    if current_cwd != cwd:
         return {"status": "closed"}
     for request in pending:
         matches = [row for row in rows if row in live_rows and matches_request(row, request)]
@@ -289,6 +290,10 @@ async def bound_approvals(home, pane, pid, snapshot, submission, rpc, channel, r
         forms.append(form)
     if submission or not forms:
         return {"status": "closed"}
+    if len(pending) == 1 and forms[0]["approval_type"] == "command":
+        menu = codex_command_approval(current_screen)
+        if menu and command_matches_menu(pending[0]["params"]["command"], menu):
+            forms[0]["screen_revision"] = menu["revision"]
     return {"status": "open", "form": forms[0], "forms": forms}
 
 
@@ -427,8 +432,11 @@ async def command_approval(home, pane, pid, snapshot, submission, thread, name, 
             details.append(label + "：" + str(params[field]))
     if len("\n".join(details)) > 12000:
         return {"status": "unavailable"}
-    return await approval_form(home, pane, pid, submission, thread, turn, request, channel,
-                               "允许执行这条命令？", "\n".join(details), choices)
+    result = await approval_form(home, pane, pid, submission, thread, turn, request, channel,
+                                 "允许执行这条命令？", "\n".join(details), choices)
+    if result.get("form"):
+        result["form"]["screen_revision"] = menu["revision"]
+    return result
 
 
 async def tool_approval(home, pane, pid, snapshot, submission, thread, name, cwd, turn, menu, request, channel):

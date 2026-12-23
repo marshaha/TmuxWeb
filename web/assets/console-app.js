@@ -4345,12 +4345,12 @@ import {marked} from '/assets/marked.esm.js?v=1';
           syncProgress();
         }
         showApprovalHint(approval);
-        const notice=data.codex_verified_approval || (data.cursor_menu_notice?.navigation && data.cursor_menu_notice) ||
+        const notice=data.codex_position_approval || data.codex_verified_approval || (data.cursor_menu_notice?.navigation && data.cursor_menu_notice) ||
           data.codex_screen_notice || data.cursor_menu_notice;
         const cacheWait=notice?.blocking_reason==='kimi_cache_expiry';
         if(loop.cacheWait!==cacheWait){loop.cacheWait=cacheWait;syncProgress();}
         if(positionGeneration===window.TmuxTerminalSelection?.generation())
-          window.TmuxPrompt?.observeCodexScreen(id, data.codex_screen_revision || '', notice, data.codex_hook_checked===true, data.codex_hook_unavailable===true);
+          window.TmuxPrompt?.observeCodexScreen(id, data.codex_screen_revision || '', notice, data.codex_hook_checked===true, data.codex_hook_unavailable===true && !data.codex_position_approval);
         const noticeRevision=notice?.revision || '';
         if((loop.noticeRevision || '')!==noticeRevision)window.TmuxNeedsYouInbox?.noticeChanged();
         loop.noticeRevision=noticeRevision;
