@@ -184,7 +184,7 @@ struct AppThemeModifier: ViewModifier {
             .tint(theme.accentColor)
             .preferredColorScheme(theme.colorScheme)
             // Native translucent bars everywhere, like system apps.
-            .toolbarBackground(.ultraThinMaterial,
+            .toolbarBackground(Color.twSystemBackground.opacity(0.96),
                                for: .navigationBar, .tabBar)
     }
 }

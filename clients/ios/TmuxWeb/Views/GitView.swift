@@ -46,7 +46,7 @@ struct GitView: View {
                     }
                 }
             } else if loading {
-                HStack { Spacer(); ProgressView(); Spacer() }
+QuoteView(label: "加载 Git…")
             }
         }
         .navigationTitle("Git")

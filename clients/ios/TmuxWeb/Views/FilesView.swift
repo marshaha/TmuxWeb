@@ -83,10 +83,10 @@ struct FilesView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if listing.entries.isEmpty {
-                    Text("空目录").foregroundStyle(.secondary)
+                    QuoteView(label: "空目录", showSpinner: false)
                 }
             } else if loading {
-                HStack { Spacer(); ProgressView(); Spacer() }
+                QuoteView(label: "加载目录…")
             }
         }
         .navigationTitle(listing.map { ($0.path as NSString).lastPathComponent } ?? "文件")
@@ -156,7 +156,7 @@ struct FilesView: View {
                     Text(uploadStatus).font(.caption)
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
-                .background(.thinMaterial, in: Capsule())
+                .background(Color.twSecondaryBackground.opacity(0.92), in: Capsule())
                 .padding(.bottom, 12)
             } else if busy {
                 ProgressView().padding(.bottom, 12)
@@ -306,11 +306,12 @@ struct FilesView: View {
     private func iconName(_ entry: FileEntry) -> String {
         if entry.isDirectory { return "folder.fill" }
         if entry.type == "link" { return "link" }
+        let ext = entry.fileExtension
         if entry.isImage { return "photo" }
-        if entry.fileExtension == "md" || entry.fileExtension == "markdown" { return "doc.richtext" }
+        if ext == "md" || ext == "markdown" { return "doc.richtext" }
         if entry.isTextLike { return "doc.text" }
-        if ["zip", "tar", "gz", "xz", "7z", "rar"].contains(entry.fileExtension) { return "archivebox" }
-        if entry.fileExtension == "pdf" { return "doc.fill" }
+        if ["zip", "tar", "gz", "xz", "7z", "rar"].contains(ext) { return "archivebox" }
+        if ext == "pdf" { return "doc.fill" }
         return "doc"
     }
 
@@ -563,10 +564,13 @@ struct FilePreviewView: View {
             let dir = (entry.path as NSString).deletingLastPathComponent
             resolved = dir + "/" + path
         }
-        guard let data = try? await client.rawFileData(pane: pane, path: resolved) else {
+        if let hit = ImageDecode.cached(key: resolved) { return hit }
+        guard let data = try? await client.rawFileData(pane: pane, path: resolved),
+              let img = ImageDecode.downsampled(data) else {
             return nil
         }
-        return UIImage(data: data)
+        ImageDecode.store(img, key: resolved)
+        return img
     }
 
     private func pickRoute(_ pref: String) {
@@ -605,7 +609,7 @@ struct FilePreviewView: View {
                 let (data, route) = try await client.rawFileDataRouted(
                     pane: pane, path: entry.path, forceMain: forceMain)
                 usedRoute = route
-                if let img = UIImage(data: data) {
+                if let img = ImageDecode.downsampled(data, maxPixel: 4096) {
                     image = img
                     return
                 }
@@ -678,6 +682,6 @@ private struct PDFKitView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PDFView, context: Context) {
-        uiView.document = document
+        if uiView.document !== document { uiView.document = document }
     }
 }

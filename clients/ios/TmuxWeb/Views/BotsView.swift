@@ -47,7 +47,9 @@ struct BotsView: View {
     }
 
     var body: some View {
-        List {
+        let bots = existingBots
+        let creatable = creatableHosts
+        return List {
             if let error {
                 Section { Text(error).foregroundStyle(.red) }
             }
@@ -106,7 +108,7 @@ struct BotsView: View {
             // Created bots: only existing ones, flat, collapsible.
             Section {
                 DisclosureGroup(isExpanded: $botsExpanded) {
-                    ForEach(existingBots) { entry in
+                    ForEach(bots) { entry in
                         Button {
                             selectedBot = entry
                         } label: {
@@ -128,20 +130,20 @@ struct BotsView: View {
                             }
                         }
                     }
-                    if existingBots.isEmpty {
+                    if bots.isEmpty {
                         Text(loading ? "加载中…" : "暂无机器人")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    if creatableHosts.count == 1, let host = creatableHosts.first {
+                    if creatable.count == 1, let host = creatable.first {
                         Button {
                             creatingOnHost = host
                         } label: {
                             Label("创建新机器人", systemImage: "plus")
                                 .font(.subheadline)
                         }
-                    } else if creatableHosts.count > 1 {
+                    } else if creatable.count > 1 {
                         Menu {
-                            ForEach(creatableHosts) { host in
+                            ForEach(creatable) { host in
                                 Button(host.displayName) {
                                     creatingOnHost = host
                                 }
@@ -152,7 +154,7 @@ struct BotsView: View {
                         }
                     }
                 } label: {
-                    Label("已创建机器人（\(existingBots.count)）",
+                    Label("已创建机器人（\(bots.count)）",
                           systemImage: "cpu")
                         .font(.headline)
                 }
@@ -166,7 +168,7 @@ struct BotsView: View {
                     Text("暂无主机").foregroundStyle(.secondary)
                 }
             } else if effectiveHosts.isEmpty && extBots.isEmpty && loading {
-                ProgressView("加载主机…")
+                QuoteView(label: "加载主机…")
             }
         }
         .navigationTitle("Bots")

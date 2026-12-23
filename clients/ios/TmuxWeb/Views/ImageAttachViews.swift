@@ -82,7 +82,7 @@ struct RecentPhotosStrip: View {
         req.isNetworkAccessAllowed = true
         PHImageManager.default().requestImageDataAndOrientation(
             for: asset, options: req) { data, _, _, _ in
-            if let data, let img = UIImage(data: data) {
+            if let data, let img = ImageDecode.downsampled(data) {
                 DispatchQueue.main.async { onPick(img) }
             }
         }
@@ -355,7 +355,7 @@ struct ImageEditorView: View {
 
     private var capsuleBackground: some View {
         Capsule()
-            .fill(.ultraThinMaterial)
+            .fill(Color.twSecondaryBackground.opacity(0.92))
             .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
             .shadow(color: .black.opacity(0.4), radius: 16, y: 6)
     }

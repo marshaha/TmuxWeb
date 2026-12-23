@@ -59,7 +59,7 @@ struct TerminalScreen: View {
             if let status = bridge.status ?? notice {
                 Text(status).font(.caption)
                     .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(.thinMaterial, in: Capsule())
+                    .background(Color.twSecondaryBackground.opacity(0.92), in: Capsule())
                     .padding(.top, 6)
             }
         }
@@ -510,8 +510,10 @@ struct TerminalScreen: View {
     // MARK: History
 
     private var filteredHistory: [String] {
-        history.filter {
-            PaneContentSearch.matchesQuery($0, query: historySearch)
+        let terms = PaneContentSearch.terms(from: historySearch)
+        if terms.isEmpty { return history }
+        return history.filter {
+            PaneContentSearch.matches($0, terms: terms)
         }
     }
 
@@ -971,10 +973,15 @@ final class TerminalBridge: NSObject, TerminalViewDelegate {
             [weak self] in
             guard let self else { return }
             self.feedScheduled = false
-            let chunk = self.feedBacklog
-            self.feedBacklog = Data()
+            // Budget per tick: one 1.5MB feed is a multi-frame
+            // main-thread stall that self-amplifies the backlog.
+            let chunk = self.feedBacklog.prefix(131_072)
+            self.feedBacklog = Data(self.feedBacklog.dropFirst(chunk.count))
             if !chunk.isEmpty {
                 self.terminalView?.feed(byteArray: [UInt8](chunk)[...])
+            }
+            if !self.feedBacklog.isEmpty {
+                self.enqueueFeed(Data())
             }
         }
     }
@@ -988,8 +995,10 @@ final class TerminalBridge: NSObject, TerminalViewDelegate {
             out = String(decoding: [b & 0x1F], as: UTF8.self)
         }
         if altArmed { out = "\u{1B}" + out }
-        ctrlArmed = false
-        altArmed = false
+        // Observation notifies even on same-value writes: only
+        // clear when armed, else every key re-renders the screen.
+        if ctrlArmed { ctrlArmed = false }
+        if altArmed { altArmed = false }
         sendInput(out)
     }
 

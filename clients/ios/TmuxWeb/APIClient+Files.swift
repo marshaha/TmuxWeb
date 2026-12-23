@@ -116,34 +116,32 @@ struct FileEntry: Decodable, Identifiable, Hashable {
         (name as NSString).pathExtension.lowercased()
     }
 
-    var isImage: Bool {
-        ["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "tiff"].contains(fileExtension)
-    }
+    private static let imageExts: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "tiff"]
+    private static let textExts: Set<String> = [
+        "txt", "md", "markdown", "log", "json", "yaml", "yml", "toml", "ini", "cfg",
+        "conf", "sh", "bash", "zsh", "py", "swift", "js", "ts", "tsx", "jsx", "html",
+        "css", "xml", "csv", "tsv", "c", "h", "cpp", "hpp", "rs", "go", "java", "kt",
+        "rb", "php", "sql", "diff", "patch", "gitignore", "env", "plist", "svg"]
+    private static let textNames: Set<String> = [
+        "readme", "license", "makefile", "dockerfile", "changelog"]
+
+    var isImage: Bool { Self.imageExts.contains(fileExtension) }
 
     var isTextLike: Bool {
-        let textExts: Set<String> = [
-            "txt", "md", "markdown", "log", "json", "yaml", "yml", "toml", "ini", "cfg",
-            "conf", "sh", "bash", "zsh", "py", "swift", "js", "ts", "tsx", "jsx", "html",
-            "css", "xml", "csv", "tsv", "c", "h", "cpp", "hpp", "rs", "go", "java", "kt",
-            "rb", "php", "sql", "diff", "patch", "gitignore", "env", "plist", "svg",
-        ]
-        if textExts.contains(fileExtension) { return true }
-        // Extensionless well-known text files.
-        return ["readme", "license", "makefile", "dockerfile", "changelog"].contains(name.lowercased())
+        Self.textExts.contains(fileExtension)
+            || Self.textNames.contains(name.lowercased())
     }
 
     var sizeText: String {
         guard let size else { return "" }
-        return ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+        return SharedFormat.byteCount.string(fromByteCount: size)
     }
 
     var mtimeText: String {
         guard let mtime, mtime > 0 else { return "" }
-        let date = Date(timeIntervalSince1970: mtime)
-        let fmt = DateFormatter()
-        fmt.dateStyle = .short
-        fmt.timeStyle = .short
-        return fmt.string(from: date)
+        return SharedFormat.shortDateTime.string(
+            from: Date(timeIntervalSince1970: mtime))
     }
 }
 
@@ -160,18 +158,20 @@ struct FileListing: Decodable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         path = c.flexibleString(forKey: .path) ?? ""
         parent = c.flexibleString(forKey: .parent)
-        entries = (try? c.decode([FileEntry].self, forKey: .entries)) ?? []
+        // Sort once at decode (off main): body must never re-sort
+        // up to 5000 entries with locale compares per keystroke.
+        entries = ((try? c.decode([FileEntry].self, forKey: .entries)) ?? [])
+            .sorted { a, b in
+                if a.isDirectory != b.isDirectory { return a.isDirectory }
+                return a.name.localizedCaseInsensitiveCompare(b.name)
+                    == .orderedAscending
+            }
         truncated = (try? c.decode(Bool.self, forKey: .truncated)) ?? false
         pane = c.flexibleString(forKey: .pane)
     }
 
-    /// Directories first, then case-insensitive name order.
-    var sortedEntries: [FileEntry] {
-        entries.sorted { a, b in
-            if a.isDirectory != b.isDirectory { return a.isDirectory }
-            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
-        }
-    }
+    /// Already sorted at decode; kept as a name for call sites.
+    var sortedEntries: [FileEntry] { entries }
 }
 
 struct UploadResult: Decodable {

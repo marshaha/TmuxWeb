@@ -76,7 +76,7 @@ struct ModelPickerView: View {
                     }
                 }
             } else if loading {
-                HStack { Spacer(); ProgressView(); Spacer() }
+QuoteView(label: "加载模型…")
             } else if let error {
                 Section {
                     Text(error).font(.callout).foregroundStyle(.red)

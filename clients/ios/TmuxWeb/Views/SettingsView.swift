@@ -459,7 +459,7 @@ struct SettingsView: View {
             try? await Task.sleep(for: .seconds(60))
             if Task.isCancelled { return }
             guard let current = try? await api.version() else { continue }
-            version = current
+            if current != version { version = current }
             if let baseline = baselineVersion, current != baseline {
                 updateAvailable = true
             } else if baselineVersion == nil {
@@ -574,6 +574,7 @@ private struct ChangePasswordView: View {
 struct LogFeedbackView: View {
     let api: APIClient
     @State private var preview = ""
+    @State private var shareText: String?
     @State private var busy = false
     @State private var notice: String?
     @State private var error: String?
@@ -588,7 +589,11 @@ struct LogFeedbackView: View {
                           systemImage: "arrow.up.doc")
                 }
                 .disabled(busy || preview.isEmpty)
-                ShareLink(item: AppLog.report()) {
+                // report() sync-reads up to 512KiB + 3 regexes;
+                // never run it in body — generate on tap only.
+                Button {
+                    shareText = AppLog.report()
+                } label: {
                     Label("分享日志", systemImage: "square.and.arrow.up")
                 }
                 Button(role: .destructive) {
@@ -610,15 +615,20 @@ struct LogFeedbackView: View {
                 Section { Text(error).foregroundStyle(.red) }
             }
             Section("日志预览（尾部）") {
-                Text(preview.isEmpty ? "暂无日志" : String(preview.suffix(6000)))
+                Text(preview.isEmpty ? "暂无日志" : preview)
                     .font(.caption.monospaced())
                     .textSelection(.enabled)
             }
         }
         .navigationTitle("日志反馈")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { preview = AppLog.readAll() }
-        .refreshable { preview = AppLog.readAll() }
+        .onAppear { preview = String(AppLog.readAll().suffix(6000)) }
+        .refreshable { preview = String(AppLog.readAll().suffix(6000)) }
+        .sheet(item: Binding(
+            get: { shareText.map { ShareTextBox(text: $0) } },
+            set: { shareText = $0?.text })) { box in
+            TextShareSheet(text: box.text)
+        }
     }
 
     private func upload() async {
