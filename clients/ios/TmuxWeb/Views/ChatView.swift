@@ -947,8 +947,8 @@ struct ChatView: View {
                 if showQuick { quickBar }
                 if showComposerTools { composerToolsRow }
                 if !immersive { modelChip }
-                statusLine
                 composer
+                statusLine
             }
         }
         .background(Color.twSystemBackground)
@@ -1864,31 +1864,66 @@ struct ChatView: View {
 
     // MARK: - Progress / model chip / tail / paging
 
-    /// Web reader-controls agent-progress, copied: always
-    /// visible above the composer — idle when the agent is
-    /// done, thinking… provider · model + elapsed while busy.
-    /// Was only inside the scroll tail while waiting, so idle
-    /// showed nothing and thinking scrolled out of sight.
+    /// Compact status strip BELOW the composer (the strip
+    /// under the input capsule is space-limited, so it stays
+    /// one short centered line): a small animated orb like
+    /// Muse's center avatar — slow green breathing when
+    /// idle, orbiting dots + pulse while thinking — beside
+    /// idle / thinking… provider · model + elapsed.
     private var statusLine: some View {
         HStack(spacing: 6) {
+            statusOrb
             if waiting {
-                ProgressView().controlSize(.small)
                 Text(progressText).foregroundStyle(.blue)
+                    .lineLimit(1).truncationMode(.tail)
             } else {
-                Circle().fill(Color.green.opacity(0.7))
-                    .frame(width: 7, height: 7)
                 Text("idle").foregroundStyle(.secondary)
             }
-            Spacer()
             if waiting, let waitingSince {
                 Text(elapsedText(since: waitingSince))
-                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
             }
         }
-        .font(.caption)
-        .padding(.horizontal, 14)
-        .padding(.top, 2)
+        .font(.caption2)
+        .frame(maxWidth: .infinity)
+        .frame(height: 20)
+        .padding(.bottom, 2)
         .accessibilityLabel(waiting ? progressText : "idle")
+    }
+
+    private var statusOrb: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+            let t = ctx.date.timeIntervalSinceReferenceDate
+            ZStack {
+                if waiting {
+                    // Orbiting dots around a pulsing core.
+                    ForEach(0..<3, id: \.self) { i in
+                        let angle = t * 2.4 + Double(i) * 2.094
+                        Circle()
+                            .fill(Color.blue.opacity(0.85))
+                            .frame(width: 3.5, height: 3.5)
+                            .offset(x: CGFloat(cos(angle)) * 6,
+                                    y: CGFloat(sin(angle)) * 6)
+                    }
+                    Circle()
+                        .fill(Color.purple.opacity(0.9))
+                        .frame(width: 6, height: 6)
+                        .scaleEffect(1 + 0.25 * sin(t * 4))
+                } else {
+                    // Slow breathing halo + steady core.
+                    Circle()
+                        .fill(Color.green.opacity(0.25))
+                        .frame(width: 14, height: 14)
+                        .scaleEffect(0.8 + 0.2 * (0.5 + 0.5 * sin(t * 1.6)))
+                    Circle()
+                        .fill(Color.green.opacity(0.8))
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .frame(width: 16, height: 16)
+        }
+        .accessibilityHidden(true)
     }
 
     private var progressText: String {

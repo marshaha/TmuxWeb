@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.108.19
+
+- iOS Chat 状态条移到输入框下面：空间受限的下条做成居中紧凑一行，小动画头像（idle 绿色呼吸光晕、thinking 三点环绕+核心脉冲，类似 Muse 中间头像）+ idle / thinking… provider · model + 耗时。App 版本 0.108.19。
+
 ## 0.108.18
 
 - iOS Chat 状态行抄 Web reader-controls：输入框上方常显 idle（绿点）/ thinking… provider · model + 耗时，此前只在滚动区尾部 waiting 时显示，idle 无状态、thinking 易滚出视野。含 0.108.17 网格手势返回/长按预览 Markdown/侧边栏展开当前/双击改名。App 版本 0.108.18。
