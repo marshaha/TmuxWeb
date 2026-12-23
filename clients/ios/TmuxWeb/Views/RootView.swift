@@ -177,6 +177,11 @@ struct MainTabView: View {
     @State private var tabPanes: [Pane] =
         (OfflineCache.cachedHosts() ?? [])
         .flatMap { $0.panes ?? [] }
+    /// Landscape tab strip folded away (Web tabs-toggle /
+    /// localStorage tmux-tabs-hidden): Chat/terminal gets
+    /// the full height; persisted across launches.
+    @AppStorage("landscapeTabsHidden")
+    private var landscapeTabsHidden = false
 
     enum ShellPage: String, Identifiable {
         case home, search, grid, needs, settings
@@ -521,7 +526,18 @@ struct MainTabView: View {
                     // zIndex: PaneDetail's top fade gradient
                     // overflows upward over this strip and
                     // painted it near-invisible (ui36).
-                    landscapeTabStrip
+                    if !landscapeTabsHidden {
+                        landscapeTabStrip
+                            .zIndex(2)
+                            .transition(.move(edge: .top)
+                                .combined(with: .opacity))
+                    }
+                    // Web-style fold/expand for the tab
+                    // strip, below it: folded, only this
+                    // handle row remains so Chat/terminal
+                    // keeps the full height and the strip
+                    // can be brought back.
+                    landscapeTabsToggle
                         .zIndex(2)
                     Divider()
                 }
@@ -610,6 +626,47 @@ struct MainTabView: View {
                     CanvasGestureExclusion.releaseSoon()
                 })
         .canvasGestureExcluded("landscapeTabs")
+    }
+
+    /// Fold/expand handle below the landscape tab strip
+    /// (Web #tabs-toggle: 显示/隐藏分页栏). A centered
+    /// capsule grabber — chevron up folds the strip away,
+    /// chevron down brings it back; the label only shows
+    /// while folded, when the handle is the sole hint the
+    /// strip exists.
+    private var landscapeTabsToggle: some View {
+        Button {
+            withAnimation(.spring(response: 0.32,
+                                  dampingFraction: 0.86)) {
+                landscapeTabsHidden.toggle()
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: landscapeTabsHidden
+                      ? "chevron.down" : "chevron.up")
+                    .font(.system(size: 9, weight: .semibold))
+                if landscapeTabsHidden {
+                    Text("分页栏")
+                        .font(.caption2)
+                }
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .frame(height: 18)
+            .background(Color.twTertiaryFill, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 3)
+        .background(Color.twGroupedBackground)
+        .accessibilityLabel(landscapeTabsHidden
+                            ? "显示分页栏" : "隐藏分页栏")
+        .accessibilityAddTraits(landscapeTabsHidden
+                                ? [] : [.isSelected])
+        // Taps/drags starting on the handle must never
+        // slide the sidebar canvas.
+        .canvasGestureExcluded("landscapeTabsToggle")
     }
 
     private func removeLandscapeTab(_ paneId: String) {
