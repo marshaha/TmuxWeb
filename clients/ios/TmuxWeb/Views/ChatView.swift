@@ -2944,9 +2944,9 @@ struct MessageRow: View {
                     if let text = message.text, !text.isEmpty {
                         MarkdownView(text: text,
                                      highlightPieces: highlightPieces,
-                                     highlightStrong: highlightStrong,
-                                     onQuote: onQuote,
-                                     imageResolver: resolveChatImage)
+                                     highlightStrong: highlightStrong,                                     imageResolver: resolveChatImage,
+
+                                     onQuote: onQuote)
                     }
                 }
                 Spacer()
@@ -3001,9 +3001,9 @@ struct MessageRow: View {
                             if !bodyText.isEmpty {
                                 MarkdownView(text: bodyText,
                                              highlightPieces: highlightPieces,
-                                             highlightStrong: highlightStrong,
-                                             onQuote: onQuote,
-                                             imageResolver: resolveChatImage)
+                                             highlightStrong: highlightStrong,                                             imageResolver: resolveChatImage,
+
+                                             onQuote: onQuote)
                                     .foregroundStyle(Color.twLabel)
                                     .padding(highlighted ? 8 : 0)
                                     .background(highlighted ? Color.yellow.opacity(0.14) : Color.clear,
@@ -3082,9 +3082,9 @@ struct MessageRow: View {
             if !bodyText.isEmpty {
                 MarkdownView(text: bodyText,
                              highlightPieces: highlightPieces,
-                             highlightStrong: highlightStrong,
-                             onQuote: onQuote,
-                             imageResolver: resolveChatImage)
+                             highlightStrong: highlightStrong,                             imageResolver: resolveChatImage,
+
+                             onQuote: onQuote)
             }
         }
         .foregroundStyle(Color.twLabel)
@@ -3102,9 +3102,9 @@ struct MessageRow: View {
             VStack(alignment: .leading, spacing: 6) {
                 MarkdownView(text: bodyText,
                              highlightPieces: highlightPieces,
-                             highlightStrong: highlightStrong,
-                             onQuote: onQuote,
-                             imageResolver: resolveChatImage)
+                             highlightStrong: highlightStrong,                             imageResolver: resolveChatImage,
+
+                             onQuote: onQuote)
                 RelatedFilesView(client: client, pane: pane,
                                  text: bodyText)
             }

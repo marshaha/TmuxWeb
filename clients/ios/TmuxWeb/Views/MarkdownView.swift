@@ -25,9 +25,9 @@ var imageResolver: ((String) async -> UIImage?)? = nil
 /// horizontally so they never break the cell layout.
 var compact = false
 /// Quote the partial selection into the composer (Chat only;
-/// nil elsewhere = system copy menu only). Declared before
-/// imageResolver so FilesView's trailing closure still binds
-/// the resolver.
+/// nil elsewhere = system copy menu only). Declared last so
+/// FilesView's trailing closure still binds imageResolver;
+/// call sites pass imageResolver before onQuote.
 var onQuote: ((String) -> Void)? = nil
 
 var body: some View {
