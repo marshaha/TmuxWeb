@@ -688,7 +688,6 @@ struct ChatView: View {
                                $0.role == "user" })?.id {
                             toolStepsCard(steps)
                         }
-                        if waiting { progressLine }
                         if pane.hasTerminal {
                             LiveTailView(
                                 text: tailText,
@@ -948,6 +947,7 @@ struct ChatView: View {
                 if showQuick { quickBar }
                 if showComposerTools { composerToolsRow }
                 if !immersive { modelChip }
+                statusLine
                 composer
             }
         }
@@ -1864,17 +1864,31 @@ struct ChatView: View {
 
     // MARK: - Progress / model chip / tail / paging
 
-    private var progressLine: some View {
+    /// Web reader-controls agent-progress, copied: always
+    /// visible above the composer — idle when the agent is
+    /// done, thinking… provider · model + elapsed while busy.
+    /// Was only inside the scroll tail while waiting, so idle
+    /// showed nothing and thinking scrolled out of sight.
+    private var statusLine: some View {
         HStack(spacing: 6) {
-            ProgressView().controlSize(.small)
-            Text(progressText).foregroundStyle(.blue)
+            if waiting {
+                ProgressView().controlSize(.small)
+                Text(progressText).foregroundStyle(.blue)
+            } else {
+                Circle().fill(Color.green.opacity(0.7))
+                    .frame(width: 7, height: 7)
+                Text("idle").foregroundStyle(.secondary)
+            }
             Spacer()
-            if let waitingSince {
+            if waiting, let waitingSince {
                 Text(elapsedText(since: waitingSince))
                     .font(.caption.monospaced()).foregroundStyle(.secondary)
             }
         }
         .font(.caption)
+        .padding(.horizontal, 14)
+        .padding(.top, 2)
+        .accessibilityLabel(waiting ? progressText : "idle")
     }
 
     private var progressText: String {
