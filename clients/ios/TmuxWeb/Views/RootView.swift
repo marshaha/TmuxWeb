@@ -292,40 +292,50 @@ struct MainTabView: View {
         }
         // Full-screen pages, not sheets: a .large sheet still
         // leaves the dimmed strip + rounded top (ui30-settings
-        // proved it after being reported as 全屏). Swipe left
-        // slides the page away back to the conversation; the
-        // small × is the explicit exit, no 关闭 pill.
+        // proved it after being reported as 全屏). Gesture back
+        // is the iOS basic: a rightward drag starting at the
+        // left edge slides the page away (the grid page relies
+        // on it and drops the × entirely); a clear leftward
+        // drag anywhere also dismisses, as before.
         .fullScreenCover(item: $page) { page in
             NavigationStack {
                 pageContent(page)
                     .navigationTitle(page.title)
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
-                        twCompactItem(placement: .topBarLeading) {
-                            Button { self.page = nil } label: {
-                                CompactBarIcon(systemName: "xmark",
-                                               secondary: true)
+                        if page != .grid {
+                            twCompactItem(placement: .topBarLeading) {
+                                Button { self.page = nil } label: {
+                                    CompactBarIcon(systemName: "xmark",
+                                                   secondary: true)
+                                }
+                                .accessibilityLabel("关闭")
                             }
-                            .accessibilityLabel("关闭")
                         }
                     }
             }
             .background(Color.twGroupedBackground)
             .offset(x: pageDragX)
             .simultaneousGesture(
-                DragGesture(minimumDistance: 24)
+                DragGesture(minimumDistance: 12)
                     .onChanged { value in
                         let dx = value.translation.width
                         let dy = value.translation.height
-                        // Direction lock: vertical scrolls and
-                        // horizontal rows keep their touches;
-                        // only a clear leftward drag moves it.
-                        if dx < 0 && abs(dx) > abs(dy) * 2 {
+                        // Direction lock: vertical scrolls keep
+                        // their touches. Rightward only counts
+                        // from the left edge (iOS edge-back), so
+                        // horizontal rows/code blocks inside the
+                        // page never fight it; leftward counts
+                        // anywhere.
+                        guard abs(dx) > abs(dy) * 2 else { return }
+                        if dx < 0 {
+                            pageDragX = dx
+                        } else if value.startLocation.x < 36 {
                             pageDragX = dx
                         }
                     }
                     .onEnded { value in
-                        if pageDragX < -80 {
+                        if abs(pageDragX) > 80 {
                             self.page = nil
                         }
                         withAnimation(.spring(response: 0.3,
@@ -404,7 +414,7 @@ struct MainTabView: View {
     private func sidebarColumn(panelW: CGFloat) -> some View {
         VStack(spacing: 0) {
             SessionSwitcherView(client: client, current: currentPane,
-                                panes: [],
+                                panes: [], sidebarVisible: sidebarOpen,
                                 onClose: { setSidebar(false) }) { pane in
                 select(pane)
             }
@@ -955,6 +965,10 @@ struct PaneListView: View {
     /// drawer; highlighted with a checkmark in the tree and as
     /// the active workspace tab.
     var embeddedCurrent: Pane? = nil
+    /// Drawer visibility from the shell canvas: opening the
+    /// sidebar from Chat reveals the current pane (web
+    /// inheritance — expand its session/window and locate it).
+    var sidebarVisible = false
     /// Drawer only: pane tap handler. Non-nil selects embedded
     /// mode.
     var onSelectEmbedded: ((Pane) -> Void)? = nil
@@ -1354,9 +1368,17 @@ struct PaneListView: View {
     }
 
     private var paneList: some View {
+        ScrollViewReader { proxy in
         List {
             listHeaderRows
             listSections
+        }
+        .onChange(of: sidebarVisible) { _, visible in
+            if visible { revealCurrent(proxy: proxy) }
+        }
+        .onChange(of: embeddedCurrent?.id) { _, _ in
+            if sidebarVisible { revealCurrent(proxy: proxy) }
+        }
         }
         // Orca/Muse language: grouped rounded cards on a
         // grouped background, sections separated by whitespace
@@ -3396,6 +3418,62 @@ struct PaneListView: View {
         .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
         .listRowBackground(paneRowBackground(pane))
         .contextMenu { paneMenu(pane) }
+        .id("pane-row-" + pane.id)
+    }
+
+    /// Web inheritance: opening the sidebar from Chat expands
+    /// the current pane's host/session/window (and its project /
+    /// bot group in those modes) and scrolls it into view,
+    /// instead of landing wherever the tree was left.
+    private func revealCurrent(proxy: ScrollViewProxy) {
+        guard isEmbedded, let current = embeddedCurrent else { return }
+        expandPath(to: current)
+        // Let the expansion render + the canvas slide settle,
+        // then locate; a second pass covers row-budget paging
+        // materializing late.
+        for delay in [0.4, 0.9] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                withAnimation(.easeInOut(duration: 0.3)) {
+                    proxy.scrollTo("pane-row-" + current.id,
+                                   anchor: .center)
+                }
+            }
+        }
+    }
+
+    private func expandPath(to pane: Pane) {
+        guard let host = hosts.first(where: {
+            ($0.panes ?? []).contains { $0.id == pane.id }
+        }) else { return }
+        var keys = ["host:\(host.id)"]
+        let session = ownerSession(pane)
+        keys.append("session:\(host.id)/\(session)")
+        keys.append("window:\(host.id)/\(session)/\(pane.window ?? "?"):\(pane.windowName ?? "")")
+        if pane.isBot {
+            let botId = (pane.botChat ?? "").split(separator: "/")
+                .first.map(String.init) ?? ""
+            keys.append("bot:\(host.id)/\(botId)")
+            let limitKey = "bot:\(host.id)/\(botId)"
+            if (botLimits[limitKey] ?? 8) < 1000 {
+                botLimits[limitKey] = 1000
+            }
+        }
+        for name in projects.projects(of: pane.id) {
+            keys.append("project:\(name)")
+        }
+        if projects.projects(of: pane.id).isEmpty {
+            keys.append("project:__none")
+        }
+        keys.append("recents")
+        for key in keys {
+            expanded.remove(key + "=0")
+            expanded.insert(key + "=1")
+            // Row-budget paging must not cap the located row out.
+            treeLimits[key] = 10000
+        }
+        treeLimits["hosts"] = 10000
+        UserDefaults.standard.set(Array(expanded),
+                                  forKey: "sidebarExpanded")
     }
 
     @ViewBuilder
@@ -3980,28 +4058,105 @@ struct PaneListView: View {
     }
 }
 
+/// Long-press 预览: same Markdown rendering as Chat / grid
+/// chat cells — structured transcript messages through
+/// MarkdownView, never raw `**`/``` source. Panes without a
+/// structured transcript fall back to the terminal tail, also
+/// through MarkdownView so the preview is unified.
 struct PanePreviewView: View {
     let client: APIClient
     let pane: Pane
+    @State private var messages: [ChatMessage] = []
     @State private var tail = ""
     @State private var error: String?
+    @State private var loaded = false
 
     var body: some View {
-        ScrollView([.vertical, .horizontal]) {
-            Text(tail.isEmpty ? (error ?? "加载中…") : tail)
-                .font(.caption.monospaced())
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding()
-                .textSelection(.enabled)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if !messages.isEmpty {
+                    ForEach(Array(messages.enumerated()),
+                            id: \.offset) { pair in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(roleLabel(pair.element.role))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(
+                                    pair.element.role == "user"
+                                        ? Color.accentColor
+                                        : Color.secondary)
+                            MarkdownView(
+                                text: pair.element.text ?? "",
+                                imageResolver: resolveImage)
+                        }
+                    }
+                } else if !tail.isEmpty {
+                    MarkdownView(text: tail,
+                                 imageResolver: resolveImage)
+                } else {
+                    Text(error ?? (loaded ? "（无输出）" : "加载中…"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding()
         }
         .task {
-            do {
-                tail = try await client.tailPreview(paneId: pane.id)
-                if tail.isEmpty { tail = "（无输出）" }
-            } catch {
-                self.error = error.localizedDescription
+            // Structured first (wait 0: preview must not hang on
+            // the long poll); empty/error falls back to tail.
+            if let resp = try? await client.transcript(
+                pane: pane, signature: nil, since: nil,
+                wait: 0, limit: 20) {
+                let all = (resp.messages ?? []).filter {
+                    !($0.text ?? "").trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty
+                }
+                messages = Array(all.suffix(12))
+            }
+            if messages.isEmpty {
+                do {
+                    tail = try await client.tailPreview(
+                        paneId: pane.id)
+                } catch {
+                    self.error = error.localizedDescription
+                }
+            }
+            loaded = true
+        }
+    }
+
+    private func roleLabel(_ role: String?) -> String {
+        switch role {
+        case "user": return "用户"
+        case "assistant": return "助手"
+        case "system": return "系统"
+        default: return role ?? "消息"
+        }
+    }
+
+    /// Same local-image resolution as Chat / grid cells.
+    private func resolveImage(_ source: String) async -> UIImage? {
+        let candidates: [String]
+        if source.hasPrefix("/") || source.hasPrefix("~/") {
+            candidates = [source]
+        } else if let base = pane.path, !base.isEmpty {
+            candidates = [base + "/" + source, source]
+        } else {
+            candidates = [source]
+        }
+        for path in candidates {
+            if let data = try? await client.rawFileData(
+                pane: pane, path: path),
+               let image = UIImage(data: data) {
+                return image
             }
         }
+        let name = (source as NSString).lastPathComponent
+        if let data = try? await client.uploadData(
+            pane: pane, name: name) {
+            return UIImage(data: data)
+        }
+        return nil
     }
 }
 
@@ -4095,6 +4250,8 @@ struct PaneDetailView: View {
     @State private var showAgents = false
     @State private var showApprovals = false
     @State private var titleAlias: String?
+    @State private var showTitleRename = false
+    @State private var titleRenameText = ""
     @State private var detailPanes: [Pane] = []
     @State private var chatTool: ChatToolRequest?
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -4206,6 +4363,24 @@ struct PaneDetailView: View {
             case .search, .outline, .answer, .models: return
             }
             chatTool = nil
+        }
+        .alert("改对话名", isPresented: $showTitleRename) {
+            TextField("对话名称", text: $titleRenameText)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                let name = titleRenameText.trimmingCharacters(
+                    in: .whitespaces)
+                Task {
+                    if (try? await client.renameConversation(
+                        paneId: currentPane.id, name: name)) != nil {
+                        currentPane.customName = name.isEmpty
+                            ? nil : name
+                        titleAlias = nil
+                    }
+                }
+            }
+        } message: {
+            Text("留空恢复默认名称。")
         }
         .sheet(isPresented: $showFiles) {
             NavigationStack {
@@ -4319,6 +4494,13 @@ struct PaneDetailView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: 200, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) {
+                    titleRenameText = currentPane.customName
+                        ?? detailTitle
+                    showTitleRename = true
+                }
+                .accessibilityHint("双击改对话名")
             modeSwitch
             Spacer(minLength: 0)
             // Chat: title + Chat|终端 only, tools in composer +.
@@ -4510,11 +4692,13 @@ struct SessionSwitcherView: View {
     /// its own hosts (OfflineCache paints first, poll refreshes),
     /// so the caller's pane snapshot is no longer rendered.
     let panes: [Pane]
+    var sidebarVisible = false
     var onClose: (() -> Void)?
     let onSelect: (Pane) -> Void
 
     var body: some View {
         PaneListView(client: client, embeddedCurrent: current,
+                     sidebarVisible: sidebarVisible,
                      onSelectEmbedded: onSelect,
                      onCloseEmbedded: onClose)
     }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.108.18
+
+- iOS Chat 状态行抄 Web reader-controls：输入框上方常显 idle（绿点）/ thinking… provider · model + 耗时，此前只在滚动区尾部 waiting 时显示，idle 无状态、thinking 易滚出视野。含 0.108.17 网格手势返回/长按预览 Markdown/侧边栏展开当前/双击改名。App 版本 0.108.18。
+
+## 0.108.17
+
+- iOS 网格页手势返回 + 长按预览 Markdown 统一：全屏页支持左边缘右滑返回（iOS 基础手势，方向锁定不与页内横滚/代码块冲突），左滑关闭保留；网格页去掉左上角 ×，靠手势返回。从 Chat 打开侧边栏默认展开当前对话所在主机/会话/窗口（项目/Bot 模式同展开对应组）并滚动定位到该行。双击 Chat 上方标题改对话名（标题区双击改名，Chat 顶部文字区双击回顶不变，不冲突）。长按「预览」不再裸露 Markdown 源码：优先拉结构化 transcript 以 Chat/网格同款 MarkdownView 渲染（角色标签+本地图片解析），无结构化对话时尾部输出也走 MarkdownView。App 版本 0.108.17。
+
 ## 0.108.16
 
 - iOS 移除 Chat/终端左右滑动切换（真机误触发太多）：删除 PaneDetailView 的 mode swipe 手势及设置中的开关，只保留顶栏 Chat|终端按钮切换；侧边栏拼接滑动、workspace tabs 横滚等其他手势不变。App 版本 0.108.16。
