@@ -4577,22 +4577,23 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }
     term.innerHTML=renderCapture(text);
   }
-  function queueCapture(content){state.capturePending=content;if(state.captureTimer)return;
+  function queueCapture(frame){state.capturePending=frame;if(state.captureTimer)return;
     const wait=Math.max(0,CAPTURE_PAINT_MS-(performance.now()-(state.capturePainted||0)));
     state.captureTimer=setTimeout(paintCapture,wait);}
-  function paintCapture(){state.captureTimer=null;const content=state.capturePending;state.capturePending=null;
-    if(content==null||state.mode!=='chat'||document.hidden)return;
+  function paintCapture(){state.captureTimer=null;const frame=state.capturePending;state.capturePending=null;
+    if(frame?.content==null||state.mode!=='chat'||document.hidden)return;
+    const {content,cursor}=frame;
     const follow=state.stick&&atBottom(),oldTop=scroll.scrollTop,oldHeight=scroll.scrollHeight;
     state.capturePainted=performance.now();
     const pane=state.panes.find(p=>p.id===state.selected);
     const text=trimCapture(content);
     shellChat ||= window.TmuxShellChat.create(term,renderRawCapture,fitCapture);
     const plain=stripAnsi(text);
-    const changed=shellChat.paint(pane?.command,text,plain);
+    const changed=shellChat.paint(pane?.command,text,plain,cursor);
     if(changed||!state.screenStatus){
-      const hint=window.TmuxShellChat.interaction(plain);
+      const hint=window.TmuxShellChat.interaction(plain)||shellChat.inputState;
       lockShellPassword(hint==='password');
-      const label={password:'等待密码 · 请在终端输入',confirm:'可能在等待确认 · Y/N',continue:'可能在等待按键'}[hint];
+      const label={ready:'Shell 等待输入',draft:'命令编辑中',password:'等待密码 · 请在终端输入',confirm:'可能在等待确认 · Y/N',continue:'可能在等待按键'}[hint];
       setScreenStatus(label||(state.screenStatus?'画面有更新':'已同步'));
       if(!label)state.screenTimer=setTimeout(()=>setScreenStatus('画面暂无变化'),4500);
     }
@@ -4641,7 +4642,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     ws.onmessage=e=>{
       if(!current())return;
       const d=JSON.parse(e.data);
-      if(d.type==='capture')queueCapture(d.content);
+      if(d.type==='capture')queueCapture(d);
     };
     ws.onclose=()=>{
       if(!current())return;

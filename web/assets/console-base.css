@@ -832,4 +832,6 @@ color:var(--muted);font-size:11px;cursor:pointer;line-height:1}
 .shell-chat .sh-bin,.shell-chat .sh-op{font-weight:700;color:var(--accent)}
 .shell-chat .sh-flag{color:light-dark(#255ea5,#91c7ff)}
 .shell-chat .sh-str{color:light-dark(#176839,#8bdda7)}
+.shell-chat .shell-context{font:0.75rem/1.5 ui-monospace,monospace;white-space:normal;
+  color:var(--muted);overflow-wrap:anywhere;margin-block-end:0.25rem}
 .shell-chat .shell-prompt{color:var(--muted);font:12px/1.6 ui-monospace,monospace;overflow-wrap:anywhere}

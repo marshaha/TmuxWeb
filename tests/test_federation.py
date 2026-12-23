@@ -657,6 +657,12 @@ class EndpointTests(unittest.TestCase):
         self.assertIn("\x1b[32mhello", colored.json()["content"])
         self.assertEqual(self.client.get("/api/fed/panes/%255/capture?color=1", headers=headers).status_code, 403)
 
+        for pane, code in [("4",200),("5",403)]:
+            frame = self.client.get(f"/api/fed/panes/%25{pane}/capture?color=1&cursor=1", headers=headers)
+            self.assertEqual(frame.status_code, code)
+            if code == 200:
+                self.assertEqual(frame.json()["cursor"]["below"],1)
+
     def test_skill_catalog_delegates_and_checks_pane_scope(self):
         from unittest.mock import patch
         self.store.add("skills", "sk", "http://node.invalid", "", "fed_x.y")

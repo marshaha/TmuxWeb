@@ -159,6 +159,9 @@ class FakeTmux(TmuxBackend):
         self.validate_pane(pane_id)
         return "\x1b[32mhello\x1b[0m\n› Ask Codex to do anything\n"
 
+    def capture_screen(self, pane_id, history, *, visible_only=False):
+        return self.capture_ansi(pane_id, history, visible_only=visible_only), {"x": 2, "below": 1, "command": "zsh"}
+
     def send(self, pane_id, text, submit=True, pane=None):
         self.validate_pane(pane_id)
         self.sent.append((pane_id, text, submit))
@@ -701,15 +704,15 @@ class TmuxWebTests(unittest.TestCase):
         """慢链路（上传/下载大文件时）一次抓屏超时不该把聊天断开。"""
         self.login()
         calls = {"n": 0}
-        original = self.tmux.capture_ansi
+        original = self.tmux.capture_screen
 
-        def flaky(pane_id, history=500, pane=None):
+        def flaky(pane_id, history=500, *, visible_only=False):
             calls["n"] += 1
             if calls["n"] <= 2:
                 raise RuntimeError("remote command timed out after 15s")
-            return original(pane_id, history, pane=pane)
+            return original(pane_id, history, visible_only=visible_only)
 
-        self.tmux.capture_ansi = flaky
+        self.tmux.capture_screen = flaky
         with self.client.websocket_connect("/ws/panes/%254") as socket:
             payload = socket.receive_json()
         self.assertEqual(payload["type"], "capture")
@@ -1890,6 +1893,7 @@ class TmuxWebTests(unittest.TestCase):
         self.login()
         with self.client.websocket_connect("/ws/panes/%254") as websocket:
             payload = websocket.receive_json()
+        self.assertEqual(payload["cursor"], {"x": 2, "below": 1, "command": "zsh"})
         self.assertEqual(payload["type"], "capture")
         self.assertIn("\x1b[32mhello", payload["content"])
 
@@ -2309,13 +2313,24 @@ class TmuxWebTests(unittest.TestCase):
         self.assertFalse(pane["capabilities"]["transcript"])
         self.assertTrue(pane["capabilities"]["share"])
 
+    def test_cursor_only_change_reaches_screen_without_an_extra_capture(self):
+        backend = TmuxBackend()
+        frames = ["TW-CURSOR 2 22 24 1 0 0 zsh\n$ echo\n\n", "TW-CURSOR 6 22 24 1 0 0 zsh\n$ echo\n\n"]
+        with patch.object(backend, "_run", side_effect=frames) as run:
+            digest, text, cursor = backend.snapshot_ansi("%4", 100, pane={})
+            self.assertEqual(cursor, {"x":2, "below":1, "command":"zsh"})
+            new, again, moved = backend.snapshot_ansi("%4", 100, digest, pane={})
+            self.assertEqual((text,again,moved["x"]), ("$ echo\n\n","$ echo\n\n",6))
+            self.assertNotEqual(digest, new)
+            self.assertEqual(run.call_count, 2)
+
     def test_snapshot_ansi_skips_unchanged_content(self):
         backend = TmuxBackend()
         backend.validate_pane = lambda pane_id: {"id": pane_id, "command": "codex"}
         backend._run = lambda *args, input_bytes=None: "same\n"
-        digest, content = backend.snapshot_ansi("%4", 100)
+        digest, content, cursor = backend.snapshot_ansi("%4", 100)
         self.assertEqual(content, "same\n")
-        digest_again, content_again = backend.snapshot_ansi("%4", 100, digest)
+        digest_again, content_again, _ = backend.snapshot_ansi("%4", 100, digest)
         self.assertEqual(digest_again, digest)
         self.assertIsNone(content_again)
 

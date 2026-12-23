@@ -175,6 +175,31 @@ def normalize_window_name(name: str) -> str:
 
 
 PANE_ID_RE = re.compile(r"^%[0-9]+$")
+
+def screen_args(pane_id, history, visible_only=False):
+    """Read cursor and joined rows in one tmux invocation. No input or probing."""
+    if not PANE_ID_RE.fullmatch(pane_id):
+        raise ValueError("invalid pane id")
+    info = ("TW-CURSOR #{cursor_x} #{cursor_y} #{pane_height} #{cursor_flag} "
+            "#{pane_in_mode} #{alternate_on} #{pane_current_command}")
+    scroll = () if visible_only else ("-S", str(-max(20, min(history, 5000))))
+    return ("display-message", "-p", "-t", pane_id, info, ";",
+            "capture-pane", "-p", "-J", "-e", "-t", pane_id, *scroll)
+
+
+def unpack_screen(raw):
+    header, sep, content = raw.partition("\n")
+    if not sep or not header.startswith("TW-CURSOR "):
+        return raw, None
+    match = re.fullmatch(r"TW-CURSOR (\d{1,5}) (\d{1,5}) (\d{1,5}) 1 0 0 ([\w.-]{1,80})", header)
+    if not match:
+        return content, None
+    x, y, height = map(int, match.groups()[:3])
+    # -J joins wrapped physical rows. Only compare the unwrapped blank rows
+    # *below* the cursor, never index a scrollback line by cursor_y.
+    return content, ({"x": x, "below": height - y - 1, "command": match[4]} if y < height else None)
+
+
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 # tmux escapes control characters in ``-F`` output when the client locale is
 # not UTF-8 (a TAB becomes "_"), and rewrites non-ASCII text the same way. A
@@ -2319,9 +2344,7 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         """
         if not PANE_ID_RE.fullmatch(pane_id):
             raise ValueError("invalid pane id")
-        command = (
-            f"${{TMUX_BIN:-tmux}} capture-pane -p -J -e -t {shlex.quote(pane_id)} -S -{max(20, min(history, 5000))} | cksum"
-        )
+        command = "${TMUX_BIN:-tmux} " + shlex.join(screen_args(pane_id, history)) + " | cksum"
         completed = self.run(command, timeout=20)
         if completed.returncode != 0:
             raise RuntimeError(completed.stderr.decode(errors="replace").strip() or "remote capture failed")
@@ -2330,12 +2353,18 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
             raise RuntimeError("remote capture returned no digest")
         return digest
 
-    def snapshot_ansi(self, pane_id: str, history: int = 5000,
-                      known_digest: str | None = None, pane: dict | None = None) -> tuple[str, str | None]:
+    def capture_screen(self, pane_id, history, *, visible_only=False):
+        command = "${TMUX_BIN:-tmux} " + shlex.join(screen_args(pane_id, history, visible_only))
+        result = self.run(command, timeout=self.capture_timeout or 15)
+        if result.returncode:
+            raise RuntimeError("remote screen capture failed")
+        return unpack_screen(result.stdout.decode(errors="replace"))
+
+    def snapshot_ansi(self, pane_id, history=5000, known_digest=None, pane=None):
         digest = self.capture_digest(pane_id, history)
-        if known_digest is not None and digest == known_digest:
-            return digest, None
-        return digest, self.capture_ansi(pane_id, history)
+        if digest == known_digest:
+            return digest, None, None
+        return (digest, *self.capture_screen(pane_id, history))
 
     def _probe_value(self, paths: list[str], marker="") -> str:
         """Cheap 'did anything change?' fingerprint for the cached transcript files."""

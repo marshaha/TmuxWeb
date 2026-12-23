@@ -86,8 +86,8 @@ def main():
             page.goto("http://tmuxweb.test/?pane=abc123~%252&mode=chat")
             expect(page.locator("#terminal")).to_contain_text("shell screen")
             expect(page.locator("#agent-progress-elapsed")).to_be_empty()
-            def screen(text):
-                opened[-1].send(json.dumps({"type":"capture", "content":text}))
+            def screen(text, cursor=None):
+                opened[-1].send(json.dumps({"type":"capture", "content":text, "cursor":cursor}))
 
             history="\x1b[32m$\x1b[0m echo 'hello' | cat -n\n  hello\n# note\n$ pwd\n"
             screen(history+"/tmp\n$ ")
@@ -111,6 +111,21 @@ def main():
             expect(chat_view).to_be_hidden()
             activate(".shell-toggle")
             expect(chat_view.locator(".chat-message.user")).to_have_count(2)
+            location = "# demo @ local in ~/workspace/" + "a"*130 + " [15:59:22]    "
+            history = location+"\n$ cat README\n$ example\n# note\n# demo @ local in /tmp [16:00:01]\n"
+            label=page.locator("#agent-progress-label")
+            screen(history+"$   \n   \n", {"x":2, "below":1, "command":"zsh"})
+            expect(label).to_have_text("Shell 等待输入")
+            expect(chat_view.locator(".shell-context").first).to_contain_text("15:59:22")
+            expect(chat_view.locator(".assistant-body")).to_have_text("$ example\n# note")
+            assert chat_view.evaluate("""el=>[...el.querySelectorAll('.shell-context,.chat-bubble,.shell-prompt')]
+                .every(row=>row.scrollWidth<=row.clientWidth+1 && row.getBoundingClientRect().right<=innerWidth+1)""")
+            screen(history+"$ ls\n   \n", {"x":4, "below":1, "command":"zsh"})
+            expect(label).to_have_text("命令编辑中")
+            expect(chat_view.locator(".chat-message.user")).to_have_count(1)
+            screen(history+"$ ls\n   \n", {"x":0, "below":0, "command":"zsh"})
+            expect(chat_view.locator(".chat-message.user")).to_have_count(2)
+            expect(label).to_have_text("画面有更新")
             screen("# demo @ local in ~ [12:34:56]\n\x1b[32m$\x1b[0m sudo id\n[sudo] password for demo:  \n")
             label=page.locator("#agent-progress-label")
             expect(label).to_have_text("等待密码 · 请在终端输入")

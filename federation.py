@@ -916,6 +916,12 @@ class FedTransport:
                      visible_only: bool = False) -> str:
         return self.client.capture(pane_id, history=history, color=True)
 
+    def capture_screen(self, pane_id, history, *, visible_only=True):
+        # Older children ignore cursor=1 and still return their visible capture.
+        quoted = urllib.parse.quote(pane_id, safe="")
+        data = self.client._get(f"/api/fed/panes/{quoted}/capture?history={int(history)}&color=1&cursor=1")
+        return data.get("content") or "", data.get("cursor")
+
     def _capture_all(self, pane_ids, history: int) -> dict:
         """并发抓屏：子节点是 HTTP 一跳一跳抓的，串行 26 个 pane 要 8 秒，扫一轮状态就废了。"""
         wanted = list(pane_ids)

@@ -590,6 +590,13 @@ class RemoteHostTests(unittest.TestCase):
                 self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
                 self.assertLess(len(str(path)), 108)
 
+    def test_cursor_screen_ignores_hidden_copy_and_alternate_modes(self):
+        for flags in ("0 0 0","1 1 0","1 0 1","1 0 "):
+            text, cursor = remote_hosts.unpack_screen("TW-CURSOR 3 1 20 "+flags+" bash\nresult")
+            self.assertEqual((text,cursor), ("result",None))
+        self.assertNotIn("-S", remote_hosts.screen_args("%9", 120, visible_only=True))
+        self.assertRaises(ValueError, remote_hosts.screen_args, "%9;other", 20)
+
     def test_snapshot_ansi_uses_a_remote_digest_before_transferring_text(self):
         runner = SSHRunner({"id": "0123456789abcdef", "hostname": "host", "port": 22,
                             "username": "user", "auth_type": "password", "credential": "x",
@@ -606,15 +613,17 @@ class RemoteHostTests(unittest.TestCase):
             calls.append(command)
             if command.endswith("| cksum"):
                 return Result(b"3141592653 8192\n")
-            return Result(b"pane text\n")
+            return Result(b"TW-CURSOR 4 2 12 1 0 0 bash\npane text\n")
 
         runner.run = fake_run
-        digest, content = runner.snapshot_ansi("%9", 500, "3141592653 8192")
+        digest, content, cursor = runner.snapshot_ansi("%9", 500, "3141592653 8192")
         self.assertEqual(digest, "3141592653 8192")
         self.assertIsNone(content)
         self.assertEqual(len(calls), 1)
-        digest, content = runner.snapshot_ansi("%9", 500, "1 1")
+        digest, content, cursor = runner.snapshot_ansi("%9", 500, "1 1")
         self.assertEqual(content, "pane text\n")
+        self.assertEqual(cursor, {"x":4, "below":9, "command":"bash"})
+        self.assertTrue(all("display-message" in cmd and "capture-pane" in cmd for cmd in calls))
         self.assertEqual(len(calls), 3)
 
     def fake_transcript_runner(self, stdout: bytes, returncode: int = 0, stderr: bytes = b""):

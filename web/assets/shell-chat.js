@@ -14,41 +14,71 @@
     const match = body.match(identified) || body.match(ohMyZsh) || body.match(short);
     if (!match) return null;
     const end = env.length + match[0].length;
-    return {family: match[1] || 'named', command:line.slice(end).trimStart()};
+    return {end, family: match[1] || 'named', command:line.slice(end).trimStart()};
   }
 
-  function parse(command, text) {
-    // tmux reports the foreground job, not necessarily the shell that started it.
-    const job = front(command);
+  // Two-line zsh themes put identity, cwd and a changing clock above the
+  // editable line. A header is metadata only when the next line is a prompt.
+  const location = /^(?:[#%❯]\s+)?([\w.-]{1,64})\s*@\s*([\w.-]{1,128})(?:\s+in\s+|:\s*|\s+)((?:~|\/|[A-Za-z]:\\).{0,1024}?)(?:\s+\[((?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)\])?$/;
+  function header(line) {
+    if (!line || line.length>1400) return '';
+    const match=line.trimEnd().replace(prefix,'').match(location);
+    if (!match || /[$#%❯>](?:\s|$)/.test(match[3])) return '';
+    const [,user,host,path,clock]=match;
+    return user+'@'+host+' · '+path+(clock?' · '+clock:'');
+  }
+
+  function parse(command, text, cursor) {
+    const job=front(cursor?.command || command);
     if (!shells.test(job) && !programs.test(job)) return null;
-    const lines = text.replace(/\r\n?/g,'\n').trimEnd().split('\n');
-    const prompts = lines.map(prompt);
-    // With a named prompt, a line such as "$ example" may just be documentation.
-    const family = prompts.some(p=>p?.family==='named') ? 'named' : prompts.find(Boolean)?.family;
+    const raw=text.replace(/\r\n?/g,'\n').split('\n');
+    if (raw.at(-1)==='') raw.pop(); // trailing capture-pane newline
+    const height=raw.length;
+    while (raw.length && !raw.at(-1).trim()) raw.pop();
+    const lines=raw.map(line=>line.trimEnd());
+    const prompts=lines.map((line,i)=>{
+      const p=prompt(line);
+      const context=i && (p?.family!=='named') && header(lines[i-1]);
+      if (context && (p || /^#(?:\s|$)/.test(line))) {
+        return {family:'paired', context, end:p?.end||1, command:p?p.command:line.slice(1).trimStart()};
+      }
+      return p;
+    });
+    // Repeated headers are stronger evidence than bare "$ example" in output.
+    const paired=prompts.filter(p=>p?.family==='paired').length;
+    const family=paired?'paired':prompts.some(p=>p?.family==='named')?'named':prompts.find(Boolean)?.family;
     if (!family) return null;
-    if (!shells.test(job) && !prompts.some(p=>p?.family===family &&
-        (family==='named' || front(p.command.split(/\s+/,1)[0])===job)) &&
-        prompts.filter(p=>p?.family===family && p.command).length<2) return null;
-    const blocks = [];
-    let start = 0, commands = 0;
+    const matches=prompts.filter(p=>p?.family===family);
+    if (!shells.test(job) && !paired && !matches.some(p=>family==='named' ||
+        front(p.command.split(/\s+/,1)[0])===job) && matches.filter(p=>p.command).length<2) return null;
+    const blocks=[];
+    let start=0, commands=0;
     function output(end) {
-      const body = lines.slice(start,end).join('\n');
+      const body=lines.slice(start,end).join('\n');
       if (body.trim()) blocks.push({kind:'output',text:body});
     }
     prompts.forEach((p,i)=>{
-      if (p?.family!==family) return;
-      output(i);
-      if (p.command) {
-        blocks.push({kind:'command',text:p.command});
+      if (p?.family!==family && !(paired && p?.family==='named')) return;
+      output(p.context?i-1:i);
+      const last=i===lines.length-1;
+      const atInput=last && shells.test(job) && (p.context || family==='named' || matches.length>=2) &&
+        cursor?.below===height-i-1 && Number.isInteger(cursor.x) && cursor.x>=p.end &&
+        (p.command || cursor.x<=raw[i].length);
+      const context=p.context || (p.family==='named' && p.command ? lines[i].slice(0,p.end).trimEnd() : '');
+      const meta=context?{context}:{};
+      if (atInput) {
+        blocks.push({kind:p.command?'draft':'ready',text:p.command||lines[i],...meta});
+      } else if (p.command) {
+        blocks.push({kind:'command',text:p.command,...meta});
         commands++;
-      } else if (i===lines.length-1) {
-        blocks.push({kind:'prompt',text:lines[i]});
+      } else if (last) {
+        blocks.push({kind:'prompt',text:lines[i],...meta});
       }
       start=i+1;
     });
     output(lines.length);
-    // Pathological scrollback stays available as a single raw capture.
-    return commands && blocks.length<=500 ? blocks : null;
+    const active=['ready','draft'].includes(blocks.at(-1)?.kind);
+    return (commands || active) && blocks.length<=500 ? blocks : null;
   }
 
   // Passive hints only. A static screen or a historical prompt is not a signal.
@@ -89,7 +119,12 @@
   }
 
   function blockNode(block, budget) {
-    if (block.kind==='prompt') return element('div','shell-prompt',block.text);
+    if (['prompt','ready','draft'].includes(block.kind)) {
+      const line=element('div','shell-prompt');
+      if(block.context)line.append(element('div','shell-context',block.context));
+      line.append(block.kind==='draft'?'编辑中 · '+block.text:block.text);
+      return line;
+    }
     const cmd=block.kind==='command';
     const article=element('article','chat-message '+(cmd?'user':'assistant'));
     article.setAttribute('aria-label',cmd?'Shell 命令':'终端输出');
@@ -99,6 +134,7 @@
     if (cmd) highlight(code,block.text,budget);
     else code.textContent=block.text;
     pre.append(code);
+    if (block.context) body.append(element('div','shell-context',block.context));
     body.append(pre);
     article.append(body);
     return article;
@@ -114,7 +150,7 @@
     chat.setAttribute('aria-label','终端画面中的命令与输出');
     header.append(toggle);
     frame.before(chat);
-    let snapshot=null, foreground=null, previous=[], blocks=null, raw=false;
+    let snapshot=null, foreground=null, caret='', previous=[], blocks=null, raw=false;
 
     function reset() {
       snapshot=null;previous=[];blocks=null;raw=false;
@@ -140,7 +176,8 @@
       // Preserve the stable prefix, including selection in earlier output.
       let i=0;
       while (i<previous.length && i<blocks.length &&
-             previous[i].kind===blocks[i].kind && previous[i].text===blocks[i].text) i++;
+             previous[i].kind===blocks[i].kind && previous[i].text===blocks[i].text &&
+             previous[i].context===blocks[i].context) i++;
       while (chat.childElementCount>i) chat.lastElementChild.remove();
       const fragment=document.createDocumentFragment();
       for (;i<blocks.length;i++) fragment.append(blockNode(blocks[i],{left:8}));
@@ -149,11 +186,13 @@
     }
     toggle.onclick=()=>{raw=!raw;render();};
     reset();
-    return {reset, paint(command, text, plain) {
-      if (snapshot===text && foreground===command) return false;
+    return {reset, get inputState(){return blocks?.at(-1)?.kind;}, paint(command, text, plain, cursor) {
+      const key=cursor?[cursor.x,cursor.below,cursor.command].join(':'):'';
+      if (snapshot===text && foreground===command && key===caret) return false;
+      caret=key;
       foreground=command;
       snapshot=text;
-      blocks=parse(command,plain);
+      blocks=parse(command,plain,cursor);
       render();
       return true;
     }};

@@ -85,7 +85,7 @@ import transcript_reader
 import hermes_forms
 from tmuxweb import tunnel as tunnel_mod
 from tmuxweb import transfer_tickets
-from remote_hosts import (AUTH_TYPES, FIELD_SEPARATOR, cursor_frame_args, prompt_region_lines, RemoteHostStore, RemoteTerminalSession, SSHRunner,
+from remote_hosts import (AUTH_TYPES, FIELD_SEPARATOR, cursor_frame_args, screen_args, unpack_screen, prompt_region_lines, RemoteHostStore, RemoteTerminalSession, SSHRunner,
                            UploadOffsetMismatch, HARNESS_TITLE_FORMAT, pane_name_args,
                           host_key_fingerprint, identity_name, local_identity_files, normalize_session_name, normalize_window_name,
                           pane_ref, scan_host_key, split_pane_ref,
@@ -1007,14 +1007,15 @@ class TmuxBackend:
         data["pane"] = pane_id
         return data
 
-    def snapshot_ansi(self, pane_id: str, history: int = 5000,
-                      known_digest: str | None = None, pane: dict | None = None) -> tuple[str, str | None]:
-        """Return (digest, content); content is None when nothing changed."""
-        content = self.capture_ansi(pane_id, history, pane=pane)
-        digest = hashlib.sha1(content.encode()).hexdigest()
-        if known_digest is not None and digest == known_digest:
-            return digest, None
-        return digest, content
+    def capture_screen(self, pane_id, history, *, visible_only=False):
+        return unpack_screen(self._run(*screen_args(pane_id, history, visible_only)))
+
+    def snapshot_ansi(self, pane_id, history=5000, known_digest=None, pane=None):
+        if pane is None:
+            self.validate_pane(pane_id)
+        content, cursor = self.capture_screen(pane_id, history)
+        digest = hashlib.sha1(content.encode() + repr(cursor).encode()).hexdigest()
+        return digest, None if digest == known_digest else content, cursor
 
     def list_files(self, directory: str, show_hidden: bool = False, limit: int = 2000) -> dict:
         try:
@@ -4384,13 +4385,17 @@ def create_app(
 
     @app.get("/api/fed/panes/{pane_id}/capture")
     async def fed_capture(request: Request, pane_id: str, history: int = 80, prefer_agent: bool = False,
-                          color: bool = False):
+                          color: bool = False, cursor: bool = False):
         grants = require_fed(request, "view")
         actual = resolve_pane_ref(pane_id)
         if not federation.pane_allowed(grants, actual):
             raise HTTPException(status_code=403, detail="这个 pane 没有共享出去")
         transport, actual_id = pane_transport(actual, prefer_agent=prefer_agent)
         try:
+            if color and cursor and hasattr(transport, "capture_screen"):
+                content, position = await asyncio.to_thread(transport.capture_screen, actual_id, history,
+                                                            visible_only=True)
+                return {"pane": actual, "content": content, "cursor": position}
             capture = getattr(transport, "capture_ansi", transport.capture) if color else transport.capture
             content = await asyncio.to_thread(capture, actual_id, max(20, min(history, 500)),
                                               visible_only=True)
@@ -12752,16 +12757,23 @@ def create_app(
             while True:
                 snapshot = getattr(transport, "snapshot_ansi", None)
                 try:
+                    cursor = None
                     if snapshot is None:
-                        capture_ansi = getattr(transport, "capture_ansi", transport.capture)
-                        content = await asyncio.to_thread(capture_ansi, actual_pane_id, lines, pane=pane)
-                        new_digest = hashlib.sha1(content.encode()).hexdigest()
+                        if hasattr(transport, "capture_screen"):
+                            content, cursor = await asyncio.to_thread(transport.capture_screen, actual_pane_id, lines)
+                        else:
+                            capture_ansi = getattr(transport, "capture_ansi", transport.capture)
+                            content = await asyncio.to_thread(capture_ansi, actual_pane_id, lines, pane=pane)
+                        new_digest = hashlib.sha1(content.encode() + repr(cursor).encode()).hexdigest()
                         payload = None if digest == new_digest else content
                         digest = new_digest
                     else:
-                        digest, payload = await asyncio.to_thread(snapshot, actual_pane_id, lines, digest, pane=pane)
+                        result = await asyncio.to_thread(snapshot, actual_pane_id, lines, digest, pane=pane)
+                        digest, payload = result[:2]
+                        if len(result) == 3:
+                            cursor = result[2]
                     misses = 0
-                except (RuntimeError, OSError, ValueError):
+                except (RuntimeError, OSError, ValueError, federation.FederationError):
                     # 慢链路（或正在上传/下载大文件）会让一次抓屏超时；那是"这次没抓到"，
                     # 不是"这个 pane 没了"。以前这里直接 return，浏览器就断了。
                     misses += 1
@@ -12778,7 +12790,7 @@ def create_app(
                         dropped = len(payload) - (len(tail) - (cut + 1 if cut >= 0 else 0))
                         payload = f"\x1b[2m… 输出过快，已跳过前面 {dropped} 字节 …\x1b[0m\n" + tail[cut + 1 if cut >= 0 else 0:]
                     await websocket.send_json({"type": "capture", "pane": pane_id, "content": payload,
-                                               "lines": lines})
+                                               "lines": lines, "cursor": cursor})
                     interval = 0.7
                 else:
                     interval = min(3.0, interval * 1.5)
