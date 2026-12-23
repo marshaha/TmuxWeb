@@ -2,7 +2,7 @@
 
 import re
 
-from mcp_relay import tool_schemas, wants_result
+from mcp_relay import tool_schemas, wants_result, handoff_schemas
 
 
 FIELDS = {"list_agents": (), "send_agent": ("target", "text", "return_result", "request_id"),
@@ -35,7 +35,7 @@ def schemas(handle):
             "request_id":{"type":"string","pattern":"^[A-Za-z0-9_-]{8,80}$"},
             "close_tracking":{"type":"boolean","description":"Stop tracking this request and release its slot. The target task may continue."},
             "delivery":{"type":"string","enum":["stored","received","session_changed","uncertain"]}}}})
-    return result
+    return result + handoff_schemas()
 
 
 def validate(name, args, handle):

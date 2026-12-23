@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.111.0
+
+- 网页 Chat 新增快速、按需、智能压缩三种交接方式。默认按需交接，来源额度耗尽时仍可从已有对话生成交接。确认提交后，接收会话可在 30 分钟内通过 MCP 查询只读快照，支持搜索、分页和撤销。
+- 支持绑定设备的跨节点回查。智能压缩需配置摘要模型并单独同意，确认时复用预览结果。配置与范围见 [交接说明](docs/chat-handoff.md)。
+
 ## 0.110.6
 
 - iOS 性能扫描第二轮（审计 P0）：OfflineCache 加内存 memo——SwiftUI 每次构造 View 都重算 @State 默认值，侧边栏拖拽 60–120 次/秒曾每次同步读盘+解码至多 12 个缓存文件，现为字典命中，save/remove/换服务器保持一致；Chat 搜索 currentSearchHitId 逐行重跑全量 filter 的二次方（200 条约 4 万次全文扫描/body）改只算一次；Shell 提示符/token 正则与 RelayWire 正则静态化缓存（800 行 capture 原每帧约 800 次正则编译）；主页 plainPreview 只处理前 300 字。App 版本 0.110.6。

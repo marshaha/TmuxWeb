@@ -82,10 +82,31 @@ class HostRelayTests(unittest.TestCase):
         self.assertEqual(result["isError"], error, result)
         return json.loads(result["content"][0]["text"])
 
+    def test_reverse_route_for_message_grant(self):
+        import re
+        for host,(_,backend) in self.children.items():
+            backend.transcript=lambda *a,host=host,**kw: dict(session_id=host,provider="codex",messages=[
+                dict(id="one",role="user",text="record "+host)])
+        send=self.owner.post
+        def grant(source,target):
+            data={"source":self.ids[source]+"~%4","target":self.ids[target]+"~%4","request":"check","mode":"demand"}
+            plan=send("/api/chat/handoff",json=data)
+            self.assertEqual(plan.status_code,200,plan.text)
+            draft=send("/api/chat/handoff",json=dict(data,delivery="draft",revision=plan.json()["revision"]))
+            self.assertEqual(draft.status_code,200,draft.text)
+            text=draft.json()["text"]
+            sent=send("/api/panes/"+self.ids[target]+"~%254/input",json={"text":text})
+            self.assertEqual(sent.status_code,200,sent.text)
+            return {"grant":re.search(r"thx_[0-9a-f]{48}",text)[0]}
+        args=grant("windows","omen")
+        self.assertEqual(self.tool("handoff_read",args)["items"][0]["text"],"record http://windows.invalid")
+        self.tool("handoff_read",dict(args,caller=self.handles["windows"]),error=True)
+        self.tool("handoff_context",grant("omen","windows"),error=True)
+
     def test_discovery_cold_routing_and_marked_reply(self):
         target = self.route["target"]
         tools = self.rpc("tools/list").json()["result"]["tools"]
-        self.assertEqual({t["name"] for t in tools}, {"list_agents", "send_agent", "ask_agent", "relay_receipts"})
+        self.assertEqual({t["name"] for t in tools}, {"list_agents", "send_agent", "ask_agent", "relay_receipts", "handoff_context", "handoff_read", "handoff_search"})
         self.assertEqual(self.tool("list_agents")["agents"], [
             {"target": target, "handle": target, "provider": "codex"}])
         result = self.tool("send_agent", {"target": target, "text": "hello"})

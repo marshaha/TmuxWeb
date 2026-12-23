@@ -38,7 +38,7 @@ import kimi_acp
 from tmuxweb import kimi_presence
 from tmuxweb import bot_home, bot_workspace, share_console, shell_prompt
 from tmuxweb import agent_calls
-from tmuxweb import chat_handoff
+from tmuxweb import chat_handoff, handoff_context
 from tmuxweb import event_log
 from tmuxweb import approvals
 import providers
@@ -1654,6 +1654,10 @@ class PushTokenRequest(BaseModel):
 
 
 class HandoffRequest(BaseModel):
+    # Old clients have no grant or model UI. Keep their deliveries excerpt-only.
+    mode: str = Field(default="quick", pattern=r"^(quick|demand|smart)$")
+    model: str = Field(default="", max_length=48)
+    consent: bool = Field(default=False, strict=True)
     source: str = Field(min_length=1, max_length=160)
     target: str = Field(min_length=1, max_length=160)
     request: str = Field(min_length=1, max_length=4000)
@@ -6717,6 +6721,15 @@ def create_app(
         try:
             if not isinstance(name, str):
                 raise ValueError("422: invalid tool name")
+            if name in mcp_relay.HANDOFF_TOOLS:
+                caller = await asyncio.to_thread(numbered_relay_pane, grant["caller_node"], grant["caller_number"])
+                if grant["target_node"] == "localhost":
+                    source, identity = await asyncio.to_thread(local_relay_target, grant["target_number"])
+                    if identity != grant["local_target"]:
+                        raise ValueError("交接来源已切换")
+                else:
+                    source = await asyncio.to_thread(numbered_relay_pane, grant["target_node"], grant["target_number"])
+                return await handoff_query(name, args, (caller["id"], source["id"]))
             host_relay.validate(name, args, handle)
             if name == "relay_receipts":
                 return await asyncio.to_thread(scoped_receipt_status, grant, args, handle)
@@ -6866,6 +6879,13 @@ def create_app(
                                                          None if transport is tmux else transport, name, data)
                     except (ValueError, RuntimeError, OSError, HTTPException) as exc:
                         raise McpToolError(str(exc)) from exc
+                elif isinstance(params, dict) and isinstance(params.get("name"), str) and params["name"] in mcp_relay.HANDOFF_TOOLS:
+                    if not authenticated(request):
+                        raise McpToolError("authenticated relay required")
+                    try:
+                        result = await handoff_query(params["name"], params.get("arguments"))
+                    except (HTTPException, ValueError, RuntimeError, OSError, federation.FederationError) as exc:
+                        raise McpToolError("无法回查，请核对交接授权和接收会话") from exc
                 else:
                     if params.get("name") in mcp_relay.SHARE_TOOLS and not authenticated(request):
                         raise McpToolError("authenticated relay required")
@@ -8440,50 +8460,149 @@ def create_app(
             bot_topics.popitem(last=False)
         return {"title": title}
 
+    handoffs = handoff_context.Grants()
+    compression_slots = asyncio.Semaphore(2)
+
+    def handoff_owner(ref, pane):
+        if split_pane_ref(ref)[0] != "localhost":
+            return None
+        providers = ("kimi","claude") if pane.get("provider") == "kimi" else ("claude","kimi")
+        for provider in providers:
+            pid = pane.get("pane_pid")
+            if chat_ipc.available(pid, provider):
+                binding = chat_ipc.query(pid, ref, {"binding":True}, provider)
+                if not binding.get("session"):
+                    raise ValueError("目标正在切换原生会话")
+                return provider, binding
+        return None
+
+    async def handoff_snapshot(ref, count):
+        pane = await asyncio.to_thread(pane_or_404, ref)
+        owner = await asyncio.to_thread(handoff_owner, ref, pane)
+        try:
+            tx = await read_pane_transcript(ref, pane, count, True)
+        except TmuxError:
+            if not owner:
+                raise
+            tx = {}
+        if owner and (tx.get("provider"), tx.get("session_id")) != (owner[0], owner[1]["session"]):
+            tx = {"provider":owner[0], "session_id":owner[1]["session"], "messages":[]}
+        return pane, tx, owner
+
+    @app.get("/api/chat/handoff/options")
+    async def handoff_options(request: Request, source: str):
+        require_auth(request)
+        models = [{"id": key, "host": cfg["host"], "model": cfg["model"]}
+                  for key, cfg in handoff_context.models().items()]
+        return JSONResponse({"models": models, "grants": handoffs.listing(resolve_pane_ref(source))},
+                            headers={"Cache-Control":"private, no-store"})
+
+    @app.delete("/api/chat/handoff/grants/{revision}")
+    async def revoke_handoff(request: Request, revision: str):
+        require_auth(request)
+        handoffs.revoke(revision)
+        return {"revoked":True}
+
+    async def handoff_query(name, args, route=None):
+        if not isinstance(name, str) or name not in mcp_relay.HANDOFF_TOOLS or not isinstance(args, dict):
+            raise ValueError("交接工具参数无效")
+        schema = next(t["inputSchema"] for t in mcp_relay.handoff_schemas(
+            None if route else {"type":"string"}, True) if t["name"] == name)
+        if args.keys() - schema["properties"].keys() or set(schema["required"]) - args.keys():
+            raise ValueError("交接工具参数无效")
+        item = handoffs.access(args["grant"])
+        if route:
+            if route != (item.target, item.source):
+                raise ValueError("当前设备路由与交接不匹配")
+        else:
+            caller = await asyncio.to_thread(mcp_caller_ref, args["caller"])
+            if caller != item.target:
+                raise ValueError("只有接收会话可以回查")
+        # A typed pane number alone is never an access credential. Check the
+        # confirmed grant, its native session, and revocation after awaiting I/O.
+        _, current, _ = await handoff_snapshot(item.target, 1)
+        if chat_handoff.identity(item.target, current) != item.plan["bound"]:
+            raise ValueError("接收会话已切换")
+        result = await asyncio.to_thread(handoff_context.query, item, name, args)
+        handoffs.access(args["grant"])
+        return result
+
+    @app.post("/api/chat/handoff/query")
+    async def query_handoff(request: Request, payload: dict):
+        require_auth(request)
+        try:
+            result = await handoff_query(payload.get("name"), payload.get("arguments"))
+            return JSONResponse(result, headers={"Cache-Control":"private, no-store"})
+        except (ValueError, RuntimeError, OSError, federation.FederationError) as exc:
+            raise HTTPException(403, "无法回查，请核对交接授权和接收会话") from exc
+
     @app.post("/api/chat/handoff")
     async def handoff(request: Request, payload: HandoffRequest):
         require_auth(request)
         src, dst = (resolve_pane_ref(value) for value in (payload.source, payload.target))
         if src == dst:
             raise HTTPException(422, "请选择另一个目标会话")
-        def local_owner(ref, pane):
-            if split_pane_ref(ref)[0] != "localhost":
-                return None
-            providers = ("kimi","claude") if pane.get("provider") == "kimi" else ("claude","kimi")
-            for provider in providers:
-                pid = pane.get("pane_pid")
-                if chat_ipc.available(pid, provider):
-                    binding = chat_ipc.query(pid, ref, {"binding":True}, provider)
-                    if not binding.get("session"):
-                        raise ValueError("目标正在切换原生会话")
-                    return provider, binding
-            return None
-
-        async def snapshot(ref):
-            pane = await asyncio.to_thread(pane_or_404, ref)
-            owner = await asyncio.to_thread(local_owner, ref, pane)
-            try:
-                tx = await read_pane_transcript(ref, pane, 500, True)
-            except TmuxError:
-                # A new managed session already has an authoritative IPC identity,
-                # even before its first transcript file appears.
-                if not owner:
-                    raise
-                tx = {}
-            if owner and (tx.get("provider"), tx.get("session_id")) != (owner[0], owner[1]["session"]):
-                tx = {"provider":owner[0], "session_id":owner[1]["session"], "messages":[]}
-            return pane, tx, owner
-
+        config = None
+        if payload.mode == "smart":
+            if request.headers.get("content-type","").split(";")[0].strip() != "application/json":
+                raise HTTPException(415, "请通过交接窗口确认发送")
+            config = handoff_context.models().get(payload.model)
+            if not config or not payload.consent:
+                raise HTTPException(422, "请选择已配置的模型并同意发送对话节选")
         try:
-            (_, original, _), (dest, incoming, owner) = await asyncio.gather(snapshot(src), snapshot(dst))
-            plan = chat_handoff.prepare(secret.encode(), src, dst, original, incoming, payload.request)
+            limit = 500 if payload.mode == "quick" else 3000
+            (_, original, _), (dest, incoming, owner) = await asyncio.gather(
+                handoff_snapshot(src, limit), handoff_snapshot(dst, 500))
             provider = incoming["provider"]
             pid = dest.get("pane_pid")
             direct = bool(owner and owner[1].get("handoff") == 1)
-            plan["direct"] = direct
-            if payload.delivery != "preview":
+            tools = handoff_context.evidence(original)
+
+            async def prepare(**options):
+                return await asyncio.to_thread(chat_handoff.prepare, secret.encode(), src, dst, original,
+                                               incoming, payload.request, tools=tools,
+                                               sanitize=handoff_context.clean, **options)
+
+            basic = await prepare()
+            preview = payload.delivery == "preview"
+            if payload.mode == "quick":
+                plan = basic
+            else:
+                records, limited = await asyncio.to_thread(handoff_context.history, secret.encode(), original)
+                signature = await asyncio.to_thread(chat_handoff.digest, [
+                    basic["revision"], payload.mode, payload.model, config, records, limited, tools, pid])
+                if preview:
+                    summary = grant = ""
+                    if config:
+                        if compression_slots.locked():
+                            raise HTTPException(429, "摘要任务较多，请稍后重试")
+                        async with compression_slots:
+                            summary = await asyncio.to_thread(handoff_context.summarize, config, records, tools)
+                    else:
+                        grant = "thx_" + secrets.token_hex(24)
+                    plan = await prepare(summary=summary, grant=grant)
+                    plan.update(grant=grant, request=payload.request, bound=chat_handoff.identity(dst,incoming),
+                                snapshot_count=len(records), snapshot_limited=limited)
+                    item = handoff_context.Snapshot(src, dst, signature, plan, records if grant else [],
+                                                    tools, time.monotonic()+600)
+                    handoffs.put(item)
+                else:
+                    try:
+                        item = handoffs.get(payload.revision)
+                    except ValueError as exc:
+                        raise HTTPException(409, str(exc)) from exc
+                    if (item.source, item.target, item.signature) != (src, dst, signature):
+                        raise HTTPException(409, "交接内容已变化，请重新预览")
+                    plan = item.plan
+                plan = {k:v for k,v in plan.items() if k not in ("grant","request","bound")}
+                if config:
+                    plan.update(incremental=False, limited=True)
+            plan.update(direct=direct, mode=payload.mode)
+            if not preview:
                 if direct != (payload.delivery == "direct") or payload.revision != plan["revision"]:
                     raise HTTPException(409, "会话或对话记录已变化，请重新预览")
+                if payload.mode == "demand":
+                    handoffs.confirm(plan["revision"])
                 if direct:
                     reply = await asyncio.to_thread(chat_ipc.query, pid, dst, {
                         "handoff":plan["revision"], "session":plan["target_session"], "text":plan["text"]
@@ -8491,6 +8610,7 @@ def create_app(
                     if reply.get("status") != "submitted":
                         raise HTTPException(409, "目标正忙、会话已切换或接收未确认，请检查目标 Chat")
                     plan["submitted"] = True
+                    handoffs.activate(plan["revision"])
             return JSONResponse(plan, headers={"Cache-Control":"private, no-store"})
         except (TmuxError, OSError, RuntimeError, ValueError, federation.FederationError) as exc:
             raise HTTPException(422, "无法读取交接会话：" + str(exc)) from exc
@@ -8753,12 +8873,16 @@ def create_app(
                 current = await read_pane_transcript(pane_id, pane, 1, True)
                 if chat_handoff.identity(resolve_pane_ref(pane_id), current) != receipt[1]:
                     raise ValueError("目标会话已切换")
-                if not await asyncio.to_thread(calls_store.claim_handoff, chat_handoff.digest(payload.text)):
+                revision = chat_handoff.digest(payload.text)
+                if chat_handoff.requires_grant(payload.text):
+                    if not payload.submit or handoffs.get(revision).stage != "draft":
+                        raise ValueError("无效的交接草稿")
+                if not await asyncio.to_thread(calls_store.claim_handoff, revision):
                     raise HTTPException(409, "这次交接已经发送或正在发送，请先查看目标 Chat")
             except (ValueError, RuntimeError, OSError, federation.FederationError) as exc:
                 raise HTTPException(409, "无法核对交接目标，请重新预览") from exc
         event = journal("send", pane_id, "ui",
-                        {"text": payload.text[:600], "submit": bool(payload.submit)})
+                        {"text": "[交接对话]" if handoff_draft else payload.text[:600], "submit": bool(payload.submit)})
         try:
             # A new send supersedes any background retry still running for
             # this pane, so its Enter can never land in this paste.
@@ -8776,6 +8900,8 @@ def create_app(
                     events.finish(event.id, "retrying", {"status": status, "retrying": retrying})
                 return {"status": status, "pane": pane_id, "submit": payload.submit,
                         "submitted": False, "retrying": retrying}
+            if handoff_draft and payload.submit and submitted:
+                handoffs.activate(revision)
             if event:
                 events.finish(event.id, "ok", {"submitted": submitted})
             return {"status": "sent", "pane": pane_id, "submit": payload.submit, "submitted": submitted}

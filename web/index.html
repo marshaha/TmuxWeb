@@ -306,6 +306,17 @@
 #handoff-preview{max-height:27dvh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:.6rem;background:var(--bg);border-radius:8px}
 #handoff-status{font-size:.85rem;color:var(--muted);overflow-wrap:anywhere}
 #handoff-dialog .dialog-actions{flex-wrap:wrap}
+#handoff-dialog [hidden]{display:none!important}
+#handoff-dialog .field{min-width:0}
+#handoff-dialog select{max-width:100%;text-overflow:ellipsis}
+#handoff-dialog button{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+#handoff-dialog .handoff-note{font-size:.84rem;color:var(--muted);overflow-wrap:anywhere;margin:.35rem 0 .6rem;line-height:1.5}
+#handoff-consent-row{display:flex;align-items:flex-start;gap:.5rem}
+#handoff-consent-row input{width:1rem;height:1rem;flex:none;margin:.15rem 0}
+#handoff-access{max-height:8rem;overflow:auto}
+#handoff-access div{display:flex;align-items:center;gap:.4rem;padding:.25rem 0}
+#handoff-access span{min-width:0;overflow-wrap:anywhere;flex:1}
+#handoff-access button{flex:none;min-height:2.2rem;padding:0 .65rem}
 </style>
 <div class="app">
   <aside class="sidebar" id="sidebar">
@@ -468,8 +479,15 @@
     <dialog class="session-dialog" id="handoff-dialog" aria-labelledby="handoff-title">
       <form method="dialog"><h2 id="handoff-title">交接对话</h2>
         <label class="field">目标会话<select id="handoff-target" autofocus></select></label>
+        <label class="field">交接方式<select id="handoff-mode" aria-describedby="handoff-hint">
+          <option value="demand">按需交接</option><option value="quick">快速交接</option><option value="smart">智能压缩</option>
+        </select></label>
+        <label class="field" id="handoff-provider-row" hidden>摘要模型<select id="handoff-provider"></select></label>
+        <p class="handoff-note" id="handoff-hint"></p>
+        <label class="handoff-note" id="handoff-consent-row" hidden><input type="checkbox" id="handoff-consent">同意预览时将对话节选和工具状态发给该服务，可能产生费用。</label>
         <label class="field">交给它的下一步<textarea id="handoff-request" maxlength="4000" rows="2"></textarea></label>
-        <p id="handoff-status" role="status"></p><pre id="handoff-preview" hidden></pre>
+        <p id="handoff-status" role="status"></p><pre id="handoff-preview" role="region" aria-label="交接内容" tabindex="0" hidden></pre>
+        <details class="handoff-note" id="handoff-manage" hidden><summary>回查授权</summary><div id="handoff-access"></div></details>
         <div class="dialog-actions"><button type="submit">取消</button><button id="handoff-review" type="button">预览</button><button id="handoff-confirm" class="primary" type="button" hidden></button></div>
       </form>
     </dialog>

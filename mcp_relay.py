@@ -151,6 +151,35 @@ def project_target(name, arguments):
     return value.strip()
 
 
+HANDOFF_TOOLS = {
+    "handoff_context": "Read the goal, excerpt and last tool statuses from your delivered handoff.",
+    "handoff_search": "Find literal text in your frozen handoff. Use the result index as handoff_read offset.",
+    "handoff_read": "Read the frozen history, oldest first. Repeat with next.offset and next.char until next is null.",
+}
+
+
+def handoff_schemas(caller=None, required=False):
+    result = []
+    for name, description in HANDOFF_TOOLS.items():
+        fields = {"grant":{"type":"string","pattern":"^thx_[a-f0-9]{48}$"}}
+        need = ["grant"]
+        if caller:
+            fields["caller"] = caller
+            if required:
+                need.append("caller")
+        if name != "handoff_context":
+            fields["offset"] = {"type":"integer","minimum":0}
+            fields["limit"] = {"type":"integer","minimum":1,"maximum":30}
+        if name == "handoff_read":
+            fields["char"] = {"type":"integer","minimum":0}
+        if name == "handoff_search":
+            fields["query"] = {"type":"string","minLength":1,"maxLength":160}
+            need.append("query")
+        result.append({"name":name,"description":description,"inputSchema":{
+            "type":"object","properties":fields,"required":need,"additionalProperties":False}})
+    return result
+
+
 class RelayTools:
     """The tools themselves, kept free of protocol details so they stay testable."""
 
@@ -604,6 +633,12 @@ class RelayTools:
         return value
 
     def dispatch(self, name: str, arguments: dict) -> Any:
+        if name in HANDOFF_TOOLS:
+            bound = os.getenv("TMUXWEB_CALLER") or (self.caller_pane() if local_relay_url() else "")
+            if bound and arguments.get("caller", bound) != bound:
+                raise ValueError("caller 与此客户端绑定不一致")
+            return request("/api/chat/handoff/query", {"name":name, "arguments":dict(
+                arguments, caller=checked_caller(bound or arguments.get("caller")))})
         if name == "list_shared_chats":
             return request("/api/imported-chats")
         if name in ("read_shared_chat", "send_shared_chat"):
@@ -679,6 +714,7 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
         projects.append({"name": name, "description": description, "inputSchema": {
             "type": "object", "properties": properties, "required": required, "additionalProperties": False}})
     if shared:
+        projects.extend(handoff_schemas(caller, require_relay_caller))
         for name, description in SHARE_TOOLS.items():
             fields = {} if name == "list_shared_chats" else {"id": {"type": "string", "pattern": "^[a-f0-9]{24}$"}}
             if name == "send_shared_chat":

@@ -26,6 +26,8 @@ def main():
                 method = req.request.method
                 if method=="POST":
                     writes.append(url.path)
+                if url.path=="/api/chat/handoff/options":
+                    return req.fulfill(json={"models":[{"id":"Test","host":"example.invalid","model":"small"}],"grants":[]})
                 if url.path in ("/","/api/hosts","/api/chat/handoff") or url.path.startswith("/assets/") or url.path.endswith(("/transcript","/models","/input")):
                     response=client.request(method,url.path,params=url.query,
                         json=req.request.post_data_json if method=="POST" else None)
@@ -38,7 +40,18 @@ def main():
             page.locator("#handoff-open").click()
             panel=page.locator("#handoff-dialog")
             expect(panel).to_be_visible()
+            mode=page.locator("#handoff-mode")
+            expect(mode).to_have_value("demand")
             page.locator("#handoff-request").fill("检查波形")
+            mode.select_option("smart")
+            expect(page.locator("#handoff-consent")).to_be_visible()
+            expect(page.locator("#handoff-review")).to_be_disabled()
+            page.locator("#handoff-consent").check()
+            expect(page.locator("#handoff-review")).to_be_enabled()
+            assert panel.evaluate("""e=>[e,...e.querySelectorAll('button,select,label,textarea,p')].every(n=>
+                n.scrollWidth<=n.clientWidth+1 && n.getBoundingClientRect().right<=innerWidth+1)""")
+            mode.select_option("quick")
+            expect(page.locator("#handoff-consent")).not_to_be_checked()
             page.locator("#handoff-review").click()
             expect(page.locator("#handoff-preview")).to_contain_text("编译通过")
             expect(page.locator("#handoff-confirm")).to_have_text("打开目标草稿")
@@ -50,6 +63,7 @@ def main():
             page.locator("#handoff-open").click()
             page.locator("#handoff-request").fill("检查复位")
             page.locator("#handoff-review").click()
+            expect(page.locator("#handoff-status")).to_contain_text("可回查")
             page.locator("#handoff-confirm").click()
             expect(panel).not_to_be_visible()
             expect(page.locator("#input")).to_have_value(re.compile(r"检查复位$"))

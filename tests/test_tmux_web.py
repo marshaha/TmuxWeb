@@ -3669,7 +3669,7 @@ class TmuxWebTests(unittest.TestCase):
 
         listing = self.client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).json()
         self.assertEqual({tool["name"] for tool in listing["result"]["tools"]},
-                         {"list_shared_chats", "read_shared_chat", "send_shared_chat", "list_projects", "create_project", "join_project", "leave_project", "remove_project_member",
+                         {"handoff_context", "handoff_read", "handoff_search", "list_shared_chats", "read_shared_chat", "send_shared_chat", "list_projects", "create_project", "join_project", "leave_project", "remove_project_member",
                           "list_agents", "ask_agent", "send_agent", "request_file_review", "relay_tasks", "run_command",
                           "create_session", "kill_session", "send_file", "read_agent",
                           "publish_home_card", "list_home", "remove_home_card",
@@ -5090,7 +5090,7 @@ class TmuxWebTests(unittest.TestCase):
         listing = self.client.post("/mcp", json={
             "jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()
         names = [tool["name"] for tool in listing["result"]["tools"]]
-        self.assertEqual(len(names), 24)
+        self.assertEqual(len(names), 27)
         for name in names:
             call = self.client.post("/mcp", json={
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",

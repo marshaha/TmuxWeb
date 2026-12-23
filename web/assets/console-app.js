@@ -5708,7 +5708,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     openTarget:(id,text)=>{
       if(!state.panes.some(p=>p.id===id)) throw new Error('目标已关闭');
       if(text && state.drafts.get(id)?.trim()) throw new Error('目标已有草稿，请先处理目标草稿');
-      selectPane(id);
+      selectPane(id,{mode:'chat'});
       if(text){
         input.value=text;
         state.drafts.set(id,text);
