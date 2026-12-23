@@ -89,6 +89,41 @@ extension APIClient {
         }
     }
 
+    /// Route preference: auto (tailnet>lan>relay>CF), lan,
+    /// tailnet, transfer (relay), cf (main/Cloudflare).
+    static var transferRoutePref: String {
+        get { UserDefaults.standard.string(forKey: "transferRoutePref") ?? "auto" }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "transferRoutePref")
+            TransferOriginCache.shared.forget()
+        }
+    }
+
+    struct RouteCandidate: Identifiable, Hashable {
+        var kind: String   // lan | tailnet | transfer | public
+        var label: String
+        var url: String
+        var id: String { kind + "|" + url }
+        var routeLabel: String {
+            switch kind {
+            case "lan": return "局域网"
+            case "tailnet": return "Tailscale"
+            case "transfer": return "中转"
+            default: return "CF"
+            }
+        }
+    }
+
+    /// Available route candidates from /api/system/addresses.
+    func routeCandidates() async -> [RouteCandidate] {
+        guard let resp: SystemAddresses = try? await extSend(
+            try extRequest("/api/system/addresses")) else { return [] }
+        return (resp.addresses ?? []).compactMap { e in
+            guard let url = e.url, !url.isEmpty, let kind = e.kind else { return nil }
+            return RouteCandidate(kind: kind, label: e.label ?? url, url: url)
+        }
+    }
+
     private struct SystemAddresses: Decodable {
         struct Entry: Decodable {
             var url: String?
@@ -141,17 +176,19 @@ extension APIClient {
     /// LAN/tailnet entries (http is fine natively), excluding the
     /// origin we are already talking to. Ranked tailnet-https,
     /// tailnet, LAN, other — same order as the web client.
-    func transferOrigin() async -> URL? {
+    func transferOrigin(kind wantedKind: String? = nil) async -> (URL, String)? {
         guard Self.transferEnabled else { return nil }
         let cache = TransferOriginCache.shared
-        if let cached = cache.trustedOrigin(for: config.baseURL) {
-            return cached
+        if let cached = cache.trustedOrigin(for: config.baseURL),
+           wantedKind == nil || cache.originKind == wantedKind {
+            return (cached, cache.originKind ?? "tailnet")
         }
         if cache.recentlyMissed(for: config.baseURL) { return nil }
-        if let remembered = cache.rememberedOrigin(for: config.baseURL) {
+        if let remembered = cache.rememberedOrigin(for: config.baseURL),
+           wantedKind == nil || cache.originKind == wantedKind {
             if await Self.probeTransferOrigin(remembered) {
                 cache.markVerified(remembered, for: config.baseURL)
-                return remembered
+                return (remembered, cache.originKind ?? "tailnet")
             }
             cache.forget()
         }
@@ -169,15 +206,17 @@ extension APIClient {
             .filter { entry in
                 guard let raw = entry.url, !raw.isEmpty else { return false }
                 if Self.originString(URL(string: raw)) == mine { return false }
+                if let wantedKind { return entry.kind == wantedKind }
                 return entry.transfer == true
                     || entry.kind == "lan" || entry.kind == "tailnet"
+                    || entry.kind == "transfer"
             }
             .sorted { Self.transferRank($0) < Self.transferRank($1) }
         for entry in candidates {
             guard let raw = entry.url, let url = URL(string: raw) else { continue }
             if await Self.probeTransferOrigin(url) {
-                cache.markVerified(url, for: config.baseURL)
-                return url
+                cache.markVerified(url, for: config.baseURL, kind: entry.kind)
+                return (url, entry.kind ?? "tailnet")
             }
         }
         cache.markMiss(for: config.baseURL)
@@ -258,27 +297,79 @@ extension APIClient {
         return dest
     }
 
+    enum FileRoute: String {
+        case lan, tailnet, transfer, cf, main
+        var label: String {
+            switch self {
+            case .lan: return "局域网"
+            case .tailnet: return "Tailscale"
+            case .transfer: return "中转"
+            case .cf: return "CF"
+            case .main: return "主站"
+            }
+        }
+        static func from(kind: String) -> FileRoute {
+            FileRoute(rawValue: kind) ?? .tailnet
+        }
+    }
+
+    private func preferredOrigin(forceMain: Bool) async -> (URL, String)? {
+        if forceMain { return nil }
+        let pref = Self.transferRoutePref
+        if pref == "cf" { return nil }
+        return await transferOrigin(kind: pref == "auto" ? nil : pref)
+    }
+
+    /// Raw bytes preferring direct origin (unified for Chat file
+    /// chips / preview / markdown images); forceMain skips direct.
+    /// Returns the route actually used.
+    func rawFileDataRouted(pane: Pane, path: String,
+                           forceMain: Bool = false) async throws -> (Data, FileRoute) {
+        if let (origin, kind) = await preferredOrigin(forceMain: forceMain) {
+            do {
+                let token = try await mintTransferTicket(body: [
+                    "pane": pane.id, "path": path, "direction": "down",
+                ])
+                let data = try await transferData(
+                    origin: origin, path: "/t/download", token: token)
+                return (data, .from(kind: kind))
+            } catch {
+                TransferOriginCache.shared.forget()
+            }
+        }
+        let data = try await extSendData(try extRequest(
+            "/api/panes/\(pane.encodedId)/files/raw",
+            query: [URLQueryItem(name: "path", value: path)]))
+        return (data, Self.transferRoutePref == "cf" || forceMain ? .cf : .main)
+    }
+
     /// Download preferring the direct origin; any transfer failure
     /// falls back to the normal authenticated route.
     func downloadFileTransferFirst(pane: Pane, entry: FileEntry) async throws -> URL {
-        if let origin = await transferOrigin() {
+        try await downloadFileRouted(pane: pane, entry: entry).0
+    }
+
+    func downloadFileRouted(pane: Pane, entry: FileEntry,
+                            forceMain: Bool = false) async throws -> (URL, FileRoute) {
+        if let (origin, kind) = await preferredOrigin(forceMain: forceMain) {
             do {
                 let token = try await mintTransferTicket(body: [
                     "pane": pane.id, "path": entry.path, "direction": "down",
                 ])
                 let data = try await transferData(
                     origin: origin, path: "/t/download", token: token)
-                return try saveDownload(data, name: entry.name)
+                return (try saveDownload(data, name: entry.name), .from(kind: kind))
             } catch {
                 TransferOriginCache.shared.forget()
             }
         }
-        return try await downloadFile(pane: pane, entry: entry)
+        return (try await downloadFile(pane: pane, entry: entry),
+                Self.transferRoutePref == "cf" || forceMain ? .cf : .main)
     }
 
     /// Zip download preferring the direct origin, else POST zip.
     func zipFilesTransferFirst(pane: Pane, paths: [String], base: String) async throws -> URL {
-        if let origin = await transferOrigin() {
+        if let (origin, _) = await transferOrigin() {
             do {
                 let token = try await mintTransferTicket(body: [
                     "pane": pane.id, "path": base, "direction": "zip",
@@ -306,7 +397,7 @@ extension APIClient {
         defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
         let data = try Data(contentsOf: fileURL)
         let name = fileURL.lastPathComponent
-        if let origin = await transferOrigin() {
+        if let (origin, _) = await transferOrigin() {
             do {
                 let token = try await mintTransferTicket(body: [
                     "pane": pane.id, "path": "/" + name, "direction": "up",
@@ -382,6 +473,7 @@ final class TransferOriginCache: @unchecked Sendable {
     private var verifiedAt: Date?
     private var missAt: Date?
     private var missServerKey: String?
+    private(set) var originKind: String?
 
     private func key(for baseURL: URL) -> String { baseURL.absoluteString }
 
@@ -411,10 +503,11 @@ final class TransferOriginCache: @unchecked Sendable {
         return Date().timeIntervalSince(missAt) < 5 * 60
     }
 
-    func markVerified(_ origin: URL, for baseURL: URL) {
+    func markVerified(_ origin: URL, for baseURL: URL, kind: String? = nil) {
         lock.lock()
         defer { lock.unlock() }
         self.origin = origin
+        if let kind { originKind = kind }
         serverKey = key(for: baseURL)
         verifiedAt = Date()
         missAt = nil
@@ -432,6 +525,7 @@ final class TransferOriginCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         origin = nil
+        originKind = nil
         serverKey = nil
         verifiedAt = nil
         missAt = nil

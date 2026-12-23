@@ -204,9 +204,8 @@ extension APIClient {
     /// Raw bytes for inline preview (text / image). The whole file is
     /// downloaded; callers truncate text for display.
     func rawFileData(pane: Pane, path: String) async throws -> Data {
-        try await extSendData(try extRequest(
-            "/api/panes/\(pane.encodedId)/files/raw",
-            query: [URLQueryItem(name: "path", value: path)]))
+        // Unified direct-first for every chip/preview caller.
+        try await rawFileDataRouted(pane: pane, path: path).0
     }
 
     /// Download to a temporary file (for ShareLink / document handoff).

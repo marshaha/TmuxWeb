@@ -414,6 +414,11 @@ struct FilePreviewView: View {
     @State private var shareURL: URL?
     @State private var error: String?
     @State private var loading = true
+    /// Route preference + route actually used (shown in toolbar).
+    @State private var forceMain = false
+    @State private var usedRoute: APIClient.FileRoute?
+    @State private var routePref = APIClient.transferRoutePref
+    @State private var candidates: [APIClient.RouteCandidate] = []
 
     private static let textLimit = 128 * 1024
     private var isMarkdown: Bool {
@@ -434,7 +439,10 @@ struct FilePreviewView: View {
                 NavigationStack { content }
             }
         }
-        .task { await loadPreview() }
+        .task {
+            candidates = await client.routeCandidates()
+            await loadPreview()
+        }
     }
 
     private var content: some View {
@@ -498,6 +506,31 @@ struct FilePreviewView: View {
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            pickRoute("auto")
+                        } label: {
+                            Label("自动（Tailscale 优先）",
+                                  systemImage: routePref == "auto" ? "checkmark" : "wand.and.stars")
+                        }
+                        ForEach(candidates) { cand in
+                            Button {
+                                pickRoute(cand.kind == "public" ? "cf" : cand.kind)
+                            } label: {
+                                Label("\(cand.routeLabel) · \(cand.label)",
+                                      systemImage: routePref == (cand.kind == "public" ? "cf" : cand.kind)
+                                          ? "checkmark" : "network")
+                            }
+                        }
+                        if candidates.isEmpty {
+                            Text("无可用直连候选")
+                        }
+                    } label: {
+                        Label(usedRoute?.label ?? "路线",
+                              systemImage: "arrow.triangle.branch")
+                            .font(.caption)
+                    }
+                    .accessibilityLabel("下载路线，当前\(usedRoute?.label ?? "自动")")
                     if isMarkdown || isHTML {
                         Button(showSource ? "渲染" : "源码") {
                             showSource.toggle()
@@ -536,11 +569,22 @@ struct FilePreviewView: View {
         return UIImage(data: data)
     }
 
+    private func pickRoute(_ pref: String) {
+        routePref = pref
+        APIClient.transferRoutePref = pref
+        forceMain = pref == "cf"
+        shareURL = nil
+        loading = true
+        Task { await loadPreview() }
+    }
+
     private func loadPreview() async {
         defer { loading = false }
         do {
             if entry.fileExtension == "pdf" {
-                let data = try await client.rawFileData(pane: pane, path: entry.path)
+                let (data, route) = try await client.rawFileDataRouted(
+                    pane: pane, path: entry.path, forceMain: forceMain)
+                usedRoute = route
                 if let doc = PDFDocument(data: data) {
                     pdfDocument = doc
                 } else {
@@ -551,26 +595,45 @@ struct FilePreviewView: View {
             if isVideo {
                 // Download then play locally; remote auth headers do
                 // not reach AVPlayer reliably.
-                videoURL = try await client.downloadFileTransferFirst(pane: pane, entry: entry)
+                let (url, route) = try await client.downloadFileRouted(
+                    pane: pane, entry: entry, forceMain: forceMain)
+                videoURL = url
+                usedRoute = route
                 return
             }
             if entry.isImage {
-                let data = try await client.rawFileData(pane: pane, path: entry.path)
+                let (data, route) = try await client.rawFileDataRouted(
+                    pane: pane, path: entry.path, forceMain: forceMain)
+                usedRoute = route
                 if let img = UIImage(data: data) {
                     image = img
                     return
                 }
             }
             if entry.isTextLike || isHTML || entry.isImage {
-                let (data, cut) = try await client.rawFilePrefix(
-                    pane: pane, path: entry.path, limit: Self.textLimit)
+                let data: Data
+                let cut: Bool
+                if !forceMain, (entry.size ?? 0) <= 2 * 1024 * 1024,
+                   let routed = try? await client.rawFileDataRouted(
+                       pane: pane, path: entry.path) {
+                    data = Data(routed.0.prefix(Self.textLimit))
+                    cut = routed.0.count > Self.textLimit
+                    usedRoute = routed.1
+                } else {
+                    (data, cut) = try await client.rawFilePrefix(
+                        pane: pane, path: entry.path, limit: Self.textLimit)
+                    usedRoute = .main
+                }
                 truncated = cut
                 let decoded = String(decoding: data, as: UTF8.self)
                 text = decoded
                 if isHTML { html = decoded }
                 return
             }
-            shareURL = try await client.downloadFileTransferFirst(pane: pane, entry: entry)
+            let (url, route) = try await client.downloadFileRouted(
+                pane: pane, entry: entry, forceMain: forceMain)
+            shareURL = url
+            usedRoute = route
         } catch {
             self.error = error.localizedDescription
         }
@@ -578,7 +641,10 @@ struct FilePreviewView: View {
 
     private func downloadForShare() async {
         do {
-            shareURL = try await client.downloadFileTransferFirst(pane: pane, entry: entry)
+            let (url, route) = try await client.downloadFileRouted(
+                pane: pane, entry: entry, forceMain: forceMain)
+            shareURL = url
+            usedRoute = route
         } catch {
             self.error = error.localizedDescription
         }

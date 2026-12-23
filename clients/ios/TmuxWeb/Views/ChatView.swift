@@ -2736,7 +2736,16 @@ extension APIClient {
     /// Download an uploaded attachment to a temp file for
     /// ShareLink (share / save to Files or Photos).
     func downloadUpload(pane: Pane, name: String) async throws -> URL {
-        let data = try await uploadData(pane: pane, name: name)
+        // Direct-first like other file chips; uploads live in
+        // <pane cwd>/upload_files, fall back to uploads endpoint.
+        let data: Data
+        if let cwd = pane.path, !cwd.isEmpty,
+           let routed = try? await rawFileDataRouted(
+               pane: pane, path: cwd + "/upload_files/" + name) {
+            data = routed.0
+        } else {
+            data = try await uploadData(pane: pane, name: name)
+        }
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("tmuxweb-downloads", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
