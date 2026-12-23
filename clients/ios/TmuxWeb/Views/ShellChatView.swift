@@ -385,7 +385,15 @@ enum ShellChat {
 /// 对话显示 like Web; parse failure renders the raw ANSI capture.
 /// A server-verified question renders the answer card (explicit
 /// submit only); the question line is trimmed from the output.
-struct ShellChatView: View {
+struct ShellChatView: View, Equatable {
+    // Skip re-render on composer keystrokes / poll churn when
+    // the capture itself is unchanged.
+    static func == (lhs: ShellChatView, rhs: ShellChatView) -> Bool {
+        lhs.command == rhs.command
+            && lhs.capture == rhs.capture
+            && lhs.cursor == rhs.cursor
+    }
+
     let command: String?
     let capture: String
     var cursor: ShellCursor? = nil

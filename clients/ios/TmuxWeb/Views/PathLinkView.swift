@@ -17,9 +17,29 @@ extension FileEntry {
 /// Matches absolute paths, ~/ paths and relative paths with at
 /// least one slash; trailing sentence punctuation is trimmed.
 enum PathDetector {
+    // Compiled once + result cache: this ran per message row
+    // per Chat body render (every composer keystroke).
+    private static let regex = try? NSRegularExpression(
+        pattern: #"(?:~|/[\w.\-]+)(?:/[\w.\-~]+)+|(?:[\w.\-]+/)+[\w.\-]+\.[A-Za-z0-9]{1,10}"#)
+    private static var cache: [String: [String]] = [:]
+    private static let cacheLock = NSLock()
+
     static func candidates(in text: String) -> [String] {
-        let pattern = #"(?:~|/[\w.\-]+)(?:/[\w.\-~]+)+|(?:[\w.\-]+/)+[\w.\-]+\.[A-Za-z0-9]{1,10}"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let key = "\(text.hashValue)-\(text.count)"
+        cacheLock.lock()
+        let hit = cache[key]
+        cacheLock.unlock()
+        if let hit { return hit }
+        let result = scan(text)
+        cacheLock.lock()
+        if cache.count > 300 { cache.removeAll() }
+        cache[key] = result
+        cacheLock.unlock()
+        return result
+    }
+
+    private static func scan(_ text: String) -> [String] {
+        guard let regex else { return [] }
         let ns = text as NSString
         var seen = Set<String>()
         var out: [String] = []

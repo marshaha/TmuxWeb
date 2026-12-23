@@ -142,6 +142,11 @@ extension View {
     }
 }
 
+final class VisibleMessageBox {
+    var ids: Set<String> = []
+    var draftSaveWork: DispatchWorkItem?
+}
+
 struct ChatView: View {
     let client: APIClient
     let pane: Pane
@@ -240,7 +245,10 @@ struct ChatView: View {
     /// Blank-screen self-check: message rows currently
     /// materialized/on screen. msgs>0 with zero visible
     /// sustained = the UI knows it shows nothing.
-    @State private var visibleMessageIds: Set<String> = []
+    // Plain box, not @State: onAppear/onDisappear writes during
+    // scroll must not invalidate the whole Chat body; only the
+    // blank watchdog reads it.
+    @State private var visibleBox = VisibleMessageBox()
     @State private var blankSince: Date?
     @State private var blankRecoveries = 0
     @State private var renderGeneration = 0
@@ -567,10 +575,10 @@ struct ChatView: View {
             guard scenePhase == .active, !messages.isEmpty,
                   lastViewportHeight >= 80 || lastViewportHeight == 0
             else { blankSince = nil; continue }
-            if !visibleMessageIds.isEmpty {
+            if !visibleBox.ids.isEmpty {
                 if blankSince != nil {
                     AppLog.log("blank", "recovered pane=\(pane.id) "
-                               + "visible=\(visibleMessageIds.count) "
+                               + "visible=\(visibleBox.ids.count) "
                                + "msgs=\(messages.count) "
                                + "recoveries=\(blankRecoveries)")
                 }
@@ -665,12 +673,18 @@ struct ChatView: View {
                                            highlightStrong: message.id == currentSearchHitId,
                                            onEdit: { draft = $0 },
                                            onQuote: { insertQuote($0) })
+                                    // Typing mutates `draft` on this
+                                    // view, re-running body per
+                                    // keystroke; equatable rows skip
+                                    // re-rendering unchanged messages
+                                    // (Markdown + UITextView blocks).
+                                    .equatable()
                                     .id(message.id)
                                     .onAppear {
-                                        visibleMessageIds.insert(message.id)
+                                        visibleBox.ids.insert(message.id)
                                     }
                                     .onDisappear {
-                                        visibleMessageIds.remove(message.id)
+                                        visibleBox.ids.remove(message.id)
                                     }
                             case .relay(let call):
                                 RelayLedgerCard(client: client, pane: pane, call: call)
@@ -719,6 +733,7 @@ struct ChatView: View {
                                         answer: answer)
                                 },
                                 onQuote: { insertQuote($0) })
+                            .equatable()
                         }
                         if pane.hasTerminal {
                             LiveTailView(
@@ -1093,7 +1108,19 @@ struct ChatView: View {
             Task { await addVideos(items) }
         }
         .onChange(of: draft) {
-            UserDefaults.standard.set(draft, forKey: draftKey)
+            // Debounce persistence: a synchronous UserDefaults
+            // write per keystroke is needless main-thread work;
+            // 300ms trailing; the scenePhase resign path
+            // flushes immediately so backgrounding loses nothing.
+            visibleBox.draftSaveWork?.cancel()
+            let snapshot = draft
+            let key = draftKey
+            let work = DispatchWorkItem {
+                UserDefaults.standard.set(snapshot, forKey: key)
+            }
+            visibleBox.draftSaveWork = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.3, execute: work)
             maybeLoadSuggestions()
         }
         .task {
@@ -1132,6 +1159,8 @@ struct ChatView: View {
                 if composerFocused {
                     composerFocused = false
                 }
+                visibleBox.draftSaveWork?.cancel()
+                UserDefaults.standard.set(draft, forKey: draftKey)
                 keyboardVisible = false
                 AppLog.log("keyboard", "background-resign "
                            + "pane=\(pane.id) "
@@ -1221,11 +1250,21 @@ struct ChatView: View {
         .task { await pollTail() }
         .task { await streamShellCapture() }
         .task { await loadCatalog() }
-        .task {
+        // Elapsed-seconds label only exists while waiting; a
+        // permanent 1s tick re-ran the whole Chat body (all
+        // message rows) every second, fighting the keyboard.
+        // Pasteboard state is only read by the + menu, so it is
+        // sampled when that menu opens instead of polled.
+        .task(id: waiting) {
+            guard waiting else { return }
             while !Task.isCancelled {
                 nowTick = Date()
-                pasteboardHasImage = UIPasteboard.general.hasImages
                 try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        .onChange(of: showPlusMenu) { _, open in
+            if open {
+                pasteboardHasImage = UIPasteboard.general.hasImages
             }
         }
     }
@@ -2445,16 +2484,32 @@ struct ChatView: View {
         }
     }
 
+    private static var timestampCache: [String: Date] = [:]
+    private static let timestampLock = NSLock()
+
     private static func parseTimestamp(_ raw: String?) -> Date? {
         guard let raw, !raw.isEmpty else { return nil }
         if let epoch = Double(raw) {
             return Date(timeIntervalSince1970: epoch > 1e12 ? epoch / 1000 : epoch)
         }
+        timestampLock.lock()
+        let hit = timestampCache[raw]
+        timestampLock.unlock()
+        if let hit { return hit }
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = iso.date(from: raw) { return date }
-        iso.formatOptions = [.withInternetDateTime]
-        return iso.date(from: raw)
+        var parsed = iso.date(from: raw)
+        if parsed == nil {
+            iso.formatOptions = [.withInternetDateTime]
+            parsed = iso.date(from: raw)
+        }
+        if let parsed {
+            timestampLock.lock()
+            if timestampCache.count > 1000 { timestampCache.removeAll() }
+            timestampCache[raw] = parsed
+            timestampLock.unlock()
+        }
+        return parsed
     }
 
     /// Sender ledger refresh at the web cadence (9s). The key
@@ -2904,7 +2959,19 @@ extension APIClient {
     }
 }
 
-struct MessageRow: View {
+struct MessageRow: View, Equatable {
+    // Closures/client are not render inputs; everything that
+    // changes pixels is compared. Without this, every composer
+    // keystroke re-rendered all ~40 tail rows (inline Markdown
+    // parse + UITextView attributed rebuild per block).
+    static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
+        lhs.pane.id == rhs.pane.id
+            && lhs.message == rhs.message
+            && lhs.highlighted == rhs.highlighted
+            && lhs.highlightPieces == rhs.highlightPieces
+            && lhs.highlightStrong == rhs.highlightStrong
+    }
+
     let client: APIClient
     let pane: Pane
     let message: ChatMessage
@@ -3272,16 +3339,32 @@ struct MessageRow: View {
         }
     }
 
+    private static var timestampCache: [String: Date] = [:]
+    private static let timestampLock = NSLock()
+
     private static func parseTimestamp(_ raw: String?) -> Date? {
         guard let raw, !raw.isEmpty else { return nil }
         if let epoch = Double(raw) {
             return Date(timeIntervalSince1970: epoch > 1e12 ? epoch / 1000 : epoch)
         }
+        timestampLock.lock()
+        let hit = timestampCache[raw]
+        timestampLock.unlock()
+        if let hit { return hit }
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = iso.date(from: raw) { return date }
-        iso.formatOptions = [.withInternetDateTime]
-        return iso.date(from: raw)
+        var parsed = iso.date(from: raw)
+        if parsed == nil {
+            iso.formatOptions = [.withInternetDateTime]
+            parsed = iso.date(from: raw)
+        }
+        if let parsed {
+            timestampLock.lock()
+            if timestampCache.count > 1000 { timestampCache.removeAll() }
+            timestampCache[raw] = parsed
+            timestampLock.unlock()
+        }
+        return parsed
     }
 
     private var roleLabel: String {

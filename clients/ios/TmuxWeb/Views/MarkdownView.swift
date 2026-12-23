@@ -269,15 +269,32 @@ Rectangle().strokeBorder(Color.secondary.opacity(0.15))
 // MARK: - Inline
 
 enum InlineMarkdown {
+// Inline parse cache: AttributedString(markdown:) per block
+// per body render was a typing-lag hot spot (draft keystrokes
+// and poll churn re-render the tail window). Keyed by content
+// hash+length+highlight, like MarkdownBlock.cachedParse.
+private static var cache: [String: AttributedString] = [:]
+private static let cacheLock = NSLock()
+
 static func attributed(_ raw: String,
                        highlight pieces: [String] = [],
                        strong: Bool = false) -> AttributedString {
+let key = "\(raw.hashValue)-\(raw.count)-\(pieces.joined(separator: "\u{1}"))-\(strong)"
+cacheLock.lock()
+let hit = cache[key]
+cacheLock.unlock()
+if let hit { return hit }
 let fixed = fixCJKEmphasis(raw)
 let base = (try? AttributedString(
 markdown: fixed,
 options:.init(interpretedSyntax:.inlineOnlyPreservingWhitespace)))
 ?? AttributedString(raw)
-return applyingHighlight(to: base, pieces: pieces, strong: strong)
+let result = applyingHighlight(to: base, pieces: pieces, strong: strong)
+cacheLock.lock()
+if cache.count > 600 { cache.removeAll() }
+cache[key] = result
+cacheLock.unlock()
+return result
 }
 
 /// Mark every occurrence of each search piece in the rendered
@@ -657,12 +674,24 @@ private static let keywords: Set<String> = [
 "package", "go", "defer", "select", "type", "where",
 ]
 
+private static var cache: [String: AttributedString] = [:]
+private static let cacheLock = NSLock()
+
 static func highlighted(_ code: String, language: String?) -> AttributedString {
+let key = "\(code.hashValue)-\(code.count)-\(language ?? "")"
+cacheLock.lock()
+let hit = cache[key]
+cacheLock.unlock()
+if let hit { return hit }
 var result = AttributedString()
 for (index, line) in code.components(separatedBy: "\n").enumerated() {
 if index > 0 { result += AttributedString("\n") }
 result += highlightedLine(line)
 }
+cacheLock.lock()
+if cache.count > 200 { cache.removeAll() }
+cache[key] = result
+cacheLock.unlock()
 return result
 }
 
@@ -750,12 +779,21 @@ struct SelectableText: UIViewRepresentable {
 
     func updateUIView(_ tv: UITextView, context: Context) {
         context.coordinator.onQuote = onQuote
-        let ns = Self.nsAttributed(attributed, font: font,
-                                   color: textColor,
-                                   lineSpacing: lineSpacing)
-        // Guard: re-assigning on every poll render would clear
-        // an in-progress selection.
-        if tv.attributedText != ns { tv.attributedText = ns }
+        // Skip the NSAttributedString rebuild + full equality
+        // compare when nothing render-relevant changed: body
+        // re-renders (typing, poll, keyboard) used to redo this
+        // for every block of every tail message. Re-assigning
+        // would also clear an in-progress selection.
+        let coord = context.coordinator
+        let styleKey = "\(font.fontName)-\(font.pointSize)-\(textColor)-\(lineSpacing)"
+        if coord.lastAttributed != attributed
+            || coord.lastStyleKey != styleKey {
+            coord.lastAttributed = attributed
+            coord.lastStyleKey = styleKey
+            tv.attributedText = Self.nsAttributed(
+                attributed, font: font, color: textColor,
+                lineSpacing: lineSpacing)
+        }
         tv.textContainer.lineBreakMode = wraps ? .byWordWrapping : .byClipping
         tv.textContainer.widthTracksTextView = wraps
     }
@@ -775,6 +813,8 @@ struct SelectableText: UIViewRepresentable {
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var onQuote: ((String) -> Void)?
+        var lastAttributed: AttributedString?
+        var lastStyleKey = ""
 
         func textView(_ textView: UITextView,
                       editMenuForTextIn range: NSRange,

@@ -5,7 +5,26 @@ import SwiftUI
 /// Non-SGR escape sequences (cursor moves, OSC hyperlinks/titles)
 /// are stripped. Output is an AttributedString for a single Text.
 enum ANSIText {
+    // Capture/tail text re-renders on every Chat body pass
+    // (typing included); cache the parse by content.
+    private static var cache: [String: AttributedString] = [:]
+    private static let cacheLock = NSLock()
+
     static func attributed(_ raw: String) -> AttributedString {
+        let key = "\(raw.hashValue)-\(raw.count)"
+        cacheLock.lock()
+        let hit = cache[key]
+        cacheLock.unlock()
+        if let hit { return hit }
+        let result = parse(raw)
+        cacheLock.lock()
+        if cache.count > 60 { cache.removeAll() }
+        cache[key] = result
+        cacheLock.unlock()
+        return result
+    }
+
+    private static func parse(_ raw: String) -> AttributedString {
         var result = AttributedString()
         var style = Style()
         var buffer = ""
