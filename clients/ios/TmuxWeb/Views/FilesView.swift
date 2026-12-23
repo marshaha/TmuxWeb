@@ -417,6 +417,8 @@ struct FilePreviewView: View {
     /// Route preference + route actually used (shown in toolbar).
     @State private var forceMain = false
     @State private var usedRoute: APIClient.FileRoute?
+    @State private var routePref = APIClient.transferRoutePref
+    @State private var candidates: [APIClient.RouteCandidate] = []
 
     private static let textLimit = 128 * 1024
     private var isMarkdown: Bool {
@@ -437,7 +439,10 @@ struct FilePreviewView: View {
                 NavigationStack { content }
             }
         }
-        .task { await loadPreview() }
+        .task {
+            candidates = await client.routeCandidates()
+            await loadPreview()
+        }
     }
 
     private var content: some View {
@@ -501,17 +506,31 @@ struct FilePreviewView: View {
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        forceMain.toggle()
-                        shareURL = nil
-                        loading = true
-                        Task { await loadPreview() }
+                    Menu {
+                        Button {
+                            pickRoute("auto")
+                        } label: {
+                            Label("自动（Tailscale 优先）",
+                                  systemImage: routePref == "auto" ? "checkmark" : "wand.and.stars")
+                        }
+                        ForEach(candidates) { cand in
+                            Button {
+                                pickRoute(cand.kind == "public" ? "cf" : cand.kind)
+                            } label: {
+                                Label("\(cand.routeLabel) · \(cand.label)",
+                                      systemImage: routePref == (cand.kind == "public" ? "cf" : cand.kind)
+                                          ? "checkmark" : "network")
+                            }
+                        }
+                        if candidates.isEmpty {
+                            Text("无可用直连候选")
+                        }
                     } label: {
-                        Label(usedRoute?.label ?? (forceMain ? "主站" : "直连"),
-                              systemImage: forceMain ? "globe" : "bolt.horizontal")
+                        Label(usedRoute?.label ?? "路线",
+                              systemImage: "arrow.triangle.branch")
                             .font(.caption)
                     }
-                    .accessibilityLabel("切换下载路线，当前\(usedRoute?.label ?? "直连")")
+                    .accessibilityLabel("下载路线，当前\(usedRoute?.label ?? "自动")")
                     if isMarkdown || isHTML {
                         Button(showSource ? "渲染" : "源码") {
                             showSource.toggle()
@@ -548,6 +567,15 @@ struct FilePreviewView: View {
             return nil
         }
         return UIImage(data: data)
+    }
+
+    private func pickRoute(_ pref: String) {
+        routePref = pref
+        APIClient.transferRoutePref = pref
+        forceMain = pref == "cf"
+        shareURL = nil
+        loading = true
+        Task { await loadPreview() }
     }
 
     private func loadPreview() async {
