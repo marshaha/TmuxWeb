@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.110.5
+
+- iOS 全面性能扫描（性能第一）：文件目录排序移至解码时一次完成（原每击键在主线程对至多 5000 条做 locale 比较排序）；全部 12 处逐行新建 DateFormatter/ISO8601/Relative formatter 改共享静态，文件类型 Set 提静态；BotRelay filtered 每 body 由 6 次降为 1 次、grantedTargets 不再逐行重建 Set，Bots 计算属性同样只算一次；Chat @/技能补全与终端历史搜索分词每击键只算一次（原逐候选重算）；网格/工作区/侧边栏状态扫/待处理角标/设置版本轮询加相等守卫，未变化不重渲染；剩余 15 处毛玻璃材质改实色半透明，消除滚动/终端上方的 backdrop 重采样；全部图片改降采样解码（长边 ≤2048，预览 ≤4096，原 48MP 图约 192MB 位图）并加 NSCache；终端输出每 tick 喂入预算 128KB（原单帧至多 1.5MB），armed 键只在置位时清零避免每键整屏重渲染；设置日志分享改点击才生成（原 body 内同步读 512KiB+3 条正则），预览只存尾部 6000 字；PDF 预览 updateUIView 加文档身份守卫。加载/空状态新增名人格言与文学思辨轮换（静态表、按时钟分桶，零定时器零网络）。另对齐 Web 可爱主题：气泡下时间旁显示主题小图标，绒紫·可爱为小兔（Web --momo-avatar 矢量重绘，零图片解码），其余主题各有小图标。App 版本 0.110.5。
+
 ## 0.110.3
 
 - iOS 修复 Chat 输入框打字卡顿：根因是 draft 每击键重跑整个 Chat body，非懒尾部约 40 条消息逐块重做 inline Markdown 解析、代码高亮与只读 UITextView 的 NSAttributedString 重建/全量比较，另有每秒 tick 整页重渲染与时间线逐条新建日期 formatter。消息行与 shell 对话改 Equatable 跳过未变化重渲染；inline Markdown、代码高亮、ANSI 与时间戳解析加内容缓存；SelectableText 未变化不重建；秒级 tick 只在 thinking 时运行，剪贴板状态改打开 + 菜单时采样。全局打开卡顿一并修：气泡去 ultraThinMaterial 改实色半透明（约 40 个毛玻璃气泡的 backdrop 采样）、初始尾窗 40→24、长轮询/队列/账本/WS 抓屏赋值加相等守卫、transcript 缓存落盘与 shell 正则解析移出主线程、未变化抓屏帧跳过全文扫描。App 版本 0.110.3。

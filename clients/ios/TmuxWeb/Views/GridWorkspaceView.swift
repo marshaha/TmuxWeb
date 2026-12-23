@@ -524,13 +524,13 @@ private struct GridWorkspaceCell: View {
         }
         for path in candidates {
             if let data = try? await client.rawFileData(pane: pane, path: path),
-               let image = UIImage(data: data) {
+               let image = ImageDecode.downsampled(data) {
                 return image
             }
         }
         let name = (source as NSString).lastPathComponent
         if let data = try? await client.uploadData(pane: pane, name: name) {
-            return UIImage(data: data)
+            return ImageDecode.downsampled(data)
         }
         return nil
     }
@@ -572,9 +572,10 @@ private struct GridWorkspaceCell: View {
                 do {
                     let raw = try await client.paneTail(
                         paneId: pane.id, lines: isMaximized ? 40 : 24)
-                    tail = stripANSI(raw)
+                    let next = stripANSI(raw)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    error = nil
+                    if next != tail { tail = next }
+                    if error != nil { error = nil }
                 } catch {
                     self.error = error.localizedDescription
                 }
@@ -587,9 +588,10 @@ private struct GridWorkspaceCell: View {
                         !($0.text ?? "").trimmingCharacters(
                             in: .whitespacesAndNewlines).isEmpty
                     }
-                    messages = Array(all.suffix(isMaximized ? 20 : 8))
-                    error = nil
-                    chatUnavailable = false
+                    let next = Array(all.suffix(isMaximized ? 20 : 8))
+                    if next != messages { messages = next }
+                    if error != nil { error = nil }
+                    if chatUnavailable { chatUnavailable = false }
                 } catch {
                     if Self.isEmptySessionError(error) {
                         chatUnavailable = true

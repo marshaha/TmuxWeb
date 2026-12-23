@@ -185,13 +185,7 @@ enum RelayTimeline {
         let hit = epochCache[raw]
         epochLock.unlock()
         if let hit { return hit }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        var parsed = iso.date(from: raw)?.timeIntervalSince1970
-        if parsed == nil {
-            iso.formatOptions = [.withInternetDateTime]
-            parsed = iso.date(from: raw)?.timeIntervalSince1970
-        }
+        var parsed = SharedFormat.parseISO(raw)?.timeIntervalSince1970
         if let parsed {
             epochLock.lock()
             if epochCache.count > 1000 { epochCache.removeAll() }

@@ -899,7 +899,7 @@ struct ChatView: View {
                               systemImage: "arrow.down.circle.fill")
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 12).padding(.vertical, 7)
-                            .background(.ultraThinMaterial, in: Capsule())
+                            .background(Color.twSecondaryBackground.opacity(0.92), in: Capsule())
                             .shadow(radius: 3)
                     }
                     .padding(12)
@@ -909,7 +909,7 @@ struct ChatView: View {
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .background(Color.twSecondaryBackground.opacity(0.92), in: Capsule())
                         .shadow(radius: 3)
                         .frame(maxWidth: .infinity,
                                maxHeight: .infinity,
@@ -934,7 +934,7 @@ struct ChatView: View {
                         .lineLimit(2)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(.ultraThinMaterial,
+                        .background(Color.twSecondaryBackground.opacity(0.92),
                                     in: Capsule())
                         .shadow(radius: 3)
                         .frame(maxWidth: 280, alignment: .leading)
@@ -1338,7 +1338,7 @@ struct ChatView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(.ultraThinMaterial)
+        .background(Color.twSecondaryBackground.opacity(0.92))
     }
 
     private func jumpSearch(by delta: Int, proxy: ScrollViewProxy) {
@@ -1403,14 +1403,15 @@ struct ChatView: View {
         if draft.hasPrefix("@"), delegateTarget == nil {
             let query = String(draft.dropFirst())
                 .trimmingCharacters(in: .whitespaces)
+            let terms = PaneContentSearch.terms(from: query)
             let candidates = delegatePanes.filter {
                 $0.id != pane.id &&
-                PaneContentSearch.matchesQuery(
+                (terms.isEmpty || PaneContentSearch.matches(
                     [$0.displayTitle, $0.session ?? "",
                      $0.windowName ?? "", $0.path ?? "",
                      $0.number.map { "#\($0)" } ?? ""]
                         .joined(separator: " "),
-                    query: query)
+                    terms: terms))
             }
             if !candidates.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1432,13 +1433,14 @@ struct ChatView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                 }
-                .background(.ultraThinMaterial)
+                .background(Color.twSecondaryBackground.opacity(0.92))
                 .reportChipRowFrame()
             }
         } else if draft.hasPrefix("/") || draft.hasPrefix("$") {
             let query = String(draft.dropFirst())
+            let terms = PaneContentSearch.terms(from: query)
             let matches = skills.filter {
-                PaneContentSearch.matchesQuery($0, query: query)
+                terms.isEmpty || PaneContentSearch.matches($0, terms: terms)
             }
             if !matches.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1457,7 +1459,7 @@ struct ChatView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                 }
-                .background(.ultraThinMaterial)
+                .background(Color.twSecondaryBackground.opacity(0.92))
                 .reportChipRowFrame()
             }
         }
@@ -1514,7 +1516,7 @@ struct ChatView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
         }
-        .background(.ultraThinMaterial)
+        .background(Color.twSecondaryBackground.opacity(0.92))
         .reportChipRowFrame()
     }
 
@@ -1561,7 +1563,7 @@ struct ChatView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
         }
-        .background(.ultraThinMaterial)
+        .background(Color.twSecondaryBackground.opacity(0.92))
         .reportChipRowFrame()
     }
 
@@ -1570,7 +1572,7 @@ struct ChatView: View {
         // (crop/rotate/annotate); extras attach directly.
         if let first = items.first,
            let data = try? await first.loadTransferable(type: Data.self),
-           let img = UIImage(data: data) {
+           let img = ImageDecode.downsampled(data) {
             editItem = EditImageItem(image: img)
             for item in items.dropFirst() { await addPhotoDirect(item) }
             return
@@ -1625,9 +1627,7 @@ struct ChatView: View {
     }
 
     private static func photoStamp() -> String {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyyMMdd-HHmmss"
-        return fmt.string(from: Date())
+        SharedFormat.photoStamp.string(from: Date())
     }
 
     // MARK: - Queue
@@ -1792,7 +1792,7 @@ struct ChatView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
         }
-        .background(.ultraThinMaterial)
+        .background(Color.twSecondaryBackground.opacity(0.92))
         .reportChipRowFrame()
     }
 
@@ -1869,7 +1869,7 @@ struct ChatView: View {
         .padding(.vertical, 6)
         .contentShape(RoundedRectangle(cornerRadius: 24))
         .onTapGesture { refocusComposer() }
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
+        .background(Color.twSecondaryBackground.opacity(0.96), in: RoundedRectangle(cornerRadius: 24))
         .overlay {
             RoundedRectangle(cornerRadius: 24)
                 .strokeBorder(Color.twSeparator, lineWidth: 0.5)
@@ -2067,7 +2067,7 @@ struct ChatView: View {
                 .foregroundStyle(waiting ? Color.orange : Color.secondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 2)
-                .background(.ultraThinMaterial, in: Capsule())
+                .background(Color.twSecondaryBackground.opacity(0.92), in: Capsule())
                 .overlay {
                     Capsule().strokeBorder(color.opacity(0.35),
                                            lineWidth: 0.5)
@@ -2510,13 +2510,7 @@ struct ChatView: View {
         let hit = timestampCache[raw]
         timestampLock.unlock()
         if let hit { return hit }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        var parsed = iso.date(from: raw)
-        if parsed == nil {
-            iso.formatOptions = [.withInternetDateTime]
-            parsed = iso.date(from: raw)
-        }
+        var parsed = SharedFormat.parseISO(raw)
         if let parsed {
             timestampLock.lock()
             if timestampCache.count > 1000 { timestampCache.removeAll() }
@@ -2646,17 +2640,16 @@ struct ChatView: View {
 
     private static func toolStepTime(_ raw: String?) -> String? {
         guard let raw, let date = parseTimestamp(raw) else { return nil }
-        let f = DateFormatter()
-        f.dateFormat = Calendar.current.isDateInToday(date)
-            ? "HH:mm" : "MM-dd HH:mm"
-        return f.string(from: date)
+        return (Calendar.current.isDateInToday(date)
+            ? SharedFormat.hourMinute
+            : SharedFormat.monthDayHourMinute).string(from: date)
     }
 
     private static func toolStepAge(_ age: Int) -> String {
         if age < 3 { return "刚刚" }
         if age < 60 { return "\(age) 秒前" }
         if age < 3600 { return "\(age / 60) 分钟前" }
-        return toolStepTime(ISO8601DateFormatter().string(
+        return toolStepTime(SharedFormat.isoPlain.string(
             from: Date().addingTimeInterval(-Double(age)))) ?? ""
     }
 
@@ -3013,6 +3006,7 @@ struct MessageRow: View, Equatable {
             && lhs.highlighted == rhs.highlighted
             && lhs.highlightPieces == rhs.highlightPieces
             && lhs.highlightStrong == rhs.highlightStrong
+            && lhs.themeRaw == rhs.themeRaw
     }
 
     let client: APIClient
@@ -3026,6 +3020,7 @@ struct MessageRow: View, Equatable {
     var onQuote: ((String) -> Void)?
     /// 「复制全部」success feedback, reverts after 1.4s (web
     /// copyFeedback timer).
+    @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
     @State private var copiedAll = false
     @State private var copyResetTask: Task<Void, Never>?
 
@@ -3161,13 +3156,13 @@ struct MessageRow: View, Equatable {
         }
         for path in candidates {
             if let data = try? await client.rawFileData(pane: pane, path: path),
-               let image = UIImage(data: data) {
+               let image = ImageDecode.downsampled(data) {
                 return image
             }
         }
         let name = (source as NSString).lastPathComponent
         if let data = try? await client.uploadData(pane: pane, name: name) {
-            return UIImage(data: data)
+            return ImageDecode.downsampled(data)
         }
         return nil
     }
@@ -3376,9 +3371,13 @@ struct MessageRow: View, Equatable {
     @ViewBuilder
     private var timestampLabel: some View {
         if let date = Self.parseTimestamp(message.timestamp) {
-            Text(date, format: .dateTime.hour().minute())
-                .font(.caption2.monospaced())
-                .foregroundStyle(.tertiary)
+            HStack(spacing: 4) {
+                ThemeFooterIcon(
+                    theme: AppTheme(rawValue: themeRaw) ?? .warm)
+                Text(date, format: .dateTime.hour().minute())
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+            }
         }
     }
 
@@ -3394,13 +3393,7 @@ struct MessageRow: View, Equatable {
         let hit = timestampCache[raw]
         timestampLock.unlock()
         if let hit { return hit }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        var parsed = iso.date(from: raw)
-        if parsed == nil {
-            iso.formatOptions = [.withInternetDateTime]
-            parsed = iso.date(from: raw)
-        }
+        var parsed = SharedFormat.parseISO(raw)
         if let parsed {
             timestampLock.lock()
             if timestampCache.count > 1000 { timestampCache.removeAll() }
@@ -3475,7 +3468,7 @@ struct AttachmentChip: View {
         .task {
             guard isImage, thumb == nil,
                   let data = try? await client.uploadThumb(pane: pane, name: name) else { return }
-            thumb = UIImage(data: data)
+            thumb = ImageDecode.downsampled(data)
         }
         .fullScreenCover(isPresented: $showFull) {
             if let fullImage {
@@ -3502,7 +3495,7 @@ struct AttachmentChip: View {
                 defer { loading = false }
                 do {
                     let data = try await client.uploadData(pane: pane, name: name)
-                    guard let image = UIImage(data: data) else {
+                    guard let image = ImageDecode.downsampled(data) else {
                         error = "图片无法解码：\(name)"
                         return
                     }

@@ -88,7 +88,11 @@ struct BotRelayView: View {
     }
 
     var body: some View {
-        List {
+        // Compute once per body pass: filtered was evaluated 6x
+        // and grantedTargets rebuilt a Set per candidate row.
+        let filteredList = filtered
+        let granted = grantedTargets
+        return List {
             if let note {
                 Section {
                     Text(note)
@@ -186,11 +190,11 @@ struct BotRelayView: View {
                         .disabled(busy)
                 }
                 HStack(spacing: 12) {
-                    Button("全选当前筛选（\(filtered.count)）") {
-                        picked.formUnion(filtered.map(\.target))
+                    Button("全选当前筛选（\(filteredList.count)）") {
+                        picked.formUnion(filteredList.map(\.target))
                     }
                     .font(.caption).buttonStyle(.borderless)
-                    .disabled(busy || filtered.isEmpty)
+                    .disabled(busy || filteredList.isEmpty)
                     Button("清空已选") { picked.removeAll() }
                         .font(.caption).buttonStyle(.borderless)
                         .disabled(busy || picked.isEmpty)
@@ -245,12 +249,12 @@ struct BotRelayView: View {
                         .accessibilityLabel("清空搜索")
                     }
                 }
-                if !query.isEmpty && !filtered.isEmpty {
-                    Text("找到 \(filtered.count) 个会话")
+                if !query.isEmpty && !filteredList.isEmpty {
+                    Text("找到 \(filteredList.count) 个会话")
                         .font(.caption).foregroundStyle(.secondary)
                         .listRowSeparator(.hidden)
                 }
-                ForEach(filtered) { candidate in
+                ForEach(filteredList) { candidate in
                     Button {
                         if picked.contains(candidate.target) {
                             picked.remove(candidate.target)
@@ -278,7 +282,7 @@ struct BotRelayView: View {
                                     .lineLimit(1)
                             }
                             Spacer()
-                            if grantedTargets.contains(candidate.target) {
+                            if granted.contains(candidate.target) {
                                 Text("已授权")
                                     .font(.caption2)
                                     .foregroundStyle(.green)
@@ -289,7 +293,7 @@ struct BotRelayView: View {
                     .buttonStyle(.plain)
                     .disabled(busy)
                 }
-                if filtered.isEmpty && loaded {
+                if filteredList.isEmpty && loaded {
                     Text("没有匹配的会话。仅显示本机和直属主机的 Agent。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -384,10 +388,11 @@ struct BotRelayView: View {
         return parts.joined(separator: " · ")
     }
 
+    private static let toolLabelMap: [String: String] = [
+        "send_agent": "发送与委派", "ask_agent": "提问",
+        "send_file": "上传文件"]
     private func toolLabels(_ keys: [String]) -> String {
-        let labels = Dictionary(uniqueKeysWithValues:
-            Self.toolOptions.map { ($0.key, $0.label) })
-        return keys.map { labels[$0] ?? $0 }
+        keys.map { Self.toolLabelMap[$0] ?? $0 }
             .joined(separator: "、")
     }
 

@@ -136,10 +136,7 @@ struct SearchView: View {
     private func messagesSection(_ r: SearchResponse) -> some View {
         Section("消息") {
             if loadingMessages {
-                HStack(spacing: 8) {
-                    ProgressView()
-                    Text("搜索消息内容…").foregroundStyle(.secondary)
-                }
+QuoteView(label: "搜索消息内容…")
             }
             ForEach(r.messages ?? []) { hit in
                 Button {
@@ -175,6 +172,10 @@ struct SearchView: View {
     /// Pane-content hits from /api/search/pane-content: every pane
     /// whose metadata misses a term is read (cache first, then by
     /// route), web-sidebar style, with live progress.
+    private var snippetTerms: [String] {
+        PaneContentSearch.terms(from: query)
+    }
+
     @ViewBuilder
     private var contentSection: some View {
         let hits = contentHits.values.sorted {
@@ -224,7 +225,7 @@ struct SearchView: View {
                             if let snippet = hit.snippet {
                                 HighlightedSnippet(
                                     snippet: snippet,
-                                    terms: PaneContentSearch.terms(from: query))
+                                    terms: snippetTerms)
                             }
                         }
                     }

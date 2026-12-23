@@ -632,7 +632,7 @@ private func load() async {
 if source.hasPrefix("http://") || source.hasPrefix("https://") {
 if let url = URL(string: source),
    let (data, _) = try? await URLSession.shared.data(from: url),
-   let image = UIImage(data: data) {
+   let image = ImageDecode.downsampled(data) {
 localImage = image
 } else {
 failed = true

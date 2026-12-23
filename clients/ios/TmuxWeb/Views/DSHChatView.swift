@@ -414,7 +414,7 @@ struct DSHChatView: View {
             .padding(.leading, 16)
             .padding(.trailing, 6)
             .padding(.vertical, 6)
-            .background(.regularMaterial,
+            .background(Color.twSecondaryBackground.opacity(0.96),
                         in: RoundedRectangle(cornerRadius: 24,
                                              style: .continuous))
             .overlay {
@@ -439,8 +439,9 @@ struct DSHChatView: View {
                 for try await event in api.dshEvents(sid: session.sid) {
                     switch event {
                     case .snapshot(let messages):
-                        rows = messages.sorted { $0.seq < $1.seq }
-                        offline = false
+                        let next = messages.sorted { $0.seq < $1.seq }
+                        if next != rows { rows = next }
+                        if offline { offline = false }
                     case .message(let row):
                         if let i = rows.firstIndex(where: { $0.seq == row.seq }) {
                             rows[i] = row
@@ -450,8 +451,8 @@ struct DSHChatView: View {
                         }
                         offline = false
                     case .state(let isRunning, let label):
-                        running = isRunning
-                        stateLabel = label
+                        if running != isRunning { running = isRunning }
+                        if stateLabel != label { stateLabel = label }
                     case .offline:
                         offline = true
                         running = false

@@ -341,7 +341,6 @@ struct AgentStatusLine: View {
 }
 
 private func parityTime(_ ts: Double) -> String {
-    let f = DateFormatter()
-    f.dateFormat = "M/d HH:mm"
-    return f.string(from: Date(timeIntervalSince1970: ts))
+    return SharedFormat.monthDayTime.string(
+        from: Date(timeIntervalSince1970: ts))
 }

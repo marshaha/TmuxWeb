@@ -17,7 +17,7 @@ enum AppLog {
     }
 
     static func log(_ category: String, _ message: String) {
-        let stamp = ISO8601DateFormatter().string(from: Date())
+        let stamp = SharedFormat.isoPlain.string(from: Date())
         let line = "\(stamp) [\(category)] \(sanitize(message))\n"
         queue.async {
             let url = fileURL
@@ -84,7 +84,7 @@ enum AppLog {
         TmuxWeb iOS diagnostic log
         app: \(version) (\(build))
         device: \(device.model) iOS \(device.systemVersion)
-        exported: \(ISO8601DateFormatter().string(from: Date()))
+        exported: \(SharedFormat.isoPlain.string(from: Date()))
         note: counts/geometry/state only; no tokens, no message text
         ---
         """

@@ -180,8 +180,10 @@ private struct GridCell: View {
         while !Task.isCancelled {
             do {
                 let raw = try await client.paneTail(paneId: pane.id)
-                tail = stripANSI(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-                error = nil
+                let next = stripANSI(raw)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if next != tail { tail = next }
+                if error != nil { error = nil }
             } catch {
                 self.error = error.localizedDescription
             }

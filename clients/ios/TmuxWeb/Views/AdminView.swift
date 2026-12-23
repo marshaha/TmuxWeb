@@ -271,9 +271,7 @@ private struct RemoteHostsAdminView: View {
 private func checkedTime(_ ts: Double?) -> String {
     guard let ts, ts > 0 else { return "暂无" }
     let date = Date(timeIntervalSince1970: ts)
-    let f = DateFormatter()
-    f.dateFormat = "M/d HH:mm"
-    return f.string(from: date)
+    return SharedFormat.monthDayTime.string(from: date)
 }
 
 /// 连接详情与历史: fingerprint/jump/tmux, recheck button, and the

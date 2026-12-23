@@ -277,11 +277,8 @@ struct HomeView: View {
     }
 
     static func relativeTime(_ epoch: Double) -> String {
-        let date = Date(timeIntervalSince1970: epoch)
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.unitsStyle = .abbreviated
-        return formatter.localizedString(for: date, relativeTo: Date())
+        SharedFormat.relative.localizedString(
+            for: Date(timeIntervalSince1970: epoch), relativeTo: Date())
     }
 }
 

@@ -896,7 +896,7 @@ struct MainTabView: View {
     private func pollWidgetData() async {
         while !Task.isCancelled {
             if let count = try? await client.needsYouCount() {
-                needsBadge = count
+                if count != needsBadge { needsBadge = count }
                 let recent = (try? await client.recentList(limit: 1))?.first
                 let label = (recent?.label ?? "")
                     .trimmingCharacters(in: .whitespaces)
@@ -1040,6 +1040,7 @@ struct PaneListView: View {
     @State private var showingCachedData =
         OfflineCache.sidebarSavedAt() != nil
     @State private var statuses: [String: PaneStatus] = [:]
+    @State private var statusSig = ""
     @State private var needsCount = 0
     @State private var error: String?
     @State private var search = ""
@@ -4153,8 +4154,16 @@ struct PaneListView: View {
     private func pollStatuses() async {
         while !Task.isCancelled {
             if let rows = try? await client.paneStatuses() {
-                statuses = Dictionary(rows.map { ($0.id, $0) },
-                                      uniquingKeysWith: { _, last in last })
+                // Guard: unchanged sweep must not re-render the
+                // whole sidebar every 9s.
+                let sig = rows.map {
+                    "\($0.id)|\($0.status ?? "")|\($0.needsInput ?? false)|\($0.completionId ?? 0)|\($0.title ?? "")"
+                }.joined(separator: ";")
+                if sig != statusSig {
+                    statusSig = sig
+                    statuses = Dictionary(rows.map { ($0.id, $0) },
+                                          uniquingKeysWith: { _, last in last })
+                }
             }
             try? await Task.sleep(for: .seconds(9))
         }
@@ -4250,14 +4259,14 @@ struct PanePreviewView: View {
         for path in candidates {
             if let data = try? await client.rawFileData(
                 pane: pane, path: path),
-               let image = UIImage(data: data) {
+               let image = ImageDecode.downsampled(data) {
                 return image
             }
         }
         let name = (source as NSString).lastPathComponent
         if let data = try? await client.uploadData(
             pane: pane, name: name) {
-            return UIImage(data: data)
+            return ImageDecode.downsampled(data)
         }
         return nil
     }
