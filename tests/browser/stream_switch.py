@@ -25,6 +25,7 @@ def main():
             page = browser.new_page(viewport={"width": width, "height": 844}, has_touch=width==390,
                                     service_workers="block")
             reads, errors, opened, answers = [], [], [], []
+            huge = "x" * 70000 + "**tail**"
             page.on("pageerror", lambda error: errors.append(str(error)))
 
             def route(r):
@@ -46,7 +47,8 @@ def main():
                     if shell in path:
                         return r.fulfill(status=409, json={"detail":"no transcript"})
                     return r.fulfill(json={"provider":"hermes", "signature":"agent",
-                                           "messages":[{"role":"assistant","id":"1","text":"agent answer"}]})
+                                           "messages":[{"role":"assistant","id":"0","text":huge},
+                                                       {"role":"assistant","id":"1","text":"agent answer"}]})
                 if path.endswith("/tail"):
                     return r.fulfill(json={"digest":"ok", "text":"ready"})
                 return r.fulfill(json={"items":[], "panes":[], "prefs":{}, "recent":[], "favorites":[]})
@@ -216,6 +218,20 @@ def main():
             page.wait_for_timeout(1700)
             assert len(reads)==before, reads[before:]
             assert len(opened)==page.evaluate("window.closedSockets")==4, (width,len(opened))
+            assert page.locator("#transcript-messages .plain-message").first.text_content()==huge
+            before=len(reads)
+            page.goto("http://tmuxweb.test/?pane=abc123~%252")
+            expect(page.locator("#terminal-host .xterm")).to_be_visible()
+            assert not any(path.endswith("/transcript") for path in reads[before:])
+            button='#workspace-tabs [data-open="abc123~%1"]'
+            page.locator(button).focus()
+            expect(page.locator("#terminal-host .xterm")).to_be_visible()
+            activate("#chat-mode")
+            expect(page.locator("#terminal")).to_contain_text("shell screen")
+            activate(button)
+            expect(page.locator("#transcript-messages")).to_contain_text("agent answer")
+            activate('#workspace-tabs [data-open="abc123~%2"]')
+            expect(page.locator("#terminal")).to_contain_text("shell screen")
             assert not errors, errors
             page.close()
             print(f"{width}px pass", flush=True)

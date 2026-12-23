@@ -932,9 +932,13 @@ def parse_codex(lines, limit, session_id="", mtime=0, checkpoint=None):
     steps = state.get("steps", ToolSteps())
     delivered_question = state.get("question")
     for line in lines:
+        if isinstance(line, _OversizedRow):
+            records.append({"id": "oversize:%s" % line.offset, "role": "status",
+                            "text": "单条记录超过 8 MiB，已跳过。原文保留在会话文件中。"})
+            continue
         try:
             event = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(event, dict):
             continue
@@ -944,6 +948,7 @@ def parse_codex(lines, limit, session_id="", mtime=0, checkpoint=None):
                 pending.clear()
                 if marker["type"] != "task_complete":
                     delivered_question = None
+                    state["turn_boundary"] = True
             if isinstance(marker, dict) and marker.get("type") == "item_completed":
                 item = marker.get("item")
                 if isinstance(item, dict) and item.get("type") == "AgentMessage" and item.get("delivery") == "async":
@@ -998,6 +1003,8 @@ def parse_codex(lines, limit, session_id="", mtime=0, checkpoint=None):
         if payload.get("type") != "message" or payload.get("role") not in ("user", "assistant"):
             continue
         message_id = payload.get("id")
+        if not isinstance(message_id, (str, int)):
+            message_id = None
         text = content_text(payload.get("content"), ("input_text", "output_text", "text"))
         if not text or text.startswith(CODEX_SKIP_PREFIXES):
             continue
@@ -1027,31 +1034,143 @@ def parse_codex(lines, limit, session_id="", mtime=0, checkpoint=None):
 _CODEX_CACHE = OrderedDict()
 _CODEX_LOCK = threading.Lock()
 _CODEX_STRIPES = [threading.Lock() for _ in range(32)]
-_CODEX_HEADER = re.compile(br'^\{"timestamp":"[0-9TZ:.+-]+","type":"([a-z_]+)","payload":\{"type":"([A-Za-z_]+)"')
+_CODEX_HEADER = re.compile(br'^\{"timestamp":"[0-9TZ:.+-]+","type":"([a-z_]+)","payload":\{(?:"type":"([A-Za-z_]+)")?')
+_CODEX_CACHE_BYTES = 64 * 1024 * 1024
+_CODEX_LINE_BYTES = 8 * 1024 * 1024
+_CODEX_COLD = threading.BoundedSemaphore(2)
 
 
-def _codex_appends(handle, remaining):
-    # Freeze this read at the stat boundary even when new events keep arriving.
+class _OversizedRow:
+    def __init__(self, offset):
+        self.offset = offset
+
+
+def _codex_lines(handle, remaining):
+    """Read to the stat boundary. Drain oversized rows without allocating them."""
+    # BufferedReader.readline/tell for each event is costly on remote
+    # filesystems. Keep at most one split row plus the current block.
+    partial = bytearray()
+    row_size = 0
     while remaining > 0:
-        line = handle.readline(remaining)
-        remaining -= len(line)
-        if not line:
-            return
-        if not line.endswith(b"\n"):
-            # The writer may still be halfway through a record.
-            handle.seek(-len(line), os.SEEK_CUR)
-            return
-        # Skip known non-chat envelopes before UTF-8 decoding. Unknown schemas
-        # always take the ordinary JSON parser, including async question events.
+        block = handle.read(min(remaining, 1024 * 1024))
+        if not block:
+            raise TranscriptError("Codex rollout changed during read")
+        remaining -= len(block)
+        rows = block.split(b"\n")
+        tail = rows.pop()
+        pos = handle.tell() - len(block)
+        for line in rows:
+            if row_size:
+                if row_size + len(line) <= _CODEX_LINE_BYTES:
+                    partial.extend(line)
+                    yield bytes(partial)
+                else:
+                    # Never decode a suffix of a huge attachment as an event.
+                    header = _CODEX_HEADER.match(partial)
+                    if not header or header[1] not in (b"compacted", b"token_usage_record", b"world_state"):
+                        yield _OversizedRow(pos - row_size)
+                partial.clear()
+                row_size = 0
+            elif line:
+                yield line
+            pos += len(line) + 1
+        row_size += len(tail)
+        if row_size <= _CODEX_LINE_BYTES:
+            partial.extend(tail)
+    if row_size:
+        handle.seek(-row_size, os.SEEK_CUR)
+
+
+def _codex_appends(handle, remaining, history_only=False):
+    for line in _codex_lines(handle, remaining):
+        if isinstance(line, _OversizedRow):
+            yield line
+            continue
         header = _CODEX_HEADER.match(line)
         if header:
             event, kind = header.groups()
+            if history_only and (event == b"turn_context" or
+                    (event == b"response_item" and kind and kind not in (b"message", b"function_call"))):
+                continue
+            if event in (b"compacted", b"token_usage_record", b"world_state", b"session_meta"):
+                continue
             if event == b"response_item" and kind == b"reasoning":
                 continue
-            if event == b"event_msg" and kind not in (b"task_started", b"task_complete", b"turn_aborted"):
+            if event == b"event_msg" and kind and kind not in (b"task_started", b"task_complete", b"turn_aborted"):
                 if kind != b"item_completed" or b'AgentMessage' not in line:
                     continue
         yield line.decode(errors="replace")
+
+
+def _codex_cold_tail(handle, end, capacity, session_id, mtime):
+    """Start at a complete row near EOF. Only page backwards when the
+    suffix is self-contained for tool calls, model and outstanding questions.
+    Otherwise the caller must use the ordinary forward reader.
+    """
+    block = 8 * 1024 * 1024
+    if end <= 2 * block:
+        return None
+
+    def boundary(stop):
+        handle.seek(max(0, stop - block))
+        if handle.tell():
+            # Discard only a partial row, never an unbounded attachment.
+            if not handle.readline(block // 2).endswith(b"\n"):
+                return None
+        return handle.tell()
+
+    start = boundary(end)
+    if start is None:
+        return None
+    state = {}
+    parse_codex(_codex_appends(handle, end - start), capacity, session_id, mtime, state)
+    if not (state.get("turn_boundary") and state["model"] and
+            any(m["role"] == "user" for m in state["records"])):
+        return None
+    offset = handle.tell()
+    records = state["records"]
+    # Older calls cannot affect the latest user turn. Parse each older block
+    # once and retain just the missing messages. No tool output is cached.
+    while start and len(records) < capacity + 1:
+        stop = start
+        start = boundary(stop)
+        if start is None:
+            return None
+        older = {}
+        parse_codex(_codex_appends(handle, stop - start, history_only=True),
+                    capacity, session_id, mtime, older)
+        if handle.tell() != stop:
+            return None
+        if not older["seen"].isdisjoint(state["seen"]):
+            # Cross-block replay needs the original first-occurrence order.
+            return None
+        state["seen"].update(older["seen"])
+        for message in reversed(older["records"]):
+            records.appendleft(message)
+            if len(records) == capacity + 1:
+                break
+    handle.seek(offset)
+    return state
+
+
+def _codex_weight(state):
+    # Budget the retained objects, not the JSONL size. A chat can exceed a
+    # million characters without losing its checkpoint on every poll.
+    size = sys.getsizeof
+    return (16384 + size(state["seen"]) + sum(map(size, state["seen"])) +
+            sum(size(m) + sum(map(size, m.values())) for m in state["records"]) +
+            sum(size(k) + size(v) + sum(map(size, v.values())) for k, v in state["pending"].items()) +
+            size(state["model"]) + size((state["question"] or {}).get("text")))
+
+
+def _codex_anchor(handle, offset):
+    # A shared old suffix alone doesn't identify a truncated/rebuilt file.
+    samples = []
+    for pos in sorted(set((0, max(0, offset // 2 - 128), max(0, offset - 512)))):
+        handle.seek(pos)
+        samples.append(handle.read(min(512, offset - pos)))
+    handle.seek(offset)
+    return tuple(samples)
 
 
 def _codex_page(path, session_id, limit):
@@ -1067,33 +1186,46 @@ def _codex_page(path, session_id, limit):
         state = {}
         capacity = max(cap, limit_cap(500))
         if cached:
-            old, offset, anchor, previous = cached
+            old, offset, anchor, previous, weight = cached
             appended = stamp[:2] == old[:2] and stat.st_size > old[2] and stat.st_mtime_ns >= old[3]
             if (stamp == old or appended) and previous["records"].maxlen > cap:
-                handle.seek(offset - len(anchor))
-                if handle.read(len(anchor)) == anchor:
+                if stamp == old or _codex_anchor(handle, offset) == anchor:
                     state = previous
-                else:
+                    handle.seek(offset)
+                    capacity = previous["records"].maxlen - 1
+        cold = not state
+        if cold:
+            # Bound concurrent cold scans without delaying a warm reader.
+            with _CODEX_COLD:
+                state = _codex_cold_tail(handle, stat.st_size, capacity, session_id, stat.st_mtime)
+                if state is None:
                     handle.seek(0)
-        # Keep one reusable page for different limits (sidebar, Chat, search).
-        lines = _codex_appends(handle, stat.st_size - handle.tell())
-        page = parse_codex(lines, capacity, session_id, stat.st_mtime, state)
+                    state = {}
+                    lines = _codex_appends(handle, stat.st_size)
+                else:
+                    lines = ()
+                page = parse_codex(lines, capacity, session_id, stat.st_mtime, state)
+        else:
+            start = handle.tell()
+            lines = _codex_appends(handle, stat.st_size - start)
+            page = parse_codex(lines, capacity, session_id, stat.st_mtime, state)
         offset = handle.tell()
-        handle.seek(max(0, offset - 512))
-        anchor = handle.read(min(512, offset))
+        if cold or offset != start:
+            anchor = _codex_anchor(handle, offset)
+            weight = _codex_weight(state)
         visible = state
-        if offset < stat.st_size:
+        if 0 < stat.st_size - offset <= _CODEX_LINE_BYTES:
             # A valid final line without a newline must remain visible, but
             # never commit a partial line into the append checkpoint.
             visible = copy.deepcopy(state)
             page = parse_codex([handle.readline(stat.st_size - offset).decode(errors="replace")], capacity,
                                session_id, stat.st_mtime, visible)
-        if (len(state["seen"]) <= 20000 and len(state["pending"]) <= 32 and
-                sum(len(m["text"]) for m in state["records"]) <= 1000000):
+        if weight <= _CODEX_CACHE_BYTES // 2:
             with _CODEX_LOCK:
-                _CODEX_CACHE[key] = stamp, offset, anchor, state
-                while len(_CODEX_CACHE) > 12:
-                    _CODEX_CACHE.popitem(last=False)
+                _CODEX_CACHE[key] = stamp, offset, anchor, state, weight
+                used = sum(entry[-1] for entry in _CODEX_CACHE.values())
+                while len(_CODEX_CACHE) > 64 or used > _CODEX_CACHE_BYTES:
+                    used -= _CODEX_CACHE.popitem(last=False)[1][-1]
         page["has_more"] = page["has_more"] or len(page["messages"]) > cap
         page["messages"] = page["messages"][-cap:]
         if page.get("tool_steps"):

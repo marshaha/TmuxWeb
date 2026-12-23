@@ -13,7 +13,7 @@ window.TmuxWorkspaceTabs = (() => {
     const tabs=new Map();
     for(const entry of (Array.isArray(cache)?cache:[]).slice(-10)){
       const id=typeof entry==='string'?entry:entry?.id;
-      if(typeof id==='string' && id)tabs.set(id,entry?.mode==='terminal'?'terminal':'chat');
+      if(typeof id==='string' && id)tabs.set(id,['chat','terminal'].includes(entry?.mode)?entry.mode:null);
     }
     let recent=[...tabs.keys()], seed=[...recent], lastVisit=null;
     let queue=read(cacheKey+'-pending',[]), busy=false, retry=0;
@@ -23,7 +23,7 @@ window.TmuxWorkspaceTabs = (() => {
     }
     function apply(op){
       if(op.visit){
-        if(!tabs.has(op.visit))tabs.set(op.visit,'chat');
+        if(!tabs.has(op.visit))tabs.set(op.visit,null);
         recent=recent.filter(id=>id!==op.visit);
         recent.push(op.visit);
         if(recent.length>10)tabs.delete(recent.shift());
@@ -47,7 +47,7 @@ window.TmuxWorkspaceTabs = (() => {
         seed=[];
         const modes=new Map(tabs);
         tabs.clear();
-        for(const id of remote.tabs)tabs.set(id,modes.get(id)||'chat');
+        for(const id of remote.tabs)tabs.set(id,modes.get(id)||null);
         recent=remote.recent.slice();
         for(const change of queue)apply(change);
         // A close on another device need not interrupt a conversation open here.

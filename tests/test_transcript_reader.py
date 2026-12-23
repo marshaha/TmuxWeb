@@ -379,6 +379,75 @@ class FixtureTests(unittest.TestCase):
 
 
 class PagingTests(unittest.TestCase):
+    def test_large_codex_tail_matches_full_replay_and_reads_only_appends(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"session.jsonl"
+            def row(event, **payload):
+                return json.dumps(dict(timestamp="2026-01-01T00:00:00Z",type=event,payload=payload),
+                                  separators=(",",":"))+"\n"
+            def message(i):
+                return row("response_item",type="message",role="user" if i%20==0 else "assistant",
+                           id=str(i),content=[{"type":"text","text":"消息"+str(i)}])
+            pad = row("response_item",type="reasoning",text="z"*65536)
+            with path.open("w") as f:
+                for i in range(660):
+                    if i%3==0:
+                        f.write(pad)
+                    if i%20==0:
+                        f.write(row("event_msg",type="task_started"))
+                        f.write(row("turn_context",model="test"))
+                    f.write(message(i))
+                f.write(pad*64)
+                f.write(row("response_item",type="function_call",name="exec_command",call_id="tool"))
+                f.write(row("response_item",type="function_call",name="request_user_input",call_id="ask",
+                            arguments={"questions":[{"question":"OK?"}]}))
+            def page(n=500):
+                return transcript_reader._codex_page(path,"test",n)
+            with path.open() as f:
+                expected=transcript_reader.parse_codex(f,500,"test",path.stat().st_mtime)
+            with unittest.mock.patch.object(transcript_reader,"_codex_appends",
+                                            wraps=transcript_reader._codex_appends) as read:
+                self.assertEqual(page(),expected)
+                self.assertGreater(len(read.call_args_list),1)
+                self.assertLess(sum(call[0][1] for call in read.call_args_list),path.stat().st_size)
+                extra=row("response_item",type="function_call_output",call_id="ask",output="ok")
+                with path.open("a") as f:
+                    f.write(extra)
+                self.assertEqual(page(30)["open_questions"],[])
+                self.assertEqual(read.call_args[0][1],len(extra))
+                self.assertEqual(page()["messages"],expected["messages"])
+                self.assertEqual(read.call_args[0][1],0)
+
+    def test_codex_large_page_stays_warm_and_rewrite_checks_more_than_suffix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"large.jsonl"
+            def row(i, text):
+                return json.dumps(dict(type="response_item",payload=dict(
+                    type="message",id=str(i),role="user",content=[dict(type="input_text",text=text)])))+"\n"
+            tail=row(2,"x"*1000100)
+            path.write_text(row(1,"old")+tail)
+            def page():
+                return transcript_reader._codex_page(path,"large",10)
+            self.assertEqual(page()["messages"][0]["text"],"old")
+            with unittest.mock.patch.object(transcript_reader.json,"loads",side_effect=AssertionError("cold")):
+                self.assertEqual(len(page()["messages"]),2)
+            path.write_text(row(1,"new")+tail+row(3,"appended"))
+            self.assertEqual(page()["messages"][0]["text"],"new")
+
+    def test_codex_incomplete_huge_row_recovers_at_real_newline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"test.jsonl"
+            msg=json.dumps({"type":"response_item","payload":{"id":"x","type":"message","role":"user",
+                             "content":[{"type":"text","text":"visible"}]}})
+            path.write_text('{"unknown":"'+"q"*(9*1024*1024))
+            def page():
+                return transcript_reader._codex_page(path,"test",10)
+            self.assertEqual(page()["messages"],[])
+            with path.open("a") as f:
+                f.write('"}\n'+msg+"\n")
+            self.assertEqual([m["role"] for m in page()["messages"]],["status","user"])
+            self.assertEqual(page()["messages"][-1]["text"],"visible")
+
     def test_codex_checkpoint_appends_partial_lines_and_rotation(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/"session.jsonl"

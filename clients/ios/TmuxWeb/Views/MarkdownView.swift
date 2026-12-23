@@ -31,6 +31,13 @@ var compact = false
 var onQuote: ((String) -> Void)? = nil
 
 var body: some View {
+if text.count > 65536 {
+// Web huge-message guard: plain text, no Markdown tree.
+SelectableText(attributed: AttributedString(text),
+               font: .systemFont(ofSize: compact ? 12 : 15.5),
+               lineSpacing: compact ? 1.5 : 3, onQuote: onQuote)
+.frame(maxWidth:.infinity, alignment:.leading)
+} else {
 VStack(alignment:.leading, spacing: compact ? 3 : 5) {
 ForEach(Array(MarkdownBlock.cachedParse(text).enumerated()), id: \.offset) { _, block in
 blockView(block)
@@ -39,6 +46,7 @@ blockView(block)
 .frame(maxWidth:.infinity, alignment:.leading)
 .font(.system(size: compact ? 12 : 15.5))
 .lineSpacing(compact ? 1.5 : 3)
+}
 }
 
 @ViewBuilder

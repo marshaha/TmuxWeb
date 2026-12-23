@@ -50,7 +50,8 @@
   if (share.hosts) early.set('/api/hosts',Promise.resolve(json(share.hosts)));
   else ahead('/api/hosts');
   const opening = new URLSearchParams(location.search).get('pane') || share.pane;
-  if (opening && held.has('chat')) {
+  const mode = new URLSearchParams(location.search).get('mode');
+  if (opening && held.has('chat') && (mode === 'chat' || !held.has('terminal'))) {
     let saved = false;
     try { saved = !!localStorage.getItem('tmuxweb.cache.tx.' + share.slug + '~' + opening); } catch {}
     // With a saved copy the console asks only whether it changed; without one it needs the page of messages.
