@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.108.30
+
+- iOS 横屏分页栏折叠/展开（对齐 Web #tabs-toggle）：横屏 horizontal tab 条下方加居中胶囊把手，点按折叠分页栏给 Chat/终端全高（折叠后只剩把手行并显示「分页栏」字样提示，点按展开回来），spring 动画，折叠状态持久化（landscapeTabsHidden，对应 Web tmux-tabs-hidden）。App 版本 0.108.30。
+
 ## 0.108.29
 
 - 修复远端 `$HOME` 目录 shell word 与测试期望不一致（HomeDirectoryWordTests 2 FAIL）：余段统一单引号拼成 `"$HOME"'/workspace'`（此前 `shlex.quote` 对安全余段不加引号），含单引号路径正确转义。App 版本 0.108.29。
