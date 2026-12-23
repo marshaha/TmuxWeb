@@ -357,3 +357,82 @@ extension View {
                                          failed: failed))
     }
 }
+
+/// Theme mark shown beside the message timestamp under each
+/// bubble (web momo: bunny avatar before .msg-actions).
+/// Vector-only, 16pt, no image decode — perf-neutral.
+struct ThemeFooterIcon: View {
+    let theme: AppTheme
+
+    var body: some View {
+        if theme == .momo {
+            BunnyIcon()
+                .stroke(theme.accentColor,
+                        style: StrokeStyle(lineWidth: 1.4,
+                                           lineCap: .round))
+                .frame(width: 16, height: 16)
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: theme.footerSymbol)
+                .font(.system(size: 10))
+                .foregroundStyle(theme.accentColor.opacity(0.75))
+                .frame(width: 16, height: 16)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+extension AppTheme {
+    var footerSymbol: String {
+        switch self {
+        case .orca: return "water.waves"
+        case .warm: return "sun.max"
+        case .chatgpt: return "sparkles"
+        case .claude, .claudeCode: return "asterisk"
+        case .github: return "chevron.left.forwardslash.chevron.right"
+        case .night: return "moon.stars"
+        case .momo: return "hare"
+        case .studio: return "leaf"
+        }
+    }
+}
+
+/// Web --momo-avatar SVG, redrawn as a Shape: two ears, rounded
+/// face, dot eyes, small mouth.
+struct BunnyIcon: Shape {
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width, h = rect.height
+        func x(_ v: CGFloat) -> CGFloat { rect.minX + v / 24 * w }
+        func y(_ v: CGFloat) -> CGFloat { rect.minY + v / 24 * h }
+        var p = Path()
+        // Ears
+        p.move(to: CGPoint(x: x(7), y: y(9)))
+        p.addCurve(to: CGPoint(x: x(6.5), y: y(2)),
+                   control1: CGPoint(x: x(5), y: y(7)),
+                   control2: CGPoint(x: x(4), y: y(2)))
+        p.addCurve(to: CGPoint(x: x(10), y: y(7)),
+                   control1: CGPoint(x: x(8.5), y: y(2)),
+                   control2: CGPoint(x: x(9.5), y: y(5)))
+        p.move(to: CGPoint(x: x(14), y: y(7)))
+        p.addCurve(to: CGPoint(x: x(17.5), y: y(2)),
+                   control1: CGPoint(x: x(14.5), y: y(5)),
+                   control2: CGPoint(x: x(15.5), y: y(2)))
+        p.addCurve(to: CGPoint(x: x(17), y: y(9)),
+                   control1: CGPoint(x: x(20), y: y(2)),
+                   control2: CGPoint(x: x(19), y: y(7)))
+        // Face
+        p.addRoundedRect(
+            in: CGRect(x: x(3), y: y(8), width: w * 18 / 24,
+                       height: h * 12 / 24),
+            cornerSize: CGSize(width: w * 6 / 24, height: h * 6 / 24))
+        // Eyes + mouth
+        p.move(to: CGPoint(x: x(8.5), y: y(13)))
+        p.addLine(to: CGPoint(x: x(8.6), y: y(13)))
+        p.move(to: CGPoint(x: x(15.5), y: y(13)))
+        p.addLine(to: CGPoint(x: x(15.6), y: y(13)))
+        p.move(to: CGPoint(x: x(11), y: y(16)))
+        p.addQuadCurve(to: CGPoint(x: x(13), y: y(16)),
+                       control: CGPoint(x: x(12), y: y(17)))
+        return p
+    }
+}

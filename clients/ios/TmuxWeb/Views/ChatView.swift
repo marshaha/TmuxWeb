@@ -3006,6 +3006,7 @@ struct MessageRow: View, Equatable {
             && lhs.highlighted == rhs.highlighted
             && lhs.highlightPieces == rhs.highlightPieces
             && lhs.highlightStrong == rhs.highlightStrong
+            && lhs.themeRaw == rhs.themeRaw
     }
 
     let client: APIClient
@@ -3019,6 +3020,7 @@ struct MessageRow: View, Equatable {
     var onQuote: ((String) -> Void)?
     /// 「复制全部」success feedback, reverts after 1.4s (web
     /// copyFeedback timer).
+    @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
     @State private var copiedAll = false
     @State private var copyResetTask: Task<Void, Never>?
 
@@ -3369,9 +3371,13 @@ struct MessageRow: View, Equatable {
     @ViewBuilder
     private var timestampLabel: some View {
         if let date = Self.parseTimestamp(message.timestamp) {
-            Text(date, format: .dateTime.hour().minute())
-                .font(.caption2.monospaced())
-                .foregroundStyle(.tertiary)
+            HStack(spacing: 4) {
+                ThemeFooterIcon(
+                    theme: AppTheme(rawValue: themeRaw) ?? .warm)
+                Text(date, format: .dateTime.hour().minute())
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+            }
         }
     }
 
