@@ -1,8 +1,12 @@
 # Changelog
 
-## 0.108.31
+## 0.109.1
 
-- iOS 横屏分页栏折叠/展开（对齐 Web #tabs-toggle）：横屏 horizontal tab 条下方加居中胶囊把手，点按折叠分页栏给 Chat/终端全高（折叠后只剩把手行并显示「分页栏」字样提示，点按展开回来），spring 动画，折叠状态持久化（landscapeTabsHidden，对应 Web tmux-tabs-hidden）。吸收 main 0.108.30。App 版本 0.108.31。
+- iOS 横屏分页栏折叠/展开（对齐 Web #tabs-toggle）：横屏 horizontal tab 条下方加居中胶囊把手，点按折叠分页栏给 Chat/终端全高（折叠后只剩把手行并显示「分页栏」字样提示，点按展开回来），spring 动画，折叠状态持久化（landscapeTabsHidden，对应 Web tmux-tabs-hidden）。吸收 main 0.109.0。App 版本 0.109.1。
+
+## 0.109.0
+
+- 普通 shell 的 Chat 根据提示符分开展示命令和输出，高亮命令、参数和管道。可切换原文，无法识别时保留抓屏。画面更新提示沿用已有 WebSocket，不增加轮询。
 
 ## 0.108.30
 

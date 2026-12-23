@@ -815,3 +815,21 @@ color:var(--muted);font-size:11px;cursor:pointer;line-height:1}
 .tool-steps .tool-name{flex:1;min-width:0;overflow-wrap:anywhere}
 .tool-steps .chat-activity-row span+span{flex:none;white-space:nowrap;font-size:11.5px}
 @media(pointer:coarse){.tool-steps summary{min-height:40px}}
+
+/* Plain shell fallback in Chat. The interactive terminal owns its own surface. */
+#message-shell .agent-label{flex-wrap:wrap;gap:6px 9px}
+#message-shell #agent-name{min-width:0;overflow-wrap:anywhere}
+#message-shell .shell-toggle{margin-inline-start:auto;max-width:100%;padding:6px 11px;
+  font:inherit;color:var(--ink);border:1px solid var(--line);border-radius:12px;background:var(--card);cursor:pointer}
+#message-shell [hidden]{display:none}
+.shell-chat{max-width:900px;margin-inline:auto}
+.shell-chat .chat-message>:is(.chat-bubble,.assistant-body){min-width:0;box-sizing:border-box;max-width:94%}
+.shell-chat .chat-message.user>.chat-bubble{background:var(--bubble)}
+.shell-chat .chat-message pre,.shell-chat .chat-message pre code{
+  display:block;max-width:100%;margin:0;padding:0;border:0;background:none;color:inherit;
+  white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal;tab-size:4;
+  font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
+.shell-chat .sh-bin,.shell-chat .sh-op{font-weight:700;color:var(--accent)}
+.shell-chat .sh-flag{color:light-dark(#255ea5,#91c7ff)}
+.shell-chat .sh-str{color:light-dark(#176839,#8bdda7)}
+.shell-chat .shell-prompt{color:var(--muted);font:12px/1.6 ui-monospace,monospace;overflow-wrap:anywhere}

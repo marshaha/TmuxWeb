@@ -3237,7 +3237,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       box.hidden=!(state.mode==='chat'&&!!state.selected);
       box.classList.toggle('working',working||loading);
       const dshDoing=dshPane(state.selected)&&dshState.running?(dshState.label||'thinking'):'';
-      const label=loading?loadingLabel():dshDoing?dshDoing:asleep?(window.TmuxShare&&!window.TmuxShare.grants.includes('input')?'已休眠':'已休眠 · 正在唤醒原会话'):waitingForKimiCache()?'等待 Kimi 缓存选择':waitingForCommandApproval()?'等待命令审批':working?'thinking':'idle';
+      const label=loading?loadingLabel():state.screenStatus?state.screenStatus:dshDoing?dshDoing:asleep?(window.TmuxShare&&!window.TmuxShare.grants.includes('input')?'已休眠':'已休眠 · 正在唤醒原会话'):waitingForKimiCache()?'等待 Kimi 缓存选择':waitingForCommandApproval()?'等待命令审批':working?'thinking':'idle';
       if($('agent-progress-label').textContent!==label)$('agent-progress-label').textContent=label;
       $('agent-progress-elapsed').textContent=loading?loadingDetail():(working?humanElapsed(sinceSeconds(state.waitingSince)):'');
       box.title=loading?loadCard.label:'';
@@ -4556,6 +4556,17 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }
     return text;
   }
+  let shellChat;
+  function renderRawCapture(text){
+    // ANSI spans and per-cell table markup can otherwise exceed the chat DOM budget.
+    let cells=0,escapes=0;
+    for(const line of text.split('\n')){
+      if(/[┌┬┐├┼┤└┴┘│─]/u.test(line))cells+=line.length+1;
+      escapes+=line.split('\x1b').length-1;
+      if(cells+escapes*2>4800){term.textContent=stripAnsi(text);return;}
+    }
+    term.innerHTML=renderCapture(text);
+  }
   function queueCapture(content){state.capturePending=content;if(state.captureTimer)return;
     const wait=Math.max(0,CAPTURE_PAINT_MS-(performance.now()-(state.capturePainted||0)));
     state.captureTimer=setTimeout(paintCapture,wait);}
@@ -4563,15 +4574,30 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(content==null||state.mode!=='chat'||document.hidden)return;
     const follow=state.stick&&atBottom(),oldTop=scroll.scrollTop,oldHeight=scroll.scrollHeight;
     state.capturePainted=performance.now();
-    term.innerHTML=renderCapture(trimCapture(content));
+    const pane=state.panes.find(p=>p.id===state.selected);
+    const text=trimCapture(content);
+    shellChat ||= window.TmuxShellChat.create(term,renderRawCapture,fitCapture);
+    const changed=shellChat.paint(pane?.command,text,stripAnsi(text));
+    if(changed||!state.screenStatus){
+      const label=state.screenStatus?'画面有更新':'已同步';
+      setScreenStatus(label);
+      state.screenTimer=setTimeout(()=>setScreenStatus('画面暂无变化'),4500);
+    }
     hideLoadCard();
-    fitCapture();showError('');
+    showError('');
     if(follow){scroll.scrollTop=scroll.scrollHeight;state.stick=true;$('jump').style.display='none';}
     else{scroll.scrollTop=oldTop+(scroll.scrollHeight-oldHeight);state.stick=false;$('jump').style.display='block';}}
-  function fitCapture(){const p=state.panes.find(x=>x.id===state.selected);if(!p||!term.parentElement)return;const available=term.parentElement.clientWidth-44,base=7.83,columns=Math.max(p.width||120,20),ideal=Math.floor(available/columns),size=Math.max(8,Math.min(13,ideal/base*13));if(state.captureFitWidth===available&&state.captureFitSize===size)return;state.captureFitWidth=available;state.captureFitSize=size;term.style.fontSize=size+'px';}
+  function fitCapture(){if(term.parentElement?.hidden)return;const p=state.panes.find(x=>x.id===state.selected);if(!p||!term.parentElement)return;const available=term.parentElement.clientWidth-44,base=7.83,columns=Math.max(p.width||120,20),ideal=Math.floor(available/columns),size=Math.max(8,Math.min(13,ideal/base*13));if(state.captureFitWidth===available&&state.captureFitSize===size)return;state.captureFitWidth=available;state.captureFitSize=size;term.style.fontSize=size+'px';}
   let capturePane=null,captureRetry=null;
+  function setScreenStatus(label){
+    clearTimeout(state.screenTimer);
+    state.screenStatus=label;
+    if(!loadingActive())$('agent-progress-label').textContent=label;
+  }
   function stopCapture(pause=false){
-    if(!pause)capturePane=null;
+    clearTimeout(state.screenTimer);
+    state.screenStatus='';
+    if(!pause){capturePane=null;shellChat?.reset();}
     clearTimeout(captureRetry);captureRetry=null;
     clearTimeout(state.captureTimer);state.captureTimer=null;
     state.capturePending=null;state.capturePainted=0;
@@ -4589,6 +4615,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function openCapture(){
     const id=capturePane;
     if(!id||state.selected!==id||state.mode!=='chat'||document.hidden||state.ws)return;
+    state.screenStatus='';
     showLoadCard(id);
     const proto=location.protocol==='https:'?'wss':'ws';
     const ws=new WebSocket(`${proto}://${location.host}/ws/panes/${encodeURIComponent(id)}`);
@@ -4605,7 +4632,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     };
     ws.onclose=()=>{
       if(!current())return;
-      state.ws=null;$('status-dot').className='status-dot';$('status-text').textContent='重连中…';
+      state.ws=null;setScreenStatus('重连中…');$('status-dot').className='status-dot';$('status-text').textContent='重连中…';
       captureRetry=setTimeout(openCapture,1500);
     };
     ws.onerror=()=>{if(current())showError('实时连接失败，正在重试');};

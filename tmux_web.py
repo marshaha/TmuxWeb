@@ -230,6 +230,7 @@ CONSOLE_BUNDLE_SOURCES = (
     ("assets", "composer-files.js"),
     ("assets", "path-links.js"),
     ("assets", "terminal-selection.js"),
+    ("assets", "shell-chat.js"),
     ("assets", "chat-handoff.js"),
     ("assets", "prompt-card.js"),
     ("assets", "harness-interactions.js"),
