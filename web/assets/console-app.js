@@ -3486,6 +3486,18 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if (isMobile()) closeSidebar();
   }
   let paneSelection=0;
+  function defaultPaneMode(id,mode){
+    const pane=state.panes.find(p=>p.id===id);
+    if(!pane||dshPane(id)||relayView?.pane===id||pane.capabilities?.terminal===false||
+       (window.TmuxShare&&!window.TmuxShare.grants?.includes('terminal')))return 'chat';
+    const chosen=mode||openTabs.get(id);
+    if(chosen)return chosen;
+    if(pane.sleep_session||pane.bot_chat||launchingAgent(id))return 'chat';
+    if(typeof pane.capabilities?.transcript==='boolean')return pane.capabilities.transcript?'chat':'terminal';
+    // Older hosts may omit capabilities. Directory and prompt text change on cd.
+    const command=String(pane.command||'').split('/').pop();
+    return pane.provider||/^(codex|claude|hermes|kimi)(?:\.exe)?$/i.test(command)?'chat':'terminal';
+  }
   function selectPane(id,{remember=true,mode,fromTab=false}={}){
     window.TmuxPanePreview?.hide();
     if (id !== state.selected) {restoreChatNavigation();closeMarkdownViewer(false);}
@@ -3499,7 +3511,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     setTimeout(syncAttachments,0);if(window.TmuxRecents){TmuxRecents.touch(id);TmuxRecents.markActive(id);}closeConnections();state.questionNotice=null;state.questionPane=null;state.selected=id;
     $('main').toggleAttribute('data-native-chat',dshPane(id));
     $('attach').title=dshPane(id)?'添加附件到当前 dsh 对话':'添加附件（存到 pane 目录下的 upload_files）';
-    applyViewMode(dshPane(id)?'chat':(relayView && relayView.pane===id ? 'chat' : mode) || openTabs.get(id) || 'chat');
+    applyViewMode(defaultPaneMode(id,mode));
     if(remember){state.wantedPane=null;state.wantedMode=null;rememberPane(id);}
     $('main').toggleAttribute('data-chat-empty',!id);trackWorkspaceTab(fromTab!=='pointer');showOutbound([],[],0);state.stateAt=0;state.transcriptSession=null;state.hibernated=false;refreshPaneStates();state.transcriptProvider='';syncNativeForm();if(window.TmuxPrompt)TmuxPrompt.refresh();state.transcriptMtime=null;state.transcriptSession=null;state.transcriptSig=null;state.transcriptMessages=[];state.transcriptLimit=TRANSCRIPT_PAGE;state.hasMore=false;state.loadingEarlier=false;state.waiting=false;state.waitingSince=null;$('transcript').classList.remove('active');syncProgress();if(state.filesPane&&state.filesPane!==id){state.filesPane=null;state.filesData=null;state.filesPath=null;$('file-list').innerHTML='';showPath('');state.filesPicked.clear();syncFileSelection();$('file-host').textContent='';$('file-host').hidden=true;setFileStatus('');}renderList();term.textContent='';$('transcript-messages').innerHTML='';state.renderedMessages=new Map();$('message-shell').hidden=!id;$('empty').style.display=id?'none':'grid';input.disabled=!id;send.disabled=!id;if($('inspect-interaction'))$('inspect-interaction').disabled=!id;input.value=id?(state.drafts.get(id)||''):'';$('status-dot').className='status-dot';$('status-text').textContent=id?'连接中…':'未连接';if(!id){paintChatTitle();paintChatLanding();$('selected-title').textContent='选择一个会话';document.title='Tmux Chat';$('selected-number').hidden=true;$('selected-sub').textContent='从左侧选择 tmux pane';syncFavButton();const ab=$('agents-button');if(ab)ab.disabled=true;if(window.TmuxAgents)TmuxAgents.close();
       const sb=$('chat-search-button');if(sb)sb.disabled=true;if(window.TmuxChatSearch)TmuxChatSearch.close();return;}const p=state.panes.find(x=>x.id===id);const num=$('selected-number');if(num){num.hidden=!p.number;num.textContent=p.number?paneLabel(p):'';num.title=p.number?`窗口编号 ${paneLabel(p)}（relay 里可以直接写这个）`:'';}paintChatTitle();paintPaneHeader(p);$('agent-name').textContent=p.command;$('agent-mark').textContent=(p.command||'T')[0].toUpperCase();$('share-button').disabled=!(p.capabilities&&p.capabilities.share);$('agents-button').disabled=false;if(window.TmuxAgents&&!dshPane(id))TmuxAgents.refresh();
@@ -3926,7 +3938,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const revision=[message.role,message.timestamp,message.text,message.files,receipt,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.received_at,senderCall?.status,senderCall?.return_state,senderCall?.progress,message.relay_return?.id, message.relay_return?.body, message.relay_receipt?.id, message.relay_receipt?.task_stage, senderCall?.task_stage,
         message.relay_receipt && relayPaneLabel(message.relay_receipt.parent),
         message.relay_receipt && relayPaneLabel(message.relay_receipt.child)];
-      append(id,revision,()=>transcriptBubble(message,false,receipt,senderCall,wire),()=>transcriptBubble(message,true,receipt,senderCall,wire));
+      // Avoid building a huge Markdown tree before the DOM budget can apply.
+      const huge=typeof message.text==='string' && message.text.length>65536;
+      append(id,revision,()=>transcriptBubble(message,huge,receipt,senderCall,wire),()=>transcriptBubble(message,true,receipt,senderCall,wire));
     }
     for(const [id,item] of before){
       if(next.get(id)===item)continue;
@@ -4003,7 +4017,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       script.onerror=()=>reject(new Error('无法加载 mermaid'));document.head.appendChild(script);});
     return mermaidLoading;}
   function enhanceBlocks(root,{diagrams=true}={}){root.querySelectorAll('article.assistant .assistant-body').forEach(body=>{
-    body.querySelectorAll('pre').forEach(pre=>{if(pre.closest('.block-wrap'))return;
+    body.querySelectorAll('pre').forEach(pre=>{if(pre.closest('.block-wrap,.plain-message'))return;
       const code=pre.querySelector('code')||pre,source=code.textContent||'',
         lang=(code.className.match(CODE_LANG_RE)||[])[1]||'';
       if(lang==='mermaid' && diagrams){const wrap=blockShell('mermaid','mermaid');wrap.dataset.source=source;

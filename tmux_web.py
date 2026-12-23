@@ -4449,8 +4449,8 @@ def create_app(
             chat_attention.visit(actual)
             if transport is tmux and "input" in grants["scopes"] and fed_policy.allows("input"):
                 wake_for_chat(pane, transport)
-            payload = await asyncio.to_thread(transport.transcript, actual_id,
-                                              max(1, min(limit, 1000)), False, pane)
+            payload = await read_pane_transcript(actual, pane, max(1, min(limit, 1000)), False,
+                                                 target=(transport, actual_id), fed_agent=prefer_agent)
         except (TmuxError, RuntimeError, OSError, ValueError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         return without_step_previews(payload)
@@ -8379,15 +8379,18 @@ def create_app(
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         return await asyncio.shield(task)
 
-    transcript_reads: dict[tuple[str, int, str], asyncio.Task] = {}
+    transcript_reads: dict[tuple, asyncio.Task] = {}
     transcript_read_slots = asyncio.Semaphore(8)
 
-    async def read_pane_transcript(pane_id: str, pane: dict, limit: int, refresh: bool, *, target=None) -> dict:
+    async def read_pane_transcript(pane_id: str, pane: dict, limit: int, refresh: bool, *, target=None,
+                                   fed_agent: bool | None = None) -> dict:
         async def read():
             def load():
                 transport, actual = target or pane_transport(pane_id)
                 args = (actual, limit, True) if refresh else (actual, limit)
                 data = transport.transcript(*args, pane=pane)
+                if fed_agent is not None:
+                    return data  # Keep the child API free of local waiting hints.
                 return with_waiting_hint(data, pane if pane.get("host_id") in (None, "localhost") else None)
 
             async with transcript_read_slots:
@@ -8395,7 +8398,9 @@ def create_app(
 
         if refresh:
             return await read()
-        key = (pane_id, limit, pane.get("bot_chat", ""))
+        # A federated viewer must pass its own grants check first. Never join
+        # another transport, a previous pane incarnation or an owner request.
+        key = (pane_id, limit, pane.get("bot_chat", ""), pane.get("pane_pid"), fed_agent)
         task = transcript_reads.get(key)
         if task is None:
             async def shared_read():

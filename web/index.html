@@ -42,9 +42,11 @@
       if(params.has('project')||params.has('relay'))return;
       ask('/api/hosts');
       const pane=(params.get('pane')||localStorage.getItem('tmux-last-pane')||'').trim();
-      const mode=params.get('mode')||localStorage.getItem('tmux-web-mode');
+      // A pane ID alone might open a terminal. Only prefetch a known Chat.
+      const saved=JSON.parse(sessionStorage.getItem('tmux-workspace-tabs')||'[]');
+      const mode=params.get('mode')||(Array.isArray(saved)&&saved.find(tab=>tab?.id===pane)?.mode);
       // With a saved copy the console only asks whether it changed; without one it needs the page of messages.
-      if(pane&&!pane.startsWith('dsh:')&&mode!=='terminal'&&!localStorage.getItem('tmuxweb.cache.tx.'+pane))
+      if(pane&&!pane.startsWith('dsh:')&&mode==='chat'&&!localStorage.getItem('tmuxweb.cache.tx.'+pane))
         ask('/api/panes/'+encodeURIComponent(pane)+'/transcript?limit=300');
     }catch{}
   })();</script>

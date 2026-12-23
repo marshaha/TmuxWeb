@@ -644,6 +644,35 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(self.client.delete(f"/api/fed/tokens/{issued['id']}").status_code, 200)
         self.assertEqual(self.client.get("/api/fed/panes", headers=headers).status_code, 401)
 
+    def test_parallel_federated_transcript_reads_share_authorized_work(self):
+        import asyncio
+        import httpx
+        import time
+        from unittest.mock import patch
+        token = self.client.post("/api/fed/tokens", json={"label":"peer", "scopes":["view"],
+                                                         "panes":["%4"]}).json()["token"]
+        calls = []
+
+        def read(self, pane_id, limit, **kwargs):
+            calls.append((pane_id,limit))
+            time.sleep(0.12)
+            return {"messages":[], "tool_steps":{"items":[{"name":"tool","preview":"private"}]}}
+
+        async def fetch():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.client.app),
+                                         base_url="http://testserver") as client:
+                return await asyncio.gather(*[
+                    client.get("/api/fed/panes/%254/transcript",
+                               headers={"Authorization":"Bearer "+(token if i else "invalid")})
+                    for i in range(17)])
+        with patch.object(FakeTmux,"transcript",read):
+            results = asyncio.run(fetch())
+        self.assertEqual(results[0].status_code,401)
+        self.assertEqual(calls,[("%4",200)])
+        for reply in results[1:]:
+            self.assertEqual(reply.status_code,200)
+            self.assertEqual(reply.json(),{"messages":[],"tool_steps":{"items":[{"name":"tool"}]}})
+
     def test_a_shared_subset_hides_the_other_panes(self):
         issued = self.client.post("/api/fed/tokens",
                                   json={"label": "robo", "scopes": ["view"], "panes": ["%4"]}).json()
