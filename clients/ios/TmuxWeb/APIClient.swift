@@ -5,6 +5,11 @@ enum APIError: LocalizedError {
     case http(Int, String)
     case badURL
 
+    var statusCode: Int? {
+        if case .http(let code, _) = self { return code }
+        return nil
+    }
+
     var errorDescription: String? {
         switch self {
         case .unauthorized: return "凭据失效，请重新配置服务器"
@@ -277,6 +282,24 @@ final class APIClient {
     }
 
     // MARK: - terminal
+
+    /// Capture stream (Web /ws/panes): server digest + backoff,
+    /// frames carry content + cursor/question. Replaces 1.5s
+    /// REST tail polling for shell-chat panes.
+    func captureSocket(pane: Pane) throws -> URLSessionWebSocketTask {
+        var comps = URLComponents(url: config.baseURL, resolvingAgainstBaseURL: false)
+        comps?.scheme = (config.baseURL.scheme == "https") ? "wss" : "ws"
+        comps?.percentEncodedPath = "/ws/panes/\(pane.encodedId)".preservingEscapesEncodedPath
+        guard let url = comps?.url else { throw APIError.badURL }
+        return session.webSocketTask(with: url)
+    }
+
+    /// Answer a server-verified shell prompt (explicit submit).
+    func shellAnswer(pane: Pane, observed: String, answer: String) async throws {
+        try await sendVoid(try request(
+            "/api/panes/\(pane.encodedId)/shell-answer", method: "POST",
+            jsonBody: ["observed": observed, "answer": answer]))
+    }
 
     func terminalSocket(pane: Pane, cols: Int, rows: Int) throws -> URLSessionWebSocketTask {
         var comps = URLComponents(url: config.baseURL, resolvingAgainstBaseURL: false)

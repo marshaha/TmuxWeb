@@ -195,6 +195,13 @@ struct Pane: Decodable, Identifiable, Hashable {
 
     var hasChat: Bool { capabilities?.transcript ?? (provider != nil) }
 
+    /// Chat can be opened manually even without a transcript:
+    /// shell/foreground panes render the capture conversation
+    /// (Web defaultPaneMode still defaults those to terminal).
+    var canOpenChat: Bool {
+        hasChat || isBot || ShellChat.isCaptureCommand(command)
+    }
+
     /// Web live-tail availability: shown unless the pane
     /// explicitly reports no terminal capability.
     var hasTerminal: Bool { capabilities?.terminal != false }

@@ -4343,6 +4343,7 @@ struct PaneDetailView: View {
     /// instead of popping back to the list (web tab, mobile form).
     @State private var currentPane: Pane
     @State private var tab: Tab
+    @State private var suppressModePersist = false
     @State private var showFiles = false
     @State private var showModels = false
     @State private var showShares = false
@@ -4361,6 +4362,22 @@ struct PaneDetailView: View {
     @Environment(\.dismiss) private var dismiss
 
     enum Tab { case chat, terminal }
+
+    /// Web defaultPaneMode (0.110.1): no structured Chat ->
+    /// terminal on first open; a manual choice is remembered
+    /// per pane and wins. Chat stays manually openable for
+    /// shell capture conversations.
+    static func defaultTab(for pane: Pane) -> Tab {
+        if let saved = UserDefaults.standard.string(
+            forKey: "pane-mode-\(pane.id)") {
+            return saved == "terminal" && pane.hasTerminal
+                ? .terminal : .chat
+        }
+        if pane.isBot || pane.hasChat || !pane.hasTerminal {
+            return .chat
+        }
+        return .terminal
+    }
 
     /// Detail title (web paneDisplayName): custom name, else the
     /// recent alias, else title/window. Alias loads with recents.
@@ -4382,7 +4399,7 @@ struct PaneDetailView: View {
         self.client = client
         self.onPaneChange = onPaneChange
         _currentPane = State(initialValue: pane)
-        _tab = State(initialValue: pane.hasChat ? .chat : .terminal)
+        _tab = State(initialValue: Self.defaultTab(for: pane))
     }
 
     var body: some View {
@@ -4433,7 +4450,7 @@ struct PaneDetailView: View {
                 }
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 280)
-                .disabled(!currentPane.hasChat && tab == .terminal)
+                .disabled(!currentPane.canOpenChat && tab == .terminal)
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal)
                 .padding(.vertical, 4)
@@ -4445,6 +4462,12 @@ struct PaneDetailView: View {
                 toolsMenu
             }
             }
+        }
+        .onChange(of: tab) { _, newTab in
+            guard !suppressModePersist else { return }
+            UserDefaults.standard.set(
+                newTab == .terminal ? "terminal" : "chat",
+                forKey: "pane-mode-\(currentPane.id)")
         }
         .onChange(of: chatTool) { _, request in
             // Composer + menu raises files/git/share; the sheets
@@ -4706,7 +4729,7 @@ struct PaneDetailView: View {
     /// (immersive mode; replaces the floating pill).
     private var modeSwitch: some View {
         HStack(spacing: 2) {
-            pillButton("Chat", .chat, enabled: currentPane.hasChat)
+            pillButton("Chat", .chat, enabled: currentPane.canOpenChat)
             pillButton("终端", .terminal, enabled: true)
         }
         .padding(2)
@@ -4738,7 +4761,9 @@ struct PaneDetailView: View {
         currentPane = pane
         onPaneChange?(pane)
         titleAlias = nil
-        if !pane.hasChat { tab = .terminal }
+        suppressModePersist = true
+        tab = Self.defaultTab(for: pane)
+        DispatchQueue.main.async { suppressModePersist = false }
         Task {
             if let recents = try? await client.recentList(limit: 50),
                currentPane.id == pane.id {
@@ -4757,7 +4782,10 @@ struct PaneDetailView: View {
                    currentPane.id == pane.id,
                    fresh.hasChat != pane.hasChat {
                     currentPane = fresh
-                    if !fresh.hasChat { tab = .terminal }
+                    if UserDefaults.standard.string(
+                        forKey: "pane-mode-\(pane.id)") == nil {
+                        tab = Self.defaultTab(for: fresh)
+                    }
                 }
             }
         }
