@@ -194,6 +194,10 @@ struct ChatView: View {
     @State private var showComposerTools = false
     @State private var showPlusMenu = false
     @State private var photoItems: [PhotosPickerItem] = []
+    @State private var showCamera = false
+    @State private var showVideoPicker = false
+    @State private var videoItems: [PhotosPickerItem] = []
+    @State private var editItem: EditImageItem?
 
     // Skills / quick phrases / @-delegation.
     @State private var skills: [String] = []
@@ -1022,6 +1026,21 @@ struct ChatView: View {
         }
         .photosPicker(isPresented: $showPhotoPicker,
                       selection: $photoItems, matching: .images)
+        .photosPicker(isPresented: $showVideoPicker,
+                      selection: $videoItems, matching: .videos)
+        .sheet(isPresented: $showCamera) {
+            CameraPicker(onImage: { img in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    editItem = EditImageItem(image: img)
+                }
+            }, onVideo: { url in addVideoFile(url) })
+            .ignoresSafeArea()
+        }
+        .sheet(item: $editItem) { item in
+            ImageEditorView(source: item.image) { edited in
+                addEditedImage(edited)
+            }
+        }
         .fileImporter(isPresented: $showFileImporter,
                       allowedContentTypes: [.item],
                       allowsMultipleSelection: true) { result in
@@ -1033,6 +1052,11 @@ struct ChatView: View {
             let items = photoItems
             photoItems = []
             Task { await addPhotos(items) }
+        }
+        .onChange(of: videoItems) {
+            let items = videoItems
+            videoItems = []
+            Task { await addVideos(items) }
         }
         .onChange(of: draft) {
             UserDefaults.standard.set(draft, forKey: draftKey)
@@ -1468,8 +1492,20 @@ struct ChatView: View {
     }
 
     private func addPhotos(_ items: [PhotosPickerItem]) async {
-        for item in items {
-            guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
+        // First picked image goes through the editor
+        // (crop/rotate/annotate); extras attach directly.
+        if let first = items.first,
+           let data = try? await first.loadTransferable(type: Data.self),
+           let img = UIImage(data: data) {
+            editItem = EditImageItem(image: img)
+            for item in items.dropFirst() { await addPhotoDirect(item) }
+            return
+        }
+        for item in items { await addPhotoDirect(item) }
+    }
+
+    private func addPhotoDirect(_ item: PhotosPickerItem) async {
+            guard let data = try? await item.loadTransferable(type: Data.self) else { return }
             let ext = item.supportedContentTypes.first?.preferredFilenameExtension ?? "jpg"
             let stamp = Self.photoStamp()
             let name = "pasted-\(stamp).\(ext)"
@@ -1477,6 +1513,40 @@ struct ChatView: View {
             if (try? data.write(to: url)) != nil {
                 addAttachment(fileURL: url, preferredName: name)
             }
+    }
+
+    private func addVideos(_ items: [PhotosPickerItem]) async {
+        for item in items {
+            guard let data = try? await item.loadTransferable(type: Data.self)
+            else { continue }
+            let ext = item.supportedContentTypes.first?
+                .preferredFilenameExtension ?? "mov"
+            let name = "video-\(Self.photoStamp()).\(ext)"
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent(name)
+            if (try? data.write(to: url)) != nil {
+                addAttachment(fileURL: url, preferredName: name)
+            }
+        }
+    }
+
+    private func addVideoFile(_ url: URL) {
+        let ext = url.pathExtension.isEmpty ? "mov" : url.pathExtension
+        let name = "video-\(Self.photoStamp()).\(ext)"
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent(name)
+        if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
+            addAttachment(fileURL: dest, preferredName: name)
+        }
+    }
+
+    private func addEditedImage(_ image: UIImage) {
+        guard let data = image.jpegData(compressionQuality: 0.9) else { return }
+        let name = "edited-\(Self.photoStamp()).jpg"
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(name)
+        if (try? data.write(to: url)) != nil {
+            addAttachment(fileURL: url, preferredName: name)
         }
     }
 
@@ -1563,53 +1633,26 @@ struct ChatView: View {
         NavigationStack {
             List {
                 Section {
-                    plusRow("文件", "folder") {
-                        toolRequest = ChatToolRequest(action: .files)
+                    RecentPhotosStrip { img in
+                        showPlusMenu = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                            editItem = EditImageItem(image: img)
+                        }
                     }
-                    plusRow("Git", "arrow.triangle.branch") {
-                        toolRequest = ChatToolRequest(action: .git)
-                    }
-                    plusRow("分享", "link") {
-                        toolRequest = ChatToolRequest(action: .share)
-                    }
-                    plusRow("模型 · \(chipText)", "cpu") {
-                        showModels = true
-                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
                 }
                 Section {
-                    plusRow("在对话中搜索", "magnifyingglass") {
-                        showSearch = true
-                    }
-                    plusRow("用户轮次大纲", "list.bullet.indent") {
-                        showOutline = true
-                    }
-                    plusRow("检查待作答提问", "questionmark.bubble") {
-                        showAnswer = true
-                    }
-                    plusRow("窗格管理", "slider.horizontal.3") {
-                        toolRequest = ChatToolRequest(action: .actions)
-                    }
-                    plusRow("交接会话", "arrowshape.turn.up.right") {
-                        toolRequest = ChatToolRequest(action: .handoff)
-                    }
-                    plusRow("Diff 审查", "doc.text.magnifyingglass") {
-                        toolRequest = ChatToolRequest(action: .diff)
-                    }
-                    plusRow("Agent 调用",
-                            "point.3.connected.trianglepath.dotted") {
-                        toolRequest = ChatToolRequest(action: .agents)
-                    }
-                    plusRow("授权管理", "checkmark.shield") {
-                        toolRequest = ChatToolRequest(action: .approvals)
-                    }
-                }
-                Section {
-                    plusRow("选文件", "doc") { showFileImporter = true }
-                    plusRow("选图片", "photo") { showPhotoPicker = true }
+                    plusRow("相机", "camera") { showCamera = true }
+                    plusRow("添加照片", "photo") { showPhotoPicker = true }
+                    plusRow("添加视频", "video") { showVideoPicker = true }
+                    plusRow("添加文件", "doc") { showFileImporter = true }
                     if pasteboardHasImage {
                         plusRow("粘贴图片", "doc.on.clipboard") {
                             pasteImage()
                         }
+                    }
+                    plusRow("模型管理 · \(chipText)", "cpu") {
+                        showModels = true
                     }
                     plusRow(showComposerTools ? "收起工具行" : "快捷语 / 命令",
                             "slider.horizontal.3") {
@@ -1617,7 +1660,7 @@ struct ChatView: View {
                     }
                 }
             }
-            .navigationTitle("附件与工具")
+            .navigationTitle("附件与模型")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

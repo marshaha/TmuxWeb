@@ -31,7 +31,7 @@ targets:
         # (XcodeGen treats .xcassets as a resource); this names the
         # icon set inside it.
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "0.108.20"
+        MARKETING_VERSION: "0.108.22"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -54,6 +54,9 @@ targets:
               - tmuxweb
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        NSCameraUsageDescription: 拍摄照片或视频发送到会话
+        NSPhotoLibraryUsageDescription: 选择最近照片或视频发送到会话
+        NSMicrophoneUsageDescription: 录制视频时使用麦克风
         # APNs alert pushes land without this, but background
         # delivery (badge-only / silent wake-ups) needs it;
         # PushManager is the registration half.
@@ -71,7 +74,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: xyz.122990.tmuxweb.widget
-        MARKETING_VERSION: "0.108.20"
+        MARKETING_VERSION: "0.108.22"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"

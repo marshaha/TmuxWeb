@@ -4337,11 +4337,7 @@ struct PaneDetailView: View {
             }
         }
         .toolbar {
-            // Chat top bar is title + Chat|终端 only; tools live
-            // in the composer + menu. Terminal mode has no
-            // composer, so the … menu stays there (also the
-            // only route for panes without chat).
-            if !immersive && tab == .terminal {
+            if !immersive {
             twCompactItem(placement: .topBarTrailing) {
                 toolsMenu
             }
@@ -4503,11 +4499,9 @@ struct PaneDetailView: View {
                 .accessibilityHint("双击改对话名")
             modeSwitch
             Spacer(minLength: 0)
-            // Chat: title + Chat|终端 only, tools in composer +.
-            // Terminal has no composer, keep … there.
-            if tab == .terminal {
-                toolsMenu
-            }
+            // Share/files/Git etc. live in … right of
+            // Chat|终端; composer + is attachments/model only.
+            toolsMenu
         }
         .padding(.horizontal, 12)
         .frame(height: 21)
