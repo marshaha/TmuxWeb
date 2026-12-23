@@ -120,7 +120,8 @@ class PrivateTerminal:
     def position(self, menu, **intent):
         before = time.monotonic()
         writes = self.worker_writes
-        if self.browser_width:
+        # Older fixtures exercise positioning only, even if the UI now offers submission.
+        if self.browser_width and (intent.get("confirm_cache") or not menu["navigation"].get("confirm_cache")):
             from terminal_browser import BrowserPosition
             if self.browser is None:
                 self.browser = BrowserPosition(self.app, self.chat_pane, self.browser_width)
@@ -130,7 +131,11 @@ class PrivateTerminal:
             reply = self.app.post(self.base + "/position", json={"snapshot":nav["snapshot"], "state":nav["state"], **intent})
             if not reply.is_success:
                 raise AssertionError((reply.status_code, reply.text, self.screen()))
-            notice = reply.json()["notice"]
+            if intent.get("confirm_cache"):
+                assert reply.json()["confirmed"] is True
+                notice = reply.json()
+            else:
+                notice = reply.json()["notice"]
         if self.worker:
             assert self.worker_writes == writes + 1, "direct transport must perform exactly one write"
         print(f"{menu['hint']} {intent} verified in {time.monotonic()-before:.3f}s", flush=True)

@@ -56,6 +56,9 @@ class BrowserPosition:
         with self.page.expect_response(lambda response: response.url.endswith("/position")) as pending:
             button.tap() if self.width == 390 else button.click()
         assert pending.value.ok, (pending.value.status, pending.value.text())
+        if intent.get("confirm_cache"):
+            assert pending.value.json()["confirmed"] is True
+            return pending.value.json()
         expect(form.get_by_role("status")).to_contain_text("请在终端确认")
         return pending.value.json()["notice"]
 

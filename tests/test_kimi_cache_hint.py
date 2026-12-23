@@ -69,6 +69,7 @@ class CacheHintTests(unittest.TestCase):
     def test_confirmation_rechecks_the_last_frame_and_refuses_other_menus(self):
         menu = self.detect(cache_rows())
         other = MenuBackend().read()
+        other.confirmable = False  # A legacy position-only frame must never inherit the cache action.
         for first, last in ((menu, None), (menu, other), (other, other)):
             frames = iter([first, last])
             with self.assertRaises(nav.Changed):

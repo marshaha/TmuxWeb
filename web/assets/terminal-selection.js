@@ -26,7 +26,10 @@
   }
 
   function updateButton() {
-    if (view) apply.disabled = view.busy || view.expired || view.submitted || (!view.data.navigation.confirm_cache && !hasDraft());
+    if (!view) return;
+    const confirm = view.data.navigation.confirm_cache;
+    const answer = view.inputs.some(input => !input.disabled && input.checked);
+    apply.disabled = view.busy || view.expired || view.submitted || (confirm ? !answer : !hasDraft());
   }
 
   function sync(data, pane) {
@@ -73,7 +76,8 @@
       options.replaceChildren(...rows);
       fields.querySelector('legend').textContent = !nav.confirm_cache ? '先选好，再同步到终端。最终确认在终端完成。'
         : nav.checked ? '勾选答案，然后提交。Chat 会在终端逐步核对。' : '选择一项，然后确认提交。';
-      apply.textContent = !nav.confirm_cache ? (nav.checked ? '同步勾选到终端' : '定位到此选项') : nav.checked ? '提交回答' : '确认提交';
+      if (nav.next_question) fields.querySelector('legend').textContent = '确认本题后继续，最后在 Chat 核对答案。';
+      apply.textContent = nav.next_question ? '确认并继续' : !nav.confirm_cache ? (nav.checked ? '同步勾选到终端' : '定位到此选项') : nav.checked ? '提交回答' : '确认提交';
     } else if (!view.expired && !changed(data, view.data)) {
       // A refreshed ticket for the same screen should preserve the draft and the DOM.
       view.data = data;
@@ -119,10 +123,12 @@
     saved.busy = true;
     apply.disabled = fields.disabled = true;
     status.textContent = '正在核对终端选项…';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25000);
     try {
       const response = await fetch('/api/panes/' + encodeURIComponent(pane) + '/position', {
         method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(payload),
+        body: JSON.stringify(payload), signal: controller.signal,
       });
       const reply = await response.json();
       if (view !== saved) return;
@@ -142,9 +148,11 @@
     } catch (error) {
       if (view === saved) {
         saved.expired = true;
-        status.textContent = error.message || '请重新读取终端选项';
+        status.textContent = controller.signal.aborted || error instanceof TypeError
+          ? '未收到确认，请先核对终端，勿重复提交。' : error.message || '请重新读取终端选项';
       }
     } finally {
+      clearTimeout(timer);
       if (view === saved) {
         generation++;
         saved.busy = false;

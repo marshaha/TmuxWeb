@@ -35,9 +35,21 @@ def main(_stamp):
                 form = card.locator("form")
                 expect(form).to_be_visible()
                 apply = form.locator("[type=submit]")
-                expect(apply).to_be_disabled()
+                expect(apply).to_have_text("确认并继续")
                 if multi:
+                    expect(apply).to_be_disabled()
                     expect(form.get_by_label("Other", exact=False)).to_be_disabled()
+                # A verified native request owns this surface while it is open.
+                page.locator("#native-form").evaluate("el => el.setAttribute('data-open', '')")
+                expect(form).not_to_be_visible()
+                page.locator("#native-form").evaluate("el => el.removeAttribute('data-open')")
+                expect(form).to_be_visible()
+                assert form.evaluate("""el => [el,...el.querySelectorAll('button,label,legend,fieldset,span')].every(
+                    e => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth + 1)""")
+                form.get_by_role("button",name="打开实时终端").click()
+                expect(page.locator("#live-keys-nav")).to_be_visible()
+                fine = page.evaluate("matchMedia('(hover:hover) and (pointer:fine)').matches")
+                expect(page.locator("#live-tail-text" if fine else "#live-keyboard-toggle")).to_be_focused()
                 first = form.get_by_label("Green", exact=True)
                 first.tap() if width == 390 else first.click()
                 expect(first).to_be_checked()
@@ -52,13 +64,14 @@ def main(_stamp):
                     page.keyboard.press("Enter")
                     expect(apply).to_be_focused()
                 assert writes == [] and not backend.position_keys
-                (apply.tap if width == 390 else apply.click)()
-                expect(form.get_by_role("status")).to_contain_text("请在终端确认")
-                page.evaluate("window.TmuxPrompt.showStatus(null)")
-                expect(form.get_by_role("status")).to_contain_text("请在终端确认")
-                expect(apply).to_be_disabled()
+                assert form.evaluate("""el => [el,...el.querySelectorAll('button,label,legend,fieldset,span')].every(
+                    e => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth + 1)""")
+                with page.expect_response(lambda r:r.url.endswith("/position")) as submitted:
+                    (apply.tap if width == 390 else apply.click)()
+                assert submitted.value.json()["confirmed"]
+                expect(card).to_be_hidden(timeout=10000)
                 assert len(writes) == 1
-                expected = ["Down","Space","Down","Space"] if multi else ["Down"] if width==390 else ["Down","Down"]
+                expected = ["Down","Space","Down","Space","Tab"] if multi else ["Down","Enter"] if width==390 else ["Down","Down","Enter"]
                 assert backend.position_keys == expected, backend.position_keys
                 if second:
                     old = second.locator("#terminal-position")
@@ -69,29 +82,18 @@ def main(_stamp):
                     assert backend.position_keys == expected and len(writes) == 2
                     assert writes[0]["request_id"] != writes[1]["request_id"]
                     second.close()
-                # A verified native request owns this surface while it is open.
-                page.locator("#native-form").evaluate("el => el.setAttribute('data-open', '')")
-                expect(form).not_to_be_visible()
-                page.locator("#native-form").evaluate("el => el.removeAttribute('data-open')")
-                expect(form).to_be_visible()
-                assert form.evaluate("""el => [el,...el.querySelectorAll('button,label,legend,fieldset,span')].every(
-                    e => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth + 1)""")
-                form.get_by_role("button",name="打开实时终端").click()
-                expect(page.locator("#live-keys-nav")).to_be_visible()
-                fine = page.evaluate("matchMedia('(hover:hover) and (pointer:fine)').matches")
-                expect(page.locator("#live-tail-text" if fine else "#live-keyboard-toggle")).to_be_focused()
                 assert not backend.sent and not backend.keys
                 page.close()
                 if multi and width in (390, 1440):
+                    backend.live = True
                     data = client.get("/api/panes/%254/tail?color=1").json()
                     data["cursor_menu_notice"] = terminal_selection.from_evidence(backend.read().evidence(), False)
                     reader = open_chat(browser, client, "%4", width, writes=writes, frozen_tail=data, passive=True)
                     expect(reader.locator("#terminal-position")).to_be_hidden()
-                    markers = reader.locator("#cursor-chat ol input")
-                    expect(markers).to_have_count(4)
-                    expect(markers.nth(1)).to_be_checked()
-                    expect(markers.nth(1)).to_be_disabled()
-                    expect(reader.locator("#cursor-chat ol")).to_contain_text("description Green")
+                    expect(reader.locator("#cursor-chat ol")).to_be_hidden()
+                    reader.get_by_role("button",name="展开实时终端和按键").click()
+                    expect(reader.locator("#live-keys-nav")).to_be_visible()
+                    assert not backend.sent and not backend.keys
                     reader.close()
                 client.close()
             print(f"{width}px pass", flush=True)

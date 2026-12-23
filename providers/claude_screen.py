@@ -18,12 +18,14 @@ ASK_FREE = ("Type something else", "Type something.", "Type something")
 
 
 def possible(text):
-    return ("Enter to save · Esc to cancel" in text or QUESTION_FOOTER in text
+    return (("Do you want to proceed?" in text and "Esc to cancel" in text) or "Enter to save · Esc to cancel" in text or QUESTION_FOOTER in text
             or ("↑/↓ to navigate · " in text and "esc to cancel" in text))
 
 
 def parse(rows, plain):
     occupied = [i for i,r in enumerate(plain) if r.strip()]
+    if occupied and plain[occupied[-1]].strip() == "Esc to cancel":
+        return _approval(rows, plain, occupied)
     if occupied and plain[occupied[-1]].strip() == QUESTION_FOOTER:
         return _question(rows, plain, occupied)
     if occupied and ASK_FOOT.fullmatch(plain[occupied[-1]]):
@@ -63,7 +65,7 @@ def parse(rows, plain):
         return None
     row = locations[selected[0]]
     return Layout("Select model", labels, selected[0], None, [], [locations, descriptions, plain[head+1]],
-                  row, "^  ❯ [0-9]", [head, row, footer], descriptions)
+                  row, "^  ❯ [0-9]", [head, row, footer], descriptions, confirmable=True)
 
 
 def _question(rows, plain, occupied):
@@ -113,8 +115,39 @@ def _question(rows, plain, occupied):
     # Preserve active tab styling and all labels across these legitimate redraws.
     context = [rows[tabs].replace("☒", "☐"), locations, descriptions, multi]
     return Layout(plain[title], labels, selected[0], checked if multi else None,
-                  [len(labels)-1] if multi else [], context, focused, "^❯ [1-9]",
-                  [title, focused, tail[0], footer], descriptions)
+                  [len(labels)-1], context, focused, "^❯ [1-9]",
+                  [title, focused, tail[0], footer], descriptions, confirmable=not multi)
+
+
+def _approval(rows, plain, occupied):
+    # Only the foreground, styled Bash dialog with the command visible can grant permission.
+    heads = [i for i in occupied if plain[i].strip() == "Bash command" and "\x1b[" in rows[i]]
+    if not heads:
+        return None
+    visible = [i for i in occupied if i >= heads[-1]]
+    if not 7 <= len(visible) <= 24 or any(len(plain[i]) > 180 or "…" in plain[i] for i in visible):
+        return None
+    head, *body, question, one, two, three, footer = visible
+    if (plain[question].strip() != "Do you want to proceed?" or "\x1b[" not in rows[footer]
+            or not body or any(not plain[i].startswith(" ") for i in body)):
+        return None
+    labels = ["Yes", "Yes, and don't ask again this session", "No, and tell Claude what to do differently"]
+    selected = []
+    for n,i in enumerate((one, two, three)):
+        match = re.fullmatch(r" *(❯ )?([1-3])\. (.+)", plain[i])
+        if not match or int(match[2]) != n+1 or match[3] != labels[n]:
+            return None
+        if match[1] and "\x1b[" in rows[i]:
+            selected.append(n)
+        elif match[1]:
+            return None
+    summary = "\n".join(plain[i].strip() for i in body)
+    if len(selected) != 1 or len(summary) > 2000:
+        return None
+    active = (one, two, three)[selected[0]]
+    return Layout(plain[question].strip(), labels, selected[0], None, [], [head, question, footer],
+                  active, "^ *❯ [1-3]", visible, [""]*3, summary,
+                  blocking_reason="command_approval", confirmable=True)
 
 
 def _ask(rows, plain, occupied):

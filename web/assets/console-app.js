@@ -5978,7 +5978,10 @@ try{localStorage.removeItem('tmux-files-mode');}catch{}syncVisualViewport();if(l
   window.addEventListener('pageshow',event=>{if(event.persisted)loadImportedChats();});
   paintCachedHosts();state.serverVersion=serverVersionBaseline();loadPanes();setInterval(()=>{if(!document.hidden){loadPanes();state.versionPollRound++;if(shouldCheckVersion(state.versionPollRound,VERSION_CHECK_EVERY_ROUNDS))checkServerVersion();}},20000);
   if(window.TmuxPrompt)TmuxPrompt.start(()=>state.mode==='chat'&&!dshPane(state.selected)?state.selected:null,
-    currentInteraction, toast, undefined, openInlineTerminal);
+    currentInteraction, toast, undefined, openInlineTerminal, ()=>{
+      const caps=state.panes.find(p=>p.id===state.selected)?.capabilities;
+      return caps?.native_form!=='view' && caps?.terminal!==false && caps?.position!==false;
+    });
   $('inspect-interaction').onclick=()=>{
     if($('inspect-interaction').hidden)return;
     const afterTerminal=!$('chat-reply-panel').hidden;

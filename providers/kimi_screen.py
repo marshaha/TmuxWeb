@@ -156,6 +156,8 @@ def parse(rows, plain):
     if title == "▶ Run this command?":
         return _approval(rows, plain, top, end)
     if title == "question":
+        if any(s.strip() == "Review your answer before submit" for s in body):
+            return _review(rows, plain, top, end)
         return _kimi_question(rows, plain, top, end)
     if title not in KIMI_HINTS or body[1].strip() != KIMI_HINTS[title]:
         return None
@@ -171,8 +173,11 @@ def parse(rows, plain):
     if title == "Trust this folder?" and labels != ["Trust and continue", "Exit"]:
         return None
     context = (body[:first-top-1], body[last-top:])
+    summary = "\n".join(s.strip() for s in plain[top+3:first] if s.strip())
+    if len(summary) > 2000:
+        return None
     return Layout(title, labels, marked[0]-first, None, [], context, marked[0], _marked("^   ❯ ", labels[marked[0]-first]),
-                  [top+1, top+2, marked[0]], [""] * len(labels))
+                  [top+1, top+2, marked[0]], [""] * len(labels), summary, confirmable=True)
 
 
 QUEUE_FOOT = re.compile(r"\s*(?:\d+ queued \S )?↑ to edit \S (ctrl-s to steer immediately|will send after (?:current task|compaction))\s*")
@@ -200,7 +205,9 @@ def native_queue(text):
 
 
 def possible(text):
-    return (("Compact and continue" in text and "Continue as-is" in text and "Cache expired" in text)
+    return (("Review your answer before submit" in text and "1/2 choose" in text)
+            or any(title in text and hint in text for title, hint in KIMI_HINTS.items())
+            or ("Compact and continue" in text and "Continue as-is" in text and "Cache expired" in text)
             or (("Switch model?" in text or "Switch effort from " in text) and "Enter select" in text)
             or ("Run this command?" in text and "↑/↓ select" in text and "choose · ↵ confirm" in text)
             or ("─" in text and "↑↓ select" in text and (" / ↵ choose" in text or " / ↵ toggle" in text)))
@@ -233,9 +240,12 @@ def _approval(rows, plain, top, end):
     body = [s.strip() for s in plain[header+1:locations[0]] if s.strip()]
     if not any(s.startswith("$ ") for s in body) or len("\n".join(body)) > 2000:
         return None
+    if len(nonempty) > 24 or any(len(plain[i]) > 180 or "…" in plain[i] for i in nonempty):
+        return None
     row = locations[marked[0]]
     return Layout("Run this command?", labels, marked[0], None, [3], [locations, body], row,
-                  "^ +▶ [1-9]", [header, row, footer], [""]*len(labels), "\n".join(body))
+                  "^ +▶ [1-9]", nonempty, [""]*len(labels), "\n".join(body),
+                  blocking_reason="command_approval", confirmable=True)
 
 
 def _kimi_question(rows, plain, top, end):
@@ -285,5 +295,34 @@ def _kimi_question(rows, plain, top, end):
     # The selected tab's background is part of the question identity, even for duplicate questions.
     context = [rows[body[0][0]], hint, [(i, plain[i]) for i in range(first, hint_row) if i not in locations], locations]
     guard = (hint_row, "^ +↑↓ select") if multi else (locations[chosen[0]], "^ +→ ")
-    return Layout(question[2:], labels, chosen[0], checked if multi else None, [count-1] if multi else [],
-                  context, *guard, [first, locations[chosen[0]], hint_row], descriptions)
+    return Layout(question[2:], labels, chosen[0], checked if multi else None, [count-1],
+                  context, *guard, [first, locations[chosen[0]], hint_row], descriptions,
+                  blocking_reason="kimi_next" if multi else "question_next",
+                  confirmable=not multi or "tab switch" in hint)
+
+
+def _review(rows, plain, top, end):
+    body = [i for i in range(top+2, end) if plain[i].strip()]
+    if len(body) < 8 or not _style(rows[top+1]):
+        return None
+    tabs, title, *answers, prompt, one, two, footer = body
+    if (not plain[tabs].strip().endswith("Submit") or plain[title].strip() != "Review your answer before submit"
+            or not _style(rows[title]) or plain[prompt].strip() != "Ready to submit your answers?"
+            or not re.fullmatch(r"↑↓ select\s+1/2 choose\s+↵ confirm\s+(?:←/→/tab switch\s+)?esc cancel",
+                                plain[footer].strip()) or not _style(rows[footer])):
+        return None
+    labels = ["Submit", "Cancel"]
+    marked = []
+    for n,i in enumerate((one,two)):
+        match = SINGLE.fullmatch(plain[i])
+        if not match or int(match[2]) != n+1 or match[3] != labels[n] or not _style(rows[i]):
+            return None
+        if match[1]:
+            marked.append(n)
+    summary = "\n".join(plain[i].strip() for i in answers)
+    if (len(marked) != 1 or len(summary) > 2000 or not summary.startswith("Q  ")
+            or "Not answered" in summary or not any(plain[i].strip().startswith("→  ") for i in answers)):
+        return None
+    active = (one,two)[marked[0]]
+    return Layout(plain[prompt].strip(), labels, marked[0], None, [], [plain[tabs], answers, one, two],
+                  active, "^ +→ .[12]. (Submit|Cancel)$", [title, prompt, active, footer], ["", ""], summary, confirmable=True)

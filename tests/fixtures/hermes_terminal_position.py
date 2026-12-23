@@ -25,6 +25,11 @@ async def main(args, root):
 
         async def question():
             await asyncio.sleep(.6)
+            if args.approval:
+                await ws.send(json.dumps({"jsonrpc":"2.0","id":"srq-approval-fixture","method":"approval",
+                                          "params":{"session_id":SESSION, "description":"Print fixture",
+                                                    "command":"printf fixture"}}))
+                return
             qs = [{"question":"Which provider?", "qid":"p", "choices":["Local","Remote"], "multi_select":args.multi},
                   {"question":"Which model?", "qid":"m", "choices":["Blue","Green"]}]
             await ws.send(json.dumps({"jsonrpc":"2.0","id":"srq-clarify-fixture","method":"clarify",
@@ -36,7 +41,7 @@ async def main(args, root):
             async for raw in ws:
                 req = json.loads(raw)
                 method = req.get("method")
-                if req.get("id") == "srq-clarify-fixture" and not method:
+                if req.get("id") in ("srq-clarify-fixture", "srq-approval-fixture") and not method:
                     answers.append(req.get("result"))
                     continue
                 if method == "clarify.respond":
@@ -66,23 +71,27 @@ async def main(args, root):
             fixture = PrivateTerminal(root, env, [args.node, entry], "hermes", args.cols, worker=args.worker, browser_width=args.browser_width, federated=args.federated,
                                       command_name="node")
             try:
+                if args.approval:
+                    first = fixture.card("⚠ approval required · Print fixture")
+                    assert "printf fixture" in first["summary"]
+                    fixture.position(first, target=first["choices"].index("Deny"), confirm_cache=True)
+                    wait(lambda: bool(answers))
+                    assert "deny" in json.dumps(answers), answers
+                    print("Real Hermes Ink received Deny from Chat", flush=True)
+                    return
                 first = fixture.card("Which provider?")
+                assert not answers and first["navigation"].get("confirm_cache")
                 if args.multi:
-                    target = [True,True,False]
-                    assert fixture.position(first, checked=target)["navigation"]["checked"] == target
+                    fixture.position(first, checked=[True,True,False], confirm_cache=True)
                 else:
-                    assert fixture.position(first, target=1)["selected"] == 1
-                assert "Which provider?" in fixture.screen() and not answers
-                fixture.native("Enter")
+                    fixture.position(first, target=1, confirm_cache=True)
                 second = fixture.card("Which model?")
-                assert first["revision"] != second["revision"]
-                assert fixture.position(second, target=1)["selected"] == 1
-                assert len(answers) == 1
-                fixture.native("Enter")
+                assert first["revision"] != second["revision"] and len(answers) == 1
+                fixture.position(second, target=1, confirm_cache=True)
                 wait(lambda:len(answers) >= 2)
                 answer = json.dumps(answers, ensure_ascii=False)
                 assert "Green" in answer and "Remote" in answer and ("Local" in answer) == args.multi, answer
-                print("Real Hermes Ink selection verified on both questions; native confirmation delivered the answers",
+                print("Real Hermes Ink selection verified on both questions; Chat delivered the answers",
                       flush=True)
             finally:
                 fixture.close()
@@ -95,6 +104,7 @@ if __name__ == "__main__":
     parser.add_argument("--entry", required=True)
     parser.add_argument("--cols", type=int, default=97)
     parser.add_argument("--multi", action="store_true")
+    parser.add_argument("--approval", action="store_true")
     parser.add_argument("--federated", action="store_true", help="route through a second service over loopback HTTP")
     parser.add_argument("--browser-width", type=int, choices=[390, 768, 834, 900, 1024, 1180, 1440])
     parser.add_argument("--worker", action="store_true")

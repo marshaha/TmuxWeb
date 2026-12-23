@@ -1,4 +1,4 @@
-"""Translate explicit Chat selection into verified terminal navigation and Kimi cache choices."""
+"""Apply explicit Chat selections to matching, live foreground menus."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -182,6 +182,9 @@ def from_evidence(evidence, allow_navigation):
                   navigation={k: nav[k] for k in ("identity", "snapshot", "state", "checked", "locked")})
     if nav.get("confirm_cache") is True:
         notice["navigation"]["confirm_cache"] = True
+        notice["read_only"] = False
+        if evidence.get("blocking_reason") in ("kimi_next", "question_next"):
+            notice["navigation"]["next_question"] = True
         revision = nav.get("command_revision")
         if isinstance(revision, str) and HASH.fullmatch(revision) and checked is None and count in (2, 3):
             notice["navigation"]["command_revision"] = revision
@@ -297,8 +300,19 @@ def _generic(meta, rows, plain, pane_id, pid, y):
         checked = [b["box"] not in ("[ ]", "☐") for b in boxes]
         labels = [b["label"] for b in boxes]
     context = [hint, hints[0], y-selected]
+    # Only an unambiguous Enter action may commit a generic foreground selection.
+    # A hint that also advertises shortcuts or a free-text editor stays navigable.
+    confirm = re.fullmatch(
+        r"(?:↑/?↓|↓/?↑|arrow keys|arrows)\s+(?:to )?(?:move|navigate|select|选择|選擇)"
+        r"(?:\s*·\s*|\s+)(?:Space (?:to )?toggle(?:\s*·\s*|\s+))?"
+        r"(?:Enter (?:to )?(?:select|confirm|submit|accept)|回[车車](?:确认|確認|提交|选择|選擇))"
+        r"(?:(?:\s*·\s*|\s+)Esc (?:to )?cancel)?", hint.strip(), re.I)
+    title_row = y - selected - 1
+    explicit = (confirm and title_row >= 0 and plain[title_row].strip() == title
+                and (checked is None or agent_prompts.ENTER_SUBMIT_RE.search(hint)))
     return Layout(title, labels, selected, checked, locked, context, guard_row, pattern,
-                  [y, hints[0]], [""] * len(labels), caret_bound=True)
+                  [title_row, y, hints[0]] if explicit else [y,hints[0]], [""] * len(labels),
+                  caret_bound=True, confirmable=bool(explicit))
 
 
 def _row_pattern(row):
@@ -307,11 +321,16 @@ def _row_pattern(row):
     return "^"+prefix+("$" if len(row)<=180 else "")
 
 
+def completion_key(menu):
+    # Derived from the owner-side parser, never from client-supplied key names.
+    return "Tab" if menu.blocking_reason == "kimi_next" else "Enter"
+
+
 def guarded_key_args(menu, key):
     """tmux evaluates these metadata/visible-row predicates in the same command queue as send-keys."""
     if not menu.guardable:
         raise Changed("当前画面仅供查看，请在终端选择")
-    if key not in ("Up", "Down", "Space") and not (key == "Enter" and menu.confirmable):
+    if key not in ("Up", "Down", "Space") and not (key == completion_key(menu) and menu.confirmable):
         raise ValueError("unsupported navigation key")
     fields = ("pane_id", "pane_pid", "pane_width", "pane_height", "cursor_x", "cursor_y", "cursor_flag",
               "pane_in_mode", "pane_current_command", "pid")
@@ -334,7 +353,7 @@ def reconcile(read, send, snapshot, target, checked, validate=None, budget=6.0, 
     menu = read()
     if not menu or not menu.guardable or not (validate(menu.snapshot, snapshot) if validate else menu.snapshot == snapshot):
         raise Changed("选项已变化，请按当前画面重新选择")
-    if confirm_cache and (not menu.confirmable or (target is None and menu.submit is None)):
+    if confirm_cache and not menu.confirmable:
         raise Changed("这个菜单需要在终端确认")
     if (target is None) == (checked is None):
         raise ValueError("请选择一个定位目标或一组勾选项")
@@ -344,16 +363,22 @@ def reconcile(read, send, snapshot, target, checked, validate=None, budget=6.0, 
     elif (menu.checked is None or len(checked) != len(menu.labels) or
           any(checked[i] != menu.checked[i] for i in menu.locked)):
         raise ValueError("当前选项需要在终端填写")
+    if confirm_cache and checked is not None and not any(value for i,value in enumerate(checked) if i not in menu.locked):
+        raise ValueError("请至少勾选一个答案")
     steps = 0
     while True:
         dest = target
         if checked is not None:
             pending = [i for i,v in enumerate(checked) if v != menu.checked[i]]
             if not pending:
-                # A multi-select answer is confirmed on the row below its options.
+                # Claude has a separate Submit row. Hermes locks from a choice.
                 if not confirm_cache or menu.selected == menu.submit:
                     break
                 dest = menu.submit
+                if dest is None:
+                    if menu.selected not in menu.locked:
+                        break
+                    dest = next(i for i,value in enumerate(checked) if value and i not in menu.locked)
             else:
                 dest = min(pending, key=lambda i: (abs(i-menu.selected), i))
         if menu.selected == dest and checked is None:
@@ -400,7 +425,7 @@ def reconcile(read, send, snapshot, target, checked, validate=None, budget=6.0, 
         if (not current or current.snapshot != menu.snapshot or not current.guardable or not current.confirmable
                 or current.blocking_reason != menu.blocking_reason):
             raise Changed("选项已变化，请重新查看")
-        if not send(current, "Enter"):
+        if not send(current, completion_key(current)):
             raise Changed("终端已变化，未提交选择")
     return menu, steps
 
@@ -444,7 +469,7 @@ def command_departed(menu, capture):
             cleared = 0
             continue
         text = SGR.sub("", "\n".join(lines[1:-1])).strip()
-        if not text or codex_screen.APPROVE in text or "Yes, proceed (y)" in text:
+        if not text or menu.question in text or codex_screen.APPROVE in text or "Yes, proceed (y)" in text:
             cleared = 0
             continue
         cleared += 1
@@ -478,15 +503,25 @@ def locked_reconcile(pane_ref, read, send, snapshot, target, checked, validate=N
                 # cannot replay an uncertain write if a second connection sees the old screen.
                 _claim_operation(fd, operation)
                 first_write = False
-            if confirm_cache and key == "Enter":
-                if menu.command_revision and not capture:
+            if confirm_cache and key == completion_key(menu):
+                if (menu.command_revision or menu.blocking_reason == "command_approval") and not capture:
                     raise Changed("无法核对终端结果")
                 _claim_operation(fd, digest(["cache-enter", menu.identity]))
             return send(menu, key)
 
         result = reconcile(read, send_once, snapshot, target, checked, validate, confirm_cache=confirm_cache)
-        if confirm_cache and result[0].command_revision:
+        if confirm_cache and (result[0].command_revision or result[0].blocking_reason == "command_approval"):
             command_departed(result[0], capture)
+        elif confirm_cache:
+            # A blocked TUI can ignore Enter. Wait only for the current dialog to leave.
+            until = time.monotonic() + 1.2
+            while True:
+                time.sleep(.06)
+                after = read()
+                if after is None or after.identity != result[0].identity:
+                    break
+                if time.monotonic() >= until:
+                    raise Changed("已发送按键，尚未看到下一步。请核对终端，勿重复提交。")
         return result
     finally:
         os.close(fd)

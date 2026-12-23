@@ -12,11 +12,13 @@ HINT = re.compile(r"(\d)/(\d) answered · (Space toggle · )?↑/↓ select · E
 
 
 def possible(text):
-    return ("answered · " in text and "↑/↓ select" in text) or (
+    return ("↑/↓ select · Enter confirm" in text and "╚" in text) or ("answered · " in text and "↑/↓ select" in text) or (
         "↑/↓" in text and ("Enter to lock" in text or "Enter 锁定" in text or "Enter 鎖定" in text))
 
 
 def parse(rows, plain):
+    if any("↑/↓ select · Enter confirm · 1-" in line for line in plain):
+        return _approval(rows, plain)
     headings = [i for i,row in enumerate(plain) if HEAD.fullmatch(row)]
     if not headings:
         return _classic(plain)
@@ -59,8 +61,8 @@ def parse(rows, plain):
         return None
     context = [choices, [(i, plain[i]) for i in range(top, footer) if i not in choices], hint]
     return Layout(HEADING.fullmatch(plain[active])[1], labels, selected[0], checked if multi else None,
-                  [len(choices)-1] if multi else [], context, row, "^   ▸ ", [top, active, row, footer],
-                  [""] * len(labels))
+                  [len(choices)-1], context, row, "^   ▸ ", [top, active, row, footer],
+                  [""] * len(labels), confirmable=True)
 
 
 def _classic(plain):
@@ -80,5 +82,52 @@ def _classic(plain):
     context = [re.sub(r"(│\s*)❯ (\d\.)", r"\1  \2", row).strip(" │") for row in plain[top:end]]
     # The classic renderer may pad the entire box when changing the current row.
     context = [re.sub(r"^❯ (?=\d\.)", "", line).strip() for line in context]
-    return Layout(prompt["title"], labels, prompt["selected"], None, [], context, marked[0], "│ *❯ [0-9]",
-                  [top, marked[0], end], [""] * len(labels))
+    return Layout(prompt["title"], labels, prompt["selected"], None, [len(labels)-1], context, marked[0], "│ *❯ [0-9]",
+                  [top, marked[0], end, end+1], [""] * len(labels), confirmable=True)
+
+
+def _approval(rows, plain):
+    """Hermes Ink draws the active approval immediately above its live status line."""
+    occupied = [i for i, line in enumerate(plain) if line.strip()]
+    if not occupied or not re.match(r" *─+ approval needed(?:\s|$)", plain[occupied[-1]]):
+        return None
+    edges = [i for i in occupied if re.fullmatch(r" *╔═{8,}╗", plain[i])]
+    if not edges:
+        return None
+    start, end = edges[-1], occupied[-2]
+    if (not re.fullmatch(r" *╚═{8,}╝", plain[end]) or not 7 <= end-start <= 23
+            or occupied[-1]-end > 5):
+        return None
+    content = []
+    for i in range(start+1,end):
+        match = re.fullmatch(r" *║ (.*)║", plain[i])
+        if not match or len(plain[i]) > 180 or "…" in plain[i]:
+            return None
+        content.append(match[1].rstrip())
+    title, footer = content[0], content[-1]
+    hint = re.fullmatch(r"↑/↓ select · Enter confirm · 1-([345]) quick pick · Esc/Ctrl\+C deny", footer)
+    if (not hint or not title.startswith("⚠ approval required · ")
+            or "\x1b[" not in rows[start+1] or "\x1b[" not in rows[end-1]):
+        return None
+    count = int(hint[1])
+    labels = ["Allow once", "Allow this session", "Always allow"][:count-2]
+    labels += ["Deny", "No, and tell Hermes what to do instead"]
+    command = content[1:-count-1]
+    if not command or any(not line.startswith(" ") or "press v to" in line for line in command):
+        return None
+    summary = "\n".join(line[1:] for line in command)
+    if not summary.strip() or len(summary)>2000:
+        return None
+    selected = []
+    for n, label in enumerate(labels):
+        text = content[-count-1+n]
+        if text[2:] != f"{n+1}. {label}" or text[:2] not in ("▸ ", "  "):
+            return None
+        if text.startswith("▸ "):
+            selected.append(n)
+    if len(selected)!=1:
+        return None
+    focused = end-1-count+selected[0]
+    return Layout(title, labels, selected[0], None, [count-1], [start, end, footer, command],
+                  focused, "^ *║ ▸ [1-5]", list(range(start+1,end)), [""]*count,
+                  summary, blocking_reason="command_approval", confirmable=True)

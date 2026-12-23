@@ -9223,7 +9223,12 @@ def create_app(
                                        text, notices or [], inspect_screen=True)
             if inspect_position and (found or {}).get("source") == "codex_command_approval":
                 found = command_card(found, cursor_notice(transport, actual, pane, text, pane_id)) or found
-            if notices is None and descriptor["provider"] == "codex" and not (found or {}).get("position"):
+            elif inspect_position and not (found or {}).get("verified"):
+                live = cursor_notice(transport, actual, pane, text, pane_id)
+                if (live or {}).get("navigation", {}).get("confirm_cache") and not live["navigation"].get("command_revision"):
+                    found = live
+            if notices is None and descriptor["provider"] == "codex" and not (
+                    (found or {}).get("position") or (found or {}).get("navigation")):
                 raise HTTPException(status_code=503, detail="暂时无法核对 Codex 审批请求，请重新核对")
             return found, text, pane, transport, actual
 

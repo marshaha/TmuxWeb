@@ -18,7 +18,7 @@
   let currentScreen = [];
   let sharedStatus = () => null;
   let notify;
-  let openInlineTerminal;
+  let openInlineTerminal, canUseTerminal;
   let onNavigation;
   let lastStatus;
   let timeoutMs = 300000;
@@ -150,6 +150,20 @@
           onNavigation?.();
           return;
         }
+        if (canUseTerminal?.()) {
+          // A partial frame cannot authorize keys. Offer manual control instead of inert choices.
+          const list = cursorMessage.querySelector('ol');
+          list.hidden = true;
+          list.replaceChildren();
+          passive.textContent = data.navigation_note || '未能核对选项，请在实时终端操作。';
+          const open = document.createElement('button');
+          open.type = 'button';
+          open.textContent = '展开实时终端和按键';
+          open.onclick = openInlineTerminal;
+          passive.append(open);
+          onNavigation?.();
+          return;
+        }
         const items = data.choices.map((text, i) => {
           const row = document.createElement('li');
           row.textContent = text;
@@ -264,7 +278,8 @@
     if (codexCard(found) && observedScreen !== null && found.screen_revision && found.screen_revision !== observedScreen) found = null;
     if (found?.source === 'codex_screen_notice' && observedScreen !== null && found.revision !== 'screen-' + observedScreen) found = null;
     if (found?.source === 'cursor_menu_notice' && observedScreen !== null) found = screenNotice;
-    if (screenNotice?.navigation && found?.source === 'codex_screen_notice') found = screenNotice;
+    if (screenNotice?.navigation && (found?.source === 'codex_screen_notice' ||
+        (screenNotice.navigation.confirm_cache && !actionable(found)))) found = screenNotice;
     if (found?.source === 'codex_screen_notice' && found.revision === screenNotice?.revision) found = screenNotice;
     found ||= screenNotice;
     if (document.getElementById('native-form')?.matches('[data-open][data-command]') &&
@@ -293,7 +308,8 @@
       }
       return;
     }
-    if (manual && current && (lastStatus === previous || current.revision === lastStatus)) return;
+    if (manual && current && (lastStatus === previous || current.revision === lastStatus) &&
+        !(current.source === 'cursor_menu_notice' && found.navigation)) return;
     if (codexCard(found) && found.revision === retiredCodex?.revision) return;
     if (current?.revision === lastStatus) {
       if (found.source === 'cursor_menu_notice') {
@@ -524,7 +540,8 @@
     }
   }
 
-  function start(getter, status, onNotice, onNavigationChange, openTerminal) {
+  function start(getter, status, onNotice, onNavigationChange, openTerminal, writable) {
+    canUseTerminal = writable;
     openInlineTerminal = openTerminal;
     notify = onNotice;
     onNavigation = onNavigationChange;

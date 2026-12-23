@@ -81,7 +81,7 @@ def parse(rows, plain):
     context = [title, plain[header+1:choices[0]], details, choices, footer]
     return Layout(title, labels, selected[0], None, [], context, marked, "^› [0-9]",
                   anchors if revision else [header, marked, end], details, summary,
-                  confirmable=bool(revision), command_revision=revision)
+                  confirmable=footer == BACK or bool(revision), command_revision=revision)
 
 
 def _question(rows, plain, occupied):
@@ -130,6 +130,6 @@ def _question(rows, plain, occupied):
     focused = locations[selected[0]]
     if "\x1b[1m" not in rows[focused]:
         return None
-    return Layout(plain[title].strip(), labels, selected[0], None, [],
+    return Layout(plain[title].strip(), labels, selected[0], None, [len(labels)-1],
                   [plain[start], locations, hints, descriptions], focused, "^  › [1-9]",
-                  [start, title, focused, footer], descriptions)
+                  [start, title, focused, footer], descriptions, confirmable=True)

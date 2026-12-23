@@ -885,9 +885,13 @@ html:not(.translation-enabled) [data-translate]{display:none}
 .tr-preview button:disabled{opacity:.55}
 .chat-bubble .tr-original{white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:9px;padding-bottom:9px;border-bottom:1px dashed color-mix(in srgb,currentColor 32%,transparent)}
 #tr-chat-options[hidden],.tr-replies-off .msg-actions [data-translate],.tr-single .tr-original{display:none}
-#tr-chat-options{min-height:28px;min-width:32px;height:auto;justify-content:center;font-size:13px;line-height:1.4}
+#tr-chat-options{justify-content:center;padding-inline:7px;font-size:12px;line-height:1}
 #tr-chat-options.tr-active{color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,transparent);font-weight:650}
 .tr-chat{width:min(410px,calc(100vw - 24px))}
 .tr-chat select{box-sizing:border-box;max-width:100%;min-width:0;width:100%;min-height:40px;font-size:16px;border:1px solid var(--line);border-radius:10px;color:var(--ink);background:var(--surface2);padding:6px}
 .tr-chat small{color:var(--muted);overflow-wrap:anywhere}
-@media(max-width:760px){#tr-chat-options{min-width:36px;min-height:36px;font-size:15px}}
+.tr-chat .tr-scope{display:flex;padding:3px;background:var(--surface2);border-radius:12px;gap:3px}
+.tr-chat .tr-scope button{flex:1;min-width:0;min-height:34px;border:0;padding:5px 8px;background:transparent;color:var(--muted)}
+.tr-chat .tr-scope button[aria-pressed=true]{background:var(--card);color:var(--ink);box-shadow:0 1px 4px #0002}
+.tr-chat form{gap:10px}
+.tr-chat footer{padding-bottom:12px}

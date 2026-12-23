@@ -84,7 +84,7 @@
           <option value="both">原文与中文对照</option><option value="only">只看中文</option>
         </select></label>
         <label><input type="checkbox" name="outgoing"> 发送前译为英文</label>
-        <label class="tr-review"><input type="checkbox" name="preview"> 发送前预览并确认英文译文</label>
+        <label class="tr-review"><input type="checkbox" name="preview"> 发送前预览并确认英文译文（关闭后直接发送）</label>
         <label><input type="checkbox" name="original"> 在此浏览器缓存发送原文</label>
         <p class="ts-hint">仅缓存最近 100 条原文到此浏览器。关闭此选项并保存会清除原文缓存。</p>
         <label><input type="checkbox" name="incoming"> 自动翻译最新完整回复</label>
@@ -159,7 +159,8 @@
         const next={revision:info.revision,tone:field('tone').value,view:field('view').value,
                     sentView:field('sentView').value,
                     outgoing:field('outgoing').checked,preview:field('preview').checked,
-                    original:field('original').checked,incoming:field('incoming').checked};
+                    original:field('original').checked,incoming:field('incoming').checked,
+                    incomingOff:!!prefs.incomingOff&&!field('incoming').checked};
         if(!info.ready&&(next.incoming||next.outgoing))throw Error('请先配置翻译服务');
         localStorage.setItem(storage,JSON.stringify(next));
         prefs=next;
@@ -247,7 +248,7 @@
   let previewDialog;
   function cancelPreview(){previewDialog?.close('cancel');}
   function preview(original,translated){
-    if(!prefs.preview)return translated;
+    if(effective().review==='direct')return translated;
     const stamp=version;
     const dialog=document.createElement('dialog');
     dialog.className='tr-preview';
@@ -285,14 +286,14 @@
     catch{return new Map();}
   }
   let chats=readChats(),currentChat=()=>null;
+  function globalOptions(){
+    return {outgoing:prefs.outgoing?'on':'off',incoming:prefs.incoming?'auto':prefs.incomingOff?'off':'manual',
+      review:prefs.preview===false?'direct':'preview',sentView:prefs.sentView,view:prefs.view};
+  }
   function effective(chat=currentChat()){
     const row=chats.get(chat?.key)||{};
-    return {
-      outgoing:row.outgoing?row.outgoing==='on':prefs.outgoing,
-      incoming:row.incoming||(prefs.incoming?'auto':'manual'),
-      sentView:row.sentView||prefs.sentView,
-      view:row.view||prefs.view
-    };
+    const options={...globalOptions(),...row};
+    return {...options,outgoing:options.outgoing==='on'};
   }
   window.addEventListener('storage',event=>{
     if(event.key===chatsKey||event.key===null){chats=readChats();reset();}
@@ -303,9 +304,16 @@
     dialog.className='tr-preview tr-chat';
     dialog.setAttribute('aria-labelledby','tr-chat-title');
     dialog.innerHTML=`<form method="dialog">
-      <h2 id="tr-chat-title">本对话翻译</h2>
+      <h2 id="tr-chat-title">聊天翻译</h2>
+      <div class="tr-scope" role="group" aria-label="设置范围">
+        <button type="button" aria-pressed="true">本对话</button>
+        <button type="button" aria-pressed="false">全局默认</button>
+      </div>
       <label>发送翻译<select name="outgoing">
         <option value="on">译为英文</option><option value="off">关闭 · 原样发送</option>
+      </select></label>
+      <label>译文发送方式<select name="review">
+        <option value="preview">预览并确认</option><option value="direct">翻译后直接发送</option>
       </select></label>
       <label>发送展示<select name="sentView">
         <option value="both">双语 · 原文在上</option><option value="only">只显示英文译文</option>
@@ -316,32 +324,51 @@
       <label>回复展示<select name="view">
         <option value="both">双语 · 原文在上</option><option value="only">只显示中文译文</option>
       </select></label>
-      <small>只影响本浏览器的当前对话。翻译会把正文交给插件配置的模型。</small>
+      <small role="status"></small>
       <footer><button type="button" autofocus>取消</button><button type="submit" value="save">保存</button></footer>
     </form>`;
     const form=dialog.querySelector('form'),fields=[...form.querySelectorAll('select')];
-    const inherited={outgoing:prefs.outgoing?'on':'off',incoming:prefs.incoming?'auto':'manual',
-      sentView:prefs.sentView,view:prefs.view};
-    const row=chats.get(chat.key)||{};
-    for(const field of fields){
-      const label=Array.from(field.options).find(o=>o.value===inherited[field.name]).text;
-      field.prepend(new Option('跟随默认 · '+label,''));
-      field.value=row[field.name]||'';
+    const scopes=[...form.querySelectorAll('.tr-scope button')];
+    const openedVersion=version;
+    const drafts=[{...chats.get(chat.key)},globalOptions()];
+    let scope=0;
+    function showScope(index){
+      scope=index;
+      scopes.forEach((button,i)=>button.setAttribute('aria-pressed',String(i===index)));
+      for(const field of fields){
+        if(field.options[0].value==='')field.options[0].remove();
+        if(!scope){
+          const label=Array.from(field.options).find(o=>o.value===drafts[1][field.name])?.text;
+          field.prepend(new Option('跟随默认 · '+label,''));
+        }
+        field.value=drafts[scope][field.name]||'';
+      }
+      form.elements.sentView.disabled=!prefs.original;
+      dialog.querySelector('small').textContent=(scope?
+        '应用于此浏览器的所有对话，保留单独设置。':'本对话可单独设置，选「跟随默认」恢复全局设置。')+
+        (prefs.original?'':'原文缓存已关闭。')+'翻译会将正文交给插件配置的模型。';
     }
-    if(!prefs.original){
-      form.elements.sentView.disabled=true;
-      dialog.querySelector('small').textContent='插件设置中已关闭原文缓存。翻译会把正文交给所选模型。';
-    }
-    dialog.querySelector('[type=button]').onclick=()=>dialog.close();
+    form.onchange=event=>{drafts[scope][event.target.name]=event.target.value;};
+    scopes.forEach((button,index)=>button.onclick=()=>showScope(index));
+    showScope(0);
+    dialog.querySelector('footer [type=button]').onclick=()=>dialog.close();
     dialog.onclose=()=>{
       dialog.remove();
       if(dialog.returnValue!=='save'||!enabled||chat.key!==currentChat()?.key)return;
-      const values=Object.fromEntries(fields.filter(f=>f.value).map(f=>[f.name,f.value]));
+      if(openedVersion!==version){notice('翻译设置已更改，请重新打开核对');return;}
+      const values=Object.fromEntries(Object.entries(drafts[0]).filter(([,value])=>value));
+      const global=drafts[1];
       const updated=readChats();
       updated.delete(chat.key);
       if(Object.keys(values).length)updated.set(chat.key,values);
-      try{localStorage.setItem(chatsKey,JSON.stringify([...updated]));}
-      catch{notice('未能保存本对话翻译设置');return;}
+      const next={...prefs,outgoing:global.outgoing==='on',preview:global.review!=='direct',
+        incoming:global.incoming==='auto',incomingOff:global.incoming==='off',sentView:global.sentView,view:global.view};
+      try{
+        const rows=JSON.stringify([...updated]);
+        if(rows!==JSON.stringify([...chats]))localStorage.setItem(chatsKey,rows);
+        if(JSON.stringify(global)!==JSON.stringify(globalOptions()))localStorage.setItem(storage,JSON.stringify(next));
+      }catch{notice('未能保存翻译设置');return;}
+      prefs=next;
       chats=updated;
       reset();
     };
@@ -355,7 +382,7 @@
     control.type='button';control.id='tr-chat-options';control.className='cf-attach';
     control.hidden=true;control.textContent='译';
     control.setAttribute('aria-haspopup','dialog');
-    control.setAttribute('aria-label','本对话翻译设置');
+    control.setAttribute('aria-label','聊天翻译设置');
     control.onclick=()=>openChatOptions(chat(),notice);
     document.getElementById('model-pick-wrap')?.before(control);
     let lastMode;

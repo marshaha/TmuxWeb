@@ -188,3 +188,85 @@ class RuntimeIdentityTests(unittest.TestCase):
             self.assertIsNone(runtime_identity.foreground("8", "node", root=root))
             proc("10", "10", "10", tty="22")
             self.assertIsNone(runtime_identity.foreground("8", "node", root=root))
+
+
+class ChatFallbackTests(unittest.TestCase):
+    def test_hermes_second_question_is_not_an_approval(self):
+        rows = [" \x1b[1mask 2 questions", " ✓ Which provider?", "   Remote", " \x1b[1m▸ Which model?",
+                "   \x1b[32m▸ 1. Blue", "     2. Green", "     3. Other (type your answer)",
+                " 1/2 answered · ↑/↓ select · Enter confirm and continue · Tab/Shift+Tab switch question ·",
+                " Esc/Ctrl+C cancel", "", "", "", " ─ waiting for input… │  │ 17s │ voice off"]
+        menu = detect(rows, "hermes")
+        self.assertTrue(menu.confirmable)
+        self.assertEqual(menu.question, "Which model?")
+        self.assertEqual(menu.locked, [2])
+        with self.assertRaises(ValueError):
+            selection.reconcile(lambda:menu, self.fail, menu.snapshot, 2, None, confirm_cache=True)
+
+    def test_classic_hermes_multistep_with_countdown(self):
+        rows = ["╭─ Hermes Agent needs your input ─────╮", "│ 2 questions │", "│ ▸ Provider? │",
+                "│ ❯ 1. Local │", "│   2. Remote │", "│   3. Other (type your answer) │",
+                "│ · Model? │", "╰─────╯", "↑/↓ to select, Enter to lock, Tab next question  (90s)",
+                "── ❓ Provider? ──", "? ❯", "─────", "Hermes"]
+        def read():
+            return detect(rows, "hermes")
+        keys = []
+        def send(menu, key):
+            selection.guarded_key_args(menu, key)
+            keys.append(key)
+            if key == "Down":
+                rows[3], rows[4] = "│   1. Local │", "│ ❯ 2. Remote │"
+                rows[8] = rows[8].replace("90s", "89s")
+            return True
+        selection.reconcile(read, send, read().snapshot, 1, None, confirm_cache=True)
+        self.assertEqual(keys, ["Down", "Enter"])
+
+    def test_hermes_approval_is_closed_to_partial_commands_and_free_text(self):
+        lines = ["\x1b[1m⚠ approval required · Print fixture", " printf fixture", "▸ 1. Allow once",
+                 "  2. Allow this session", "  3. Always allow", "  4. Deny",
+                 "  5. No, and tell Hermes what to do instead",
+                 "\x1b[2m↑/↓ select · Enter confirm · 1-5 quick pick · Esc/Ctrl+C deny"]
+        def read(body):
+            return detect([" ╔══════════╗", *[" ║ " + s + " ║" for s in body], " ╚══════════╝",
+                           " ─ approval needed │  │ 15s │ voice off"], "hermes")
+        menu = read(lines)
+        self.assertTrue(menu.guardable and menu.confirmable)
+        self.assertEqual(menu.locked, [4])
+        self.assertEqual(menu.summary, "printf fixture")
+        self.assertIsNone(read(lines[:1]+[" printf…"]+lines[2:]))
+        self.assertIsNone(read(lines[:2]+[" lines 1–3 of 6 · press v to see the rest before choosing"]+lines[2:]))
+        self.assertIsNone(read(lines[:-2]+lines[-1:]))
+        self.assertIsNone(read(lines[:-1]+["type what Hermes should do instead"]))
+
+    def test_claude_command_requires_visible_context(self):
+        rows = [" \x1b[1mBash command", "   printf fixture", " Do you want to proceed?",
+                " \x1b[32m❯ 1. Yes", "   2. Yes, and don't ask again this session",
+                "   3. No, and tell Claude what to do differently", " \x1b[2mEsc to cancel"]
+        menu = detect(rows, "claude")
+        self.assertTrue(menu.guardable and menu.confirmable)
+        self.assertEqual(menu.summary, "printf fixture")
+        for partial in (rows[1:], rows[:1]+rows[2:], rows+["❯ input"], rows[:1]+["   partial…"]+rows[2:]):
+            self.assertIsNone(detect(partial, "claude"))
+
+    def test_kimi_review_includes_answers_and_separate_confirmation(self):
+        rows = [" ──────────", " \x1b[1mquestion", "  Colors  Submit", " \x1b[1mReview your answer before submit",
+                "  Q  Which color?", "  →  Green", " Ready to submit your answers?",
+                "  \x1b[36m→ [1] Submit", "    \x1b[2m[2] Cancel",
+                "  \x1b[2m↑↓ select  1/2 choose  ↵ confirm  ←/→/tab switch  esc cancel", " ──────────", " context: 1%"]
+        menu = detect(rows, "kimi")
+        self.assertTrue(menu.guardable and menu.confirmable)
+        self.assertIn("Green", menu.summary)
+        self.assertEqual(selection.completion_key(menu), "Enter")
+        rows[5] = "  →  Not answered"
+        self.assertIsNone(detect(rows,"kimi"))
+
+    def test_generic_confirm_requires_a_known_foreground_and_unambiguous_enter(self):
+        from tests.test_cursor_notice import ROWS
+        for tool in ("gemini","opencode","hermes","codex","claude"):
+            def sample(rows):
+                return selection.inspect(viewport(rows, foreground=tool), "%4", "123", tool)
+            menu = sample(ROWS)
+            self.assertTrue(menu.confirmable)
+            self.assertNotIn("navigation",selection.from_evidence(menu.evidence(), False))
+            self.assertFalse(sample(ROWS[:3]+[ROWS[3]+" or type feedback"]+ROWS[4:]).confirmable)
+            self.assertIsNone(selection.inspect(viewport(ROWS,foreground="bash"), "%4","123",tool))

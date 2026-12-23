@@ -76,6 +76,9 @@ class MenuBackend(FakeTmux):
             self.selected -= 1
         elif key == "Space":
             self.checks[self.selected] = not self.checks[self.selected]
+        elif key == ("Tab" if self.checks is not None else "Enter"):
+            nav.guarded_key_args(menu, key)
+            self.live = False
         else:
             raise AssertionError(key)
         return True
@@ -223,7 +226,7 @@ class RecognitionTests(unittest.TestCase):
                 self.assertEqual(menu.selected, i)
                 self.assertEqual(menu.checked, checks)
                 self.assertEqual(menu.labels, ["Blue", "Green", "Orange", "Other"])
-                self.assertEqual(menu.locked, [3] if checks else [])
+                self.assertEqual(menu.locked, [3])
                 if i:
                     self.assertEqual(previous.identity, menu.identity)
                     self.assertNotEqual(previous.snapshot, menu.snapshot)
@@ -278,12 +281,13 @@ class RecognitionTests(unittest.TestCase):
         self.assertFalse(nav.possible("2 jobs\n↑↓ choose"))
         self.assertTrue(nav.possible(question()))
 
-    def test_wire_data_is_limited_and_not_an_approval(self):
+    def test_wire_data_allows_verified_navigation_but_not_arbitrary_keys(self):
         card = MenuBackend().read().evidence()
         self.assertNotIn("navigation", nav.from_evidence(card, False))
         card["navigation"].update(key="Enter", verified=True)
         display = nav.from_evidence(card, True)
-        self.assertTrue(display["read_only"])
+        self.assertFalse(display["read_only"])
+        self.assertTrue(display["navigation"]["confirm_cache"])
         self.assertNotIn("key", display["navigation"])
         self.assertNotIn("verified", display)
         for broken in ({"identity":"1"}, {"snapshot":True}, {"locked":[True]}, {"checked":[1]*4}):
