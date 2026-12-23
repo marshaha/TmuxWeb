@@ -1,18 +1,28 @@
 import SwiftUI
 
-/// New-session form. `hosts` comes from the integrator's loaded
-/// host list; agent choices are fetched per selected host.
-/// `onCreated` receives the first created pane id when the server
-/// reports one, so the integrator can navigate straight to it.
+/// New-session form, mirroring the Web session dialog: with no
+/// `anchorPane` it creates a tmux session on the picked host
+/// (host-header +, path prefilled by the caller, e.g.
+/// "$HOME/workspace" — the server expands it on that host);
+/// with an `anchorPane` it creates a new pane/conversation
+/// inside that pane's session (session-row +, path prefilled
+/// with the session's current path, editable). `hosts` comes
+/// from the integrator's loaded host list; agent choices are
+/// fetched per selected host. `onCreated` receives the first
+/// created pane id when the server reports one, so the
+/// integrator can navigate straight to it.
 struct NewSessionView: View {
     let api: APIClient
     let hosts: [Host]
+    /// Session-row +: create inside this pane's session.
+    var anchorPane: Pane?
+    var anchorSession: String?
     var onCreated: ((String?) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @State private var hostId: String
     @State private var name = ""
-    @State private var path = ""
+    @State private var path: String
     @State private var agent = ""
     @State private var fullAccess = false
     @State private var agents: [AgentInfo] = []
@@ -21,28 +31,47 @@ struct NewSessionView: View {
     @State private var busy = false
 
     init(api: APIClient, hosts: [Host],
+         initialHostId: String? = nil, initialPath: String = "",
+         anchorPane: Pane? = nil, anchorSession: String? = nil,
          onCreated: ((String?) -> Void)? = nil) {
         self.api = api
         self.hosts = hosts
+        self.anchorPane = anchorPane
+        self.anchorSession = anchorSession
         self.onCreated = onCreated
-        _hostId = State(initialValue: hosts.first?.id ?? "localhost")
+        _hostId = State(initialValue: initialHostId
+                        ?? hosts.first?.id ?? "localhost")
+        _path = State(initialValue: initialPath)
+    }
+
+    private var hostDisplayName: String {
+        hosts.first(where: { $0.id == hostId })?.displayName ?? hostId
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("主机") {
-                    Picker("主机", selection: $hostId) {
-                        ForEach(hosts) { host in
-                            Text(host.displayName).tag(host.id)
-                        }
-                        if hosts.isEmpty {
-                            Text("localhost").tag("localhost")
+                    if anchorPane != nil {
+                        // Web dialog: 主机：<host> · <session>, fixed.
+                        LabeledContent("主机", value: anchorSession
+                            .map { "\(hostDisplayName) · \($0)" }
+                            ?? hostDisplayName)
+                    } else {
+                        Picker("主机", selection: $hostId) {
+                            ForEach(hosts) { host in
+                                Text(host.displayName).tag(host.id)
+                            }
+                            if hosts.isEmpty {
+                                Text("localhost").tag("localhost")
+                            }
                         }
                     }
                 }
-                Section("会话") {
-                    TextField("名称", text: $name)
+                Section(anchorPane != nil ? "对话" : "会话") {
+                    TextField(anchorPane != nil
+                              ? "窗口名称（可选，默认工具名或 shell）"
+                              : "名称", text: $name)
                         .autocorrectionDisabled()
                     TextField("工作目录（留空为默认）", text: $path)
                         .autocorrectionDisabled()
@@ -66,7 +95,7 @@ struct NewSessionView: View {
                     Section { Text(error).foregroundStyle(.red) }
                 }
             }
-            .navigationTitle("新建会话")
+            .navigationTitle(anchorPane != nil ? "新建对话" : "新建会话")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -101,12 +130,25 @@ struct NewSessionView: View {
         error = nil
         Task {
             do {
-                let resp = try await api.createSession(
-                    host: hostId,
-                    name: name.trimmingCharacters(in: .whitespaces),
-                    path: path.trimmingCharacters(in: .whitespaces),
-                    agent: agent,
-                    fullAccess: fullAccess)
+                let trimmedName = name.trimmingCharacters(in: .whitespaces)
+                let trimmedPath = path.trimmingCharacters(in: .whitespaces)
+                let resp: CreateSessionResponse
+                if let anchorPane {
+                    // Web: empty window name defaults to the
+                    // tool name, or "shell" for a plain terminal.
+                    resp = try await api.newPaneInSession(
+                        anchor: anchorPane,
+                        name: trimmedName.isEmpty
+                            ? (agent.isEmpty ? "shell" : agent)
+                            : trimmedName,
+                        agent: agent, path: trimmedPath,
+                        fullAccess: fullAccess && !agent.isEmpty)
+                } else {
+                    resp = try await api.createSession(
+                        host: hostId, name: trimmedName,
+                        path: trimmedPath, agent: agent,
+                        fullAccess: fullAccess && !agent.isEmpty)
+                }
                 onCreated?(resp.panes?.first?.id)
                 dismiss()
             } catch {

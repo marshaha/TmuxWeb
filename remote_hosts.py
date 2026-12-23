@@ -144,6 +144,23 @@ def normalize_session_name(name: str) -> str:
         raise ValueError("session name must not contain ':'")
     return cleaned
 
+def home_directory_word(directory: str) -> str:
+    """Shell word for a create-session directory on the remote host.
+
+    Clients prefill "$HOME/workspace" (host-row +); a plain
+    shlex.quote would create a literal $HOME (or ~) directory on
+    the remote. Emit "$HOME" unquoted-into-expansion plus the
+    quoted remainder so the remote shell expands its own home.
+    Anything else stays fully quoted.
+    """
+    for prefix in ("$HOME", "${HOME}", "~"):
+        if directory == prefix:
+            return '"$HOME"'
+        if directory.startswith(prefix + "/"):
+            return '"$HOME"' + shlex.quote(directory[len(prefix):])
+    return shlex.quote(directory)
+
+
 def normalize_window_name(name: str) -> str:
     """窗口名可以带空格；控制字符和冒号会打乱 `#S:#W` 的显示，统一收拾掉。"""
     text = "".join(character for character in str(name or "") if character.isprintable())
@@ -2004,7 +2021,7 @@ class SSHRunner:
         tmux = "${TMUX_BIN:-tmux}"
         pieces = []
         if directory:
-            quoted = shlex.quote(directory)
+            quoted = home_directory_word(directory)
             if create_dir:
                 # Say which case happened, so the console can tell the user a
                 # directory was created instead of guessing (or lying).
@@ -2025,7 +2042,15 @@ class SSHRunner:
         session = f"{tmux} {words}{target}"
         if command:
             supervisor = self.sleep_supervisor(command)
-            shell_text = agent_catalog.session_shell(command, keep_open, trust_agent, directory, remote=True,
+            # The remote trust wrapper expanduser()s this path;
+            # hand it ~ form so "$HOME/workspace" resolves to the
+            # remote home instead of a literal $HOME directory.
+            trust_directory = directory
+            for prefix in ("$HOME", "${HOME}"):
+                if trust_directory == prefix or trust_directory.startswith(prefix + "/"):
+                    trust_directory = "~" + trust_directory[len(prefix):]
+                    break
+            shell_text = agent_catalog.session_shell(command, keep_open, trust_agent, trust_directory, remote=True,
                                                     supervisor=supervisor)
             session += f" {shlex.quote(shell_text)}"
         pieces.append(session)

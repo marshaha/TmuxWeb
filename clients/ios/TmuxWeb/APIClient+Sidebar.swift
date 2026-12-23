@@ -12,15 +12,23 @@ extension APIClient {
     }
 
     /// New pane (window) inside an existing session, anchored on
-    /// any pane of that session.
-    func newPaneInSession(anchor: Pane, name: String, agent: String) async throws {
+    /// any pane of that session (POST /api/panes/{id}/windows,
+    /// the Web session-row +). `path` is the working directory
+    /// (prefilled with the session's current path, editable;
+    /// empty keeps tmux's default). Returns the created panes.
+    @discardableResult
+    func newPaneInSession(anchor: Pane, name: String, agent: String,
+                          path: String = "",
+                          fullAccess: Bool = false) async throws -> CreateSessionResponse {
         var body: [String: Any] = [
             "name": name.isEmpty ? (anchor.session ?? "pane") : name,
+            "path": path,
+            "full_access": fullAccess,
             "create_dir": true,
             "keep_open": true,
         ]
         if !agent.isEmpty { body["agent"] = agent }
-        try await twSendVoid(try twRequest(
+        return try await twSend(try twRequest(
             "/api/panes/\(Self.encodePaneId(anchor.id))/windows",
             method: "POST", jsonBody: body))
     }

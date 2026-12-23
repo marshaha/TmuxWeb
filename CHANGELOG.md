@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.108.28
+
+- iOS 侧边栏新建入口（对齐 Web 会话对话框）：tmux session 行（如 sysenv）右侧加 +，在该会话内新建对话，工作目录预填该 session 当前路径（active pane 的 path）可改，窗口名可选（空默认工具名/shell），走 POST /api/panes/{id}/windows 带 path/full_access；Bot 会话不显示（走 Bot 区 +）。服务器/host 行右侧 + 新建会话预选该主机、工作目录默认预填 `$HOME/workspace` 可改（此前 + 不预选主机、路径为空）。服务端展开 `$HOME`/`${HOME}`：本机 create_session 展开为本机 home，SSH 远端拼 `"$HOME"`+引号余段由远端 shell 展开其 home（`~/` 同理，trust 目录换 `~` 形式），联邦转发对端本地展开——不再建字面 `$HOME` 目录。App 版本 0.108.28。
+
 ## 0.108.27
 
 - iOS Chat 气泡复制（参考 Web .msg-actions）：气泡下方页脚行——时间在左，用户消息带「编辑」、右下角「复制全部」按钮（透明底、muted 11pt + doc.on.doc 图标，复制整条原文含代码/表格源码，成功变绿「已复制」1.4 秒后恢复）；助手/工具行页脚撑满，复制按钮对齐气泡右下角。局部选中复制：正文 Markdown 文本（标题/段落/列表/引用/代码/表格单元格）启用 textSelection，长按正文选局部复制；整行长按菜单改为挂在气泡背景层与页脚上，长按气泡内边距/块间空隙/页脚仍出「复制全部 / 编辑重发」菜单，链接点击与代码块/表格复制按钮不受影响。App 版本 0.108.27。
