@@ -2338,6 +2338,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(window.TmuxRecents){TmuxRecents.markActive(state.selected||null);}}
   function closeConnections(keepTerminal){
     closeDshStream();
+    stopCapture();
+    hideLoadCard();
     clearReadRecovery();
     cancelTranscriptRead();
     if (earlierRead) {
@@ -2346,7 +2348,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       state.loadingEarlier = false;
       syncEarlierBar();
     }
-    cancelScheduledTranscriptRender();stopLiveTail();state.termPending='';state.viewportFitTimers.forEach(clearTimeout);state.viewportFitTimers=[];if(state.ws){state.ws.close();state.ws=null;}if(state.termWs){state.termWs.close();state.termWs=null;}if(state.transcriptTimer){clearTimeout(state.transcriptTimer);state.transcriptTimer=null;}if(state.resizeObserver){state.resizeObserver.disconnect();state.resizeObserver=null;}if(!keepTerminal&&state.xterm){state.xterm.dispose();state.xterm=null;state.fit=null;$('terminal-host').innerHTML='';}}
+    cancelScheduledTranscriptRender();stopLiveTail();state.termPending='';state.viewportFitTimers.forEach(clearTimeout);state.viewportFitTimers=[];if(state.termWs){state.termWs.close();state.termWs=null;}if(state.transcriptTimer){clearTimeout(state.transcriptTimer);state.transcriptTimer=null;}if(state.resizeObserver){state.resizeObserver.disconnect();state.resizeObserver=null;}if(!keepTerminal&&state.xterm){state.xterm.dispose();state.xterm=null;state.fit=null;$('terminal-host').innerHTML='';}}
   let sessionCatalogRequest=0;
   function syncBotFields(){
     const picker=$('session-bot'), choice=picker.value, creating=choice==='new';
@@ -4562,12 +4564,57 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const follow=state.stick&&atBottom(),oldTop=scroll.scrollTop,oldHeight=scroll.scrollHeight;
     state.capturePainted=performance.now();
     term.innerHTML=renderCapture(trimCapture(content));
+    hideLoadCard();
     fitCapture();showError('');
     if(follow){scroll.scrollTop=scroll.scrollHeight;state.stick=true;$('jump').style.display='none';}
     else{scroll.scrollTop=oldTop+(scroll.scrollHeight-oldHeight);state.stick=false;$('jump').style.display='block';}}
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden&&state.capturePending!=null)paintCapture();});
   function fitCapture(){const p=state.panes.find(x=>x.id===state.selected);if(!p||!term.parentElement)return;const available=term.parentElement.clientWidth-44,base=7.83,columns=Math.max(p.width||120,20),ideal=Math.floor(available/columns),size=Math.max(8,Math.min(13,ideal/base*13));if(state.captureFitWidth===available&&state.captureFitSize===size)return;state.captureFitWidth=available;state.captureFitSize=size;term.style.fontSize=size+'px';}
-  function connect(id){showLoadCard(id);$('transcript').classList.remove('active');$('message-shell').hidden=false;const proto=location.protocol==='https:'?'wss':'ws',ws=new WebSocket(`${proto}://${location.host}/ws/panes/${encodeURIComponent(id)}`);state.ws=ws;ws.onopen=()=>{if(state.ws!==ws||state.selected!==id||state.mode!=='chat')return;showError('');$('status-dot').className='status-dot live';$('status-text').textContent='彩色文本实时显示';};ws.onmessage=e=>{if(state.ws!==ws||state.selected!==id||state.mode!=='chat')return;const d=JSON.parse(e.data);if(d.type==='capture')queueCapture(d.content);};ws.onclose=()=>{if(state.ws!==ws||state.selected!==id||state.mode!=='chat')return;state.ws=null;$('status-dot').className='status-dot';$('status-text').textContent='重连中…';setTimeout(()=>{if(!state.ws&&state.selected===id&&state.mode==='chat')connect(id);},1500);};ws.onerror=()=>{if(state.ws===ws&&state.selected===id&&state.mode==='chat')showError('实时连接失败，正在重试');};}
+  let capturePane=null,captureRetry=null;
+  function stopCapture(pause=false){
+    if(!pause)capturePane=null;
+    clearTimeout(captureRetry);captureRetry=null;
+    clearTimeout(state.captureTimer);state.captureTimer=null;
+    state.capturePending=null;state.capturePainted=0;
+    const ws=state.ws;
+    state.ws=null;
+    if(ws)ws.close();
+  }
+  function connect(id){
+    stopCapture();
+    capturePane=id;
+    $('transcript').classList.remove('active');
+    $('message-shell').hidden=false;
+    openCapture();
+  }
+  function openCapture(){
+    const id=capturePane;
+    if(!id||state.selected!==id||state.mode!=='chat'||document.hidden||state.ws)return;
+    showLoadCard(id);
+    const proto=location.protocol==='https:'?'wss':'ws';
+    const ws=new WebSocket(`${proto}://${location.host}/ws/panes/${encodeURIComponent(id)}`);
+    state.ws=ws;
+    const current=()=>state.ws===ws&&state.selected===id&&state.mode==='chat';
+    ws.onopen=()=>{
+      if(!current())return;
+      showError('');$('status-dot').className='status-dot live';$('status-text').textContent='彩色文本实时显示';
+    };
+    ws.onmessage=e=>{
+      if(!current())return;
+      const d=JSON.parse(e.data);
+      if(d.type==='capture')queueCapture(d.content);
+    };
+    ws.onclose=()=>{
+      if(!current())return;
+      state.ws=null;$('status-dot').className='status-dot';$('status-text').textContent='重连中…';
+      captureRetry=setTimeout(openCapture,1500);
+    };
+    ws.onerror=()=>{if(current())showError('实时连接失败，正在重试');};
+  }
+  document.addEventListener('visibilitychange',()=>{
+    if(!capturePane)return;
+    if(document.hidden)stopCapture(true);
+    else openCapture();
+  });
   // xterm parses on the main thread; a firehose pane can outrun it. Batch writes
   // into one rAF and drop the oldest backlog instead of growing without bound.
   const TERM_BACKLOG_MAX=1_500_000, TERM_BACKLOG_KEEP=700_000;
