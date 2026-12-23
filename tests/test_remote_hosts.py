@@ -1847,6 +1847,7 @@ class HomeDirectoryWordTests(unittest.TestCase):
         self.assertEqual(word("~"), '"$HOME"')
         # Only a leading home prefix expands; the rest stays quoted.
         self.assertEqual(word("$HOME/my proj"), '"$HOME"\'/my proj\'')
+        self.assertEqual(word("$HOME/a'b"), "\"$HOME\"'/a'\\''b'")
         self.assertEqual(word("/srv/$HOME"), "'/srv/$HOME'")
         self.assertEqual(word("$HOMEBREW/x"), "'$HOMEBREW/x'")
 
