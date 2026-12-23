@@ -118,8 +118,17 @@ struct RelayWire {
         return nil
     }
 
+    private static var regexCache: [String: NSRegularExpression] = [:]
+    private static let regexLock = NSLock()
     private static func firstMatch(_ pattern: String, in raw: String) -> [String?]? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        regexLock.lock()
+        var regex = regexCache[pattern]
+        if regex == nil {
+            regex = try? NSRegularExpression(pattern: pattern)
+            if let regex { regexCache[pattern] = regex }
+        }
+        regexLock.unlock()
+        guard let regex else { return nil }
         let range = NSRange(raw.startIndex..., in: raw)
         guard let match = regex.firstMatch(in: raw, range: range) else { return nil }
         return (0 ..< match.numberOfRanges).map { index in

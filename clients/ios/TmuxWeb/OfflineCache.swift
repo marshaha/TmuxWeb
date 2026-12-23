@@ -38,7 +38,13 @@ enum OfflineCache {
             hash ^= UInt64(byte)
             hash = hash &* 0x100000001b3
         }
-        serverScope = String(hash, radix: 16)
+        let next = String(hash, radix: 16)
+        if next != serverScope {
+            serverScope = next
+            memoLock.lock()
+            memo.removeAll()
+            memoLock.unlock()
+        }
     }
 
     private static func scoped(_ key: String) -> String {
@@ -68,6 +74,9 @@ enum OfflineCache {
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true)
         try? encoded.write(to: url, options: [.atomic])
+        memoLock.lock()
+        memo[scoped(key)] = envelope
+        memoLock.unlock()
     }
 
     /// Payload for `key`, or nil when absent / unreadable / older
@@ -91,12 +100,18 @@ enum OfflineCache {
     }
 
     static func remove(key: String) {
+        memoLock.lock()
+        memo[scoped(key)] = nil
+        memoLock.unlock()
         guard let url = fileURL(forKey: scoped(key)) else { return }
         try? FileManager.default.removeItem(at: url)
     }
 
     /// Drop every cached entry (logout / server switch).
     static func clearAll() {
+        memoLock.lock()
+        memo.removeAll()
+        memoLock.unlock()
         guard let dir = cacheDirectory() else { return }
         try? FileManager.default.removeItem(at: dir)
     }
@@ -327,10 +342,29 @@ enum OfflineCache {
 
     // MARK: - files
 
+    // In-memory memo: SwiftUI re-evaluates @State default
+    // expressions on every View construction (sidebar drag =
+    // 60-120/s), each previously re-reading + re-decoding up to
+    // 12 cache files on the main thread. Envelope hits are now
+    // dictionary lookups; save/remove keep the memo coherent.
+    private static var memo: [String: Envelope] = [:]
+    private static let memoLock = NSLock()
+
     private static func readEnvelope(key: String) -> Envelope? {
-        guard let url = fileURL(forKey: scoped(key)),
-              let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(Envelope.self, from: data)
+        let scopedKey = scoped(key)
+        memoLock.lock()
+        let hit = memo[scopedKey]
+        memoLock.unlock()
+        if let hit { return hit }
+        guard let url = fileURL(forKey: scopedKey),
+              let data = try? Data(contentsOf: url),
+              let envelope = try? JSONDecoder().decode(
+                Envelope.self, from: data) else { return nil }
+        memoLock.lock()
+        if memo.count > 64 { memo.removeAll() }
+        memo[scopedKey] = envelope
+        memoLock.unlock()
+        return envelope
     }
 
     private static func cacheDirectory() -> URL? {
