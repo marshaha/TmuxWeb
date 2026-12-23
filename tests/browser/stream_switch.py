@@ -1,0 +1,120 @@
+"""Exercise the shell fallback → terminal → agent switch without attaching to tmux."""
+import json
+from pathlib import Path
+import sys
+from urllib.parse import unquote, urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tests.test_tmux_web import TmuxWebTests
+
+
+def main():
+    fixture = TmuxWebTests()
+    fixture.setUp()
+    with fixture.client as client, sync_playwright() as pw:
+        fixture.login()
+        browser = pw.chromium.launch()
+        shell, chat = "abc123~%2", "abc123~%1"
+        panes = [dict(fixture.tmux.panes[0], id=ref, host_id="abc123", number=number,
+                      command=command, provider=provider, title=command, width=65, height=30)
+                 for ref, number, command, provider in
+                 [(shell, 638, "zsh", None), (chat, 616, "python3", "hermes")]]
+        for width in (1440, 1180, 1024, 900, 834, 768, 390):
+            page = browser.new_page(viewport={"width": width, "height": 844}, has_touch=width==390,
+                                    service_workers="block")
+            reads, errors, opened = [], [], []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+
+            def route(r):
+                path = unquote(urlsplit(r.request.url).path)
+                if path == "/" or path.startswith("/assets/"):
+                    response = client.get(path)
+                    return r.fulfill(status=response.status_code, body=response.content,
+                                     content_type=response.headers["content-type"])
+                if path == "/api/hosts":
+                    return r.fulfill(json={"hosts":[dict(id="abc123", name="Example", kind="ssh", panes=panes)]})
+                if shell in path:
+                    reads.append(path)
+                if path.endswith("/transcript"):
+                    if shell in path:
+                        return r.fulfill(status=409, json={"detail":"no transcript"})
+                    return r.fulfill(json={"provider":"hermes", "signature":"agent",
+                                           "messages":[{"role":"assistant","id":"1","text":"agent answer"}]})
+                if path.endswith("/tail"):
+                    return r.fulfill(json={"digest":"ok", "text":"ready"})
+                return r.fulfill(json={"items":[], "panes":[], "prefs":{}, "recent":[], "favorites":[]})
+
+            def socket(ws):
+                path = unquote(urlsplit(ws.url).path)
+                if path.endswith(shell):
+                    opened.append(ws)
+                    if "/ws/panes/" in path:
+                        ws.send(json.dumps({"type":"capture", "content":"shell screen"}))
+                    else:
+                        ws.send("terminal ready")
+
+            def activate(selector):
+                button = page.locator(selector)
+                if width == 390:
+                    button.tap()
+                else:
+                    button.press("Enter")
+
+            page.route("**/*", route)
+            page.route_web_socket("**/*", socket)
+            page.add_init_script("""sessionStorage.setItem('tmux-workspace-tabs',JSON.stringify(['abc123~%2','abc123~%1']));
+              window.closedSockets=0;
+              const close=WebSocket.prototype.close;
+              WebSocket.prototype.close=function(...args){
+                if (decodeURIComponent(this.url).includes('abc123~%2')) window.closedSockets++;
+                return close.apply(this,args);
+              };
+              const later=window.setTimeout;
+              window.setTimeout=(fn,ms,...args)=>{
+                if(window.holdFrame && fn?.name==='paintCapture'){
+                  window.paintPending=true;
+                  ms=800;
+                }
+                return later(fn,ms,...args);
+              };
+              window.setHidden=hidden=>{
+                Object.defineProperty(document,'hidden',{configurable:true,value:hidden});
+                document.dispatchEvent(new Event('visibilitychange'));
+              };""")
+            page.goto("http://tmuxweb.test/?pane=abc123~%252&mode=chat")
+            expect(page.locator("#terminal")).to_contain_text("shell screen")
+            expect(page.locator("#agent-progress-elapsed")).to_be_empty()
+            page.evaluate("setHidden(true)")
+            page.wait_for_function("window.closedSockets===1",timeout=2000)
+            page.evaluate("setHidden(false)")
+            page.wait_for_function("document.querySelector('#agent-progress-elapsed').textContent===''")
+            assert len(opened)==2
+            page.evaluate("window.holdFrame=true")
+            opened[-1].send(json.dumps({"type":"capture", "content":"stale frame"}))
+            page.wait_for_function("window.paintPending")
+            activate('#workspace-tabs [data-open="abc123~%1"]')
+            expect(page.locator("#transcript-messages")).to_contain_text("agent answer")
+            page.wait_for_timeout(950)
+            expect(page.locator("#terminal")).to_be_empty()
+            assert page.evaluate("window.closedSockets")==2
+            activate('#workspace-tabs [data-open="abc123~%2"]')
+            page.wait_for_function("document.querySelector('#terminal').textContent.includes('shell screen')")
+            activate("#terminal-mode-button")
+            expect(page.locator("#terminal-host .xterm")).to_be_visible()
+            page.wait_for_timeout(150)
+            activate('#workspace-tabs [data-open="abc123~%1"]')
+            expect(page.locator("#transcript-messages")).to_contain_text("agent answer")
+            before=len(reads)
+            page.wait_for_timeout(1700)
+            assert len(reads)==before, reads[before:]
+            assert len(opened)==page.evaluate("window.closedSockets")==4, (width,len(opened))
+            assert not errors, errors
+            page.close()
+            print(f"{width}px pass", flush=True)
+        browser.close()
+
+
+if __name__ == "__main__":
+    main()

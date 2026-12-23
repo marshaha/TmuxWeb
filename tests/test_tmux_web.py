@@ -1821,6 +1821,71 @@ class TmuxWebTests(unittest.TestCase):
             422,
         )
 
+    def test_cancelled_remote_attach_reaps_late_pty_off_loop(self):
+        self.login()
+        route = next(r for r in self.client.app.routes if r.path == "/ws/terminal/{pane_id}")
+        host = self.remote_store.add_host(credential="", name="test", hostname="example.test")
+        session = mock.Mock(close=mock.AsyncMock())
+        owner = threading.get_ident()
+        started, release = threading.Event(), threading.Event()
+
+        def open_pty(*args):
+            self.assertNotEqual(threading.get_ident(), owner)
+            started.set()
+            release.wait(3)
+            return session
+
+        async def check():
+            socket = mock.Mock(cookies=self.client.cookies, accept=mock.AsyncMock(), close=mock.AsyncMock())
+            task = asyncio.create_task(route.endpoint(socket, pane_ref(host["id"], "%9"), 80, 24))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                task.cancel()
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            session.close.assert_awaited_once()
+
+        with patch.object(tmux_web, "RemoteTerminalSession", side_effect=open_pty):
+            asyncio.run(check())
+
+    def test_idle_capture_stops_on_disconnect_without_another_frame(self):
+        """Drive ASGI directly: TestClient teardown would cancel even a leaked producer."""
+        self.login()
+        route = next(r for r in self.client.app.routes if r.path == "/ws/panes/{pane_id}")
+
+        async def check():
+            from starlette.websockets import WebSocket
+            incoming = asyncio.Queue()
+            incoming.put_nowait({"type": "websocket.connect"})
+            first = asyncio.Event()
+            frames = []
+
+            async def send(event):
+                if event["type"] == "websocket.send":
+                    frames.append(event)
+                    first.set()
+
+            cookie = f"{tmux_web.COOKIE_NAME}={self.client.cookies[tmux_web.COOKIE_NAME]}"
+            socket = WebSocket({"type": "websocket", "headers": [(b"cookie", cookie.encode())]},
+                               incoming.get, send)
+            with patch.object(self.tmux, "snapshot_ansi", wraps=self.tmux.snapshot_ansi) as capture:
+                stream = asyncio.create_task(route.endpoint(socket, "%4"))
+                try:
+                    await asyncio.wait_for(first.wait(), 3)
+                    incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+                    await asyncio.wait([stream], timeout=1.2)
+                    self.assertEqual(capture.call_count, 1, "polled an unchanged pane after disconnect")
+                    self.assertTrue(stream.done(), "idle screen socket did not shut down")
+                    await stream
+                    self.assertEqual(len(frames), 1)
+                finally:
+                    stream.cancel()
+                    await asyncio.gather(stream, return_exceptions=True)
+
+        asyncio.run(check())
+
     def test_websocket_streams_initial_content(self):
         self.login()
         with self.client.websocket_connect("/ws/panes/%254") as websocket:

@@ -1,8 +1,13 @@
 # Changelog
 
+## 0.108.31
+
+- iOS 横屏分页栏折叠/展开（对齐 Web #tabs-toggle）：横屏 horizontal tab 条下方加居中胶囊把手，点按折叠分页栏给 Chat/终端全高（折叠后只剩把手行并显示「分页栏」字样提示，点按展开回来），spring 动画，折叠状态持久化（landscapeTabsHidden，对应 Web tmux-tabs-hidden）。吸收 main 0.108.30。App 版本 0.108.31。
+
 ## 0.108.30
 
-- iOS 横屏分页栏折叠/展开（对齐 Web #tabs-toggle）：横屏 horizontal tab 条下方加居中胶囊把手，点按折叠分页栏给 Chat/终端全高（折叠后只剩把手行并显示「分页栏」字样提示，点按展开回来），spring 动画，折叠状态持久化（landscapeTabsHidden，对应 Web tmux-tabs-hidden）。App 版本 0.108.30。
+- 修复普通 shell 在 Chat 中显示抓屏后切走，静止画面仍在后台反复读取的问题。切换会话时取消旧帧和重连，页面隐藏时暂停抓屏，首帧到达后停止加载计时。
+- 远端终端的 SSH 初始化移出 Web 事件循环，挂接期间取消连接也会回收随后创建的终端。
 
 ## 0.108.29
 

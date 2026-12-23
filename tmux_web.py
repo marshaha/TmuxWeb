@@ -4716,6 +4716,22 @@ def create_app(
                         headers={"Content-Disposition": "attachment; filename*=UTF-8''tmuxweb.zip",
                                  "X-Content-Type-Options": "nosniff"})
 
+    async def open_remote_terminal(host, pane_id, cols, rows):
+        # SSH discovery and spawning a PTY may block. Keep ownership of a late
+        # result even when the handler is cancelled during the attach.
+        opening = asyncio.create_task(asyncio.to_thread(RemoteTerminalSession, host, pane_id, cols, rows))
+        try:
+            return await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            async def discard():
+                try:
+                    session = await opening
+                except (RuntimeError, OSError, ValueError):
+                    return
+                await session.close()
+            await asyncio.shield(discard())
+            raise
+
     @app.websocket("/api/fed/ws/terminal/{pane_id}")
     async def fed_terminal_socket(websocket: WebSocket, pane_id: str, token: str = "",
                                   cols: int = 100, rows: int = 30):
@@ -4744,7 +4760,7 @@ def create_app(
         else:
             try:
                 host = remote_hosts.get_host(host_id, include_credential=True)
-                session = RemoteTerminalSession(host, target, cols, rows)
+                session = await open_remote_terminal(host, target, cols, rows)
             except (KeyError, RuntimeError, OSError, ValueError):
                 await websocket.close(code=4503)
                 return
@@ -12692,6 +12708,26 @@ def create_app(
             await websocket.close(code=4404)
             return
         await websocket.accept()
+        # An idle screen sends no further frames. Relying on send_json to
+        # notice disconnects leaves a snapshot loop behind on every tab switch.
+        async def watch_disconnect():
+            while (await websocket.receive())["type"] != "websocket.disconnect":
+                pass  # The screen stream accepts no input.
+
+        tasks = [asyncio.create_task(watch_disconnect()),
+                 asyncio.create_task(publish_frames(websocket, pane_id, pane, transport, actual_pane_id))]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        except (WebSocketDisconnect, OSError):
+            pass
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def publish_frames(websocket, pane_id, pane, transport, actual_pane_id):
         # Poll the cheap digest first and only transfer the pane text when it
         # actually changed; idle panes then cost a few bytes per tick, and the
         # interval backs off so an idle tab stops hammering the host.
@@ -12764,7 +12800,7 @@ def create_app(
         else:
             try:
                 host = remote_hosts.get_host(host_id, include_credential=True)
-                session = RemoteTerminalSession(host, actual_pane_id, cols, rows)
+                session = await open_remote_terminal(host, actual_pane_id, cols, rows)
             except (KeyError, RuntimeError, OSError, ValueError):
                 await websocket.close(code=4503)
                 return
