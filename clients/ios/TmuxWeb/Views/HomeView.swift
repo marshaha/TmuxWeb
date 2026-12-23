@@ -95,7 +95,8 @@ struct HomeView: View {
     /// Markdown markers so **bold** / `code` / # headings do
     /// not render raw in the summary rows.
     static func plainPreview(_ text: String) -> String {
-        var out = text
+        // Rows show 2-3 lines; never regex the whole preview.
+        var out = String(text.prefix(300))
         for marker in ["**", "__", "`", "~~"] {
             out = out.replacingOccurrences(of: marker, with: "")
         }

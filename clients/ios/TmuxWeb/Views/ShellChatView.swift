@@ -46,6 +46,14 @@ enum ShellChat {
         pattern: #"^([$%❯])(?=[ \t]|$)"#)
     private static let ohMyZsh = try! NSRegularExpression(
         pattern: #"^➜[ \t]+\S{1,120}(?:[ \t]+git:\([^)]{1,80}\))?(?:[ \t]+✗)?(?=[ \t]|$)"#)
+    private static let bshPrompt = try! NSRegularExpression(
+        pattern: #"^bsh\s+%(?=\s|$)"#)
+    private static let cshPrompt = try! NSRegularExpression(
+        pattern: #"^(?:[\w.-]{1,64})?([>%])(?=\s|$)"#)
+    private static let bashPrompt = try! NSRegularExpression(
+        pattern: #"^(?:ba|b)?sh-\d+(?:\.\d+){1,3}[$#](?=\s|$)"#)
+    private static let tokenRegex = try! NSRegularExpression(
+        pattern: #""[^"\n]*"|'[^'\n]*'|&&|\|\||[|;<>]|[^\s"'|;&<>]+|\S"#)
     private static let location = try! NSRegularExpression(
         pattern: #"^(?:[#%❯]\s+)?([\w.-]{1,64})\s*@\s*([\w.-]{1,128})(?:\s+in\s+|:\s*|\s+)((?:~|\/|[A-Za-z]:\\).{0,1024}?)(?:\s+\[((?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)\])?$"#)
 
@@ -94,21 +102,18 @@ enum ShellChat {
         let body = String(line.dropFirst(envLen))
         var special: (NSTextCheckingResult, String)? = nil
         if job == "java" || job == "bsh" {
-            if let m = match(try! NSRegularExpression(
-                pattern: #"^bsh\s+%(?=\s|$)"#), body) {
+            if let m = match(bshPrompt, body) {
                 special = (m, "named")
             }
             if job == "java" && special == nil { return nil }
         } else if ["bsd-csh", "tcsh", "csh"].contains(job) {
-            if let m = match(try! NSRegularExpression(
-                pattern: #"^(?:[\w.-]{1,64})?([>%])(?=\s|$)"#), body),
+            if let m = match(cshPrompt, body),
                m.numberOfRanges > 1,
                let r = Range(m.range(at: 1), in: body) {
                 special = (m, String(body[r]))
             }
         } else if ["bash", "sh", "bsh"].contains(job) {
-            if let m = match(try! NSRegularExpression(
-                pattern: #"^(?:ba|b)?sh-\d+(?:\.\d+){1,3}[$#](?=\s|$)"#), body) {
+            if let m = match(bashPrompt, body) {
                 special = (m, "named")
             }
         }
@@ -332,8 +337,7 @@ enum ShellChat {
     /// JS highlight(): bin/op accent bold, flag blue, string
     /// green; at most 8 highlighted tokens per command.
     static func highlightedCommand(_ text: String) -> AttributedString {
-        let tokens = try! NSRegularExpression(
-            pattern: #""[^"\n]*"|'[^'\n]*'|&&|\|\||[|;<>]|[^\s"'|;&<>]+|\S"#)
+        let tokens = tokenRegex
         var result = AttributedString()
         var from = text.startIndex
         var first = true
@@ -347,7 +351,7 @@ enum ShellChat {
             let kind: String? = op ? "op"
                 : first ? "bin"
                 : (word.hasPrefix("'") || word.hasPrefix("\"")) ? "str"
-                : word.range(of: #"^--?\w"#, options: .regularExpression) != nil
+                : (word.hasPrefix("-") && word.drop(while: { $0 == "-" }).first?.isLetter == true)
                     ? "flag" : nil
             first = op
             guard let kind else { continue }

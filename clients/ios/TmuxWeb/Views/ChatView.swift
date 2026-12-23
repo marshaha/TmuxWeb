@@ -663,6 +663,7 @@ struct ChatView: View {
                         }
                         let hitIds = searchHitIds
                         let pieces = searchPieces
+                        let currentHit = currentSearchHitId
                         ForEach(RelayTimeline.build(messages: displayedMessages, calls: relayCalls)) { item in
                             switch item {
                             case .message(let message):
@@ -670,7 +671,7 @@ struct ChatView: View {
                                            highlighted: hitIds.contains(message.id),
                                            highlightPieces: hitIds.contains(message.id)
                                                ? pieces : [],
-                                           highlightStrong: message.id == currentSearchHitId,
+                                           highlightStrong: message.id == currentHit,
                                            onEdit: { draft = $0 },
                                            onQuote: { insertQuote($0) })
                                     // Typing mutates `draft` on this

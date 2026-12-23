@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.110.6
+
+- iOS 性能扫描第二轮（审计 P0）：OfflineCache 加内存 memo——SwiftUI 每次构造 View 都重算 @State 默认值，侧边栏拖拽 60–120 次/秒曾每次同步读盘+解码至多 12 个缓存文件，现为字典命中，save/remove/换服务器保持一致；Chat 搜索 currentSearchHitId 逐行重跑全量 filter 的二次方（200 条约 4 万次全文扫描/body）改只算一次；Shell 提示符/token 正则与 RelayWire 正则静态化缓存（800 行 capture 原每帧约 800 次正则编译）；主页 plainPreview 只处理前 300 字。App 版本 0.110.6。
+
 ## 0.110.5
 
 - iOS 全面性能扫描（性能第一）：文件目录排序移至解码时一次完成（原每击键在主线程对至多 5000 条做 locale 比较排序）；全部 12 处逐行新建 DateFormatter/ISO8601/Relative formatter 改共享静态，文件类型 Set 提静态；BotRelay filtered 每 body 由 6 次降为 1 次、grantedTargets 不再逐行重建 Set，Bots 计算属性同样只算一次；Chat @/技能补全与终端历史搜索分词每击键只算一次（原逐候选重算）；网格/工作区/侧边栏状态扫/待处理角标/设置版本轮询加相等守卫，未变化不重渲染；剩余 15 处毛玻璃材质改实色半透明，消除滚动/终端上方的 backdrop 重采样；全部图片改降采样解码（长边 ≤2048，预览 ≤4096，原 48MP 图约 192MB 位图）并加 NSCache；终端输出每 tick 喂入预算 128KB（原单帧至多 1.5MB），armed 键只在置位时清零避免每键整屏重渲染；设置日志分享改点击才生成（原 body 内同步读 512KiB+3 条正则），预览只存尾部 6000 字；PDF 预览 updateUIView 加文档身份守卫。加载/空状态新增名人格言与文学思辨轮换（静态表、按时钟分桶，零定时器零网络）。另对齐 Web 可爱主题：气泡下时间旁显示主题小图标，绒紫·可爱为小兔（Web --momo-avatar 矢量重绘，零图片解码），其余主题各有小图标。App 版本 0.110.5。
