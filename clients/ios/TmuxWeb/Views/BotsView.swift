@@ -21,7 +21,7 @@ struct BotsView: View {
     /// per-host bots above: relay grants key on these names.
     @State private var extBots: [ExtBotRow] = []
     @State private var extBotsLoaded = false
-    @State private var relayBot: ExtBotRow?
+    @State private var detailBot: ExtBotRow?
     @State private var extExpanded = true
     @State private var botsExpanded = true
     @State private var creatingExtBot = false
@@ -57,7 +57,7 @@ struct BotsView: View {
                 DisclosureGroup(isExpanded: $extExpanded) {
                     ForEach(extBots) { bot in
                         Button {
-                            relayBot = bot
+                            detailBot = bot
                         } label: {
                             HStack {
                                 Image(systemName: "arrow.left.arrow.right")
@@ -72,9 +72,10 @@ struct BotsView: View {
                                                 .foregroundStyle(.secondary)
                                         }
                                     }
-                                    Text("Relay 权限")
+                                    Text(extBotSubtitle(bot))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                 }
                                 Spacer()
                                 Image(systemName: "chevron.right")
@@ -210,7 +211,10 @@ struct BotsView: View {
             ExtBotFormView(api: api) { made in
                 creatingExtBot = false
                 if let made {
-                    var items: [(label: String, value: String)] = []
+                    var items: [(label: String, value: String)] = [
+                        (label: "接入说明（完整）",
+                         value: ExtBotAccessText.make(api: api, made: made)),
+                    ]
                     if let t = made.token {
                         items.append((label: "Token（\(made.name)）", value: t))
                     }
@@ -229,16 +233,31 @@ struct BotsView: View {
                                      set: { if !$0 { extSecret = nil } })) {
             SecretRevealView(title: "机器人凭据", items: extSecret ?? [])
         }
-        .sheet(item: $relayBot) { bot in
+        .sheet(item: $detailBot) { bot in
             NavigationStack {
-                BotRelayView(api: api, botName: bot.name)
+                ExtBotDetailView(api: api, bot: bot,
+                                 onChanged: { Task { await load() } },
+                                 onDeleted: {
+                                     detailBot = nil
+                                     Task { await load() }
+                                 })
                     .toolbar {
                         ToolbarItem(placement: .topBarLeading) {
-                            Button("关闭") { relayBot = nil }
+                            Button("关闭") { detailBot = nil }
                         }
                     }
             }
         }
+    }
+
+    private func extBotSubtitle(_ bot: ExtBotRow) -> String {
+        var parts = [(bot.waiting ?? 0) > 0
+                     ? "\(bot.waiting ?? 0) 条待处理" : "信箱空"]
+        if let email = bot.notifyEmail, !email.isEmpty {
+            parts.append(email)
+        }
+        parts.append("Relay / 管理")
+        return parts.joined(separator: " · ")
     }
 
     private func load() async {
@@ -577,6 +596,16 @@ private struct BotDocumentView: View {
             }
         }
         .task { await load() }
+    }
+
+    private func extBotSubtitle(_ bot: ExtBotRow) -> String {
+        var parts = [(bot.waiting ?? 0) > 0
+                     ? "\(bot.waiting ?? 0) 条待处理" : "信箱空"]
+        if let email = bot.notifyEmail, !email.isEmpty {
+            parts.append(email)
+        }
+        parts.append("Relay / 管理")
+        return parts.joined(separator: " · ")
     }
 
     private func load() async {

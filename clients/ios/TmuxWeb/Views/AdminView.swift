@@ -1106,6 +1106,8 @@ private struct ExtBotsAdminView: View {
     @State private var secret: [(label: String, value: String)]?
     @State private var notice: String?
     @State private var renotifying: String?
+    @State private var detailBot: ExtBotRow?
+    @State private var deletingBot: ExtBotRow?
 
     var body: some View {
         List {
@@ -1115,6 +1117,7 @@ private struct ExtBotsAdminView: View {
             }
             Section("机器人") {
                 ForEach(data?.bots ?? []) { bot in
+                    Button { detailBot = bot } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             if let n = bot.number {
@@ -1143,14 +1146,21 @@ private struct ExtBotsAdminView: View {
                             Text("最近活跃 \(Date(timeIntervalSince1970: seen).formatted())")
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
+                        if let hook = bot.webhookUrl, !hook.isEmpty {
+                            Text("Webhook：\(hook)")
+                                .font(.caption2).foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Text("Relay 权限 / 管理 ›")
+                            .font(.caption2).foregroundStyle(Color.accentColor)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) {
-                            Task {
-                                do { try await api.deleteExtBot(name: bot.name) }
-                                catch { self.error = error.localizedDescription }
-                                await load()
-                            }
+                            deletingBot = bot
                         } label: { Label("删除", systemImage: "trash") }
                         Button {
                             Task {
@@ -1182,7 +1192,15 @@ private struct ExtBotsAdminView: View {
                     LabeledContent("服务器", value: mail.host ?? "—")
                     LabeledContent("账号", value: mail.user ?? "—")
                     LabeledContent("就绪", value: mail.ready == true ? "是" : "否")
+                    NavigationLink {
+                        ExtBotMailConfigView(api: api)
+                    } label: {
+                        Label("编辑发信邮箱配置", systemImage: "envelope")
+                    }
                 }
+            }
+            if let server = data?.server, !server.isEmpty {
+                Section("服务器") { Text(server).font(.caption.monospaced()) }
             }
         }
         .refreshable { await load() }
@@ -1191,7 +1209,10 @@ private struct ExtBotsAdminView: View {
             ExtBotFormView(api: api) { made in
                 creating = false
                 if let made {
-                    var items: [(label: String, value: String)] = []
+                    var items: [(label: String, value: String)] = [
+                        (label: "接入说明（完整）",
+                         value: ExtBotAccessText.make(api: api, made: made)),
+                    ]
                     if let t = made.token {
                         items.append((label: "Token（\(made.name)）", value: t))
                     }
@@ -1209,6 +1230,40 @@ private struct ExtBotsAdminView: View {
         .sheet(isPresented: Binding(get: { secret != nil },
                                      set: { if !$0 { secret = nil } })) {
             SecretRevealView(title: "机器人凭据", items: secret ?? [])
+        }
+        .sheet(item: $detailBot) { bot in
+            NavigationStack {
+                ExtBotDetailView(api: api, bot: bot,
+                                 onChanged: { Task { await load() } },
+                                 onDeleted: {
+                                     detailBot = nil
+                                     Task { await load() }
+                                 })
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("关闭") { detailBot = nil }
+                        }
+                    }
+            }
+        }
+        .confirmationDialog(
+            "移除外部机器人 \(deletingBot?.name ?? "")？",
+            isPresented: Binding(get: { deletingBot != nil },
+                                 set: { if !$0 { deletingBot = nil } }),
+            titleVisibility: .visible) {
+            Button("移除", role: .destructive) {
+                if let bot = deletingBot {
+                    deletingBot = nil
+                    Task {
+                        do { try await api.deleteExtBot(name: bot.name) }
+                        catch { self.error = error.localizedDescription }
+                        await load()
+                    }
+                }
+            }
+            Button("取消", role: .cancel) { deletingBot = nil }
+        } message: {
+            Text("它的凭证会立刻失效，Relay 授权与信箱里未处理的请求也会删除。")
         }
     }
 
@@ -1268,8 +1323,10 @@ struct ExtBotFormView: View {
                     Section { Text(status).font(.footnote).foregroundStyle(.red) }
                 }
                 Section {
+                    Text("名字用小写字母开头，只含小写字母、数字和连字符，2–24 个字符；创建后名称与 Webhook 不可改，通知邮箱可改。")
+                        .font(.caption).foregroundStyle(.secondary)
                     Button("创建") { save() }
-                        .disabled(busy || name.isEmpty)
+                        .disabled(busy || !nameValid || !emailValid)
                 }
             }
             .navigationTitle("添加外部机器人")
@@ -1282,13 +1339,26 @@ struct ExtBotFormView: View {
         }
     }
 
+    private var nameValid: Bool {
+        name.trimmingCharacters(in: .whitespaces).lowercased()
+            .range(of: #"^[a-z][a-z0-9-]{1,23}$"#,
+                   options: .regularExpression) != nil
+    }
+    private var emailValid: Bool {
+        let v = notifyEmail.trimmingCharacters(in: .whitespaces)
+        return v.isEmpty || v.range(
+            of: #"^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$"#,
+            options: .regularExpression) != nil
+    }
+
     private func save() {
         busy = true
         Task {
             do {
                 let made = try await api.createExtBot(
-                    name: name, webhookUrl: webhookUrl,
-                    notifyEmail: notifyEmail)
+                    name: name.trimmingCharacters(in: .whitespaces).lowercased(),
+                    webhookUrl: webhookUrl.trimmingCharacters(in: .whitespaces),
+                    notifyEmail: notifyEmail.trimmingCharacters(in: .whitespaces))
                 onDone(made)
             } catch { status = error.localizedDescription }
             busy = false

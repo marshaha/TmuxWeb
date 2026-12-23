@@ -589,6 +589,64 @@ struct BotRelayGrant: Decodable, Identifiable {
     }
 }
 
+/// Owner timeline row (GET /api/ext-bots/{name}/requests):
+/// timestamps only, never task text. Stamp strings are UTC.
+struct ExtBotRequestRow: Decodable, Identifiable {
+    var id: String
+    var needsReply: Bool?
+    var status: String?
+    var created: String?
+    var notificationId: String?
+    var mailAccepted: String?
+    var mailAttemptsFailed: Int?
+    var mailError: String?
+    var mailRetryAt: String?
+    var claimed: String?
+    var claimExpires: String?
+    var replied: String?
+    var replyHandoff: String?
+    enum CodingKeys: String, CodingKey {
+        case id, status, created, claimed, replied
+        case needsReply = "needs_reply"
+        case notificationId = "notification_id"
+        case mailAccepted = "mail_accepted"
+        case mailAttemptsFailed = "mail_attempts_failed"
+        case mailError = "mail_error"
+        case mailRetryAt = "mail_retry_at"
+        case claimExpires = "claim_expires"
+        case replyHandoff = "reply_handoff"
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.flexibleString(forKey: .id) ?? UUID().uuidString
+        needsReply = c.flexibleBool(forKey: .needsReply)
+        status = c.flexibleString(forKey: .status)
+        created = c.flexibleString(forKey: .created)
+        notificationId = c.flexibleString(forKey: .notificationId)
+        mailAccepted = c.flexibleString(forKey: .mailAccepted)
+        mailAttemptsFailed = c.flexibleInt(forKey: .mailAttemptsFailed)
+        mailError = c.flexibleString(forKey: .mailError)
+        mailRetryAt = c.flexibleString(forKey: .mailRetryAt)
+        claimed = c.flexibleString(forKey: .claimed)
+        claimExpires = c.flexibleString(forKey: .claimExpires)
+        replied = c.flexibleString(forKey: .replied)
+        replyHandoff = c.flexibleString(forKey: .replyHandoff)
+    }
+}
+
+private struct ExtBotRequestsResponse: Decodable {
+    var requests: [ExtBotRequestRow]?
+}
+private struct ExtBotNotifyResponse: Decodable {
+    var name: String?
+    var notifyEmail: String?
+    enum CodingKeys: String, CodingKey {
+        case name
+        case notifyEmail = "notify_email"
+    }
+}
+private struct ExtBotReleaseResponse: Decodable { var released: Bool? }
+
 struct BotRelayResponse: Decodable {
     var agents: [BotRelayGrant]
     enum CodingKeys: String, CodingKey { case agents }
@@ -772,18 +830,53 @@ extension APIClient {
                                        method: "DELETE"))
     }
 
-    func notifyTestExtBot(name: String) async throws {
-        try await twSendVoid(twRequest(
+    /// Edit (or clear, with "") the notice address. PATCH is
+    /// the only editable field server-side; name/webhook are
+    /// fixed at creation (web parity).
+    @discardableResult
+    func setExtBotNotifyEmail(name: String,
+                              email: String) async throws -> String {
+        let r: ExtBotNotifyResponse = try await twSend(twRequest(
+            "/api/ext-bots/\(adminEncode(name))", method: "PATCH",
+            jsonBody: ["notify_email": email]))
+        return r.notifyEmail ?? email
+    }
+
+    @discardableResult
+    func notifyTestExtBot(name: String) async throws -> ExtBotNoticeResult {
+        try await twSend(twRequest(
             "/api/ext-bots/\(adminEncode(name))/notify-test",
             method: "POST", jsonBody: [:]))
     }
 
     /// Resend the latest request notice unchanged (same request and
     /// notification id), to check a bot woken twice works on it once.
-    func renotifyExtBot(name: String) async throws -> ExtBotNoticeResult {
+    func renotifyExtBot(name: String,
+                        requestId: String = "") async throws -> ExtBotNoticeResult {
         try await twSend(twRequest(
             "/api/ext-bots/\(adminEncode(name))/renotify",
+            method: "POST",
+            query: requestId.isEmpty ? []
+                : [URLQueryItem(name: "id", value: requestId)],
+            jsonBody: [:]))
+    }
+
+    func extBotRequests(name: String,
+                        limit: Int = 20) async throws -> [ExtBotRequestRow] {
+        let r: ExtBotRequestsResponse = try await twSend(twRequest(
+            "/api/ext-bots/\(adminEncode(name))/requests",
+            query: [URLQueryItem(name: "limit", value: String(limit))]))
+        return r.requests ?? []
+    }
+
+    /// Hand a claimed, unanswered request back to pending.
+    @discardableResult
+    func releaseExtBotRequest(name: String,
+                              id: String) async throws -> Bool {
+        let r: ExtBotReleaseResponse = try await twSend(twRequest(
+            "/api/ext-bots/\(adminEncode(name))/requests/\(adminEncode(id))/release",
             method: "POST", jsonBody: [:]))
+        return r.released ?? false
     }
 
     func botRelay(name: String) async throws -> [BotRelayGrant] {

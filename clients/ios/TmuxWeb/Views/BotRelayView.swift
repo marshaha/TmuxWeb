@@ -22,6 +22,7 @@ struct BotRelayView: View {
     @State private var noteIsError = false
     @State private var confirmGrant = false
     @State private var revokeTarget: String?
+    @State private var confirmRevokeAll = false
 
     private struct Candidate: Identifiable {
         let paneId: String
@@ -117,26 +118,56 @@ struct BotRelayView: View {
                 }
             }
             Section {
+                Text("list_agents · receive · claim_request · reply · "
+                     + "send_agent · ask_agent · task_status · send_file")
+                    .font(.caption.monospaced())
+                Text("仅 list_agents / receive / claim / reply / task_status "
+                     + "无需目标授权；send / ask / send_file 按下方逐目标授权。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: {
+                Text("可用 MCP 工具")
+            }
+            Section {
                 if grants.isEmpty {
                     Text(loading ? "读取中…" : "尚未授权任何会话")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 ForEach(grants) { grant in
                     HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(grantTitle(grant))
-                                .font(.subheadline)
-                            Text(toolLabels(grant.tools))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        Button {
+                            // Edit existing grant: load its target
+                            // + tools into the picker below.
+                            picked = [grant.target]
+                            tools = Set(grant.tools)
+                            query = grant.target
+                            showNote("已载入 \(grant.target) 现有权限，改完点「授权所选」替换",
+                                     error: false)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(grantTitle(grant))
+                                    .font(.subheadline)
+                                    .foregroundStyle(.primary)
+                                Text(toolLabels(grant.tools) + " · 点按编辑")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
-                        Spacer()
+                        .buttonStyle(.plain)
+                        .disabled(busy)
                         Button("撤销", role: .destructive) {
                             revokeTarget = grant.target
                         }
                         .buttonStyle(.borderless)
                         .disabled(busy)
                     }
+                }
+                if grants.count > 1 {
+                    Button("撤销全部授权", role: .destructive) {
+                        confirmRevokeAll = true
+                    }
+                    .disabled(busy)
                 }
             } header: {
                 Text(grants.isEmpty
@@ -153,6 +184,22 @@ struct BotRelayView: View {
                         .font(.caption)
                         .buttonStyle(.borderless)
                         .disabled(busy)
+                }
+                HStack(spacing: 12) {
+                    Button("全选当前筛选（\(filtered.count)）") {
+                        picked.formUnion(filtered.map(\.target))
+                    }
+                    .font(.caption).buttonStyle(.borderless)
+                    .disabled(busy || filtered.isEmpty)
+                    Button("清空已选") { picked.removeAll() }
+                        .font(.caption).buttonStyle(.borderless)
+                        .disabled(busy || picked.isEmpty)
+                    Spacer()
+                    Button("全选三项权限") {
+                        tools = Set(Self.toolOptions.map(\.key))
+                    }
+                    .font(.caption).buttonStyle(.borderless)
+                    .disabled(busy)
                 }
                 if !picked.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -298,6 +345,16 @@ struct BotRelayView: View {
                  + "\n仅替换所选会话原有的权限。")
         }
         .confirmationDialog(
+            "撤销 \(botName) 的全部 \(grants.count) 个授权？",
+            isPresented: $confirmRevokeAll, titleVisibility: .visible) {
+            Button("撤销全部", role: .destructive) {
+                Task { await revokeAll() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("原任务结果将不可查询。")
+        }
+        .confirmationDialog(
             "撤销 \(botName) 对 \(revokeTarget ?? "") 的授权？",
             isPresented: Binding(
                 get: { revokeTarget != nil },
@@ -318,10 +375,13 @@ struct BotRelayView: View {
     }
 
     private func grantTitle(_ grant: BotRelayGrant) -> String {
+        let candidate = candidates.first { $0.target == grant.target }
+        var parts = [grant.target]
+        if let candidate { parts.append(candidate.title) }
         if let provider = grant.provider, !provider.isEmpty {
-            return "\(grant.target) · \(provider)"
+            parts.append(provider)
         }
-        return grant.target
+        return parts.joined(separator: " · ")
     }
 
     private func toolLabels(_ keys: [String]) -> String {
@@ -428,6 +488,28 @@ struct BotRelayView: View {
         } else {
             showNote("成功 \(targets.count - failed.count)/\(targets.count)，"
                      + "未完成 \(failed.joined(separator: "、"))",
+                     error: true)
+        }
+    }
+
+    private func revokeAll() async {
+        let targets = grants.map(\.target)
+        busy = true
+        defer { busy = false }
+        var failed: [String] = []
+        for target in targets {
+            do {
+                grants = try await api.setBotRelay(
+                    name: botName, target: target, tools: [])
+                picked.remove(target)
+            } catch {
+                failed.append("\(target) \(error.localizedDescription)")
+            }
+        }
+        if failed.isEmpty {
+            showNote("已撤销全部授权", error: false)
+        } else {
+            showNote("部分未撤销：\(failed.joined(separator: "、"))",
                      error: true)
         }
     }
