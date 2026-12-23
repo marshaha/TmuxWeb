@@ -20,7 +20,7 @@ def main():
         panes = [dict(fixture.tmux.panes[0], id=ref, host_id="abc123", number=number,
                       command=command, provider=provider, title=command, width=65, height=30)
                  for ref, number, command, provider in
-                 [(shell, 638, "zsh", None), (chat, 616, "python3", "hermes")]]
+                 [(shell, 638, "sudo", None), (chat, 616, "python3", "hermes")]]
         for width in (1440, 1180, 1024, 900, 834, 768, 390):
             page = browser.new_page(viewport={"width": width, "height": 844}, has_touch=width==390,
                                     service_workers="block")
@@ -111,6 +111,23 @@ def main():
             expect(chat_view).to_be_hidden()
             activate(".shell-toggle")
             expect(chat_view.locator(".chat-message.user")).to_have_count(2)
+            screen("# demo @ local in ~ [12:34:56]\n\x1b[32m$\x1b[0m sudo id\n[sudo] password for demo:  \n")
+            label=page.locator("#agent-progress-label")
+            expect(label).to_have_text("等待密码 · 请在终端输入")
+            expect(chat_view.locator(".sh-bin")).to_have_text("sudo")
+            expect(chat_view.locator(".assistant-body").last).to_contain_text("password for demo")
+            assert page.locator("#input").evaluate("el=>el.readOnly")
+            assert label.evaluate("el=>el.scrollWidth<=el.clientWidth+1 && el.getBoundingClientRect().right<=innerWidth+1")
+            activate(".shell-toggle")
+            expect(page.locator("#terminal")).to_contain_text("sudo id")
+            assert page.locator("#input").evaluate("el=>el.readOnly")
+            activate(".shell-toggle")
+            screen("$ sudo tool\nContinue? [Y/n]")
+            expect(label).to_have_text("可能在等待确认 · Y/N")
+            expect(page.locator("#input")).to_be_editable()
+            screen("$ sudo tool\nContinue? [Y/n] y\ndone\n$ ")
+            expect(label).to_have_text("画面有更新")
+            assert not any(path.endswith(("/input","/key")) for path in reads)
             screen("$ run --verbose | cat -n | echo 'done'\noutput\n"*249)
             expect(chat_view.locator("article")).to_have_count(498)
             assert chat_view.evaluate("el=>el.querySelectorAll('*').length<12000")
@@ -122,6 +139,8 @@ def main():
             page.evaluate("setHidden(false)")
             page.wait_for_function("document.querySelector('#agent-progress-elapsed').textContent===''")
             assert len(opened)==2
+            screen("$ sudo id\n[sudo] password for demo: ")
+            expect(label).to_have_text("等待密码 · 请在终端输入")
             page.evaluate("window.holdFrame=true")
             opened[-1].send(json.dumps({"type":"capture", "content":"stale frame"}))
             page.wait_for_function("window.paintPending")
@@ -130,6 +149,7 @@ def main():
             page.wait_for_timeout(950)
             expect(page.locator("#terminal")).to_be_empty()
             expect(page.locator("#agent-progress-label")).to_have_text("idle")
+            expect(page.locator("#input")).to_be_editable()
             assert page.evaluate("window.closedSockets")==2
             activate('#workspace-tabs [data-open="abc123~%2"]')
             page.wait_for_function("document.querySelector('#terminal').textContent.includes('shell screen')")

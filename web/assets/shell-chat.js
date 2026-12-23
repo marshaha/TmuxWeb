@@ -1,6 +1,8 @@
 // Presentation only. Never use screen text to infer success, send keys or answer a prompt.
 (() => {
   const shells = /^(?:bash|zsh|sh|ash|dash|ksh|fish|csh|tcsh|pwsh|powershell)(?:\.exe)?$/i;
+  const front = command=>String(command||'').split('/').pop().replace(/^-/,'').toLowerCase();
+  const programs = /^(?:sudo|doas|su|ssh|scp|rsync|git|apt|apt-get|brew|dnf|yum|pip3?|python3?|node|npm|pnpm|yarn|cargo|make|curl|wget|docker|kubectl|tar|cp|mv|rm|cat|grep|tail|sleep|env|xargs|tee|less|gpg|openssl)$/;
   const prefix = /^(?:\([^()\n]{1,48}\)[ \t]+){0,3}/;
   const identified = /^(?:[\w.-]+@[\w.-]+(?:[: ][^$#%>\n]{0,160})?|\[[^\]\n]{1,120}@[^\]\n]{1,120}\]|PS [A-Za-z]:\\[^>\n]{0,160})[ \t]?[$#%>](?=[ \t]|$)/;
   const short = /^([$%❯])(?=[ \t]|$)/;
@@ -16,12 +18,17 @@
   }
 
   function parse(command, text) {
-    if (!shells.test(String(command || '').split('/').pop().replace(/^-/,''))) return null;
+    // tmux reports the foreground job, not necessarily the shell that started it.
+    const job = front(command);
+    if (!shells.test(job) && !programs.test(job)) return null;
     const lines = text.replace(/\r\n?/g,'\n').trimEnd().split('\n');
     const prompts = lines.map(prompt);
     // With a named prompt, a line such as "$ example" may just be documentation.
     const family = prompts.some(p=>p?.family==='named') ? 'named' : prompts.find(Boolean)?.family;
     if (!family) return null;
+    if (!shells.test(job) && !prompts.some(p=>p?.family===family &&
+        (family==='named' || front(p.command.split(/\s+/,1)[0])===job)) &&
+        prompts.filter(p=>p?.family===family && p.command).length<2) return null;
     const blocks = [];
     let start = 0, commands = 0;
     function output(end) {
@@ -42,6 +49,17 @@
     output(lines.length);
     // Pathological scrollback stays available as a single raw capture.
     return commands && blocks.length<=500 ? blocks : null;
+  }
+
+  // Passive hints only. A static screen or a historical prompt is not a signal.
+  function interaction(text) {
+    const tail=text.trimEnd();
+    const line=tail.slice(tail.lastIndexOf('\n')+1).trim();
+    if (!line || line.length>300 || prompt(line)) return '';
+    if (/^(?:\[sudo\]\s*)?(?:password(?: for [^:\n]+)?|[^\s]+['’]s password|enter passphrase(?: for key [^\n]+)?|(?:请输入)?(?:[^：:\s]+的)?(?:密码|密碼)|[^:\n]{1,80} (?:的密码|的密碼))\s*[:：]$/i.test(line)) return 'password';
+    if (/(?:\[(?:y\/n|yes\/no)\]|\((?:y\/n|yes\/no(?:\/\[fingerprint\])?)\))\s*[?？:：]?$/i.test(line)) return 'confirm';
+    if (/^(?:press (?:the )?(?:enter|return|any key) to (?:continue|proceed|exit)|按(?:下)?(?:回车|回車|任意键|任意鍵)(?:键|鍵)?(?:继续|繼續|退出))[ .…:：]*$/i.test(line)) return 'continue';
+    return '';
   }
 
   function element(tag, name, text) {
@@ -96,7 +114,7 @@
     chat.setAttribute('aria-label','终端画面中的命令与输出');
     header.append(toggle);
     frame.before(chat);
-    let snapshot=null, previous=[], blocks=null, raw=false;
+    let snapshot=null, foreground=null, previous=[], blocks=null, raw=false;
 
     function reset() {
       snapshot=null;previous=[];blocks=null;raw=false;
@@ -132,12 +150,13 @@
     toggle.onclick=()=>{raw=!raw;render();};
     reset();
     return {reset, paint(command, text, plain) {
-      if (snapshot===text) return false;
+      if (snapshot===text && foreground===command) return false;
+      foreground=command;
       snapshot=text;
       blocks=parse(command,plain);
       render();
       return true;
     }};
   }
-  window.TmuxShellChat={parse,create};
+  window.TmuxShellChat={parse,interaction,create};
 })();

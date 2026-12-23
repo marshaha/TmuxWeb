@@ -11,7 +11,8 @@ avoids type annotations, ``from __future__ import annotations`` and 3.8+ syntax
 (walrus, dict union, positional-only markers). Keep it dependency-free: only
 the standard library and ``tmux`` itself.
 """
-from collections import deque
+from collections import OrderedDict, deque
+import threading
 import hashlib
 import json
 import os
@@ -920,15 +921,16 @@ def _codex_session_path(home, cwd, title, hint=None):
     raise TranscriptError("Codex transcript not found")
 
 
-def parse_codex(lines, limit, session_id="", mtime=0):
+def parse_codex(lines, limit, session_id="", mtime=0, checkpoint=None):
     """Parse Codex rollout JSONL (oldest-first input)."""
     cap = limit_cap(limit)
-    records = deque(maxlen=cap + 1)
-    seen = set()
-    model = ""
-    pending = {}
-    steps = ToolSteps()
-    delivered_question = None
+    state = checkpoint if checkpoint is not None else {}
+    records = state.get("records", deque(maxlen=cap + 1))
+    seen = state.get("seen", set())
+    model = state.get("model", "")
+    pending = state.get("pending", {})
+    steps = state.get("steps", ToolSteps())
+    delivered_question = state.get("question")
     for line in lines:
         try:
             event = json.loads(line)
@@ -1010,16 +1012,99 @@ def parse_codex(lines, limit, session_id="", mtime=0):
         records.append({"id": message_id, "role": payload["role"], "text": text,
                         "timestamp": event.get("timestamp"),
                         **({"turn_final": True} if payload.get("phase")=="final_answer" else {})})
+    if checkpoint is not None:
+        checkpoint.update(records=records, seen=seen, model=model, pending=pending,
+                          steps=steps, question=delivered_question)
     return {"provider": "codex", "session_id": session_id, "model": model, **steps.attach(records),
             "async_question_record": delivered_question,
             "open_questions": [{"id": item["id"], "text": item["text"]} for item in pending.values()],
             "messages": list(records)[-cap:], "mtime": mtime, "has_more": len(records) > cap}
 
 
+# Codex rollouts are append-only and often hundreds of MB. Retain only parsed
+# chat state, never the raw JSONL, reasoning, or tool outputs. Serialize readers
+# of the same file so concurrent federation polls cannot start duplicate scans.
+_CODEX_CACHE = OrderedDict()
+_CODEX_LOCK = threading.Lock()
+_CODEX_STRIPES = [threading.Lock() for _ in range(32)]
+_CODEX_HEADER = re.compile(br'^\{"timestamp":"[0-9TZ:.+-]+","type":"([a-z_]+)","payload":\{"type":"([A-Za-z_]+)"')
+
+
+def _codex_appends(handle, remaining):
+    # Freeze this read at the stat boundary even when new events keep arriving.
+    while remaining > 0:
+        line = handle.readline(remaining)
+        remaining -= len(line)
+        if not line:
+            return
+        if not line.endswith(b"\n"):
+            # The writer may still be halfway through a record.
+            handle.seek(-len(line), os.SEEK_CUR)
+            return
+        # Skip known non-chat envelopes before UTF-8 decoding. Unknown schemas
+        # always take the ordinary JSON parser, including async question events.
+        header = _CODEX_HEADER.match(line)
+        if header:
+            event, kind = header.groups()
+            if event == b"response_item" and kind == b"reasoning":
+                continue
+            if event == b"event_msg" and kind not in (b"task_started", b"task_complete", b"turn_aborted"):
+                if kind != b"item_completed" or b'AgentMessage' not in line:
+                    continue
+        yield line.decode(errors="replace")
+
+
+def _codex_page(path, session_id, limit):
+    import copy
+    cap = limit_cap(limit)
+    key = (str(path), session_id)
+    lock = _CODEX_STRIPES[hash(key) % len(_CODEX_STRIPES)]
+    with lock, path.open("rb") as handle:
+        stat = os.fstat(handle.fileno())
+        stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        with _CODEX_LOCK:
+            cached = _CODEX_CACHE.pop(key, None)
+        state = {}
+        capacity = max(cap, limit_cap(500))
+        if cached:
+            old, offset, anchor, previous = cached
+            appended = stamp[:2] == old[:2] and stat.st_size > old[2] and stat.st_mtime_ns >= old[3]
+            if (stamp == old or appended) and previous["records"].maxlen > cap:
+                handle.seek(offset - len(anchor))
+                if handle.read(len(anchor)) == anchor:
+                    state = previous
+                else:
+                    handle.seek(0)
+        # Keep one reusable page for different limits (sidebar, Chat, search).
+        lines = _codex_appends(handle, stat.st_size - handle.tell())
+        page = parse_codex(lines, capacity, session_id, stat.st_mtime, state)
+        offset = handle.tell()
+        handle.seek(max(0, offset - 512))
+        anchor = handle.read(min(512, offset))
+        visible = state
+        if offset < stat.st_size:
+            # A valid final line without a newline must remain visible, but
+            # never commit a partial line into the append checkpoint.
+            visible = copy.deepcopy(state)
+            page = parse_codex([handle.readline(stat.st_size - offset).decode(errors="replace")], capacity,
+                               session_id, stat.st_mtime, visible)
+        if (len(state["seen"]) <= 20000 and len(state["pending"]) <= 32 and
+                sum(len(m["text"]) for m in state["records"]) <= 1000000):
+            with _CODEX_LOCK:
+                _CODEX_CACHE[key] = stamp, offset, anchor, state
+                while len(_CODEX_CACHE) > 12:
+                    _CODEX_CACHE.popitem(last=False)
+        page["has_more"] = page["has_more"] or len(page["messages"]) > cap
+        page["messages"] = page["messages"][-cap:]
+        if page.get("tool_steps"):
+            recent = list(visible["records"])[-cap-1:]
+            page["tool_steps"]["anchor"] = next((m["id"] for m in reversed(recent) if m["role"] == "user"), None)
+        return copy.deepcopy(page)
+
+
 def read_codex(home, cwd, title, limit, hint=None):
     session_id, path = _codex_session_path(home, cwd, title, hint)
-    with path.open(errors="replace") as handle:
-        data = parse_codex(handle, limit, session_id, _mtime(path))
+    data = _codex_page(path, session_id, limit)
     if not hint or str(hint) != session_id or not (path.stem == hint or path.stem.endswith("-" + str(hint))):
         # The title/cwd fallback can locate a sibling. Only a pane's own
         # resume argument can turn historical records into a pending notice.

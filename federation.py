@@ -836,7 +836,9 @@ class FedClient:
     def transcript(self, pane_id: str, limit: int = 200, *, prefer_agent: bool = False) -> dict:
         quoted = urllib.parse.quote(pane_id, safe="")
         suffix = "&prefer_agent=1" if prefer_agent else ""
-        return self._get(f"/api/fed/panes/{quoted}/transcript?limit={int(limit)}{suffix}")
+        # A cold read of a large rollout can exceed the short screen timeout.
+        return self._get(f"/api/fed/panes/{quoted}/transcript?limit={int(limit)}{suffix}",
+                         timeout=max(self.timeout, 25.0))
 
 
 class FedTransport:

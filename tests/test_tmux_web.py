@@ -5536,6 +5536,15 @@ class TmuxWebTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in by_sig["messages"]], ["m3"])
         self.assertEqual(by_sig["signature"], by_id["signature"])
 
+    def test_federated_transcript_failure_is_retryable_without_leaking_endpoint(self):
+        import federation
+        self.login()
+        for error, expected in [(federation.FederationError, 503), (federation.FederationAccessError, 403)]:
+            with patch.object(self.tmux, "transcript", side_effect=error("private-url: timed out")):
+                response = self.client.get("/api/panes/%254/transcript")
+                self.assertEqual(response.status_code, expected)
+                self.assertNotIn("private-url", response.text)
+
     def test_parallel_transcript_reads_share_one_parse(self):
         import asyncio
         import httpx

@@ -2865,7 +2865,11 @@ def create_app(
             if federated is not None:
                 try:
                     return federated.validate_pane(actual_pane_id)
-                except (federation.FederationError, RuntimeError) as exc:
+                except federation.FederationAccessError as exc:
+                    raise HTTPException(403, "子节点未授权访问该窗格") from exc
+                except federation.FederationError as exc:
+                    raise HTTPException(503, "子节点暂时无法连接，请稍后重试") from exc
+                except RuntimeError as exc:
                     raise HTTPException(status_code=404, detail=str(exc)) from exc
             try:
                 host = remote_hosts.get_host(host_id, include_credential=True)
@@ -8626,6 +8630,10 @@ def create_app(
             raise
         except (TmuxError, RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except federation.FederationAccessError as exc:
+            raise HTTPException(403, "子节点未授权读取对话") from exc
+        except federation.FederationError as exc:
+            raise HTTPException(503, "子节点暂时无法读取对话，请稍后重试") from exc
 
     @app.post("/api/panes/{pane_id}/name")
     async def set_pane_name(request: Request, pane_id: str, payload: PaneNameRequest):
@@ -9084,7 +9092,7 @@ def create_app(
             async with form_slots:
                 try:
                     return await asyncio.to_thread(native_form_on_host, pane_id, submission)
-                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError, federation.FederationError):
                     return {"status": "unavailable"}
 
         def invalidate():
@@ -10229,6 +10237,10 @@ def create_app(
                 async with tail_slots:
                     transport, actual, pane = await lookup_chat_target(pane_id)
                     return await asyncio.to_thread(read_chat_tail, pane_id, pane, transport, actual, lines, color)
+            except federation.FederationAccessError as exc:
+                raise HTTPException(403, "子节点未授权读取画面") from exc
+            except federation.FederationError as exc:
+                raise HTTPException(503, "子节点暂时无法读取画面，请稍后重试") from exc
             except (TmuxError, RuntimeError, OSError, ValueError) as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             finally:

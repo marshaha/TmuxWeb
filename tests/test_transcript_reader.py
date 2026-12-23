@@ -379,6 +379,53 @@ class FixtureTests(unittest.TestCase):
 
 
 class PagingTests(unittest.TestCase):
+    def test_codex_checkpoint_appends_partial_lines_and_rotation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"session.jsonl"
+            def message(text):
+                return json.dumps({"type":"response_item","payload":{"id":text,"type":"message",
+                    "role":"user","content":[{"type":"input_text","text":text}]}})
+            def page(n=10):
+                return transcript_reader._codex_page(path, "session", n)
+            path.write_text(message("first")+"\n"+message("second")[:30])
+            result = page()
+            self.assertEqual([m["text"] for m in result["messages"]], ["first"])
+            result["messages"][0]["text"] = "mutated"
+            with path.open("a") as f:
+                f.write(message("second")[30:])
+            self.assertEqual([m["text"] for m in page()["messages"]], ["first","second"])
+            with path.open("a") as f:
+                f.write("\n")
+            self.assertTrue(page(1)["has_more"])
+            with unittest.mock.patch.object(transcript_reader.json, "loads", side_effect=AssertionError("re-read")):
+                self.assertEqual(len(page()["messages"]), 2)
+            with path.open("a") as f:
+                f.write(message("third")+"\n")
+            with unittest.mock.patch.object(transcript_reader.json, "loads", wraps=json.loads) as loads:
+                self.assertEqual(page(1)["messages"][0]["text"],"third")
+                self.assertEqual(loads.call_count, 1)
+            path.write_text(message("replacement")+"\n")
+            self.assertEqual([m["text"] for m in page()["messages"]], ["replacement"])
+            new = path.with_suffix(".new")
+            new.write_text(message("rotated")+"\n"+message("again")+"\n")
+            new.replace(path)
+            self.assertEqual([m["text"] for m in page()["messages"]], ["rotated","again"])
+
+    def test_codex_incremental_tool_result_matches_full_reader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"session.jsonl"
+            events = [("response_item", {"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}),
+                      ("response_item", {"type":"function_call","name":"exec_command","call_id":"one"}),
+                      ("response_item", {"type":"function_call_output","call_id":"one","output":"ok"}),
+                      ("event_msg", {"type":"task_complete"})]
+            for event, payload in events:
+                with path.open("a") as f:
+                    f.write(json.dumps({"timestamp":"2026-01-01T12:00:00Z","type":event,"payload":payload},
+                                       separators=(",",":"))+"\n")
+                self.assertEqual(transcript_reader._codex_page(path,"demo",10),
+                                 transcript_reader.parse_codex(path.read_text().splitlines(),10,"demo",path.stat().st_mtime))
+
+
     def test_limit_cap_uses_the_configured_ceiling(self):
         self.assertEqual(transcript_reader.limit_cap(50), 50)
         self.assertEqual(transcript_reader.limit_cap(99999), 3000)

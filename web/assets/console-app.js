@@ -4556,7 +4556,17 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }
     return text;
   }
-  let shellChat;
+  let shellChat, passwordLock=null;
+  function lockShellPassword(lock){
+    if(lock && !passwordLock){
+      passwordLock={readOnly:input.readOnly,placeholder:input.placeholder};
+      input.readOnly=true;
+      input.placeholder='密码请在终端输入';
+    }else if(!lock && passwordLock){
+      Object.assign(input,passwordLock);
+      passwordLock=null;
+    }
+  }
   function renderRawCapture(text){
     // ANSI spans and per-cell table markup can otherwise exceed the chat DOM budget.
     let cells=0,escapes=0;
@@ -4577,11 +4587,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const pane=state.panes.find(p=>p.id===state.selected);
     const text=trimCapture(content);
     shellChat ||= window.TmuxShellChat.create(term,renderRawCapture,fitCapture);
-    const changed=shellChat.paint(pane?.command,text,stripAnsi(text));
+    const plain=stripAnsi(text);
+    const changed=shellChat.paint(pane?.command,text,plain);
     if(changed||!state.screenStatus){
-      const label=state.screenStatus?'画面有更新':'已同步';
-      setScreenStatus(label);
-      state.screenTimer=setTimeout(()=>setScreenStatus('画面暂无变化'),4500);
+      const hint=window.TmuxShellChat.interaction(plain);
+      lockShellPassword(hint==='password');
+      const label={password:'等待密码 · 请在终端输入',confirm:'可能在等待确认 · Y/N',continue:'可能在等待按键'}[hint];
+      setScreenStatus(label||(state.screenStatus?'画面有更新':'已同步'));
+      if(!label)state.screenTimer=setTimeout(()=>setScreenStatus('画面暂无变化'),4500);
     }
     hideLoadCard();
     showError('');
@@ -4592,12 +4605,12 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function setScreenStatus(label){
     clearTimeout(state.screenTimer);
     state.screenStatus=label;
-    if(!loadingActive())$('agent-progress-label').textContent=label;
+    if(!loadingActive()&&$('agent-progress-label').textContent!==label)$('agent-progress-label').textContent=label;
   }
   function stopCapture(pause=false){
     clearTimeout(state.screenTimer);
     state.screenStatus='';
-    if(!pause){capturePane=null;shellChat?.reset();}
+    if(!pause){lockShellPassword(false);capturePane=null;shellChat?.reset();}
     clearTimeout(captureRetry);captureRetry=null;
     clearTimeout(state.captureTimer);state.captureTimer=null;
     state.capturePending=null;state.capturePainted=0;
@@ -5214,6 +5227,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     } finally { sendingTasks.delete(caller); if(state.selected===caller)syncSendButton(); }
   }
   async function sendInput(){
+    if(passwordLock){toast('密码请在终端输入',3000);return;}
     // 附件先上传到 <pane 目录>/upload_files，消息前面补一行 "user uploaded file “a & b”"
     const prompt=attachmentsPrompt();
     const typed=input.value;
