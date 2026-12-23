@@ -258,22 +258,55 @@ extension APIClient {
         return dest
     }
 
+    enum FileRoute: String {
+        case direct, main
+        var label: String { self == .direct ? "直连" : "主站" }
+    }
+
+    /// Raw bytes preferring direct origin (unified for Chat file
+    /// chips / preview / markdown images); forceMain skips direct.
+    /// Returns the route actually used.
+    func rawFileDataRouted(pane: Pane, path: String,
+                           forceMain: Bool = false) async throws -> (Data, FileRoute) {
+        if !forceMain, let origin = await transferOrigin() {
+            do {
+                let token = try await mintTransferTicket(body: [
+                    "pane": pane.id, "path": path, "direction": "down",
+                ])
+                let data = try await transferData(
+                    origin: origin, path: "/t/download", token: token)
+                return (data, .direct)
+            } catch {
+                TransferOriginCache.shared.forget()
+            }
+        }
+        let data = try await extSendData(try extRequest(
+            "/api/panes/\(pane.encodedId)/files/raw",
+            query: [URLQueryItem(name: "path", value: path)]))
+        return (data, .main)
+    }
+
     /// Download preferring the direct origin; any transfer failure
     /// falls back to the normal authenticated route.
     func downloadFileTransferFirst(pane: Pane, entry: FileEntry) async throws -> URL {
-        if let origin = await transferOrigin() {
+        try await downloadFileRouted(pane: pane, entry: entry).0
+    }
+
+    func downloadFileRouted(pane: Pane, entry: FileEntry,
+                            forceMain: Bool = false) async throws -> (URL, FileRoute) {
+        if !forceMain, let origin = await transferOrigin() {
             do {
                 let token = try await mintTransferTicket(body: [
                     "pane": pane.id, "path": entry.path, "direction": "down",
                 ])
                 let data = try await transferData(
                     origin: origin, path: "/t/download", token: token)
-                return try saveDownload(data, name: entry.name)
+                return (try saveDownload(data, name: entry.name), .direct)
             } catch {
                 TransferOriginCache.shared.forget()
             }
         }
-        return try await downloadFile(pane: pane, entry: entry)
+        return (try await downloadFile(pane: pane, entry: entry), .main)
     }
 
     /// Zip download preferring the direct origin, else POST zip.
