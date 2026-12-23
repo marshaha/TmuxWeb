@@ -721,7 +721,7 @@ struct ChatView: View {
                     }
                     .padding(.horizontal, 18)
                     .padding(.top, 14)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, 2)
                     // Inside the scroll content so the
                     // bridge's superview chain reaches the
                     // backing UIScrollView.
@@ -1827,7 +1827,7 @@ struct ChatView: View {
         .overlay { composerStatusFrame }
         .shadow(color: .black.opacity(0.08), radius: 10, y: 2)
         .padding(.horizontal, 12)
-        .padding(.top, 10)
+        .padding(.top, 4)
         .padding(.bottom, 6)
         .reportChipRowFrame()
     }
@@ -1994,8 +1994,8 @@ struct ChatView: View {
                         .position(x: 45 + phase * span, y: 0)
                     }
                 }
-                // Embedded label: page-background fill masks
-                // the border behind it, so the line breaks.
+                // Embedded label: rounded translucent capsule
+                // (no white square) sitting on the top line.
                 HStack(spacing: 5) {
                     Circle().fill(color)
                         .frame(width: 5.5, height: 5.5)
@@ -2009,8 +2009,13 @@ struct ChatView: View {
                 }
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(waiting ? Color.orange : Color.secondary)
-                .padding(.horizontal, 7)
-                .background(Color.twSystemBackground)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(color.opacity(0.35),
+                                           lineWidth: 0.5)
+                }
                 .frame(maxWidth: geo.size.width * 0.72)
                 .offset(y: -7)
             }
