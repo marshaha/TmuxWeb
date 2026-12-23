@@ -192,6 +192,7 @@ struct ChatView: View {
     @State private var showFileImporter = false
     @State private var showPhotoPicker = false
     @State private var showComposerTools = false
+    @State private var showPlusMenu = false
     @State private var photoItems: [PhotosPickerItem] = []
 
     // Skills / quick phrases / @-delegation.
@@ -1014,6 +1015,11 @@ struct ChatView: View {
             }
             .presentationDetents([.large])
         }
+        .sheet(isPresented: $showPlusMenu) {
+            plusMenuSheet
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .photosPicker(isPresented: $showPhotoPicker,
                       selection: $photoItems, matching: .images)
         .fileImporter(isPresented: $showFileImporter,
@@ -1548,6 +1554,93 @@ struct ChatView: View {
 
     // MARK: - Composer & send
 
+    /// Composer + menu as a scrollable sheet. The old SwiftUI
+    /// Menu held ~15 items anchored at the bottom composer;
+    /// iOS kept it scrolled to the bottom, top items could not
+    /// be reached (dragging up bounced back). A List sheet
+    /// scrolls freely and every row is tappable.
+    private var plusMenuSheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    plusRow("文件", "folder") {
+                        toolRequest = ChatToolRequest(action: .files)
+                    }
+                    plusRow("Git", "arrow.triangle.branch") {
+                        toolRequest = ChatToolRequest(action: .git)
+                    }
+                    plusRow("分享", "link") {
+                        toolRequest = ChatToolRequest(action: .share)
+                    }
+                    plusRow("模型 · \(chipText)", "cpu") {
+                        showModels = true
+                    }
+                }
+                Section {
+                    plusRow("在对话中搜索", "magnifyingglass") {
+                        showSearch = true
+                    }
+                    plusRow("用户轮次大纲", "list.bullet.indent") {
+                        showOutline = true
+                    }
+                    plusRow("检查待作答提问", "questionmark.bubble") {
+                        showAnswer = true
+                    }
+                    plusRow("窗格管理", "slider.horizontal.3") {
+                        toolRequest = ChatToolRequest(action: .actions)
+                    }
+                    plusRow("交接会话", "arrowshape.turn.up.right") {
+                        toolRequest = ChatToolRequest(action: .handoff)
+                    }
+                    plusRow("Diff 审查", "doc.text.magnifyingglass") {
+                        toolRequest = ChatToolRequest(action: .diff)
+                    }
+                    plusRow("Agent 调用",
+                            "point.3.connected.trianglepath.dotted") {
+                        toolRequest = ChatToolRequest(action: .agents)
+                    }
+                    plusRow("授权管理", "checkmark.shield") {
+                        toolRequest = ChatToolRequest(action: .approvals)
+                    }
+                }
+                Section {
+                    plusRow("选文件", "doc") { showFileImporter = true }
+                    plusRow("选图片", "photo") { showPhotoPicker = true }
+                    if pasteboardHasImage {
+                        plusRow("粘贴图片", "doc.on.clipboard") {
+                            pasteImage()
+                        }
+                    }
+                    plusRow(showComposerTools ? "收起工具行" : "快捷语 / 命令",
+                            "slider.horizontal.3") {
+                        showComposerTools.toggle()
+                    }
+                }
+            }
+            .navigationTitle("附件与工具")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { showPlusMenu = false }
+                }
+            }
+        }
+    }
+
+    private func plusRow(_ title: String, _ icon: String,
+                         action: @escaping () -> Void) -> some View {
+        Button {
+            showPlusMenu = false
+            // Let the sheet finish dismissing before the action
+            // presents its own sheet/picker, or iOS drops it.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                action()
+            }
+        } label: {
+            Label(title, systemImage: icon)
+        }
+    }
+
     /// Expanded tool row behind the composer's + button: model,
     /// quick phrases, skills/delegation shortcuts, interrupt.
     private var composerToolsRow: some View {
@@ -1590,77 +1683,7 @@ struct ChatView: View {
     /// input, send/stop.
     private var composer: some View {
         HStack(alignment: .bottom, spacing: 4) {
-            Menu {
-                // Pane tools pinned on top: 文件/Git/分享/模型 used
-                // to live only in the detail … menu, two taps and
-                // a scroll away from where the work is.
-                Button { toolRequest = ChatToolRequest(action: .files) } label: {
-                    Label("文件", systemImage: "folder")
-                }
-                Button { toolRequest = ChatToolRequest(action: .git) } label: {
-                    Label("Git", systemImage: "arrow.triangle.branch")
-                }
-                Button { toolRequest = ChatToolRequest(action: .share) } label: {
-                    Label("分享", systemImage: "link")
-                }
-                Button { showModels = true } label: {
-                    Label("模型 · \(chipText)", systemImage: "cpu")
-                }
-                // Everything the old top-bar … menu carried, so
-                // no tool is lost by slimming the top bar.
-                Button { showSearch = true } label: {
-                    Label("在对话中搜索", systemImage: "magnifyingglass")
-                }
-                Button { showOutline = true } label: {
-                    Label("用户轮次大纲", systemImage: "list.bullet.indent")
-                }
-                Button { showAnswer = true } label: {
-                    Label("检查待作答提问", systemImage: "questionmark.bubble")
-                }
-                Button {
-                    toolRequest = ChatToolRequest(action: .actions)
-                } label: {
-                    Label("窗格管理", systemImage: "slider.horizontal.3")
-                }
-                Button {
-                    toolRequest = ChatToolRequest(action: .handoff)
-                } label: {
-                    Label("交接会话", systemImage: "arrowshape.turn.up.right")
-                }
-                Button {
-                    toolRequest = ChatToolRequest(action: .diff)
-                } label: {
-                    Label("Diff 审查", systemImage: "doc.text.magnifyingglass")
-                }
-                Button {
-                    toolRequest = ChatToolRequest(action: .agents)
-                } label: {
-                    Label("Agent 调用",
-                          systemImage: "point.3.connected.trianglepath.dotted")
-                }
-                Button {
-                    toolRequest = ChatToolRequest(action: .approvals)
-                } label: {
-                    Label("授权管理", systemImage: "checkmark.shield")
-                }
-                Divider()
-                Button { showFileImporter = true } label: {
-                    Label("选文件", systemImage: "doc")
-                }
-                Button { showPhotoPicker = true } label: {
-                    Label("选图片", systemImage: "photo")
-                }
-                if pasteboardHasImage {
-                    Button { pasteImage() } label: {
-                        Label("粘贴图片", systemImage: "doc.on.clipboard")
-                    }
-                }
-                Divider()
-                Button { showComposerTools.toggle() } label: {
-                    Label(showComposerTools ? "收起工具行" : "快捷语 / 命令",
-                          systemImage: "slider.horizontal.3")
-                }
-            } label: {
+            Button { showPlusMenu = true } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(.secondary)
