@@ -294,10 +294,12 @@ struct ChatView: View {
     // capture as command/output chat; screenStatus mirrors
     // Web screenStatus （已同步/画面有更新/画面暂无变化/重连中…).
     @State private var shellCapture = ""
+    @State private var shellCursor: ShellCursor?
+    @State private var shellPasswordLocked = false
     @State private var screenStatus = ""
     @State private var screenChangedAt: Date?
     private var isShellChatPane: Bool {
-        ShellChat.isShellCommand(pane.command)
+        ShellChat.isCaptureCommand(pane.command)
             && (pane.provider ?? "").isEmpty && messages.isEmpty
     }
 
@@ -661,7 +663,8 @@ struct ChatView: View {
                                            highlightPieces: hitIds.contains(message.id)
                                                ? pieces : [],
                                            highlightStrong: message.id == currentSearchHitId,
-                                           onEdit: { draft = $0 })
+                                           onEdit: { draft = $0 },
+                                           onQuote: { insertQuote($0) })
                                     .id(message.id)
                                     .onAppear {
                                         visibleMessageIds.insert(message.id)
@@ -705,8 +708,17 @@ struct ChatView: View {
                             toolStepsCard(steps)
                         }
                         if isShellChatPane {
-                            ShellChatView(command: pane.command,
-                                          capture: shellCapture)
+                            ShellChatView(
+                                command: pane.command,
+                                capture: shellCapture,
+                                cursor: shellCursor,
+                                onAnswer: { question, answer in
+                                    try await client.shellAnswer(
+                                        pane: pane,
+                                        observed: question.id,
+                                        answer: answer)
+                                },
+                                onQuote: { insertQuote($0) })
                         }
                         if pane.hasTerminal {
                             LiveTailView(
@@ -1207,6 +1219,7 @@ struct ChatView: View {
         .task { await pollQueue() }
         .task { await pollAnswerState() }
         .task { await pollTail() }
+        .task { await streamShellCapture() }
         .task { await loadCatalog() }
         .task {
             while !Task.isCancelled {
@@ -1755,7 +1768,9 @@ struct ChatView: View {
                     .frame(width: 32, height: 32)
             }
             .accessibilityLabel("附件与工具")
-            TextField(delegateTarget == nil
+            TextField(shellPasswordLocked
+                      ? "密码请在终端输入"
+                      : delegateTarget == nil
                       ? "发消息到 #\(pane.number.map(String.init) ?? pane.id)…（@ 委派，/ 命令）"
                       : "委派任务内容…",
                       text: $draft, axis: .vertical)
@@ -1764,6 +1779,7 @@ struct ChatView: View {
                 .font(.system(size: 15.5))
                 .padding(.vertical, 6)
                 .focused($composerFocused)
+                .disabled(shellPasswordLocked)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .onKeyPress(keys: [.return], phases: .down) { press in
@@ -1833,6 +1849,7 @@ struct ChatView: View {
     }
 
     private var canSend: Bool {
+        if shellPasswordLocked { return false }
         if sending { return false }
         if attachments.contains(where: { if case .uploading = $0.state { return true }; return false }) {
             return false
@@ -2086,28 +2103,100 @@ struct ChatView: View {
     /// its tail loop on collapse / mode switch; switching to
     /// the full-screen terminal destroys this view and cancels
     /// the task, so the two never poll or input at once).
-    private func pollTail() async {
+    /// Quote a partial selection into the composer as a
+    /// Markdown blockquote, appended (never overwriting the
+    /// draft like 编辑重发), cursor after the quote.
+    private func insertQuote(_ selected: String) {
+        let quoted = selected.components(separatedBy: "\n")
+            .map { $0.isEmpty ? ">" : "> " + $0 }
+            .joined(separator: "\n")
+        draft = draft.isEmpty ? quoted + "\n\n"
+            : draft + (draft.hasSuffix("\n") ? "" : "\n")
+                + quoted + "\n\n"
+        refocusComposer()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            savedComposerCursor = draft.utf16.count
+            restoreComposerCursor()
+        }
+    }
+
+    /// Shell-chat capture over the WebSocket (Web openCapture):
+    /// server digest/backoff means idle panes send nothing,
+    /// replacing 1.5s REST tail polling; frames carry the
+    /// cursor/question. Reconnects with cookie re-mint.
+    private func streamShellCapture() async {
         while !Task.isCancelled {
-            if isShellChatPane && pane.hasTerminal {
-                // Shell-chat capture: reuse the tail endpoint
-                // (no extra server polling surface); Web uses
-                // its existing capture WebSocket the same way.
-                do {
-                    let text = try await client.tail(
-                        pane: pane, lines: 200)
-                    if text != shellCapture {
-                        let first = shellCapture.isEmpty
-                        shellCapture = text
+            guard isShellChatPane, pane.hasTerminal else {
+                try? await Task.sleep(for: .milliseconds(400))
+                continue
+            }
+            do {
+                try await client.establishSession()
+                let socket = try client.captureSocket(pane: pane)
+                socket.resume()
+                var first = shellCapture.isEmpty
+                while !Task.isCancelled, isShellChatPane {
+                    let message = try await socket.receive()
+                    guard case .string(let text) = message,
+                          let data = text.data(using: .utf8),
+                          let frame = try? JSONDecoder().decode(
+                            CaptureFrame.self, from: data),
+                          frame.type == "capture",
+                          let content = frame.content else { continue }
+                    shellCursor = frame.cursor
+                    let plain = ShellChat.plain(content)
+                    let hint = frame.cursor?.sensitive == true
+                        ? "password"
+                        : ShellChat.interaction(plain)
+                    let questionKind = frame.cursor?.question?.kind
+                    shellPasswordLocked = hint == "password"
+                    if content != shellCapture {
+                        shellCapture = content
                         screenChangedAt = Date()
-                        screenStatus = first ? "已同步" : "画面有更新"
+                    }
+                    let label: String? =
+                        hint == "password" ? "等待密码 · 请在终端输入"
+                        : hint == "confirm" ? "可能在等待确认 · Y/N"
+                        : hint == "continue" ? "可能在等待按键"
+                        : questionKind == "text" ? "等待输入"
+                        : questionKind == "confirm" ? "等待确认 · Y/N"
+                        : questionKind == "continue" ? "等待按键"
+                        : nil
+                    if let label {
+                        screenStatus = label
+                    } else if first {
+                        screenStatus = "已同步"
                     } else if let changed = screenChangedAt,
                               Date().timeIntervalSince(changed) > 4.5 {
                         screenStatus = "画面暂无变化"
+                    } else {
+                        screenStatus = "画面有更新"
                     }
-                } catch {
-                    screenStatus = "重连中…"
+                    first = false
                 }
-                try? await Task.sleep(for: .milliseconds(1500))
+                socket.cancel(with: .normalClosure, reason: nil)
+            } catch {
+                if !Task.isCancelled {
+                    screenStatus = "重连中…"
+                    shellPasswordLocked = false
+                    try? await Task.sleep(for: .milliseconds(1500))
+                }
+            }
+        }
+    }
+
+    private struct CaptureFrame: Decodable {
+        var type: String?
+        var content: String?
+        var cursor: ShellCursor?
+    }
+
+    private func pollTail() async {
+        while !Task.isCancelled {
+            if isShellChatPane && pane.hasTerminal {
+                // Capture arrives via streamShellCapture (WS);
+                // just nap so mode switches cancel promptly.
+                try? await Task.sleep(for: .milliseconds(500))
             } else if tailExpanded && pane.hasTerminal {
                 do {
                     tailText = try await client.tail(pane: pane, lines: 12)
@@ -2120,8 +2209,6 @@ struct ChatView: View {
                 }
                 try? await Task.sleep(for: .milliseconds(1500))
             } else {
-                // Short nap so expanding starts polling promptly
-                // without fetching while collapsed.
                 try? await Task.sleep(for: .milliseconds(300))
             }
         }
@@ -2826,6 +2913,7 @@ struct MessageRow: View {
     var highlightPieces: [String] = []
     var highlightStrong = false
     var onEdit: ((String) -> Void)?
+    var onQuote: ((String) -> Void)?
     /// 「复制全部」success feedback, reverts after 1.4s (web
     /// copyFeedback timer).
     @State private var copiedAll = false
@@ -2857,6 +2945,7 @@ struct MessageRow: View {
                         MarkdownView(text: text,
                                      highlightPieces: highlightPieces,
                                      highlightStrong: highlightStrong,
+                                     onQuote: onQuote,
                                      imageResolver: resolveChatImage)
                     }
                 }
@@ -2913,15 +3002,10 @@ struct MessageRow: View {
                                 MarkdownView(text: bodyText,
                                              highlightPieces: highlightPieces,
                                              highlightStrong: highlightStrong,
+                                             onQuote: onQuote,
                                              imageResolver: resolveChatImage)
                                     .foregroundStyle(Color.twLabel)
                                     .padding(highlighted ? 8 : 0)
-                                    // Menu layer above the highlight
-                                    // fill, below the text (see
-                                    // messageMenuBackground).
-                                    .background {
-                                        messageMenuBackground(cornerRadius: 12)
-                                    }
                                     .background(highlighted ? Color.yellow.opacity(0.14) : Color.clear,
                                                 in: RoundedRectangle(cornerRadius: 12))
                             }
@@ -2944,13 +3028,11 @@ struct MessageRow: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            // No contextMenu on the whole row: it would win the
-            // long press over the selectable Markdown text.
-            // The menu lives on the bubble background layer
-            // and the footer instead (messageMenuBackground),
-            // so long-pressing body text selects a partial
-            // range while long-pressing bubble padding/gaps
-            // or the footer still opens 复制全部 / 编辑重发.
+            // No contextMenu on the bubble/row: it wins the
+            // long press over partial text selection (真机
+            // 选不中). Body text is a selectable UITextView
+            // (copy/quote edit menu); whole-message actions
+            // live in the footer (复制全部/编辑 + footer menu).
         }
     }
 
@@ -3001,15 +3083,13 @@ struct MessageRow: View {
                 MarkdownView(text: bodyText,
                              highlightPieces: highlightPieces,
                              highlightStrong: highlightStrong,
+                             onQuote: onQuote,
                              imageResolver: resolveChatImage)
             }
         }
         .foregroundStyle(Color.twLabel)
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
-        // Before the glass modifier so this layer sits above
-        // the glass fill but below the text.
-        .background { messageMenuBackground(cornerRadius: 20) }
         .glassUserBubble(highlighted: highlighted,
                          failed: message.failed == true)
     }
@@ -3023,6 +3103,7 @@ struct MessageRow: View {
                 MarkdownView(text: bodyText,
                              highlightPieces: highlightPieces,
                              highlightStrong: highlightStrong,
+                             onQuote: onQuote,
                              imageResolver: resolveChatImage)
                 RelatedFilesView(client: client, pane: pane,
                                  text: bodyText)
@@ -3031,9 +3112,6 @@ struct MessageRow: View {
             .padding(.horizontal, 13)
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            // Before the bubble modifier so this layer sits
-            // above the bubble fill but below the text.
-            .background { messageMenuBackground(cornerRadius: 18) }
             .assistantBubble(highlighted: highlighted,
                              failed: message.failed == true)
             Spacer(minLength: 28)
@@ -3183,23 +3261,6 @@ struct MessageRow: View {
                 Label("编辑重发", systemImage: "pencil")
             }
         }
-    }
-
-    /// Clear long-press layer for the message menu. Applied
-    /// as a background *before* the bubble background
-    /// modifier, it stacks above the bubble fill but below
-    /// the content: long-pressing selectable Markdown text
-    /// starts a partial selection, tapping links and the
-    /// code/table copy buttons still hits those controls,
-    /// and long-pressing bubble padding or block gaps opens
-    /// the menu.
-    private func messageMenuBackground(
-        cornerRadius: CGFloat
-    ) -> some View {
-        Color.clear
-            .contentShape(RoundedRectangle(
-                cornerRadius: cornerRadius, style: .continuous))
-            .contextMenu { messageMenuItems }
     }
 
     @ViewBuilder

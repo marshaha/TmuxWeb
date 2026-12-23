@@ -24,10 +24,15 @@ var imageResolver: ((String) async -> UIImage?)? = nil
 /// tighter spacing/indent; code and tables already scroll
 /// horizontally so they never break the cell layout.
 var compact = false
+/// Quote the partial selection into the composer (Chat only;
+/// nil elsewhere = system copy menu only). Declared before
+/// imageResolver so FilesView's trailing closure still binds
+/// the resolver.
+var onQuote: ((String) -> Void)? = nil
 
 var body: some View {
 VStack(alignment:.leading, spacing: compact ? 3 : 5) {
-ForEach(Array(MarkdownBlock.parse(text).enumerated()), id: \.offset) { _, block in
+ForEach(Array(MarkdownBlock.cachedParse(text).enumerated()), id: \.offset) { _, block in
 blockView(block)
 }
 }
@@ -40,19 +45,20 @@ blockView(block)
 private func blockView(_ block: MarkdownBlock) -> some View {
 switch block {
 case .heading(let level, let content):
-Text(inline(content))
-.font(headingFont(level))
-.textSelection(.enabled)
+SelectableText(attributed: inline(content),
+               font: headingUIFont(level),
+               lineSpacing: compact ? 1.5 : 3, onQuote: onQuote)
 .padding(.top, level <= 2 ? 4 : 2)
 case .paragraph(let content):
-Text(inline(content))
-.textSelection(.enabled)
+SelectableText(attributed: inline(content),
+               font: .systemFont(ofSize: compact ? 12 : 15.5),
+               lineSpacing: compact ? 1.5 : 3, onQuote: onQuote)
 .frame(maxWidth:.infinity, alignment:.leading)
 case .code(let language, let code):
 CodeBlockView(language: language, code: code,
               highlightPieces: highlightPieces,
               highlightStrong: highlightStrong,
-              compact: compact)
+              compact: compact, onQuote: onQuote)
 case .image(let alt, let source):
 MarkdownImageView(alt: alt, source: source, resolver: imageResolver)
 case .table(let header, let rows):
@@ -65,8 +71,9 @@ HStack(alignment:.top, spacing: 6) {
 Text(marker)
 .font(.system(size: compact ? 11 : 14).monospaced())
 .foregroundStyle(.secondary)
-Text(inline(content))
-.textSelection(.enabled)
+SelectableText(attributed: inline(content),
+               font: .systemFont(ofSize: compact ? 12 : 15.5),
+               lineSpacing: compact ? 1.5 : 3, onQuote: onQuote)
 .frame(maxWidth:.infinity, alignment:.leading)
 }
 .padding(.leading, CGFloat(indent) * (compact ? 10 : 16))
@@ -75,9 +82,10 @@ HStack(alignment:.top, spacing: 8) {
 Rectangle()
 .fill(Color.secondary.opacity(0.4))
 .frame(width: 3)
-Text(inline(content))
-.foregroundStyle(.secondary)
-.textSelection(.enabled)
+SelectableText(attributed: inline(content),
+               font: .systemFont(ofSize: compact ? 12 : 15.5),
+               textColor: .secondaryLabel,
+               lineSpacing: compact ? 1.5 : 3, onQuote: onQuote)
 .frame(maxWidth:.infinity, alignment:.leading)
 }
 case .rule:
@@ -88,6 +96,22 @@ Divider()
 private func inline(_ content: String) -> AttributedString {
 InlineMarkdown.attributed(content, highlight: highlightPieces,
                           strong: highlightStrong)
+}
+
+private func headingUIFont(_ level: Int) -> UIFont {
+if compact {
+switch level {
+case 1: return .systemFont(ofSize: 15, weight: .semibold)
+case 2: return .systemFont(ofSize: 13.5, weight: .semibold)
+default: return .systemFont(ofSize: 12.5, weight: .semibold)
+}
+}
+switch level {
+case 1: return .systemFont(ofSize: 20, weight: .semibold)
+case 2: return .systemFont(ofSize: 17, weight: .semibold)
+case 3: return .systemFont(ofSize: 15, weight: .semibold)
+default: return .systemFont(ofSize: 15.5, weight: .semibold)
+}
 }
 
 private func headingFont(_ level: Int) -> Font {
@@ -113,6 +137,7 @@ let code: String
 var highlightPieces: [String] = []
 var highlightStrong = false
 var compact = false
+var onQuote: ((String) -> Void)? = nil
 @State private var copied = false
 @State private var showSource = false
 @State private var mermaidFailed = false
@@ -153,11 +178,14 @@ MermaidView(code: code, failed: $mermaidFailed)
 .padding(.bottom, 8)
 } else {
 ScrollView(.horizontal, showsIndicators: false) {
-Text(InlineMarkdown.applyingHighlight(
+SelectableText(
+attributed: InlineMarkdown.applyingHighlight(
 to: CodeHighlighter.highlighted(code, language: language),
-pieces: highlightPieces, strong: highlightStrong))
-.font(.system(size: compact ? 10.5 : 12).monospaced())
-.textSelection(.enabled)
+pieces: highlightPieces, strong: highlightStrong),
+font: .monospacedSystemFont(ofSize: compact ? 10.5 : 12,
+                             weight: .regular),
+lineSpacing: 1, wraps: false, onQuote: onQuote)
+.fixedSize(horizontal: true, vertical: false)
 .padding(.horizontal, compact ? 6 : 8)
 .padding(.bottom, 8)
 }
@@ -326,6 +354,25 @@ case listItem(marker: String, content: String, indent: Int)
 case quote(String)
 case image(alt: String, source: String)
 case rule
+
+/// Parse cache: body re-renders on scroll/keyboard/poll churn
+/// must not re-parse every message. Keyed by content hash+len.
+private static var cache: [String: [MarkdownBlock]] = [:]
+private static let cacheLock = NSLock()
+
+static func cachedParse(_ text: String) -> [MarkdownBlock] {
+let key = "\(text.hashValue)-\(text.count)"
+cacheLock.lock()
+let hit = cache[key]
+cacheLock.unlock()
+if let hit { return hit }
+let parsed = parse(text)
+cacheLock.lock()
+if cache.count > 300 { cache.removeAll() }
+cache[key] = parsed
+cacheLock.unlock()
+return parsed
+}
 
 static func parse(_ text: String) -> [MarkdownBlock] {
 var blocks: [MarkdownBlock] = []
@@ -661,4 +708,135 @@ i += 1
 }
 return result
 }
+}
+
+
+// MARK: - Partial selection (copy / quote)
+
+/// Read-only UITextView: SwiftUI textSelection cannot read the
+/// selection or add edit-menu items, so 选中若干单词复制/引用
+/// needs UIKit. System copy stays; 引用 appends to the composer
+/// via onQuote. Selection is per block (a paragraph / list item
+/// / code block), matching the request.
+struct SelectableText: UIViewRepresentable {
+    let attributed: AttributedString
+    var font: UIFont = .systemFont(ofSize: 15.5)
+    var textColor: UIColor = .label
+    var lineSpacing: CGFloat = 3
+    var wraps = true
+    var onQuote: ((String) -> Void)? = nil
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.isScrollEnabled = false
+        tv.backgroundColor = .clear
+        tv.textContainerInset = .zero
+        tv.textContainer.lineFragmentPadding = 0
+        tv.delegate = context.coordinator
+        tv.setContentCompressionResistancePriority(
+            .defaultLow, for: .horizontal)
+        return tv
+    }
+
+    func updateUIView(_ tv: UITextView, context: Context) {
+        context.coordinator.onQuote = onQuote
+        let ns = Self.nsAttributed(attributed, font: font,
+                                   color: textColor,
+                                   lineSpacing: lineSpacing)
+        // Guard: re-assigning on every poll render would clear
+        // an in-progress selection.
+        if tv.attributedText != ns { tv.attributedText = ns }
+        tv.textContainer.lineBreakMode = wraps ? .byWordWrapping : .byClipping
+        tv.textContainer.widthTracksTextView = wraps
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize,
+                      uiView: UITextView,
+                      context: Context) -> CGSize? {
+        let width = wraps ? (proposal.width ?? 320)
+            : CGFloat.greatestFiniteMagnitude
+        let size = uiView.sizeThatFits(
+            CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: wraps ? width : ceil(size.width),
+                      height: ceil(size.height))
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var onQuote: ((String) -> Void)?
+
+        func textView(_ textView: UITextView,
+                      editMenuForTextIn range: NSRange,
+                      suggestedActions: [UIMenuElement]) -> UIMenu? {
+            let selected = (textView.text as NSString)
+                .substring(with: range)
+            guard let onQuote, !selected.isEmpty else {
+                return UIMenu(children: suggestedActions)
+            }
+            let quote = UIAction(
+                title: "引用",
+                image: UIImage(systemName: "quote.bubble")) { _ in
+                onQuote(selected)
+            }
+            return UIMenu(children: suggestedActions + [quote])
+        }
+    }
+
+    /// AttributedString → NSAttributedString preserving inline
+    /// intent (bold/italic/code/strike), link, and SwiftUI
+    /// foreground/background colours where set.
+    static func nsAttributed(_ attr: AttributedString, font: UIFont,
+                             color: UIColor,
+                             lineSpacing: CGFloat) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = lineSpacing
+        for run in attr.runs {
+            let text = String(attr[run.range].characters)
+            var attrs: [NSAttributedString.Key: Any] = [
+                .font: font, .foregroundColor: color,
+                .paragraphStyle: paragraph,
+            ]
+            if let intent = run.inlinePresentationIntent {
+                var traits = font.fontDescriptor.symbolicTraits
+                if intent.contains(.stronglyEmphasized) {
+                    traits.insert(.traitBold)
+                }
+                if intent.contains(.emphasized) {
+                    traits.insert(.traitItalic)
+                }
+                if intent.contains(.code) {
+                    attrs[.font] = UIFont.monospacedSystemFont(
+                        ofSize: font.pointSize - 1, weight: .regular)
+                    attrs[.backgroundColor] = UIColor.tertiarySystemFill
+                } else if let desc = font.fontDescriptor
+                    .withSymbolicTraits(traits) {
+                    attrs[.font] = UIFont(descriptor: desc,
+                                          size: font.pointSize)
+                }
+                if intent.contains(.strikethrough) {
+                    attrs[.strikethroughStyle] =
+                        NSUnderlineStyle.single.rawValue
+                }
+            } else if run.font != nil {
+                // Shell command bin/op runs carry a bold mono font.
+                attrs[.font] = UIFont.monospacedSystemFont(
+                    ofSize: font.pointSize, weight: .bold)
+            }
+            if let fg = run.foregroundColor {
+                attrs[.foregroundColor] = UIColor(fg)
+            }
+            if let bg = run.backgroundColor {
+                attrs[.backgroundColor] = UIColor(bg)
+            }
+            if let link = run.link {
+                attrs[.link] = link
+            }
+            out.append(NSAttributedString(string: text, attributes: attrs))
+        }
+        return out
+    }
 }

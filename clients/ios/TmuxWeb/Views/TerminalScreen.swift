@@ -889,6 +889,11 @@ final class TerminalBridge: NSObject, TerminalViewDelegate {
     private var closed = false
     private var resizeWork: DispatchWorkItem?
     private var layoutSettled = false
+    // Feed batching (Web pushTerminal): a firehose pane can
+    // outrun SwiftTerm's main-thread parser; coalesce frames
+    // arriving within a frame tick and cap the backlog.
+    private var feedBacklog = Data()
+    private var feedScheduled = false
 
     func connect(client: APIClient, pane: Pane) {
         self.client = client
@@ -932,9 +937,7 @@ final class TerminalBridge: NSObject, TerminalViewDelegate {
             guard let self else { return }
             switch result {
             case .success(.data(let data)):
-                DispatchQueue.main.async {
-                    self.terminalView?.feed(byteArray: [UInt8](data)[...])
-                }
+                DispatchQueue.main.async { self.enqueueFeed(data) }
                 self.receiveLoop()
             case .success(.string):
                 self.receiveLoop()
@@ -950,6 +953,28 @@ final class TerminalBridge: NSObject, TerminalViewDelegate {
                 }
             @unknown default:
                 self.receiveLoop()
+            }
+        }
+    }
+
+    private func enqueueFeed(_ data: Data) {
+        feedBacklog.append(data)
+        if feedBacklog.count > 1_500_000 {
+            let dropped = feedBacklog.count - 700_000
+            feedBacklog = Data(
+                "\r\n\u{1B}[2m… 输出过快，已跳过 \(dropped) 字节 …\u{1B}[0m\r\n"
+                    .utf8) + feedBacklog.suffix(700_000)
+        }
+        guard !feedScheduled else { return }
+        feedScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) {
+            [weak self] in
+            guard let self else { return }
+            self.feedScheduled = false
+            let chunk = self.feedBacklog
+            self.feedBacklog = Data()
+            if !chunk.isEmpty {
+                self.terminalView?.feed(byteArray: [UInt8](chunk)[...])
             }
         }
     }
