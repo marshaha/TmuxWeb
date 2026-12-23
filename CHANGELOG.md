@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.110.3
+
+- iOS 修复 Chat 输入框打字卡顿：根因是 draft 每击键重跑整个 Chat body，非懒尾部约 40 条消息逐块重做 inline Markdown 解析、代码高亮与只读 UITextView 的 NSAttributedString 重建/全量比较，另有每秒 tick 整页重渲染与时间线逐条新建日期 formatter。消息行与 shell 对话改 Equatable 跳过未变化重渲染；inline Markdown、代码高亮、ANSI 与时间戳解析加内容缓存；SelectableText 未变化不重建；秒级 tick 只在 thinking 时运行，剪贴板状态改打开 + 菜单时采样。全局打开卡顿一并修：气泡去 ultraThinMaterial 改实色半透明（约 40 个毛玻璃气泡的 backdrop 采样）、初始尾窗 40→24、长轮询/队列/账本/WS 抓屏赋值加相等守卫、transcript 缓存落盘与 shell 正则解析移出主线程、未变化抓屏帧跳过全文扫描。App 版本 0.110.3。
+
 ## 0.110.2
 
 - iOS 吸收 main 0.109.4–0.110.1：shell Chat 双行提示符上下文分组（用户/主机/目录/时间在命令上方）、sudo/SSH/git 等前台程序保留命令输出对话、Bash 版本提示符/csh/tcsh/BeanShell、tmux 光标区分 Shell 等待输入/命令编辑中；光标位于服务端核实的确认/继续/普通输入提示时显示内嵌作答卡（选择后手动确认提交、409 画面已变化提示，不自动重试），密码提示锁定输入框并提示切终端。抓屏改走 WebSocket（服务端 digest 退避，空闲不发帧）替代 1.5 秒 REST 轮询；大型 Codex 对话尾部增量解析、联邦读取合并与超时为服务端性能项随 main 吸收。终端输出批量喂入 SwiftTerm 并封顶积压；Markdown 解析与 shell 解析加缓存。无结构化 Chat 的窗格首次打开默认终端（手动选择按窗格保留，Chat 仍可手动打开看 shell 对话）；超长消息（>64K）直接纯文本显示不构造 Markdown 树。

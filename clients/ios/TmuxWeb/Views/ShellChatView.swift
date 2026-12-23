@@ -385,7 +385,15 @@ enum ShellChat {
 /// 对话显示 like Web; parse failure renders the raw ANSI capture.
 /// A server-verified question renders the answer card (explicit
 /// submit only); the question line is trimmed from the output.
-struct ShellChatView: View {
+struct ShellChatView: View, Equatable {
+    // Skip re-render on composer keystrokes / poll churn when
+    // the capture itself is unchanged.
+    static func == (lhs: ShellChatView, rhs: ShellChatView) -> Bool {
+        lhs.command == rhs.command
+            && lhs.capture == rhs.capture
+            && lhs.cursor == rhs.cursor
+    }
+
     let command: String?
     let capture: String
     var cursor: ShellCursor? = nil
@@ -454,9 +462,19 @@ struct ShellChatView: View {
         // scroll/keyboard state churn must not re-run the regex
         // suite over the whole scrollback.
         .task(id: parseKey) {
-            blocks = ShellChat.parse(
-                command: command,
-                plainText: ShellChat.plain(capture), cursor: cursor)
+            // Regex suite over up to 800 capture lines runs off
+            // the main thread; WS frames arrive ~1.4/s while a
+            // shell is active and must not fight typing/scroll.
+            let cmd = command
+            let cap = capture
+            let cur = cursor
+            let parsed = await Task.detached(priority: .userInitiated) {
+                ShellChat.parse(command: cmd,
+                                plainText: ShellChat.plain(cap),
+                                cursor: cur)
+            }.value
+            guard !Task.isCancelled else { return }
+            blocks = parsed
             parsedKey = parseKey
         }
     }

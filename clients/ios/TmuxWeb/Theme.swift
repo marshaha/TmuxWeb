@@ -250,7 +250,11 @@ struct GlassBubbleModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .background {
-                shape.fill(.ultraThinMaterial)
+                // Solid translucent fill, not ultraThinMaterial:
+                // ~40 material bubbles forced backdrop-blur
+                // sampling for every row on open/scroll/typing.
+                shape.fill(Color.twSecondaryBackground.opacity(
+                    scheme == .dark ? 0.85 : 0.92))
                     .overlay {
                         shape.fill(Color.accentColor.opacity(
                             scheme == .dark ? 0.14 : 0.08))
@@ -314,11 +318,8 @@ struct AssistantBubbleModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .background {
-                shape.fill(.ultraThinMaterial)
-                    .overlay {
-                        shape.fill(Color.twSecondaryBackground
-                            .opacity(scheme == .dark ? 0.55 : 0.72))
-                    }
+                shape.fill(Color.twSecondaryBackground
+                    .opacity(scheme == .dark ? 0.85 : 0.92))
                     .overlay {
                         shape.fill(LinearGradient(
                             colors: [

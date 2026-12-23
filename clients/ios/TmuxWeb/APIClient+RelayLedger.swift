@@ -169,17 +169,36 @@ enum RelayTimeline {
         return items
     }
 
+    // build() runs on every Chat body render (each composer
+    // keystroke); allocating an ISO8601DateFormatter per
+    // message there was pure main-thread churn. Cache parses.
+    private static var epochCache: [String: Double] = [:]
+    private static let epochLock = NSLock()
+
     static func epoch(_ raw: String?) -> Double? {
         guard let raw, !raw.isEmpty else { return nil }
         if let value = Double(raw) {
             // Epoch milliseconds from some providers.
             return value > 10_000_000_000 ? value / 1000 : value
         }
+        epochLock.lock()
+        let hit = epochCache[raw]
+        epochLock.unlock()
+        if let hit { return hit }
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = iso.date(from: raw) { return date.timeIntervalSince1970 }
-        iso.formatOptions = [.withInternetDateTime]
-        return iso.date(from: raw)?.timeIntervalSince1970
+        var parsed = iso.date(from: raw)?.timeIntervalSince1970
+        if parsed == nil {
+            iso.formatOptions = [.withInternetDateTime]
+            parsed = iso.date(from: raw)?.timeIntervalSince1970
+        }
+        if let parsed {
+            epochLock.lock()
+            if epochCache.count > 1000 { epochCache.removeAll() }
+            epochCache[raw] = parsed
+            epochLock.unlock()
+        }
+        return parsed
     }
 }
 
