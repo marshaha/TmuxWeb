@@ -80,7 +80,27 @@ class TranslationTests(unittest.TestCase):
         self.assertNotIn(url, body)
         self.assertEqual(self.post().status_code, 409)
         self.post(revision=result["revision"])
-        self.assertEqual(self.call.call_args.args[0], dict(route, model="new"))
+        self.assertEqual(self.call.call_args.args[0]["model"], "new")
+        self.assertEqual(self.call.call_args.args[0]["key"], key)
+
+    def test_prompts_by_direction_invalidate_cache_and_keep_markdown(self):
+        self.post()
+        prompts = {"en":"Keep the glossary.", "zh":"按技术规范翻译。"}
+        for bad in ["", "x"*2001, "token=abc", 5]:
+            self.assertEqual(self.post("/settings", model="deepseek-flash",
+                                       prompts=dict(prompts, en=bad)).status_code, 400)
+        saved = self.post("/settings", model="deepseek-flash", prompts=prompts).json()
+        self.assertEqual(saved["prompts"], prompts)
+        self.assertNotEqual(saved["defaults"], prompts)
+        self.post(revision=saved["revision"])
+        self.assertEqual(self.call.call_count, 2)
+        self.assertIn(prompts["en"], self.call.call_args.args[1]["messages"][0]["content"])
+        self.call.return_value = "## **标题**\n\n- [链接](__TW1__)\n\n__TW2__"
+        source = "## **Title**\n\n- [link](docs/a(b).md)\n\n```js\nconst n=1;\n```"
+        result = self.post(revision=saved["revision"], target="zh", text=source).json()
+        self.assertEqual(result["text"], source.replace("Title","标题").replace("link","链接"))
+        self.assertIn(prompts["zh"], self.call.call_args.args[1]["messages"][0]["content"])
+        self.assertNotIn("docs/a", self.call.call_args.args[1]["messages"][1]["content"])
 
     def test_custom_https_pinning(self):
         for url in ["http://abc", "https://a@b", "https://a/?x", "https://aa/../", "https://a:0"]:

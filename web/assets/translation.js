@@ -3,7 +3,7 @@
   if (window.TmuxShare) return;
   const storage = 'tmuxweb.translation.v1';
   const defaults = {revision:'initial',
-                    tone:'natural',view:'both',outgoing:false,incoming:false};
+                    tone:'natural',view:'both',sentView:'both',outgoing:false,preview:true,original:true,incoming:false};
   function read() {
     try { return {...defaults,...JSON.parse(localStorage.getItem(storage))}; }
     catch { return {...defaults}; }
@@ -29,6 +29,7 @@
     return result.text;
   }
   function reset() {
+    cancelPreview();
     version++;
     clearTimeout(timer);scheduled=null;
     for(const button of document.querySelectorAll('[data-translate][data-phase]')){
@@ -76,11 +77,24 @@
         <label>翻译风格<select class="ts-select" name="tone">
           <option value="natural">自然流畅</option><option value="technical">技术 · 保留术语</option><option value="literal">忠实直译</option>
         </select></label>
+        <label>发送展示<select class="ts-select" name="sentView">
+          <option value="both">双语 · 原文在上</option><option value="only">只显示英文译文</option>
+        </select></label>
         <label>回复展示<select class="ts-select" name="view">
           <option value="both">原文与中文对照</option><option value="only">只看中文</option>
         </select></label>
         <label><input type="checkbox" name="outgoing"> 发送前译为英文</label>
+        <label class="tr-review"><input type="checkbox" name="preview"> 发送前预览并确认英文译文</label>
+        <label><input type="checkbox" name="original"> 在此浏览器缓存发送原文</label>
+        <p class="ts-hint">仅缓存最近 100 条原文到此浏览器。关闭此选项并保存会清除原文缓存。</p>
         <label><input type="checkbox" name="incoming"> 自动翻译最新完整回复</label>
+        <details>
+          <summary>翻译提示词</summary>
+          <p class="ts-hint">两份提示词由此服务器共用。系统会保留目标语言和 Markdown 保护规则。</p>
+          <label>发送 · 英文<textarea name="en" maxlength="2000" rows="4" spellcheck="false"></textarea></label>
+          <label>回复 · 中文<textarea name="zh" maxlength="2000" rows="4" spellcheck="false"></textarea></label>
+          <button type="button" class="ts-btn" data-defaults>恢复默认提示词</button>
+        </details>
         <p class="ts-hint">开关和风格仅影响此浏览器。翻译会把单条正文交给所选模型，可能计费。请勿发送敏感内容。</p>
         <button type="button" class="ts-btn primary" data-save>保存翻译设置</button>
         <p class="ts-state" role="status"></p>
@@ -91,9 +105,15 @@
     const status=get('[role=status]');
     const custom=()=>route.value==='custom';
     const data=()=>({custom:custom(),url:url.value.trim(),key:key.value.trim()});
-    for(const name of ['tone','view'])field(name).value=prefs[name];
-    for(const name of ['incoming','outgoing'])field(name).checked=prefs[name];
+    for(const name of ['tone','view','sentView'])field(name).value=prefs[name];
+    for(const name of ['incoming','outgoing','preview','original'])field(name).checked=prefs[name];
+    const prompts=()=>({en:field('en').value.trim(),zh:field('zh').value.trim()});
+    const fillPrompts=values=>{for(const lang of ['en','zh'])field(lang).value=values[lang];};
+    get('[data-defaults]').onclick=()=>fillPrompts(info.defaults);
+    field('original').onchange=()=>{field('sentView').disabled=!field('original').checked;};
+    field('original').onchange();
     function paint(){
+      fillPrompts(info.prompts);
       key.value=url.value='';
       key.placeholder=info.custom?'已保存，留空沿用':'请填写密钥';
       model.value=info.model;
@@ -129,24 +149,219 @@
       group.disabled=true;
       resetList();status.textContent='保存中…';
       try{
-        if(custom()!==info.custom||key.value||url.value||model.value.trim()!==info.model){
-          info=await request('/settings',{...data(),model:model.value.trim(),revision:info.revision});
+        const edits=prompts();
+        if(!edits.en||!edits.zh)throw Error('请填写两份翻译提示词');
+        if(custom()!==info.custom||key.value||url.value||model.value.trim()!==info.model||
+           edits.en!==info.prompts.en||edits.zh!==info.prompts.zh){
+          info=await request('/settings',{...data(),model:model.value.trim(),revision:info.revision,prompts:edits});
           paint();
         }
         const next={revision:info.revision,tone:field('tone').value,view:field('view').value,
-                    outgoing:field('outgoing').checked,incoming:field('incoming').checked};
+                    sentView:field('sentView').value,
+                    outgoing:field('outgoing').checked,preview:field('preview').checked,
+                    original:field('original').checked,incoming:field('incoming').checked};
         if(!info.ready&&(next.incoming||next.outgoing))throw Error('请先配置翻译服务');
         localStorage.setItem(storage,JSON.stringify(next));
-        prefs=next;reset();
+        prefs=next;
+        if(!prefs.original)clearOriginals();
+        reset();
         status.textContent='已保存';
       }catch(e){status.textContent=e.message;}
       finally{group.disabled=false;}
     };
   }
 
-  function attach({latest,source,notice,follow}) {
+  // The translation belongs to a specific user turn. Never match an old turn by English alone.
+  const originalsKey='tmuxweb.cache.translation.originals.v1';
+  let originals, pending=[];
+  function loadOriginals(){
+    if(originals)return originals;
+    try{
+      const rows=JSON.parse(localStorage.getItem(originalsKey));
+      if(Array.isArray(rows))return originals=rows.filter(row=>row&&typeof row.original==='string').slice(-100);
+    }catch{}
+    return originals=[];
+  }
+  function clearOriginals(){
+    pending=[];originals=[];
+    document.querySelectorAll('.chat-bubble .tr-original').forEach(element=>element.remove());
+    try{localStorage.removeItem(originalsKey);}catch{}
+  }
+  window.addEventListener('storage',event=>{
+    if(event.key===originalsKey||event.key===null){
+      originals=null;
+      if(event.newValue===null){
+        pending=[];
+        document.querySelectorAll('.chat-bubble .tr-original').forEach(element=>element.remove());
+      }
+    }
+  });
+  function remember(pane,session,messages,text,original){
+    if(!prefs.original||!original||original===text)return;
+    const ids=new Set(messages.map(m=>String(m.id)));
+    const row={pane,session,ids,anchor:String(messages.at(-1)?.id),text,original,at:Date.now()};
+    pending.push(row);
+    pending=pending.slice(-100);
+    return row;
+  }
+  function forget(row){if(row)pending=pending.filter(item=>item!==row);}
+  function match(pane,session,messages){
+    const map=new Map();
+    if(!prefs.original||!pane||!messages.length)return map;
+    const records=loadOriginals();
+    if(!records.length&&!pending.length)return map;
+    const saved=new Map(records.filter(r=>r.pane===pane&&r.session===session).map(r=>[r.id,r]));
+    pending=pending.filter(r=>Date.now()-r.at<86400000);
+    const candidates=pending.filter(r=>r.pane===pane&&(!r.session||r.session===session));
+    if(!saved.size&&!candidates.length)return map;
+    // Loading older history must not attach the original to an identical earlier message.
+    const positions=new Map(messages.map((m,i)=>[String(m.id),i]));
+    const anchors=candidates.map(r=>positions.get(r.anchor)??-1);
+    let dirty=false;
+    for(const m of messages){
+      if(m.role!=='user'||m.id==null||typeof m.text!=='string'||!m.text)continue;
+      const id=String(m.id),old=saved.get(id);
+      if(old&&old.text===m.text&&old.timestamp===m.timestamp){map.set(id,old.original);continue;}
+      if(!candidates.length)continue;
+      const text=m.text.match(/^## 用户请求\r?\n([\s\S]*?)(?:\r?\n\s*<environment_context>|$)/)?.[1]||m.text;
+      const index=candidates.findIndex((r,i)=>positions.get(id)>anchors[i]&&!r.ids.has(id)&&r.text.trim()===text.trim());
+      if(index<0)continue;
+      anchors.splice(index,1);
+      const row=candidates.splice(index,1)[0];
+      forget(row);
+      map.set(id,row.original);
+      records.push({pane,session,id,timestamp:m.timestamp,text:m.text,original:row.original});
+      dirty=true;
+    }
+    if(dirty){
+      while(records.length>100)records.shift();
+      let size=0;
+      for(let i=records.length-1;i>=0;i--){
+        size+=JSON.stringify(records[i]).length+1;
+        if(size>160000){records.splice(0,i+1);break;}
+      }
+      try{localStorage.setItem(originalsKey,JSON.stringify(records));}catch{}
+    }
+    return map;
+  }
+  let previewDialog;
+  function cancelPreview(){previewDialog?.close('cancel');}
+  function preview(original,translated){
+    if(!prefs.preview)return translated;
+    const stamp=version;
+    const dialog=document.createElement('dialog');
+    dialog.className='tr-preview';
+    dialog.setAttribute('aria-labelledby','tr-preview-title');
+    dialog.innerHTML=`<form method="dialog">
+      <h2 id="tr-preview-title">确认英文译文</h2>
+      <details open><summary>原文</summary><div dir="auto"></div></details>
+      <label>发送内容 · 可编辑<textarea name="translation" maxlength="16000" lang="en" rows="6" required></textarea></label>
+      <footer><button type="button" autofocus>取消</button>
+        <button type="submit" value="send">确认发送</button></footer>
+    </form>`;
+    dialog.querySelector('details div').textContent=original;
+    const area=dialog.querySelector('textarea'),submit=dialog.querySelector('[type=submit]');
+    area.value=translated;
+    area.oninput=()=>{submit.disabled=!area.value.trim()||area.value.length>16000;};
+    area.oninput();
+    dialog.querySelector('[type=button]').onclick=()=>dialog.close('cancel');
+    dialog.addEventListener('keydown',event=>event.stopPropagation());
+    document.body.append(dialog);
+    previewDialog=dialog;
+    return new Promise(resolve=>{
+      dialog.onclose=()=>{
+        const accepted=dialog.returnValue==='send'&&stamp===version&&area.value.trim();
+        dialog.remove();
+        if(previewDialog===dialog)previewDialog=null;
+        resolve(accepted?area.value:null);
+      };
+      dialog.showModal();
+    });
+  }
+
+  const chatsKey='tmuxweb.translation.chats.v1';
+  function readChats(){
+    try{return new Map(JSON.parse(localStorage.getItem(chatsKey)||'[]'));}
+    catch{return new Map();}
+  }
+  let chats=readChats(),currentChat=()=>null;
+  function effective(chat=currentChat()){
+    const row=chats.get(chat?.key)||{};
+    return {
+      outgoing:row.outgoing?row.outgoing==='on':prefs.outgoing,
+      incoming:row.incoming||(prefs.incoming?'auto':'manual'),
+      sentView:row.sentView||prefs.sentView,
+      view:row.view||prefs.view
+    };
+  }
+  window.addEventListener('storage',event=>{
+    if(event.key===chatsKey||event.key===null){chats=readChats();reset();}
+  });
+  function openChatOptions(chat,notice){
+    if(!chat||!enabled)return;
+    const dialog=document.createElement('dialog');
+    dialog.className='tr-preview tr-chat';
+    dialog.setAttribute('aria-labelledby','tr-chat-title');
+    dialog.innerHTML=`<form method="dialog">
+      <h2 id="tr-chat-title">本对话翻译</h2>
+      <label>发送翻译<select name="outgoing">
+        <option value="on">译为英文</option><option value="off">关闭 · 原样发送</option>
+      </select></label>
+      <label>发送展示<select name="sentView">
+        <option value="both">双语 · 原文在上</option><option value="only">只显示英文译文</option>
+      </select></label>
+      <label>接收翻译<select name="incoming">
+        <option value="auto">自动译为中文</option><option value="manual">仅手动翻译</option><option value="off">关闭</option>
+      </select></label>
+      <label>回复展示<select name="view">
+        <option value="both">双语 · 原文在上</option><option value="only">只显示中文译文</option>
+      </select></label>
+      <small>只影响本浏览器的当前对话。翻译会把正文交给插件配置的模型。</small>
+      <footer><button type="button" autofocus>取消</button><button type="submit" value="save">保存</button></footer>
+    </form>`;
+    const form=dialog.querySelector('form'),fields=[...form.querySelectorAll('select')];
+    const inherited={outgoing:prefs.outgoing?'on':'off',incoming:prefs.incoming?'auto':'manual',
+      sentView:prefs.sentView,view:prefs.view};
+    const row=chats.get(chat.key)||{};
+    for(const field of fields){
+      const label=Array.from(field.options).find(o=>o.value===inherited[field.name]).text;
+      field.prepend(new Option('跟随默认 · '+label,''));
+      field.value=row[field.name]||'';
+    }
+    if(!prefs.original){
+      form.elements.sentView.disabled=true;
+      dialog.querySelector('small').textContent='插件设置中已关闭原文缓存。翻译会把正文交给所选模型。';
+    }
+    dialog.querySelector('[type=button]').onclick=()=>dialog.close();
+    dialog.onclose=()=>{
+      dialog.remove();
+      if(dialog.returnValue!=='save'||!enabled||chat.key!==currentChat()?.key)return;
+      const values=Object.fromEntries(fields.filter(f=>f.value).map(f=>[f.name,f.value]));
+      const updated=readChats();
+      updated.delete(chat.key);
+      if(Object.keys(values).length)updated.set(chat.key,values);
+      try{localStorage.setItem(chatsKey,JSON.stringify([...updated]));}
+      catch{notice('未能保存本对话翻译设置');return;}
+      chats=updated;
+      reset();
+    };
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
+  function attach({latest,source,notice,follow,render,chat}) {
+    currentChat=chat;
+    const control=document.createElement('button');
+    control.type='button';control.id='tr-chat-options';control.className='cf-attach';
+    control.hidden=true;control.textContent='译';
+    control.setAttribute('aria-haspopup','dialog');
+    control.setAttribute('aria-label','本对话翻译设置');
+    control.onclick=()=>openChatOptions(chat(),notice);
+    document.getElementById('model-pick-wrap')?.before(control);
+    let lastMode;
     async function show(button,auto=false) {
-      if(!enabled||button.disabled)return;
+      const options=effective();
+      if(!enabled||button.disabled||options.incoming==='off')return;
       const body=button.closest('.assistant-body'),id=button.dataset.translate;
       let output=body.querySelector(':scope > .chat-translation');
       if(!output){
@@ -159,7 +374,7 @@
           if(stamp!==version||!button.isConnected||text!==source(id))return;
           output=document.createElement('div');
           output.className='chat-translation';output.lang='zh-Hans';
-          output.textContent=result;
+          render(output,result,text);
           button.parentElement.before(output);
         }catch(e){
           if(stamp!==version||!button.isConnected)return;
@@ -167,13 +382,24 @@
           notice(e.message);return;
         }finally{button.disabled=false;}
       }else output.hidden=!output.hidden;
-      body.classList.toggle('translation-only',prefs.view==='only'&&!output.hidden);
+      body.classList.toggle('translation-only',options.view==='only'&&!output.hidden);
       button.dataset.phase='done';
-      button.textContent=output.hidden?'显示译文':prefs.view==='only'?'查看原文':'收起译文';
+      button.textContent=output.hidden?'显示译文':options.view==='only'?'查看原文':'收起译文';
       if(auto)follow();
     }
     function sync(){
-      const button=enabled&&prefs.incoming&&!document.hidden?latest():null;
+      const current=enabled?chat():null,options=effective(current);
+      const mode=[!!current,options.outgoing,options.incoming,options.sentView].join('/');
+      if(lastMode!==mode){
+        lastMode=mode;
+        control.hidden=!current;
+        control.classList.toggle('tr-active',options.outgoing||options.incoming==='auto');
+        control.title='本对话翻译 · 发送'+(options.outgoing?'英译':'原文')+' · 接收'+
+          ({auto:'自动中译',manual:'手动',off:'关闭'})[options.incoming];
+        document.documentElement.classList.toggle('tr-single',options.sentView==='only'||!prefs.original);
+        document.documentElement.classList.toggle('tr-replies-off',options.incoming==='off');
+      }
+      const button=current&&options.incoming==='auto'&&!document.hidden?latest():null;
       if(scheduled===button)return;
       clearTimeout(timer);
       scheduled=button;
@@ -187,9 +413,9 @@
     return controller;
   }
   function outgoing(text) {
-    if(enabled===false||!prefs.outgoing||!text.trim()||
+    if(enabled===false||!effective().outgoing||!text.trim()||
       /^\s*(?:[/!@$]|#\d|\[?tmuxweb(?:\b|_)|[\[{]\s*")/i.test(text))return null;
     return translate(text,'en');
   }
-  window.TmuxTranslation={plugins,settings,attach,outgoing};
+  window.TmuxTranslation={plugins,settings,attach,outgoing,preview,cancelPreview,remember,forget,match,clearOriginals};
 })();

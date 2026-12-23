@@ -102,8 +102,18 @@
   .ts-swatch{width:16px;height:16px;border-radius:50%;flex:none}
   .ts-plugin{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--line,#dddcd5);
     border-radius:12px;background:var(--surface2)}
-  .ts-plugin[data-plugin="translate"]{flex-wrap:wrap}
-  .ts-translation{flex:1 1 100%;min-width:0;overflow-wrap:anywhere}
+  .ts-plugin-config{display:grid;place-items:center;border:0;border-radius:10px;background:transparent;color:var(--muted);width:36px;min-height:36px;flex:none;padding:0;margin:-6px 0}
+  .ts-plugin-config:hover,.ts-plugin-config:focus-visible{background:var(--surface2);color:var(--ink)}
+  .ts-plugin-config:disabled{opacity:.4}
+  .ts-plugin-page{padding:0 18px 18px;overflow-wrap:anywhere}
+  .ts-plugin-page header{display:flex;gap:12px;align-items:center;padding:12px 0;position:sticky;top:0;background:var(--card);z-index:1}
+  .ts-plugin-page h2{font-size:16px;margin:0}
+  .tr-options textarea{box-sizing:border-box;width:100%;min-width:0;resize:vertical;min-height:88px;font:inherit;font-size:16px;padding:8px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink)}
+  .tr-options details{min-width:0}
+  .tr-options details label{margin:10px 0}
+  .tr-options summary{cursor:pointer;font-weight:600;padding:6px 0}
+  .tr-options .tr-review{margin-left:20px;color:var(--muted)}
+  .tr-options .tr-review:has(:disabled){opacity:.65}
   .tr-options{display:grid;gap:10px;min-width:0;margin:0;border:0;padding:10px 0 0;border-top:1px solid var(--line);font-size:13px}
   .tr-options legend{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
   .tr-options label,.tr-options [data-custom]:not([hidden]){display:grid;gap:5px;min-width:0}
@@ -914,6 +924,38 @@
   // ---------------------------------------------------------------- plugins
   const esc = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+  function pluginSettings(name) {
+    if(name==='translate')return window.TmuxTranslation?.settings;
+  }
+  function openPluginSettings(button) {
+    const render=pluginSettings(button.dataset.configure);
+    if(!render)return;
+    const form=$('ts-form'), position=dialog.scrollTop;
+    const page=document.createElement('section');
+    page.className='ts-plugin-page';
+    page.innerHTML=`<header><button type="button" class="ts-btn">‹ 返回</button><h2></h2></header><div></div>`;
+    const back=page.querySelector('button'),title=page.querySelector('h2');
+    title.id='ts-plugin-title';
+    title.textContent=button.closest('.ts-plugin').querySelector('.ts-plugin-name').textContent;
+    dialog.setAttribute('aria-labelledby',title.id);
+    form.hidden=true;
+    dialog.append(page);
+    dialog.scrollTop=0;
+    back.focus({preventScroll:true});
+    function leave(){
+      dialog.removeEventListener('cancel',cancel);
+      dialog.removeEventListener('close',leave);
+      dialog.setAttribute('aria-labelledby','ts-title');
+      page.remove();
+      form.hidden=false;
+      if(dialog.open){dialog.scrollTop=position;button.focus({preventScroll:true});}
+    }
+    function cancel(event){event.preventDefault();leave();}
+    dialog.addEventListener('cancel',cancel);
+    dialog.addEventListener('close',leave);
+    back.onclick=leave;
+    render(page.lastElementChild);
+  }
   function renderPlugins(list) {
     window.TmuxTranslation?.plugins(list);
     const box = $('ts-plugins');
@@ -934,14 +976,14 @@
           ${row.description ? `<p class="ts-hint">${esc(row.description)}</p>` : ''}
           ${row.error ? `<p class="ts-state bad">${esc(row.error)}</p>` : ''}
         </div>
+        ${pluginSettings(row.name)?`<button type="button" class="ts-plugin-config" data-configure="${esc(row.name)}"
+          aria-label="${esc(row.display_name||row.name)}设置" title="插件设置" ${row.enabled?'':'disabled'}>
+          <svg class="ico" width="18" height="18" aria-hidden="true"><use href="#i-gear"/></svg></button>`:''}
         <button class="ts-switch" type="button" role="switch" data-toggle="${esc(row.name)}"
           aria-checked="${row.enabled ? 'true' : 'false'}"
           title="${row.enabled ? '停用' : '启用'}" aria-label="${row.enabled ? '停用' : '启用'} ${esc(row.display_name || row.name)}"
           ${row.error && !row.loaded ? 'disabled' : ''}></button>
-        ${row.name==='translate'&&row.enabled&&window.TmuxTranslation?'<div class="ts-translation"></div>':''}
       </div>`).join('');
-    const translation=box.querySelector('.ts-translation');
-    if(translation)window.TmuxTranslation.settings(translation);
   }
 
   // ---------------------------------------------------------------- external bots
@@ -1584,7 +1626,6 @@
     dialog.addEventListener('close', () => {
       harness.open = false;
       maintenance?.pause();
-      dialog.querySelector('.ts-translation')?.replaceChildren();
     });
     window.addEventListener('tmuxweb:sidebar-hosts', () => {
       if (harness.open && dialog.open) maintenance?.setHosts(window.TmuxSidebar.hosts);
@@ -1754,6 +1795,8 @@
       catch { box.focus(); box.select(); note($('ts-bot-state'), '请手动复制上面的内容', ''); }
     });
     $('ts-plugins').addEventListener('click', event => {
+      const config = event.target.closest('[data-configure]');
+      if(config)return openPluginSettings(config);
       const button = event.target.closest('[data-toggle]');
       if (button) togglePlugin(button.dataset.toggle, button);
     });

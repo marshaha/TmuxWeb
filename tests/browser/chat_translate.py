@@ -23,6 +23,9 @@ def main():
             page.set_default_timeout(5000)
             page.on("pageerror", lambda exc: print(str(exc)[:180], flush=True))
             calls, writes, held = [], [], []
+            defaults = {"en":"Translate.","zh":"翻译。"}
+            options = {"custom":False,"ready":True,"model":"deepseek-flash","revision":"initial",
+                       "prompts":defaults, "defaults":defaults}
 
             def route(req):
                 url = urlsplit(req.request.url)
@@ -30,7 +33,10 @@ def main():
                 if url.path == "/api/plugins":
                     return req.fulfill(json={"plugins":[{"name":"translate","enabled":True,"display_name":"智能翻译"}]})
                 if url.path == "/api/translate/options":
-                    return req.fulfill(json={"custom":False,"ready":True,"model":"deepseek-flash","revision":"initial"})
+                    return req.fulfill(json=options)
+                if url.path == "/api/translate/settings":
+                    options["prompts"] = req.request.post_data_json["prompts"]
+                    return req.fulfill(json=options)
                 if url.path == "/api/translate/models":
                     return req.fulfill(json={"models":["deepseek-flash","another"]})
                 if url.path == "/api/translate":
@@ -41,14 +47,16 @@ def main():
                         return
                     if data["text"] == "测试失败":
                         return req.fulfill(status=502,json={"detail":"翻译失败"})
-                    return req.fulfill(json={"text":"编译通过 <b>文本</b>" if data["target"]=="zh" else "Please test."})
+                    return req.fulfill(json={"text":"## 编译通过\n\n- **结果** <b>文本</b>\n\n```py\nprint(1)\n```\n\n| A | B |\n|---|---|\n|1|2|\n\n[新链接](https://invalid.test/) ![图](https://invalid.test/i)" if data["target"]=="zh" else "Please test."})
                 if method=="POST" and url.path.endswith(("/input","/queue")):
                     writes.append(req.request.post_data_json)
                     return req.fulfill(json={"submitted":True,"pending":1})
                 if url.path in ("/","/api/hosts") or url.path.startswith("/assets/") or url.path.endswith(("/transcript","/models")):
                     response = client.request(method,url.path,params=url.query)
-                    if url.path.endswith("/transcript") and writes:
-                        return req.fulfill(json={**response.json(),"waiting":True})
+                    if url.path.endswith("/transcript") and writes and "254" in url.path:
+                        data=owner.transcript("%4")
+                        data["messages"].append(message(6,writes[0]["text"]))
+                        return req.fulfill(json={**data,"waiting":True})
                     return req.fulfill(status=response.status_code,body=response.content,content_type=response.headers["content-type"])
                 return req.fulfill(json={"panes":[],"items":[],"messages":[],"prefs":{}})
 
@@ -59,7 +67,11 @@ def main():
             expect(btn).to_be_visible()
             assert not calls
             btn.click()
-            expect(page.locator(".chat-translation")).to_have_text("编译通过 <b>文本</b>")
+            expect(page.locator(".chat-translation h2")).to_have_text("编译通过")
+            expect(page.locator(".chat-translation li strong")).to_have_text("结果")
+            expect(page.locator(".chat-translation pre code")).to_have_text("print(1)")
+            expect(page.locator(".chat-translation tbody td")).to_have_count(2)
+            expect(page.locator(".chat-translation :is(a,img)")).to_have_count(0)
             assert page.locator(".chat-translation b").count()==0
             btn.click()
             expect(page.locator(".chat-translation")).to_be_hidden()
@@ -70,7 +82,19 @@ def main():
             page.evaluate("window.TmuxSettings.open()")
             page.locator("#ts-plugin-toggle").click()
             panel = page.locator('.tr-options')
+            gear=page.locator('[data-configure=translate]')
+            expect(gear).to_be_visible()
+            assert gear.evaluate("""g=>g.nextElementSibling.matches('[role=switch]') &&
+                g.getBoundingClientRect().right<=g.nextElementSibling.getBoundingClientRect().left""")
+            expect(panel).to_have_count(0)
+            gear.click()
+            expect(page.locator('#ts-form')).to_be_hidden()
             expect(panel).to_be_visible()
+            panel.locator("summary").click()
+            panel.locator("[name=en]").fill("Custom")
+            panel.locator("[data-defaults]").click()
+            expect(panel.locator("[name=en]")).to_have_value("Translate.")
+            panel.locator("[name=zh]").fill("保留术语")
             panel.locator('[name=route]').select_option("custom")
             expect(panel.locator('[name=translation-key]')).to_be_visible()
             panel.locator('[name=route]').select_option("default")
@@ -82,10 +106,14 @@ def main():
             panel.locator('[name=tone]').select_option("technical")
             for name in ("outgoing","incoming"):
                 panel.locator(f'[name={name}]').check()
+            expect(panel.locator("[name=preview]")).to_be_checked()
             assert panel.evaluate("""p=>[p,...p.querySelectorAll('label,input,button,select')].every(n=>
                 n.scrollWidth<=n.clientWidth+1 && n.getBoundingClientRect().right<=innerWidth+1)""")
             panel.locator('[data-save]').click()
             expect(panel.locator('[role=status]')).to_have_text("已保存")
+            assert options["prompts"]["zh"]=="保留术语"
+            page.keyboard.press("Escape")
+            expect(gear).to_be_visible()
             page.keyboard.press("Escape")
             expect(page.locator('.translation-only')).to_be_visible()
             assert [c["text"] for c in calls]==["Build passed."]*2
@@ -108,17 +136,36 @@ def main():
             expect(page.locator("#send-state")).to_contain_text("未发送")
             assert not writes
             field.fill("请测试")
+            preview=page.locator(".tr-preview")
             page.locator("#send").click()
+            expect(preview).to_be_visible()
+            assert not writes
+            page.keyboard.press("Escape")
+            expect(preview).to_have_count(0)
+            expect(field).to_have_value("请测试")
+            assert not writes
+            page.locator("#send").click()
+            expect(preview.locator("textarea")).to_have_value("Please test.")
+            assert preview.evaluate("""p=>[p,...p.querySelectorAll('label,button,textarea')].every(n=>
+                n.scrollWidth<=n.clientWidth+1 && n.getBoundingClientRect().right<=innerWidth+1)""")
+            preview.locator("textarea").fill("Please test again.")
+            preview.locator("[type=submit]").click()
+            expect(page.locator(".tr-original").first).to_have_text("请测试")
             expect(field).to_have_value("")
             for _ in range(25):
                 if writes:
                     break
                 page.wait_for_timeout(50)
-            assert len(writes)==1 and writes[0]["text"]=="Please test." and writes[0]["submit"]
+            assert len(writes)==1 and writes[0]["text"]=="Please test again." and writes[0]["submit"]
             assert calls[-1]=={"target":"en","tone":"technical","text":"请测试","revision":"initial"}
             if width == 1440:
+                expect(page.locator('[data-id="6"] .tr-original')).to_have_text("请测试")
+                page.reload(wait_until="domcontentloaded")
+                page.wait_for_timeout(350)
+                expect(page.locator('[data-id="6"] .tr-original')).to_have_text("请测试")
                 field.fill("排队测试")
                 page.locator("#send").click()
+                preview.locator("[type=submit]").click()
                 expect(field).to_have_value("")
                 assert writes[-1]=={"text":"Please test.","mode":"queue","submit":True}
                 count = len(calls)
@@ -126,6 +173,43 @@ def main():
                 page.locator("#send").click()
                 expect(field).to_have_value("")
                 assert len(calls)==count and writes[-1]["text"]=="/help"
+            control=page.locator('#tr-chat-options')
+            expect(control).to_be_visible()
+            assert control.evaluate("""b=>b.scrollWidth<=b.clientWidth+1 && b.parentElement.scrollWidth<=b.parentElement.clientWidth+1""")
+            control.click()
+            chat=page.locator('.tr-chat')
+            expect(chat).to_be_visible()
+            assert chat.evaluate("""p=>[p,...p.querySelectorAll('label,button,select')].every(n=>
+                n.scrollWidth<=n.clientWidth+1 && n.getBoundingClientRect().right<=innerWidth+1)""")
+            chat.locator('[name=outgoing]').select_option('off')
+            chat.locator('[name=incoming]').select_option('off')
+            chat.locator('[name=sentView]').select_option('only')
+            chat.locator('[type=submit]').click()
+            expect(btn).to_be_hidden()
+            expect(page.locator(".tr-original").first).to_be_hidden()
+            if width in (1440,390):
+                count=len(calls)
+                field.fill("本地原样")
+                page.locator("#send").click()
+                expect(field).to_have_value("")
+                assert len(calls)==count and writes[-1]["text"]=="本地原样"
+                page.goto("http://tmuxweb.test/?pane=%255",wait_until="domcontentloaded")
+                expect(page.locator('[data-translate="30"]')).to_be_visible()
+                field.fill("另一个对话")
+                page.locator("#send").click()
+                expect(preview).to_be_visible()
+                preview.locator('[type=button]').click()
+                expect(preview).to_have_count(0)
+                page.goto("http://tmuxweb.test/?pane=%254",wait_until="domcontentloaded")
+                expect(page.locator('[data-id="6"]')).to_be_visible()
+                expect(page.locator(".tr-original").first).to_be_hidden()
+            control.click()
+            expect(chat.locator('[name=incoming]')).to_have_value("off")
+            chat.locator('[name=incoming]').select_option('manual')
+            chat.locator('[name=sentView]').select_option('both')
+            chat.locator('[type=submit]').click()
+            expect(btn).to_be_visible()
+            expect(page.locator(".tr-original").first).to_be_visible()
             assert not owner.sent
             page.close()
             print(f"{width}px pass",flush=True)

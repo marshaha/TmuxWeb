@@ -97,6 +97,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         else setSendState('dsh 已接收','ok');
       }
       dshAttempts.delete(id);
+      return true;
     }catch(error){
       if(state.selected===id){
         if(error.status===409 && files.length){
@@ -3329,7 +3330,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     state.transcripts.set(id,{...previous,session,relay,limit:state.transcriptLimit,model:d.model||'',hasMore:!!d.has_more,
       messages:d.messages,toolSteps:d.tool_steps||null,provider:d.provider||previous.provider||'',
       mode:d.mode||'transcript',panePid,mtime:d.mtime,sig:d.signature||transcriptSignature(d),at:Date.now()});
-    if(window.TmuxPaneCache && !d.stepsOnly)TmuxPaneCache.saveTranscript(id,{messages:d.messages,panePid,provider:d.provider||'',mtime:d.mtime,sig:d.signature||transcriptSignature(d)});
+    if(window.TmuxPaneCache && !d.stepsOnly)TmuxPaneCache.saveTranscript(id,{messages:d.messages,panePid,session,provider:d.provider||'',mtime:d.mtime,sig:d.signature||transcriptSignature(d)});
     // keep the working set small: eight panes is more than a human switches between
     if(state.transcripts.size>8){const stale=[...state.transcripts.entries()].filter(([key])=>key!==id&&key!==state.selected)
       .sort((a,b)=>a[1].at-b[1].at);for(const [key] of stale.slice(0,state.transcripts.size-8))state.transcripts.delete(key);}}
@@ -3509,6 +3510,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     window.TmuxPanePreview?.hide();
     if (id !== state.selected) {restoreChatNavigation();closeMarkdownViewer(false);}
     senderLedger=null;outboundSnapshot=null;
+    window.TmuxTranslation?.cancelPreview();
     paneSelection++;
     transcriptNotice.hidden=true;
     delete transcriptNotice.dataset.pane;
@@ -3679,8 +3681,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function userBubbleHtml(message){
     // 附件那一行只有一个文件名，看不出是什么：交给 upload-cards 换成预览图
     const pane=message.pane||state.selected;
-    if(dshPane(pane))return htmlEscape(message.text);
-    return window.TmuxUploads?TmuxUploads.bubbleHtml(message.text,pane):htmlEscape(message.text);
+    const sent=!dshPane(pane)&&window.TmuxUploads?TmuxUploads.bubbleHtml(message.text,pane):htmlEscape(message.text);
+    return message.original?'<div class="tr-original" dir="auto">'+htmlEscape(message.original)+'</div>'+sent:sent;
   }
   function deliveryHtml(pending,localId){if(pending.status==='sending')return `<span class="message-delivery"><span class="pending-wave"><i></i><i></i><i></i></span>发送中</span>`;if(pending.status==='sent')return `<span class="message-delivery sent">已提交 · 尚未确认接收</span>`;if(pending.status==='retrying')return `<span class="message-delivery"><span class="pending-wave"><i></i><i></i><i></i></span>已粘贴 · 正在重试提交…</span>`;if(pending.status==='unsubmitted')return `<span class="message-delivery failed">已粘贴 · 回车未确认<button class="retry-send" type="button" data-resend="${esc(localId||'')}">重发</button></span>`;return `<span class="message-delivery failed">发送失败<button class="retry-send" type="button" data-resend="${esc(localId||'')}" title="重新发送这条消息">重发</button></span>`;}
   function msgResendButton(message){
@@ -3862,6 +3864,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     state.transcriptMessages=messages;
     refreshSenderLedger();
     reconcilePending(messages);
+    const originals=window.TmuxTranslation?.match(state.selected,state.transcriptSession||state.transcripts.get(state.selected)?.session,messages);
     messages=relayTimeline(messages);
     state.messageText=new Map(messages.map(message=>[String(message.id),String(message.text||'')]));
     const host=$('transcript-messages'),before=state.renderedMessages||new Map(),next=new Map();
@@ -3940,11 +3943,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
         append(id,message.status,()=>bubble(false),()=>bubble(true));
       }
       if(index===formal.length)break;
-      const message=formal[index],id=String(message.id);
+      const source=formal[index],id=String(source.id);
+      const original=originals?.get(id);
+      const message=original?{...source,original}:source;
       const receipt=receipts.get(id)||'';
       const senderCall=message.senderCall || (message===relayView?.sender?relayView.call:null);
-      const wire=wireTurns.get(message);
-      const revision=[message.role,message.timestamp,message.text,message.files,receipt,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.received_at,senderCall?.status,senderCall?.return_state,senderCall?.progress,message.relay_return?.id, message.relay_return?.body, message.relay_receipt?.id, message.relay_receipt?.task_stage, senderCall?.task_stage,
+      const wire=wireTurns.get(source);
+      const revision=[message.role,message.timestamp,message.text,message.files,original,receipt,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.received_at,senderCall?.status,senderCall?.return_state,senderCall?.progress,message.relay_return?.id, message.relay_return?.body, message.relay_receipt?.id, message.relay_receipt?.task_stage, senderCall?.task_stage,
         message.relay_receipt && relayPaneLabel(message.relay_receipt.parent),
         message.relay_receipt && relayPaneLabel(message.relay_receipt.child)];
       // Avoid building a huge Markdown tree before the DOM budget can apply.
@@ -4058,7 +4063,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function toggleBlockSource(wrap,button){const source=wrap.querySelector('.block-source');const target=wrap.querySelector('.block-rendered');
     if(!source||!target)return;const showSource=source.hidden;source.hidden=!showSource;target.hidden=showSource;
     button.textContent=showSource?'渲染':'源码';button.setAttribute('aria-pressed',String(showSource));}
-  function addOptimisticMessage(text){if(relayView?.pending||relayView?.history)leaveRelayView();const localId=`pending-${Date.now()}-${Math.random().toString(36).slice(2)}`,baselineIds=new Set(state.transcriptMessages.map(message=>String(message.id)));state.pendingMessages.set(localId,{pane:state.selected,text,submit:true,status:'sending',baselineIds,createdAt:Date.now()});
+  function addOptimisticMessage(text,original){if(relayView?.pending||relayView?.history)leaveRelayView();const localId=`pending-${Date.now()}-${Math.random().toString(36).slice(2)}`,baselineIds=new Set(state.transcriptMessages.map(message=>String(message.id)));state.pendingMessages.set(localId,{pane:state.selected,text,original,submit:true,status:'sending',baselineIds,createdAt:Date.now()});
     state.waiting=true;state.waitingSince=Date.now()/1000;syncProgress();renderTranscriptNow();requestAnimationFrame(()=>{scroll.scrollTop=scroll.scrollHeight;state.stick=true;});return localId;}
   function setOptimisticStatus(localId,status){const pending=state.pendingMessages.get(localId);if(!pending)return;pending.status=status;renderTranscriptNow();requestAnimationFrame(()=>scroll.scrollTop=scroll.scrollHeight);}
   // 轮询间隔：跑任务时靠 1.5s 的 tail 给实时感，transcript 2s 看一次结果就够了；
@@ -5131,6 +5136,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function applyViewMode(mode){
     if(state.mode===mode)return;
     restoreChatNavigation();
+    window.TmuxTranslation?.cancelPreview();
     state.mode=mode;
     const terminal=mode==='terminal';
     document.querySelector('.app').classList.toggle('terminal-view',terminal);
@@ -5260,6 +5266,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
     } finally { sendingTasks.delete(caller); if(state.selected===caller)syncSendButton(); }
   }
   const translation=window.TmuxTranslation?.attach({
+    chat(){
+      const id=state.selected;
+      if(!id||state.mode!=='chat'||!translatablePane(id))return null;
+      const session=state.transcriptSession||state.transcripts.get(id)?.session;
+      const pid=state.panes.find(p=>p.id===id)?.pane_pid;
+      return {key:JSON.stringify([id,session||'pid:'+pid])};
+    },
     latest(){
       if(!state.selected||state.mode!=='chat'||relayView?.history||state.waiting||agentWorking()||
          !translatablePane(state.selected))return null;
@@ -5268,6 +5281,26 @@ import {marked} from '/assets/marked.esm.js?v=1';
       return state.renderedMessages?.get(String(last.id))?.node.querySelector('[data-translate]')||null;
     },
     source:id=>state.messageText?.get(id),
+    render(output,result,original){
+      // Parse in inert templates so translated images cannot initiate requests.
+      const before=document.createElement('template'),after=document.createElement('template');
+      before.innerHTML=markdown(original);
+      after.innerHTML=markdown(result);
+      const allowed=new Set(Array.from(before.content.querySelectorAll('a[href]'),a=>a.getAttribute('href')));
+      for(const link of after.content.querySelectorAll('a[href]')){
+        const href=link.getAttribute('href');
+        if(!allowed.has(href)||!/^https?:\/\//i.test(href))link.replaceWith(...link.childNodes);
+        else{link.target='_blank';link.rel='noopener noreferrer';}
+      }
+      for(const image of after.content.querySelectorAll('img'))image.replaceWith(image.alt||'');
+      const count=after.content.querySelectorAll('*').length;
+      if(count+document.querySelectorAll('.chat-translation *').length>1000||document.getElementsByTagName('*').length+count+1>12000){
+        output.textContent=result;output.classList.add('tr-plain');
+      }else{
+        output.append(after.content);
+        for(const table of output.querySelectorAll('table'))table.tabIndex=0;
+      }
+    },
     notice:message=>toast(message,4200),
     follow(){if(state.stick!==false)scroll.scrollTop=scroll.scrollHeight;}
   });
@@ -5301,6 +5334,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
         try{
           content=await job;
           if(selection!==paneSelection||state.selected!==pane)return;
+          if(input.value===typed&&state.mode==='chat'&&!passwordLock){
+            content=await window.TmuxTranslation.preview(typed,content);
+            if(selection!==paneSelection||state.selected!==pane)return;
+            if(content===null){setSendState('已取消，草稿已保留','ok');return;}
+          }
           const now=composerFiles?.snapshot()||[];
           if(input.value!==typed||state.mode!=='chat'||passwordLock||taskRecipients.has(pane)||
             !translatablePane(pane)||waitingForKimiCache()||attachmentsPending()||attachmentsPrompt()!==prompt||
@@ -5316,7 +5354,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
         }finally{translating.delete(pane);}
       }
     }
-    if(dshPane(pane))return sendDsh(pane,content,typed);
+    const remember=text=>content!==typed?window.TmuxTranslation?.remember(
+      pane,state.transcriptSession,state.transcriptMessages,text,typed):null;
+    if(dshPane(pane)){
+      const record=remember(content);
+      if(!await sendDsh(pane,content,typed))window.TmuxTranslation?.forget(record);
+      return;
+    }
     const text=prompt?(content.trim()?`${prompt}\n\n${content}`:prompt):content;
     if(!text.trim())return;
     // 条带在按 Enter 这一刻就收起来（以前等 POST 回来才清，那一秒图片还留着）
@@ -5328,6 +5372,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(!prompt&&state.waiting){
       const selection=paneSelection;
       translating.add(pane);
+      const record=remember(text);
       try{
         const data=await enqueueMessage(text);
         if(selection!==paneSelection||input.value!==typed)return;
@@ -5335,12 +5380,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
         setSendState(`已排队（${data.pending}）`,'ok');
         toast('已排队，这一轮结束会自动发出',3000);
         if(!isMobile())input.focus();
-      }catch(error){showError(error.message);setSendState('排队失败','bad');}
+      }catch(error){window.TmuxTranslation?.forget(record);showError(error.message);setSendState('排队失败','bad');}
       finally{translating.delete(pane);}
       return;
     }
     const attachments=prompt?takeAttachments():[];
-    const localId=addOptimisticMessage(text);input.value='';input.style.height='auto';send.disabled=true;setSendState('发送中…');try{const d=await api(`/api/panes/${encodeURIComponent(pane)}/input`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,submit:true})});const st=sendResultState(d);setOptimisticStatus(localId,st.kind==='bad'?'unsubmitted':st.kind==='retrying'?'retrying':'sent');setSendState(st.text,st.kind);showError('');discardAttachments(attachments);if(!isMobile())input.focus();state.stick=true;refreshTranscript(pane,{force:true});}catch(e){setOptimisticStatus(localId,'failed');showError(e.message);setSendState('发送失败，点消息上的重发','bad');
+    const record=remember(text);
+    const localId=addOptimisticMessage(text,record?.original);input.value='';input.style.height='auto';send.disabled=true;setSendState('发送中…');try{const d=await api(`/api/panes/${encodeURIComponent(pane)}/input`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,submit:true})});const st=sendResultState(d);setOptimisticStatus(localId,st.kind==='bad'?'unsubmitted':st.kind==='retrying'?'retrying':'sent');setSendState(st.text,st.kind);showError('');discardAttachments(attachments);if(!isMobile())input.focus();state.stick=true;refreshTranscript(pane,{force:true});}catch(e){window.TmuxTranslation?.forget(record);setOptimisticStatus(localId,'failed');showError(e.message);setSendState('发送失败，点消息上的重发','bad');
     // 不把原文放回输入框：这条消息已经在聊天里显示出来了（带「重发」），
     // 再放一份到输入框，用户会以为要重打一遍，也容易连发两条相同的。
     if(!isMobile())input.focus();

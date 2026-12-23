@@ -118,7 +118,7 @@
     let payload = JSON.stringify({
       at: Date.now(),
       mtime: data.mtime || null,
-      provider: data.provider || '', panePid,
+      provider: data.provider || '', panePid, session:data.session,
       sig: data.sig || '',
       messages,
     });
@@ -126,7 +126,7 @@
       while (payload.length > PER_TX_CHARS && messages.length > 4) {
         messages.shift();
         payload = JSON.stringify({at: Date.now(), mtime: data.mtime || null,
-                                  provider: data.provider || '', panePid, sig: data.sig || '', messages});
+                                  provider: data.provider || '', panePid, session:data.session, sig: data.sig || '', messages});
       }
     }
     prune(MAX_TX - 1, TX_PREFIX + id);
@@ -144,7 +144,7 @@
     const age = Date.now() - (data.at || 0);
     if (maxAge && age > maxAge) return null;
     return {messages: data.messages, mtime: data.mtime, provider: data.provider,
-            sig: data.sig, age, cachedAt:data.at, panePid:data.panePid || ''};
+            sig: data.sig, session:data.session, age, cachedAt:data.at, panePid:data.panePid || ''};
   }
 
   function catalogEntries(storageKey) {
@@ -172,6 +172,7 @@
   }
 
   function clear() {
+    if(!share)window.TmuxTranslation?.clearOriginals();
     try { localStorage.removeItem(SKILLS_KEY); localStorage.removeItem(MODELS_KEY); localStorage.removeItem(HOSTS_KEY); } catch (_error) {}
     for (const key of txKeys()) {
       try { localStorage.removeItem(key); } catch (_error) {}
