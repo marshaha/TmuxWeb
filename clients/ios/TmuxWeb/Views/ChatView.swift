@@ -290,6 +290,17 @@ struct ChatView: View {
     @State private var tailKeyQueue: [String] = []
     @State private var tailKeySending = false
 
+    // Shell-chat (Web 0.109.0): plain shell panes render the
+    // capture as command/output chat; screenStatus mirrors
+    // Web screenStatus （已同步/画面有更新/画面暂无变化/重连中…).
+    @State private var shellCapture = ""
+    @State private var screenStatus = ""
+    @State private var screenChangedAt: Date?
+    private var isShellChatPane: Bool {
+        ShellChat.isShellCommand(pane.command)
+            && (pane.provider ?? "").isEmpty && messages.isEmpty
+    }
+
     // Native (Kimi screen) queue.
     @State private var nativeQueue: NativeQueue?
 
@@ -693,6 +704,10 @@ struct ChatView: View {
                                $0.role == "user" })?.id {
                             toolStepsCard(steps)
                         }
+                        if isShellChatPane {
+                            ShellChatView(command: pane.command,
+                                          capture: shellCapture)
+                        }
                         if pane.hasTerminal {
                             LiveTailView(
                                 text: tailText,
@@ -811,6 +826,13 @@ struct ChatView: View {
                     if pinnedToBottom {
                         repinToLatest(proxy: proxy,
                                       delays: [0.1, 0.35])
+                    }
+                }
+                .onChange(of: shellCapture) {
+                    if pinnedToBottom && !showSearch {
+                        if !scrollBox.scrollToBottom() {
+                            proxy.scrollTo("chat-bottom", anchor: .bottom)
+                        }
                     }
                 }
                 .onChange(of: messages.count) { oldCount, newCount in
@@ -942,7 +964,8 @@ struct ChatView: View {
                     }
                 }
                 }
-                if emptySession && messages.isEmpty && optimistic.isEmpty {
+                if emptySession && messages.isEmpty && optimistic.isEmpty
+                    && !isShellChatPane {
                     emptySessionNotice
                 }
                 if !queueItems.isEmpty || !(nativeQueue?.items.isEmpty ?? true) { queueBar }
@@ -1942,6 +1965,9 @@ struct ChatView: View {
             if waiting {
                 Text(progressText).foregroundStyle(.blue)
                     .lineLimit(1).truncationMode(.tail)
+            } else if isShellChatPane && !screenStatus.isEmpty {
+                Text(screenStatus).foregroundStyle(.secondary)
+                    .lineLimit(1)
             } else {
                 Text("idle").foregroundStyle(.secondary)
             }
@@ -2046,7 +2072,27 @@ struct ChatView: View {
     /// the task, so the two never poll or input at once).
     private func pollTail() async {
         while !Task.isCancelled {
-            if tailExpanded && pane.hasTerminal {
+            if isShellChatPane && pane.hasTerminal {
+                // Shell-chat capture: reuse the tail endpoint
+                // (no extra server polling surface); Web uses
+                // its existing capture WebSocket the same way.
+                do {
+                    let text = try await client.tail(
+                        pane: pane, lines: 200)
+                    if text != shellCapture {
+                        let first = shellCapture.isEmpty
+                        shellCapture = text
+                        screenChangedAt = Date()
+                        screenStatus = first ? "已同步" : "画面有更新"
+                    } else if let changed = screenChangedAt,
+                              Date().timeIntervalSince(changed) > 4.5 {
+                        screenStatus = "画面暂无变化"
+                    }
+                } catch {
+                    screenStatus = "重连中…"
+                }
+                try? await Task.sleep(for: .milliseconds(1500))
+            } else if tailExpanded && pane.hasTerminal {
                 do {
                     tailText = try await client.tail(pane: pane, lines: 12)
                     tailError = nil

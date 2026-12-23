@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.109.2
+
+- iOS 跟随 main 0.109.0 shell-chat：普通 shell 的 Chat 按提示符把抓屏分成命令气泡与输出块，高亮命令/参数/管道/字符串，可切换「查看原文」，无法识别时保留 ANSI 抓屏；状态行显示已同步/画面有更新/画面暂无变化/重连中。App 版本 0.109.2。
+
 ## 0.109.1
 
 - iOS 横屏分页栏折叠/展开（对齐 Web #tabs-toggle）：横屏 horizontal tab 条下方加居中胶囊把手，点按折叠分页栏给 Chat/终端全高（折叠后只剩把手行并显示「分页栏」字样提示，点按展开回来），spring 动画，折叠状态持久化（landscapeTabsHidden，对应 Web tmux-tabs-hidden）。吸收 main 0.109.0。App 版本 0.109.1。
