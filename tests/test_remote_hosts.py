@@ -1834,6 +1834,37 @@ class RemoteNewWindowShellTests(unittest.TestCase):
                 self.assertIn(f"-t ={session}: -n hermes", done.stdout)
 
 
+class HomeDirectoryWordTests(unittest.TestCase):
+    """Host-row + prefills "$HOME/workspace": the remote shell must
+    expand its own home, never create a literal $HOME/~ directory."""
+
+    def test_home_prefixes_expand_on_the_remote(self):
+        word = remote_hosts.home_directory_word
+        self.assertEqual(word("$HOME/workspace"), '"$HOME"\'/workspace\'')
+        self.assertEqual(word("${HOME}/workspace"), '"$HOME"\'/workspace\'')
+        self.assertEqual(word("~/workspace"), '"$HOME"\'/workspace\'')
+        self.assertEqual(word("$HOME"), '"$HOME"')
+        self.assertEqual(word("~"), '"$HOME"')
+        # Only a leading home prefix expands; the rest stays quoted.
+        self.assertEqual(word("$HOME/my proj"), '"$HOME"\'/my proj\'')
+        self.assertEqual(word("/srv/$HOME"), "'/srv/$HOME'")
+        self.assertEqual(word("$HOMEBREW/x"), "'$HOMEBREW/x'")
+
+    def test_create_session_command_uses_the_expanding_word(self):
+        runner = SSHRunner(dict(FAKE_SSH_HOST))
+        sent = []
+
+        def run(command, **kwargs):
+            sent.append(command)
+            return subprocess.CompletedProcess(
+                [], 0, b"TMUXWEB_DIR_EXISTED\n", b"")
+        with patch.object(runner, "run", side_effect=run):
+            runner.create_session("dev", "$HOME/workspace")
+        self.assertIn('mkdir -p "$HOME"\'/workspace\'', sent[0])
+        self.assertIn('-c "$HOME"\'/workspace\'', sent[0])
+        self.assertNotIn("'$HOME/workspace'", sent[0])
+
+
 class SSHRunnerPingTests(unittest.TestCase):
     """ping() is the console's online/offline handshake: one cheap check."""
 

@@ -638,6 +638,14 @@ class TmuxBackend:
         directory = str(path or "").strip()
         made_directory = False
         if directory:
+            # Clients prefill "$HOME/workspace" for a host-row new
+            # session; expand $HOME here (expanduser only knows ~)
+            # so it means this host's home, never a literal $HOME
+            # directory under the server's cwd.
+            for prefix in ("$HOME", "${HOME}"):
+                if directory == prefix or directory.startswith(prefix + "/"):
+                    directory = str(Path.home()) + directory[len(prefix):]
+                    break
             resolved = Path(directory).expanduser()
             if not resolved.is_dir():
                 if not create_dir:

@@ -435,6 +435,24 @@ class EnterUntilSubmittedTests(unittest.TestCase):
         self.assertGreater(waits[0], 1.0, "长文本先多等一下，别急着按回车")
 
 
+class CreateSessionHomePathTests(unittest.TestCase):
+    """Host-row + prefills "$HOME/workspace": expand $HOME on this
+    host instead of creating a literal $HOME directory."""
+
+    def test_dollar_home_expands_to_this_hosts_home(self):
+        backend = TmuxBackend()
+        calls = []
+        with tempfile.TemporaryDirectory() as home:
+            with patch.dict(os.environ, {"HOME": home}), \
+                    patch.object(TmuxBackend, "_run",
+                                 side_effect=lambda *a, **k: calls.append(a) or ""):
+                created = backend.create_session("dev", "$HOME/workspace")
+            self.assertEqual(created["path"], os.path.join(home, "workspace"))
+            self.assertTrue(os.path.isdir(os.path.join(home, "workspace")))
+            self.assertFalse(os.path.exists(os.path.join(home, "$HOME")))
+        self.assertIn(os.path.join(home, "workspace"), calls[0])
+
+
 class TmuxWebTests(unittest.TestCase):
     def setUp(self):
         self.tmux = FakeTmux()

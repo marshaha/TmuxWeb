@@ -986,7 +986,18 @@ struct PaneListView: View {
     @State private var needsCount = 0
     @State private var error: String?
     @State private var search = ""
-    @State private var showNewSession = false
+    /// New-session/conversation form seed (Web session dialog):
+    /// host-header + carries the host and "$HOME/workspace";
+    /// session-row + carries an anchor pane + the session's
+    /// current path; the … menu carries neither.
+    struct NewSessionSeed: Identifiable {
+        let id = UUID()
+        var hostId: String?
+        var path = ""
+        var anchorPane: Pane?
+        var anchorSession: String?
+    }
+    @State private var newSessionSeed: NewSessionSeed?
     @State private var gridPane: Pane?
     /// Shared between the list page and the drawer instance:
     /// switching 主机/项目/Bot happens in the drawer (Muse
@@ -1413,7 +1424,7 @@ struct PaneListView: View {
             // tabs; DSH chats are already in the host tree.
             Menu {
                 Button {
-                    showNewSession = true
+                    newSessionSeed = NewSessionSeed()
                 } label: {
                     Label("新建会话", systemImage: "plus")
                 }
@@ -1980,11 +1991,15 @@ struct PaneListView: View {
             } message: {
                 Text(closeCandidate?.displayTitle ?? "")
             }
-            .sheet(isPresented: $showNewSession) {
+            .sheet(item: $newSessionSeed) { seed in
                 // NewSessionView owns its NavigationStack +
                 // 取消/创建; wrapping it again showed two 取消.
-                NewSessionView(api: client, hosts: hosts) { _ in
-                    showNewSession = false
+                NewSessionView(api: client, hosts: hosts,
+                               initialHostId: seed.hostId,
+                               initialPath: seed.path,
+                               anchorPane: seed.anchorPane,
+                               anchorSession: seed.anchorSession) { _ in
+                    newSessionSeed = nil
                     Task { await load(refresh: true) }
                 }
                 .presentationDetents([.large])
@@ -2524,9 +2539,17 @@ struct PaneListView: View {
                         }
                         Spacer()
                         Button {
-                            showNewSession = true
+                            // Server-row +: new session on this
+                            // host, defaulting to its
+                            // $HOME/workspace (server expands
+                            // $HOME on that host; editable).
+                            newSessionSeed = NewSessionSeed(
+                                hostId: host.id,
+                                path: "$HOME/workspace")
                         } label: {
                             Image(systemName: "plus").font(.caption)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("在 \(host.displayName) 新建会话")
@@ -2547,24 +2570,47 @@ struct PaneListView: View {
     @ViewBuilder
     private func sessionRow(host: Host, group: SessionGroup) -> some View {
         let key = "session:\(host.id)/\(group.name)"
-        Button {
-            toggle(key, default: false)
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: isExpanded(key, default: false)
-                      ? "chevron.down" : "chevron.right")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .frame(width: 12)
-                Text(group.name)
-                    .font(.system(size: 15, weight: .medium)).lineLimit(1)
-                Spacer()
-                // Rename/new pane live in the long-press menu;
-                // # search replaces the old right-side trio.
-                Text("\(windowGroups(group.panes).count)")
-                    .font(.caption2.monospaced()).foregroundStyle(.tertiary)
+        // Session-row + (Web data-new-pane): new conversation
+        // inside this session, path prefilled with the session's
+        // current path (active pane first) and editable. Bot
+        // sessions keep their own Bot-section + (the server
+        // rejects plain windows in a bot session).
+        let anchor = group.panes.first(where: {
+            $0.active == true && !$0.isBot
+        }) ?? group.panes.first(where: { !$0.isBot })
+        HStack(spacing: 6) {
+            Button {
+                toggle(key, default: false)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded(key, default: false)
+                          ? "chevron.down" : "chevron.right")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    Text(group.name)
+                        .font(.system(size: 15, weight: .medium)).lineLimit(1)
+                    Spacer()
+                    Text("\(windowGroups(group.panes).count)")
+                        .font(.caption2.monospaced()).foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if let anchor {
+                Button {
+                    newSessionSeed = NewSessionSeed(
+                        hostId: host.id, path: anchor.path ?? "",
+                        anchorPane: anchor, anchorSession: group.name)
+                } label: {
+                    Image(systemName: "plus").font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("在 \(group.name) 新建对话")
             }
         }
-        .buttonStyle(.plain)
         .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
         .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
         .contextMenu {

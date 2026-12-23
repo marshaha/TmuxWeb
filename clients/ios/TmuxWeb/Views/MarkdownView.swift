@@ -214,6 +214,10 @@ RoundedRectangle(cornerRadius: 6)
 private func cellView(_ cell: String, header: Bool) -> some View {
 Text(InlineMarkdown.attributed(cell, highlight: highlightPieces,
                                strong: highlightStrong))
+// Partial selection like every other Markdown text
+// block (heading/paragraph/list/quote/code); the
+// 复制 TSV button above still copies the whole table.
+.textSelection(.enabled)
 .font(header ? Font.system(size: compact ? 10.5 : 12, weight: .semibold)
       : Font.system(size: compact ? 10.5 : 12))
 .padding(.horizontal, compact ? 5 : 8)

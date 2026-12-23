@@ -2764,6 +2764,10 @@ struct MessageRow: View {
     var highlightPieces: [String] = []
     var highlightStrong = false
     var onEdit: ((String) -> Void)?
+    /// 「复制全部」success feedback, reverts after 1.4s (web
+    /// copyFeedback timer).
+    @State private var copiedAll = false
+    @State private var copyResetTask: Task<Void, Never>?
 
     var body: some View {
         if let wire = RelayWire.parse(message) {
@@ -2823,7 +2827,7 @@ struct MessageRow: View {
                         VStack(alignment: .trailing, spacing: 3) {
                             userBubble
                             if message.failed == true { failedLabel }
-                            timestampLabel
+                            messageActions(expand: false)
                         }
                     }
                 } else {
@@ -2850,6 +2854,12 @@ struct MessageRow: View {
                                              imageResolver: resolveChatImage)
                                     .foregroundStyle(Color.twLabel)
                                     .padding(highlighted ? 8 : 0)
+                                    // Menu layer above the highlight
+                                    // fill, below the text (see
+                                    // messageMenuBackground).
+                                    .background {
+                                        messageMenuBackground(cornerRadius: 12)
+                                    }
                                     .background(highlighted ? Color.yellow.opacity(0.14) : Color.clear,
                                                 in: RoundedRectangle(cornerRadius: 12))
                             }
@@ -2857,7 +2867,14 @@ struct MessageRow: View {
                                 RelatedFilesView(client: client, pane: pane, text: bodyText)
                             }
                         }
-                        timestampLabel
+                        // Web .msg-actions: time at the left,
+                        // copy-all pushed to the bottom-right
+                        // corner. The assistant bubble leaves a
+                        // 28pt trailing spacer, so the footer
+                        // stops at the bubble's trailing edge.
+                        messageActions(expand: true)
+                            .padding(.trailing,
+                                     message.role == "assistant" ? 28 : 0)
                         if message.turnFinal == true {
                             Divider().padding(.top, 6)
                         }
@@ -2865,20 +2882,13 @@ struct MessageRow: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .contextMenu {
-                Button {
-                    UIPasteboard.general.string = message.text ?? ""
-                } label: {
-                    Label("复制", systemImage: "doc.on.doc")
-                }
-                if message.role == "user" {
-                    Button {
-                        onEdit?(message.text ?? "")
-                    } label: {
-                        Label("编辑重发", systemImage: "pencil")
-                    }
-                }
-            }
+            // No contextMenu on the whole row: it would win the
+            // long press over the selectable Markdown text.
+            // The menu lives on the bubble background layer
+            // and the footer instead (messageMenuBackground),
+            // so long-pressing body text selects a partial
+            // range while long-pressing bubble padding/gaps
+            // or the footer still opens 复制全部 / 编辑重发.
         }
     }
 
@@ -2935,6 +2945,9 @@ struct MessageRow: View {
         .foregroundStyle(Color.twLabel)
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
+        // Before the glass modifier so this layer sits above
+        // the glass fill but below the text.
+        .background { messageMenuBackground(cornerRadius: 20) }
         .glassUserBubble(highlighted: highlighted,
                          failed: message.failed == true)
     }
@@ -2956,6 +2969,9 @@ struct MessageRow: View {
             .padding(.horizontal, 13)
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
+            // Before the bubble modifier so this layer sits
+            // above the bubble fill but below the text.
+            .background { messageMenuBackground(cornerRadius: 18) }
             .assistantBubble(highlighted: highlighted,
                              failed: message.failed == true)
             Spacer(minLength: 28)
@@ -2993,6 +3009,135 @@ struct MessageRow: View {
                 }
             }
         }
+    }
+
+    // MARK: - Message actions (web .msg-actions)
+
+    private var hasCopyableText: Bool {
+        !(message.text ?? "").isEmpty
+    }
+
+    private var hasFooter: Bool {
+        hasCopyableText
+            || (isUser && onEdit != nil)
+            || Self.parseTimestamp(message.timestamp) != nil
+    }
+
+    /// Footer under the bubble, mirroring web .msg-actions:
+    /// timestamp at the left, then 编辑 (user only, web
+    /// msgResendButton) and 复制全部 at the bottom-right
+    /// corner. `expand` stretches the row so the buttons
+    /// reach the trailing edge (assistant/tool); the user
+    /// footer stays bubble-width, trailing-aligned.
+    @ViewBuilder
+    private func messageActions(expand: Bool) -> some View {
+        if hasFooter {
+            HStack(spacing: 6) {
+                timestampLabel
+                if expand { Spacer(minLength: 6) }
+                if isUser, onEdit != nil {
+                    messageActionButton(
+                        title: "编辑", systemImage: "pencil",
+                        tint: .secondary,
+                        accessibility: "编辑后再次发送") {
+                        onEdit?(message.text ?? "")
+                    }
+                }
+                if hasCopyableText {
+                    messageActionButton(
+                        title: copiedAll ? "已复制" : "复制全部",
+                        systemImage: copiedAll
+                            ? "checkmark" : "doc.on.doc",
+                        tint: copiedAll ? .green : .secondary,
+                        accessibility: "复制整条消息") {
+                        copyWholeMessage()
+                    }
+                }
+            }
+            // Long-pressing the footer (outside its buttons)
+            // still opens the message menu.
+            .background {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .contextMenu { messageMenuItems }
+            }
+        }
+    }
+
+    /// Web .msg-copy: transparent, muted 11pt label with a
+    /// 14pt glyph, 3x7 padding, min-height 28; green once
+    /// copied.
+    private func messageActionButton(
+        title: String, systemImage: String, tint: Color,
+        accessibility: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 11))
+                Text(title)
+                    .font(.system(size: 11))
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .frame(minHeight: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibility)
+    }
+
+    /// Copy the whole original message text (Markdown
+    /// source, code/table fences included — web data-msg-copy
+    /// copies message.text, not the rendered body), then
+    /// show 已复制 for 1.4s like web copyFeedback.
+    private func copyWholeMessage() {
+        UIPasteboard.general.string = message.text ?? ""
+        withAnimation(.easeInOut(duration: 0.15)) {
+            copiedAll = true
+        }
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.15)) {
+                copiedAll = false
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var messageMenuItems: some View {
+        Button {
+            copyWholeMessage()
+        } label: {
+            Label("复制全部", systemImage: "doc.on.doc")
+        }
+        if message.role == "user" {
+            Button {
+                onEdit?(message.text ?? "")
+            } label: {
+                Label("编辑重发", systemImage: "pencil")
+            }
+        }
+    }
+
+    /// Clear long-press layer for the message menu. Applied
+    /// as a background *before* the bubble background
+    /// modifier, it stacks above the bubble fill but below
+    /// the content: long-pressing selectable Markdown text
+    /// starts a partial selection, tapping links and the
+    /// code/table copy buttons still hits those controls,
+    /// and long-pressing bubble padding or block gaps opens
+    /// the menu.
+    private func messageMenuBackground(
+        cornerRadius: CGFloat
+    ) -> some View {
+        Color.clear
+            .contentShape(RoundedRectangle(
+                cornerRadius: cornerRadius, style: .continuous))
+            .contextMenu { messageMenuItems }
     }
 
     @ViewBuilder
