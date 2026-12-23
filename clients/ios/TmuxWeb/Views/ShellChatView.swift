@@ -41,17 +41,23 @@ enum ShellChat {
 
     private static func prompt(_ line: String)
         -> (family: String, command: String)? {
-        let envLen = match(prefix, line).map {
-            Range($0.range, in: line)!.count
-        } ?? 0
+        var envLen = 0
+        if let m = match(prefix, line),
+           let r = Range(m.range, in: line) {
+            envLen = line.distance(from: line.startIndex,
+                                   to: r.upperBound)
+        }
         let body = String(line.dropFirst(envLen))
         for (re, isShort) in [(identified, false), (ohMyZsh, false),
                               (short, true)] {
             guard let m = match(re, body),
                   let range = Range(m.range, in: body) else { continue }
             let family = isShort ? String(body[range].prefix(1)) : "named"
-            let rest = String(body[range.upperBound...])
-            let command = String(rest.drop(while: { $0 == " " || $0 == "\t" }))
+            var rest = body[range.upperBound...]
+            while let c = rest.first, c == " " || c == "\t" {
+                rest = rest.dropFirst()
+            }
+            let command = String(rest)
             return (family, command)
         }
         return nil
