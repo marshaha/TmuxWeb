@@ -2640,7 +2640,7 @@ struct ChatView: View {
 
     private static func toolStepTime(_ raw: String?) -> String? {
         guard let raw, let date = parseTimestamp(raw) else { return nil }
-        (Calendar.current.isDateInToday(date)
+        return (Calendar.current.isDateInToday(date)
             ? SharedFormat.hourMinute
             : SharedFormat.monthDayHourMinute).string(from: date)
     }
