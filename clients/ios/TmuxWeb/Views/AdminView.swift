@@ -1113,6 +1113,7 @@ private struct ExtBotsAdminView: View {
     @State private var notice: String?
     @State private var renotifying: String?
     @State private var detailBot: ExtBotRow?
+    @State private var detailBusy = false
     @State private var deletingBot: ExtBotRow?
 
     var body: some View {
@@ -1215,20 +1216,7 @@ private struct ExtBotsAdminView: View {
             ExtBotFormView(api: api) { made in
                 creating = false
                 if let made {
-                    var items: [(label: String, value: String)] = [
-                        (label: "接入说明（完整）",
-                         value: ExtBotAccessText.make(api: api, made: made)),
-                    ]
-                    if let t = made.token {
-                        items.append((label: "Token（\(made.name)）", value: t))
-                    }
-                    if let s = made.webhookSecret {
-                        items.append((label: "Webhook 签名密钥", value: s))
-                    }
-                    if let b = made.base {
-                        items.append((label: "API 基址", value: b))
-                    }
-                    if !items.isEmpty { secret = items }
+                    secret = ExtBotSecretItems.make(api: api, made: made)
                 }
                 Task { await load() }
             }
@@ -1237,17 +1225,21 @@ private struct ExtBotsAdminView: View {
                                      set: { if !$0 { secret = nil } })) {
             SecretRevealView(title: "机器人凭据", items: secret ?? [])
         }
-        .sheet(item: $detailBot) { bot in
+        .sheet(item: $detailBot, onDismiss: { detailBusy = false }) { bot in
             NavigationStack {
                 ExtBotDetailView(api: api, bot: bot,
                                  onChanged: { Task { await load() } },
                                  onDeleted: {
                                      detailBot = nil
                                      Task { await load() }
-                                 })
+                                 },
+                                 onBusyChanged: { detailBusy = $0 })
                     .toolbar {
                         ToolbarItem(placement: .topBarLeading) {
+                            // Mid-rotate dismissal would lose
+                            // the one-time new key.
                             Button("关闭") { detailBot = nil }
+                                .disabled(detailBusy)
                         }
                     }
             }
@@ -1325,21 +1317,28 @@ struct ExtBotFormView: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                 }
+                .disabled(busy)
                 if let status {
                     Section { Text(status).font(.footnote).foregroundStyle(.red) }
                 }
                 Section {
-                    Text("名字用小写字母开头，只含小写字母、数字和连字符，2–24 个字符；创建后名称与 Webhook 不可改，通知邮箱可改。")
+                    Text("名字用小写字母开头，只含小写字母、数字和连字符，2–24 个字符；创建后名称与 Webhook 不可改，通知邮箱可改。Bearer 密钥只在创建时显示一次，遗失可在机器人详情里重置。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Button("创建") { save() }
+                    Button(busy ? "创建中…" : "创建") { save() }
                         .disabled(busy || !nameValid || !emailValid)
                 }
             }
             .navigationTitle("添加外部机器人")
             .navigationBarTitleDisplayMode(.inline)
+            // No cancel / swipe-dismiss while the create is in
+            // flight: the response carries the one-time key,
+            // and dismissing first would lose it (the bot
+            // would exist with a key nobody saw).
+            .interactiveDismissDisabled(busy)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("取消") { dismiss() }
+                        .disabled(busy)
                 }
             }
         }
@@ -1358,6 +1357,7 @@ struct ExtBotFormView: View {
     }
 
     private func save() {
+        guard !busy else { return }
         busy = true
         Task {
             do {

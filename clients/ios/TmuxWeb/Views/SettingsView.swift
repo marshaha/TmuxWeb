@@ -14,6 +14,7 @@ struct SettingsView: View {
     @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
     @AppStorage("listDensity") private var densityRaw = ListDensity.compact.rawValue
     @AppStorage("sidebarWidthLandscape") private var sidebarWidthLandscape = 300.0
+    @AppStorage(PerfProbe.defaultsKey) private var perfProbe = false
     @State private var settings: ServerSettings?
     @State private var version: String?
     @State private var baselineVersion: String?
@@ -159,6 +160,16 @@ struct SettingsView: View {
                 Text("主题")
             } footer: {
                 Text("与 Web 控制台共用同一偏好，切换会同步到服务器（/api/prefs）。")
+            }
+            Section {
+                Toggle("性能探针（PerfProbe）", isOn: $perfProbe)
+                    .onChange(of: perfProbe) {
+                        PerfProbe.setEnabled(perfProbe)
+                    }
+            } header: {
+                Text("诊断")
+            } footer: {
+                Text("默认关闭。开启后每 10 秒把帧率直方图、卡顿、输入延迟、body 次数和内存写入日志（不记消息内容），复现卡顿后到「日志反馈」一键上传。")
             }
             Section("布局与偏好") {
                 Picker("列表密度", selection: $densityRaw) {

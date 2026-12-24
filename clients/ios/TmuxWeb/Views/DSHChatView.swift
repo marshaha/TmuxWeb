@@ -337,12 +337,13 @@ struct DSHChatView: View {
     @State private var scrollBox = ChatScrollBox()
 
     var body: some View {
-        VStack(spacing: 0) {
+        PerfProbe.body("dsh")
+        return VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
                         ForEach(rows) { row in
-                            DSHRowView(row: row).id(row.seq)
+                            DSHRowView(row: row).equatable().id(row.seq)
                         }
                         if running {
                             HStack(spacing: 6) {
@@ -430,6 +431,9 @@ struct DSHChatView: View {
         }
         .navigationTitle(session.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: draft) { PerfProbe.input("dshDraft") }
+        .onChange(of: running, initial: true) { PerfProbe.context(mode: "dsh", activity: running ? "busy" : "idle") }
+        .onDisappear { PerfProbe.context(mode: "other", activity: "-") }
         .task { await streamLoop() }
     }
 
@@ -439,6 +443,7 @@ struct DSHChatView: View {
                 for try await event in api.dshEvents(sid: session.sid) {
                     switch event {
                     case .snapshot(let messages):
+                        PerfProbe.mark("dshSnap", value: messages.count)
                         let next = messages.sorted { $0.seq < $1.seq }
                         if next != rows { rows = next }
                         if offline { offline = false }
@@ -484,7 +489,18 @@ struct DSHChatView: View {
     }
 }
 
-private struct DSHRowView: View {
+// Equatable on `row` alone is safe: it is the only stored
+// input, the view reads no @State/@Environment itself
+// (descendant modifiers keep their own environment
+// invalidation), and row strings are COW-shared with the
+// rows array so == is a buffer check, not a text scan.
+// Draft keystrokes then skip re-rendering every row
+// (Markdown parse included), like Chat's MessageRow.
+private struct DSHRowView: View, Equatable {
+    static func == (lhs: DSHRowView, rhs: DSHRowView) -> Bool {
+        lhs.row == rhs.row
+    }
+
     let row: DSHRow
 
     var body: some View {

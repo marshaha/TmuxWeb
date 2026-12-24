@@ -22,6 +22,7 @@ struct BotsView: View {
     @State private var extBots: [ExtBotRow] = []
     @State private var extBotsLoaded = false
     @State private var detailBot: ExtBotRow?
+    @State private var detailBusy = false
     @State private var extExpanded = true
     @State private var botsExpanded = true
     @State private var creatingExtBot = false
@@ -213,20 +214,7 @@ struct BotsView: View {
             ExtBotFormView(api: api) { made in
                 creatingExtBot = false
                 if let made {
-                    var items: [(label: String, value: String)] = [
-                        (label: "接入说明（完整）",
-                         value: ExtBotAccessText.make(api: api, made: made)),
-                    ]
-                    if let t = made.token {
-                        items.append((label: "Token（\(made.name)）", value: t))
-                    }
-                    if let sec = made.webhookSecret {
-                        items.append((label: "Webhook 签名密钥", value: sec))
-                    }
-                    if let b = made.base {
-                        items.append((label: "API 基址", value: b))
-                    }
-                    if !items.isEmpty { extSecret = items }
+                    extSecret = ExtBotSecretItems.make(api: api, made: made)
                 }
                 Task { await load() }
             }
@@ -235,17 +223,21 @@ struct BotsView: View {
                                      set: { if !$0 { extSecret = nil } })) {
             SecretRevealView(title: "机器人凭据", items: extSecret ?? [])
         }
-        .sheet(item: $detailBot) { bot in
+        .sheet(item: $detailBot, onDismiss: { detailBusy = false }) { bot in
             NavigationStack {
                 ExtBotDetailView(api: api, bot: bot,
                                  onChanged: { Task { await load() } },
                                  onDeleted: {
                                      detailBot = nil
                                      Task { await load() }
-                                 })
+                                 },
+                                 onBusyChanged: { detailBusy = $0 })
                     .toolbar {
                         ToolbarItem(placement: .topBarLeading) {
+                            // Mid-rotate dismissal would lose
+                            // the one-time new key.
                             Button("关闭") { detailBot = nil }
+                                .disabled(detailBusy)
                         }
                     }
             }

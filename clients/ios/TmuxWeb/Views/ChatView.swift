@@ -659,7 +659,8 @@ struct ChatView: View {
     }
 
     var body: some View {
-        ScrollViewReader { proxy in
+        PerfProbe.body("chat")
+        return ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 if showSearch { searchBar(proxy: proxy) }
                 GeometryReader { geo in
@@ -1058,7 +1059,7 @@ struct ChatView: View {
                     .frame(maxHeight: 340)
                     .padding(.horizontal, 10).padding(.top, 6)
                 }
-                if !queueItems.isEmpty || !(nativeQueue?.items.isEmpty ?? true) { queueBar }
+                if !queueItems.isEmpty || nativeQueue?.hasContent == true { queueBar }
                 suggestionBar
                 if !attachments.isEmpty { attachmentBar }
                 if let delegateTarget { delegateBar(delegateTarget) }
@@ -1174,6 +1175,7 @@ struct ChatView: View {
             Task { await addVideos(items) }
         }
         .onChange(of: draft) {
+            PerfProbe.input("chatDraft")
             // Debounce persistence: a synchronous UserDefaults
             // write per keystroke is needless main-thread work;
             // 300ms trailing; the scenePhase resign path
@@ -1320,7 +1322,8 @@ struct ChatView: View {
                                  chatKey: translateChatKey,
                                  waiting: waiting)
         }
-        .onDisappear { directStore.deactivate(paneId: pane.id) }
+        .onDisappear { directStore.deactivate(paneId: pane.id); PerfProbe.context(mode: "other", activity: "-") }
+        .onChange(of: activity, initial: true) { PerfProbe.context(mode: immersive ? "chatImm" : "chat", activity: activity.label) }
         .onChange(of: transcriptSessionId) {
             directStore.updateChatKey(paneId: pane.id,
                                       chatKey: translateChatKey)
@@ -1717,19 +1720,43 @@ struct ChatView: View {
 
     private var queueBar: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let nativeQueue, !nativeQueue.items.isEmpty {
-                ForEach(Array(nativeQueue.items.enumerated()), id: \.offset) { _, text in
+            if let nativeQueue, nativeQueue.hasContent {
+                // Background terminals summary (web qs-item
+                // native): count (+ when paged) and the first
+                // command; the rest ride the accessibility
+                // label instead of widening the bar.
+                if let jobs = nativeQueue.jobs, !jobs.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "terminal").foregroundStyle(.purple)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(jobs[0].command).lineLimit(1)
+                            Text("后台 \(jobs.count)\(nativeQueue.moreJobs ? "+" : "")")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .font(.caption)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(
+                        "后台 \(jobs.count)\(nativeQueue.moreJobs ? " 个以上" : " 个")："
+                        + jobs.map(\.command).joined(separator: "；"))
+                }
+                ForEach(Array(nativeQueue.items.enumerated()), id: \.offset) { index, text in
                     HStack(spacing: 8) {
                         Image(systemName: "tray.full").foregroundStyle(.purple)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(text).lineLimit(2)
-                            Text("Kimi 自带队列").font(.caption2).foregroundStyle(.secondary)
+                            Text(nativeQueueCaption(nativeQueue, isLast: index == nativeQueue.items.count - 1))
+                                .font(.caption2).foregroundStyle(.secondary)
                         }
                         Spacer()
                     }
                     .font(.caption)
                 }
-                if nativeQueue.steer {
+                // Native steer is Kimi's Ctrl+S only; a shared
+                // Codex queue reports steer=false and its items
+                // are steered per queue item instead.
+                if nativeQueue.steer, nativeQueue.provider != "codex" {
                     Button("立刻送入当前回合 (Ctrl+S)") {
                         Task {
                             do {
@@ -1745,24 +1772,36 @@ struct ChatView: View {
             }
             ForEach(queueItems) { item in
                 HStack(spacing: 8) {
-                    Image(systemName: item.mode == "steer" ? "bolt.fill" : "clock")
-                        .foregroundStyle(item.mode == "steer" ? .orange : .secondary)
+                    Image(systemName: item.uncertain == true
+                          ? "exclamationmark.triangle"
+                          : item.mode == "steer" ? "bolt.fill" : "clock")
+                        .foregroundStyle(item.uncertain == true
+                                         || item.state == "failed" ? Color.red
+                                         : item.mode == "steer" ? Color.orange
+                                         : Color.secondary)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(item.text ?? "").lineLimit(2)
                         Text(queueCaption(item))
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if item.mode != "steer" {
+                    // Web gating: only a pending item can be
+                    // switched to steer; sending/failed items
+                    // show their state in the caption instead.
+                    if item.state == "pending", item.mode != "steer" {
                         Button("立刻发") { steer(item) }
                             .font(.caption)
+                            .accessibilityLabel("改成\(steerNowLabel)")
                     }
-                    Button(role: .destructive) {
-                        delete(item)
-                    } label: {
-                        Image(systemName: "trash")
+                    if item.state != "sending" {
+                        Button(role: .destructive) {
+                            delete(item)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .accessibilityLabel(item.state == "failed"
+                                            ? "移除记录" : "删除排队消息")
                     }
-                    .accessibilityLabel("删除排队消息")
                 }
                 .font(.caption)
             }
@@ -1772,11 +1811,67 @@ struct ChatView: View {
         .background(Color.secondary.opacity(0.06))
     }
 
+    /// What switching a queued item to steer does here (web
+    /// steerNow): a shared Codex session steers into the
+    /// running turn, Kimi takes Ctrl+S without interrupting,
+    /// everything else interrupts first. The shared-Codex
+    /// signal is the native queue's provider — the pane
+    /// capabilities' steer field is not decoded on iOS.
+    private var steerNowLabel: String {
+        if nativeQueue?.provider == "codex" {
+            return "发送到当前回合（不打断）"
+        }
+        let provider = (pane.provider ?? providerName
+                        ?? pane.command ?? "").lowercased()
+        return provider == "kimi"
+            ? "立刻送进当前这一轮（Kimi Ctrl+S，不打断）"
+            : "打断并立刻发"
+    }
+
+    private func nativeQueueCaption(_ native: NativeQueue,
+                                    isLast: Bool) -> String {
+        let codex = native.provider == "codex"
+        var parts = [codex ? "Codex 原生队列" : "Kimi 自带队列"]
+        // Web labels only the last native row with what
+        // happens next; earlier rows are plainly waiting.
+        if isLast, !native.steer {
+            parts.append(codex ? "Codex 排队中" : "这一轮结束后发出")
+        }
+        if native.more { parts.append("还有更多") }
+        return parts.joined(separator: " · ")
+    }
+
     private func queueCaption(_ item: QueueItem) -> String {
-        var parts = [item.mode == "steer" ? "打断并立刻发送" : "排队中"]
-        if let state = item.state, state != "pending" { parts.append(state) }
+        var parts: [String]
+        if item.uncertain == true {
+            // Dispatch may already have landed; never imply a
+            // plain failure that invites a resend.
+            parts = ["发送未确认"]
+        } else if item.state == "failed" {
+            parts = ["发送失败"]
+        } else if item.state == "sending" {
+            parts = ["发送中"]
+        } else if item.mode == "steer" {
+            parts = [steerNowLabel]
+        } else {
+            parts = ["排队中"]
+            if let state = item.state, state != "pending" {
+                parts.append(state)
+            }
+        }
         if let error = item.error, !error.isEmpty { parts.append(error) }
         return parts.joined(separator: " · ")
+    }
+
+    /// Display label for a provider id (web emptyTranscript
+    /// map); unknown ids pass through, so an already-labelled
+    /// catalog value is untouched.
+    private static func providerLabel(_ provider: String?) -> String? {
+        guard let provider, !provider.isEmpty else { return nil }
+        let labels = ["codex": "Codex", "claude": "Claude Code",
+                      "claude-code": "Claude Code", "hermes": "Hermes",
+                      "kimi": "Kimi", "agy": "Antigravity"]
+        return labels[provider.lowercased()] ?? provider
     }
 
     // MARK: - Composer & send
@@ -2006,10 +2101,10 @@ struct ChatView: View {
     }
     private var isTranslatablePane: Bool {
         let provider = (pane.provider ?? providerName ?? pane.command ?? "").lowercased()
-        return ["codex","claude","claude-code","hermes","kimi","opencode","gemini","workbuddy","qwen"]
-            .contains(provider) || provider.hasSuffix(".exe") &&
-            ["codex","claude","claude-code","hermes","kimi","opencode","gemini","workbuddy","qwen"]
-            .contains(String(provider.dropLast(4)))
+        let translatable = ["codex","claude","claude-code","hermes","kimi",
+                            "agy","opencode","gemini","workbuddy","qwen"]
+        return translatable.contains(provider) || provider.hasSuffix(".exe") &&
+            translatable.contains(String(provider.dropLast(4)))
     }
     private func pollTranslation() async {
         while !Task.isCancelled {
@@ -2108,6 +2203,17 @@ struct ChatView: View {
             error = "单条翻译最多 16000 字"
             return
         }
+        // Handoff drafts never queue or ride along with an
+        // attachment announcement (web sendInput): the grant
+        // text must land alone in an idle target. Draft and
+        // attachments stay put so the user can retry as-is.
+        if typed.hasPrefix("[TmuxWeb handoff v1 "),
+           waiting || directStore.isBusy(paneId: pane.id)
+            || !attachments.isEmpty {
+            error = waiting || directStore.isBusy(paneId: pane.id)
+                ? "请等目标空闲后再发送交接" : "交接草稿请单独发送"
+            return
+        }
         // Attachments are already uploaded; the job owns the
         // announcement line, never the live composer (web
         // prompt). Their presence also means direct input
@@ -2156,6 +2262,17 @@ struct ChatView: View {
 
     private func performSend(typed: String, content: String) {
         guard canSend || !typed.isEmpty else { return }
+        // Same handoff guard as startDirect (web sendInput),
+        // checked on the typed text before the draft clears;
+        // delegation to another pane is exempt, like web.
+        if delegateTarget == nil,
+           typed.hasPrefix("[TmuxWeb handoff v1 "),
+           waiting || directStore.isBusy(paneId: pane.id)
+            || !attachments.isEmpty {
+            error = waiting || directStore.isBusy(paneId: pane.id)
+                ? "请等目标空闲后再发送交接" : "交接草稿请单独发送"
+            return
+        }
         let pending = attachments
         let target = delegateTarget
         sending = true
@@ -2357,7 +2474,8 @@ struct ChatView: View {
     }
 
     private var progressText: String {
-        let who = [providerName, modelName].compactMap { $0 }.filter { !$0.isEmpty }
+        let who = [Self.providerLabel(providerName), modelName]
+            .compactMap { $0 }.filter { !$0.isEmpty }
             .joined(separator: " · ")
         return who.isEmpty ? "thinking…" : "thinking… \(who)"
     }
@@ -2414,8 +2532,10 @@ struct ChatView: View {
 
     private var chipText: String {
         var parts: [String] = []
-        if let provider = catalog?.providerLabel ?? catalog?.provider ?? providerName,
-           !provider.isEmpty { parts.append(provider) }
+        if let provider = Self.providerLabel(
+            catalog?.providerLabel ?? catalog?.provider ?? providerName) {
+            parts.append(provider)
+        }
         if let model = modelName ?? catalog?.currentPreset ?? catalog?.current,
            !model.isEmpty { parts.append(model) }
         if let effort = catalog?.currentEffort, !effort.isEmpty { parts.append(effort) }
@@ -2587,6 +2707,7 @@ struct ChatView: View {
     /// immediate scrollTo races LazyVStack layout and loses).
     private func loadEarlier(proxy: ScrollViewProxy) async {
         guard hasMore, !loadingEarlier else { return }
+        let perfSpan = PerfProbe.begin("loadEarlier"); defer { PerfProbe.end(perfSpan) }
         loadingEarlier = true
         // Anchor by content, not id: server message ids are
         // window-relative and shift when the limit doubles.
@@ -3063,6 +3184,7 @@ struct ChatView: View {
                     since: firstRead ? nil : messages.last?.id,
                     wait: firstRead ? 0 : 20, limit: limit)
                 firstRead = false
+                PerfProbe.mark(resp.unchanged == true ? "pollSame" : "pollNew", value: resp.messages?.count ?? 0)
                 // Guard every assignment: equal-value @State
                 // writes still re-render the whole chat, and
                 // long-poll returns are frequent while streaming.
@@ -3148,23 +3270,55 @@ struct ChatView: View {
             } catch is CancellationError {
                 return
             } catch {
-                // Fetch failure (500/409/network) never
-                // clears displayed messages. If nothing is
-                // on screen yet, fall back to the cached
-                // tail (it may have been seeded empty by a
-                // poisoned cache write before this fix, or
-                // landed after init) so a failing server
-                // still shows the last known transcript
-                // under a small error hint (ui37).
+                // Fetch failure (500/network) never clears
+                // displayed messages. If nothing is on screen
+                // yet, fall back to the cached tail (it may
+                // have been seeded empty by a poisoned cache
+                // write before this fix, or landed after init)
+                // so a failing server still shows the last
+                // known transcript under a small error hint
+                // (ui37). The one exception is the authoritative
+                // empty-session 409 below.
                 AppLog.log("transcript", "error pane=\(pane.id) "
                            + "msgs=\(messages.count) "
                            + "detail=\(error.localizedDescription)")
+                if Self.isAuthoritativeEmptySessionError(error) {
+                    // Server says this session has no messages
+                    // yet (web dropStaleTranscript): whatever is
+                    // on screen or in the offline cache belongs
+                    // to another session (pane id reused, fresh
+                    // Codex chat) and must not keep posing as
+                    // this conversation. Optimistic bubbles
+                    // stay — a just-sent first message is not
+                    // stale. Poll again in 5s, like web.
+                    if !messages.isEmpty { messages = [] }
+                    if signature != nil { signature = nil }
+                    if transcriptSessionId != nil {
+                        transcriptSessionId = nil
+                    }
+                    if hasMore { hasMore = false }
+                    if toolSteps != nil { toolSteps = nil }
+                    if waiting { waiting = false }
+                    if waitingSince != nil { waitingSince = nil }
+                    if providerName != nil { providerName = nil }
+                    if modelName != nil { modelName = nil }
+                    OfflineCache.remove(
+                        key: OfflineCache.transcriptKey(paneId: pane.id))
+                    if !emptySession { emptySession = true }
+                    if self.error != nil { self.error = nil }
+                    try? await Task.sleep(for: .seconds(5))
+                    continue
+                }
                 if Self.isEmptySessionError(error) {
-                    // 409 new-session keeps its grey guide;
+                    // Other 409 new-session details keep the
+                    // grey guide and whatever is on screen;
                     // no cache reseed (the cache may belong
-                    // to the pane's previous session).
-                    emptySession = true
-                    self.error = nil
+                    // to the pane's previous session). Web
+                    // retries the empty state every 5s.
+                    if !emptySession { emptySession = true }
+                    if self.error != nil { self.error = nil }
+                    try? await Task.sleep(for: .seconds(5))
+                    continue
                 } else {
                     if messages.isEmpty,
                        let cached = OfflineCache.cachedTranscript(
@@ -3187,6 +3341,20 @@ struct ChatView: View {
         }
     }
 
+    /// Web EMPTY_SESSION: the server's authoritative "this
+    /// session is empty" 409, preserved across federation hops
+    /// precisely so clients drop the stale cache. Only this
+    /// exact detail clears messages/cache; the looser
+    /// start-up details below do not.
+    private static func isAuthoritativeEmptySessionError(
+        _ error: Error) -> Bool {
+        guard case let APIError.http(code, detail) = error else {
+            return false
+        }
+        return code == 409
+            && detail == "this session has no messages yet"
+    }
+
     /// Web emptyTranscript: 409 with a not-yet-started message
     /// (or the EMPTY_SESSION detail) is a new session, not a
     /// read failure.
@@ -3205,10 +3373,8 @@ struct ChatView: View {
     }
 
     private var emptySessionNotice: some View {
-        let labels = ["codex": "Codex", "claude": "Claude Code",
-                      "hermes": "Hermes", "kimi": "Kimi"]
-        let agent = providerName ?? pane.provider ?? pane.command
-        let label = agent.flatMap { labels[$0.lowercased()] ?? $0 }
+        let label = Self.providerLabel(
+            providerName ?? pane.provider ?? pane.command)
         return VStack(spacing: 8) {
             Image(systemName: "bubble.left.and.bubble.right")
                 .font(.largeTitle).foregroundStyle(.tertiary)

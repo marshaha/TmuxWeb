@@ -303,6 +303,10 @@ private struct GridWorkspaceCell: View {
     /// empty state, not a read failure (same classification as
     /// ChatView.isEmptySessionError).
     @State private var chatUnavailable = false
+    /// The authoritative empty-session 409: messages/cache were
+    /// cleared as another session's, so the cell says 新对话
+    /// rather than 暂无结构化对话.
+    @State private var emptySession = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -379,9 +383,19 @@ private struct GridWorkspaceCell: View {
         .disabled(onMaximize == nil)
     }
 
+    /// Display label for a provider id (web emptyTranscript
+    /// map); unknown ids pass through.
+    private static func providerLabel(_ provider: String?) -> String? {
+        guard let provider, !provider.isEmpty else { return nil }
+        let labels = ["codex": "Codex", "claude": "Claude Code",
+                      "claude-code": "Claude Code", "hermes": "Hermes",
+                      "kimi": "Kimi", "agy": "Antigravity"]
+        return labels[provider.lowercased()] ?? provider
+    }
+
     @ViewBuilder
     private var providerChip: some View {
-        if let provider = pane.provider, !provider.isEmpty {
+        if let provider = Self.providerLabel(pane.provider) {
             Text(provider).font(.caption2)
                 .padding(.horizontal, 5).padding(.vertical, 1)
                 .background(.quaternary, in: Capsule())
@@ -465,7 +479,15 @@ private struct GridWorkspaceCell: View {
 
     @ViewBuilder
     private var chatContent: some View {
-        if chatUnavailable, messages.isEmpty {
+        if emptySession, messages.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(Self.providerLabel(pane.provider ?? pane.command)
+                     .map { "新的 \($0) 对话" } ?? "新对话")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("这是一个新会话，还没有消息。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        } else if chatUnavailable, messages.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text("暂无结构化对话").font(.caption)
                     .foregroundStyle(.secondary)
@@ -548,6 +570,18 @@ private struct GridWorkspaceCell: View {
         role == "user" ? Color.accentColor : Color.secondary
     }
 
+    /// Mirror of ChatView.isAuthoritativeEmptySessionError:
+    /// only this exact 409 detail proves the session is empty,
+    /// so only it clears messages and the shared offline cache.
+    private static func isAuthoritativeEmptySessionError(
+        _ error: Error) -> Bool {
+        guard case let APIError.http(code, detail) = error else {
+            return false
+        }
+        return code == 409
+            && detail == "this session has no messages yet"
+    }
+
     /// Mirror of ChatView.isEmptySessionError: 409 with a
     /// not-yet-started / unsupported-transcript detail is an empty
     /// session, not a read failure — never show it as a raw error.
@@ -592,10 +626,24 @@ private struct GridWorkspaceCell: View {
                     if next != messages { messages = next }
                     if error != nil { error = nil }
                     if chatUnavailable { chatUnavailable = false }
+                    if emptySession { emptySession = false }
                 } catch {
-                    if Self.isEmptySessionError(error) {
-                        chatUnavailable = true
-                        self.error = nil
+                    if Self.isAuthoritativeEmptySessionError(error) {
+                        // Another session's messages/cache must
+                        // not keep posing as this pane's chat
+                        // (web dropStaleTranscript); the shared
+                        // cache goes too, or Chat would reseed
+                        // the stale tail on entry. The loop's
+                        // 5s sleep is the retry cadence.
+                        if !messages.isEmpty { messages = [] }
+                        OfflineCache.remove(key: OfflineCache
+                            .transcriptKey(paneId: pane.id))
+                        if !emptySession { emptySession = true }
+                        if !chatUnavailable { chatUnavailable = true }
+                        if self.error != nil { self.error = nil }
+                    } else if Self.isEmptySessionError(error) {
+                        if !chatUnavailable { chatUnavailable = true }
+                        if self.error != nil { self.error = nil }
                     } else {
                         self.error = error.localizedDescription
                     }
