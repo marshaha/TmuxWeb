@@ -2747,7 +2747,9 @@ struct ChatView: View {
                         showAnswer = true
                     }
                 } else {
-                    // Resolved: the next question may reuse the key.
+                    // Resolved: the next question may reuse the key,
+                    // and a stale inline card must not linger.
+                    if presentedKey != nil, showAnswer { showAnswer = false }
                     presentedKey = nil
                 }
             }

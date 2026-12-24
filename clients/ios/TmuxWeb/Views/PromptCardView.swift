@@ -242,6 +242,16 @@ struct PromptCardView: View {
             .buttonStyle(.plain)
             .disabled(busy)
             .accessibilityLabel("重新检查")
+            if embedded {
+                Button { onTimeout() } label: {
+                    Image(systemName: "xmark")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 30, height: 30)
+                        .background(Color.twTertiaryFill, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭待作答")
+            }
         }
     }
 
@@ -331,7 +341,7 @@ struct PromptCardView: View {
             .equatable()
         case .empty(let screen):
             notice("当前没有待作答的提问", detail: nil)
-            if !screen.isEmpty {
+            if !embedded, !screen.isEmpty {
                 ScreenTailView(lines: screen).equatable()
             }
         }
@@ -475,6 +485,9 @@ extension PromptCardView {
             phase = .empty(screen: resp.screen ?? [])
             suspended = false
             formPaused = false
+            // No pending question: the inline card must not linger
+            // (web hide()); sheet keeps its empty notice.
+            if embedded { onTimeout() }
             return false
         } catch {
             guard generation == loadGeneration else {
@@ -531,7 +544,7 @@ extension PromptCardView {
             try? await Task.sleep(for: .milliseconds(attempt == 0 ? 400 : 650))
             let presented = await load(fresh: true)
             if !presented {
-                if !embedded { dismiss() }
+                if embedded { onTimeout() } else { dismiss() }
                 return
             }
             if currentRevision != previousRevision { return }
@@ -664,7 +677,13 @@ extension PromptCardView {
         if let key = prompt.codexShortcutKey(index: index,
                                              canUseTerminal: canUseTerminal) {
             sendShortcut(prompt: prompt, index: index, key: key)
-        } else if prompt.hasVerifiedPosition, let position = prompt.position {
+        } else if prompt.hasVerifiedPosition, let position = prompt.position,
+                  prompt.verified != true
+                    || prompt.displayOptions[safe: index]?.nativeOnly == true {
+            // Web guarded path only. A hook-verified row must use
+            // /prompt/choose below; routing it through /position
+            // failed federated panes with an unconfirmed result
+            // while web choose succeeded.
             guard !suspended else { return }
             confirmPosition(prompt: prompt, navigation: position, target: index)
         } else if prompt.hasConfirmableNavigation,
@@ -678,6 +697,9 @@ extension PromptCardView {
         } else if prompt.isVerifiedChoose {
             guard !suspended else { return }
             choose(prompt: prompt, index: index, key: nil)
+        } else if prompt.hasVerifiedPosition, let position = prompt.position {
+            guard !suspended else { return }
+            confirmPosition(prompt: prompt, navigation: position, target: index)
         } else if prompt.isCodexCommandApproval, canUseTerminal,
                   onOpenTerminal != nil {
             openTerminal(prompt: prompt)
@@ -901,13 +923,20 @@ extension APIClient {
               let snapshot = navigation.snapshot else {
             throw PromptActionError.beforeSubmit("菜单票据不完整，请重新检查")
         }
-        var body: [String: Any] = ["state": state, "snapshot": snapshot]
+        var body: [String: Any] = ["state": state, "snapshot": snapshot,
+                                   "request_id": UUID().uuidString
+                                       .replacingOccurrences(of: "-", with: "")
+                                       .lowercased()]
         if let target { body["target"] = target }
         if let checked { body["checked"] = checked }
         if confirmCache { body["confirm_cache"] = true }
-        return try await extSend(try extRequest(
+        let reply: PromptPositionReply = try await extSend(try extRequest(
             "/api/panes/\(pane.encodedId)/position",
             method: "POST", jsonBody: body))
+        if let replyPane = reply.pane, replyPane != pane.id {
+            throw PromptActionError.uncertain("服务器返回了其他窗格的状态，请核对终端")
+        }
+        return reply
     }
 
     /// Confirm a Codex command through its verified position
