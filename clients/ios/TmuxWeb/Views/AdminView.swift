@@ -991,6 +991,14 @@ private struct PluginsAdminView: View {
                                 .background(.quaternary, in: Capsule())
                         }
                         Spacer()
+                        if plugin.name == "translate" {
+                            NavigationLink {
+                                TranslateSettingsView(store: TranslationStore(api: api))
+                                    .navigationTitle("智能翻译")
+                            } label: { Image(systemName: "gearshape") }
+                            .disabled(plugin.enabled != true)
+                            .accessibilityLabel("智能翻译设置")
+                        }
                         Toggle("", isOn: Binding(
                             get: { plugin.enabled == true },
                             set: { on in toggle(plugin, on) }))
