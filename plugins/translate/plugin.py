@@ -12,6 +12,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 
 from fastapi import HTTPException, Request
 import httpx
@@ -67,8 +68,9 @@ def read_settings():
         raise HTTPException(503, "翻译设置读取失败") from None
 
 
-def config():
-    data = read_settings()
+def config(data=None):
+    if data is None:
+        data = read_settings()
     try:
         route = provider.default_route()
         if data.get("custom"):
@@ -220,10 +222,34 @@ def save_locked(body, prefs_only, binding):
     return options()
 
 
+TARGET_PERCENT = 80
+# One English word and one Han character each count once. A long identifier
+# should not outweigh a whole Chinese sentence. Exclude non-letter separators.
+PROSE_UNIT = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)*|[^\W\d_]")
+HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002ee5f\U00030000-\U0003347f]")
+
+
+def needs_translation(masked, target):
+    """Estimate the target share of visible prose, leaving ambiguous scripts to the engine."""
+    prose = unicodedata.normalize("NFKC", SLOT.sub(" ", masked))
+    english = chinese = 0
+    for match in PROSE_UNIT.finditer(prose):
+        first = match[0][0]
+        if first.isascii():
+            english += 1
+        elif HAN.fullmatch(first):
+            chinese += 1
+        elif first.isalpha():
+            # Kana alongside kanji, for example, is not reliable evidence of Chinese.
+            return True
+    count = english if target == "en" else chinese
+    return count * 100 < TARGET_PERCENT * (english + chinese)
+
+
 def prepare(text, target, tone, prompt):
     """Mask protected spans and build the instruction shared by both engines.
 
-    Returns None when there is nothing alphabetic to translate."""
+    Returns None for non-prose and messages already in the target language."""
     if SECRET.search(text) or CONTROL.search(text) or SLOT.search(text):
         raise HTTPException(400, "含疑似凭证或保留标记，已停止翻译")
     if target == "en" and COMMAND.match(text.lstrip()):
@@ -235,7 +261,7 @@ def prepare(text, target, tone, prompt):
         return f"__TW{len(parts)}__"
 
     masked = PROTECTED.sub(hide, text)
-    if not any(c.isalpha() for c in SLOT.sub("", masked)):
+    if not needs_translation(masked, target):
         return None
     instruction = (
         prompt + "\n"
@@ -260,10 +286,7 @@ def finish(result, masked, parts, target):
     return restored
 
 
-async def translate(item, text, target, tone):
-    prepared = prepare(text, target, tone, item.get("prompt", PROMPTS[target]))
-    if prepared is None:
-        return text
+async def translate(item, prepared, target):
     instruction, masked, parts = prepared
     payload = {"model": item["model"], "messages": [{"role": "system", "content": instruction},
                {"role": "user", "content": masked}], "temperature": 0, "max_tokens": 8192}
@@ -276,10 +299,7 @@ async def translate(item, text, target, tone):
         raise HTTPException(502, "译文不完整或服务异常，请重试") from None
 
 
-async def translate_harness(target_ref, prompt, text, target, tone, ask):
-    prepared = prepare(text, target, tone, prompt)
-    if prepared is None:
-        return text
+async def translate_harness(target_ref, prepared, target, ask):
     instruction, masked, parts = prepared
     if relay_ask is None or _RelayAskRequest is None:
         raise HTTPException(503, "翻译服务不可用")
@@ -394,13 +414,18 @@ class Translation(Plugin):
                     or not isinstance(target, str) or target not in LANGUAGES
                     or not isinstance(tone, str) or tone not in TONES):
                 raise HTTPException(400, "请检查翻译参数，单条最多 16000 字")
-            settings, route = config()
+            settings = read_settings()
             if body.get("revision") != settings.get("revision", "initial"):
                 raise HTTPException(409, "翻译线路已变化，请重新确认设置")
+            # Keep authentication, revision and content checks ahead of the shortcut.
+            # No provider secrets, worker availability or queue slot needed to echo.
+            prompt = settings.get("prompts", PROMPTS)[target]
+            prepared = prepare(text, target, tone, prompt)
+            if prepared is None:
+                return {"text": text}
             # Engine and harness target come only from saved settings. A request
             # body naming its own target would turn translation into an open relay.
             engine = engine_of(settings)
-            prompt = settings.get("prompts", PROMPTS)[target]
             if engine == "harness":
                 target_ref = checked_target(settings.get("harness"))
                 if not target_ref:
@@ -428,16 +453,17 @@ class Translation(Plugin):
                     return {"reply": reply}
 
                 async def work():
-                    return await translate_harness(target_ref, prompt, text, target, tone, ask)
+                    return await translate_harness(target_ref, prepared, target, ask)
 
                 timeout = HARNESS_TIMEOUT + 15
             else:
+                _, route = config(settings)
                 item = dict(route, model=settings.get("model", provider.DEFAULT_MODEL), prompt=prompt)
                 if not item.get("key") and not item.get("ssh"):
                     raise HTTPException(409, "请在设置的插件中配置智能翻译密钥")
                 token = hashlib.sha256(json.dumps(
                     [engine, item, target, tone, text], sort_keys=True).encode()).digest()
-                work = lambda: translate(item, text, target, tone)
+                work = lambda: translate(item, prepared, target)
                 timeout = 35
             if token in cache:
                 expires, result = cache.pop(token)
