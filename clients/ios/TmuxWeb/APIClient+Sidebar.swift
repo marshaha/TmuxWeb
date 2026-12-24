@@ -19,11 +19,17 @@ extension APIClient {
     @discardableResult
     func newPaneInSession(anchor: Pane, name: String, agent: String,
                           path: String = "",
-                          fullAccess: Bool = false) async throws -> CreateSessionResponse {
+                          fullAccess: Bool = false,
+                          agentArgs: String = "",
+                          structuredChat: Bool = false,
+                          trustWorkspace: Bool = false) async throws -> CreateSessionResponse {
         var body: [String: Any] = [
             "name": name.isEmpty ? (anchor.session ?? "pane") : name,
             "path": path,
+            "agent_args": agentArgs,
             "full_access": fullAccess,
+            "structured_chat": structuredChat,
+            "trust_workspace": trustWorkspace,
             "create_dir": true,
             "keep_open": true,
         ]

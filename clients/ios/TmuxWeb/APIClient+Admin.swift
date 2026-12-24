@@ -7,10 +7,11 @@ import Foundation
 //   /api/fed/nodes[/{id}/probe], /api/fed/policy, /api/fed/tokens[/{id}]
 //   /api/plugins[/{name}/enable|disable]   (plugin_api.py)
 //   /api/tunnel[/start|/stop]
-//   /api/ext-bots[/{name}[/notify-test|/renotify|/relay]]
+//   /api/ext-bots[/{name}[/notify-test|/renotify|/relay|/rotate-token]]
 //   /api/hosts/{host}/harnesses
 // One-time secrets (fed token plaintext, ext-bot token/secret) only
-// ever appear in the create response; callers must show them at once.
+// ever appear in the create / rotate-token response; callers must
+// show them at once and never persist them.
 // Decoding is fully tolerant: every field optional, flexible types.
 
 private func adminEncode(_ segment: String) -> String {
@@ -483,7 +484,11 @@ struct ExtBotRow: Decodable, Identifiable {
     var notified: Double?
     var waiting: Int?
     var number: Int?
-    /// One-time secrets — only in the create response.
+    /// Optimistic-concurrency marker for the current Bearer
+    /// key (list + rotate-token responses; not a secret).
+    /// Rotate must echo it back; a mismatch answers 409.
+    var revision: String?
+    /// One-time secrets — only in the create / rotate response.
     var token: String?
     var webhookSecret: String?
     var base: String?
@@ -491,6 +496,7 @@ struct ExtBotRow: Decodable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case name, created, seen, waiting, number, token, base, notified
+        case revision
         case webhookUrl = "webhook_url"
         case notifyEmail = "notify_email"
         case notifyError = "notify_error"
@@ -508,6 +514,7 @@ struct ExtBotRow: Decodable, Identifiable {
         notified = c.flexibleDouble(forKey: .notified)
         waiting = c.flexibleInt(forKey: .waiting)
         number = c.flexibleInt(forKey: .number)
+        revision = c.flexibleString(forKey: .revision)
         token = c.flexibleString(forKey: .token)
         webhookSecret = c.flexibleString(forKey: .webhookSecret)
         base = c.flexibleString(forKey: .base)
@@ -823,6 +830,22 @@ extension APIClient {
             "name": name, "webhook_url": webhookUrl,
             "notify_email": notifyEmail,
         ]))
+    }
+
+    /// Reset the Bearer key: POST .../rotate-token with the
+    /// revision from the list row. Answers `{name, token,
+    /// revision}` — token shown this once only, old key dead
+    /// immediately; number/mailbox/relay grants/webhook secret
+    /// unchanged. 409 = revision stale (key already changed
+    /// elsewhere): refresh, never auto-retry — a blind retry
+    /// would kill a key nobody has saved. Single request, no
+    /// retry in twSend; a transport failure is ambiguous (the
+    /// server may have rotated), so callers must say so.
+    func rotateExtBotToken(name: String,
+                           revision: String) async throws -> ExtBotRow {
+        try await twSend(twRequest(
+            "/api/ext-bots/\(adminEncode(name))/rotate-token",
+            method: "POST", jsonBody: ["revision": revision]))
     }
 
     func deleteExtBot(name: String) async throws {

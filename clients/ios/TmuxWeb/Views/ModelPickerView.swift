@@ -26,6 +26,15 @@ struct ModelPickerView: View {
     @State private var switching: String?
     @State private var error: String?
     @State private var pendingEffort: PendingChoice?
+    /// Interface-mode (native ⇄ structured) state, fetched
+    /// once when the picker opens — never on catalog refresh,
+    /// so the session/child identity the confirm echoes is
+    /// the one the user saw. Nil = not eligible / not ready.
+    @State private var interfaceInfo: InterfaceModeInfo?
+    @State private var interfaceFetchStarted = false
+    @State private var confirmingInterfaceSwitch = false
+    @State private var switchingInterface = false
+    @State private var interfaceError: String?
 
     private struct PendingChoice: Identifiable {
         var model: String
@@ -36,6 +45,7 @@ struct ModelPickerView: View {
 
     var body: some View {
         List {
+            interfaceSection
             if let catalog {
                 Section {
                     LabeledContent("Provider", value: catalog.providerLabel ?? catalog.provider ?? "-")
@@ -95,7 +105,11 @@ QuoteView(label: "加载模型…")
                 .accessibilityLabel("刷新")
             }
         }
-        .task { await load() }
+        .task {
+            async let interface: Void = loadInterfaceModeOnce()
+            await load()
+            await interface
+        }
         .confirmationDialog("选择 Effort", isPresented: effortPresented,
                             titleVisibility: .visible, presenting: pendingEffort) { choice in
             ForEach(choice.efforts, id: \.self) { effort in
@@ -111,6 +125,144 @@ QuoteView(label: "加载模型…")
             Button("取消", role: .cancel) { pendingEffort = nil }
         } message: { choice in
             Text(choice.model)
+        }
+        .confirmationDialog(interfaceConfirmTitle,
+                            isPresented: $confirmingInterfaceSwitch,
+                            titleVisibility: .visible) {
+            Button("切换到\(interfaceNextLabel)") {
+                Task { await switchInterface() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(interfaceConfirmMessage)
+        }
+    }
+
+    // MARK: - interface mode section
+
+    /// Web showInterfaceMode eligibility: claude/kimi must run
+    /// under their sleep owner, hermes needs no owner; parked
+    /// (sleep_session) and non-local panes cannot switch.
+    private var interfaceProvider: String? {
+        guard let provider = pane.provider,
+              ["claude", "kimi", "hermes"].contains(provider),
+              provider == "hermes" || pane.sleepOwner == provider,
+              (pane.sleepSession ?? "").isEmpty,
+              (pane.hostId ?? "localhost") == "localhost"
+                || (pane.hostId ?? "").isEmpty,
+              (pane.prefix ?? "").isEmpty
+        else { return nil }
+        return provider
+    }
+
+    private var interfaceNextMode: String {
+        interfaceInfo?.mode == "structured" ? "native" : "structured"
+    }
+
+    private func interfaceLabel(_ mode: String?) -> String {
+        if pane.provider == "hermes" {
+            return mode == "structured" ? "网关发送" : "终端发送"
+        }
+        return mode == "structured" ? "结构化 Chat" : "原生终端"
+    }
+
+    private var interfaceNextLabel: String {
+        interfaceLabel(interfaceNextMode)
+    }
+
+    private var interfaceProviderName: String {
+        switch pane.provider {
+        case "claude": return "Claude Code"
+        case "kimi": return "Kimi"
+        case "hermes": return "Hermes"
+        default: return pane.provider ?? ""
+        }
+    }
+
+    private var interfaceConfirmTitle: String {
+        "切换到\(interfaceNextLabel)？"
+    }
+
+    private var interfaceConfirmMessage: String {
+        if pane.provider == "hermes" {
+            return "保留 Hermes 终端，普通消息改用\(interfaceNextLabel)。斜杠命令仍走终端。确认切换？"
+        }
+        return "将重启此窗格的 \(interfaceProviderName) 并续接原对话。切换到\(interfaceNextLabel)？"
+    }
+
+    @ViewBuilder
+    private var interfaceSection: some View {
+        if let info = interfaceInfo {
+            Section("会话界面") {
+                LabeledContent("当前界面",
+                               value: interfaceLabel(info.mode))
+                Button {
+                    confirmingInterfaceSwitch = true
+                } label: {
+                    HStack {
+                        Text("切换到\(interfaceNextLabel)")
+                        Spacer()
+                        if switchingInterface {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+                .disabled(switchingInterface || switching != nil)
+                if switchingInterface {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(pane.provider == "hermes"
+                             ? "正在切换发送方式…"
+                             : "正在恢复 \(interfaceProviderName) 对话…")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                if let interfaceError {
+                    Text(interfaceError)
+                        .font(.callout).foregroundStyle(.red)
+                }
+            }
+        }
+    }
+
+    private func loadInterfaceModeOnce() async {
+        guard !interfaceFetchStarted else { return }
+        interfaceFetchStarted = true
+        guard let provider = interfaceProvider else { return }
+        // Web parity: a 409 (not ready / draft / unmanaged)
+        // simply hides the switch instead of erroring the
+        // whole picker.
+        guard let info = try? await client.interfaceMode(
+            paneId: pane.id, provider: provider),
+              let mode = info.mode,
+              mode == "native" || mode == "structured",
+              !(info.session ?? "").isEmpty, info.child != nil
+        else { return }
+        interfaceInfo = info
+    }
+
+    private func switchInterface() async {
+        guard let provider = interfaceProvider,
+              let info = interfaceInfo,
+              let session = info.session, let child = info.child,
+              !switchingInterface else { return }
+        let next = interfaceNextMode
+        switchingInterface = true
+        interfaceError = nil
+        defer { switchingInterface = false }
+        do {
+            let result = try await client.switchInterfaceMode(
+                paneId: pane.id, provider: provider,
+                mode: next, session: session, child: child)
+            interfaceInfo = InterfaceModeInfo(
+                session: result.session ?? session,
+                mode: result.mode ?? next, child: child)
+            // Web closes the model menu on switch; reopening
+            // refetches the (now changed) child identity
+            // instead of echoing the stale one.
+            dismiss()
+        } catch {
+            interfaceError = error.localizedDescription
         }
     }
 
@@ -145,7 +297,7 @@ QuoteView(label: "加载模型…")
                 }
             }
         }
-        .disabled(switching != nil)
+        .disabled(switching != nil || switchingInterface)
     }
 
     private func load() async {

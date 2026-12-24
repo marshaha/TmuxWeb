@@ -24,9 +24,19 @@ struct NewSessionView: View {
     @State private var name = ""
     @State private var path: String
     @State private var agent = ""
-    @State private var fullAccess = false
+    /// Web dialog default: 完整授权 starts checked, and only
+    /// shows for agents in the host's launch_permissions.
+    @State private var fullAccess = true
+    /// "terminal" | "structured" (Web 会话界面 picker).
+    @State private var interfaceMode = "terminal"
+    @State private var agentArgs = ""
     @State private var agents: [AgentInfo] = []
     @State private var launchPermissions: [String] = []
+    @State private var structuredChatAgents: [String] = []
+    /// Generation guard for loadAgents: a slow catalog fetch
+    /// for a previously picked host must not overwrite the
+    /// current host's agents/permissions.
+    @State private var agentsGeneration = 0
     @State private var error: String?
     @State private var busy = false
 
@@ -46,6 +56,43 @@ struct NewSessionView: View {
 
     private var hostDisplayName: String {
         hosts.first(where: { $0.id == hostId })?.displayName ?? hostId
+    }
+
+    /// 完整授权 / 自动信任 only exist for these agents
+    /// (server rejects full_access/trust_workspace otherwise).
+    private var supportsLaunchPermissions: Bool {
+        !agent.isEmpty && launchPermissions.contains(agent)
+    }
+
+    /// Structured Chat is a localhost-Linux launch mode; the
+    /// server already empties structured_chat elsewhere, the
+    /// host check mirrors Web's syncAgentHint.
+    private var supportsStructuredChat: Bool {
+        !agent.isEmpty && hostId == "localhost"
+            && structuredChatAgents.contains(agent)
+    }
+
+    private var structuredSelected: Bool {
+        supportsStructuredChat && interfaceMode == "structured"
+    }
+
+    /// Args hide for structured launches (server rejects them)
+    /// except agy, whose --conversation ID resumes a chat.
+    private var showsAgentArgs: Bool {
+        !agent.isEmpty && !(structuredSelected && agent != "agy")
+    }
+
+    private var effectiveAgentArgs: String {
+        showsAgentArgs
+            ? agentArgs.trimmingCharacters(in: .whitespaces) : ""
+    }
+
+    /// Web rule: with launch permissions, a named working
+    /// directory and no custom args, trust that directory.
+    private var trustWorkspace: Bool {
+        supportsLaunchPermissions
+            && !path.trimmingCharacters(in: .whitespaces).isEmpty
+            && effectiveAgentArgs.isEmpty
     }
 
     var body: some View {
@@ -84,11 +131,31 @@ struct NewSessionView: View {
                             Text(info.displayName).tag(info.name)
                         }
                     }
-                    Toggle("完全访问（full access）", isOn: $fullAccess)
-                        .disabled(agent.isEmpty)
+                    if supportsStructuredChat {
+                        Picker("会话界面", selection: $interfaceMode) {
+                            Text("终端").tag("terminal")
+                            Text(agent == "codex"
+                                 ? "结构化 Chat + 终端" : "结构化 Chat")
+                                .tag("structured")
+                        }
+                    }
+                    if supportsLaunchPermissions {
+                        Toggle("完整授权", isOn: $fullAccess)
+                    }
+                    if showsAgentArgs {
+                        TextField("agent 参数（可选）", text: $agentArgs,
+                                  prompt: Text(structuredSelected
+                                               && agent == "agy"
+                                               ? "--conversation ID（留空新建）"
+                                               : "--model sonnet …"))
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                    }
                 } footer: {
-                    if !launchPermissions.isEmpty {
-                        Text("启动权限：\(launchPermissions.joined(separator: "、"))")
+                    if structuredSelected && agent == "agy" {
+                        Text("需先在本机运行 agy 登录。填写 --conversation ID 可续聊。")
+                    } else if supportsLaunchPermissions {
+                        Text("指定工作目录并留空启动参数时，自动信任该目录。")
                     }
                 }
                 if let error {
@@ -107,20 +174,42 @@ struct NewSessionView: View {
                 }
             }
             .task(id: hostId) { await loadAgents() }
+            .onChange(of: agent) { _, _ in
+                // Web syncAgentHint: an agent without structured
+                // Chat falls back to the terminal interface.
+                if !supportsStructuredChat { interfaceMode = "terminal" }
+            }
         }
     }
 
     private func loadAgents() async {
+        agentsGeneration += 1
+        let generation = agentsGeneration
+        let requestedHost = hostId
+        // Reset like Web loadSessionAgents: nothing from the
+        // previous host (agent, permissions, args, interface)
+        // may leak into this host's launch.
+        agents = []
+        launchPermissions = []
+        structuredChatAgents = []
+        agent = ""
+        interfaceMode = "terminal"
+        agentArgs = ""
+        fullAccess = true
+        error = nil
         do {
-            let resp = try await api.agents(host: hostId)
+            let resp = try await api.agents(host: requestedHost)
+            guard generation == agentsGeneration,
+                  requestedHost == hostId, !Task.isCancelled else { return }
             agents = resp.agents ?? []
             launchPermissions = resp.launchPermissions ?? []
-            if !agent.isEmpty && !agents.contains(where: { $0.name == agent }) {
-                agent = ""
-            }
+            structuredChatAgents = resp.structuredChat ?? []
         } catch {
+            guard generation == agentsGeneration,
+                  requestedHost == hostId, !Task.isCancelled else { return }
             agents = []
             launchPermissions = []
+            structuredChatAgents = []
             self.error = error.localizedDescription
         }
     }
@@ -128,6 +217,13 @@ struct NewSessionView: View {
     private func create() {
         busy = true
         error = nil
+        // Capture the launch options now; the form stays
+        // editable while the request is in flight.
+        let launchAgent = agent
+        let launchFullAccess = supportsLaunchPermissions && fullAccess
+        let launchArgs = effectiveAgentArgs
+        let launchStructured = structuredSelected
+        let launchTrust = trustWorkspace
         Task {
             do {
                 let trimmedName = name.trimmingCharacters(in: .whitespaces)
@@ -139,15 +235,21 @@ struct NewSessionView: View {
                     resp = try await api.newPaneInSession(
                         anchor: anchorPane,
                         name: trimmedName.isEmpty
-                            ? (agent.isEmpty ? "shell" : agent)
+                            ? (launchAgent.isEmpty ? "shell" : launchAgent)
                             : trimmedName,
-                        agent: agent, path: trimmedPath,
-                        fullAccess: fullAccess && !agent.isEmpty)
+                        agent: launchAgent, path: trimmedPath,
+                        fullAccess: launchFullAccess,
+                        agentArgs: launchArgs,
+                        structuredChat: launchStructured,
+                        trustWorkspace: launchTrust)
                 } else {
                     resp = try await api.createSession(
                         host: hostId, name: trimmedName,
-                        path: trimmedPath, agent: agent,
-                        fullAccess: fullAccess && !agent.isEmpty)
+                        path: trimmedPath, agent: launchAgent,
+                        fullAccess: launchFullAccess,
+                        agentArgs: launchArgs,
+                        structuredChat: launchStructured,
+                        trustWorkspace: launchTrust)
                 }
                 onCreated?(resp.panes?.first?.id)
                 dismiss()

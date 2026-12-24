@@ -2,15 +2,19 @@ import SwiftUI
 import UIKit
 
 /// Full external-bot management (web settings.js renderBots
-/// parity): status, notice-email edit/test/renotify, request
-/// timeline with claim release, Relay entry, delete. Used by
-/// both BotsView and the Admin external-bots list so neither
-/// entry is a reduced subset.
+/// parity): status, Bearer key reset, notice-email
+/// edit/test/renotify, request timeline with claim release,
+/// Relay entry, delete. Used by both BotsView and the Admin
+/// external-bots list so neither entry is a reduced subset.
 struct ExtBotDetailView: View {
     let api: APIClient
     @State private var bot: ExtBotRow
     var onChanged: () -> Void = {}
     var onDeleted: () -> Void = {}
+    /// Lets the presenting sheet disable its 关闭 button while
+    /// a request is in flight — dismissing mid-rotate would
+    /// lose the one-time new key while the old one is dead.
+    var onBusyChanged: (Bool) -> Void = { _ in }
 
     @State private var email = ""
     @State private var requests: [ExtBotRequestRow] = []
@@ -19,16 +23,21 @@ struct ExtBotDetailView: View {
     @State private var notice: String?
     @State private var error: String?
     @State private var confirmDelete = false
+    @State private var confirmRotate = false
     @State private var releaseTarget: ExtBotRequestRow?
+    /// One-time rotated key reveal; state only, never stored.
+    @State private var secret: [(label: String, value: String)]?
 
     init(api: APIClient, bot: ExtBotRow,
          onChanged: @escaping () -> Void = {},
-         onDeleted: @escaping () -> Void = {}) {
+         onDeleted: @escaping () -> Void = {},
+         onBusyChanged: @escaping (Bool) -> Void = { _ in }) {
         self.api = api
         _bot = State(initialValue: bot)
         _email = State(initialValue: bot.notifyEmail ?? "")
         self.onChanged = onChanged
         self.onDeleted = onDeleted
+        self.onBusyChanged = onBusyChanged
     }
 
     private var origin: String {
@@ -86,9 +95,28 @@ struct ExtBotDetailView: View {
             } header: {
                 Text("Relay / 接入")
             } footer: {
-                Text("MCP 与信箱都使用此机器人的凭证（创建时显示一次）。"
+                Text("MCP 与信箱都使用此机器人的凭证（生成时显示一次，遗失可在下方重置）。"
                      + "Relay 只可访问已授权目标：发送与委派 / 提问 / 上传文件，"
                      + "另有 receive / claim_request / reply / task_status / list_agents。")
+            }
+            Section {
+                Button {
+                    confirmRotate = true
+                } label: {
+                    Label(busy ? "处理中…" : "重置密钥",
+                          systemImage: "key")
+                }
+                .disabled(busy || (bot.revision ?? "").isEmpty)
+                if (bot.revision ?? "").isEmpty {
+                    Text("服务端未返回密钥版本，暂时无法重置；下拉刷新，仍无则需升级服务端。")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            } header: {
+                Text("Bearer 密钥")
+            } footer: {
+                Text("密钥仅在生成时显示一次，现有密钥无法查看，遗失只能重置。"
+                     + "重置后旧密钥立即失效，新密钥只显示一次，请保存后更新客户端；"
+                     + "编号、信箱、Relay 权限和 Webhook 签名密钥不变。")
             }
             Section {
                 TextField("通知邮箱（留空则不发邮件）", text: $email)
@@ -181,7 +209,31 @@ struct ExtBotDetailView: View {
         .navigationTitle(bot.name)
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await reload() }
-        .task { await loadRequests() }
+        .task {
+            // Row handed in without a revision (older list /
+            // server): one fetch to learn it, no polling.
+            if (bot.revision ?? "").isEmpty { _ = await refreshBot() }
+            await loadRequests()
+        }
+        .onChange(of: busy) { _, value in onBusyChanged(value) }
+        // Swipe-dismiss mid-request (or with the one-time key
+        // up) would strand a rotated key nobody saved.
+        .interactiveDismissDisabled(busy || secret != nil)
+        .sheet(isPresented: Binding(get: { secret != nil },
+                                     set: { if !$0 { secret = nil } })) {
+            SecretRevealView(title: "新密钥", items: secret ?? [])
+        }
+        .confirmationDialog(
+            "重置 \(bot.name)\(bot.number.map { "（#\($0)）" } ?? "") 的密钥？",
+            isPresented: $confirmRotate, titleVisibility: .visible) {
+            Button("重置密钥", role: .destructive) {
+                Task { await rotateKey() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("旧密钥将立即失效，新密钥只显示这一次，请保存后更新客户端。"
+                 + "编号、信箱、Relay 权限和 Webhook 签名密钥不变。")
+        }
         .confirmationDialog(
             "移除外部机器人 \(bot.name)？",
             isPresented: $confirmDelete, titleVisibility: .visible) {
@@ -260,13 +312,83 @@ struct ExtBotDetailView: View {
         return lines
     }
 
-    private func reload() async {
-        if let response = try? await api.extBots(),
-           let fresh = (response.bots ?? []).first(where: { $0.name == bot.name }) {
-            bot = fresh
-            if !emailChanged { email = fresh.notifyEmail ?? "" }
+    /// Re-read this bot's row (fresh revision included).
+    /// Returns whether the row was found; never touches a
+    /// one-time secret.
+    @discardableResult
+    private func refreshBot() async -> Bool {
+        guard let response = try? await api.extBots(),
+              let fresh = (response.bots ?? [])
+                  .first(where: { $0.name == bot.name }) else {
+            return false
         }
+        bot = fresh
+        if !emailChanged { email = fresh.notifyEmail ?? "" }
+        return true
+    }
+
+    private func reload() async {
+        _ = await refreshBot()
         await loadRequests()
+    }
+
+    /// Reset the Bearer key once, on explicit confirmation.
+    /// No auto-retry on any failure: after a 409 the row is
+    /// refreshed so a manual re-confirm uses the new revision;
+    /// after a transport failure the outcome is unknown (the
+    /// server may already have rotated), so say that plainly
+    /// instead of guessing — another reset is the recovery,
+    /// and it must be the user's call.
+    private func rotateKey() async {
+        guard !busy, let revision = bot.revision,
+              !revision.isEmpty else { return }
+        busy = true
+        defer { busy = false }
+        error = nil
+        notice = nil
+        do {
+            let made = try await api.rotateExtBotToken(
+                name: bot.name, revision: revision)
+            // A 200 without the key is as unrecoverable as a
+            // lost response: fall into the uncertain path.
+            guard let token = made.token, !token.isEmpty else {
+                throw APIError.http(0, "rotate 响应缺密钥")
+            }
+            bot.revision = made.revision ?? bot.revision
+            bot.seen = 0  // server resets last-seen on rotate
+            var reveal = bot
+            reveal.token = token
+            reveal.webhookSecret = nil  // unchanged, not re-shown
+            secret = ExtBotSecretItems.make(api: api, made: reveal)
+            notice = "旧密钥已失效，请立即保存新密钥并更新客户端。"
+            onChanged()
+        } catch let failure as APIError where failure.statusCode == 409 {
+            let refreshed = await refreshBot()
+            error = "密钥已在别处变更（可能已被重置），本次未生成新密钥。"
+                + (refreshed
+                   ? "已刷新为最新状态；如仍需重置，请再次确认。"
+                   : "刷新最新状态失败，请下拉刷新后再决定是否重置。")
+            onChanged()
+        } catch {
+            if let failure = error as? APIError,
+               let code = failure.statusCode, code != 0, code < 500 {
+                // Server answered and refused (404/422/…):
+                // nothing rotated.
+                self.error = "重置失败：\(failure.localizedDescription)"
+            } else {
+                // Transport failure / 5xx / undecodable 200:
+                // rotation may have committed server-side.
+                // Refresh the revision so a manual re-reset is
+                // possible, but never retry on our own.
+                _ = await refreshBot()
+                self.error = "重置结果未确认：请求未得到明确答复，"
+                    + "服务端可能已生成新密钥、旧密钥已失效。"
+                    + "请先确认客户端是否还能连接；若已失效，"
+                    + "请再次重置并保存新密钥（再次重置会使刚才"
+                    + "未保存的新密钥也失效）。"
+                onChanged()
+            }
+        }
     }
 
     private func loadRequests() async {
@@ -446,13 +568,14 @@ enum ExtBotAccessText {
         let base = made.base ?? (origin + "/bot/" + made.name + "/api")
         var lines = [
             "TmuxWeb 信箱（外部机器人 \(made.name)，编号 #\(made.number ?? 0)）",
-            "MCP: " + origin + "/mcp （使用下方 Bearer，仅可访问授权目标）",
+            "认证: Authorization: Bearer " + (made.token ?? ""),
+            "MCP: " + origin + "/mcp （使用上方 Bearer，仅可访问授权目标）",
+            "先调用 list_agents 查看授权会话。",
             "长轮询: GET " + base + "/requests?wait=45 （收到后再领取）",
             "WebSocket: " + base.replacingOccurrences(
                 of: "http", with: "ws", range: base.range(of: "http"))
                 + "/ws （在请求头带凭证）",
             "接口说明 (OpenAPI): " + base + "/openapi.json",
-            "认证: Authorization: Bearer " + (made.token ?? ""),
             "每个请求请带自定义 User-Agent（例如 \(made.name)-bot/1.0）。",
             "列出待处理: GET " + base + "/requests   （只读，不消费；用返回的 next 翻页）",
             "按编号读取: GET " + base + "/requests/<请求id>   （只读；status 为 pending / claimed / replied）",
@@ -473,5 +596,32 @@ enum ExtBotAccessText {
             lines.append("可以在响应里直接答复：{\"reply\":\"…\"}，也可以稍后调用答复接口。")
         }
         return lines.joined(separator: "\n")
+    }
+}
+
+/// One-time reveal items for create and rotate, shared by
+/// BotsView, Admin and the detail reset so the three flows
+/// cannot drift. The bare Bearer key comes first — copying
+/// it yields just `twbot_…`, ready for a client's Bearer
+/// field — then the full access text, then the webhook
+/// secret (create only; rotate does not re-show it).
+enum ExtBotSecretItems {
+    static func make(api: APIClient,
+                     made: ExtBotRow) -> [(label: String, value: String)] {
+        var items: [(label: String, value: String)] = []
+        if let token = made.token, !token.isEmpty {
+            let number = made.number.map { " · #\($0)" } ?? ""
+            items.append((label: "Bearer 密钥（\(made.name)\(number)）",
+                          value: token))
+        }
+        items.append((label: "接入说明（完整）",
+                      value: ExtBotAccessText.make(api: api, made: made)))
+        if let secret = made.webhookSecret, !secret.isEmpty {
+            items.append((label: "Webhook 签名密钥", value: secret))
+        }
+        if let base = made.base, !base.isEmpty {
+            items.append((label: "API 基址", value: base))
+        }
+        return items
     }
 }

@@ -17,16 +17,46 @@ extension APIClient {
     /// POST /api/sessions → 201. Returns the raw response decoded
     /// tolerantly; `session`/`panes` shapes vary by host kind.
     func createSession(host: String, name: String, path: String,
-                       agent: String, fullAccess: Bool) async throws -> CreateSessionResponse {
+                       agent: String, fullAccess: Bool,
+                       agentArgs: String = "",
+                       structuredChat: Bool = false,
+                       trustWorkspace: Bool = false) async throws -> CreateSessionResponse {
         try await twSend(try twRequest("/api/sessions", method: "POST", jsonBody: [
             "host": host,
             "name": name,
             "path": path,
             "agent": agent,
+            "agent_args": agentArgs,
             "full_access": fullAccess,
+            "structured_chat": structuredChat,
+            "trust_workspace": trustWorkspace,
             "create_dir": true,
             "keep_open": true,
         ]))
+    }
+
+    // MARK: - interface mode (native terminal ⇄ structured Chat)
+
+    /// GET /api/panes/{id}/{provider}-mode — provider is one of
+    /// claude/kimi/hermes. 409 when the pane is not an awake,
+    /// locally managed session that can switch.
+    func interfaceMode(paneId: String, provider: String) async throws -> InterfaceModeInfo {
+        try await twSend(try twRequest(
+            "/api/panes/\(Self.encodePaneId(paneId))/\(provider)-mode"))
+    }
+
+    /// POST the same route. `session`/`child` echo the GET
+    /// result: the server 409s if the conversation moved on
+    /// since the picker opened, rather than restarting a
+    /// different one. Returns {mode, session}.
+    @discardableResult
+    func switchInterfaceMode(paneId: String, provider: String,
+                             mode: String, session: String,
+                             child: Int) async throws -> InterfaceModeInfo {
+        try await twSend(try twRequest(
+            "/api/panes/\(Self.encodePaneId(paneId))/\(provider)-mode",
+            method: "POST",
+            jsonBody: ["mode": mode, "session": session, "child": child]))
     }
 
     func closePane(paneId: String) async throws {
@@ -211,11 +241,41 @@ extension APIClient {
 struct AgentsResponse: Decodable {
     var host: String?
     var agents: [AgentInfo]?
+    /// Agents that accept the full-access / trust-workspace
+    /// launch options on this host (server FULL_ACCESS_FLAGS).
     var launchPermissions: [String]?
+    /// Agents that can start as a structured Chat on this host
+    /// (localhost Linux only; empty elsewhere).
+    var structuredChat: [String]?
 
     enum CodingKeys: String, CodingKey {
         case host, agents
         case launchPermissions = "launch_permissions"
+        case structuredChat = "structured_chat"
+    }
+}
+
+/// GET/POST /api/panes/{id}/{provider}-mode. GET carries the
+/// `child` identity the POST must echo; POST returns only
+/// {mode, session}. mode is "native" | "structured".
+struct InterfaceModeInfo: Decodable {
+    var session: String?
+    var mode: String?
+    var child: Int?
+
+    enum CodingKeys: String, CodingKey { case session, mode, child }
+
+    init(session: String?, mode: String?, child: Int?) {
+        self.session = session
+        self.mode = mode
+        self.child = child
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        session = c.flexibleString(forKey: .session)
+        mode = c.flexibleString(forKey: .mode)
+        child = c.flexibleInt(forKey: .child)
     }
 }
 

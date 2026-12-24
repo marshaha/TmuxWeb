@@ -118,6 +118,13 @@ struct Pane: Decodable, Identifiable, Hashable {
     /// tmux pane_pid (stringly-typed); harness restart-batch
     /// identity check needs it, like web harness-maintenance.
     var panePid: String?
+    /// Sleep-supervisor owner provider (claude/kimi/…) when the
+    /// pane runs under tmuxweb/sleep_owner.py; gates the
+    /// interface-mode switch in the model picker.
+    var sleepOwner: String?
+    /// Parked conversation id while asleep; non-empty means
+    /// the pane is hibernating, not switchable.
+    var sleepSession: String?
     var active: Bool?
     var capabilities: Capabilities?
 
@@ -153,6 +160,8 @@ struct Pane: Decodable, Identifiable, Hashable {
         case customName = "custom_name"
         case botChat = "bot_chat"
         case panePid = "pane_pid"
+        case sleepOwner = "sleep_owner"
+        case sleepSession = "sleep_session"
     }
 
     init(id: String) { self.id = id }
@@ -176,6 +185,8 @@ struct Pane: Decodable, Identifiable, Hashable {
         target = c.flexibleString(forKey: .target)
         botChat = c.flexibleString(forKey: .botChat)
         panePid = c.flexibleString(forKey: .panePid)
+        sleepOwner = c.flexibleString(forKey: .sleepOwner)
+        sleepSession = c.flexibleString(forKey: .sleepSession)
         active = c.flexibleBool(forKey: .active)
         capabilities = try? c.decode(Capabilities.self, forKey: .capabilities)
     }
@@ -901,9 +912,14 @@ struct QueueItem: Decodable, Identifiable, Equatable {
     var created: Double?
     var updated: Double?
     var error: String?
+    /// Failed after dispatch began (message_queue.as_dict): the
+    /// text may already have reached the pane, so it must never
+    /// be replayed — web labels it 发送未确认, not 发送失败.
+    var uncertain: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id, pane, text, submit, mode, state, attempts, created, updated, error
+        case uncertain
     }
 
     init(from decoder: Decoder) throws {
@@ -918,6 +934,7 @@ struct QueueItem: Decodable, Identifiable, Equatable {
         created = c.flexibleDouble(forKey: .created)
         updated = c.flexibleDouble(forKey: .updated)
         error = c.flexibleString(forKey: .error)
+        uncertain = c.flexibleBool(forKey: .uncertain)
     }
 
     var encodedId: String {
@@ -925,18 +942,54 @@ struct QueueItem: Decodable, Identifiable, Equatable {
     }
 }
 
-/// Kimi's own screen queue (providers/kimi_screen.native_queue).
-struct NativeQueue: Decodable, Equatable {
-    var items: [String]
-    var steer: Bool
+/// One background terminal of a shared Codex session
+/// (codex_shared.runtime jobs; command already server-truncated).
+struct NativeQueueJob: Decodable, Equatable {
+    var pid: Int?
+    var command: String
 
-    enum CodingKeys: String, CodingKey { case items, steer }
+    enum CodingKeys: String, CodingKey { case pid, command }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        pid = c.flexibleInt(forKey: .pid)
+        command = c.flexibleString(forKey: .command) ?? ""
+    }
+}
+
+/// The harness's own queue: Kimi's screen queue
+/// (providers/kimi_screen.native_queue, no provider/jobs) or a
+/// shared Codex session's native queue + background terminals
+/// (codex_shared.runtime: provider "codex", steer always false,
+/// jobs nil when the owner predates backgroundTerminals).
+struct NativeQueue: Decodable, Equatable {
+    var provider: String?
+    var items: [String]
+    var steer: Bool
+    /// More native items exist beyond the returned page.
+    var more: Bool
+    var jobs: [NativeQueueJob]?
+    /// More background terminals exist beyond the returned page.
+    var moreJobs: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case provider, items, steer, more, jobs
+        case moreJobs = "more_jobs"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = c.flexibleString(forKey: .provider)
         items = (try? c.decode([String].self, forKey: .items)) ?? []
         steer = c.flexibleBool(forKey: .steer) ?? false
+        more = c.flexibleBool(forKey: .more) ?? false
+        jobs = try? c.decode([NativeQueueJob].self, forKey: .jobs)
+        moreJobs = c.flexibleBool(forKey: .moreJobs) ?? false
     }
+
+    /// Web renderQueueStrip gating: a native block with only
+    /// background jobs (no queued texts) still shows.
+    var hasContent: Bool { !items.isEmpty || !(jobs?.isEmpty ?? true) }
 }
 
 struct QueueResponse: Decodable {
