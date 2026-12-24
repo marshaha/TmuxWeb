@@ -202,14 +202,22 @@ struct PromptCardView: View {
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(Color.twSecondaryGroupedBackground,
-                    in: RoundedRectangle(cornerRadius: 16))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16)
-                .strokeBorder(Color.twSeparator, lineWidth: 0.5)
+        .padding(16)
+        // Solid bubble (no material/blur, performance first):
+        // static warm gradient, continuous corners, light shadow.
+        .background {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(LinearGradient(
+                    colors: [Color.twSecondaryGroupedBackground,
+                             Color.orange.opacity(0.05)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing))
         }
-        .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.18), lineWidth: 0.8)
+        }
+        .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
+        .shadow(color: Color.orange.opacity(0.06), radius: 4, y: 1)
     }
 
     private var header: some View {
@@ -218,8 +226,13 @@ struct PromptCardView: View {
             Image(systemName: "questionmark.bubble.fill")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 30, height: 30)
-                .background(Color.orange, in: Circle())
+                .frame(width: 32, height: 32)
+                .background(
+                    LinearGradient(colors: [.orange, .pink.opacity(0.75)],
+                                   startPoint: .topLeading,
+                                   endPoint: .bottomTrailing),
+                    in: Circle())
+                .shadow(color: Color.orange.opacity(0.35), radius: 5, y: 2)
             VStack(alignment: .leading, spacing: 1) {
                 Text("待作答").font(.headline)
                 Text(grade.detail)
@@ -1471,13 +1484,17 @@ struct PromptOptionRow: View, Equatable {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(selected ? Color.accentColor.opacity(0.10)
                                  : Color.twGroupedBackground,
-                        in: RoundedRectangle(cornerRadius: 11))
+                        in: RoundedRectangle(cornerRadius: 14,
+                                             style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 11)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(selected ? Color.accentColor
                                            : Color.twSeparator,
                                   lineWidth: selected ? 1.5 : 0.5)
             }
+            .shadow(color: selected
+                        ? Color.accentColor.opacity(0.14) : .clear,
+                    radius: 6, y: 2)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
