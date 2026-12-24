@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.122.2
+
+- iOS Chat status now matches Web/sidebar: thinking when transcript waiting OR status sweep busy (approval waits excluded), fixing idle while sidebar yellow.
+
 ## 0.122.1
 
 - iOS 图片编辑画笔坐标修复：画笔层经 .position 放置后手势坐标是整个画布空间，此前未减显示图片左上角偏移，竖图两侧留边时墨迹整体偏右（横图偏下）；现按图片原点归一化，落点与触摸一致。单击留圆点。

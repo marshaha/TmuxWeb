@@ -453,6 +453,48 @@ struct PaneStatus: Decodable {
 
     var isBusy: Bool { status == "busy" }
     var wantsAnswer: Bool { needsInput == true || prompt != nil }
+
+    /// The one status judgement shared by sidebar, Chat and
+    /// needs-you (Web paneState + agentWorking). Views only
+    /// map activity to colour/label; they never re-derive it.
+    var activity: PaneActivity {
+        if wantsAnswer { return .needsAnswer }
+        if isBusy { return .busy }
+        if status == "idle" { return .idle }
+        return .unknown
+    }
+
+    /// Chat enriches the sweep with transcript state: a turn
+    /// the transcript calls waiting is busy even before the
+    /// sweep flips; approval waits are never "working".
+    func activity(transcriptWaiting: Bool,
+                  provider: String?) -> PaneActivity {
+        if wantsAnswer { return .needsAnswer }
+        if transcriptWaiting { return .busy }
+        if !(provider ?? "").isEmpty && isBusy { return .busy }
+        return activity == .busy ? .unknown : activity
+    }
+}
+
+/// Shared pane activity: single source of truth for every
+/// surface showing busy / idle / needs-answer.
+enum PaneActivity: Equatable {
+    case needsAnswer, busy, idle, unknown
+
+    var isWorking: Bool { self == .busy }
+    var label: String {
+        switch self {
+        case .needsAnswer: return "待作答"
+        case .busy: return "忙碌"
+        case .idle: return "空闲"
+        case .unknown: return "未知"
+        }
+    }
+
+    /// No sweep row yet: transcript waiting still means busy.
+    static func unresolved(transcriptWaiting: Bool) -> PaneActivity {
+        transcriptWaiting ? .busy : .unknown
+    }
 }
 
 struct PaneStatusResponse: Decodable {

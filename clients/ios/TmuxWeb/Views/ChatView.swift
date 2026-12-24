@@ -179,6 +179,16 @@ struct ChatView: View {
     @State private var toolStepsExpanded = false
     @State private var signature: String?
     @State private var waiting = false
+    /// This pane's row from the shared status sweep; the
+    /// activity judgement lives on PaneStatus (Models.swift)
+    /// so sidebar and Chat can never disagree again.
+    @State private var paneStatus: PaneStatus?
+    private var activity: PaneActivity {
+        paneStatus?.activity(transcriptWaiting: waiting,
+                             provider: providerName)
+            ?? .unresolved(transcriptWaiting: waiting)
+    }
+    private var agentWorking: Bool { activity.isWorking }
     @State private var draft = ""
     @State private var error: String?
     /// New harness session with no messages yet (web 0.104.0
@@ -1328,8 +1338,8 @@ struct ChatView: View {
         // message rows) every second, fighting the keyboard.
         // Pasteboard state is only read by the + menu, so it is
         // sampled when that menu opens instead of polled.
-        .task(id: waiting) {
-            guard waiting else { return }
+        .task(id: agentWorking) {
+            guard agentWorking else { return }
             while !Task.isCancelled {
                 nowTick = Date()
                 try? await Task.sleep(for: .seconds(1))
@@ -1919,7 +1929,7 @@ struct ChatView: View {
                     Task { try? await client.interrupt(pane: pane) }
                     return .handled
                 }
-            if waiting && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if agentWorking && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && attachments.isEmpty {
                 // Busy + empty composer: the send slot becomes Stop.
                 Button {
@@ -2276,7 +2286,7 @@ struct ChatView: View {
     /// separate strip below the composer.
     private var composerStatusFrame: some View {
         GeometryReader { geo in
-            let color: Color = waiting ? .orange : .green
+            let color: Color = agentWorking ? .orange : .green
             ZStack(alignment: .top) {
                 // Coloured segments of the top line, either
                 // side of the embedded label.
@@ -2289,7 +2299,7 @@ struct ChatView: View {
                 }
                 .padding(.horizontal, 30)
                 .offset(y: -0.8)
-                if waiting {
+                if agentWorking {
                     // … roaming along the top line.
                     TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
                         let t = ctx.date.timeIntervalSinceReferenceDate
@@ -2312,14 +2322,14 @@ struct ChatView: View {
                         .frame(width: 5.5, height: 5.5)
                     Text(statusFrameText)
                         .lineLimit(1).truncationMode(.tail)
-                    if waiting, let waitingSince {
+                    if agentWorking, let waitingSince {
                         Text(elapsedText(since: waitingSince))
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                     }
                 }
                 .font(.caption2.weight(.medium))
-                .foregroundStyle(waiting ? Color.orange : Color.secondary)
+                .foregroundStyle(agentWorking ? Color.orange : Color.secondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 2)
                 .background(Color.twSecondaryBackground.opacity(0.92), in: Capsule())
@@ -2334,11 +2344,12 @@ struct ChatView: View {
                    alignment: .top)
         }
         .allowsHitTesting(false)
-        .accessibilityLabel(waiting ? progressText : statusFrameText)
+        .accessibilityLabel(agentWorking ? progressText : statusFrameText)
     }
 
     private var statusFrameText: String {
-        if waiting { return progressText }
+        if agentWorking { return progressText }
+        if activity == .needsAnswer { return "等待作答" }
         if isShellChatPane && !screenStatus.isEmpty {
             return screenStatus
         }
@@ -2392,7 +2403,7 @@ struct ChatView: View {
                 .accessibilityLabel("聊天翻译设置")
             }
             Spacer()
-            if waiting {
+            if agentWorking {
                 Text("忙碌 · 无附件发送入队").font(.caption2).foregroundStyle(.blue)
             }
         }
@@ -2740,6 +2751,10 @@ struct ChatView: View {
         while !Task.isCancelled {
             if let rows = try? await client.paneStatuses(),
                let mine = rows.first(where: { $0.id == pane.id }) {
+                if mine.activity != paneStatus?.activity
+                    || mine.wantsAnswer != paneStatus?.wantsAnswer {
+                    paneStatus = mine
+                }
                 if mine.wantsAnswer {
                     let key = mine.prompt?.revision ?? mine.prompt?.title ?? "needs-input"
                     if key != presentedKey && !showAnswer {
@@ -2842,7 +2857,7 @@ struct ChatView: View {
             let pending = items.filter { $0.status == "called" }.count
             let lastAt = Self.parseTimestamp(last.returnedAt ?? last.timestamp)
             let age = lastAt.map { Int(Date().timeIntervalSince($0)) }
-            let busy = waiting && messages.last?.turnFinal != true
+            let busy = agentWorking && messages.last?.turnFinal != true
             let quiet = busy && (age ?? 0) >= 90
             let state = quiet ? "等待更新" : busy ? "工作中" : "最近活动"
             VStack(alignment: .leading, spacing: 0) {
