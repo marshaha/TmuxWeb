@@ -3,14 +3,18 @@ import concurrent.futures
 import asyncio
 import os
 import socket
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+from fastapi import HTTPException
+
 from plugins.translate import provider
 from tests.test_plugins import PASSWORD, make_app
+from tmux_web import RelayTimeoutError
 
 
 class TranslationTests(unittest.TestCase):
@@ -141,6 +145,103 @@ class TranslationTests(unittest.TestCase):
         self.assertNotIn("fake-private", str(removed))
         self.assertNotIn("example.invalid", str(removed))
         self.assertEqual(provider.read("translate.json")["key"], "fake-private")
+
+    def options(self):
+        return self.client.get("/api/translate/options", headers=self.headers).json()
+
+    def save_harness(self, target="ext:muse", revision="initial", **extra):
+        return self.post("/settings", revision=revision, engine="harness", harness=target, **extra)
+
+    def test_harness_settings_validation_and_legacy_compat(self):
+        self.assertEqual((self.options()["engine"], self.options()["harness"]), ("model", ""))
+        for bad in ["", "a b", "x"*65, "%12\n", "https://example.invalid", "ext:Muse", "host~%12"]:
+            self.assertEqual(self.save_harness(bad).status_code, 400, bad)
+        self.assertEqual(self.post("/settings", engine="other", harness="ext:muse").status_code, 400)
+        # Harness engine needs no valid model/custom route; the saved model is kept.
+        saved = self.save_harness(model="!!", custom=True, url="http://bad", key="").json()
+        self.assertEqual((saved["engine"], saved["harness"], saved["ready"]), ("harness", "ext:muse", True))
+        self.assertEqual(saved["model"], "deepseek-flash")
+        # An older client omitting engine/harness keeps the saved choice.
+        kept = self.post("/settings", revision=saved["revision"], model="other").json()
+        self.assertEqual((kept["engine"], kept["harness"]), ("harness", "ext:muse"))
+        # Switching back to the model engine retains the harness target.
+        back = self.post("/settings", revision=kept["revision"], engine="model",
+                         model="deepseek-flash").json()
+        self.assertEqual((back["engine"], back["harness"]), ("model", "ext:muse"))
+
+    def test_harness_custom_route_survives_engine_switches(self):
+        custom = self.post("/settings", custom=True, url="https://example.invalid/v1",
+                           key="fake-custom", model="new").json()
+        harness = self.save_harness(revision=custom["revision"]).json()
+        self.assertTrue(harness["custom"])
+        self.assertNotIn("fake-custom", str(harness))
+        back = self.post("/settings", revision=harness["revision"], engine="model",
+                         custom=True, model="new").json()
+        self.assertTrue(back["custom"])
+        self.post(revision=back["revision"])
+        self.assertEqual(self.call.call_args.args[0]["key"], "fake-custom")
+
+    def test_harness_translate_uses_saved_target_only(self):
+        target = "0123456789abcdef~%12"
+        saved = self.save_harness(target, model="deepseek-flash").json()
+        seen = []
+
+        async def fake_relay(payload):
+            seen.append(payload)
+            return {"reply": "Check __TW1__."}
+
+        module = sys.modules["tmuxweb_plugin_translate"]
+        with patch.object(module, "relay_ask", fake_relay), patch.dict(os.environ):
+            os.environ.pop("TMUXWEB_TRANSLATE_KEY", None)
+            # A request body naming its own engine/target must be ignored.
+            result = self.post(revision=saved["revision"], engine="model", harness="ext:evil")
+            self.assertEqual(result.json(), {"text": "Check `foo.py`."})
+            self.post(revision=saved["revision"])  # cached, no second ask
+            self.assertEqual(self.post(revision=saved["revision"], text="token=abc").status_code, 400)
+        self.assertEqual(len(seen), 1)
+        payload = seen[0]
+        self.assertEqual((payload.target, payload.source, payload.timeout), (target, "translate", 90))
+        self.assertNotIn("foo.py", payload.question)
+        self.assertIn("__TW1__", payload.question)
+        self.assertIn("do not use tools", payload.question)
+        self.call.assert_not_called()
+
+    def test_harness_busy_timeout_missing_and_bad_reply(self):
+        saved = self.save_harness().json()
+        module = sys.modules["tmuxweb_plugin_translate"]
+        cases = [
+            (HTTPException(409, "pane tail secret"), 409),
+            (RelayTimeoutError("tail secret", "tail"), 504),
+            (HTTPException(404, "no such pane"), 409),
+            (HTTPException(503, "host error detail"), 502),
+        ]
+        for error, status in cases:
+            async def fail(payload, error=error):
+                raise error
+            with patch.object(module, "relay_ask", fail):
+                result = self.post(revision=saved["revision"])
+            self.assertEqual(result.status_code, status, error)
+            self.assertNotIn("secret", result.text)
+            self.assertNotIn("host error detail", result.text)
+
+        for reply in ["lost the placeholder", "/reset __TW1__", "Check __TW1__.\x1b"]:
+            async def bad_reply(payload, reply=reply):
+                return {"reply": reply}
+            with patch.object(module, "relay_ask", bad_reply):
+                self.assertEqual(self.post(revision=saved["revision"]).status_code, 502, reply)
+        self.call.assert_not_called()
+
+    def test_harness_survives_preference_saves_and_bad_saved_target(self):
+        saved = self.save_harness().json()
+        prefs = dict(saved["preferences"], tone="literal")
+        kept = self.post("/preferences", revision=saved["revision"], preferences=prefs).json()
+        self.assertEqual(self.options()["engine"], "harness")
+        # A hand-edited invalid target is reported unready, never relayed to.
+        provider.write({"engine": "harness", "harness": "evil target; rm", "revision": "r2",
+                        "preferences": prefs, "chats": {}})
+        info = self.options()
+        self.assertEqual((info["harness"], info["ready"]), ("", False))
+        self.assertEqual(self.post(revision="r2").status_code, 409)
 
     def test_preference_validation_and_concurrent_edits(self):
         prefs = self.client.get("/api/translate/preferences", headers=self.headers).json()["preferences"]

@@ -11,7 +11,10 @@
   let prefs={...defaults}, enabled=null, version=0, timer, scheduled, controller;
   const headers={'Content-Type':'application/json','X-Tmuxweb-Translate':'chat'};
   async function request(path, data) {
-    const abort=new AbortController(), timeout=setTimeout(()=>abort.abort(),path.startsWith('/preferences')?8000:40000);
+    // A harness/Bot engine may take ~90s server-side; the single-flight cache makes
+    // a direct-mode retry join the same ask instead of sending a second one.
+    const abort=new AbortController(), timeout=setTimeout(()=>abort.abort(),
+      path.startsWith('/preferences')?8000:path===''?100000:40000);
     try {
       const r=await fetch('/api/translate'+path,{headers,cache:'no-store',signal:abort.signal,
         ...(data?{method:'POST',body:JSON.stringify(data)}:{})});
@@ -120,6 +123,10 @@
     root.innerHTML=`
       <fieldset class="tr-options">
         <legend>智能翻译</legend>
+        <label>翻译引擎<select class="ts-select" name="engine">
+          <option value="model">模型线路</option><option value="harness">Harness / Bot 会话</option>
+        </select></label>
+        <div data-engine-model>
         <label>服务线路<select class="ts-select" name="route">
           <option value="default">服务器默认</option><option value="custom">自定义 · OpenAI 兼容</option>
         </select></label>
@@ -132,6 +139,15 @@
         <div data-model-full hidden></div>
         <div class="tr-pick"><button type="button" class="ts-btn" data-models>获取列表</button>
           <select class="ts-select" name="choices" aria-label="选择翻译模型" hidden></select></div>
+        </div>
+        <div data-engine-harness hidden>
+          <label>翻译会话<input type="search" name="harness-search" placeholder="搜索编号、主机、Bot 或正文" autocomplete="off" aria-label="搜索翻译会话"></label>
+          <select class="ts-select" name="harness-choices" size="6" aria-label="选择翻译会话"></select>
+          <p class="ts-hint" data-harness-progress role="status" hidden></p>
+          <p class="ts-hint" data-harness-current></p>
+          <label>或手动填写目标<input name="harness-target" spellcheck="false" autocomplete="off" placeholder="#12、host~%12 或 ext:bot"></label>
+          <p class="ts-hint">翻译会把单条正文发给所选会话并等待回复（最长约 90 秒）。请选择空闲的专用会话；正忙或已关闭时会报错，不会改发其他会话。</p>
+        </div>
         <p class="ts-hint" data-summary></p>
         <label>翻译风格<select class="ts-select" name="tone">
           <option value="natural">自然流畅</option><option value="technical">技术 · 保留术语</option><option value="literal">忠实直译</option>
@@ -154,7 +170,7 @@
           <label>回复 · 中文<textarea name="zh" maxlength="2000" rows="4" spellcheck="false"></textarea></label>
           <button type="button" class="ts-btn" data-defaults>恢复默认提示词</button>
         </details>
-        <p class="ts-hint">默认设置同步到此服务器的所有主控制台。翻译会把单条正文交给所选模型，可能计费。请勿发送敏感内容。</p>
+        <p class="ts-hint">默认设置同步到此服务器的所有主控制台。翻译会把单条正文交给所选引擎（模型线路可能计费）。请勿发送敏感内容。</p>
         <button type="button" class="ts-btn primary" data-save>保存翻译设置</button>
         <p class="ts-state" role="status"></p>
       </fieldset>`;
@@ -190,8 +206,102 @@
       showFullModel();
       route.value=info.custom?'custom':'default';
       get('[data-custom]').hidden=!custom();
-      get('[data-summary]').textContent=(info.ready?'已配置':'尚未配置')+' · 线路和模型由此服务器共用。切回默认并保存将移除自定义配置。';
+      engine.value=info.engine==='harness'?'harness':'model';
+      harnessTarget.value=info.harness||'';
+      paintEngine();
+      get('[data-summary]').textContent=engine.value==='harness'
+        ?(info.ready?'已配置':'尚未选择翻译会话')+' · 引擎和目标由此服务器共用。模型线路配置会保留，切回即可用。'
+        :(info.ready?'已配置':'尚未配置')+' · 线路和模型由此服务器共用。切回默认并保存将移除自定义配置。';
     }
+    // Harness/Bot picker: lazy-loaded on first use, no polling. Pane rows and the
+    // content search come from the console (same source as the handover pickers);
+    // external Bots come from /api/ext-bots and are filtered locally.
+    const engine=field('engine'),harnessSearch=field('harness-search'),
+      harnessChoices=field('harness-choices'),harnessTarget=field('harness-target');
+    let harnessRows=null,harnessLoading=false,harnessNames=new Map(),
+      harnessRun=null,harnessTimer=null,harnessMatches=null;
+    const harnessEngine=()=>engine.value==='harness';
+    function harnessLabel(row){
+      const name=row.bot?'Bot · '+(harnessNames.get(row.bot)||row.bot.split('/')[1]):'';
+      return [name,row.label].filter(Boolean).join(' · ');
+    }
+    function paintHarnessCurrent(){
+      const value=harnessTarget.value.trim();
+      const row=(harnessRows||[]).find(r=>r.id===value);
+      get('[data-harness-current]').textContent=value?
+        '当前选择：'+(row?harnessLabel(row)+'（'+value+'）':value):'尚未选择翻译会话';
+    }
+    function renderHarnessChoices(){
+      const query=harnessSearch.value.trim().toLowerCase(),options=[];
+      for(const row of harnessRows||[]){
+        const hit=row.id.startsWith('ext:')
+          ?!query||harnessLabel(row).toLowerCase().includes(query)||row.id.includes(query)
+          :!harnessMatches||harnessMatches.has(row.id);
+        if(hit)options.push([row.id,harnessLabel(row)]);
+      }
+      const current=harnessTarget.value.trim();
+      if(current&&!options.some(([id])=>id===current))options.unshift([current,'已保存 · '+current]);
+      if(!options.length)options.push(['',harnessRows?'没有匹配的会话':'正在读取会话…']);
+      harnessChoices.replaceChildren(...options.map(([value,text])=>new Option(text,value)));
+      harnessChoices.value=current;
+      paintHarnessCurrent();
+    }
+    async function loadHarnessRows(){
+      if(harnessRows||harnessLoading)return;
+      harnessLoading=true;
+      renderHarnessChoices();
+      const panes=window.TmuxTranslateTargets?.targets?.()||[];
+      let bots=[];
+      try{
+        const r=await fetch('/api/ext-bots',{cache:'no-store'});
+        if(r.ok)bots=((await r.json()).bots||[]).map(bot=>({id:'ext:'+bot.name,
+          label:'外部 Bot · '+bot.name+(bot.number?' · #'+bot.number:'')}));
+      }catch{}
+      harnessLoading=false;
+      if(!root.isConnected)return;
+      harnessRows=[...panes,...bots];
+      renderHarnessChoices();
+      const hosts=[...new Set(panes.filter(row=>row.bot).map(row=>row.hostId))];
+      if(hosts.length)window.TmuxBotSidebar?.chatNames?.(hosts).then(names=>{
+        if(root.isConnected){harnessNames=names;renderHarnessChoices();}
+      }).catch(()=>{});
+    }
+    function searchHarness(){
+      harnessRun?.cancel();harnessRun=null;
+      const hook=window.TmuxTranslateTargets,query=harnessSearch.value,
+        progress=get('[data-harness-progress]');
+      if(!hook?.search||!query.trim()){
+        harnessMatches=null;progress.hidden=true;renderHarnessChoices();return;
+      }
+      const eligible=new Set((harnessRows||[]).filter(row=>!row.id.startsWith('ext:')).map(row=>row.id));
+      harnessRun=hook.search(query,eligible,
+        matches=>{
+          if(!root.isConnected){harnessRun?.cancel();return;}
+          harnessMatches=matches;renderHarnessChoices();
+        },
+        task=>{
+          if(!root.isConnected)return;
+          progress.hidden=!task;
+          if(task)progress.textContent=task.pending?'正在查正文 '+task.done+'/'+task.total:'搜索完成';
+        });
+    }
+    function queueHarnessSearch(){
+      harnessRun?.cancel();harnessRun=null;
+      clearTimeout(harnessTimer);
+      harnessTimer=setTimeout(searchHarness,180);
+    }
+    harnessSearch.oninput=event=>{if(!event.isComposing)queueHarnessSearch();};
+    harnessSearch.oncompositionend=queueHarnessSearch;
+    harnessChoices.onchange=()=>{
+      if(harnessChoices.value){harnessTarget.value=harnessChoices.value;paintHarnessCurrent();}
+    };
+    harnessTarget.oninput=()=>{harnessChoices.value=harnessTarget.value.trim();paintHarnessCurrent();};
+    function paintEngine(){
+      get('[data-engine-model]').hidden=harnessEngine();
+      get('[data-engine-harness]').hidden=!harnessEngine();
+      if(harnessEngine()){loadHarnessRows();if(harnessRows)renderHarnessChoices();}
+    }
+    engine.onchange=paintEngine;
     paint();
     let generation=0;
     function resetList(){generation++;list.hidden=true;status.textContent='';}
@@ -215,7 +325,12 @@
       }catch(e){if(stamp===generation)status.textContent=e.message;}
       finally{load.disabled=false;}
     };
-    root.onkeydown=e=>{if(e.key==='Enter'&&e.target.tagName==='INPUT'){e.preventDefault();save.click();}};
+    root.onkeydown=e=>{
+      if(e.key!=='Enter'||e.target.tagName!=='INPUT')return;
+      e.preventDefault();
+      if(e.target===harnessSearch)harnessChoices.focus();
+      else save.click();
+    };
     save.onclick=async()=>{
       const group=get('fieldset');
       group.disabled=true;
@@ -228,12 +343,16 @@
           outgoing:field('outgoing').checked,preview:field('preview').checked,
           original:field('original').checked,incoming:field('incoming').checked,
           incomingOff:!!prefs.incomingOff&&!field('incoming').checked};
-        const changed=custom()!==info.custom||key.value||url.value||model.value.trim()!==info.model||
+        const target=harnessTarget.value.trim();
+        if(harnessEngine()&&!target)throw Error('请选择翻译用的 Harness / Bot');
+        const changed=engine.value!==(info.engine||'model')||target!==(info.harness||'')||
+           (!harnessEngine()&&(custom()!==info.custom||key.value||url.value||model.value.trim()!==info.model))||
            edits.en!==info.prompts.en||edits.zh!==info.prompts.zh;
         if(!changed&&!info.ready&&(next.incoming||next.outgoing))throw Error('请先配置翻译服务');
         const payload={revision:info.revision,preferences:next};
         if(changed){
-          info=await request('/settings',{...data(),...payload,model:model.value.trim(),prompts:edits});
+          info=await request('/settings',{...data(),...payload,engine:engine.value,harness:target,
+            model:model.value.trim(),prompts:edits});
           paint();
         }else Object.assign(info,await request('/preferences',payload));
         apply(info,true);
@@ -413,7 +532,7 @@
       form.elements.sentView.disabled=!prefs.original;
       dialog.querySelector('small').textContent=(scope?
         '同步到此服务器的所有设备，保留对话单独设置。':'本对话设置跨设备同步。选「跟随默认」恢复全局设置。')+
-        (prefs.original?'':'原文缓存已关闭。')+'翻译会将正文交给插件配置的模型。';
+        (prefs.original?'':'原文缓存已关闭。')+'翻译会将正文交给插件配置的翻译引擎。';
     }
     form.onchange=event=>{drafts[scope][event.target.name]=event.target.value;};
     scopes.forEach((button,index)=>button.onclick=()=>showScope(index));

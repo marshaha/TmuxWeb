@@ -235,11 +235,13 @@ final class TranslationStore: ObservableObject {
 
     /// Settings save, split like the web page: route/model/prompt
     /// edits go through /settings, preference-only edits through
-    /// /preferences. Returns the options to repaint from.
+    /// /preferences. An engine or harness-target change is a
+    /// /settings edit too. Returns the options to repaint from.
     @discardableResult
     func saveSettings(options: TranslateOptions, custom: Bool,
                       url: String, key: String, model: String,
                       prompts: TranslatePrompts,
+                      engine: String, harness: String,
                       preferences newPrefs: TranslatePrefs) async throws
         -> TranslateOptions {
         guard options.revision == revision else {
@@ -260,20 +262,31 @@ final class TranslationStore: ObservableObject {
             throw TranslationError.message(
                 "请填写两份翻译提示词，每份最多 2000 字")
         }
+        let trimmedHarness = harness.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if engine == "harness" && trimmedHarness.isEmpty {
+            throw TranslationError.message(
+                "请选择翻译用的 Harness / Bot")
+        }
         let changed = custom != options.custom
             || !trimmedKey.isEmpty || !trimmedURL.isEmpty
             || trimmedModel != options.model
             || trimmedPrompts != options.prompts
+            || engine != options.engine
+            || trimmedHarness != options.harness
         if !changed && !options.ready
             && (newPrefs.incoming || newPrefs.outgoing) {
-            throw TranslationError.message("请先配置翻译服务")
+            throw TranslationError.message(engine == "harness"
+                ? "所选 Harness / Bot 当前不可用，请重新选择"
+                : "请先配置翻译服务")
         }
         do {
             if changed {
                 let saved = try await api.saveTranslateSettings(
                     revision: options.revision, preferences: newPrefs,
                     custom: custom, url: trimmedURL, key: trimmedKey,
-                    model: trimmedModel, prompts: trimmedPrompts)
+                    model: trimmedModel, prompts: trimmedPrompts,
+                    engine: engine, harness: trimmedHarness)
                 try apply(revision: saved.revision,
                           configured: saved.configured,
                           preferences: saved.preferences,

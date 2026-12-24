@@ -10,9 +10,16 @@ import Foundation
 //   POST /api/translate/preferences {revision, preferences (all 8 fields),
 //        chats: {chatKey: row}} — an empty row deletes that chat's override
 //   GET  /api/translate/options  -> preferences payload + {custom, model,
-//        prompts, defaults, ready}
+//        prompts, defaults, ready, engine, harness}
 //   POST /api/translate/settings {custom, url, key, revision, preferences,
-//        model, prompts} -> options payload
+//        model, prompts, engine, harness} -> options payload
+//
+// engine "model" (default) translates through the provider route
+// above; engine "harness" sends each translation to the chosen
+// harness pane (a pane ref, as handoff's compressor) or external
+// bot ("ext:<name>") named by `harness`, and the server then
+// reports ready without a model route. Older servers omit both
+// fields, which decodes as model + no target.
 //   POST /api/translate/models   {custom, url, key} -> {models: [String]}
 //   POST /api/translate          {revision, tone, target, text} -> {text}
 //
@@ -224,10 +231,17 @@ struct TranslateOptions: Decodable {
     var prompts: TranslatePrompts
     var defaults: TranslatePrompts
     var ready: Bool
+    /// "model" | "harness"; anything else (or a missing field
+    /// from an older server) reads as "model".
+    var engine: String
+    /// Harness pane ref or external bot "ext:<name>"; "" = unset.
+    /// Kept even in model mode so switching back restores it.
+    var harness: String
 
     enum CodingKeys: String, CodingKey {
         case revision, configured, preferences, chats
         case custom, model, prompts, defaults, ready
+        case engine, harness
     }
 
     init(from decoder: Decoder) throws {
@@ -243,6 +257,9 @@ struct TranslateOptions: Decodable {
         defaults = (try? c.decode(TranslatePrompts.self, forKey: .defaults))
             ?? TranslatePrompts()
         ready = c.flexibleBool(forKey: .ready) ?? false
+        engine = c.flexibleString(forKey: .engine) == "harness"
+            ? "harness" : "model"
+        harness = c.flexibleString(forKey: .harness) ?? ""
     }
 
     /// Same options after a preferences-only save moved the revision.
@@ -367,11 +384,14 @@ extension APIClient {
     /// Provider-route save (route/model/prompts plus preferences in one
     /// revision-checked write). Empty url/key on a custom route keeps
     /// the saved pair; custom=false removes the custom configuration.
+    /// engine/harness ride along either way: the inactive side's
+    /// configuration is preserved, not cleared, on an engine switch.
     @discardableResult
     func saveTranslateSettings(revision: String,
                                preferences: TranslatePrefs,
                                custom: Bool, url: String, key: String,
-                               model: String, prompts: TranslatePrompts)
+                               model: String, prompts: TranslatePrompts,
+                               engine: String, harness: String)
         async throws -> TranslateOptions {
         struct Body: Encodable {
             var custom: Bool
@@ -381,12 +401,15 @@ extension APIClient {
             var preferences: TranslatePrefs
             var model: String
             var prompts: TranslatePrompts
+            var engine: String
+            var harness: String
         }
         return try await translateSend(try translateRequest(
             "/api/translate/settings", method: "POST",
             body: Body(custom: custom, url: url, key: key,
                        revision: revision, preferences: preferences,
-                       model: model, prompts: prompts)))
+                       model: model, prompts: prompts,
+                       engine: engine, harness: harness)))
     }
 
     /// Model list for the given route draft; empty url/key on a custom
@@ -416,10 +439,11 @@ extension APIClient {
             var text: String
         }
         struct Response: Decodable { var text: String? }
+        // Harness/Bot engine waits up to 90s server-side; match web's 100s.
         let response: Response = try await translateSend(try translateRequest(
             "/api/translate", method: "POST",
             body: Body(revision: revision, tone: tone, target: target,
-                       text: text)))
+                       text: text), timeout: 100))
         return response.text ?? ""
     }
 }
