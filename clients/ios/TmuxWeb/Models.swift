@@ -460,7 +460,7 @@ struct PaneStatusResponse: Decodable {
 
 // MARK: - prompt menu (screen-scraped)
 
-struct PromptOption: Decodable {
+struct PromptOption: Decodable, Equatable, Hashable {
     var label: String?
     var index: Int?
     var selected: Bool?
@@ -477,6 +477,24 @@ struct PromptOption: Decodable {
         case label, index, selected, description, checked, recommended, meta, key, number
         case opensInput = "opens_input"
         case nativeOnly = "native_only"
+    }
+
+    init(label: String? = nil, index: Int? = nil, selected: Bool? = nil,
+         description: String? = nil, checked: Bool? = nil,
+         recommended: Bool? = nil, opensInput: Bool? = nil,
+         nativeOnly: Bool? = nil, meta: String? = nil,
+         key: String? = nil, number: String? = nil) {
+        self.label = label
+        self.index = index
+        self.selected = selected
+        self.description = description
+        self.checked = checked
+        self.recommended = recommended
+        self.opensInput = opensInput
+        self.nativeOnly = nativeOnly
+        self.meta = meta
+        self.key = key
+        self.number = number
     }
 
     init(from decoder: Decoder) throws {
@@ -497,7 +515,13 @@ struct PromptOption: Decodable {
 
 /// Cursor-menu navigation ticket (terminal-selection). Present when
 /// the menu can be positioned precisely instead of key-stepped.
-struct PromptNavigation: Decodable {
+/// `confirmCache` (wire `confirm_cache`) is the server's proof that
+/// confirming from Chat is safe: the owner re-verifies every step
+/// and checks the dialog disappeared. Without it the ticket only
+/// *syncs* the selection into the terminal; the final confirm
+/// stays in the terminal. `commandRevision` binds a Codex command
+/// approval ticket to the exact command menu (`screen_revision`).
+struct PromptNavigation: Decodable, Equatable, Hashable {
     var identity: String?
     var snapshot: String?
     var state: String?
@@ -505,10 +529,14 @@ struct PromptNavigation: Decodable {
     var locked: [Int]?
     var submit: Int?
     var confirmCache: Bool?
+    var commandRevision: String?
+    var nextQuestion: Bool?
 
     enum CodingKeys: String, CodingKey {
         case identity, snapshot, state, checked, locked, submit
         case confirmCache = "confirm_cache"
+        case commandRevision = "command_revision"
+        case nextQuestion = "next_question"
     }
 
     init(from decoder: Decoder) throws {
@@ -520,10 +548,18 @@ struct PromptNavigation: Decodable {
         locked = try? c.decode([Int].self, forKey: .locked)
         submit = c.flexibleInt(forKey: .submit)
         confirmCache = c.flexibleBool(forKey: .confirmCache)
+        commandRevision = c.flexibleString(forKey: .commandRevision)
+        nextQuestion = c.flexibleBool(forKey: .nextQuestion)
+    }
+
+    /// A usable /position ticket needs both hashes; the server
+    /// rejects anything else, so don't offer the button.
+    var hasTicket: Bool {
+        !(snapshot ?? "").isEmpty && !(state ?? "").isEmpty
     }
 }
 
-struct Prompt: Decodable {
+struct Prompt: Decodable, Equatable, Hashable {
     var kind: String?
     var title: String?
     var hint: String?
@@ -542,13 +578,25 @@ struct Prompt: Decodable {
     var summary: String?
     var blockingReason: String?
     var navigation: PromptNavigation?
+    /// Codex command menu revision as scraped from the screen;
+    /// `position.commandRevision` must equal it (web `actionable`).
+    var screenRevision: String?
+    /// Verified terminal-position ticket for a Codex command
+    /// approval (0.114 `command_card`), same shape as `navigation`.
+    var position: PromptNavigation?
+    /// Why a cursor menu has no navigation ticket
+    /// (input_mode / overlapping_menu / unverified_process).
+    var navigationNote: String?
 
     enum CodingKeys: String, CodingKey {
         case kind, title, hint, options, selected, revision, source, verified
         case descriptions, checked, choices, cursor, more, summary, navigation
+        case position
         case readOnly = "read_only"
         case questionCount = "question_count"
         case blockingReason = "blocking_reason"
+        case screenRevision = "screen_revision"
+        case navigationNote = "navigation_note"
     }
 
     init(from decoder: Decoder) throws {
@@ -571,18 +619,142 @@ struct Prompt: Decodable {
         summary = c.flexibleString(forKey: .summary)
         blockingReason = c.flexibleString(forKey: .blockingReason)
         navigation = try? c.decode(PromptNavigation.self, forKey: .navigation)
+        screenRevision = c.flexibleString(forKey: .screenRevision)
+        position = try? c.decode(PromptNavigation.self, forKey: .position)
+        navigationNote = c.flexibleString(forKey: .navigationNote)
     }
 
-    /// Only verified menus from known structured sources may be
-    /// answered by tapping; everything else is terminal-only, the
-    /// screen scrape is not trusted enough to send keys blind.
-    var isAnswerable: Bool {
+    // MARK: operability grading (mirrors web prompt-card.js)
+
+    var isCodexCommandApproval: Bool {
+        source == "codex_command_approval" && !(revision ?? "").isEmpty
+    }
+
+    /// Screen-only Codex approval notice (no hook match). Web
+    /// `directCard` upgrades it to a shortcut card when the live
+    /// screen still matches; the card re-inspects before sending.
+    var isCodexScreenNotice: Bool {
+        source == "codex_screen_notice" && !(revision ?? "").isEmpty
+    }
+
+    var isCursorMenu: Bool { source == "cursor_menu_notice" }
+
+    /// Verified position ticket for this exact command menu
+    /// (web `actionable`, first clause). Confirming goes through
+    /// POST /position, never /prompt/choose, and covers the
+    /// native-only "remember prefix" row too.
+    var hasVerifiedPosition: Bool {
+        guard isCodexCommandApproval, readOnly == false,
+              let position, position.confirmCache == true,
+              position.hasTicket,
+              let commandRevision = position.commandRevision,
+              !commandRevision.isEmpty else { return false }
+        return commandRevision == screenRevision
+    }
+
+    /// Hook-verified menu answerable via POST /prompt/choose
+    /// (web `actionable`, second clause). The choose route still
+    /// re-captures and rejects a stale revision with 409; its
+    /// payload is unchanged in 0.113.1–0.117
+    /// ({index|key: Tab/BTab, revision}; toggle/value are 422).
+    var isVerifiedChoose: Bool {
         verified == true && readOnly == false
+            && !(revision ?? "").isEmpty
             && (source == "hermes_clarify" || source == "codex_command_approval")
+    }
+
+    /// Harness cursor menu the owner can confirm end-to-end
+    /// (0.115: Hermes/Kimi/Claude/Codex/Gemini/OpenCode menus).
+    /// `read_only` flips to false only with `confirm_cache`.
+    var hasConfirmableNavigation: Bool {
+        guard let navigation, navigation.confirmCache == true,
+              navigation.hasTicket else { return false }
+        return readOnly == false
+    }
+
+    /// Navigation ticket without confirm proof: the selection can
+    /// be synced into the terminal, final confirm stays there.
+    var hasSyncableNavigation: Bool {
+        guard let navigation, navigation.hasTicket else { return false }
+        return navigation.confirmCache != true
+    }
+
+    /// Answerable in-card by a verified path (choose or position).
+    /// Unverified Codex approvals are *also* operable, but only
+    /// via the explicit shortcut key below — not via choose.
+    var isAnswerable: Bool {
+        isVerifiedChoose || hasVerifiedPosition || hasConfirmableNavigation
+    }
+
+    /// Rows may be tapped to select locally. Codex cards stay
+    /// selectable even unverified (the shortcut needs a choice);
+    /// cursor menus need a navigation ticket; everything else
+    /// (generic notices, follow-ups, tool permission) is display.
+    var canSelectLocally: Bool {
+        isAnswerable || isCodexCommandApproval || isCodexScreenNotice
+            || navigation?.hasTicket == true
+    }
+
+    /// Explicit one-key Codex shortcut (web `directCard` +
+    /// `directKey`, 0.117): unverified approvals send y/p/Escape
+    /// directly; on a verified card only the native-only
+    /// "remember prefix" row shortcuts (p), the rest use choose.
+    /// A verified position ticket supersedes shortcuts entirely.
+    /// Returns nil when the pane cannot take terminal keys.
+    func codexShortcutKey(index: Int, canUseTerminal: Bool) -> String? {
+        guard canUseTerminal, position == nil else { return nil }
+        let rows = displayOptions
+        guard (isCodexCommandApproval || isCodexScreenNotice),
+              [2, 3].contains(rows.count),
+              rows.indices.contains(index) else { return nil }
+        if isCodexCommandApproval {
+            if verified == true && !rows.contains(where: { $0.nativeOnly == true }) {
+                return nil
+            }
+            if verified == true && rows[index].nativeOnly != true {
+                return nil
+            }
+        }
+        return Self.codexKey(index: index, count: rows.count)
+    }
+
+    /// Secondary "direct key" fallback web offers beside a
+    /// verified confirm (paintCursor's alternate button).
+    func codexManualKey(index: Int, canUseTerminal: Bool) -> String? {
+        guard canUseTerminal, isCodexCommandApproval, isAnswerable,
+              [2, 3].contains(displayOptions.count),
+              displayOptions.indices.contains(index) else { return nil }
+        return Self.codexKey(index: index, count: displayOptions.count)
+    }
+
+    private static func codexKey(index: Int, count: Int) -> String {
+        // Not y/n: Codex is y (once) / p (remember prefix) / Esc.
+        if index == 0 { return "y" }
+        if index == count - 1 { return "Escape" }
+        return "p"
+    }
+
+    /// Rows to render: structured `options`, or synthesized from
+    /// the cursor-menu `choices` (+ descriptions/checked/selected).
+    var displayOptions: [PromptOption] {
+        if let options, !options.isEmpty { return options }
+        guard let choices else { return [] }
+        return choices.enumerated().map { offset, label in
+            PromptOption(
+                label: label,
+                index: offset,
+                selected: selected == offset,
+                description: descriptions.flatMap {
+                    $0.indices.contains(offset) ? $0[offset] : nil
+                },
+                checked: checked.flatMap {
+                    $0.indices.contains(offset) ? $0[offset] : nil
+                })
+        }
     }
 }
 
-struct PromptResponse: Decodable {
+struct PromptResponse: Decodable, Equatable {
     var pane: String?
     var prompt: Prompt?
     /// Screen tail, the fallback rendering when no menu is parsed.

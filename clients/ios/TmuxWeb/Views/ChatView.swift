@@ -171,6 +171,7 @@ struct ChatView: View {
         _providerName = State(initialValue: cached?.provider)
         _modelName = State(initialValue: cached?.model)
         _skills = State(initialValue: OfflineCache.cachedSkills(paneId: pane.id)?.allSuggestions ?? [])
+        _translateStore = StateObject(wrappedValue: TranslationStore(api: client))
     }
 
     @State private var messages: [ChatMessage] = []
@@ -187,6 +188,13 @@ struct ChatView: View {
     @State private var sending = false
     @State private var queueItems: [QueueItem] = []
     @State private var showAnswer = false
+    @StateObject private var translateStore: TranslationStore
+    @State private var showTranslateOptions = false
+    @State private var translatePreview: TranslatePreviewItem?
+    @State private var replyTranslations: [String: String] = [:]
+    @State private var replyTranslationHidden: Set<String> = []
+    @State private var translatingReplies: Set<String> = []
+    @State private var originalsByMessage: [String: String] = [:]
     /// Revision/title of the last auto-presented question, so
     /// dismissing the sheet does not immediately reopen it; a new
     /// question (different key) presents again.
@@ -673,7 +681,15 @@ struct ChatView: View {
                                                ? pieces : [],
                                            highlightStrong: message.id == currentHit,
                                            onEdit: { draft = $0 },
-                                           onQuote: { insertQuote($0) })
+                                           onQuote: { insertQuote($0) },
+                                           translation: replyTranslations[message.id],
+                                           translationHidden: replyTranslationHidden.contains(message.id),
+                                           translationBusy: translatingReplies.contains(message.id),
+                                           translationView: translateEffective.view,
+                                           sentOriginal: originalsByMessage[message.id],
+                                           sentView: translateEffective.sentView,
+                                           showTranslateButton: translateStore.isEnabled && isTranslatablePane && !translateEffective.incomingDisabled,
+                                           onTranslate: { toggleReplyTranslation(message) })
                                     // Typing mutates `draft` on this
                                     // view, re-running body per
                                     // keystroke; equatable rows skip
@@ -996,6 +1012,15 @@ struct ChatView: View {
                     && !isShellChatPane {
                     emptySessionNotice
                 }
+                if showAnswer {
+                    ScrollView {
+                        PromptCardView(client: client, pane: pane, embedded: true,
+                                       onAnswered: { Task { await refreshQueue() } },
+                                       onTimeout: { showAnswer = false })
+                    }
+                    .frame(maxHeight: 420)
+                    .padding(.horizontal, 10).padding(.top, 6)
+                }
                 if !queueItems.isEmpty || !(nativeQueue?.items.isEmpty ?? true) { queueBar }
                 suggestionBar
                 if !attachments.isEmpty { attachmentBar }
@@ -1045,11 +1070,14 @@ struct ChatView: View {
             }
             toolRequest = nil
         }
-        .sheet(isPresented: $showAnswer) {
-            PromptCardView(client: client, pane: pane) {
-                Task { await refreshQueue() }
-            }
-            .presentationDetents([.large])
+        .sheet(isPresented: $showTranslateOptions) {
+            TranslateChatOptionsView(store: translateStore, chatKey: translateChatKey,
+                                     onNotice: { error = $0 })
+        }
+        .sheet(item: $translatePreview) { item in
+            TranslatePreviewView(original: item.original, translated: item.translated,
+                                 onConfirm: { performSend(typed: item.original, content: $0) },
+                                 onCancel: { error = "已取消，草稿已保留" })
         }
         .sheet(isPresented: $showOutline) {
             outlineSheet
@@ -1248,6 +1276,7 @@ struct ChatView: View {
         .task { await pollRelayLedger() }
         .task { await pollQueue() }
         .task { await pollAnswerState() }
+        .task { await pollTranslation() }
         .task { await pollTail() }
         .task { await streamShellCapture() }
         .task { await loadCatalog() }
@@ -1901,9 +1930,101 @@ struct ChatView: View {
             || !attachments.isEmpty
     }
 
+    private var translateChatKey: String {
+        APIClient.translateChatKey(paneId: pane.id, session: transcriptSessionId,
+                                   panePid: pane.panePid)
+    }
+    private var translateEffective: TranslateEffective {
+        translateStore.effective(chatKey: translateChatKey)
+    }
+    private var isTranslatablePane: Bool {
+        let provider = (pane.provider ?? providerName ?? pane.command ?? "").lowercased()
+        return ["codex","claude","claude-code","hermes","kimi","opencode","gemini","workbuddy","qwen"]
+            .contains(provider) || provider.hasSuffix(".exe") &&
+            ["codex","claude","claude-code","hermes","kimi","opencode","gemini","workbuddy","qwen"]
+            .contains(String(provider.dropLast(4)))
+    }
+    private func pollTranslation() async {
+        while !Task.isCancelled {
+            await translateStore.poll()
+            refreshOriginals()
+            maybeAutoTranslate()
+            try? await Task.sleep(for: .seconds(30))
+        }
+    }
+    private func refreshOriginals() {
+        guard translateStore.isEnabled, let session = transcriptSessionId else { return }
+        let map = translateStore.matchOriginals(pane: pane.id, session: session, messages: messages)
+        if map != originalsByMessage { originalsByMessage = map }
+    }
+    private func maybeAutoTranslate() {
+        guard translateStore.isEnabled, isTranslatablePane,
+              translateEffective.autoIncoming, !waiting,
+              let last = messages.last, last.role == "assistant",
+              replyTranslations[last.id] == nil,
+              !translatingReplies.contains(last.id) else { return }
+        Task {
+            try? await Task.sleep(for: .milliseconds(950))
+            guard !waiting, messages.last?.id == last.id else { return }
+            toggleReplyTranslation(last)
+        }
+    }
+    private func toggleReplyTranslation(_ message: ChatMessage) {
+        if replyTranslations[message.id] != nil {
+            if replyTranslationHidden.contains(message.id) {
+                replyTranslationHidden.remove(message.id)
+            } else { replyTranslationHidden.insert(message.id) }
+            return
+        }
+        guard let text = message.text, !text.isEmpty,
+              !translatingReplies.contains(message.id) else { return }
+        translatingReplies.insert(message.id)
+        Task {
+            do {
+                let result = try await translateStore.translateReply(messageId: message.id, text: text)
+                replyTranslations[message.id] = result
+                replyTranslationHidden.remove(message.id)
+            } catch { self.error = error.localizedDescription }
+            translatingReplies.remove(message.id)
+        }
+    }
+
     private func send() {
         guard canSend else { return }
-        let typed = draft
+        // Translation stage first: draft/bubble untouched until
+        // preview confirms (web sendInput).
+        if delegateTarget == nil, isTranslatablePane, translateStore.isEnabled,
+           !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let typed = draft
+            sending = true
+            Task {
+                do {
+                    if let content = try await translateStore.outgoingText(typed, chatKey: translateChatKey) {
+                        guard draft == typed else { error = "内容或会话已变化，未发送"; sending = false; return }
+                        if content != typed, translateEffective.previewBeforeSend {
+                            sending = false
+                            translatePreview = TranslatePreviewItem(original: typed, translated: content)
+                            return
+                        }
+                        sending = false
+                        performSend(typed: typed, content: content)
+                        return
+                    }
+                } catch {
+                    error = error.localizedDescription
+                    sending = false
+                    return
+                }
+                sending = false
+                performSend(typed: typed, content: typed)
+            }
+            return
+        }
+        performSend(typed: draft, content: draft)
+    }
+
+    private func performSend(typed: String, content: String) {
+        guard canSend || !typed.isEmpty else { return }
         let pending = attachments
         let target = delegateTarget
         sending = true
@@ -1912,9 +2033,16 @@ struct ChatView: View {
         // Optimistic bubble appears immediately; reconciled against
         // the real user message when the transcript catches up.
         let bubbleId = UUID()
+        var originalToken: UUID?
         if target == nil {
             optimistic.append(OptimisticMessage(id: bubbleId, text: typed,
                                                 state: .sending, createdAt: Date()))
+            if content != typed {
+                originalToken = translateStore.rememberOriginal(
+                    pane: pane.id, session: transcriptSessionId,
+                    messageIds: messages.map(\.id), anchorId: messages.last?.id,
+                    sentText: content, original: typed)
+            }
         }
         Task {
             do {
@@ -1935,21 +2063,22 @@ struct ChatView: View {
                     }
                     let line = "user uploaded file \u{201C}\(names.joined(separator: " & "))\u{201D}"
                     let text = typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? line : line + "\n\n" + typed
+                        ? line : line + "\n\n" + content
                     setOptimistic(bubbleId, text: text)
                     let resp = try await client.sendInput(pane: pane, text: text)
                     applySubmitResult(bubbleId, resp: resp)
                     attachments = []
                 } else if waiting {
-                    try await client.enqueue(pane: pane, text: typed)
+                    try await client.enqueue(pane: pane, text: content)
                     optimistic.removeAll { $0.id == bubbleId }
                     await refreshQueue()
                 } else {
-                    let resp = try await client.sendInput(pane: pane, text: typed)
+                    let resp = try await client.sendInput(pane: pane, text: content)
                     applySubmitResult(bubbleId, resp: resp)
                 }
                 error = nil
             } catch {
+                translateStore.forgetOriginal(token: originalToken)
                 if target == nil {
                     setOptimistic(bubbleId, state: .failed(error.localizedDescription))
                 } else {
@@ -1999,6 +2128,7 @@ struct ChatView: View {
     /// (trimmed-text match, each real id consumed once, 10-minute
     /// window so an identical old message cannot eat a new bubble).
     private func reconcileOptimistic() {
+        refreshOriginals()
         guard !optimistic.isEmpty else { return }
         let cutoff = Date().addingTimeInterval(-600)
         optimistic.removeAll { bubble in
@@ -2115,6 +2245,24 @@ struct ChatView: View {
                 .background(.quaternary, in: Capsule())
             }
             .buttonStyle(.plain)
+            if translateStore.isEnabled && isTranslatablePane {
+                Button {
+                    Task {
+                        do { try await translateStore.refresh(); showTranslateOptions = true }
+                        catch { self.error = error.localizedDescription }
+                    }
+                } label: {
+                    Text("译").font(.caption.weight(.semibold))
+                        .padding(.horizontal, 9).padding(.vertical, 4)
+                        .background(translateEffective.outgoing || translateEffective.autoIncoming
+                                    ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.12),
+                                    in: Capsule())
+                        .foregroundStyle(translateEffective.outgoing || translateEffective.autoIncoming
+                                         ? Color.accentColor : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("聊天翻译设置")
+            }
             Spacer()
             if waiting {
                 Text("忙碌 · 无附件发送入队").font(.caption2).foregroundStyle(.blue)
@@ -2996,6 +3144,12 @@ extension APIClient {
     }
 }
 
+struct TranslatePreviewItem: Identifiable {
+    let id = UUID()
+    let original: String
+    let translated: String
+}
+
 struct MessageRow: View, Equatable {
     // Closures/client are not render inputs; everything that
     // changes pixels is compared. Without this, every composer
@@ -3008,6 +3162,13 @@ struct MessageRow: View, Equatable {
             && lhs.highlightPieces == rhs.highlightPieces
             && lhs.highlightStrong == rhs.highlightStrong
             && lhs.themeRaw == rhs.themeRaw
+            && lhs.translation == rhs.translation
+            && lhs.translationHidden == rhs.translationHidden
+            && lhs.translationBusy == rhs.translationBusy
+            && lhs.translationView == rhs.translationView
+            && lhs.sentOriginal == rhs.sentOriginal
+            && lhs.sentView == rhs.sentView
+            && lhs.showTranslateButton == rhs.showTranslateButton
     }
 
     let client: APIClient
@@ -3019,6 +3180,14 @@ struct MessageRow: View, Equatable {
     var highlightStrong = false
     var onEdit: ((String) -> Void)?
     var onQuote: ((String) -> Void)?
+    var translation: String?
+    var translationHidden = false
+    var translationBusy = false
+    var translationView = "both"
+    var sentOriginal: String?
+    var sentView = "both"
+    var showTranslateButton = false
+    var onTranslate: (() -> Void)?
     /// 「复制全部」success feedback, reverts after 1.4s (web
     /// copyFeedback timer).
     @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
@@ -3182,6 +3351,10 @@ struct MessageRow: View, Equatable {
 
     private var userBubble: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let sentOriginal, sentView != "only" {
+                Text(sentOriginal).textSelection(.enabled)
+                Divider()
+            }
             if !attachmentNames.isEmpty {
                 attachmentChips
             }
@@ -3206,11 +3379,16 @@ struct MessageRow: View, Equatable {
     private var assistantBubble: some View {
         HStack(alignment: .bottom, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
-                MarkdownView(text: bodyText,
-                             highlightPieces: highlightPieces,
-                             highlightStrong: highlightStrong,                             imageResolver: resolveChatImage,
-
-                             onQuote: onQuote)
+                if !(translationView == "only" && translation != nil && !translationHidden) {
+                    MarkdownView(text: bodyText,
+                                 highlightPieces: highlightPieces,
+                                 highlightStrong: highlightStrong, imageResolver: resolveChatImage,
+                                 onQuote: onQuote)
+                }
+                if let translation, !translationHidden {
+                    Divider()
+                    MarkdownView(text: translation, onQuote: onQuote)
+                }
                 RelatedFilesView(client: client, pane: pane,
                                  text: bodyText)
             }
@@ -3288,6 +3466,13 @@ struct MessageRow: View, Equatable {
                         accessibility: "编辑后再次发送") {
                         onEdit?(message.text ?? "")
                     }
+                }
+                if showTranslateButton, message.role == "assistant", hasCopyableText {
+                    messageActionButton(
+                        title: translationBusy ? "翻译中…" : translation == nil ? "翻译" : translationHidden ? "显示译文" : translationView == "only" ? "查看原文" : "收起译文",
+                        systemImage: "character.bubble",
+                        tint: .secondary,
+                        accessibility: "翻译回复") { onTranslate?() }
                 }
                 if hasCopyableText {
                     messageActionButton(

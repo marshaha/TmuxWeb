@@ -9,6 +9,15 @@ import UIKit
 /// (direct = submitted into the target session by the server,
 /// draft = text handed back for the client to paste). A 409
 /// means the conversation moved under the preview: re-preview.
+///
+/// Main 0.111 modes, mirroring web/assets/chat-handoff.js:
+/// demand (default, like web) adds a revocable read-only MCP
+/// snapshot grant that activates on submission for 30 minutes;
+/// quick is excerpt-only (the pre-0.111 behaviour); smart sends
+/// the excerpt to a configured summary model, only after the
+/// explicit consent toggle, and the confirm reuses the
+/// previewed summary. Live grants for this source are listed
+/// from the options route and can be revoked here.
 struct HandoffView: View {
     let api: APIClient
     let sourcePane: Pane
@@ -16,8 +25,15 @@ struct HandoffView: View {
 
     @State private var targetId: String
     @State private var targetSearch = ""
+    @State private var mode: HandoffMode = .demand
+    @State private var models: [HandoffModelOption] = []
+    @State private var modelId = ""
+    @State private var consent = false
+    @State private var grants: [HandoffGrant] = []
+    @State private var optionsError: String?
+    @State private var revoking: Set<String> = []
     @State private var request = ""
-    @State private var plan: HandoffPlan?
+    @State private var plan: HandoffResult?
     @State private var draftText: String?
     @State private var notice: String?
     @State private var error: String?
@@ -71,9 +87,14 @@ struct HandoffView: View {
         request.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var selectedModel: HandoffModelOption? {
+        models.first { $0.id == modelId }
+    }
+
     private var canPreview: Bool {
         !busy && !targetId.isEmpty && !trimmedRequest.isEmpty
             && trimmedRequest.count <= 4000
+            && (mode != .smart || (!modelId.isEmpty && consent))
     }
 
     var body: some View {
@@ -150,6 +171,43 @@ struct HandoffView: View {
                     Text("共 \(targets.count) 个会话，当前显示 \(filteredTargets.count) 个。支持多词、引号短语、* 跨段与简繁匹配。")
                 }
             }
+            .disabled(busy)
+            Section {
+                Picker("交接方式", selection: $mode) {
+                    ForEach(HandoffMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                if mode == .smart {
+                    if models.isEmpty {
+                        Text("尚无可用摘要模型，请在交接主机配置 TMUXWEB_HANDOFF_MODELS。")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Picker("摘要模型", selection: $modelId) {
+                            ForEach(models) { model in
+                                Text(model.id).tag(model.id)
+                            }
+                        }
+                        Toggle(isOn: $consent) {
+                            Text("同意预览时将对话节选和工具状态发给该服务，可能产生费用。")
+                        }
+                    }
+                }
+                if let optionsError {
+                    Text(optionsError)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("交接方式")
+            } footer: {
+                if mode == .smart, let service = selectedModel?.serviceLabel {
+                    Text("摘要服务 · \(service)。\(mode.hint)")
+                } else {
+                    Text(mode.hint)
+                }
+            }
+            .disabled(busy)
             Section {
                 TextEditor(text: $request)
                     .frame(minHeight: 90)
@@ -157,6 +215,37 @@ struct HandoffView: View {
                 Text("交接请求")
             } footer: {
                 Text("\(trimmedRequest.count) / 4000 字。历史对话会随请求一起带到目标会话。")
+            }
+            .disabled(busy)
+            if !grants.isEmpty {
+                Section {
+                    ForEach(grants) { grant in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(grantTargetLabel(grant))
+                                    .lineLimit(1)
+                                Text(grantStatus(grant))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                Task { await revoke(grant) }
+                            } label: {
+                                if revoking.contains(grant.revision) {
+                                    ProgressView()
+                                } else {
+                                    Text("撤销")
+                                }
+                            }
+                            .disabled(revoking.contains(grant.revision))
+                        }
+                    }
+                } header: {
+                    Text("回查授权")
+                } footer: {
+                    Text("撤销后接收方不能再通过 MCP 回查快照；已经发到目标会话的文字不受影响。")
+                }
             }
             if let notice {
                 Section { Text(notice).foregroundStyle(.secondary) }
@@ -169,7 +258,10 @@ struct HandoffView: View {
                     Task { await preview() }
                 } label: {
                     if busy && plan == nil {
-                        ProgressView()
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text(mode == .smart ? "正在生成摘要…" : "正在读取两个会话…")
+                        }
                     } else {
                         Text(plan == nil ? "预览交接" : "重新预览")
                     }
@@ -196,22 +288,34 @@ struct HandoffView: View {
         }
         .navigationTitle("交接会话")
         .navigationBarTitleDisplayMode(.inline)
+        .task { await loadOptions() }
         .onChange(of: targetId) { _, _ in invalidatePlan() }
         .onChange(of: request) { _, _ in invalidatePlan() }
+        // Mode / model changes void the preview and, as on web,
+        // withdraw summary consent: consent is per service.
+        .onChange(of: mode) { _, _ in consent = false; invalidatePlan() }
+        .onChange(of: modelId) { _, _ in consent = false; invalidatePlan() }
+        .onChange(of: consent) { _, _ in invalidatePlan() }
     }
 
     @ViewBuilder
-    private func planSection(_ plan: HandoffPlan) -> some View {
+    private func planSection(_ plan: HandoffResult) -> some View {
         Section("预览") {
+            LabeledContent("交接方式",
+                           value: HandoffMode(rawValue: plan.mode ?? "")?.label ?? mode.label)
             LabeledContent("携带消息", value: "\(plan.count ?? 0) 条")
             LabeledContent("省略", value: "\(plan.omitted ?? 0) 条")
             LabeledContent("增量交接", value: (plan.incremental ?? false) ? "是（只带新增）" : "否")
             LabeledContent("历史不完整", value: (plan.limited ?? false) ? "是（更早的记录未带上）" : "否")
+            if plan.mode == HandoffMode.demand.rawValue {
+                LabeledContent("可回查快照",
+                               value: "\(plan.snapshotCount ?? 0) 条\((plan.snapshotLimited ?? false) ? "（部分历史）" : "")，提交后 30 分钟内可用")
+            }
             LabeledContent("投递方式",
                            value: (plan.direct ?? false) ? "直接交接（服务器代发）" : "生成草稿（手动粘贴）")
             if let history = plan.history, !history.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("历史节选")
+                    Text(plan.mode == HandoffMode.smart.rawValue ? "智能摘要" : "历史节选")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Text(String(history.prefix(2000)))
@@ -225,7 +329,8 @@ struct HandoffView: View {
                 }
                 .padding(.vertical, 4)
             } else {
-                Text("没有需要携带的历史对话。")
+                Text(plan.mode == HandoffMode.smart.rawValue
+                     ? "摘要为空。" : "没有需要携带的历史对话。")
                     .foregroundStyle(.secondary)
             }
             Button {
@@ -256,6 +361,53 @@ struct HandoffView: View {
         return pane.hasChat ? base : "\(base)（无对话记录）"
     }
 
+    private func grantTargetLabel(_ grant: HandoffGrant) -> String {
+        if let pane = panes.first(where: { $0.id == grant.target }) {
+            return targetLabel(pane)
+        }
+        return grant.target
+    }
+
+    private func grantStatus(_ grant: HandoffGrant) -> String {
+        grant.active
+            ? "可回查 · 剩余约 \(max(1, (grant.seconds + 59) / 60)) 分钟"
+            : "未提交 · 草稿发送后生效"
+    }
+
+    /// Models + live grants. Failure only disables smart and
+    /// hides the grants list (web toasts and continues); quick
+    /// and demand preview stay available.
+    private func loadOptions() async {
+        do {
+            let options = try await api.handoffOptions(source: sourcePane.id)
+            models = options.models
+            grants = options.grants
+            optionsError = nil
+            // Defaulting the model fires onChange, which voids a
+            // preview / draft; never do it over live content
+            // (e.g. the grants refresh after a demand draft).
+            if plan == nil, draftText == nil,
+               !models.contains(where: { $0.id == modelId }) {
+                modelId = models.first?.id ?? ""
+            }
+        } catch {
+            optionsError = "未能读取回查授权和模型，请稍后重试；快速 / 按需交接仍可预览。"
+        }
+    }
+
+    private func revoke(_ grant: HandoffGrant) async {
+        revoking.insert(grant.revision)
+        error = nil
+        do {
+            try await api.revokeHandoffGrant(revision: grant.revision)
+            grants.removeAll { $0.revision == grant.revision }
+            notice = "已撤销回查权限；已经发到目标会话的文字不受影响。"
+        } catch {
+            self.error = error.localizedDescription
+        }
+        revoking.remove(grant.revision)
+    }
+
     /// Any edit after previewing voids the pinned revision.
     private func invalidatePlan() {
         if plan != nil || draftText != nil {
@@ -276,6 +428,8 @@ struct HandoffView: View {
             plan = try await api.handoff(source: sourcePane.id,
                                          target: targetId,
                                          request: trimmedRequest,
+                                         mode: mode, model: modelId,
+                                         consent: consent,
                                          revision: "",
                                          delivery: "preview")
         } catch {
@@ -285,16 +439,21 @@ struct HandoffView: View {
         busy = false
     }
 
-    private func deliver(_ preview: HandoffPlan) async {
+    private func deliver(_ preview: HandoffResult) async {
         let direct = preview.direct ?? false
         busy = true
         error = nil
         notice = nil
         do {
+            // Repeat mode / model / consent exactly: the server
+            // signature covers them, and smart reuses the
+            // previewed summary instead of charging again. Any
+            // edit since preview already voided the plan above.
             let result = try await api.handoff(
                 source: sourcePane.id,
                 target: targetId,
                 request: trimmedRequest,
+                mode: mode, model: modelId, consent: consent,
                 revision: preview.revision ?? "",
                 delivery: direct ? "direct" : "draft")
             // Consume the preview so the same revision cannot be
@@ -303,12 +462,19 @@ struct HandoffView: View {
             if direct {
                 draftText = nil
                 notice = (result.submitted ?? false)
-                    ? "已直接交接到目标会话。"
+                    ? (mode == .demand
+                       ? "已直接交接到目标会话。接收方 30 分钟内可回查快照，可在「回查授权」中撤销。"
+                       : "已直接交接到目标会话。")
                     : "服务器已接受交接，但未确认提交，请到目标会话确认。"
             } else {
                 draftText = result.text ?? ""
-                notice = "草稿已生成，复制后粘贴到目标会话的输入框发送。"
+                notice = mode == .demand
+                    ? "草稿已生成，复制后粘贴到目标会话的输入框发送。请勿编辑签名草稿；发送后回查才生效，未提交的草稿 10 分钟后失效。"
+                    : "草稿已生成，复制后粘贴到目标会话的输入框发送。请勿编辑签名草稿，要修改请重新预览。"
             }
+            // A confirmed demand handoff now appears in the
+            // grants list (draft = 未提交, direct = active).
+            if mode == .demand { await loadOptions() }
         } catch {
             if case let APIError.http(code, _) = error, code == 409 {
                 plan = nil
