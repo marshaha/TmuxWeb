@@ -993,33 +993,36 @@ extension APIClient {
                 case codexPositionApproval = "codex_position_approval"
             }
         }
-        let tail: Tail
-        do {
-            tail = try await extSend(try extRequest(
-                "/api/panes/\(pane.encodedId)/tail",
-                query: [URLQueryItem(name: "lines", value: "12"),
-                        URLQueryItem(name: "color", value: "1")]))
-        } catch {
+        // Bounded re-reads only when the ticket is unreadable
+        // (federated capture lag / redraw briefly drops it, #32):
+        // initial read + up to 2 retries. A readable ticket whose
+        // state/revision truly changed aborts at once, no retry.
+        var fresh: PromptNavigation?
+        for attempt in 0...2 {
+            if attempt > 0 {
+                try? await Task.sleep(for: .milliseconds(600))
+            }
+            let read: PromptNavigation? = try? await {
+                let tail: Tail = try await extSend(try extRequest(
+                    "/api/panes/\(pane.encodedId)/tail",
+                    query: [URLQueryItem(name: "lines", value: "12"),
+                            URLQueryItem(name: "color", value: "1")]))
+                return tail.codexPositionApproval?.position
+            }()
+            guard let read, let state = read.state,
+                  let revision = read.commandRevision,
+                  read.snapshot != nil else { continue }
+            guard state == position.state,
+                  revision == commandRevision else {
+                throw PromptActionError.beforeSubmit(
+                    "命令或选项已变化，未提交。请重新核对。")
+            }
+            fresh = read
+            break
+        }
+        guard let fresh else {
             throw PromptActionError.beforeSubmit(
                 "未能核对原命令和当前选项，未提交。请重新核对。")
-        }
-        var fresh = tail.codexPositionApproval?.position
-        if fresh?.state != position.state
-            || fresh?.commandRevision != commandRevision {
-            // One bounded re-read: federated capture lag / redraw
-            // briefly drops or rehashes the ticket (#32).
-            try? await Task.sleep(for: .milliseconds(600))
-            if let retry: Tail = try? await extSend(try extRequest(
-                "/api/panes/\(pane.encodedId)/tail",
-                query: [URLQueryItem(name: "lines", value: "12"),
-                        URLQueryItem(name: "color", value: "1")])) {
-                fresh = retry.codexPositionApproval?.position
-            }
-        }
-        guard let fresh, fresh.state == position.state,
-              fresh.commandRevision == commandRevision else {
-            throw PromptActionError.beforeSubmit(
-                "命令或选项已变化，未提交。请重新核对。")
         }
         let reply: PromptPositionReply
         do {
