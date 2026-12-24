@@ -165,14 +165,14 @@ async def open_session(call, init, resume):
     return resume, result
 
 
-async def run(binary, *launch_args, owner=None):
+async def run(binary, *launch_args, owner=None, child_env=None):
     import readline
     launch_args, resume = resume_args(launch_args)
     owner = owner or Owner()
     pane, pid, path, listener = listener_paths(owner.provider)
     child = await asyncio.create_subprocess_exec(binary, *launch_args,"acp",stdin=asyncio.subprocess.PIPE,
                                                  stdout=asyncio.subprocess.PIPE,limit=MAX_FRAME,
-                                                 env=dict(os.environ,KIMI_CODE_NO_AUTO_UPDATE="1") if owner.provider == "kimi" else None)
+                                                 env=dict(os.environ,KIMI_CODE_NO_AUTO_UPDATE="1") if owner.provider == "kimi" else child_env)
     def write(message):
         child.stdin.write(encode(message))
     turn = None

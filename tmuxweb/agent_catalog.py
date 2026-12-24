@@ -164,7 +164,15 @@ def session_shell(command, keep_open, agent="", directory="", *, remote=False, s
     if not remote:
         command = claude_native_command(command)
     launch = command
-    if directory and agent in ("codex", "kimi", "claude"):
+    if command and Path(command[0]).name == "agy":
+        script = Path(__file__).with_name("agy_gateway.py").resolve()
+        if remote:
+            # Resolve the account on the destination. Only source code crosses SSH.
+            helper = render(["python3", "-I", "-c", script.read_text(encoding="utf-8"), *command])
+            launch = ["sh", "-c", f"if command -v python3 >/dev/null 2>&1; then {helper}; else {render(command)}; fi"]
+        else:
+            launch = [sys.executable, "-I", str(script), *command]
+    elif directory and agent in ("codex", "kimi", "claude"):
         if remote and supervisor:
             launch = ["python3", "-I", "-c", _remote_trust_source(), agent, directory, *command]
         elif remote:

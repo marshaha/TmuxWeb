@@ -12,6 +12,7 @@ import chat_ipc
 from chat_ipc import encode, string
 from kimi_acp import Owner, run
 from transcript_reader import ToolSteps
+from tmuxweb.agy_gateway import gateway_models, launch_config
 
 
 CONVERSATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -53,8 +54,10 @@ class Antigravity(Owner):
     provider = "agy"
     label = "Antigravity"
 
-    def __init__(self, resume=None):
+    def __init__(self, resume=None, *, default_model="", allowed_models=None):
         super().__init__()
+        self.default_model = "" if resume else default_model
+        self.allowed_models = allowed_models
         self.replaying = resume
         self.messages = deque()
         self.steps = ToolSteps()
@@ -86,10 +89,15 @@ class Antigravity(Owner):
         for item in (catalog.get("availableModels") or [])[:256]:
             identifier = item.get("modelId") if isinstance(item, dict) else None
             if (isinstance(identifier, str) and 0 < len(identifier) <= 80 and identifier.isprintable()
+                    and (not self.allowed_models or identifier in self.allowed_models)
                     and identifier not in self.models):
                 self.models.append(identifier)
         current = catalog.get("currentModelId")
         self.current = current if current in self.models else ""
+        # agy ACP can select the first advertised model instead of the CLI default.
+        if self.default_model in self.models and self.current != self.default_model:
+            await asyncio.wait_for(call("session/set_model", dict(sessionId=sid, modelId=self.default_model)), 6)
+            self.current = self.default_model
         return sid, result
 
     async def model(self, call, action, busy):
@@ -182,7 +190,10 @@ class Antigravity(Owner):
 
 if __name__ == "__main__":
     try:
-        asyncio.run(run(sys.argv[1], owner=Antigravity(conversation(sys.argv[2:]))))
+        env, default = launch_config()
+        owner = Antigravity(conversation(sys.argv[2:]), default_model=default,
+                            allowed_models=gateway_models(env))
+        asyncio.run(run(sys.argv[1], owner=owner, child_env=env))
     except (OSError, ValueError, asyncio.TimeoutError, KeyError):
         print("Antigravity ACP 未连接。请先在本机运行 agy 登录，并检查会话 ID。", file=sys.stderr)
         sys.exit(1)

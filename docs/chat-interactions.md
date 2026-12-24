@@ -104,6 +104,10 @@ Linux 本机新建 Claude Code 终端或 Bot 对话默认保留原生界面。�
 
 在运行 TmuxWeb 的 Linux 主机上先运行 `agy` 完成登录。选择「新建 tmux 会话 → Antigravity CLI (agy)」，默认打开原生终端。选择「结构化 Chat」后，TmuxWeb 使用 [Antigravity ACP](https://antigravity.google/docs/cli/acp/) 连接当前会话，展示文本、最近一轮工具状态和 ACP 支持的选项审批。模型菜单读取当前会话的模型，切换仅作用于此会话。
 
+使用自定义网关时，优先采用目标主机启动环境中的 `AGY_LLM_GATEWAY_*` 配置。环境中完全没有这些变量时，启动器可读取当前用户拥有、组和其他人不可写的普通文件 `~/.zshrc`，仅接受 HTTPS 网关和指定字段的静态 `export`，支持用 `$MM_API_KEY` 引用同文件前面导出的密钥。不会执行启动脚本、别名或命令替换。密钥通过 agy 子进程环境传递。远程主机需要 Python 3 才能使用此回退。
+
+新会话优先使用 `~/.gemini/antigravity-cli/settings.json` 的 `defaultModel`，其次使用网关的 `TIER_PRO`，仅选择网关列表中存在的模型。已指定网关模型列表时，ACP 模型菜单只显示网关和当前会话都支持的模型。原生显式选择和已有会话的模型保持不变。
+
 结构化终端显示会话 ID。结束会话后，在相同工作目录新建结构化 Chat 并填写 `--conversation ID`，可从 ACP 载入原对话。也可在原生终端用 `agy --conversation ID` 打开。请勿同时启动两个写入同一对话的客户端。登录、原生 TUI 专用交互和未支持的请求请用终端模式。
 
 TmuxWeb 不扫描 Antigravity 私有对话库，不保存第二份聊天文件。内存中只保留最近 500 条消息，单条上限 256 Ki 个字符，每次传输最多约 2 MiB 文本。现有原生 agy 窗格不会自动转换。此版本不提供 agy 自动休眠、Bot 或运行中界面切换。
