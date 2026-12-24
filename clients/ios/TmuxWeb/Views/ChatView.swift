@@ -189,6 +189,11 @@ struct ChatView: View {
     @State private var queueItems: [QueueItem] = []
     @State private var showAnswer = false
     @StateObject private var translateStore: TranslationStore
+    /// 0.118 direct-translate jobs live outside the view so a
+    /// failed bubble survives pane switches for resend/remove
+    /// (web pendingMessages); it publishes only on direct
+    /// status transitions, never per keystroke.
+    @ObservedObject private var directStore = DirectSendStore.shared
     @State private var showTranslateOptions = false
     @State private var translatePreview: TranslatePreviewItem?
     @State private var replyTranslations: [String: String] = [:]
@@ -229,6 +234,17 @@ struct ChatView: View {
     // Optimistic bubbles + resend state machine.
     @State private var optimistic: [OptimisticMessage] = []
     @State private var consumedRealIds: Set<String> = []
+
+    /// Local optimistic bubbles merged with this pane's
+    /// direct-translate bubbles in submission order (web's
+    /// single pendingMessages map). Both lists are tiny.
+    private var displayedOptimistic: [OptimisticMessage] {
+        let direct = directStore.bubbles(paneId: pane.id)
+        if direct.isEmpty { return optimistic }
+        if optimistic.isEmpty { return direct }
+        return (optimistic + direct)
+            .sorted { $0.createdAt < $1.createdAt }
+    }
 
     // History paging / scroll anchoring.
     @State private var limit = 200
@@ -708,10 +724,14 @@ struct ChatView: View {
                                     .id(item.id)
                             }
                         }
-                        ForEach(optimistic) { bubble in
-                            OptimisticRow(bubble: bubble) {
-                                resendOptimistic(bubble)
-                            }
+                        ForEach(displayedOptimistic) { bubble in
+                            OptimisticRow(
+                                bubble: bubble,
+                                onResend: { resendBubble(bubble) },
+                                onRemove: bubble.direct == nil ? nil : {
+                                    directStore.remove(
+                                        paneId: pane.id, id: bubble.id)
+                                })
                             .id(bubble.id.uuidString)
                         }
                         ForEach(openQuestions) { question in
@@ -732,7 +752,7 @@ struct ChatView: View {
                         // 0.102.0: one activity card at the tail of
                         // the latest turn only; sending the next
                         // message (optimistic) removes it at once.
-                        if optimistic.isEmpty, let steps = toolSteps,
+                        if displayedOptimistic.isEmpty, let steps = toolSteps,
                            let items = steps.items, !items.isEmpty,
                            steps.anchor == messages.last(where: {
                                $0.role == "user" })?.id {
@@ -907,6 +927,12 @@ struct ChatView: View {
                     unseenCount = 0
                     if !scrollBox.scrollToBottom(animated: true) { proxy.scrollTo("chat-bottom", anchor: .bottom) }
                 }
+                .onChange(of: directStore.bubblesByPane[pane.id]?.count ?? 0) {
+                    pinnedToBottom = true
+                    atBottom = true
+                    unseenCount = 0
+                    if !scrollBox.scrollToBottom(animated: true) { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+                }
                 if !atBottom && !pinnedToBottom {
                     Button {
                         repinToLatest(proxy: proxy,
@@ -1008,7 +1034,8 @@ struct ChatView: View {
                     }
                 }
                 }
-                if emptySession && messages.isEmpty && optimistic.isEmpty
+                if emptySession && messages.isEmpty
+                    && displayedOptimistic.isEmpty
                     && !isShellChatPane {
                     emptySessionNotice
                 }
@@ -1271,6 +1298,22 @@ struct ChatView: View {
             // Generation finished: hand the keyboard back so the
             // next message needs no manual tap to activate.
             if !nowWaiting { refocusComposer() }
+            directStore.noteWaiting(paneId: pane.id,
+                                    waiting: nowWaiting)
+        }
+        // Direct-translate jobs may only deliver while this
+        // pane's Chat is on screen (web active()): leaving
+        // stops an undelivered job, its bubble stays in the
+        // store for resend/remove on return.
+        .onAppear {
+            directStore.activate(paneId: pane.id,
+                                 chatKey: translateChatKey,
+                                 waiting: waiting)
+        }
+        .onDisappear { directStore.deactivate(paneId: pane.id) }
+        .onChange(of: transcriptSessionId) {
+            directStore.updateChatKey(paneId: pane.id,
+                                      chatKey: translateChatKey)
         }
         .task { await pollLoop() }
         .task { await pollRelayLedger() }
@@ -1758,6 +1801,20 @@ struct ChatView: View {
                     plusRow("模型管理 · \(chipText)", "cpu") {
                         showModels = true
                     }
+                    if translateStore.isEnabled && isTranslatablePane {
+                        // Immersive has no model/译 chip row; this
+                        // is where direct mode gets switched on.
+                        plusRow("聊天翻译设置", "character.bubble") {
+                            Task {
+                                do {
+                                    try await translateStore.refresh()
+                                    showTranslateOptions = true
+                                } catch {
+                                    self.error = error.localizedDescription
+                                }
+                            }
+                        }
+                    }
                     plusRow(showComposerTools ? "收起工具行" : "快捷语 / 命令",
                             "slider.horizontal.3") {
                         showComposerTools.toggle()
@@ -1992,10 +2049,17 @@ struct ChatView: View {
     private func send() {
         guard canSend else { return }
         // Translation stage first: draft/bubble untouched until
-        // preview confirms (web sendInput).
+        // preview confirms (web sendInput) — except direct
+        // mode (0.118), which shows the original at once,
+        // clears the composer and translates in the bubble.
         if delegateTarget == nil, isTranslatablePane, translateStore.isEnabled,
            !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let typed = draft
+            if translateStore.isDirectMode(text: typed,
+                                           chatKey: translateChatKey) {
+                startDirect(typed: typed)
+                return
+            }
             sending = true
             Task {
                 do {
@@ -2021,6 +2085,63 @@ struct ChatView: View {
             return
         }
         performSend(typed: draft, content: draft)
+    }
+
+    /// 0.118 direct send (web startDirect): the original
+    /// bubble and its translation status appear immediately,
+    /// the composer (and attachment strip) clear for the
+    /// next message, and the job serializes behind earlier
+    /// direct sends to this pane. `sending` stays false —
+    /// the composer is never blocked by a translating bubble.
+    private func startDirect(typed: String) {
+        guard typed.count <= 16000 else {
+            error = "单条翻译最多 16000 字"
+            return
+        }
+        // Attachments are already uploaded; the job owns the
+        // announcement line, never the live composer (web
+        // prompt). Their presence also means direct input
+        // even while busy, like performSend.
+        let names = attachments.compactMap { item -> String? in
+            if case .uploaded(let serverName) = item.state {
+                return serverName
+            }
+            return nil
+        }
+        let prompt = names.isEmpty ? ""
+            : "user uploaded file \u{201C}\(names.joined(separator: " & "))\u{201D}"
+        attachments = []
+        draft = ""
+        error = nil
+        directStore.submit(
+            client: client, pane: pane,
+            translateStore: translateStore,
+            typed: typed, prompt: prompt,
+            chatKey: translateChatKey,
+            session: transcriptSessionId,
+            messageIds: messages.map(\.id),
+            anchorId: messages.last?.id,
+            waiting: waiting)
+        refocusComposer()
+    }
+
+    private func resendBubble(_ bubble: OptimisticMessage) {
+        guard bubble.direct != nil else {
+            resendOptimistic(bubble)
+            return
+        }
+        // Fresh snapshot + this view's translation store; a
+        // delivery failure reuses its exact translation, a
+        // translation failure retranslates (web scheduleDirect).
+        directStore.resend(
+            paneId: pane.id, id: bubble.id,
+            client: client, pane: pane,
+            translateStore: translateStore,
+            chatKey: translateChatKey,
+            session: transcriptSessionId,
+            messageIds: messages.map(\.id),
+            anchorId: messages.last?.id,
+            waiting: waiting)
     }
 
     private func performSend(typed: String, content: String) {
@@ -2068,7 +2189,9 @@ struct ChatView: View {
                     let resp = try await client.sendInput(pane: pane, text: text)
                     applySubmitResult(bubbleId, resp: resp)
                     attachments = []
-                } else if waiting {
+                } else if waiting || directStore.isBusy(paneId: pane.id) {
+                    // isBusy bridges the poll lag after a direct
+                    // delivery (web sets waiting synchronously).
                     try await client.enqueue(pane: pane, text: content)
                     optimistic.removeAll { $0.id == bubbleId }
                     await refreshQueue()
@@ -2129,6 +2252,7 @@ struct ChatView: View {
     /// window so an identical old message cannot eat a new bubble).
     private func reconcileOptimistic() {
         refreshOriginals()
+        directStore.reconcile(paneId: pane.id, messages: messages)
         guard !optimistic.isEmpty else { return }
         let cutoff = Date().addingTimeInterval(-600)
         optimistic.removeAll { bubble in
@@ -2252,13 +2376,17 @@ struct ChatView: View {
                         catch { self.error = error.localizedDescription }
                     }
                 } label: {
+                    // 0.118: rounded tint, background about a
+                    // third shorter, tap area kept (frame).
                     Text("译").font(.caption.weight(.semibold))
-                        .padding(.horizontal, 9).padding(.vertical, 4)
+                        .padding(.horizontal, 9).padding(.vertical, 2)
                         .background(translateEffective.outgoing || translateEffective.autoIncoming
                                     ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.12),
                                     in: Capsule())
                         .foregroundStyle(translateEffective.outgoing || translateEffective.autoIncoming
                                          ? Color.accentColor : Color.secondary)
+                        .frame(minWidth: 34, minHeight: 28)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("聊天翻译设置")
@@ -3725,23 +3853,58 @@ private struct ShareSheet: UIViewControllerRepresentable {
 
 // MARK: - Optimistic bubbles
 
+/// Everything a 0.118 direct-translate job owns, snapshotted
+/// at submit (web direct object): the typed original, the
+/// attachment announcement line, and the chat identity the
+/// delivery must still match. `translated` is filled once
+/// and reused verbatim by an explicit resend after a
+/// delivery failure — only the translation request is safe
+/// to replay, never a guessed retranslation.
+struct DirectSendPayload {
+    var typed: String
+    var prompt: String
+    var chatKey: String
+    var session: String?
+    var messageIds: [String]
+    var anchorId: String?
+    var waitingAtSubmit: Bool
+    var translated: String?
+
+    /// What the bubble shows before translation lands.
+    var display: String {
+        prompt.isEmpty ? typed : prompt + "\n\n" + typed
+    }
+}
+
 struct OptimisticMessage: Identifiable {
     enum State {
         case sending
         case submitted
         case retrying(presses: Int)
         case failed(String)
+        /// Direct only: queued behind an earlier direct send
+        /// to the same pane, translating, or retrying the
+        /// translation (retry = extra attempt, 1...3).
+        case translating(queued: Bool, retry: Int)
+        /// Direct only: translation never delivered; the
+        /// original was not sent. Resend or remove.
+        case translateFailed(String)
     }
 
     let id: UUID
     var text: String
     var state: State
     let createdAt: Date
+    var direct: DirectSendPayload? = nil
+    /// Original shown above the translation once delivered
+    /// (web tr-original; only when the original cache is on).
+    var originalText: String? = nil
 }
 
 struct OptimisticRow: View {
     let bubble: OptimisticMessage
     var onResend: () -> Void
+    var onRemove: (() -> Void)? = nil
 
     var body: some View {
         // Same iMessage bubble as a landed user message.
@@ -3749,19 +3912,31 @@ struct OptimisticRow: View {
             Spacer(minLength: 56)
             VStack(alignment: .trailing, spacing: 3) {
                 if !bubble.text.isEmpty {
-                    MarkdownView(text: bubble.text)
-                        .foregroundStyle(Color.twLabel)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .glassUserBubble(failed: isFailed)
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let original = bubble.originalText,
+                           original != bubble.text {
+                            Text(original).textSelection(.enabled)
+                            Divider()
+                        }
+                        MarkdownView(text: bubble.text)
+                    }
+                    .foregroundStyle(Color.twLabel)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .glassUserBubble(failed: isFailed)
                 }
                 HStack(spacing: 6) {
                     statusLabel
                     Text(bubble.createdAt, format: .dateTime.hour().minute())
                         .font(.caption2.monospaced()).foregroundStyle(.tertiary)
-                    if case .failed = bubble.state {
+                    if isResendable {
                         Button("重发", action: onResend)
                             .font(.caption.weight(.semibold))
+                    }
+                    if isResendable, let onRemove {
+                        Button("移除", action: onRemove)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -3770,20 +3945,38 @@ struct OptimisticRow: View {
     }
 
     private var isFailed: Bool {
-        if case .failed = bubble.state { return true }
-        return false
+        switch bubble.state {
+        case .failed, .translateFailed: return true
+        default: return false
+        }
+    }
+
+    private var isResendable: Bool {
+        switch bubble.state {
+        case .failed, .translateFailed: return true
+        default: return false
+        }
     }
 
     private var isPending: Bool {
         switch bubble.state {
-        case .sending, .retrying: return true
-        case .submitted, .failed: return false
+        case .sending, .retrying, .translating: return true
+        case .submitted, .failed, .translateFailed: return false
         }
     }
 
     @ViewBuilder
     private var statusLabel: some View {
         switch bubble.state {
+        case .translating(let queued, let retry):
+            HStack(spacing: 3) {
+                ProgressView().controlSize(.mini)
+                Text(retry > 0 ? "翻译重试 \(retry)/3"
+                     : queued ? "等待翻译" : "翻译中…")
+            }
+            .font(.caption2).foregroundStyle(.secondary)
+            .accessibilityLabel(retry > 0 ? "翻译重试 \(retry)/3"
+                                : queued ? "等待翻译" : "翻译中")
         case .sending:
             HStack(spacing: 3) {
                 ProgressView().controlSize(.mini)
@@ -3799,10 +3992,315 @@ struct OptimisticRow: View {
                 Text(presses > 0 ? "服务器重试发送中（第 \(presses) 次）…" : "服务器重试发送中…")
             }
             .font(.caption2).foregroundStyle(.orange)
-        case .failed(let reason):
+        case .failed(let reason), .translateFailed(let reason):
             Label(reason, systemImage: "exclamationmark.triangle.fill")
                 .font(.caption2).foregroundStyle(.red)
                 .lineLimit(2)
+        }
+    }
+}
+
+/// 0.118 direct-translate sends, mirroring web directSends +
+/// pendingMessages: one serial chain per pane (translation
+/// and the handoff to input/queue both inside the chain, so
+/// same-pane order is submission order), bubbles kept in
+/// app-session memory so leaving the pane stops an
+/// undelivered job but keeps it resendable on return, and
+/// nothing persisted — an app restart drops pending direct
+/// sends like a web page refresh. Main-actor only; it
+/// publishes solely on bubble transitions (submit, retry
+/// label, delivery, failure), so typing never pays for it.
+@MainActor
+final class DirectSendStore: ObservableObject {
+    static let shared = DirectSendStore()
+
+    @Published private(set) var bubblesByPane:
+        [String: [OptimisticMessage]] = [:]
+
+    private var tails: [String: Task<Void, Never>] = [:]
+    private var tailTokens: [String: UUID] = [:]
+    /// The pane whose Chat is on screen and its chat key;
+    /// a job may deliver only while both still match.
+    private var activePaneId: String?
+    private var activeChatKey: String?
+    /// Panes a direct delivery just made busy, bridging the
+    /// transcript poll lag (web sets waiting synchronously).
+    /// Expiry only matters when waiting was never observed:
+    /// by then the view's own waiting flag owns the decision.
+    private var busyUntil: [String: Date] = [:]
+    private var consumedRealIds: [String: Set<String>] = [:]
+
+    func bubbles(paneId: String) -> [OptimisticMessage] {
+        bubblesByPane[paneId] ?? []
+    }
+
+    func isBusy(paneId: String) -> Bool {
+        (busyUntil[paneId] ?? .distantPast) > Date()
+    }
+
+    func activate(paneId: String, chatKey: String, waiting: Bool) {
+        activePaneId = paneId
+        activeChatKey = chatKey
+        if !waiting { busyUntil[paneId] = nil }
+    }
+
+    func deactivate(paneId: String) {
+        // A pane swap activates the new pane before the old
+        // view disappears; only clear our own activation.
+        guard activePaneId == paneId else { return }
+        activePaneId = nil
+        activeChatKey = nil
+    }
+
+    func updateChatKey(paneId: String, chatKey: String) {
+        if activePaneId == paneId { activeChatKey = chatKey }
+    }
+
+    func noteWaiting(paneId: String, waiting: Bool) {
+        if !waiting { busyUntil[paneId] = nil }
+    }
+
+    /// Web dismiss: only a failed direct bubble can be
+    /// removed, never one still translating or delivering.
+    func remove(paneId: String, id: UUID) {
+        guard let bubble = bubbles(paneId: paneId)
+            .first(where: { $0.id == id }),
+              bubble.direct != nil else { return }
+        switch bubble.state {
+        case .failed, .translateFailed:
+            bubblesByPane[paneId]?.removeAll { $0.id == id }
+            if bubblesByPane[paneId]?.isEmpty == true {
+                bubblesByPane[paneId] = nil
+            }
+        default:
+            return
+        }
+    }
+
+    func submit(client: APIClient, pane: Pane,
+                translateStore: TranslationStore,
+                typed: String, prompt: String,
+                chatKey: String, session: String?,
+                messageIds: [String], anchorId: String?,
+                waiting: Bool) {
+        let payload = DirectSendPayload(
+            typed: typed, prompt: prompt, chatKey: chatKey,
+            session: session, messageIds: messageIds,
+            anchorId: anchorId, waitingAtSubmit: waiting,
+            translated: nil)
+        let bubble = OptimisticMessage(
+            id: UUID(), text: payload.display,
+            state: .translating(queued: tails[pane.id] != nil,
+                                retry: 0),
+            createdAt: Date(), direct: payload)
+        bubblesByPane[pane.id, default: []].append(bubble)
+        schedule(paneId: pane.id, id: bubble.id, client: client,
+                 pane: pane, translateStore: translateStore)
+    }
+
+    /// Explicit resend of a failed direct bubble: refresh the
+    /// snapshot from the live view, keep any translation a
+    /// delivery failure already produced, rejoin the pane's
+    /// serial chain at the back.
+    func resend(paneId: String, id: UUID,
+                client: APIClient, pane: Pane,
+                translateStore: TranslationStore,
+                chatKey: String, session: String?,
+                messageIds: [String], anchorId: String?,
+                waiting: Bool) {
+        guard var bubble = bubbles(paneId: paneId)
+            .first(where: { $0.id == id }),
+              var payload = bubble.direct else { return }
+        switch bubble.state {
+        case .failed, .translateFailed: break
+        default: return
+        }
+        payload.chatKey = chatKey
+        payload.session = session
+        payload.messageIds = messageIds
+        payload.anchorId = anchorId
+        payload.waitingAtSubmit = waiting
+        bubble.direct = payload
+        bubble.text = payload.display
+        bubble.originalText = nil
+        bubble.state = .translating(queued: tails[paneId] != nil,
+                                    retry: 0)
+        replace(paneId: paneId, bubble: bubble)
+        schedule(paneId: paneId, id: id, client: client,
+                 pane: pane, translateStore: translateStore)
+    }
+
+    /// Drop delivered direct bubbles whose real user message
+    /// arrived. Translating / failed bubbles never reconcile
+    /// (web reconcilePending exclusions): a failure stays
+    /// until the user resends or removes it.
+    func reconcile(paneId: String, messages: [ChatMessage]) {
+        guard var rows = bubblesByPane[paneId], !rows.isEmpty
+        else { return }
+        let cutoff = Date().addingTimeInterval(-600)
+        var consumed = consumedRealIds[paneId] ?? []
+        let before = rows.count
+        rows.removeAll { bubble in
+            switch bubble.state {
+            case .sending, .submitted, .retrying: break
+            default: return false
+            }
+            guard bubble.createdAt > cutoff else { return false }
+            let wanted = bubble.text.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            guard let match = messages.first(where: { msg in
+                msg.role == "user" && !consumed.contains(msg.id)
+                    && (msg.text ?? "").trimmingCharacters(
+                        in: .whitespacesAndNewlines) == wanted
+            }) else { return false }
+            consumed.insert(match.id)
+            return true
+        }
+        guard rows.count != before else { return }
+        consumedRealIds[paneId] = consumed
+        bubblesByPane[paneId] = rows.isEmpty ? nil : rows
+    }
+
+    private func schedule(paneId: String, id: UUID,
+                          client: APIClient, pane: Pane,
+                          translateStore: TranslationStore) {
+        let previous = tails[paneId]
+        let token = UUID()
+        tailTokens[paneId] = token
+        tails[paneId] = Task { @MainActor in
+            await previous?.value
+            await self.run(paneId: paneId, id: id, client: client,
+                           pane: pane,
+                           translateStore: translateStore)
+            if self.tailTokens[paneId] == token {
+                self.tails[paneId] = nil
+                self.tailTokens[paneId] = nil
+            }
+        }
+    }
+
+    private func replace(paneId: String, bubble: OptimisticMessage) {
+        guard let idx = bubblesByPane[paneId]?
+            .firstIndex(where: { $0.id == bubble.id }) else { return }
+        bubblesByPane[paneId]?[idx] = bubble
+    }
+
+    private func update(paneId: String, id: UUID,
+                        _ mutate: (inout OptimisticMessage) -> Void) {
+        guard var bubble = bubblesByPane[paneId]?
+            .first(where: { $0.id == id }) else { return }
+        mutate(&bubble)
+        replace(paneId: paneId, bubble: bubble)
+    }
+
+    private func run(paneId: String, id: UUID,
+                     client: APIClient, pane: Pane,
+                     translateStore: TranslationStore) async {
+        guard let bubble = bubbles(paneId: paneId)
+            .first(where: { $0.id == id }),
+              let payload = bubble.direct else { return }
+        // No longer queued once the chain reaches this job.
+        update(paneId: paneId, id: id) {
+            $0.state = .translating(queued: false, retry: 0)
+        }
+        // Web active(): same pane still selected, same chat
+        // key, direct mode still in effect. A payload sent
+        // before the session id was known (pid key) matches
+        // on pane alone until delivery pins the session.
+        let isActive: @MainActor () -> Bool = { [weak self] in
+            guard let self, self.activePaneId == paneId else {
+                return false
+            }
+            if payload.session != nil,
+               self.activeChatKey != payload.chatKey {
+                return false
+            }
+            return translateStore.isDirectMode(
+                text: payload.typed,
+                chatKey: self.activeChatKey ?? payload.chatKey)
+        }
+        var delivering = false
+        var originalToken: UUID?
+        do {
+            let content: String
+            if let translated = payload.translated {
+                // Explicit delivery retries reuse the exact
+                // translation (web runDirect).
+                content = translated
+            } else {
+                content = try await translateStore.translateDirect(
+                    text: payload.typed, isActive: isActive,
+                    onRetry: { [weak self] retry in
+                        self?.update(paneId: paneId, id: id) {
+                            $0.state = .translating(queued: false,
+                                                    retry: retry)
+                        }
+                    })
+                update(paneId: paneId, id: id) {
+                    $0.direct?.translated = content
+                }
+            }
+            guard isActive() else {
+                throw TranslationError.message("对话或翻译设置已变化")
+            }
+            let text = payload.prompt.isEmpty
+                ? content : payload.prompt + "\n\n" + content
+            originalToken = translateStore.rememberOriginal(
+                pane: paneId, session: payload.session,
+                messageIds: payload.messageIds,
+                anchorId: payload.anchorId,
+                sentText: text, original: payload.typed)
+            update(paneId: paneId, id: id) {
+                $0.text = text
+                $0.originalText = originalToken == nil
+                    ? nil : payload.typed
+                $0.state = .sending
+            }
+            delivering = true
+            if payload.prompt.isEmpty,
+               payload.waitingAtSubmit || isBusy(paneId: paneId) {
+                // Busy: the existing server queue owns it from
+                // here; the bubble leaves like web's 已排队.
+                try await client.enqueue(pane: pane, text: text)
+                busyUntil[paneId] = Date().addingTimeInterval(90)
+                bubblesByPane[paneId]?.removeAll { $0.id == id }
+                if bubblesByPane[paneId]?.isEmpty == true {
+                    bubblesByPane[paneId] = nil
+                }
+            } else {
+                busyUntil[paneId] = Date().addingTimeInterval(90)
+                let resp = try await client.sendInput(
+                    pane: pane, text: text)
+                update(paneId: paneId, id: id) {
+                    if resp.submitted == false {
+                        $0.state = (resp.retrying == true
+                                    || resp.status == "retrying")
+                            ? .retrying(presses: 0)
+                            : .failed("已粘贴但未提交（\(resp.status ?? "pasted_not_submitted")），点重发")
+                    } else {
+                        $0.state = .submitted
+                    }
+                }
+            }
+        } catch {
+            translateStore.forgetOriginal(token: originalToken)
+            if delivering {
+                // The outcome is unknown; never auto-retry a
+                // delivery (web 发送未确认，请核对后重发).
+                update(paneId: paneId, id: id) {
+                    $0.state = .failed("发送未确认，请核对后重发")
+                }
+            } else {
+                let status = (error as? APIError)?.statusCode
+                let reason = !isActive()
+                    ? "会话或设置已变化，未发送"
+                    : (status.map { (400..<500).contains($0) } == true
+                       ? error.localizedDescription
+                       : "翻译失败，未发送")
+                update(paneId: paneId, id: id) {
+                    $0.state = .translateFailed(reason)
+                }
+            }
         }
     }
 }

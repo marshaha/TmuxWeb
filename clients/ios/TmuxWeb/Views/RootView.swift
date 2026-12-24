@@ -4468,7 +4468,10 @@ struct PaneDetailView: View {
         .toolbar {
             if !immersive {
             twCompactItem(placement: .topBarTrailing) {
-                toolsMenu
+                HStack(spacing: 2) {
+                    handoffButton
+                    toolsMenu
+                }
             }
             }
         }
@@ -4634,6 +4637,10 @@ struct PaneDetailView: View {
                 .accessibilityHint("双击改对话名")
             modeSwitch
             Spacer(minLength: 0)
+            // 0.119: 🤝🏻 handoff sits in the top bar (web:
+            // right of share, which lives in … here); the
+            // same entry stays in … for compact 更多操作.
+            handoffButton
             // Share/files/Git etc. live in … right of
             // Chat|终端; composer + is attachments/model only.
             toolsMenu
@@ -4686,6 +4693,21 @@ struct PaneDetailView: View {
         return top >= 54 ? -5 : 2
     }
 
+    /// 0.119 top-bar handoff entry; disabled for non-agent
+    /// panes exactly like web's #handoff-open.
+    private var handoffButton: some View {
+        Button { showHandoff = true } label: {
+            Text("🤝🏻")
+                .font(.system(size: 15))
+                .frame(width: 24, height: 30)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!currentPane.isHandoffAgent)
+        .opacity(currentPane.isHandoffAgent ? 1 : 0.35)
+        .accessibilityLabel("交接到其他会话")
+    }
+
     private var toolsMenu: some View {
         Menu {
             if tab == .chat {
@@ -4709,14 +4731,16 @@ struct PaneDetailView: View {
             Button { showShares = true } label: {
                 Label("分享", systemImage: "link")
             }
+            Button { showHandoff = true } label: {
+                Label("🤝🏻 交接到其他会话",
+                      systemImage: "arrowshape.turn.up.right")
+            }
+            .disabled(!currentPane.isHandoffAgent)
             Button { showActions = true } label: {
                 Label("窗格管理", systemImage: "slider.horizontal.3")
             }
             Button { showGit = true } label: {
                 Label("Git", systemImage: "arrow.triangle.branch")
-            }
-            Button { showHandoff = true } label: {
-                Label("交接会话", systemImage: "arrowshape.turn.up.right")
             }
             Button { showDiffReview = true } label: {
                 Label("Diff 审查", systemImage: "doc.text.magnifyingglass")

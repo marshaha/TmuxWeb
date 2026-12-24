@@ -193,6 +193,19 @@ struct Pane: Decodable, Identifiable, Hashable {
 
     var isBot: Bool { botChat != nil && !(botChat ?? "").isEmpty }
 
+    /// Web isAgentPane / handoff target filter: a provider or
+    /// an agent command. Bot chats count even before their
+    /// provider is reported — they are explicit handoff
+    /// targets/compressors in 0.119.
+    var isHandoffAgent: Bool {
+        if isBot { return true }
+        if let provider, !provider.isEmpty { return true }
+        let command = (command ?? "").lowercased()
+        return ["claude", "codex", "kimi", "python", "hermes",
+                "gemini", "opencode"]
+            .contains { command.hasPrefix($0) }
+    }
+
     var hasChat: Bool { capabilities?.transcript ?? (provider != nil) }
 
     /// Chat can be opened manually even without a transcript:

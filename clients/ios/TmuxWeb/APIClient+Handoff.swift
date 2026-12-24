@@ -1,33 +1,47 @@
 import Foundation
 
-// Chat handoff, main 0.111 surface: three modes (quick excerpt,
-// demand = excerpt + revocable read-only MCP snapshot grant,
-// smart = opt-in model summary), the options route (summary
+// Chat handoff, main 0.111 + 0.119 surface: four modes
+// (quick excerpt, demand = excerpt + revocable read-only MCP
+// snapshot grant, smart = opt-in model summary — defaulting
+// to the server APIRouter DeepSeek Flash alias the options
+// route lists first, harness = an idle Harness/Bot Chat the
+// user picks as compressor), the options route (summary
 // models + live grants for a source pane) and grant revocation.
 // The pre-0.111 HandoffPlan / handoff(...) in APIClient+LongTail
 // stay untouched for compatibility; HandoffView uses the types
 // and overloads here. Reuses twRequest / twSend / twSendVoid
 // from APIClient+Home.swift.
 
-/// Wire values of HandoffRequest.mode (tmux_web.py). The server
-/// defaults old clients that omit mode to quick; the web dialog
-/// defaults to demand, and so does HandoffView.
+/// Wire values of HandoffRequest.mode (tmux_web.py), in web
+/// picker order. The server defaults old clients that omit
+/// mode to quick; the web dialog defaults to smart (0.119,
+/// DeepSeek Flash via the server APIRouter), and so does
+/// HandoffView.
 enum HandoffMode: String, CaseIterable, Identifiable {
     case demand
     case quick
     case smart
+    case harness
 
     var id: String { rawValue }
+
+    /// Both compression modes need consent, produce a
+    /// downloadable handover.md preview, reuse it on confirm
+    /// and never open history lookup.
+    var isCompression: Bool { self == .smart || self == .harness }
 
     var label: String {
         switch self {
         case .demand: return "按需交接"
         case .quick: return "快速交接"
-        case .smart: return "智能压缩"
+        case .smart: return "智能压缩 · 模型"
+        case .harness: return "智能压缩 · Harness / Bot"
         }
     }
 
-    /// Same guidance the web dialog shows under the mode picker.
+    /// Same guidance the web dialog shows under the mode picker
+    /// (describe() in chat-handoff.js; the view overrides the
+    /// smart/harness lines with the selected service/session).
     var hint: String {
         switch self {
         case .demand:
@@ -35,7 +49,9 @@ enum HandoffMode: String, CaseIterable, Identifiable {
         case .quick:
             return "只发送对话节选和最近的工具状态，不开放历史回查。"
         case .smart:
-            return "将对话节选和工具状态发给所选摘要服务生成摘要，不开放历史回查。摘要可能遗漏细节，请核对后提交。"
+            return "未发现摘要服务，可选 Harness / Bot 或按需交接。"
+        case .harness:
+            return "请另选一个空闲的 Harness 或 Bot Chat，不能与来源或目标相同。"
         }
     }
 }
@@ -177,18 +193,52 @@ extension APIClient {
             "/api/chat/handoff/grants/\(encoded)", method: "DELETE"))
     }
 
-    /// 0.111 handoff call. delivery: "preview" (no revision),
+    /// Bot display names for the picker search, keyed
+    /// "host/botId" (web TmuxBotSidebar.chatNames): one
+    /// agents read per host that actually has Bot panes,
+    /// failures ignored — the picker falls back to the bot
+    /// id segment, like web.
+    func handoffBotNames(hosts: [String]) async -> [String: String] {
+        let unique = Array(Set(hosts)).filter { !$0.isEmpty }
+        guard !unique.isEmpty else { return [:] }
+        return await withTaskGroup(
+            of: [String: String].self) { group in
+            for host in unique {
+                group.addTask {
+                    guard let agents = try? await self.hostAgents(
+                        host: host) else { return [:] }
+                    var names: [String: String] = [:]
+                    for bot in agents.bots {
+                        if let name = bot.name, !name.isEmpty {
+                            names[host + "/" + bot.id] = name
+                        }
+                    }
+                    return names
+                }
+            }
+            var merged: [String: String] = [:]
+            for await names in group {
+                merged.merge(names) { _, new in new }
+            }
+            return merged
+        }
+    }
+
+    /// Handoff call. delivery: "preview" (no revision),
     /// "direct" or "draft" (echo the preview revision, and the
     /// preview's direct flag must match, else 409 re-preview).
     /// Confirming must repeat the preview's mode / model /
-    /// consent exactly — the server signature covers all three,
-    /// and for smart the confirmed call reuses the previewed
-    /// summary instead of charging the model again. Model and
-    /// consent are only sent for smart, mirroring the web dialog
-    /// (the server rejects smart without a configured model and
-    /// explicit consent with 422, and a busy summary pool 429).
+    /// compressor / consent exactly — the server signature
+    /// covers them, and for both compression modes the
+    /// confirmed call reuses the previewed summary instead of
+    /// charging again. Model rides only with smart, compressor
+    /// (a pane id, distinct from source and target) only with
+    /// harness, consent only with compression, mirroring the
+    /// web dialog (the server rejects compression without its
+    /// service/session and explicit consent with 422).
     func handoff(source: String, target: String, request: String,
-                 mode: HandoffMode, model: String, consent: Bool,
+                 mode: HandoffMode, model: String,
+                 compressor: String = "", consent: Bool,
                  revision: String = "",
                  delivery: String = "preview") async throws -> HandoffResult {
         var req = try twRequest(
@@ -196,12 +246,14 @@ extension APIClient {
             jsonBody: ["source": source, "target": target,
                        "request": request, "mode": mode.rawValue,
                        "model": mode == .smart ? model : "",
-                       "consent": mode == .smart && consent,
+                       "compressor": mode == .harness ? compressor : "",
+                       "consent": mode.isCompression && consent,
                        "revision": revision, "delivery": delivery])
         // A smart preview waits on the summary service (35 s
-        // server-side) on top of two transcript reads; the
-        // shared session's 40 s request timeout is too tight.
-        req.timeoutInterval = 90
+        // server-side), a harness preview on the compressor
+        // Chat's relay reply (90 s), both on top of transcript
+        // reads; the shared 40 s request timeout is too tight.
+        req.timeoutInterval = mode == .harness ? 150 : 90
         return try await twSend(req)
     }
 }

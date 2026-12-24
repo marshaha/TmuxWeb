@@ -371,6 +371,80 @@ final class TranslationStore: ObservableObject {
         return try await translate(text: text, target: "en")
     }
 
+    /// Web directMode(): non-nil only once preferences are
+    /// loaded, the text is a translation candidate, and this
+    /// chat sends English without preview. The caller shows
+    /// the original at once and clears the composer (0.118);
+    /// a not-yet-loaded store falls back to outgoingText(),
+    /// which refreshes and then previews or sends directly.
+    func isDirectMode(text: String, chatKey: String?) -> Bool {
+        guard loaded, isEnabled,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty,
+              !Self.isCommandLike(text) else { return false }
+        let options = effective(chatKey: chatKey)
+        return options.outgoing && options.review == "direct"
+    }
+
+    /// Web translateDirect(): only the translation request is
+    /// safe to replay (the server checks its revision), so
+    /// transient failures — timeout, rate limit, 5xx, network
+    /// loss — retry up to 3 extra times with 0.5/1/2 s
+    /// backoff. Settings conflicts (409: refresh, then stop),
+    /// rejected content and other 4xx stop at once, as does
+    /// `isActive` going false (pane switch / settings change
+    /// / password lock, checked by the caller like web).
+    func translateDirect(text: String,
+                         isActive: @MainActor () -> Bool,
+                         onRetry: @MainActor (Int) -> Void)
+        async throws -> String {
+        let stamp = generation
+        var attempt = 0
+        while true {
+            guard isActive(), stamp == generation else {
+                throw TranslationError.message("对话或翻译设置已变化")
+            }
+            do {
+                return try await translate(text: text, target: "en")
+            } catch {
+                if (error as? APIError)?.statusCode == 409 {
+                    try? await refresh()
+                }
+                guard Self.isTransient(error), attempt < 3,
+                      isActive(), stamp == generation else {
+                    throw error
+                }
+                attempt += 1
+                onRetry(attempt)
+                try await Task.sleep(
+                    for: .milliseconds(500 << (attempt - 1)))
+            }
+        }
+    }
+
+    /// Web: status >= 500, 408, 429, TypeError (network) or
+    /// AbortError (timeout). URLSession surfaces those as
+    /// URLError; a synthetic http(0) is a response we could
+    /// not use. Cancellation is not transient here — nothing
+    /// cancels a direct job except leaving the pane, which
+    /// isActive already reports.
+    private static func isTransient(_ error: Error) -> Bool {
+        if let status = (error as? APIError)?.statusCode {
+            return status == 0 || status >= 500
+                || status == 408 || status == 429
+        }
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .timedOut, .cannotConnectToHost,
+             .networkConnectionLost, .notConnectedToInternet,
+             .dnsLookupFailed, .cannotFindHost,
+             .resourceUnavailable, .dataNotAllowed:
+            return true
+        default:
+            return false
+        }
+    }
+
     // MARK: - reply translation cache (by message id)
 
     func cachedTranslation(messageId: String) -> String? {
