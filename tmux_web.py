@@ -1017,6 +1017,10 @@ class TmuxBackend:
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 raise TmuxError("Kimi 会话登记无法核对，请稍后重试") from exc
             hint = registration[0] if registration else None
+        elif provider == "codex" and pid:
+            hint = transcript_reader.codex_live_thread(home, pid)
+            if hint is None:
+                hint = transcript_reader.resume_session_hint(pid)
         elif hermes_binding:
             hint = hermes_binding[0]
         else:
@@ -4622,6 +4626,8 @@ def create_app(
             payload = await read_pane_transcript(actual, pane, max(1, min(limit, 1000)), False,
                                                  target=(transport, actual_id), fed_agent=prefer_agent)
         except (TmuxError, RuntimeError, OSError, ValueError) as exc:
+            if str(exc) == "this session has no messages yet":
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         return without_step_previews(payload)
 
@@ -8953,7 +8959,7 @@ def create_app(
             if routes or returned:
                 route_tag = "relay-" + hashlib.sha256(
                     json.dumps([routes,returned], sort_keys=True).encode()).hexdigest()[:16] + ";"
-            if data.get("provider") in ("kimi", "agy") and data.get("session_id"):
+            if data.get("provider") in ("kimi", "agy", "codex") and data.get("session_id"):
                 # A recovered session can contain the very same message IDs.
                 # Never append a new session's tail to another history.
                 route_tag += data["provider"] + "-" + str(data["session_id"]) + ";"
@@ -8985,7 +8991,7 @@ def create_app(
                         "pid": pane.get("pane_pid"),
                         "shared_codex": data.get("shared_codex", False),
                         "expires": (time.monotonic() + 3 if data.get("shared_codex") else
-                                    time.monotonic() + 5 if data.get("provider") in ("kimi","hermes") else float("inf")),
+                                    time.monotonic() + 5 if data.get("provider") in ("kimi","hermes","codex") else float("inf")),
                         "path": source_path, "mtime_ns": stat.st_mtime_ns, "size": stat.st_size,
                         "signature": signature, "waiting": data.get("waiting"),
                         "waiting_since": data.get("waiting_since"), "has_more": data.get("has_more"),

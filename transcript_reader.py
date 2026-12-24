@@ -884,8 +884,70 @@ def read_claude(home, cwd, title, limit, hint=None, screen=None):
     return data
 
 
+def codex_live_thread(home, pane_pid, proc_root="/proc"):
+    """Read a native Codex writer's *open* lock, not stale lock files on disk.
+
+    None means no native binding (e.g. daemon client). An empty string means
+    a writer is starting or ambiguous, so even the title must not be guessed.
+    Also embedded in the remote discovery script.
+    """
+    root = Path(proc_root)
+    if not str(pane_pid).isdigit() or not root.is_dir():
+        return None
+    profile = (Path(home) / ".codex").resolve()
+    locks = profile / "thread-writer-locks"
+    pending = [str(pane_pid)]
+    seen = set()
+    found = set()
+    starting = False
+    while pending and len(seen) < 32:
+        pid = pending.pop(0)
+        if pid in seen or not pid.isdigit():
+            continue
+        seen.add(pid)
+        process = root / pid
+        try:
+            name = (process / "comm").read_text().strip()
+            if name != "codex" and not name.startswith("codex-"):
+                pending.extend((process / "task" / pid / "children").read_text().split())
+                continue
+            args = (process / "cmdline").read_bytes().split(b"\0")
+            if b"app-server" in args or b"exec" in args:
+                continue
+            if b"--no-daemon" in args and b"resume" not in args and locks.is_dir():
+                starting = True
+            for fd in (process / "fd").iterdir():
+                try:
+                    target = Path(os.readlink(str(fd)))
+                except OSError:
+                    continue
+                if target.parent == locks and target.suffix == ".lock":
+                    sid = target.stem
+                elif (target.name.startswith("rollout-") and target.suffix == ".jsonl"
+                      and profile / "sessions" in target.parents):
+                    sid = target.stem[-36:]
+                else:
+                    continue
+                if re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", sid):
+                    found.add(sid)
+        except OSError:
+            continue
+    if len(found) == 1:
+        return found.pop()
+    return "" if starting or found else None
+
+
 def _codex_session_path(home, cwd, title, hint=None):
     codex_home = Path(home) / ".codex"
+    if hint is not None and (not hint or re.fullmatch(r"[0-9a-fA-F-]{36}", str(hint))):
+        # A new writer already has an ID before its first rollout exists.
+        # Never consult a sibling's title or cwd when this ID is known.
+        if hint:
+            matches = [p for p in (codex_home / "sessions").rglob("*" + str(hint) + ".jsonl")
+                       if p.stem == hint or p.stem.endswith("-" + str(hint))]
+            if matches:
+                return str(hint), max(matches, key=_mtime)
+        raise TranscriptError("this session has no messages yet")
     title = (title or "").split(" | ", 1)[0].strip()
     session_id = None
     index_path = codex_home / "session_index.jsonl"
@@ -1798,7 +1860,12 @@ def main(argv):
         elif provider is None:
             raise TranscriptError("structured transcript is not supported for this pane")
         else:
-            payload["transcript"] = read_transcript(provider, cwd, title, args.limit)
+            hint = None
+            if provider == "codex" and pane_pid:
+                hint = codex_live_thread(Path.home(), pane_pid)
+                if hint is None:
+                    hint = resume_session_hint(pane_pid)
+            payload["transcript"] = read_transcript(provider, cwd, title, args.limit, hint=hint)
         payload["ok"] = True
     except (TranscriptError, OSError, ValueError, sqlite3.Error) as exc:
         payload["error"] = str(exc)

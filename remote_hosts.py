@@ -553,9 +553,19 @@ if [ "$provider" = codex ]; then
   # `codex resume <id>` names the session outright; the title index and the cwd scan
   # below both guess, and the guess picks a sibling session when several run here
   pane_pid=$(${TMUX_BIN:-tmux} display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null)
-  hint=$(session_hint "$pane_pid") || hint=""
+  hint=""
+  if [ -d /proc ] && [ -d "$HOME/.codex/thread-writer-locks" ] && command -v python3 >/dev/null 2>&1; then
+    hint=$(python3 -I -c __CODEX_WRITER__ "$pane_pid" 2>/dev/null) || error "Codex thread unavailable" 23
+    [ "$hint" != pending ] || error "this session has no messages yet" 23
+  fi
+  if [ -z "$hint" ]; then hint=$(session_hint "$pane_pid") || hint=""; fi
   if [ -n "$hint" ]; then
-    exact=$(find "$HOME/.codex/sessions" -name "*$hint*.jsonl" 2>/dev/null | head -1)
+    if [ "${#hint}" -eq 36 ]; then
+      exact=$(find "$HOME/.codex/sessions" \( -name "*-$hint.jsonl" -o -name "$hint.jsonl" \) 2>/dev/null | head -1)
+      [ -n "$exact" ] || error "this session has no messages yet" 23
+    else
+      exact=$(find "$HOME/.codex/sessions" -name "*$hint*.jsonl" 2>/dev/null | head -1)
+    fi
     if [ -n "$exact" ]; then
       file=$exact
       id=$hint
@@ -873,6 +883,9 @@ error "no Hermes transcript source on this host (no session jsonl, no sqlite3, n
 """.replace("#{pane_title}", HARNESS_TITLE_FORMAT).replace(
     "__HERMES_STEPS__", transcript_reader.HERMES_STEPS_SQL.replace("__FINAL__", "$final_expr")
     .replace("__PREVIEW__", "NULL").replace("?1", "'$sid'").replace("?2", "$limit")).replace(
+    "__CODEX_WRITER__", shlex.quote("import os, re, sys\nfrom pathlib import Path\n" +
+        inspect.getsource(transcript_reader.codex_live_thread) +
+        "\nsid = codex_live_thread(Path.home(), sys.argv[1])\nprint('pending' if sid == '' else sid or '')")).replace(
     "__HERMES_PYTHON__", "HERMES_STEPS_SQL = " + repr(transcript_reader.HERMES_STEPS_SQL) +
     "\nPROGRAMS = " + repr(transcript_reader.PROGRAMS) +
     "\nAGENT_TOOLS = " + repr(transcript_reader.AGENT_TOOLS) +
@@ -2436,6 +2449,9 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         # A file stat alone cannot detect /resume or a reused pane. Invalidate
         # every page size together, even when the old wire file never changes.
         identity = tuple(str((pane or {}).get(k) or "") for k in ("pane_pid", "path", "title"))
+        if state and state.get("provider") == "codex" and pane:
+            if (state.get("identity") or ("",))[0] != identity[0]:
+                refresh = True
         if state and state.get("provider") == "kimi":
             if (pane and state.get("identity") != identity) or (not state.get("marker") and self._relocation_due(state)):
                 refresh = True
@@ -2446,7 +2462,7 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
                     if old[:2] == key[:2]:
                         TRANSCRIPT_CACHE.pop(old, None)
             entry = state = None
-        if entry and entry["data"].get("provider") == "kimi" and (
+        if entry and entry["data"].get("provider") in ("kimi", "codex") and (
                 not state or entry["data"].get("session_id") != state.get("session")):
             entry = None
         if entry:

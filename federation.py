@@ -606,6 +606,15 @@ class FedClient:
                     return payload
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "replace")[:200]
+                if (exc.code in (409, 503) and path.startswith("/api/fed/panes/")
+                        and path.partition("?")[0].endswith("/transcript")):
+                    # An empty pane is authoritative even on older nodes (503).
+                    # Preserve the Chat cache invalidation signal across hops.
+                    try:
+                        if json.loads(detail) == {"detail": "this session has no messages yet"}:
+                            raise RuntimeError("this session has no messages yet") from exc
+                    except ValueError:
+                        pass
                 if "1010" in detail:
                     detail += "（Cloudflare 把这类请求当成机器人封了：换成 tailnet/局域网地址直连，或让对面放行）"
                 errors.append(f"{base}: HTTP {exc.code} {detail}")
