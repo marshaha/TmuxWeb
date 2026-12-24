@@ -697,7 +697,10 @@ struct MainTabView: View {
                 select(pane)
             }
         case .needs:
-            NeedsYouView(client: client)
+            NeedsYouView(client: client, onOpenPane: { id, _ in
+                self.page = nil
+                open(id)
+            })
         case .settings:
             SettingsView(api: client, onSignOut: { model.signOut() },
                              onOpenPane: { id in

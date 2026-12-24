@@ -110,6 +110,7 @@ class NeedsYouInbox:
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._last_expire = 0.0
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -237,6 +238,21 @@ class NeedsYouInbox:
             self._conn.commit()
             return int(cursor.rowcount)
 
+    def _expire_stale(self) -> None:
+        """Close open rows past OPEN_TTL on read, throttled to once a
+        minute. Prune-on-insert alone left handled/expired menus showing
+        as still waiting whenever nothing new was recorded."""
+        now = _now()
+        with self._lock:
+            if now - self._last_expire < 60:
+                return
+            self._last_expire = now
+            self._conn.execute(
+                "UPDATE inbox SET resolved_at = ?, resolved_reason = 'expired' "
+                "WHERE resolved_at IS NULL AND created_at < ?",
+                (now, now - OPEN_TTL_HOURS * 3600))
+            self._conn.commit()
+
     def list_items(self, *, limit: int = DEFAULT_LIMIT, before: int | None = None,
                    open_only: bool = False) -> dict:
         """Newest first; ``before`` is the id cursor (Open WebUI's shape, with
@@ -244,6 +260,7 @@ class NeedsYouInbox:
         ids only grow, so the order is the same)."""
         if not 1 <= int(limit) <= MAX_LIMIT:
             raise ValueError(f"limit must be between 1 and {MAX_LIMIT}")
+        self._expire_stale()
         clause = "resolved_at IS NULL" if open_only else "1=1"
         with self._lock:
             if before is None:
@@ -277,6 +294,7 @@ class NeedsYouInbox:
 
         以前用的是"未读"，于是历史里没点过的行会一直把铃铛点亮，哪怕菜单早就没了。
         """
+        self._expire_stale()
         with self._lock:
             if live_requests:
                 counts = dict(self._conn.execute("SELECT pane_id, COUNT(*) FROM inbox WHERE resolved_at IS NULL GROUP BY pane_id"))
