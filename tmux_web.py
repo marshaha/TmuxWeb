@@ -608,6 +608,10 @@ def _merge_agent_waiting(agent_waiting: dict, host_id: str, pane_id: str):
 class TmuxBackend:
     @staticmethod
     def sleep_supervisor(command):
+        if (command and command[:2] == [sys.executable, str(Path(kimi_acp.__file__).resolve())]
+                and hibernation.supports_launch(command[2:], ("kimi",)) and sys.platform.startswith("linux")):
+            return [sys.executable, "-I", str(Path(sleep_owner.__file__).resolve()), "kimi",
+                    json.dumps(providers.get("kimi").resume_template)]
         if (command and command[:2] == [sys.executable, str(Path(claude_chat.__file__).resolve())]
                 and hibernation.enabled() and sys.platform.startswith("linux")):
             return [sys.executable, "-I", str(Path(sleep_owner.__file__).resolve()), "claude",
@@ -784,12 +788,13 @@ class TmuxBackend:
             "#{pane_current_command}", HARNESS_TITLE_FORMAT, "#{pane_current_path}",
             "#{pane_active}", "#{pane_width}", "#{pane_height}", "#{window_activity}",
             "#{pane_pid}", "#{@tmuxweb_status}", "#{@tmuxweb_name}", "#{@tmuxweb_bot_chat}", "#{@tmuxweb_sleep}",
+            "#{@tmuxweb_hermes_gateway}",
         ])
         raw = self._run("list-panes", "-a", "-F", format_string)
         panes = []
         for line in raw.splitlines():
             fields = line.split(FIELD_SEPARATOR)
-            if len(fields) not in (12, 13, 14, 15, 16, 17, 18):
+            if len(fields) not in (12, 13, 14, 15, 16, 17, 18, 19):
                 continue
             pane_id, target, session, window, window_name, index, command, title, path, active, width, height = fields[:12]
             activity = fields[12] if len(fields) > 12 else ""
@@ -818,7 +823,9 @@ class TmuxBackend:
                 # 用户给这段对话起的名字：pane_title 会被程序不停覆盖，窗口名和
                 # 侧栏共用，所以单独放一个 pane option
                 pane["custom_name"] = fields[15].strip()
-            if len(fields) == 18:
+            if len(fields) == 19 and fields[18]:
+                pane["hermes_gateway"] = fields[18]
+            if len(fields) >= 18:
                 owner, sep, sid = fields[17].partition("/")
                 if sep and owner in providers.names() and (not sid or sleep_owner.SESSION.fullmatch(sid)):
                     pane["sleep_owner"] = owner
@@ -1212,6 +1219,10 @@ class TmuxBackend:
                     if hermes_sleep.verified_ready(pane, reply, lambda *args: self._run(*args, timeout=3), sid):
                         return sleep_owner.exchange(pane,"ready",session=sid,child=reply["child"])
                     return reply
+                if provider == "kimi" and reply.get("kimi_mode") == "structured":
+                    if kimi_interface_ready(pane, reply, self):
+                        return sleep_owner.exchange(pane,"ready",session=sid,child=reply["child"])
+                    return reply
                 if provider == "claude" and reply.get("claude_mode"):
                     if claude_interface_ready(pane, reply, self):
                         return sleep_owner.exchange(pane, "ready", session=sid, child=reply["child"])
@@ -1404,6 +1415,12 @@ class TmuxBackend:
         if pane is None:
             pane = self.validate_pane(pane_id)
         self.guard_sleep_input(pane)
+        if submit and pane.get("hermes_gateway") and not text.lstrip().startswith("/"):
+            session, _, profile = hermes_identity(pane)
+            if pane["hermes_gateway"] != gateway_key(session):
+                raise TmuxError("Hermes 会话已变化，请先在模型菜单切回终端发送")
+            gateway_delivery(pane, profile, session, text)
+            return True
         if submit and (pane.get("shared_session") or shared_codex(pane)):
             result = chat_ipc.query(pane["pane_pid"], pane_id, {
                 "prompt": text, "session": pane.get("shared_session"), "turn": pane.get("shared_turn")}, "codex")
@@ -1913,7 +1930,7 @@ class FileDeleteRequest(BaseModel):
     recursive: bool = False
 
 
-class ClaudeModeRequest(BaseModel):
+class InterfaceModeRequest(BaseModel):
     session: str
     child: int
     mode: str
@@ -2328,6 +2345,58 @@ def invalidate_process_table() -> None:
     _PS_CACHE["table"] = {}
 
 
+def gateway_key(session):
+    return hashlib.sha256(session.encode()).hexdigest()
+
+
+def hermes_identity(pane):
+    bound = bot_home.binding(pane)
+    profile = bot_home.directory(bound[0]["id"]) if bound else None
+    notice = hermes_forms.terminal_session(pane.get("pane_pid"), Path.home(), profile_home=profile)
+    if not notice or pane.get("sleep_session"):
+        raise TmuxError("请先打开当前 Hermes 对话")
+    return notice[0], int(notice[1].split(":")[1]), profile
+
+
+def gateway_delivery(pane, profile, session, text=None):
+    action = {"session":session}
+    if text is None:
+        action["probe"] = True
+    else:
+        action.update(text=text, input_id=secrets.token_hex(16))
+    try:
+        result = hermes_forms.on_host(pane["id"], pane["pane_pid"], None,
+                                      profile_home=profile, gateway_prompt=action)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        result = {}
+    if result.get("status") == "busy":
+        raise TmuxError("Hermes 有任务或待答请求，请完成后重试")
+    if result.get("status") != ("idle" if text is None else "submitted"):
+        if text is None:
+            raise TmuxError("当前 Hermes 网关不可用，仍用终端发送")
+        raise TmuxError("Hermes 未确认接收，请核对对话。未自动重发或粘贴到终端")
+
+
+def kimi_interface_ready(pane, owner, transport):
+    try:
+        profile = bot_home.sleep_profile(pane, "kimi")
+        if pane.get("bot_chat") and (not owner.get("profile_id")
+                or sleep_owner.profile_identity(profile) != owner["profile_id"]):
+            return False
+        live = kimi_presence.locate(profile.parent, pane.get("path"), owner["child"])
+        if not live or live[0] != owner["session"]:
+            return False
+        if owner["kimi_mode"] == "structured":
+            if not chat_ipc.is_owner_process(pane["pane_pid"], owner["child"], "kimi"):
+                return False
+            info = chat_ipc.query(pane["pane_pid"], pane["id"], {"mode_status":True}, "kimi")
+            return info.get("session") == live[0] and info.get("status") == "idle"
+        screen = transport.capture(pane["id"], pane=pane, visible_only=True)
+        return hibernation.visible_draft("kimi", screen) is False
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def claude_interface_ready(pane, owner, transport):
     """Verify the restored CLI by its live process identity before releasing input."""
     sid = owner["session"]
@@ -2360,6 +2429,8 @@ def pane_metadata(pane: dict) -> dict:
                 or transcript_reader.provider_for_pane(pane, local_process_table()
                                                        if pane.get("host_id") in (None, "localhost") else None)
                 or pane.get("provider") or transcript_reader.provider_for_command(pane.get("command")))
+    if pane.get("host_id") in (None, "localhost") and chat_ipc.available(pane.get("pane_pid"), "kimi"):
+        provider = "kimi"
     if pane.get("host_id") in (None, "localhost") and chat_ipc.available(pane.get("pane_pid"), "claude"):
         provider = "claude"
     shared = shared_codex(pane)
@@ -3054,6 +3125,8 @@ def create_app(
 
     def pane_provider(pane: dict) -> str:
         """Same resolution the pane listing uses (process tree first, then command)."""
+        if pane.get("host_id") in (None, "localhost") and chat_ipc.available(pane.get("pane_pid"), "kimi"):
+            return "kimi"
         if pane.get("host_id") in (None, "localhost") and chat_ipc.available(pane.get("pane_pid"), "claude"):
             return "claude"
         if shared_codex(pane):
@@ -10040,29 +10113,42 @@ def create_app(
         actual = fed_pane_or_403(require_fed(request, "admin"), pane_id)
         return await restart_one(actual)
 
-    def claude_mode_info(ref):
+    def interface_info(ref, provider):
         if not PANE_RE.fullmatch(ref):
-            raise HTTPException(409, "请在所属主机切换 Claude 界面")
+            raise HTTPException(409, "请在所属主机切换界面")
         pane = pane_or_404(ref)
-        if pane.get("sleep_owner") != "claude" or pane.get("sleep_session"):
-            raise HTTPException(409, "需要已唤醒的本机 Claude 托管会话")
+        if provider == "hermes":
+            try:
+                sid, child, _ = hermes_identity(pane)
+            except (OSError, ValueError, TmuxError):
+                raise HTTPException(409, "当前 Hermes 终端尚未就绪") from None
+            mode = "structured" if pane.get("hermes_gateway") else "native"
+            return pane, {"session":sid, "mode":mode, "child":child}
+        if pane.get("sleep_owner") != provider or pane.get("sleep_session"):
+            raise HTTPException(409, "需要已唤醒的本机托管会话")
         try:
-            info = sleep_owner.exchange(pane, "claude-mode")
+            info = sleep_owner.exchange(pane, provider+"-mode")
         except (OSError, ValueError):
-            raise HTTPException(409, "暂时无法确认 Claude 会话") from None
-        if (info.get("phase") != "awake" or info.get("claude_mode") not in ("native", "structured")
+            raise HTTPException(409, "暂时无法确认当前会话") from None
+        if (info.get("phase") != "awake" or info.get(provider+"_mode") not in ("native", "structured")
                 or not info.get("session")):
-            raise HTTPException(409, "当前 Claude 启动方式不支持切换")
-        return pane, {"session":info["session"], "mode":info["claude_mode"], "child":info["child"]}
+            raise HTTPException(409, "当前启动方式不支持切换")
+        return pane, {"session":info["session"], "mode":info[provider+"_mode"], "child":info["child"]}
 
+    @app.get("/api/panes/{pane_id}/hermes-mode")
+    @app.get("/api/panes/{pane_id}/kimi-mode")
     @app.get("/api/panes/{pane_id}/claude-mode")
-    async def get_claude_mode(request: Request, pane_id: str):
+    async def get_interface_mode(request: Request, pane_id: str):
         require_auth(request)
-        return (await asyncio.to_thread(claude_mode_info, resolve_pane_ref(pane_id)))[1]
+        provider = request.scope["route"].path.rsplit("/", 1)[-1].removesuffix("-mode")
+        return (await asyncio.to_thread(interface_info, resolve_pane_ref(pane_id), provider))[1]
 
+    @app.post("/api/panes/{pane_id}/hermes-mode")
+    @app.post("/api/panes/{pane_id}/kimi-mode")
     @app.post("/api/panes/{pane_id}/claude-mode")
-    async def switch_claude_mode(request: Request, pane_id: str, payload: ClaudeModeRequest):
+    async def switch_interface_mode(request: Request, pane_id: str, payload: InterfaceModeRequest):
         require_auth(request)
+        provider = request.scope["route"].path.rsplit("/", 1)[-1].removesuffix("-mode")
         if request.headers.get("sec-fetch-site") == "cross-site" or request.scope.get("tmuxweb.share"):
             raise HTTPException(403, "需要在本机控制台发起切换")
         ref = resolve_pane_ref(pane_id)
@@ -10070,7 +10156,7 @@ def create_app(
             raise HTTPException(409, "会话正在重启或升级")
         restarting_panes.add(ref)
         try:
-            pane, before = await asyncio.to_thread(claude_mode_info, ref)
+            pane, before = await asyncio.to_thread(interface_info, ref, provider)
             if (payload.mode not in ("native", "structured") or payload.mode == before["mode"]
                     or before["session"] != payload.session or before["child"] != payload.child):
                 raise HTTPException(409, "会话已变化，请重新打开模型菜单")
@@ -10078,18 +10164,32 @@ def create_app(
                     or calls_store.unsettled_for(ref) or (resend_manager.status(ref) or {}).get("status") == "retrying"
                     or chat_ipc.available(pane["pane_pid"], "claude_hook")):
                 raise HTTPException(409, "请先处理排队消息、待答请求或委派任务")
+            if provider == "hermes":
+                enable = payload.mode == "structured"
+                try:
+                    if enable:
+                        _, _, profile = await asyncio.to_thread(hermes_identity, pane)
+                        await asyncio.to_thread(gateway_delivery, pane, profile, payload.session)
+                    if (await asyncio.to_thread(interface_info, ref, provider))[1] != before:
+                        raise HTTPException(409, "Hermes 会话已变化")
+                    await asyncio.to_thread(tmux._run, "set-option", "-p", "-t", ref,
+                                            "@tmuxweb_hermes_gateway", gateway_key(payload.session) if enable else "")
+                except TmuxError as exc:
+                    raise HTTPException(409, str(exc)) from None
+                return {"mode":payload.mode, "session":payload.session}
             result = await asyncio.to_thread(sleep_owner.exchange, pane, "to-"+payload.mode,
                                              session=payload.session, child=payload.child)
-            if result.get("phase") != "parking" or result.get("claude_mode") != payload.mode:
+            if result.get("phase") != "parking" or result.get(provider+"_mode") != payload.mode:
                 raise HTTPException(409, "仅能切换已有记录、空闲且没有草稿的对话")
             transcript_sig_cache.pop(ref, None)
             form_cache.pop(ref, None)
             for _ in range(50):
                 await asyncio.sleep(.25)
                 state = await asyncio.to_thread(sleep_owner.exchange, pane, "status")
-                if state.get("session") != payload.session or state.get("claude_mode") != payload.mode:
+                if state.get("session") != payload.session or state.get(provider+"_mode") != payload.mode:
                     break
-                if state["phase"] == "restoring" and await asyncio.to_thread(claude_interface_ready, pane, state, tmux):
+                check = kimi_interface_ready if provider == "kimi" else claude_interface_ready
+                if state["phase"] == "restoring" and await asyncio.to_thread(check, pane, state, tmux):
                     state = await asyncio.to_thread(sleep_owner.exchange, pane, "ready",
                                                      session=payload.session, child=state["child"])
                 if state["phase"] == "awake" and state["child"] != before["child"]:
@@ -10174,17 +10274,17 @@ def create_app(
         session = completed = attached = draft = children = None
         failure = None
         spec = providers.get(provider)
-        if (provider == "claude" and pane.get("sleep_owner") == "claude"
-                and chat_ipc.available(pane.get("pane_pid"), "claude")):
+        if (provider in ("claude", "kimi") and pane.get("sleep_owner") == provider
+                and chat_ipc.available(pane.get("pane_pid"), provider)):
             try:
                 owner = sleep_owner.exchange(pane, "status")
                 sample = tmux._run("display-message", "-p", "-t", actual,
                                    "#{pane_pid} #{session_attached}", timeout=2).strip().split()
                 if (len(sample) == 2 and sample[0] == str(pane["pane_pid"]) and sample[1].isdigit()
-                        and owner.get("claude_mode") == "structured" and owner["phase"] == "awake"
-                        and chat_ipc.is_owner_process(sample[0], owner["child"], "claude")):
+                        and owner.get(provider+"_mode") == "structured" and owner["phase"] == "awake"
+                        and chat_ipc.is_owner_process(sample[0], owner["child"], provider)):
                     attached = bool(int(sample[1]))
-                    current = chat_ipc.query(sample[0], actual, {"mode_status":True}, "claude")
+                    current = chat_ipc.query(sample[0], actual, {"mode_status":True}, provider)
                     if current.get("status") == "idle":
                         data = tmux.transcript(actual, 1, refresh=True, pane=pane)
                         if data.get("path") and current.get("session") == data.get("session_id"):

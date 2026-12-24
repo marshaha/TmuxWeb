@@ -167,6 +167,17 @@ def project(snapshot, notice, pane, pid):
     if len(requests) + len(prompts) != 1:
         return None
     generation = snapshot.get("execution_generation")
+    canonical_question = bool(prompts and prompts[0].get("kind") == "clarify")
+    if canonical_question:
+        # Recent shared gateways publish one prompt at a time. Retain their
+        # generation and prompt ID, reusing the same choice validation as a batch.
+        prompt = prompts[0]
+        if (type(generation) is not int or prompt.get("execution_generation") != generation
+                or prompt.get("session_id", session) != session or prompt.get("answers")
+                or prompt.get("questions") or prompt.get("secret") or prompt.get("password")):
+            return None
+        requests = [{"id":prompt.get("prompt_id"), "method":"clarify",
+                     "params":{"questions":[dict(prompt, qid="answer")]}}]
     wire_approval = bool(requests and requests[0].get("method") == "approval")
     if requests and (not isinstance(requests[0].get("params"), dict)
                      or requests[0]["params"].get("session_id", session) != session):
@@ -222,8 +233,11 @@ def project(snapshot, notice, pane, pid):
         return None
     identity = [pane, pid, session, event, snapshot.get("replay_epoch"), rid, generation, kind, fields,
                 item.get("request_id") if wire_approval else None]
+    if canonical_question:
+        identity.append("clarify.respond")
     revision = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    return {"revision": revision, "kind": kind, "questions": fields, "wire_approval": wire_approval}, rid
+    return {"revision": revision, "kind": kind, "questions": fields, "wire_approval": wire_approval,
+            "canonical_question":canonical_question}, rid
 
 
 def decode_answers(fields, answers):
@@ -373,6 +387,10 @@ async def exchange(client, notice, pane, pid, submission, still_current, receipt
 
 
 async def respond(client, session, snapshot, form, rid, submission, answers, cursor):
+    if form.get("canonical_question"):
+        result = await client.rpc("clarify.respond", session_id=session, prompt_id=rid,
+                                  execution_generation=snapshot["execution_generation"], answer=answers["answer"])
+        return {"status":"resolved" if result.get("status") == "resolved" else "closed"}
     if form["kind"] == "approval":
         choice = "once" if submission["answers"]["decision"]["indices"] == [0] else "deny"
         if not form["wire_approval"]:
@@ -403,6 +421,36 @@ async def respond(client, session, snapshot, form, rid, submission, answers, cur
     return {"status": "closed"}
 
 
+async def gateway_prompt(client, notice, action, still_current):
+    """Attach to a *live* idle conversation only. A lost receipt is never permission to paste."""
+    session = notice[0]
+    if action.get("session") != session or not still_current():
+        return {"status":"stale"}
+    active = await client.rpc("session.active_list", current_session_id=session)
+    rows = [row for row in active.get("sessions", []) if row.get("id") == session]
+    if len(rows) != 1 or rows[0].get("status") != "idle":
+        return {"status":"busy"}
+    # prompt.submit needs a viewer on this connection. Avoid loading history,
+    # changing CLI settings or acquiring ownership of a different session.
+    snapshot = await client.rpc("session.resume", session_id=session, omit_messages=True)
+    if snapshot.get("session_id") != session or not still_current():
+        return {"status":"stale"}
+    if (snapshot.get("running") is not False or snapshot.get("pending")
+            or snapshot.get("open_requests") or snapshot.get("prompts")):
+        return {"status":"busy"}
+    if action.get("probe") is True:
+        return {"status":"idle"}
+    text, request_id = action.get("text"), action.get("input_id")
+    if (not short(text, 100000) or not text.strip() or text.lstrip().startswith("/")
+            or not re.fullmatch("[0-9a-f]{32}", str(request_id))):
+        return {"status":"invalid"}
+    receipt = await client.rpc("prompt.submit", session_id=session, input_id=request_id, text=text)
+    if (isinstance(receipt, dict) and short(receipt.get("admission_id"), 256)
+            and receipt.get("status") in ("started", "queued", "terminal")):
+        return {"status":"submitted", "admission_id":receipt["admission_id"]}
+    return {"status":"unconfirmed"}
+
+
 async def local(args):
     pane, pid = args["pane"], args["pid"]
     profile_home = Path(args["profile_home"]) if args.get("profile_home") else None
@@ -427,6 +475,8 @@ async def local(args):
     if not attachable(owner) or not owner.endpoint:
         return {"status": "unavailable"}
     async with connect_gateway(endpoint=owner.endpoint) as client:
+        if "gateway_prompt" in args:
+            return await gateway_prompt(client, notice, args["gateway_prompt"], lambda: read() == notice)
         cursor = args.get("cursor") or {}
         if cursor.get("binding") != list(notice[:2]):
             cursor = {"binding": list(notice[:2])}
@@ -441,7 +491,7 @@ _cursors = OrderedDict()
 _cursor_lock = threading.Lock()
 
 
-def on_host(pane, pid, submission, runner=None, *, profile_home=None):
+def on_host(pane, pid, submission, runner=None, *, profile_home=None, gateway_prompt=None):
     import shlex
     import subprocess
 
@@ -449,6 +499,10 @@ def on_host(pane, pid, submission, runner=None, *, profile_home=None):
     with _cursor_lock:
         cursor = _cursors.get(key)
     options = {"profile_home":str(profile_home)} if profile_home else {}
+    if gateway_prompt is not None:
+        if runner is not None or submission is not None:
+            raise ValueError("gateway prompts require a local pane")
+        options["gateway_prompt"] = gateway_prompt
     body = json.dumps({"pane": pane, "pid": pid, "submission": submission, "cursor": cursor, **options}).encode()
     if runner is None and submission is None and not binding(pane, pid, Path.home(), **({"profile_home":profile_home} if profile_home else {})):
         return {"status": "closed"}

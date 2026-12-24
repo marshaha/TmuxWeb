@@ -136,18 +136,22 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
     # hook/stream launchers and the authenticated Chat IPC service.
     modes = variant = None
     interface_hold = 0.0
-    if (provider == "claude" and sys.platform.startswith("linux") and "__file__" in globals()
+    if (provider in ("claude","kimi") and sys.platform.startswith("linux") and "__file__" in globals()
             and Path(__file__).resolve().name == "sleep_owner.py"
-            and (Path(__file__).resolve().parents[1]/"claude_hook.py").is_file()):
+            and (Path(__file__).resolve().parent/(provider+"_modes.py")).is_file()):
         root = str(Path(__file__).resolve().parents[1])
         if root not in sys.path:
             sys.path.insert(0, root)
-        from tmuxweb import claude_modes as modes
+        if provider == "kimi":
+            from tmuxweb import kimi_modes as modes
+        else:
+            from tmuxweb import claude_modes as modes
         variant = modes.split_launch(command)
         if variant:
             root_pid = Path(listener.getsockname()).stem
             mode, base = variant
-            command = modes.agent_catalog.claude_native_command(command)
+            if provider == "claude":
+                command = modes.agent_catalog.claude_native_command(command)
     child = subprocess.Popen(command, preexec_fn=foreground_group)
     phase, session, wake_requested = "awake", "", False
     saved_tty = None
@@ -185,14 +189,14 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
     def status():
         return dict(phase=phase, session=session, child=child.pid, provider=provider,
                     standard_home=standard_home, started=started, profile_id=identity,
-                    **({"claude_mode": mode} if variant else {}))
+                    **({provider+"_mode": mode} if variant else {}))
 
     def native_can_park(sid):
-        if variant:
+        if variant and (provider == "claude" or mode == "structured"):
             if modes.identity(pane, root_pid, child.pid, mode, switching=True) != sid:
                 return False
             if mode == "structured":
-                guard = modes.chat_ipc.query(root_pid, pane, {"reserve_switch":sid}, "claude")
+                guard = modes.chat_ipc.query(root_pid, pane, {"reserve_switch":sid}, provider)
                 return (guard.get("status") == "idle" and guard.get("session") == sid
                         and 0 < (guard.get("completed") or 0) <= time.time()-modes.hibernation.IDLE_SECONDS)
             return True
@@ -243,7 +247,12 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
                 if code is not None and phase == "awake":
                     return code
                 if code is not None and phase == "restoring":
-                    retry_at = time.monotonic() + 10
+                    if variant and provider == "kimi" and mode == "structured":
+                        # Old ACP versions can reject resume. Preserve the checkpoint
+                        # and recover it in the native CLI instead of creating a chat.
+                        mode, wake_requested = "native", True
+                    else:
+                        retry_at = time.monotonic() + 10
                     phase = "parking"
                     print("原 CLI 已退出，保留恢复记录，可稍后重试。", flush=True)
                 group_draining = False
@@ -287,7 +296,7 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
                             msg = json.loads(stream.readline(LIMIT))
                         if not isinstance(msg, dict) or msg.get("pane") != pane:
                             continue
-                        if msg.get("action") in ("claude-mode", "to-native", "to-structured"):
+                        if msg.get("action") in (provider+"-mode", "to-native", "to-structured"):
                             state = status()
                             if variant and phase == "awake" and child.poll() is None:
                                 dest = msg["action"].removeprefix("to-")
@@ -299,7 +308,7 @@ def run_owner(command, resume, pane, provider, listener, update, can_park):
                                       and time.monotonic() >= interface_hold
                                       and msg.get("child") == child.pid and child.poll() is None):
                                     if mode == "structured":
-                                        guard = modes.chat_ipc.query(root_pid, pane, {"reserve_switch":sid}, "claude")
+                                        guard = modes.chat_ipc.query(root_pid, pane, {"reserve_switch":sid}, provider)
                                         if guard.get("status") != "idle" or guard.get("session") != sid:
                                             conn.sendall(json.dumps(state).encode()+b"\n")
                                             continue

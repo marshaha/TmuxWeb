@@ -30,12 +30,14 @@ def main():
                 owner.receive(permission("p", "ExitPlanMode", {"plan": "调整界面 " * 40}), writes.append)
                 def route(r):
                     path = urlsplit(r.request.url).path
+                    if pane["provider"] != "claude" and path.endswith("/native-form"):
+                        return r.fulfill(json={"status":"closed"})
                     if path == "/" or path.startswith("/assets/") or path.endswith(("/native-form", "/needs-you/inbox")):
                         res = client.post(path, json=r.request.post_data_json) if r.request.method == "POST" else client.get(path)
                         return r.fulfill(status=res.status_code, body=res.content, content_type=res.headers["content-type"])
                     if path == "/api/hosts":
                         return r.fulfill(json={"hosts":[{"id":"localhost", "panes":[pane]}]})
-                    if path.endswith("/claude-mode"):
+                    if path.endswith("/"+pane["provider"]+"-mode"):
                         if r.request.method == "POST":
                             switches.append(r.request.post_data_json)
                         return r.fulfill(json={"mode":"native" if not switches else "structured",
@@ -45,7 +47,7 @@ def main():
                     if path.endswith("/agents"):
                         return r.fulfill(json={"structured_chat":["claude"], "agents":[{"name":"claude","label":"Claude Code"}]})
                     if path.endswith("/transcript"):
-                        return r.fulfill(json={"provider":"claude", "messages":[{"id":"1","role":"user","text":"fixture"}]})
+                        return r.fulfill(json={"provider":pane["provider"], "messages":[{"id":"1","role":"user","text":"fixture"}]})
                     return r.fulfill(json={"panes":[], "items":[], "prefs":{}})
                 def query(pid, actual, action, provider):
                     assert (pid, actual, provider) == ("222", pane["id"], "claude")
@@ -96,6 +98,20 @@ def main():
                     toggle.click()
                     expect(switch).to_have_text("切换到原生终端")
                     assert switch.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().left>=-1")
+                    for name in ("kimi", "hermes"):
+                        switches.clear()
+                        pane.update(provider=name,command=name,sleep_owner=name)
+                        page.reload(wait_until="domcontentloaded")
+                        toggle.click()
+                        switch = page.locator("#"+name+"-interface")
+                        expect(switch).to_have_text("切换到网关发送" if name=="hermes" else "切换到结构化 Chat")
+                        assert switch.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth+1")
+                        switch.tap() if width == 390 else switch.click()
+                        expect(switch).to_have_count(0)
+                        assert switches == [{"session":"fixture-id","child":234,"mode":"structured"}]
+                        toggle.click()
+                        expect(switch).to_have_text("切换到终端发送" if name=="hermes" else "切换到原生终端")
+                        assert switch.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().left>=-1")
                     page.close()
                 print(f"{width}px pass", flush=True)
             assert not fixture.tmux.keys and not fixture.tmux.sent

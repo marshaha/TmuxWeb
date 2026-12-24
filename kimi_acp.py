@@ -8,6 +8,7 @@ import re
 import secrets
 import sys
 import threading
+import time
 
 
 from chat_ipc import deliver_handoff, MAX_FORM, MAX_FRAME, available, encode, foreground_owner, listener_paths, peer, query, string
@@ -96,12 +97,13 @@ class Owner:
         if action is None:
             result = {"status":"closed","session":self.session}
             if self.pending:
-                result.update(status="open",form=next(iter(self.pending.values()))[1])
+                forms = [item[1] for item in self.pending.values()]
+                result.update(status="open", form=forms[0], forms=forms)
             return result
         revision = action.get("revision")
         if revision in self.completed:
             return {"status":"resolved" if self.completed[revision] == action["answers"] else "closed"}
-        if not self.pending or revision != next(iter(self.pending)):
+        if revision not in self.pending:
             return {"status":"closed"}
         ident, form, values = self.pending[revision]
         answers = action.get("answers", {})
@@ -128,7 +130,39 @@ class Owner:
         return {"status":"resolved"}
 
 
+def resume_args(args):
+    args = list(args)
+    if "--session" not in args:
+        return args, None
+    if (len(args) < 2 or args[:-2] not in ([], ["--auto"])
+            or args[-2] != "--session" or not re.fullmatch(r"session_[a-zA-Z0-9_-]{1,87}", args[-1])):
+        raise ValueError("无效的 Kimi 会话 ID")
+    return args[:-2], args[-1]
+
+
+async def open_session(call, init, resume):
+    params = {"cwd":os.getcwd(), "mcpServers":[]}
+    if not resume:
+        result = await call("session/new", params)
+        return string(result["sessionId"], 160), result
+    # session/resume avoids replaying a potentially enormous history. Never
+    # silently start another conversation when the named one is unavailable.
+    caps = init.get("agentCapabilities") or {}
+    if isinstance((caps.get("sessionCapabilities") or {}).get("resume"), dict):
+        method = "session/resume"
+    elif caps.get("loadSession") is True:
+        method = "session/load"
+    else:
+        raise ValueError("当前 Kimi ACP 不支持恢复原会话")
+    result = await call(method, dict(params, sessionId=resume))
+    if not isinstance(result, dict) or result.get("sessionId", resume) != resume:
+        raise ValueError("Kimi ACP 恢复的会话不匹配")
+    return resume, result
+
+
 async def run(binary, *launch_args):
+    import readline
+    launch_args, resume = resume_args(launch_args)
     pane, pid, path, listener = listener_paths("kimi")
     child = await asyncio.create_subprocess_exec(binary, *launch_args,"acp",stdin=asyncio.subprocess.PIPE,
                                                  stdout=asyncio.subprocess.PIPE,limit=MAX_FRAME,
@@ -137,10 +171,17 @@ async def run(binary, *launch_args):
     def write(message):
         child.stdin.write(encode(message))
     turn = None
+    completed_at = None
+    switching_until = 0
+    lines = asyncio.Queue()
+    typing = threading.Event()
 
     async def prompt(text):
+        nonlocal completed_at
         try:
-            await call("session/prompt",{"sessionId":owner.session,"prompt":[{"type":"text","text":text}]})
+            reply = await call("session/prompt",{"sessionId":owner.session,"prompt":[{"type":"text","text":text}]})
+            if reply.get("stopReason") == "end_turn":
+                completed_at = time.time()
         except (ValueError,OSError) as exc:
             print(str(exc),file=sys.stderr,flush=True)
         finally:
@@ -148,19 +189,30 @@ async def run(binary, *launch_args):
             print(flush=True)
 
     def start_prompt(text):
-        nonlocal turn
-        if not owner.session or turn is not None and not turn.done():
+        nonlocal turn, completed_at
+        if not owner.session or time.monotonic() < switching_until or turn is not None and not turn.done():
             return False
+        completed_at = None
         turn = asyncio.create_task(prompt(text))
         return True
 
     async def serve(reader,writer):
+        nonlocal switching_until
         try:
             peer(writer.get_extra_info("socket"))
             msg = json.loads(await asyncio.wait_for(reader.readline(),2))
             if msg.get("pane") == pane and foreground_owner(pid,os.getpid()):
                 action = msg.get("action")
-                if action == {"binding":True}:
+                if action == {"mode_status":True} or isinstance(action, dict) and "reserve_switch" in action:
+                    busy = (not owner.session or bool(owner.pending) or turn is not None and not turn.done()
+                            or bool(readline.get_line_buffer()) or not lines.empty() or typing.is_set())
+                    result = {"session":owner.session, "status":"busy" if busy else "idle", "completed":completed_at}
+                    if "reserve_switch" in action:
+                        if action["reserve_switch"] != owner.session:
+                            result = {"status":"stale"}
+                        elif not busy:
+                            switching_until = time.monotonic()+5
+                elif action == {"binding":True}:
                     state_dir = os.environ.get("KIMI_CODE_HOME") or Path.home()/".kimi-code"
                     result = {"session":owner.session,"home":str(Path(state_dir).resolve()),"handoff":1}
                 elif isinstance(action, dict) and "handoff" in action:
@@ -231,9 +283,16 @@ async def run(binary, *launch_args):
             "clientCapabilities":{"elicitation":{"form":{}}},"clientInfo":{"name":"tmuxweb","version":"1"}}),30)
         if init.get("protocolVersion") != 1:
             raise ValueError("不支持此 ACP 版本")
-        session = await asyncio.wait_for(call("session/new",{"cwd":os.getcwd(),"mcpServers":[]}),45)
-        session_id = string(session["sessionId"],160)
-        if "--auto" in launch_args:
+        session_id, session = await asyncio.wait_for(open_session(call, init, resume),45)
+        if resume:
+            from tmuxweb import kimi_presence, hibernation
+            profile = Path(os.environ.get("KIMI_CODE_HOME") or Path.home()/".kimi-code")
+            live = kimi_presence.locate(profile.parent, os.getcwd(), child.pid)
+            if not live or live[0] != session_id:
+                raise ValueError("无法核对 Kimi 原会话")
+            nonlocal completed_at
+            completed_at = hibernation.last_clean_completion("kimi", live[1].parents[1]/"agents/main/wire.jsonl")
+        if "--auto" in launch_args and not resume:
             # ACP creates its own session after the executable starts. Negotiate
             # the engine's permission mode before exposing it to the web client.
             modes = session.get("modes") or {}
@@ -244,14 +303,13 @@ async def run(binary, *launch_args):
         owner.session = session_id
         print("Kimi Chat 已连接。可在 Chat 或此处输入消息，/exit 退出。",flush=True)
         loop = asyncio.get_running_loop()
-        lines = asyncio.Queue()
         def read_input():
-            import readline  # Enable bracketed paste for multiline tmux input.
             while True:
                 try:
                     value = input("› ")
                 except (EOFError,OSError):
                     value = None
+                typing.set()
                 if loop.is_closed():
                     return
                 loop.call_soon_threadsafe(lines.put_nowait,value)
@@ -261,6 +319,7 @@ async def run(binary, *launch_args):
         try:
             while True:
                 line = await lines.get()
+                typing.clear()
                 if line is None or line.strip() == "/exit":
                     return
                 if line.strip() == "/cancel":
