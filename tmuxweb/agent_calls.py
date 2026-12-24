@@ -210,6 +210,16 @@ class AgentCallStore:
             for field in ("return_state", "return_session", "reply_message", "reply_digest"):
                 if field not in columns:
                     self._connection.execute(f"ALTER TABLE calls ADD COLUMN {field} TEXT NOT NULL DEFAULT ''")
+            if "receipt_changed" not in columns:
+                self._connection.execute("ALTER TABLE calls ADD COLUMN receipt_changed REAL NOT NULL DEFAULT 0")
+            self._connection.execute("""CREATE TRIGGER IF NOT EXISTS receipt_changed_at
+                AFTER UPDATE OF task_stage,task_result,return_session,return_state,received_at,
+                                receipt_session,receipt_message,progress ON calls
+                WHEN NEW.task_stage!=OLD.task_stage OR NEW.task_result!=OLD.task_result OR
+                     NEW.return_session!=OLD.return_session OR NEW.return_state!=OLD.return_state OR
+                     NEW.receipt_session IS NOT OLD.receipt_session OR NEW.receipt_message IS NOT OLD.receipt_message OR
+                     NEW.received_at!=OLD.received_at OR NEW.progress!=OLD.progress
+                BEGIN UPDATE calls SET receipt_changed=CAST(strftime('%s','now') AS REAL) WHERE id=NEW.id; END""")
             self._connection.execute("CREATE INDEX IF NOT EXISTS calls_returns ON calls(return_state, created) WHERE return_state!=''")
             self._connection.execute("CREATE INDEX IF NOT EXISTS calls_tasks ON calls(created DESC) WHERE task_stage!=''")
             self._connection.execute("CREATE INDEX IF NOT EXISTS calls_reviews ON calls(task_stage) WHERE task_stage='review'")
@@ -311,17 +321,27 @@ class AgentCallStore:
             return {"revision":digest, "calls":calls}
 
     def unsettled_for(self, pane: str) -> bool:
-        """Do not expire real tasks or returns. Plain message receipts use the
-        same one-day window as pending_recipients, without changing their history."""
+        """Only sleep eligibility expires. Never mark a task completed or acknowledge it.
+        A recorded delivery to a child with no requested return, or a delivered
+        result already submitted back, can stop holding an idle pane after a week.
+        A missing delivery, required answer, uncertain send or active task cannot.
+        """
+        now = time.time()
         with self._lock:
             return self._connection.execute("""
                 SELECT 1 FROM calls WHERE (parent=? OR child=?) AND
-                (status NOT IN ('ok','error','timeout') OR
+                NOT (source='message' AND status='ok' AND progress='submitted'
+                     AND received_at>0 AND finished>0 AND created>0
+                     AND COALESCE(receipt_session,'')!='' AND COALESCE(receipt_message,'')!=''
+                     AND max(created,finished,received_at,receipt_changed) < ?
+                     AND ((task_stage='assigned' AND return_state='' AND return_session='' AND task_result='')
+                          OR (task_stage='delivered' AND return_state='submitted' AND task_result!='')))
+                AND (status NOT IN ('ok','error','timeout') OR
                  (status='ok' AND (task_stage NOT IN ('','delivered','failed')
                       OR return_state NOT IN ('','received','inline')
                       OR (source='message' AND progress='submitted' AND received_at=0
                           AND created>=?))))
-                 LIMIT 1""", (pane, pane, time.time()-86400)).fetchone() is not None
+                 LIMIT 1""", (pane, pane, now-7*86400, now-86400)).fetchone() is not None
 
     def pending_recipients(self):
         with self._lock:

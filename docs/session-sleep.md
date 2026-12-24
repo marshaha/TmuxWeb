@@ -47,9 +47,16 @@ Every item must be established. An item that cannot be read counts as "no".
   after it except the agent's own bookkeeping rows.
 - The pane has shown no activity and nobody has opened its Chat for 24 hours.
 - No terminal client is attached to its tmux session.
-- The empty composer is on screen: no question, no approval, no menu, no
-  unsent text.
+- The composer is empty. The only menu exception is Kimi's verified cache
+  expiry menu on native resume, still on the default choice, with no native
+  queue and window activity within 30 seconds of launch. Wake verifies the
+  same session again and leaves the choice to the user. A completed main
+  compaction counts as a clean turn. An ongoing or aborted one blocks sleep.
 - Nothing is queued for it, and it owes no reply to another agent.
+  An old delivered message with no requested return or a completed result
+  already submitted back stops blocking sleep after seven days without
+  changes to delivery or task state. This preserves the actual receipt.
+  Active tasks, uncertain returns and unanswered requests remain protected.
 - It runs no sub-agent, background shell or background terminal.
 - The conversation to resume is known from the live process, not from the
   start arguments.

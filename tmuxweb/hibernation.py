@@ -91,9 +91,13 @@ def completed_record(provider, record):
                 and all(event.get(key) in (None, "ok", "success", "completed", "stop", "end_turn")
                         for key in ("status", "outcome", "reason", "finish_reason")))
 
+    kind = record.get("type")
+    if provider == "kimi" and kind == "agent.turn.ended" and record.get("outcome") == "done":
+        # Old wire format has no agentId; only the main wire is inspected.
+        return (record.get("agentId", "main") == "main" and bool(record.get("turnId"))
+                and clean(dict(record, outcome="completed")))
     if not clean(record):
         return False
-    kind = record.get("type")
     if provider == "codex":
         payload = record.get("payload")
         return kind == "event_msg" and isinstance(payload, dict) and payload.get("type") == "task_complete" and clean(payload)
@@ -101,6 +105,8 @@ def completed_record(provider, record):
         return (kind == "system" and record.get("subtype") == "turn_duration"
                 and not record.get("isSidechain") and not record.get("isApiErrorMessage"))
     if provider == "kimi":
+        if kind == "full_compaction.complete":
+            return record.get("agentId") == "main"
         return kind in ("prompt.completed", "turn.ended")
     return False
 
@@ -111,6 +117,11 @@ def kimi_maintenance(entry):
     if kind in ("mcp.tools_discovered", "mcp.server_failed", "mcp.server_failure_resolved",
                 "changeNotifier.snapshot"):
         return True
+    if kind in ("environment.set_binding", "config.update"):
+        fields = {"type", "agentId", "time"}
+        allowed = {"environmentId"} if kind == "environment.set_binding" else {"modelAlias", "thinkingEffort"}
+        return (entry.get("agentId") == "main" and type(entry.get("time")) is int
+                and bool(set(entry) - fields) and set(entry) <= fields | allowed)
     if kind == "file_history.checkpoint":
         return entry.get("phase") == "end" and entry.get("agentId") == "main"
     if kind == "context.append_message":
@@ -153,9 +164,10 @@ def kimi_completion(stream, stat):
             if not completed_record("kimi", entry) or os.fstat(stream.fileno()).st_mtime_ns != stat.st_mtime_ns:
                 return None
             # A skill refresh can touch the wire for months without a new prompt.
-            # Use native event time only for a completed main prompt.
+            # Use the native timestamp for a completed main turn or compaction.
             stamp = entry.get("time")
-            if (entry.get("type") == "prompt.completed" and entry.get("agentId") == "main"
+            if (entry.get("type") in ("prompt.completed", "full_compaction.complete", "agent.turn.ended")
+                    and entry.get("agentId", "main" if entry["type"] == "agent.turn.ended" else None) == "main"
                     and type(stamp) is int and 10**12 <= stamp <= stat.st_mtime * 1000 + 1000):
                 return stamp / 1000
             return stat.st_mtime
@@ -310,6 +322,47 @@ def reply_on_screen(messages, screen):
 
 STYLE = re.compile(r"\x1b\[[0-9;:]*m")
 RULE = re.compile(r"─{8,}")
+
+
+def kimi_resume_id(owner):
+    # Kimi can rewrite its process title after launch. The supervisor keeps the
+    # original argv, then reports the latest checkpoint after a wake.
+    if owner.get("session"):
+        return owner["session"]
+    try:
+        child = int(owner["child"])
+        parent = Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1].split()[1]
+        argv = Path(f"/proc/{int(parent)}/cmdline").read_bytes().decode().split("\0")
+        return transcript_reader.explicit_resume_id("kimi", argv)
+    except (KeyError, IndexError, ValueError, TypeError, OSError):
+        return None
+
+
+def kimi_startup_cache(pane, owner, registration, capture):
+    """An exact cache dock during native resume can be displayed again on wake.
+    Never infer this from transcript words or a menu that appeared after typing.
+    """
+    from providers import kimi_screen
+    import terminal_selection
+    started, activity = owner.get("started"), pane.get("activity")
+    if (not registration or not started or not activity or owner.get("provider") != "kimi"
+            or owner.get("phase") not in ("awake", "restoring")
+            or not -1 <= activity - started <= 30
+            or not registration[0] or kimi_resume_id(owner) != registration[0]):
+        return False
+    frame = capture()
+    menu = terminal_selection.inspect(frame, pane["id"], str(pane["pane_pid"]), "kimi", owner=True)
+    if (not menu or not menu.guardable or menu.blocking_reason != "kimi_cache_expiry"
+            or menu.selected != 0 or kimi_screen.native_queue(frame)):
+        return False
+    # The same dock can appear immediately after sending a message. The
+    # pending text above the dock may not have been written to the wire yet.
+    rows = STYLE.sub("", frame).splitlines()[1:-1]
+    title = next((i for i in reversed(range(len(rows)))
+                  if rows[i].strip().startswith(kimi_screen.CACHE_TITLE_PREFIX)), None)
+    if title is None:
+        return False
+    return not any(row.lstrip().startswith(("❯", "›")) for row in rows[max(0, title-9):title])
 
 
 def visible_draft(provider, screen, styled=""):

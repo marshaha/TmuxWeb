@@ -277,11 +277,13 @@ class NeedsYouInbox:
         return {"items": [self._row(row) for row in rows],
                 "next_cursor": rows[-1]["id"] if more else None}
 
-    def has_open_request(self, pane: str) -> bool:
+    def has_open_request(self, pane: str, *, allow_kimi_cache=False) -> bool:
         with self._lock:
             return self._conn.execute(
-                "SELECT 1 FROM inbox WHERE pane_id=? AND resolved_at IS NULL LIMIT 1",
-                (pane,)).fetchone() is not None
+                """SELECT 1 FROM inbox WHERE pane_id=? AND resolved_at IS NULL
+                   AND NOT (? AND kind='notice' AND options_json='[]' AND summary=?)
+                   LIMIT 1""", (pane, allow_kimi_cache, "终端可能正在等你选择 — Kimi 缓存已过期，如何继续？")
+            ).fetchone() is not None
 
     def unread_count(self) -> int:
         with self._lock:

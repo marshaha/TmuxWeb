@@ -95,6 +95,98 @@ class HibernationTests(unittest.TestCase):
                 self.assertIsNone(last(done, event, tools))
             self.assertIsNone(last(tools, refresh))
 
+    def test_kimi_compaction_and_resume_bookkeeping(self):
+        done = dict(type="full_compaction.complete", time=1700000000000, agentId="main")
+        binding = dict(done, type="environment.set_binding", environmentId="env")
+        config = dict(done, type="config.update", modelAlias="kimi")
+        legacy = dict(type="agent.turn.ended", outcome="done", turnId="turn", time=done["time"])
+        with tempfile.TemporaryDirectory() as tmp:
+            wire = Path(tmp)/"wire.jsonl"
+            def last(*rows):
+                wire.write_text("".join(json.dumps(row)+"\n" for row in rows))
+                return h.last_clean_completion("kimi", wire)
+            for record in (done, legacy, dict(done, type="prompt.completed")):
+                self.assertEqual(last(record, binding, config), 1700000000)
+            for record in (dict(done, agentId="worker"), dict(done, error="failed"),
+                           dict(done, type="full_compaction.started"), dict(legacy, outcome="aborted"),
+                           dict(config, task="pending"), dict(done, type="prompt.started")):
+                self.assertIsNone(last(done, record, binding))
+            self.assertIsNone(last(binding, config))
+
+    def test_kimi_cache_only_on_verified_resume_and_wake(self):
+        from unittest.mock import patch
+        from tests.test_kimi_cache_hint import cache_rows, viewport
+        from tmux_web import TmuxBackend
+        sid = "session-123456"
+        pane = dict(id="%4", pane_pid="123", activity=102, sleep_owner="kimi", sleep_session=sid)
+        owner = dict(session=sid, phase="restoring", provider="kimi", started=100, child=23)
+        def frame(selected=0):
+            return viewport(cache_rows(selected), cursor=0)
+        with patch("terminal_selection.runtime_identity.foreground_stamp", return_value="fixture/1"):
+            for phase in ("restoring", "awake"):
+                self.assertTrue(h.kimi_startup_cache(pane, dict(owner, phase=phase), (sid,), frame))
+            for altered in (dict(owner, started=60), dict(owner, phase="parking"), dict(owner, session="different")):
+                self.assertFalse(h.kimi_startup_cache(pane, altered, (sid,), frame))
+            self.assertFalse(h.kimi_startup_cache(pane, owner, None, frame))
+            self.assertFalse(h.kimi_startup_cache(pane, owner, (sid,), lambda: frame(1)))
+            self.assertFalse(h.kimi_startup_cache(pane, owner, (sid,), lambda: "Compact and continue"))
+            pending = viewport([" ❯ unsaved message", "", *cache_rows()], cursor=0)
+            self.assertFalse(h.kimi_startup_cache(pane, owner, (sid,), lambda: pending))
+            with patch("providers.kimi_screen.native_queue", return_value=["draft"]):
+                self.assertFalse(h.kimi_startup_cache(pane, owner, (sid,), frame))
+            backend = TmuxBackend()
+            backend.validate_pane = lambda ref: pane
+            backend.restart_info = lambda *a, **k: dict(pane, provider="kimi", argv=["kimi"])
+            backend._run = lambda *a, **k: "cache menu"
+            backend.cursor_frame = lambda ref: frame()
+            backend.transcript = lambda *a, **k: dict(session_id=sid)
+            with patch("tmux_web.sleep_owner.exchange", side_effect=[owner, owner, dict(owner, phase="awake")]) as move, \
+                 patch("tmux_web.kimi_presence.locate", side_effect=[("different",), (sid,)]):
+                self.assertEqual(backend.wake_sleeping(pane)["phase"], "restoring")
+                self.assertEqual(backend.wake_sleeping(pane)["phase"], "awake")
+                self.assertEqual([c.args[1] for c in move.call_args_list], ["wake", "wake", "ready"])
+
+    def test_cache_notice_exception_does_not_silence_other_requests(self):
+        from tmuxweb.needs_you_inbox import NeedsYouInbox
+        inbox = NeedsYouInbox(":memory:")
+        self.addCleanup(inbox.close)
+        summary = "终端可能正在等你选择 — Kimi 缓存已过期，如何继续？"
+        inbox.record(pane_id="%4", kind="notice", summary=summary)
+        self.assertTrue(inbox.has_open_request("%4"))
+        self.assertFalse(inbox.has_open_request("%4", allow_kimi_cache=True))
+        inbox.record(pane_id="%4", kind="notice", summary="approval")
+        self.assertTrue(inbox.has_open_request("%4", allow_kimi_cache=True))
+
+    def test_old_relay_receipts_only_release_verified_idle_holds(self):
+        import time
+        store = AgentCallStore(":memory:")
+        self.addCleanup(store.close)
+        old = time.time() - 8*86400
+        for stage, state, result, received, blocked in [
+                ("assigned", "", "", old, False), ("delivered", "submitted", "done", old, False),
+                ("assigned", "", "", 0, True), ("assigned", "waiting", "", old, True),
+                ("working", "", "", old, True), ("review", "", "ready", old, True),
+                ("delivered", "uncertain", "done", old, True), ("delivered", "submitted", "", old, True),
+                ("delivered", "submitted", "done", time.time(), True)]:
+            call = store.start("sender", "child", "task", source="message", delegate=True,
+                               return_session="session-A" if state else "")
+            store.progress(call.id, "submitted")
+            store.finish(call.id)
+            with store._connection as db:
+                db.execute("UPDATE calls SET task_stage=?, return_state=?, task_result=?, received_at=? WHERE id=?",
+                           (stage, state, result, received, call.id))
+                db.execute("UPDATE calls SET created=?, finished=? WHERE id=?", (old, old, call.id))
+                self.assertTrue(store.unsettled_for("sender"))
+                db.execute("UPDATE calls SET receipt_changed=? WHERE id=?", (old, call.id))
+                self.assertTrue(store.unsettled_for("child"))  # No transcript identity yet.
+                db.execute("UPDATE calls SET receipt_session='S', receipt_message='M' WHERE id=?", (call.id,))
+                self.assertTrue(store.unsettled_for("child"))  # Fresh receipt for an old message.
+                db.execute("UPDATE calls SET receipt_changed=? WHERE id=?", (old, call.id))
+                for pane in ("sender", "child"):
+                    self.assertEqual(store.unsettled_for(pane), blocked, (stage, state, pane))
+                self.assertEqual(store.get(call.id).return_state, state)
+                db.execute("DELETE FROM calls WHERE id=?", (call.id,))
+
     def test_expired_plain_receipts_never_expire_tasks(self):
         store = AgentCallStore(":memory:")
         self.addCleanup(store.close)

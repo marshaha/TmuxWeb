@@ -12,7 +12,7 @@ import transcript_reader as tr
 from tmuxweb import hibernation as h, pane_restart, sleep_owner, hermes_sleep, kimi_presence
 
 
-def inspect(pane, sid, cwd, screen, table):
+def inspect(pane, sid, cwd, screen, table, *, owner=None, capture=None):
     try:
         registration = kimi_presence.locate(Path.home(), cwd, pane["pane_pid"])
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -21,7 +21,9 @@ def inspect(pane, sid, cwd, screen, table):
         sid = registration[0]
     if not sid:
         return {"reason": "session_unverified"}
-    if terminal_selection.possible("\n".join(screen.splitlines()[-40:])):
+    cache = bool(owner and capture and h.visible_draft("kimi", screen) is None
+                 and h.kimi_startup_cache(pane, owner, registration, capture))
+    if not cache and terminal_selection.possible("\n".join(screen.splitlines()[-40:])):
         return {"reason": "waiting"}
     agent = tr.agent_argv_from_table(pane["pane_pid"], table)
     if not agent or agent[0] != "kimi":
@@ -42,7 +44,7 @@ def inspect(pane, sid, cwd, screen, table):
                            (pane["id"], pane["pane_pid"])).fetchone():
                 return {}
     return dict(session=sid, completed=h.last_clean_completion("kimi", data.get("path")),
-                draft=h.visible_draft("kimi", screen), children=h.child_evidence(
+                draft=False if cache else h.visible_draft("kimi", screen), children=h.child_evidence(
                     "kimi", data, sid, pane["pane_pid"], table, live=registration[2] if registration else None))
 
 
@@ -65,6 +67,9 @@ def main():
     if len(fields) != 5 or fields[0] != pid:
         raise ValueError("pane changed")
     _, attached, activity, marker, cwd = fields
+    pane["activity"] = int(activity)
+    def capture():
+        return tmux(*terminal_selection.cursor_frame_args(pane_id, foreground=True))
     provider, _, saved = marker.partition("/")
     if provider not in ("kimi","hermes"):
         raise ValueError("unmanaged pane")
@@ -87,14 +92,17 @@ def main():
             else:
                 screen = tmux("capture-pane","-J","-p","-t",pane_id)
                 native, _ = pane_restart.kimi_welcome(screen, cwd, allow_short_path=True)
+                registration = None
                 try:
                     registration = kimi_presence.locate(Path.home(), cwd, answer["child"])
                     if registration:
                         native = registration[0]
                 except (OSError, ValueError, subprocess.SubprocessError):
                     native = None
-                ready=(native == saved and h.visible_draft(provider, screen) is False
-                       and tr.read_transcript(provider,cwd,"",1,hint=saved).get("session_id") == saved)
+                draft = h.visible_draft(provider, screen)
+                ready = (native == saved and (draft is False or
+                         (draft is None and h.kimi_startup_cache(pane, answer, registration, capture)))
+                         and tr.read_transcript(provider, cwd, "", 1, hint=saved).get("session_id") == saved)
             if ready:
                 answer = sleep_owner.exchange(pane,"ready",session=saved,child=answer["child"])
     elif action == "park":
@@ -111,7 +119,7 @@ def main():
                 sid, _ = pane_restart.kimi_welcome(screen, cwd, allow_short_path=True)
                 output = subprocess.check_output(["ps","-A","-o","pid=,ppid=,args="], text=True, timeout=3)
                 table = tr.parse_process_table(output)
-                facts = inspect(pane,sid,cwd,screen,table)
+                facts = inspect(pane,sid,cwd,screen,table,owner=owner,capture=capture)
                 sid = facts.get("session")
             verdict = h.assess(provider, now=time.time(), idle_seconds=idle, completed=facts.get("completed"),
                     session=facts.get("session"), last_activity=int(activity), last_visit=0, waiting=facts.get("waiting",False),

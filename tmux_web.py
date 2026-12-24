@@ -1208,7 +1208,13 @@ class TmuxBackend:
                         return reply
                 else:
                     live = info.get("session_id")
-                composer = provider != "kimi" or hibernation.visible_draft(provider, screen) is False
+                draft = hibernation.visible_draft(provider, screen) if provider == "kimi" else False
+                composer = draft is False
+                if provider == "kimi" and registration and draft is None:
+                    live_pane = self.validate_pane(pane["id"])
+                    composer = (str(live_pane.get("pane_pid")) == str(pane["pane_pid"])
+                                and hibernation.kimi_startup_cache(
+                                    live_pane, reply, registration, lambda: self.cursor_frame(pane["id"])))
                 if provider in ("claude", "codex"):
                     # A start-up prompt (an update offer, a trust question) takes keys before
                     # the conversation does. Input is released once the empty composer shows.
@@ -9979,6 +9985,7 @@ def create_app(
         queued = any(item.state in ("pending", "sending") for item in queue_store.list(ref))
         delegated = calls_store.unsettled_for(ref)
         waiting = True if inbox_store.has_open_request(ref) else None
+        startup_cache = False
         session = completed = attached = draft = children = None
         failure = None
         spec = providers.get(provider)
@@ -10020,6 +10027,12 @@ def create_app(
                     except ValueError:
                         registration = None
                         failure = "session_unverified"
+                    if registration and draft is None and pane.get("sleep_owner") == "kimi":
+                        startup_cache = hibernation.kimi_startup_cache(
+                            pane, sleep_owner.exchange(pane, "status"), registration, lambda: tmux.cursor_frame(actual))
+                        if startup_cache:
+                            draft = False
+                            waiting = inbox_store.has_open_request(ref, allow_kimi_cache=True)
                     if registration:
                         info = dict(info, live_session=registration[0])
                         live = registration[2]
@@ -10075,7 +10088,7 @@ def create_app(
                 notice = notices.get(actual, {})
                 if (notice.get("waiting") or notice.get("notices") or
                         native_interaction(dict(pane, provider=provider), screen, [], inspect_screen=True)
-                        or terminal_selection.possible(screen)):
+                        or (not startup_cache and terminal_selection.possible(screen))):
                     waiting = True
                 elif waiting is None and (actual in notices or (provider in ("kimi", "claude", "codex") and draft is False)):
                     # The empty composer is on screen: a dialog would have taken its place.
@@ -13333,14 +13346,14 @@ def create_app(
             except (ValueError, OSError):
                 sleep_log.record(pane, "error", ["owner_unavailable"])
 
-    def sleep_veto(ref, *, restarting=False):
+    def sleep_veto(ref, *, restarting=False, kimi=False):
         if not restarting and ref in restarting_panes:
             return "restarting"
         if chat_attention.active(ref) is not False:
             return "foreground"
         if (home.last_visit(ref) or 0) > time.time() - hibernation.IDLE_SECONDS:
             return "idle_window"
-        if inbox_store.has_open_request(ref):
+        if inbox_store.has_open_request(ref, allow_kimi_cache=kimi):
             return "waiting"
         if calls_store.unsettled_for(ref):
             return "delegated"
@@ -13351,8 +13364,9 @@ def create_app(
         ref = pane["id"]
         def blocked(*reasons):
             sleep_log.record(pane, "blocked", reasons)
+        kimi = pane.get("sleep_owner") == "kimi"
         try:
-            veto = sleep_veto(ref)
+            veto = sleep_veto(ref, kimi=kimi)
             if veto:
                 return blocked(veto)
             if pane.get("host_id") not in (None, "localhost"):
@@ -13367,7 +13381,7 @@ def create_app(
                 sleep_log.record(pane, phase)
                 if phase == "parking" and result.get("confirmed_asleep") is True:
                     sleep_log.record(pane, "asleep")
-                if sleep_veto(ref) and result.get("session"):
+                if sleep_veto(ref, kimi=kimi) and result.get("session"):
                     wake_observed(dict(pane, sleep_session=result["session"]), transport)
                 return
             owner = sleep_owner.exchange(pane, "status")
@@ -13380,7 +13394,7 @@ def create_app(
             if not verdict["eligible"]:
                 return blocked(*verdict["reasons"])
             rss = sleep_history.rss_kib(owner["child"])
-            veto = sleep_veto(ref)
+            veto = sleep_veto(ref, kimi=kimi)
             if veto:
                 return blocked(veto)
             reply = sleep_owner.exchange(current, "park", session=session, child=owner["child"],
@@ -13389,7 +13403,7 @@ def create_app(
                 return blocked("owner_refused")
             sleep_log.record(current, "parking", rss=rss)
             LOGGER.info("parking idle %s pane %s", owner["provider"], ref)
-            if sleep_veto(ref):
+            if sleep_veto(ref, kimi=kimi):
                 wake_observed(dict(current, sleep_session=session), tmux)
             elif sleep_owner.confirm_asleep(current, session):
                 sleep_log.record(current, "asleep")
