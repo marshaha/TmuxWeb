@@ -21,7 +21,7 @@ class Model(BaseHTTPRequestHandler):
         self.server.tool_results.extend(answered)
         question = self.server.question
         block = ({"type":"text","text":"fixture complete"} if answered else
-                 {"type":"tool_use","name":"AskUserQuestion","id":"toolu_fixture","input":question})
+                 {"type":"tool_use","name":getattr(self.server, "tool_name", "AskUserQuestion"),"id":"toolu_fixture","input":question})
         reason = "end_turn" if answered else "tool_use"
         message = {"id":"msg_fixture","type":"message","role":"assistant","model":request.get("model"),
                    "content":[block],"stop_reason":reason,"stop_sequence":None,

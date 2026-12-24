@@ -16,7 +16,7 @@ MAX_FORM = 48 * 1024
 def endpoint(pid, provider="kimi"):
     if not re.fullmatch(r"[1-9][0-9]{0,9}", str(pid)):
         raise ValueError("invalid pane PID")
-    folder = {"kimi": "kimi-acp", "claude": "claude-chat", "codex": "codex-chat"}[provider]
+    folder = {"kimi": "kimi-acp", "claude": "claude-chat", "codex": "codex-chat", "claude_hook": "claude-hooks"}[provider]
     return Path.home() / ".local/state/tmuxweb" / folder / (str(pid) + ".sock")
 
 
@@ -45,8 +45,28 @@ def foreground_owner(pane_pid, owner):
             and pane[5] == process_info[2] and int(pane[5]) > 0)
 
 
+def claude_ancestor(pane_pid, hook):
+    # Hook commands run in a detached shell. Verify the foreground Claude
+    # ancestor, not the helper's own process group or a pane title.
+    current = hook
+    for _ in range(3):
+        parent = Path(f"/proc/{current}/stat").read_text().rsplit(")", 1)[1].split()[1]
+        if int(parent) <= 1:
+            break
+        if foreground_owner(pane_pid, parent):
+            argv = Path(f"/proc/{parent}/cmdline").read_bytes().split(b"\0")
+            if any(Path(os.fsdecode(arg)).name == "claude" for arg in argv[:2]):
+                return parent
+            return None
+        current = parent
+    return None
+
+
 def is_owner_process(pane_pid, owner, provider="kimi"):
     argv = Path(f"/proc/{owner}/cmdline").read_bytes().split(b"\0")
+    if provider == "claude_hook":
+        script = Path(__file__).with_name("claude_hook.py").resolve()
+        return os.fsencode(script) in argv[1:3] and bool(claude_ancestor(pane_pid, owner))
     name = {"kimi": "kimi_acp.py", "claude": "claude_chat.py", "codex": "codex_shared.py"}[provider]
     script = Path(__file__).with_name(name).resolve()
     return os.fsencode(script) in argv[:2] and foreground_owner(pane_pid,owner)
@@ -91,6 +111,8 @@ def query(pid, pane, action=None, provider="kimi"):
                 reply = json.loads(stream.readline(MAX_FRAME))
             return reply if isinstance(reply, dict) else {"status":"unavailable"}
     except (OSError, ValueError, IndexError):
+        if provider == "claude_hook" and action is not None:
+            return {"status":"unconfirmed"}
         return {"status":"unavailable" if sending else "closed"}
 
 
@@ -108,12 +130,17 @@ def listener_paths(provider):
     pane = os.environ.get("TMUX_PANE","")
     if not re.fullmatch(r"%[0-9]+", pane):
         raise ValueError("需要在 tmux pane 中启动结构化 Chat")
-    pid = subprocess.check_output(["tmux","display-message","-p","-t",pane,"#{pane_pid}"],text=True).strip()
+    pid = subprocess.check_output(["tmux","display-message","-p","-t",pane,"#{pane_pid}"],
+                                  text=True, timeout=3).strip()
     path = endpoint(pid, provider)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     meta = path.parent.lstat()
     if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
         raise ValueError("Chat socket 目录需要归当前用户所有，权限为 0700")
+    if provider == "claude_hook":
+        if not claude_ancestor(pid, os.getpid()):
+            raise ValueError("无法确认 Claude 前台进程")
+        return pane, pid, path, path.with_name(f"owner-{os.getpid()}.sock")
     if not foreground_owner(pid, os.getpid()):
         raise ValueError("启动进程与 pane 前台不匹配")
     if available(pid, provider):

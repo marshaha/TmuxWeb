@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import sqlite3
 import time
 import sys
@@ -60,11 +61,19 @@ class Owner:
         self.requests = OrderedDict()
         self.completed = OrderedDict()
         self.busy = False
+        self.switching_until = 0.0
+        self.background = set()
+        self.completed_at = None
 
     def receive(self, msg, write):
         kind, rid = msg.get("type"), msg.get("request_id")
         if msg.get("session_id") not in (None, self.session):
             return
+        if kind == "system" and msg.get("task_id"):
+            if msg.get("subtype") == "task_started":
+                self.background.add(msg["task_id"])
+            elif msg.get("subtype") == "task_notification":
+                self.background.discard(msg["task_id"])
         if kind == "control_cancel_request":
             if self.requests.pop(rid, None):
                 self.changed()
@@ -90,6 +99,7 @@ class Owner:
             print("Claude Code 等待你在 Chat 中确认。", flush=True)
         elif kind == "result":
             self.busy = False
+            self.completed_at = time.time() if not msg.get("is_error") and msg.get("subtype") == "success" else None
             # Background subagents can still hold callbacks after the main
             # turn emits its result. Their cancellation names the request.
             for rid, (_, request) in list(self.requests.items()):
@@ -108,17 +118,26 @@ class Owner:
         if action is None:
             forms = [form for form, _ in self.requests.values()]
             return {"status": "open", "form": forms[0], "forms": forms} if forms else {"status": "closed"}
+        if action == {"mode_status": True} or "reserve_switch" in action:
+            if self.busy or self.requests or self.background:
+                return {"session": self.session, "status": "busy"}
+            if "reserve_switch" in action:
+                if action["reserve_switch"] != self.session:
+                    return {"status":"stale"}
+                self.switching_until = time.monotonic() + 5
+            return {"session": self.session, "status":"idle", "completed":self.completed_at}
         if action == {"binding": True}:
             return {"session": self.session, "handoff": 1}
         if "handoff" in action:
             return ipc.deliver_handoff(self, action, lambda text: self.handle({"prompt":text}, write))
         if "prompt" in action:
             text = ipc.string(action["prompt"], 100000)
-            if self.busy:
+            if self.busy or time.monotonic() < self.switching_until:
                 return {"status": "busy"}
             write({"type": "user", "session_id": self.session, "parent_tool_use_id": None,
                    "message": {"role": "user", "content": text}})
             self.busy = True
+            self.completed_at = None
             return {"status": "submitted"}
         revision = action.get("revision")
         if revision in self.completed:
@@ -152,6 +171,11 @@ async def run(binary, *launch_args):
     pane, pid, path, listener = ipc.listener_paths("claude")
     changed = asyncio.Event()
     owner = Owner(changed.set)
+    session_args = ["--session-id", owner.session]
+    if len(launch_args) >= 2 and launch_args[-2] in ("--resume", "-r"):
+        owner.session = str(uuid.UUID(launch_args[-1]))
+        launch_args = launch_args[:-2]
+        session_args = ["--resume", owner.session]
     notice_db = Path.home()/".config/tmuxweb-agent/interactions.sqlite3"
     def publish(rows):
         record(notice_db, pane, pid, "claude", (owner.session, "", "managed-snapshot", "", rows), time.time())
@@ -178,7 +202,7 @@ async def run(binary, *launch_args):
                 changed.set()
 
     child = await asyncio.create_subprocess_exec(binary, *launch_args, "--print", "--verbose", "--input-format", "stream-json",
-        "--output-format", "stream-json", "--permission-prompt-tool", "stdio", "--session-id", owner.session,
+        "--output-format", "stream-json", "--permission-prompt-tool", "stdio", *session_args,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=ipc.MAX_FRAME)
 
     def write(frame):
@@ -203,6 +227,10 @@ async def run(binary, *launch_args):
             owner.receive(json.loads(line), write)
             await child.stdin.drain()
 
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        loop.add_signal_handler(sig, task.cancel)
     notifier = asyncio.create_task(notices())
     try:
         async with await asyncio.start_unix_server(serve, path=listener, limit=ipc.MAX_FRAME):
@@ -232,4 +260,7 @@ async def run(binary, *launch_args):
 
 
 if __name__ == "__main__":
-    asyncio.run(run(*sys.argv[1:]))
+    try:
+        asyncio.run(run(*sys.argv[1:]))
+    except asyncio.CancelledError:
+        pass

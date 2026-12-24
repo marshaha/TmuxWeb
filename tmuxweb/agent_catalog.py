@@ -8,6 +8,7 @@ tmux), no version calls (``claude --version`` alone costs a few hundred ms and
 macOS has no ``timeout`` to bound it).
 """
 
+import json
 import os
 import shlex
 import shutil
@@ -146,7 +147,20 @@ def _remote_trust_source():
     return Path(__file__).with_name("launch_trust.py").read_text(encoding="utf-8")
 
 
+def claude_native_command(command):
+    if (not command or Path(command[0]).name != "claude" or not sys.platform.startswith("linux")
+            or any(a.split("=")[0] in ("--settings", "--print", "-p", "--input-format", "--output-format",
+                                       "--bare", "--disable-slash-commands", "--") for a in command[1:])):
+        return command
+    script = Path(__file__).resolve().parents[1]/"claude_hook.py"
+    hook = {"type":"command", "command":shlex.join([sys.executable, "-I", str(script)]), "timeout":620}
+    settings = {"hooks":{"PermissionRequest":[{"hooks":[hook]}]}}
+    return [command[0], "--settings", json.dumps(settings, separators=(",", ":")), *command[1:]]
+
+
 def session_shell(command, keep_open, agent="", directory="", *, remote=False, supervisor=None):
+    if not remote:
+        command = claude_native_command(command)
     launch = command
     if directory and agent in ("codex", "kimi", "claude"):
         if remote and supervisor:

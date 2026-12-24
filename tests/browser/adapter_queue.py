@@ -21,7 +21,8 @@ def main():
             browser = pw.chromium.launch()
             for i, width in enumerate((1440,1180,1024,900,834,768,390), 1):
                 pane = dict(fixture.tmux.panes[0], id="%"+str(i), provider="claude", command="claude", pane_pid="222",
-                            capabilities={"native_form": "owner"})
+                            capabilities={"native_form": "owner"}, sleep_owner="claude")
+                switches = []
                 fixture.tmux.panes = [pane]
                 owner, writes = Owner(), []
                 owner.receive(permission("q", "AskUserQuestion", {"questions": [{"question": "模型", "multiSelect": True,
@@ -34,6 +35,13 @@ def main():
                         return r.fulfill(status=res.status_code, body=res.content, content_type=res.headers["content-type"])
                     if path == "/api/hosts":
                         return r.fulfill(json={"hosts":[{"id":"localhost", "panes":[pane]}]})
+                    if path.endswith("/claude-mode"):
+                        if r.request.method == "POST":
+                            switches.append(r.request.post_data_json)
+                        return r.fulfill(json={"mode":"native" if not switches else "structured",
+                                               "session":"fixture-id", "child":234})
+                    if path.endswith("/models"):
+                        return r.fulfill(json={"presets":["sonnet","opus"], "provider_label":"Claude Code"})
                     if path.endswith("/agents"):
                         return r.fulfill(json={"structured_chat":["claude"], "agents":[{"name":"claude","label":"Claude Code"}]})
                     if path.endswith("/transcript"):
@@ -76,6 +84,18 @@ def main():
                     card.get_by_role("button",name="提交全部答案").click()
                     expect(card.get_by_role("status")).to_have_text("已回答")
                     assert writes[-1]["response"]["response"]["updatedInput"]["answers"] == {"模型":"蓝, 绿"}
+                    page.on("dialog", lambda d: d.accept())
+                    toggle = page.locator("#model-toggle")
+                    toggle.click()
+                    switch = page.locator("#claude-interface")
+                    expect(switch).to_have_text("切换到结构化 Chat")
+                    assert switch.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth+1")
+                    switch.tap() if width == 390 else switch.click()
+                    expect(switch).to_have_count(0)
+                    assert switches == [{"session":"fixture-id","child":234,"mode":"structured"}]
+                    toggle.click()
+                    expect(switch).to_have_text("切换到原生终端")
+                    assert switch.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().left>=-1")
                     page.close()
                 print(f"{width}px pass", flush=True)
             assert not fixture.tmux.keys and not fixture.tmux.sent

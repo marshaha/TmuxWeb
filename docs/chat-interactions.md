@@ -87,6 +87,15 @@ Codex 命令审批在「查看交互」中显示待执行命令、仅批准一�
 每个 harness 在 `providers/<name>.py` 中实现可选的 `native_form`。读取返回由实际请求生成的 revision 和问题。提交时适配器重新校验 pane 归属、请求身份和选项，并处理重复提交。支持托管主机时显式声明 `REMOTE_NATIVE_FORM`。浏览器在 `harness-interactions.js` 选择读取适配器，`native-form.js` 统一管理选项草稿和确认。联邦请求由所属节点校验输入权限。侧栏中的 `capabilities.native_form` 区分 owner、terminal 和只读的 view。
 
 
+### Claude Code 原生终端和结构化 Chat
+
+Linux 本机新建 Claude Code 终端或 Bot 对话默认保留原生界面。启动命令只给本次进程添加 PermissionRequest hook，不修改用户的全局配置。普通消息仍从 tmux 输入。选用完整授权时，Claude 自动放行的操作不会产生审批卡片。需要逐次审批时请取消完整授权。
+
+- 收到工具审批或 AskUserQuestion，Chat 可选「仅允许这一次」、拒绝或提交问题答案。可以在原生终端先答，Chat 的旧卡片随即失效。
+- 只对前台进程、原生会话和最近记录里唯一匹配的主线程调用开放作答。10 分钟后网页回调退出，未作答时由 Claude 原生界面继续处理。自定义 --settings、计划退出、子 Agent、内容过长或身份不明的请求保留原生处理。
+- 在所属主机 Chat 输入框的模型菜单，选择「切换到结构化 Chat」或「切换到原生终端」。操作会重启这个窗格的 CLI，使用同一会话 ID 续聊。适用于有实际对话记录、空闲且没有草稿的新版托管会话。普通的 Chat / Terminal 视图切换不会重启进程。
+- 结构化模式通过 stream-json 发送和作答。两种模式都由原休眠控制器核对会话，结构化模式另检查本轮完成、未决申请和后台任务。旧窗格不在运行时注入 hook。直接 SSH 启动和自定义参数不保证有切换入口。
+
 ### Kimi 结构化 Chat
 
 在运行 Kimi 的 Linux 节点打开「新建 tmux 会话」，选择 Kimi，再将「Kimi 界面」设为「结构化 Chat（ACP）」。需要已登录并支持 `kimi acp` 的 CLI，启动参数留空。既有 TUI 会话继续沿用终端。联邦端可以通过已有的输入授权操作所属节点上的 ACP 会话。

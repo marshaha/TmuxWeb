@@ -2577,7 +2577,39 @@ import {marked} from '/assets/marked.esm.js?v=1';
         item.style.display=hit?'':'none';if(hit)shown++;}
       group.style.display=shown?'':'none';
       if(q)group.classList.toggle('open',shown>0);}}
+  let claudeModeRevision=0;
+  async function showClaudeMode(open){
+    const version=++claudeModeRevision,id=state.selected;
+    $('claude-interface')?.remove();
+    const pane=state.panes.find(p=>p.id===id);
+    if(!open||pane?.provider!=='claude'||pane.sleep_owner!=='claude'||pane.sleep_session||
+       (pane.host_id&&pane.host_id!=='localhost'))return;
+    const url=`/api/panes/${encodeURIComponent(id)}/claude-mode`;
+    const info=await api(url).catch(()=>null);
+    if(!info||version!==claudeModeRevision||state.selected!==id||$('model-menu').hidden)return;
+    const next=info.mode==='structured'?'native':'structured';
+    const label=next==='native'?'原生终端':'结构化 Chat';
+    const button=document.createElement('button');
+    button.id='claude-interface';button.type='button';button.className='model-item';
+    button.textContent='切换到'+label;
+    button.title='重启 Claude Code 并续接当前会话';
+    button.onclick=async event=>{
+      event.stopPropagation();
+      if(id!==state.selected||version!==claudeModeRevision||
+         !confirm('将重启此窗格的 Claude Code 并续接原对话。切换到'+label+'？'))return;
+      openModelMenu(false);
+      toast('正在恢复 Claude 对话…',3000);
+      try{
+        await api(url,{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({mode:next,session:info.session,child:info.child})});
+        if(id===state.selected){toast('已切换到'+label,2600);refreshTranscript(id,{force:true,refresh:true});}
+      }catch(error){toast(error.message||'请检查 Claude 终端',4500);}
+      finally{loadPanes(true);}
+    };
+    $('model-filter').after(button);
+  }
   function openModelMenu(open){
+    void showClaudeMode(open);
     const menu=$('model-menu'),toggle=$('model-toggle');
     menu.hidden=!open;toggle.setAttribute('aria-expanded',open?'true':'false');
     if(open){$('model-filter').value='';filterModels('');
