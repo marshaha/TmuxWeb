@@ -110,3 +110,45 @@ class TranslationTests(unittest.TestCase):
             answers = [(socket.AF_INET, 1, 0, "", (ip,443)) for ip in ("1.1.1.1",address)]
             with patch("socket.getaddrinfo", return_value=answers), self.assertRaises(ValueError):
                 provider.connect(urlsplit("https://example.invalid"), False)
+
+    def test_preferences_persist_across_logins_and_provider_updates(self):
+        endpoint = "/api/translate/preferences"
+        self.assertEqual(self.client.get(endpoint).status_code, 403)
+        first = self.client.get(endpoint, headers=self.headers).json()
+        self.assertFalse(first["configured"])
+        prefs = dict(first["preferences"], tone="literal", outgoing=True, preview=False)
+        chat = '["%4","session-A"]'
+        row = {"incoming": "manual", "review": "preview"}
+        saved = self.post("/preferences", preferences=prefs, chats={chat: row}).json()
+        self.assertEqual(saved["preferences"], prefs)
+        self.assertTrue(saved["configured"])
+        self.assertEqual(self.post("/preferences", preferences=prefs).status_code, 409)
+        other = self.enterContext(make_app(plugins="translate"))
+        self.assertEqual(other.get(endpoint, headers=self.headers).status_code, 401)
+        other.post("/login", data={"password": PASSWORD})
+        self.assertEqual(other.get(endpoint, headers=self.headers).json(), saved)
+        unchanged = other.get(endpoint, headers=self.headers, params={"revision": saved["revision"]}).json()
+        self.assertEqual(unchanged, {"revision": saved["revision"]})
+        updated = self.post("/settings", revision=saved["revision"], custom=True,
+                            url="https://example.invalid", key="fake-private", model="other").json()
+        self.assertEqual(updated["chats"], {chat: row})
+        second = '["%4","session-B"]'
+        added = self.post("/preferences", revision=updated["revision"], preferences=prefs,
+                          chats={second: {"outgoing": "off"}}).json()
+        self.assertEqual(added["chats"], {chat: row, second: {"outgoing": "off"}})
+        removed = self.post("/preferences", revision=added["revision"], preferences=prefs, chats={chat: {}}).json()
+        self.assertEqual(removed["chats"], {second: {"outgoing": "off"}})
+        self.assertNotIn("fake-private", str(removed))
+        self.assertNotIn("example.invalid", str(removed))
+        self.assertEqual(provider.read("translate.json")["key"], "fake-private")
+
+    def test_preference_validation_and_concurrent_edits(self):
+        prefs = self.client.get("/api/translate/preferences", headers=self.headers).json()["preferences"]
+        for bad in (dict(prefs, preview="off"), dict(prefs, key="fail"), {}, dict(prefs, tone="unknown")):
+            self.assertEqual(self.post("/preferences", preferences=bad).status_code, 400)
+        for bad in ({"x": {}}, {'["%2","s"]': {"text": "discard"}}, {'["%2","s"]': {"incoming": True}}):
+            self.assertEqual(self.post("/preferences", preferences=prefs, chats=bad).status_code, 400)
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            statuses = list(pool.map(lambda mode: self.post(
+                "/preferences", preferences=dict(prefs, preview=mode)).status_code, (True, False)))
+        self.assertEqual(sorted(statuses), [200, 409])

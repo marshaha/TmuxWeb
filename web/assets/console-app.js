@@ -5331,7 +5331,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(job){
         const selection=paneSelection,session=state.transcriptSession;
         const files=composerFiles?.snapshot()||[];
-        translating.add(pane);setSendState('正在翻译为英文…');
+        translating.add(pane);setSendState('正在核对翻译设置…');
         try{
           content=await job;
           if(selection!==paneSelection||state.selected!==pane)return;

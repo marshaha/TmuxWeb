@@ -1,6 +1,7 @@
 """Opt-in translation of a single Chat message. No pane access or transcript reads."""
 import asyncio
 from collections import OrderedDict
+import fcntl
 import hashlib
 import json
 import os
@@ -31,9 +32,16 @@ PROTECTED = re.compile(r"~~~[\s\S]*?(?:~~~|\Z)|```[\s\S]*?(?:```|\Z)|`[^`\n]*`|"
 SLOT = re.compile(r"__TW\d+__")
 
 
+def read_settings():
+    try:
+        return provider.read("translate.json")
+    except (ValueError, OSError, TypeError):
+        raise HTTPException(503, "翻译设置读取失败") from None
+
+
 def config():
     try:
-        data = provider.read("translate.json")
+        data = read_settings()
         route = provider.default_route()
         if data.get("custom"):
             route = provider.custom_route(data["url"], data["key"])
@@ -42,12 +50,57 @@ def config():
         raise HTTPException(503, "翻译服务配置异常") from None
 
 
+PREF_DEFAULTS = {"tone": "natural", "view": "both", "sentView": "both", "outgoing": False,
+                 "preview": True, "incoming": False, "incomingOff": False, "original": True}
+VIEWS = ("both", "only")
+CHAT_FIELDS = {"view": VIEWS, "sentView": VIEWS, "incoming": ("auto", "manual", "off"),
+               "outgoing": ("on", "off"), "review": ("preview", "direct")}
+
+
+def preferences(data):
+    return {"revision": data.get("revision", "initial"), "configured": "preferences" in data,
+            "preferences": data.get("preferences", PREF_DEFAULTS), "chats": data.get("chats", {})}
+
+
+def update_preferences(data, body):
+    values = body.get("preferences")
+    changes = body.get("chats", {})
+    if not isinstance(values, dict) or values.keys() != PREF_DEFAULTS.keys() or not isinstance(changes, dict):
+        raise HTTPException(400, "请检查翻译设置")
+    for name, value in values.items():
+        if isinstance(PREF_DEFAULTS[name], bool):
+            valid = isinstance(value, bool)
+        else:
+            valid = isinstance(value, str) and value in (TONES if name == "tone" else VIEWS)
+        if not valid:
+            raise HTTPException(400, "翻译设置值无效")
+    if values["incoming"] and values["incomingOff"]:
+        raise HTTPException(400, "接收翻译设置冲突")
+    chats = dict(data.get("chats", {}))
+    for key, row in changes.items():
+        try:
+            pair = json.loads(key) if len(key) <= 768 else None
+        except (ValueError, RecursionError):
+            pair = None
+        if (not isinstance(pair, list) or len(pair) != 2 or
+                not all(isinstance(x, str) and x and not CONTROL.search(x) for x in pair)
+                or not isinstance(row, dict)
+                or any(v not in CHAT_FIELDS.get(k, ()) for k, v in row.items())):
+            raise HTTPException(400, "对话翻译设置无效")
+        if row:
+            chats[key] = row
+        else:
+            chats.pop(key, None)
+    if len(chats) > 1024 or len(json.dumps(chats)) > 524288:
+        raise HTTPException(413, "对话设置过多，请将旧对话恢复为跟随默认")
+    data.update(preferences=values, chats=chats)
+
+
 def options():
     data, route = config()
-    return {"custom": bool(data.get("custom")), "model": data.get("model", provider.DEFAULT_MODEL),
+    return {**preferences(data), "custom": bool(data.get("custom")), "model": data.get("model", provider.DEFAULT_MODEL),
             "prompts": data.get("prompts", PROMPTS), "defaults": PROMPTS,
-            "ready": bool(route.get("key") or route.get("ssh")),
-            "revision": data.get("revision", "initial")}
+            "ready": bool(route.get("key") or route.get("ssh"))}
 
 
 def select_route(body, previous):
@@ -58,10 +111,28 @@ def select_route(body, previous):
     return provider.custom_route(previous.get("url"), previous.get("key"))
 
 
-def save(body):
+def save(body, *, prefs_only=False):
+    # Serialize read/compare/replace across workers, including provider edits.
+    try:
+        folder = provider.directory()
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (folder / "translate.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return save_locked(body, prefs_only)
+    except OSError:
+        raise HTTPException(503, "无法保存翻译设置") from None
+
+
+def save_locked(body, prefs_only):
     data, _ = config()
     if body.get("revision") != data.get("revision", "initial"):
         raise HTTPException(409, "设置已变化，请重新打开")
+    if prefs_only or "preferences" in body:
+        update_preferences(data, body)
+    if prefs_only:
+        data["revision"] = os.urandom(12).hex()
+        provider.write(data)
+        return preferences(data)
     if not isinstance(body.get("model"), str) or not provider.MODEL.fullmatch(body["model"]):
         raise HTTPException(400, "请检查模型名称")
     prompts = body.get("prompts", data.get("prompts", PROMPTS))
@@ -74,6 +145,8 @@ def save(body):
         if not route.get("ssh"):
             provider.validate(route)
         settings = {"model": body["model"], "prompts": prompts, "revision": os.urandom(12).hex()}
+        if "preferences" in data:
+            settings.update(preferences=data["preferences"], chats=data["chats"])
         if body.get("custom") is True:
             settings.update(custom=True, **route)
         provider.write(settings)
@@ -152,11 +225,25 @@ class Translation(Plugin):
             authorize(request)
             return options()
 
+        @ctx.app.get("/api/translate/preferences")
+        async def get_preferences(request: Request, revision: str = ""):
+            authorize(request)
+            data = await asyncio.to_thread(read_settings)
+            if revision == data.get("revision", "initial"):
+                return {"revision": revision}
+            return preferences(data)
+
+        @ctx.app.post("/api/translate/preferences")
+        async def set_preferences(request: Request):
+            authorize(request)
+            body = await read_json(request, 557_056)
+            return await asyncio.to_thread(save, body, prefs_only=True)
+
         @ctx.app.post("/api/translate/settings")
         async def settings(request: Request):
             authorize(request)
             body = await read_json(request, 32_768)
-            result = save(body)
+            result = await asyncio.to_thread(save, body)
             cache.clear()
             return result
 

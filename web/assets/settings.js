@@ -114,14 +114,20 @@
   .tr-options summary{cursor:pointer;font-weight:600;padding:6px 0}
   .tr-options .tr-review{margin-left:20px;color:var(--muted)}
   .tr-options .tr-review:has(:disabled){opacity:.65}
-  .tr-options{display:grid;gap:10px;min-width:0;margin:0;border:0;padding:10px 0 0;border-top:1px solid var(--line);font-size:13px}
+  .tr-options{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;min-width:0;margin:0;border:0;padding:10px 0 0;border-top:1px solid var(--line);font-size:13px}
   .tr-options legend{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
-  .tr-options label,.tr-options [data-custom]:not([hidden]){display:grid;gap:5px;min-width:0}
+  .tr-options label,.tr-options [data-custom]:not([hidden]){display:grid;grid-template-columns:minmax(0,1fr);gap:5px;min-width:0;white-space:normal;line-height:1.55}
+  .tr-options input[type=checkbox]{flex:none}
+  .tr-options [data-model-full]{overflow-wrap:anywhere;color:var(--muted);font-size:13px}
+  .ts-plugin-page header .ts-btn{height:auto;min-height:36px;line-height:1.5;white-space:normal}
   .tr-options label:has(input[type=checkbox]){display:flex;align-items:center;min-height:30px}
-  .tr-options input:not([type=checkbox]),.tr-options .ts-select{box-sizing:border-box;min-width:0;width:100%;min-height:36px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;color:var(--ink);background:var(--card);font-size:14px}
+  .tr-options input:not([type=checkbox]),.tr-options .ts-select{box-sizing:border-box;min-width:0;width:100%;height:auto;min-height:2.8em;line-height:1.5;padding:5px 8px;border:1px solid var(--line);border-radius:8px;color:var(--ink);background:var(--card);font-size:14px}
   .tr-pick{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
-  .tr-pick select{flex:1 1 130px}
+  .tr-pick select{flex:1 1 200px}
   .tr-options .ts-btn{min-height:36px;height:auto;white-space:normal;padding-block:6px}
+  @media(pointer:coarse){
+    .tr-options :is(.ts-btn,.ts-select,label:has(input[type=checkbox])),.ts-plugin-page header .ts-btn{min-height:44px}
+  }
   .tr-options [hidden]{display:none}
   @media (max-width:600px){.tr-options input:not([type=checkbox]),.tr-options .ts-select{font-size:16px}}
   .ts-plugin.off{background:var(--surface2)}

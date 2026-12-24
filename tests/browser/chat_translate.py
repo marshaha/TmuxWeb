@@ -1,12 +1,17 @@
 """Console plugin tests with simulated model, fake panes and intercepted sends."""
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+import os
 from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
 from playwright.sync_api import sync_playwright, expect
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tests.test_plugins import make_app, PASSWORD
+from plugins.translate import provider
 from tests.test_chat_handoff import Fixture, message
 from tests.test_federation import federation_app, memory_stores
 
@@ -16,29 +21,37 @@ def main():
     owner.records["%4"] = [message(0,"Old reply","assistant"), message(1,"编译"), message(2,"Build passed.","assistant")]
     client = TestClient(federation_app(owner, *memory_stores()))
     client.post("/login", data={"password":"unit-test-admin-password"})
-    with sync_playwright() as playwright:
+    with sync_playwright() as playwright, TemporaryDirectory() as folder, \
+            patch.object(provider,"directory",return_value=Path(folder)), \
+            patch.dict(os.environ,TMUXWEB_TRANSLATE_KEY="test-only"), make_app(plugins="translate") as plugin:
+        plugin.post("/login",data={"password":PASSWORD})
         browser = playwright.chromium.launch()
         for width in (1440,1180,1024,900,834,768,390):
             page = browser.new_page(viewport={"width":width,"height":840}, has_touch=width==390)
             page.set_default_timeout(5000)
             page.on("pageerror", lambda exc: print(str(exc)[:180], flush=True))
             calls, writes, held = [], [], []
-            defaults = {"en":"Translate.","zh":"翻译。"}
-            options = {"custom":False,"ready":True,"model":"deepseek-flash","revision":"initial",
-                       "prompts":defaults, "defaults":defaults}
+            (Path(folder)/"translate.json").unlink(missing_ok=True)
+            long_model="provider/"+"complex-name-"*8
+            headers={"X-Tmuxweb-Translate":"chat"}
+            path="/api/translate/preferences"
+            if width==390:
+                page.add_init_script("""if(!sessionStorage.migrated){
+                    localStorage.setItem("tmuxweb.translation.v1",JSON.stringify({revision:"initial",tone:"literal"}));
+                    localStorage.setItem("tmuxweb.translation.chats.v1",JSON.stringify([['["%9","other"]',{incoming:'off'}]]));
+                    sessionStorage.migrated='yes';
+                }""")
 
             def route(req):
                 url = urlsplit(req.request.url)
                 method = req.request.method
                 if url.path == "/api/plugins":
                     return req.fulfill(json={"plugins":[{"name":"translate","enabled":True,"display_name":"智能翻译"}]})
-                if url.path == "/api/translate/options":
-                    return req.fulfill(json=options)
-                if url.path == "/api/translate/settings":
-                    options["prompts"] = req.request.post_data_json["prompts"]
-                    return req.fulfill(json=options)
+                if url.path in (path,"/api/translate/options","/api/translate/settings"):
+                    result=plugin.request(method,url.path,params=url.query,headers=headers,content=req.request.post_data)
+                    return req.fulfill(status=result.status_code,json=result.json())
                 if url.path == "/api/translate/models":
-                    return req.fulfill(json={"models":["deepseek-flash","another"]})
+                    return req.fulfill(json={"models":["deepseek-flash","another", long_model]})
                 if url.path == "/api/translate":
                     data = req.request.post_data_json
                     calls.append(data)
@@ -90,15 +103,30 @@ def main():
             gear.click()
             expect(page.locator('#ts-form')).to_be_hidden()
             expect(panel).to_be_visible()
+            if width==390:
+                expect(panel.locator("[name=tone]")).to_have_value("literal")
+                assert plugin.get(path,headers=headers).json()["chats"]['["%9","other"]']=={"incoming":"off"}
             panel.locator("summary").click()
             panel.locator("[name=en]").fill("Custom")
             panel.locator("[data-defaults]").click()
-            expect(panel.locator("[name=en]")).to_have_value("Translate.")
+            expect(panel.locator("[name=en]")).to_have_value(plugin.get("/api/translate/options",headers=headers).json()["defaults"]["en"])
             panel.locator("[name=zh]").fill("保留术语")
             panel.locator('[name=route]').select_option("custom")
             expect(panel.locator('[name=translation-key]')).to_be_visible()
             panel.locator('[name=route]').select_option("default")
             panel.locator('[data-models]').click()
+            panel.locator('[name=choices]').select_option(long_model)
+            expect(panel.locator('[data-model-full]')).to_have_text(long_model)
+            assert panel.evaluate("""p=>p.scrollWidth<=p.clientWidth+1 && [...p.querySelectorAll('select,button')].every(
+                n=>!n.clientWidth||n.clientHeight>=parseFloat(getComputedStyle(n).fontSize)*1.4+
+                parseFloat(getComputedStyle(n).paddingTop)+parseFloat(getComputedStyle(n).paddingBottom)-1)""")
+            if width==390:
+                page.set_viewport_size({"width":320,"height":700})
+                larger=page.add_style_tag(content=".tr-options :is(label,button,select,.ts-hint){font-size:20px!important}")
+                assert panel.evaluate("""p=>[p,...p.querySelectorAll('label,button,select,.ts-hint,[data-model-full]')].every(
+                    n=>n.scrollWidth<=n.clientWidth+1 && n.scrollHeight<=n.clientHeight+1)""")
+                larger.evaluate("n=>n.remove()")
+                page.set_viewport_size({"width":390,"height":840})
             panel.locator('[name=choices]').select_option("another")
             expect(panel.locator('[name=translation-model]')).to_have_value("another")
             panel.locator('[name=translation-model]').fill("deepseek-flash")
@@ -111,6 +139,7 @@ def main():
                 n.scrollWidth<=n.clientWidth+1 && n.getBoundingClientRect().right<=innerWidth+1)""")
             panel.locator('[data-save]').click()
             expect(panel.locator('[role=status]')).to_have_text("已保存")
+            options=plugin.get("/api/translate/options",headers=headers).json()
             assert options["prompts"]["zh"]=="保留术语"
             page.keyboard.press("Escape")
             expect(gear).to_be_visible()
@@ -157,7 +186,7 @@ def main():
                     break
                 page.wait_for_timeout(50)
             assert len(writes)==1 and writes[0]["text"]=="Please test again." and writes[0]["submit"]
-            assert calls[-1]=={"target":"en","tone":"technical","text":"请测试","revision":"initial"}
+            assert calls[-1]=={"target":"en","tone":"technical","text":"请测试","revision":options["revision"]}
             if width == 1440:
                 expect(page.locator('[data-id="6"] .tr-original')).to_have_text("请测试")
                 page.reload(wait_until="domcontentloaded")
@@ -182,6 +211,13 @@ def main():
             expect(chat).to_be_visible()
             assert chat.evaluate("""p=>[p,...p.querySelectorAll('label,button,select')].every(n=>
                 n.scrollWidth<=n.clientWidth+1 && n.getBoundingClientRect().right<=innerWidth+1)""")
+            if width==390:
+                page.set_viewport_size({"width":320,"height":700})
+                larger=page.add_style_tag(content=".tr-chat :is(label,button,select,span){font-size:20px!important}")
+                assert chat.evaluate("""p=>[p,...p.querySelectorAll('label,button,select,span')].every(
+                    n=>n.scrollWidth<=n.clientWidth+1 && (n===p||n.scrollHeight<=n.clientHeight+1))""")
+                larger.evaluate("n=>n.remove()")
+                page.set_viewport_size({"width":390,"height":840})
             chat.locator('[name=outgoing]').select_option('off')
             chat.locator('[name=incoming]').select_option('off')
             chat.locator('[name=sentView]').select_option('only')
@@ -227,7 +263,10 @@ def main():
             control.click()
             chat.locator('[name=review]').select_option('preview')
             chat.locator('[type=submit]').click()
+            # The modal keeps the composer inert until the server confirms the save.
+            expect(chat).to_have_count(0)
             field.fill("本次先预览")
+            expect(field).to_have_value("本次先预览")
             page.locator("#send").click()
             expect(preview).to_be_visible()
             page.keyboard.press("Escape")
@@ -241,6 +280,29 @@ def main():
                 expect(field).to_have_value("")
                 expect(preview).to_have_count(0)
                 assert writes[-1]["text"]=="Please test."
+            if width==390:
+                other=browser.new_page(viewport={"width":390,"height":840})
+                other.route("**/*",route)
+                other.route_web_socket("**/*",lambda _:None)
+                other.goto("http://tmuxweb.test/?pane=%254",wait_until="domcontentloaded")
+                expect(other.locator('[data-id="6"]')).to_be_visible()
+                other.locator("#tr-chat-options").click()
+                dialog=other.locator(".tr-chat")
+                expect(dialog.locator('[name=review]')).to_have_value("preview")
+                dialog.get_by_role("button",name="全局默认").click()
+                expect(dialog.locator('[name=review]')).to_have_value("direct")
+                control.click()
+                chat.locator('[name=outgoing]').select_option('off')
+                dialog.locator('[name=review]').select_option('preview')
+                dialog.locator('[type=submit]').click()
+                expect(dialog).to_have_count(0)
+                chat.locator('[type=submit]').click()
+                expect(chat).to_have_count(0)
+                control.click()
+                expect(chat.locator('[name=outgoing]')).to_have_value('')
+                chat.get_by_role("button",name="全局默认").click()
+                expect(chat.locator('[name=review]')).to_have_value("preview")
+                other.close()
             assert not owner.sent
             page.close()
             print(f"{width}px pass",flush=True)
