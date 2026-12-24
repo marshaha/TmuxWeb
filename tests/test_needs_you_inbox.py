@@ -206,6 +206,19 @@ class SyncLightingTests(unittest.TestCase):
         self.assertEqual(self.store.open_count(), 0)
         self.assertEqual(self.store.list_items()["items"][0]["resolved_reason"], "expired")
 
+    def test_reading_expires_a_stale_open_row_without_a_new_insert(self):
+        lit = {}
+        sync_lighting(self.store, lit, [_state("localhost~%4", MENU)])
+        old = _now() - (OPEN_TTL_HOURS + 1) * 3600
+        self.store._conn.execute("UPDATE inbox SET created_at = ?", (old,))
+        self.store._conn.commit()
+        # No prune()/record() in between: the read itself must expire it,
+        # so handled history stops posing as still waiting.
+        self.assertEqual(self.store.list_items(open_only=True)["items"], [])
+        rows = self.store.list_items()["items"]
+        self.assertEqual(rows[0]["resolved_reason"], "expired")
+        self.assertEqual(self.store.open_count(), 0)
+
     def test_the_list_can_show_only_what_is_still_open(self):
         lit = {}
         sync_lighting(self.store, lit, [_state("localhost~%4", MENU)])
