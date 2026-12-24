@@ -2424,9 +2424,9 @@ struct PaneListView: View {
     private func statusDot(_ paneId: String) -> some View {
         let st = statuses[paneId]
         Circle()
-            .fill(st?.needsInput == true ? Color.orange
-                  : (st?.isBusy == true ? Color.blue
-                     : (st?.status == "idle" ? Color.green.opacity(0.7)
+            .fill(st?.activity == .needsAnswer ? Color.orange
+                  : (st?.activity == .busy ? Color.blue
+                     : (st?.activity == .idle ? Color.green.opacity(0.7)
                         : Color.gray.opacity(0.5))))
             .frame(width: 7, height: 7)
     }
@@ -3667,10 +3667,10 @@ struct PaneListView: View {
     @ViewBuilder
     private func aggregateDot(_ panes: [Pane]) -> some View {
         let rows = panes.compactMap { statuses[$0.id] }
-        if rows.contains(where: { $0.needsInput == true }) {
+        if rows.contains(where: { $0.activity == .needsAnswer }) {
             Circle().fill(.orange).frame(width: 6, height: 6)
                 .accessibilityLabel("有窗格待作答")
-        } else if rows.contains(where: { $0.isBusy }) {
+        } else if rows.contains(where: { $0.activity == .busy }) {
             Circle().fill(.blue).frame(width: 8, height: 8)
                 .accessibilityLabel("有窗格忙碌")
         }
@@ -4332,17 +4332,16 @@ struct PaneRow: View {
     }
 
     private var statusColor: Color {
-        if status?.needsInput == true { return .orange }
-        if status?.isBusy == true { return Color(red: 0.85, green: 0.60, blue: 0.24) }
-        if status?.status == "idle" { return .green.opacity(0.7) }
-        return .gray.opacity(0.45)
+        switch status?.activity {
+        case .needsAnswer: return .orange
+        case .busy: return Color(red: 0.85, green: 0.60, blue: 0.24)
+        case .idle: return .green.opacity(0.7)
+        default: return .gray.opacity(0.45)
+        }
     }
 
     private var statusLabel: String {
-        if status?.needsInput == true { return "待作答" }
-        if status?.isBusy == true { return "忙碌" }
-        if status?.status == "idle" { return "空闲" }
-        return "未知"
+        status?.activity.label ?? PaneActivity.unknown.label
     }
 }
 
@@ -4966,11 +4965,12 @@ struct BotActivityView: View {
     }
 
     private func phase(of pane: Pane) -> Phase {
-        let status = statuses[pane.id]
-        if status?.needsInput == true { return .needs }
-        if status?.isBusy == true { return .busy }
-        if status?.status == "idle" { return .idle }
-        return .unknown
+        switch statuses[pane.id]?.activity {
+        case .needsAnswer: return .needs
+        case .busy: return .busy
+        case .idle: return .idle
+        default: return .unknown
+        }
     }
 
     var body: some View {

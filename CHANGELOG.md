@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.123.1
+
+- iOS shared PaneActivity status model: sidebar and Chat use one judgement (needs-answer/busy/idle/unknown), Chat enriches with transcript waiting; fixes Chat idle while sidebar busy.
 ## 0.123.0
 
 - Chat 发送和接收共用服务端语言占比判断。目标语言达到 80% 或没有可译正文时跳过模型及 Harness 调用，网页保留原文，省去重复预览和双语气泡。
