@@ -374,7 +374,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       sheet.innerHTML='<header><h2 id="layout-actions-title">会话操作</h2><button type="button" autofocus>完成</button></header><div class="layout-action-list"></div>';
       const list=sheet.querySelector('.layout-action-list');
       const items=[
-        ['chat-search-button','对话内搜索'],['share-button','分享'],['handoff-open','🤝🏻 交接到其他会话'],['fav-toggle','收藏到主页'],
+        ['chat-search-button','对话内搜索'],['share-button','分享'],['handoff-open','交接到其他会话'],['fav-toggle','收藏到主页'],
         ['grid-add','加到多窗口'],['agents-button','子 Agent'],['fullscreen','全屏'],
         ['tabs-toggle','切换分页栏'],['route-switch','下载线路'],['pane-close','关闭此窗格']
       ];
@@ -1912,13 +1912,12 @@ import {marked} from '/assets/marked.esm.js?v=1';
   // Filter metadata immediately, then scan recent content in cancellable batches.
   let paneSearchQuery='';
   let contentRun=null;
-  let contentTimer=0;
-  const contentHits=new Map();
 
   function parsePaneSearchTerms(query){return window.TmuxSearch.tokens(query);}
   function paneSearchHaystack(pane,host,prompt){
     const parts=[pane.custom_name,pane.title,pane.target,pane.command,pane.provider,pane.id,pane.path,
       pane.workspace,pane.session,pane.window,pane.window_name,host&&host.name,host&&host.id];
+    if(pane.bot_chat)parts.push('Bot',pane.bot_chat,window.TmuxBotSidebar?.cachedName?.(host?.id,pane.bot_chat));
     if(pane.number!=null&&pane.number!==''){parts.push(String(pane.number),(pane.prefix?pane.prefix+'#':'#')+pane.number);}
     if(prompt){parts.push(prompt.title,prompt.hint);
       for(const option of prompt.options||[]){parts.push(option.label,option.description);}
@@ -2264,7 +2263,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function renderList(){
     if(lastTreeQuery!==paneSearchQuery){treePages.clear();lastTreeQuery=paneSearchQuery;}
     const terms=parsePaneSearchTerms(paneSearchQuery);const searching=terms.length>0;
-    const view=searching?filterHostsForSearch(state.hosts,terms,state.needsInput,contentHits):{hosts:state.hosts,matched:0};
+    const view=searching?filterHostsForSearch(state.hosts,terms,state.needsInput,contentRun?.hits):{hosts:state.hosts,matched:0};
     syncProjectTools();
     if(projectEdit?.group&&projectEdit.ready&&!projectEdit.busy&&projectEdit.hosts!==state.hosts)renderGroupEditor(projectEdit);
     const siblingCounts=new Map();
@@ -5771,12 +5770,12 @@ import {marked} from '/assets/marked.esm.js?v=1';
       renameTmuxWindow(renameWindow.dataset.renameWindow,renameWindow.dataset.renameValue);return;}
     const star=e.target.closest('[data-star]');if(star){e.preventDefault();e.stopPropagation();toggleFavorite(star.dataset.star);return;}const refresh=e.target.closest('[data-refresh-host]');if(refresh){e.preventDefault();e.stopPropagation();refreshHost(refresh.dataset.refreshHost,refresh);return;}const b=e.target.closest('[data-pane]');if(b){e.preventDefault();openSidebarPane(b.dataset.pane);}};function saveTree(){try{localStorage.setItem('tmux-tree-open',JSON.stringify([...state.treeOpen]));}catch{}}function treeKeys(){if(projectView)return ['',...projectNames].map(name=>'project:'+name);const keys=[];for(const host of state.hosts||[]){keys.push(host.id,...(window.TmuxSidebar.dshKeys?.(host)||[]));for(const p of host.panes||[]){const session=ownerSession(p);keys.push(`${host.id}/${session}`);keys.push(`${host.id}/${session}/${p.window}:${p.window_name||''}`);}}return keys;}$('tree-expand').onclick=()=>{expandNewProjects=projectView;state.treeOpen=new Set(treeKeys());saveTree();renderList();};$('tree-collapse').onclick=()=>{expandNewProjects=false;state.treeOpen=new Set();saveTree();renderList();};
   function contentSnippet(id){
-    const hit=contentHits.get(id);
+    const hit=contentRun?.hits.get(id);
     return hit?'<div class="pane-search-snippet">'+(hit.cached?'浏览器缓存':hit.source==='screen'?'终端':'聊天')+' · '+contentRun.highlight(hit.snippet)+'</div>':'';
   }
-  function searchCandidates(terms){
+  function searchCandidates(terms,hosts){
     const candidates=[];
-    for(const host of state.hosts){
+    for(const host of hosts){
       for(const pane of host.panes||[]){
         if(dshPane(pane.id))continue;
         const hay=paneSearchHaystack(pane,host,state.needsInput?.get(pane.id));
@@ -5824,8 +5823,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
     return (await response.json()).results;
   }
   function applySearchResult(run,hit){
-    if(hit.snippet)contentHits.set(hit.pane,hit);
-    else if(!hit.unavailable)contentHits.delete(hit.pane);
+    if(hit.snippet)run.hits.set(hit.pane,hit);
+    else if(!hit.unavailable)run.hits.delete(hit.pane);
     if(hit.unavailable)run.unread++;
     for(const route of hit.routes||[])run.routes[route]=(run.routes[route]||0)+1;
     run.done++;
@@ -5837,13 +5836,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
       queues.get(route).push(item);
     }
     try{
-      run.stage='检查服务端缓存';paintSearchProgress(run);
+      run.stage='检查服务端缓存';run.progress(run);
       for(let i=0;i<remaining.length;i+=32){
-        if(run!==contentRun)return;
+        if(run.controller.signal.aborted)return;
         const batch=remaining.slice(i,i+32);
         try{
           const hits=await fetchSearchBatch(batch,run,true);
-          if(run!==contentRun)return;
+          if(run.controller.signal.aborted)return;
           const byPane=new Map(hits.map(hit=>[hit.pane,hit]));
           for(const item of batch){
             const hit=byPane.get(item.pane);
@@ -5851,67 +5850,88 @@ import {marked} from '/assets/marked.esm.js?v=1';
             else applySearchResult(run,hit);
           }
         }catch(error){
-          if(run!==contentRun)return;
+          if(run.controller.signal.aborted)return;
           for(const item of batch)enqueue(item,'online');
         }
-        renderList();paintSearchProgress(run);
+        run.render(run);run.progress(run);
       }
       for(const route of ['local','agent','federation','online','ssh']){
         const items=queues.get(route)||[];
         for(let i=0;i<items.length;i+=8){
-          if(run!==contentRun)return;
+          if(run.controller.signal.aborted)return;
           const batch=items.slice(i,i+8);
           const hosts=[...new Set(batch.map(item=>item.host))];
           run.stage='正在查询 '+searchRoutes[route]+' · '+hosts[0]+(hosts.length>1?' 等 '+hosts.length+' 台':'');
-          paintSearchProgress(run);
+          run.progress(run);
           try{
             const hits=await fetchSearchBatch(batch,run,false);
-            if(run!==contentRun)return;
+            if(run.controller.signal.aborted)return;
             const byPane=new Map(hits.map(hit=>[hit.pane,hit]));
             for(const item of batch)applySearchResult(run,byPane.get(item.pane)||{pane:item.pane,unavailable:true});
           }catch(error){
-            if(run!==contentRun)return;
+            if(run.controller.signal.aborted)return;
             run.unread+=batch.length;run.done+=batch.length;
           }
-          renderList();paintSearchProgress(run);
+          run.render(run);run.progress(run);
         }
       }
     }finally{
-      if(run===contentRun){
-        clearInterval(run.clock);run.pending=false;run.stage='搜索完成';renderList();paintSearchProgress(run);
+      if(!run.controller.signal.aborted){
+        clearInterval(run.clock);run.pending=false;run.stage='搜索完成';run.render(run);run.progress(run);
       }
     }
   }
   async function searchBrowser(run,candidates){
     const remaining=[];
     for(let i=0;i<candidates.length;i++){
-      if(run!==contentRun)return;
+      if(run.controller.signal.aborted)return;
       const item=candidates[i],hit=browserMatch(item);
-      if(hit){contentHits.set(item.pane,hit);run.browser++;}
+      if(hit){run.hits.set(item.pane,hit);run.browser++;}
       if(hit?.fresh)run.done++;
       else remaining.push(item);
       if(i%8===7)await new Promise(resolve=>setTimeout(resolve,0));
     }
-    if(run!==contentRun)return;
-    renderList();paintSearchProgress(run);
+    if(run.controller.signal.aborted)return;
+    run.render(run);run.progress(run);
     if(!remaining.length){await searchContent(run,remaining);return;}
-    contentTimer=setTimeout(()=>searchContent(run,remaining),Math.max(0,450-(performance.now()-run.started)));
+    run.timer=setTimeout(()=>searchContent(run,remaining),Math.max(0,450-(performance.now()-run.started)));
+  }
+  // One search pipeline. Each consumer owns its timer, hits and cancellation.
+  function startPaneSearch(query,hosts,render,progress){
+    const terms=parsePaneSearchTerms(query);
+    if(!terms.length)return null;
+    const candidates=searchCandidates(terms,hosts);
+    const run={terms,render,progress,hits:new Map(),controller:new AbortController(),pending:true,unread:0,
+      started:performance.now(),stage:'检查浏览器缓存',total:candidates.length,done:0,routes:{},browser:0,
+      cancel(){clearTimeout(run.timer);clearInterval(run.clock);run.controller.abort();}};
+    run.timer=setTimeout(()=>searchBrowser(run,candidates),65);
+    return run;
   }
   function updatePaneSearch(query){
-    clearTimeout(contentTimer);
-    if(contentRun){contentRun.controller.abort();clearInterval(contentRun.clock);}
+    contentRun?.cancel();
     paneSearchQuery=query;
-    contentHits.clear();
-    const terms=parsePaneSearchTerms(query);
-    const candidates=terms.length?searchCandidates(terms):[];
-    contentRun=terms.length?{highlight:window.TmuxSearch.highlighter(terms,esc),controller:new AbortController(),pending:true,unread:0,tree:searchTreeKey(),
-      started:performance.now(),stage:'检查浏览器缓存',total:candidates.length,done:0,routes:{},browser:0}:null;
-    renderList();paintSearchProgress(contentRun);
-    const run=contentRun;
-    if(run){
-      run.clock=setInterval(()=>paintSearchProgress(run),1000);
-      contentTimer=setTimeout(()=>searchBrowser(run,candidates),65);
+    contentRun=startPaneSearch(query,state.hosts,renderList,paintSearchProgress);
+    if(contentRun){
+      contentRun.highlight=window.TmuxSearch.highlighter(contentRun.terms,esc);
+      contentRun.tree=searchTreeKey();
+      contentRun.clock=setInterval(()=>paintSearchProgress(contentRun),1000);
+      const bots=state.hosts.filter(h=>h.panes?.some(p=>p.bot_chat)).map(h=>h.id);
+      if(bots.length)window.TmuxBotSidebar?.chatNames?.(bots).then(()=>{
+        if(query===paneSearchQuery)renderList();
+      });
     }
+    renderList();paintSearchProgress(contentRun);
+  }
+  function searchHandoffPanes(query,eligible,show,progress){
+    const hosts=state.hosts.map(host=>({...host,panes:(host.panes||[]).filter(p=>eligible.has(p.id))}))
+      .filter(host=>host.panes.length);
+    const render=run=>{
+      const {hosts:matches}=filterHostsForSearch(hosts,run?.terms,state.needsInput,run?.hits);
+      show(new Set(matches.flatMap(host=>host.panes.map(p=>p.id))),run);
+    };
+    const run=startPaneSearch(query,hosts,render,progress);
+    render(run);progress(run);
+    return run;
   }
   function searchTreeKey(){
     return state.panes.map(p=>p.id+'@'+(p.pane_pid||'')).sort().join('|');
@@ -5934,7 +5954,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   wireChatNameRename();
   $('fav-toggle').onclick=()=>{if(state.selected)toggleFavorite(state.selected);};
   window.TmuxHandoff.setup({
-    api, selected:()=>state.selected,
+    api, selected:()=>state.selected,searchPanes:searchHandoffPanes,
     targets:()=>{
       const hosts=new Map(state.hosts.map(h=>[h.id,h]));
       return state.panes.filter(p=>!dshPane(p.id)&&(p.provider||AGENT_COMMAND.test(p.command||'')))
@@ -5942,8 +5962,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
           const host=hosts.get(p.host_id),hostId=p.host_id||'localhost';
           const bot=p.bot_chat?hostId+'/'+p.bot_chat.split('/')[0]:'';
           return {id:p.id,hostId,bot,
-            label:[paneLabel(p),p.provider||p.command,p.custom_name||p.session||p.title,p.host_name||host?.name||p.host_id].filter(Boolean).join(' · '),
-            matches:(terms,name)=>paneMatchesSearch({...p,custom_name:[p.custom_name,name,bot].join(' ')},host,terms)};
+            label:[paneLabel(p),p.provider||p.command,p.custom_name||p.session||p.title,p.host_name||host?.name||p.host_id].filter(Boolean).join(' · ')};
         });
     },
     openTarget:(id,text)=>{

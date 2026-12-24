@@ -90,6 +90,9 @@
     return row?.status === 'busy' || row?.status === 'idle' ? row.status : 'unknown';
   }
   window.TmuxBotSidebar = {
+    cachedName(host,chat) {
+      return cache.get(host)?.data?.bots?.find(bot=>bot.id===chat.split('/')[0])?.name;
+    },
     async chatNames(hostIds) {
       const names = new Map();
       if (shared) return names;
