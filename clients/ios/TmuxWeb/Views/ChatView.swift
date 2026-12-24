@@ -1045,7 +1045,7 @@ struct ChatView: View {
                                        onAnswered: { Task { await refreshQueue() } },
                                        onTimeout: { showAnswer = false })
                     }
-                    .frame(maxHeight: 420)
+                    .frame(maxHeight: 340)
                     .padding(.horizontal, 10).padding(.top, 6)
                 }
                 if !queueItems.isEmpty || !(nativeQueue?.items.isEmpty ?? true) { queueBar }

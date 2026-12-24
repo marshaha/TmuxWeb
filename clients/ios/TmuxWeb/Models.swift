@@ -806,11 +806,13 @@ struct NativeForm: Decodable {
     var questions: [NativeFormQuestion]
     var approvalType: String?
     var requestId: String?
+    var prefixChoice: PromptPrefixChoice?
 
     enum CodingKeys: String, CodingKey {
         case provider, kind, revision, questions
         case approvalType = "approval_type"
         case requestId = "request_id"
+        case prefixChoice = "prefix_choice"
     }
 
     init(from decoder: Decoder) throws {
@@ -821,6 +823,8 @@ struct NativeForm: Decodable {
         questions = (try? c.decode([NativeFormQuestion].self, forKey: .questions)) ?? []
         approvalType = c.flexibleString(forKey: .approvalType)
         requestId = c.flexibleString(forKey: .requestId)
+        prefixChoice = try? c.decode(PromptPrefixChoice.self,
+                                     forKey: .prefixChoice)
     }
 }
 
