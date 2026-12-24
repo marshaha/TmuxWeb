@@ -560,11 +560,14 @@ struct ImageEditorView: View {
     private func penGesture(display: CGRect) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { v in
-                // DragGesture location is in the pen layer's local space,
-                // whose origin is the displayed image's top-left corner.
+                // The pen layer is placed with .position, which makes the
+                // gesture's local space the whole canvas, not the image rect:
+                // location must be offset by the displayed image's origin
+                // before normalizing, or ink lands shifted by that origin
+                // (far right for portrait images letterboxed on the sides).
                 let p = CGPoint(
-                    x: clamp(v.location.x / max(display.width, 1), 0, 1),
-                    y: clamp(v.location.y / max(display.height, 1), 0, 1))
+                    x: clamp((v.location.x - display.minX) / max(display.width, 1), 0, 1),
+                    y: clamp((v.location.y - display.minY) / max(display.height, 1), 0, 1))
                 if current == nil {
                     current = Stroke(points: [p], color: penColor, width: penWidth)
                 } else {
@@ -572,7 +575,14 @@ struct ImageEditorView: View {
                 }
             }
             .onEnded { _ in
-                if let current, current.points.count > 1 { strokes.append(current) }
+                if var current {
+                    // A tap leaves a dot: duplicate the lone point so the
+                    // round-cap stroke renders.
+                    if current.points.count == 1 {
+                        current.points.append(current.points[0])
+                    }
+                    strokes.append(current)
+                }
                 current = nil
             }
     }
