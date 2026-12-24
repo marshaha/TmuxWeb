@@ -885,8 +885,13 @@ html:not(.translation-enabled) [data-translate]{display:none}
 .tr-preview button:disabled{opacity:.55}
 .chat-bubble .tr-original{white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:9px;padding-bottom:9px;border-bottom:1px dashed color-mix(in srgb,currentColor 32%,transparent)}
 #tr-chat-options[hidden],.tr-replies-off .msg-actions [data-translate],.tr-single .tr-original{display:none}
-#tr-chat-options{justify-content:center;padding-inline:7px;font-size:12px;line-height:1}
-#tr-chat-options.tr-active{color:var(--accent);background:color-mix(in srgb,var(--accent) 10%,transparent);font-weight:650}
+/* Keep the attachment button's tap area while slimming the visible pill. */
+#tr-chat-options{position:relative;isolation:isolate;justify-content:center;padding-inline:7px;font-size:12px;line-height:1;background:transparent}
+#tr-chat-options::before{content:"";position:absolute;inset:17% 0;border-radius:999px;background:var(--card-hover);z-index:-1}
+#tr-chat-options.tr-active{color:var(--accent);font-weight:650}
+#tr-chat-options:is(.tr-active,:hover)::before{background:color-mix(in srgb,var(--accent) 14%,transparent)}
+.message-delivery.tr-delivery{flex-wrap:wrap;max-width:100%;overflow-wrap:anywhere;font-size:11px}
+.tr-delivery .retry-send{white-space:nowrap;margin:0}
 .tr-chat{width:min(410px,calc(100vw - 24px))}
 .tr-chat select{box-sizing:border-box;max-width:100%;min-width:0;width:100%;height:auto;line-height:1.5;min-height:max(44px,2.8em);font-size:16px;border:1px solid var(--line);border-radius:10px;color:var(--ink);background:var(--surface2);padding:6px}
 .tr-chat label>span{display:flex;align-items:baseline;justify-content:space-between;gap:2px 8px;flex-wrap:wrap;line-height:1.5}

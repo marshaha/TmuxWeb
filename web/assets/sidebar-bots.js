@@ -90,6 +90,15 @@
     return row?.status === 'busy' || row?.status === 'idle' ? row.status : 'unknown';
   }
   window.TmuxBotSidebar = {
+    async chatNames(hostIds) {
+      const names = new Map();
+      if (shared) return names;
+      await Promise.all([...new Set(hostIds)].map(async host => {
+        await load(host);
+        for (const bot of cache.get(host)?.data?.bots || []) names.set(host+'/'+bot.id,bot.name);
+      }));
+      return names;
+    },
     setActive(id) {
       if (activePane === id) return;
       activePane = id;

@@ -187,6 +187,66 @@ class HandoffTests(unittest.TestCase):
             self.assertNotIn("thx_",result.json()["text"])
             self.assertEqual(opener.return_value.open.call_count,1)
 
+    def test_default_flash_uses_operator_route_once_and_keeps_credentials_private(self):
+        from tmuxweb.handoff_context import DEFAULT_ALIAS
+        with patch("plugins.translate.provider.default_route", return_value={"key":"never-export"}), \
+                patch("plugins.translate.provider.call",return_value="## 完成项\n编译通过") as model:
+            options = self.client.get("/api/chat/handoff/options?source=%254")
+            self.assertNotIn("never-export",options.text)
+            self.assertEqual(options.json()["models"][0]["id"],DEFAULT_ALIAS)
+            self.assertEqual(self.post(mode="smart").status_code,422)
+            model.assert_not_called()
+            args = dict(mode="smart",consent=True)
+            result = self.post(**args)
+            self.assertEqual(result.status_code,200,result.text)
+            plan = result.json()
+            self.assertIn("# handover.md",plan["text"])
+            self.assertIn("编译通过",model.call_args.args[1]["messages"][1]["content"])
+            self.assertEqual(model.call_args.args[1]["model"],"deepseek-flash")
+            self.assertEqual(self.post(**args,delivery="draft",revision=plan["revision"]).status_code,200)
+            model.assert_awaited_once()
+            self.assertFalse(self.tmux.sent)
+
+    def test_compression_relay_only_selected_bot_once(self):
+        self.tmux.panes.append(dict(self.tmux.panes[0], id="%6", pane_id="%6", pane_pid="12006",
+                                   provider="kimi", command="kimi", bot_chat="test/chat"))
+        self.tmux.records["%6"]=[message(8,"hello")]
+        self.tmux.records["%4"].append(message(9,"token=no-export"))
+        args=dict(mode="harness",compressor="%6")
+        with patch("relay.ask",return_value={"reply":"## 接力\n继续测试","elapsed":1}) as ask:
+            self.assertEqual(self.post(**args).status_code,422)
+            for bad in ("%4","%5",""):
+                self.assertEqual(self.post(mode="harness",compressor=bad,consent=True).status_code,422)
+            args["consent"]=True
+            self.tmux.panes[-1]["provider"]="codex"
+            self.assertEqual(self.post(**args).status_code,422)
+            ask.assert_not_called()
+            self.tmux.panes[-1]["provider"]="kimi"
+            result=self.post(**args)
+            self.assertEqual(result.status_code,200,result.text)
+            plan=result.json()
+            self.assertIn("继续测试",plan["history"])
+            self.assertEqual(ask.call_args.args[1],"%6")
+            self.assertIn("编译通过",ask.call_args.args[2])
+            self.assertNotIn("no-export",ask.call_args.args[2])
+            self.assertFalse(ask.call_args.kwargs["force"])
+            self.assertEqual(self.post(**args,delivery="draft",revision=plan["revision"]).status_code,200)
+            ask.assert_called_once()
+            self.assertFalse(self.tmux.sent)
+
+    def test_busy_compressor_never_forces_or_falls_back(self):
+        import relay
+        self.tmux.panes.append(dict(self.tmux.panes[0], id="%6", pane_id="%6", pane_pid="12006",
+                                   provider="kimi", command="kimi"))
+        self.tmux.records["%6"]=[message(8,"hello")]
+        with patch("relay.ask",side_effect=relay.RelayBusy("no")) as ask, \
+                patch("plugins.translate.provider.call") as model:
+            result=self.post(mode="harness",compressor="%6",consent=True)
+            self.assertEqual(result.status_code,409,result.text)
+            ask.assert_called_once()
+            model.assert_not_called()
+            self.assertFalse(self.tmux.sent)
+
     def test_stdio_binds_caller(self):
         import mcp_relay
         with patch.dict("os.environ",{"TMUXWEB_CALLER":"%5"}), patch.object(mcp_relay,"request") as call:

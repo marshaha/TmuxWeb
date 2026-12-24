@@ -1,5 +1,6 @@
 """Exercise the Chat handoff entry point at every supported test width."""
 from pathlib import Path
+from unittest.mock import patch
 import sys
 import re
 from urllib.parse import urlsplit
@@ -14,9 +15,15 @@ from tests.test_federation import federation_app, memory_stores
 
 def main():
     owner = Fixture()
+    owner.panes.append(dict(owner.panes[0],id="%6",pane_id="%6",pane_pid="12006",
+                             command="kimi",provider="kimi",session="worker",bot_chat="test/chat"))
+    owner.records["%6"]=owner.records["%5"][:]
     client = TestClient(federation_app(owner,*memory_stores()))
     client.post("/login",data={"password":"unit-test-admin-password"})
-    with sync_playwright() as playwright:
+    with sync_playwright() as playwright, \
+            patch("plugins.translate.provider.default_route",return_value={"key":"fake"}), \
+            patch("plugins.translate.provider.call",return_value="## 状态\n已完成"), \
+            patch("relay.ask",return_value={"reply":"## 进度\n待验证","elapsed":1}):
         browser = playwright.chromium.launch()
         for width in (1440,1180,1024,900,834,768,390):
             page = browser.new_page(viewport={"width":width,"height":840}, has_touch=width==390)
@@ -26,9 +33,9 @@ def main():
                 method = req.request.method
                 if method=="POST":
                     writes.append(url.path)
-                if url.path=="/api/chat/handoff/options":
-                    return req.fulfill(json={"models":[{"id":"Test","host":"example.invalid","model":"small"}],"grants":[]})
-                if url.path in ("/","/api/hosts","/api/chat/handoff") or url.path.startswith("/assets/") or url.path.endswith(("/transcript","/models","/input")):
+                if url.path=="/api/hosts/localhost/agents":
+                    return req.fulfill(json={"bots":[{"id":"test","name":"测试机器人","agent":"kimi"}]})
+                if url.path in ("/","/api/hosts","/api/chat/handoff","/api/chat/handoff/options") or url.path.startswith("/assets/") or url.path.endswith(("/transcript","/models","/input")):
                     response=client.request(method,url.path,params=url.query,
                         json=req.request.post_data_json if method=="POST" else None)
                     return req.fulfill(status=response.status_code,body=response.content,content_type=response.headers["content-type"])
@@ -36,18 +43,42 @@ def main():
             page.route("**/*",route)
             page.route_web_socket("**/*",lambda _:None)
             page.goto("http://tmuxweb.test/?pane=%254",wait_until="domcontentloaded")
-            page.locator("#model-toggle").click()
+            assert page.locator("#share-button + #handoff-open").count()==1
             page.locator("#handoff-open").click()
             panel=page.locator("#handoff-dialog")
             expect(panel).to_be_visible()
             mode=page.locator("#handoff-mode")
-            expect(mode).to_have_value("demand")
+            expect(mode).to_have_value("smart")
+            expect(page.locator("#handoff-provider")).to_have_value("APIRouter · DeepSeek Flash")
+            dest=page.locator("#handoff-target-search")
+            dest.fill("no-match")
+            expect(page.locator("#handoff-target")).to_have_value("")
+            dest.fill("hermes")
+            expect(page.locator("#handoff-target")).to_have_value("%5")
             page.locator("#handoff-request").fill("检查波形")
             mode.select_option("smart")
             expect(page.locator("#handoff-consent")).to_be_visible()
             expect(page.locator("#handoff-review")).to_be_disabled()
             page.locator("#handoff-consent").check()
             expect(page.locator("#handoff-review")).to_be_enabled()
+            assert panel.evaluate("""e=>[e,...e.querySelectorAll('button,select,label,textarea,p')].every(n=>
+                n.scrollWidth<=n.clientWidth+1 && n.getBoundingClientRect().right<=innerWidth+1)""")
+            page.locator("#handoff-review").click()
+            expect(page.locator("#handoff-preview")).to_contain_text("已完成")
+            with page.expect_download() as download:
+                page.locator("#handoff-download").click()
+            assert download.value.suggested_filename=="handover.md"
+            text=download.value.path().read_text()
+            assert "# handover.md" in text and "已完成" in text and "检查波形" in text
+            mode.select_option("harness")
+            worker=page.locator("#handoff-compressor-search")
+            worker.fill("hermes")
+            expect(page.locator("#handoff-compressor")).to_have_value("")
+            worker.fill("kimi 測試")
+            expect(page.locator("#handoff-compressor")).to_have_value("%6")
+            page.locator("#handoff-consent").check()
+            page.locator("#handoff-review").click()
+            expect(page.locator("#handoff-preview")).to_contain_text("待验证")
             assert panel.evaluate("""e=>[e,...e.querySelectorAll('button,select,label,textarea,p')].every(n=>
                 n.scrollWidth<=n.clientWidth+1 && n.getBoundingClientRect().right<=innerWidth+1)""")
             mode.select_option("quick")
@@ -59,15 +90,17 @@ def main():
                 n.scrollWidth<=n.clientWidth+1 && n.getBoundingClientRect().right<=innerWidth+1)""")
             page.keyboard.press("Escape")
             expect(panel).not_to_be_visible()
-            page.locator("#model-toggle").click()
+            assert page.locator("#share-button + #handoff-open").count()==1
             page.locator("#handoff-open").click()
+            mode.select_option("demand")
+            page.locator("#handoff-target").select_option("%5")
             page.locator("#handoff-request").fill("检查复位")
             page.locator("#handoff-review").click()
             expect(page.locator("#handoff-status")).to_contain_text("可回查")
             page.locator("#handoff-confirm").click()
             expect(panel).not_to_be_visible()
             expect(page.locator("#input")).to_have_value(re.compile(r"检查复位$"))
-            assert writes.count("/api/chat/handoff")==3 and not owner.sent
+            assert writes.count("/api/chat/handoff")==5 and not owner.sent
             if width==390:
                 try:
                     with page.expect_response(lambda res: res.url.endswith("/input"), timeout=6000) as posted:

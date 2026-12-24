@@ -513,14 +513,37 @@
     document.addEventListener('visibilitychange',sync);
     return controller;
   }
+  function eligible(text){
+    return enabled&&text.trim()&&!/^\s*(?:[/!@$]|#\d|\[?tmuxweb(?:\b|_)|[\[{]\s*")/i.test(text);
+  }
+  function directMode(text){
+    if(!loaded||!eligible(text))return null;
+    const options=effective();
+    return options.outgoing&&options.review==='direct'?currentChat()?.key:null;
+  }
+  // Only the translation request is safe to replay. The server checks its revision.
+  async function translateDirect(text,active,onRetry){
+    const stamp=version;
+    for(let attempt=0;;attempt++){
+      if(!active()||stamp!==version)throw Error('对话或翻译设置已变化');
+      try{return await translate(text,'en');}
+      catch(error){
+        if(error.status===409)await refresh().catch(()=>{});
+        const transient=error.status>=500||[408,429].includes(error.status)||
+          error instanceof TypeError||error.name==='AbortError';
+        if(!transient||attempt>=3||!active()||stamp!==version)throw error;
+        onRetry(attempt+1);
+        await new Promise(resolve=>setTimeout(resolve,500*2**attempt));
+      }
+    }
+  }
   function outgoing(text) {
-    if(!enabled||!text.trim()||
-      /^\s*(?:[/!@$]|#\d|\[?tmuxweb(?:\b|_)|[\[{]\s*")/i.test(text))return null;
+    if(!eligible(text))return null;
     const key=currentChat()?.key;
     return refresh().then(()=>{
       if(!loaded||!enabled||key!==currentChat()?.key)throw Error('对话或翻译设置已变化');
       return effective().outgoing?translate(text,'en'):text;
     });
   }
-  window.TmuxTranslation={plugins,settings,attach,outgoing,preview,cancelPreview,remember,forget,match,clearOriginals};
+  window.TmuxTranslation={plugins,settings,attach,outgoing,directMode,translateDirect,preview,cancelPreview,remember,forget,match,clearOriginals};
 })();
