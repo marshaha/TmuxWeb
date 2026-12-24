@@ -19,13 +19,14 @@ from tests.test_federation import federation_app, memory_stores
 
 def main():
     owner = Fixture()
-    owner.records["%4"] = [message(0,"Old reply","assistant"), message(1,"编译"), message(2,"Build passed.","assistant")]
+    owner.records["%4"] = [message(0,"API 已经恢复","assistant"), message(1,"编译"), message(2,"Build passed.","assistant")]
     owner.panes[-1]["bot_chat"]="lingua/chat"
     client = TestClient(federation_app(owner, *memory_stores()))
     client.post("/login", data={"password":"unit-test-admin-password"})
     with sync_playwright() as playwright, TemporaryDirectory() as folder, \
             patch.object(provider,"directory",return_value=Path(folder)), \
             patch.dict(os.environ,TMUXWEB_TRANSLATE_KEY="test-only"), patch("tests.test_plugins.FakeTmux",return_value=owner), \
+            patch.object(provider, "call", side_effect=AssertionError("unexpected model request")), \
             patch("relay.ask",return_value={"reply":"Please translate.","elapsed":1}) as relay_ask, \
             make_app(plugins="translate") as plugin:
         plugin.post("/login",data={"password":PASSWORD})
@@ -61,7 +62,7 @@ def main():
                 if url.path == "/api/translate":
                     data = req.request.post_data_json
                     calls.append(data)
-                    if data.get("source"):
+                    if data.get("source") or data["text"] in ("API 已经恢复", "已有回复", "Keep this in English."):
                         result=plugin.post("/api/translate",headers=headers,json=data)
                         return req.fulfill(status=result.status_code,json=result.json())
                     if data["text"] in ("等一下","直接发送"):
@@ -162,6 +163,13 @@ def main():
             page.keyboard.press("Escape")
             expect(page.locator('.translation-only')).to_be_visible()
             assert [c["text"] for c in calls]==["Build passed."]*2
+            same = page.locator('[data-translate="0"]')
+            same.click()
+            expect(same).to_have_text("无需翻译")
+            expect(same).to_be_disabled()
+            expect(page.locator('[data-id="0"] .chat-translation')).to_have_count(0)
+            expect(page.locator('[data-id="0"]')).to_contain_text("API 已经恢复")
+            assert same.evaluate("b=>b.scrollWidth<=b.clientWidth+1 && b.getBoundingClientRect().right<=innerWidth+1")
             btn.click()
             expect(page.locator('.translation-only')).to_have_count(0)
             field = page.locator("#input")
@@ -252,7 +260,9 @@ def main():
                 expect(field).to_have_value("")
                 assert len(calls)==count and writes[-1]["text"]=="本地原样"
                 page.goto("http://tmuxweb.test/?pane=%255",wait_until="domcontentloaded")
-                expect(page.locator('[data-translate="30"]')).to_be_visible()
+                expect(page.locator('[data-translate="30"]')).to_have_text("无需翻译")
+                expect(page.locator('[data-id="30"] .chat-translation')).to_have_count(0)
+                expect(page.locator('[data-id="30"]')).to_contain_text("已有回复")
                 field.fill("另一个对话")
                 page.locator("#send").click()
                 expect(preview).to_be_visible()
@@ -279,6 +289,12 @@ def main():
             def sent(response):
                 return response.request.method=="POST" and response.url.endswith(("/input","/queue"))
 
+            field.fill("Keep this in English.")
+            with page.expect_response(sent):
+                page.locator("#send").click()
+            expect(preview).to_have_count(0)
+            assert len(writes)==before+1 and writes[-1]["text"]=="Keep this in English."
+            before+=1
             field.fill("直接发送")
             with page.expect_request(lambda r:r.url.endswith("/translate")):
                 page.locator("#send").click()
@@ -399,6 +415,13 @@ def main():
             expect(preview.locator("textarea")).to_have_value("Please translate.")
             assert relay_ask.call_args.args[1]=="%5" and calls[-1]["source"]=="%4"
             page.keyboard.press("Escape")
+            before, invoked = len(writes), relay_ask.call_count
+            field.fill("Keep this in English.")
+            with page.expect_response(sent):
+                page.locator("#send").click()
+            expect(preview).to_have_count(0)
+            assert len(writes)==before+1 and writes[-1]["text"]=="Keep this in English."
+            assert relay_ask.call_count==invoked
             page.goto("http://tmuxweb.test/?pane=%255",wait_until="domcontentloaded")
             expect(page.locator("#selected-title")).to_be_visible()
             expect(page.locator("html")).to_have_class(re.compile("tr-replies-off"))

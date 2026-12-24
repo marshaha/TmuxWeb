@@ -447,7 +447,7 @@
   let previewDialog;
   function cancelPreview(){previewDialog?.close('cancel');}
   function preview(original,translated){
-    if(!effective().outgoing||effective().review==='direct')return translated;
+    if(original===translated||!effective().outgoing||effective().review==='direct')return translated;
     const stamp=version;
     const dialog=document.createElement('dialog');
     dialog.className='tr-preview';
@@ -603,6 +603,11 @@
         try {
           const result=await translate(text,'zh');
           if(stamp!==version||!button.isConnected||text!==source(id))return;
+          if(result===text){
+            button.dataset.phase='skipped';
+            button.textContent='无需翻译';
+            return;
+          }
           output=document.createElement('div');
           output.className='chat-translation';output.lang='zh-Hans';
           render(output,result,text);
@@ -611,7 +616,7 @@
           if(stamp!==version||!button.isConnected)return;
           button.textContent='重试翻译';button.dataset.phase='failed';
           notice(e.message);return;
-        }finally{button.disabled=false;}
+        }finally{button.disabled=button.dataset.phase==='skipped';}
       }else output.hidden=!output.hidden;
       body.classList.toggle('translation-only',options.view==='only'&&!output.hidden);
       button.dataset.phase='done';

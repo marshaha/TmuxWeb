@@ -54,8 +54,47 @@ class TranslationTests(unittest.TestCase):
         self.assertNotIn("foo.py", str(payload))
         self.assertEqual(item["model"], "deepseek-flash")
         self.assertEqual(payload["thinking"]["type"], "disabled")
-        self.post(target="zh")
+        self.post(target="zh", text="Check `foo.py`")
         self.assertEqual(self.call.call_count, 2)
+
+    def test_target_language_ratio_and_masking_skip_before_provider_lookup(self):
+        with patch.object(provider, "default_route") as route:
+            for target, text in [
+                    ("zh", "  這條回覆已經是中文。\n"), ("zh", "API 已经恢复"),
+                    ("en", "Please check this log 日"), ("en", "ＯＫ！"),
+                    ("en", "Don't change `这个中文变量`."),
+                    ("en", "Please check [docs](路径/很长的文档.md)."),
+                    ("zh", "请重试 /tmp/files/a.py --debug https://example.org/docs"),
+                    ("zh", "**通过**\n```js\nconsole.log('keep this in English');\n```"),
+                    ("zh", "https://example.org/english 123 🫡"), ("en", "🎉 323.1")]:
+                with self.subTest(target=target, text=text):
+                    self.assertEqual(self.post(target=target, text=text).json(), {"text": text})
+            route.assert_not_called()
+        self.call.assert_not_called()
+
+    def test_target_below_threshold_or_ambiguous_script_still_translates(self):
+        self.call.return_value = "translated"
+        for target, text in [("zh", "API 已恢复"), ("en", "Check this log 日"),
+                             ("zh", "Build passed."), ("en", "测试"),
+                             ("en", "Привет!"), ("zh", "東京駅周辺です"),
+                             ("en", "¡Buenos días!"), ("zh", "테스트")]:
+            with self.subTest(target=target, text=text):
+                self.assertEqual(self.post(target=target, text=text).json(), {"text": "translated"})
+        self.assertEqual(self.call.call_count, 8)
+
+    def test_matching_language_does_not_contact_harness_or_bypass_checks(self):
+        self.worker_client()
+        saved = self.post("/settings", engine="harness", harness="%5").json()
+        def send(text, target="en", revision=saved["revision"]):
+            return self.post(revision=revision, source="%4", target=target, text=text)
+        with patch("relay.ask") as ask:
+            self.assertEqual(send("All done.").json(), {"text": "All done."})
+            self.assertEqual(send("更新完成", "zh").json(), {"text": "更新完成"})
+            self.assertEqual(send("All done.", revision="old").status_code, 409)
+            for text in ("Please check token=private", "hello __TW1__", "/reset"):
+                self.assertEqual(send(text).status_code, 400)
+            ask.assert_not_called()
+        self.call.assert_not_called()
 
     def test_block_sensitive_invalid_and_incomplete(self):
         for text in ["token=abc", "/reset", "info sk-1234567890abcdefgh", "x"*16001, "\x1b", ""]:
