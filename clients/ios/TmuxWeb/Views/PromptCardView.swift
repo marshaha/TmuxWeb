@@ -159,6 +159,18 @@ struct PromptCardView: View {
             }
         }
         .task { await load(fresh: false) }
+        .task(id: pausedKey) {
+            // Bounded auto-recheck while reads are interrupted;
+            // web sync polls, iOS previously stuck paused until a
+            // manual tap. Stops as soon as a load recovers/empties.
+            guard pausedKey != nil else { return }
+            for _ in 0..<15 {
+                try? await Task.sleep(for: .seconds(4))
+                if Task.isCancelled || !(suspended || formPaused) { return }
+                _ = await load(fresh: true)
+                if !(suspended || formPaused) { return }
+            }
+        }
         .task(id: timeoutKey) {
             // Only passive notices auto-hide (web showStatus);
             // verified / Codex / cursor / native cards stay.
@@ -166,6 +178,10 @@ struct PromptCardView: View {
             try? await Task.sleep(for: .seconds(300))
             if !Task.isCancelled { onTimeout() }
         }
+    }
+
+    private var pausedKey: String? {
+        (suspended || formPaused) ? (currentRevision ?? "paused") : nil
     }
 
     private var timeoutKey: String? {
@@ -202,14 +218,22 @@ struct PromptCardView: View {
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(Color.twSecondaryGroupedBackground,
-                    in: RoundedRectangle(cornerRadius: 16))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16)
-                .strokeBorder(Color.twSeparator, lineWidth: 0.5)
+        .padding(16)
+        // Solid bubble (no material/blur, performance first):
+        // static warm gradient, continuous corners, light shadow.
+        .background {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(LinearGradient(
+                    colors: [Color.twSecondaryGroupedBackground,
+                             Color.orange.opacity(0.05)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing))
         }
-        .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.18), lineWidth: 0.8)
+        }
+        .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
+        .shadow(color: Color.orange.opacity(0.06), radius: 4, y: 1)
     }
 
     private var header: some View {
@@ -218,8 +242,13 @@ struct PromptCardView: View {
             Image(systemName: "questionmark.bubble.fill")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 30, height: 30)
-                .background(Color.orange, in: Circle())
+                .frame(width: 32, height: 32)
+                .background(
+                    LinearGradient(colors: [.orange, .pink.opacity(0.75)],
+                                   startPoint: .topLeading,
+                                   endPoint: .bottomTrailing),
+                    in: Circle())
+                .shadow(color: Color.orange.opacity(0.35), radius: 5, y: 2)
             VStack(alignment: .leading, spacing: 1) {
                 Text("待作答").font(.headline)
                 Text(grade.detail)
@@ -441,8 +470,16 @@ extension PromptCardView {
                 if let owner = pane.capabilities?.nativeForm, owner != "owner" {
                     phase = .notOwner(owner)
                 } else {
-                    await refreshPrefix(forms: forms, generation: generation)
-                    guard generation == loadGeneration else { return true }
+                    // prefix_choice rides the same response; a second
+                    // native-form GET doubled federated read load and
+                    // timed out into the paused state on #32.
+                    if forms.count == 1, let form = forms.first {
+                        prefixChoice = form.prefixChoice
+                        prefixRevision = form.revision
+                    } else {
+                        prefixChoice = nil
+                        prefixRevision = nil
+                    }
                     if currentForms?.map(\.revision) != forms.map(\.revision) {
                         formIndex = 0
                         phase = .forms(forms)
@@ -966,8 +1003,20 @@ extension APIClient {
             throw PromptActionError.beforeSubmit(
                 "未能核对原命令和当前选项，未提交。请重新核对。")
         }
-        guard let fresh = tail.codexPositionApproval?.position,
-              fresh.state == position.state,
+        var fresh = tail.codexPositionApproval?.position
+        if fresh?.state != position.state
+            || fresh?.commandRevision != commandRevision {
+            // One bounded re-read: federated capture lag / redraw
+            // briefly drops or rehashes the ticket (#32).
+            try? await Task.sleep(for: .milliseconds(600))
+            if let retry: Tail = try? await extSend(try extRequest(
+                "/api/panes/\(pane.encodedId)/tail",
+                query: [URLQueryItem(name: "lines", value: "12"),
+                        URLQueryItem(name: "color", value: "1")])) {
+                fresh = retry.codexPositionApproval?.position
+            }
+        }
+        guard let fresh, fresh.state == position.state,
               fresh.commandRevision == commandRevision else {
             throw PromptActionError.beforeSubmit(
                 "命令或选项已变化，未提交。请重新核对。")
@@ -1455,6 +1504,7 @@ struct PromptOptionRow: View, Equatable {
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.leading)
+                            .lineLimit(3)
                             .textSelection(.enabled)
                     }
                 }
@@ -1471,13 +1521,17 @@ struct PromptOptionRow: View, Equatable {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(selected ? Color.accentColor.opacity(0.10)
                                  : Color.twGroupedBackground,
-                        in: RoundedRectangle(cornerRadius: 11))
+                        in: RoundedRectangle(cornerRadius: 14,
+                                             style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 11)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(selected ? Color.accentColor
                                            : Color.twSeparator,
                                   lineWidth: selected ? 1.5 : 0.5)
             }
+            .shadow(color: selected
+                        ? Color.accentColor.opacity(0.14) : .clear,
+                    radius: 6, y: 2)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
