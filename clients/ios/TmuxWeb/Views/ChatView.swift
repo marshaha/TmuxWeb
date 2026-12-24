@@ -2011,7 +2011,7 @@ struct ChatView: View {
                         return
                     }
                 } catch {
-                    error = error.localizedDescription
+                    self.error = error.localizedDescription
                     sending = false
                     return
                 }
