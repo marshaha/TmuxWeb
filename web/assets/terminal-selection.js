@@ -171,13 +171,25 @@
     let submitted = false;
     try {
       // Tickets are deliberately short-lived. After a long pause only renew the identical selection.
-      const read = await fetch(base + '/tail?lines=12&color=1', {
-        credentials: 'same-origin', cache: 'no-store', signal: controller.signal
-      });
-      const fresh = read.ok && (await read.json()).codex_position_approval?.position;
-      if (!fresh || fresh.state !== position.state || fresh.command_revision !== position.command_revision) {
-        throw Error('命令或选项已变化，未提交。请重新核对。');
+      // Unreadable ticket: retry the GET up to twice; a readable
+      // state/revision change aborts at once. POST never retries.
+      let fresh = null;
+      for (let attempt = 0; attempt < 3 && !fresh; attempt++) {
+        if (attempt) await new Promise(r => setTimeout(r, 600));
+        let read = null;
+        try {
+          const response = await fetch(base + '/tail?lines=12&color=1', {
+            credentials: 'same-origin', cache: 'no-store', signal: controller.signal
+          });
+          read = response.ok && (await response.json()).codex_position_approval?.position;
+        } catch { if (controller.signal.aborted) throw Error('未能核对'); }
+        if (!read || read.state == null || !read.command_revision || read.snapshot == null) continue;
+        if (read.state !== position.state || read.command_revision !== position.command_revision) {
+          throw Error('命令或选项已变化，未提交。请重新核对。');
+        }
+        fresh = read;
       }
+      if (!fresh) throw Error('未能核对原命令和当前选项，未提交。请重新核对。');
       submitted = true;
       const response = await fetch(base + '/position', {
         method: 'POST', credentials: 'same-origin', signal: controller.signal,
