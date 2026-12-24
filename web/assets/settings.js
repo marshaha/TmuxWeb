@@ -118,6 +118,8 @@
   .tr-options legend{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
   .tr-options label,.tr-options [data-custom]:not([hidden]){display:grid;grid-template-columns:minmax(0,1fr);gap:5px;min-width:0;white-space:normal;line-height:1.55}
   .tr-options [data-engine-model]:not([hidden]),.tr-options [data-engine-harness]:not([hidden]){display:grid;grid-template-columns:minmax(0,1fr);gap:10px;min-width:0}
+  .tr-options [name=harness-choices] option,.tr-options [data-harness-current]{white-space:normal;overflow-wrap:anywhere}
+  .tr-options [name=harness-choices] option{padding:6px 3px}
   .tr-options input[type=checkbox]{flex:none}
   .tr-options [data-model-full]{overflow-wrap:anywhere;color:var(--muted);font-size:13px}
   .ts-plugin-page header .ts-btn{height:auto;min-height:36px;line-height:1.5;white-space:normal}
@@ -953,6 +955,7 @@
       dialog.removeEventListener('cancel',cancel);
       dialog.removeEventListener('close',leave);
       dialog.setAttribute('aria-labelledby','ts-title');
+      page.lastElementChild.dispatchEvent(new Event('settings-close'));
       page.remove();
       form.hidden=false;
       if(dialog.open){dialog.scrollTop=position;button.focus({preventScroll:true});}

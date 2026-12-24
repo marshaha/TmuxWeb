@@ -5315,7 +5315,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(!id||state.mode!=='chat'||!translatablePane(id))return null;
       const session=state.transcriptSession||state.transcripts.get(id)?.session;
       const pid=state.panes.find(p=>p.id===id)?.pane_pid;
-      return {key:JSON.stringify([id,session||'pid:'+pid])};
+      return {id,session,key:JSON.stringify([id,session||'pid:'+pid])};
     },
     latest(){
       if(!state.selected||state.mode!=='chat'||relayView?.history||state.waiting||agentWorking()||

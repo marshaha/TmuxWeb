@@ -8539,6 +8539,35 @@ def create_app(
         except (ValueError, RuntimeError, OSError, federation.FederationError) as exc:
             raise HTTPException(403, "无法回查，请核对交接授权和接收会话") from exc
 
+    async def translation_worker(worker, *, binding=None, source="", session="", question=""):
+        """Pin the chosen chat, even if tmux later reuses its pane number."""
+        if not isinstance(worker, str) or not 0 < len(worker) <= 64:
+            raise HTTPException(422, "请选择一个已打开的翻译会话")
+        try:
+            worker = await asyncio.to_thread(resolve_pane_ref, worker)
+            pane, tx, _ = await handoff_snapshot(worker, 1)
+            identity = chat_handoff.identity(worker, tx)
+        except (HTTPException, TmuxError, OSError, RuntimeError, ValueError, federation.FederationError):
+            raise HTTPException(409, "无法确认翻译会话，请检查其连接和原生会话") from None
+        if (not pane.get("pane_pid") or pane.get("sleep_session") or pane.get("pane_dead") in (True, "1")
+                or not (pane.get("provider") or transcript_reader.provider_for_command(pane.get("command")))):
+            raise HTTPException(409, "请选择运行中的 Harness 或 Bot Chat")
+        current = chat_handoff.digest([identity, pane["pane_pid"], pane.get("bot_chat")])
+        if not question:
+            return worker, current
+        if current != binding or source == worker or session == tx.get("session_id"):
+            raise HTTPException(409, "翻译会话已变化或与来源相同，请重新选择")
+        try:
+            answer = await perform_relay_ask(RelayAskRequest(
+                target=worker, source="translate", question=question, timeout=90), bound_pane=pane, translating=True)
+        except RelayTimeoutError:
+            raise HTTPException(504, "等待译文超时，请检查翻译会话") from None
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                raise HTTPException(409, "翻译会话正忙、等待输入或已变化") from None
+            raise HTTPException(502, "翻译请求未确认，请先检查翻译会话") from None
+        return answer.get("reply")
+
     async def compress_with_harness(worker, original, incoming, records, tools):
         pane, tx, _ = await handoff_snapshot(worker, 1)
         chat_handoff.identity(worker, tx)
@@ -8553,7 +8582,7 @@ def create_app(
         try:
             result = await perform_relay_ask(RelayAskRequest(
                 target=worker, source="handover.md", question=prompt, timeout=90),
-                compression_pane=pane)
+                bound_pane=pane)
         except RelayTimeoutError:
             raise HTTPException(504, "等待摘要超时，请查看压缩会话，未提交交接") from None
         except HTTPException as exc:
@@ -12754,19 +12783,20 @@ def create_app(
                 "submitted": sent, "retrying": retrying, "return_result": payload.return_result,
                 **({"return_state": "waiting" if sent or retrying else "unsubmitted"} if payload.return_result else {})}
 
-    async def perform_relay_ask(payload: RelayAskRequest, *, compression_pane=None) -> dict:
+    async def perform_relay_ask(payload: RelayAskRequest, *, bound_pane=None, translating=False) -> dict:
         """Ask a pane and wait for the answer: used by the HTTP route and the MCP endpoint."""
         chat_loop()
         transport, pane_id, pane, host_name = await asyncio.to_thread(relay_target, payload.target)
         provider = pane.get("provider") or transcript_reader.provider_for_command(pane.get("command"))
-        # Compression is an explicit, one-shot ask to a live harness. Never substitute
+        # Translation and compression use a pinned, one-shot relay. Never substitute
         # a shell, share, or a recycled pane. Keep excerpts out of the relay ledger.
-        if compression_pane is not None:
+        if bound_pane is not None:
             if (not provider or pane.get("id") != payload.target or
-                    any(pane.get(k) != compression_pane.get(k)
+                    any(pane.get(k) != bound_pane.get(k)
                         for k in ("pane_pid", "bot_chat", "command")) or pane.get("sleep_session")):
                 raise HTTPException(409, "压缩会话已变化，请重新选择")
-        logged_question = payload.question if compression_pane is None else "[生成 handover.md]"
+        logged_question = "[智能翻译]" if translating else (
+            payload.question if bound_pane is None else "[生成 handover.md]")
         target = pane["id"]
         lock = relay_locks.setdefault(target, asyncio.Lock())
         if lock.locked():
@@ -12781,7 +12811,7 @@ def create_app(
             except HTTPException:
                 pass  # Preserve a historical caller label even if its pane is gone.
         if bot_mailbox.name_of(target):
-            call = calls_store.start(parent, target, payload.question, payload.source, timeout=payload.timeout)
+            call = calls_store.start(parent, target, logged_question, payload.source, timeout=payload.timeout)
             answered = asyncio.get_running_loop().create_future()
             ident = await mailbox_post(pane_id, payload.question, caller=parent, needs_reply=True, waiter=answered)
             calls_store.progress(call.id, "submitted")
@@ -12794,16 +12824,17 @@ def create_app(
                 calls_store.finish(call.id, status="timeout", error=note)
                 raise RelayTimeoutError(note, "") from exc
             elapsed = round(time.monotonic() - started, 2)
-            calls_store.finish(call.id, reply=reply, status="ok")
+            logged_reply = "[翻译已完成]" if translating else reply
+            calls_store.finish(call.id, reply=logged_reply, status="ok")
             relay_log.appendleft({"at": time.time(), "target": payload.target, "source": payload.source,
-                                  "status": "ok", "question": payload.question[:400],
-                                  "reply": reply[:400], "elapsed": elapsed})
+                                  "status": "ok", "question": logged_question[:400],
+                                  "reply": logged_reply[:400], "elapsed": elapsed})
             return {"reply": reply, "pane": target, "elapsed": elapsed, "target": payload.target,
                     "host": host_name, "provider": provider, "call": call.id}
         if chat_ref(target):
             # No screen to watch for a marker: the harness itself says when the turn ends.
             origin = f" · {payload.source}" if payload.source else ""
-            call = calls_store.start(parent, target, payload.question, payload.source, timeout=payload.timeout)
+            call = calls_store.start(parent, target, logged_question, payload.source, timeout=payload.timeout)
             async with lock:
                 calls_store.progress(call.id, "submitted")
                 try:
@@ -12816,10 +12847,11 @@ def create_app(
                     calls_store.finish(call.id, status="error", error=str(exc.detail))
                     raise
             elapsed = round(time.monotonic() - started, 2)
-            calls_store.finish(call.id, reply=reply, status="ok")
+            logged_reply = "[翻译已完成]" if translating else reply
+            calls_store.finish(call.id, reply=logged_reply, status="ok")
             relay_log.appendleft({"at": time.time(), "target": payload.target, "source": payload.source,
-                                  "status": "ok", "question": payload.question[:400],
-                                  "reply": reply[:400], "elapsed": elapsed})
+                                  "status": "ok", "question": logged_question[:400],
+                                  "reply": logged_reply[:400], "elapsed": elapsed})
             return {"reply": reply, "pane": target, "elapsed": elapsed, "target": payload.target,
                     "host": host_name, "provider": provider, "call": call.id}
         token = secrets.token_hex(12)
@@ -12855,7 +12887,8 @@ def create_app(
             except (relay.RelayError, TmuxError, RuntimeError, OSError, ValueError) as exc:
                 calls_store.finish(call.id, status="error", error=str(exc))
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
-            logged_reply = str(result.get("reply") or "") if compression_pane is None else "[摘要已生成]"
+            logged_reply = str(result.get("reply") or "") if bound_pane is None else (
+                "[翻译已完成]" if translating else "[摘要已生成]")
             calls_store.finish(call.id, reply=logged_reply, status="ok")
             result.update({"target": payload.target, "host": host_name, "provider": provider,
                            "call": call.id})
@@ -13165,7 +13198,7 @@ def create_app(
         share_store=None,          # shares are still core-only; expose one when a plugin needs it
         relay_log=relay_log,
         relay_ask=perform_relay_ask, relay_message=perform_relay_message,
-        relay_target=relay_target,
+        relay_target=relay_target, translation_worker=translation_worker,
         collect_pane_states=lambda: collect_pane_states() + external_peers(),
         resend=resend_manager,
         version=os.environ.get("TMUX_WEB_VERSION", ""),

@@ -106,6 +106,83 @@ class TranslationTests(unittest.TestCase):
         self.assertIn(prompts["zh"], self.call.call_args.args[1]["messages"][0]["content"])
         self.assertNotIn("docs/a", self.call.call_args.args[1]["messages"][1]["content"])
 
+    def worker_client(self):
+        from tests.test_chat_handoff import Fixture
+        owner = Fixture()
+        owner.panes[-1]["bot_chat"] = "translator/one"
+        with patch("tests.test_plugins.FakeTmux", return_value=owner):
+            self.client = self.enterContext(make_app(plugins="translate"))
+        self.client.post("/login", data={"password":PASSWORD})
+        return owner
+
+    def test_worker_pinning_masking_and_no_api_fallback(self):
+        owner = self.worker_client()
+        with patch("relay.ask",return_value={"reply":"Check __TW1__.","elapsed":1}) as ask:
+            saved = self.post("/settings",engine="harness",harness="%5")
+            self.assertEqual(saved.status_code,200,saved.text)
+            self.assertNotIn("binding",saved.json())
+            self.assertEqual(saved.json()["harness"],"%5")
+            rev = saved.json()["revision"]
+            self.assertEqual(self.post(revision=rev,source="%5").status_code,409)
+            self.assertEqual(self.post(revision=rev,source="%4",session="hermes-session").status_code,409)
+            self.assertEqual(self.post(revision=rev,source="%4",text="token=private").status_code,400)
+            ask.assert_not_called()
+            for _ in range(2):
+                result = self.post(revision=rev,source="%4",session="codex-session")
+                self.assertEqual(result.json(),{"text":"Check `foo.py`."},result.text)
+            ask.assert_called_once()
+            self.assertEqual(ask.call_args.args[1],"%5")
+            self.assertFalse(ask.call_args.kwargs["force"])
+            self.assertNotIn("foo.py",ask.call_args.args[2])
+            self.assertNotIn("fake-secret",ask.call_args.args[2])
+            self.assertIn("__TW1__",ask.call_args.args[2])
+            ask.return_value={"reply":"**你好**","elapsed":1}
+            result=self.post(revision=rev,source="%4",target="zh",text="**Hello**")
+            self.assertEqual(result.json(),{"text":"**你好**"})
+            self.assertIn("Simplified Chinese",ask.call_args.args[2])
+            owner.panes[-1]["pane_pid"]="9911"
+            self.assertEqual(self.post(revision=rev,source="%4",text="新问题").status_code,409)
+            self.assertEqual(self.save_harness("%5",revision=rev).status_code,409)
+            rebound = self.save_harness("%5",revision=rev,rebind=True)
+            self.assertEqual(rebound.status_code,200)
+            self.assertEqual(ask.call_count,2)
+            self.call.assert_not_called()
+            self.assertFalse(owner.sent)
+
+    def test_worker_busy_or_bad_reply_does_not_fall_back_and_custom_is_retained(self):
+        import relay
+        self.worker_client()
+        previous = self.post("/settings",custom=True,model="test",url="https://example.invalid",key="private-key")
+        saved = self.post("/settings",revision=previous.json()["revision"],engine="harness",harness="%5")
+        self.assertNotIn("private-key",saved.text)
+        rev = saved.json()["revision"]
+        with patch("relay.ask",side_effect=relay.RelayBusy("busy")) as ask:
+            self.assertEqual(self.post(revision=rev,source="%4").status_code,409)
+            ask.side_effect=None
+            ask.return_value={"reply":"missing placeholder","elapsed":1}
+            self.assertEqual(self.post(revision=rev,source="%4").status_code,502)
+            self.assertNotIn("private-key",str(ask.call_args))
+            self.call.assert_not_called()
+        restored = self.post("/settings",engine="model",revision=rev,custom=True,model="test")
+        self.assertEqual(restored.json()["engine"],"model")
+        self.post(revision=restored.json()["revision"])
+        self.assertEqual(self.call.call_args.args[0]["key"],"private-key")
+
+    def test_worker_serializes_parallel_chats_and_coalesces_equal_requests(self):
+        import time
+        self.worker_client()
+        saved = self.post("/settings",engine="harness",harness="%5").json()
+        def reply(*args, **kwargs):
+            time.sleep(.08)
+            return {"reply":"Translated.","elapsed":.08}
+        with patch("relay.ask",side_effect=reply) as ask, concurrent.futures.ThreadPoolExecutor(4) as pool:
+            def translate(n):
+                return self.post(revision=saved["revision"],source="%4",text="测试"+str(n % 2)).json()
+            results = list(pool.map(translate,range(4)))
+            self.assertEqual(results,[{"text":"Translated."}]*4)
+            self.assertEqual(ask.call_count,2)
+        self.call.assert_not_called()
+
     def test_custom_https_pinning(self):
         for url in ["http://abc", "https://a@b", "https://a/?x", "https://aa/../", "https://a:0"]:
             with self.assertRaises(ValueError):
@@ -182,7 +259,7 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(self.call.call_args.args[0]["key"], "fake-custom")
 
     def test_harness_translate_uses_saved_target_only(self):
-        target = "0123456789abcdef~%12"
+        target = "ext:muse"
         saved = self.save_harness(target, model="deepseek-flash").json()
         seen = []
 

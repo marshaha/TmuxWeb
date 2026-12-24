@@ -91,6 +91,7 @@ class PluginServices:
     resend: Any = None            # BackgroundResend: background Enter retry for a stuck paste
     version: str = ""
     relay_message: Callable[..., Any] | None = None
+    translation_worker: Callable[..., Any] | None = None
 
 
 @dataclass

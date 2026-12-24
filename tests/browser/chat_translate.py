@@ -1,6 +1,7 @@
 """Console plugin tests with simulated model, fake panes and intercepted sends."""
 from pathlib import Path
 import sys
+import re
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 import os
@@ -19,11 +20,14 @@ from tests.test_federation import federation_app, memory_stores
 def main():
     owner = Fixture()
     owner.records["%4"] = [message(0,"Old reply","assistant"), message(1,"编译"), message(2,"Build passed.","assistant")]
+    owner.panes[-1]["bot_chat"]="lingua/chat"
     client = TestClient(federation_app(owner, *memory_stores()))
     client.post("/login", data={"password":"unit-test-admin-password"})
     with sync_playwright() as playwright, TemporaryDirectory() as folder, \
             patch.object(provider,"directory",return_value=Path(folder)), \
-            patch.dict(os.environ,TMUXWEB_TRANSLATE_KEY="test-only"), make_app(plugins="translate") as plugin:
+            patch.dict(os.environ,TMUXWEB_TRANSLATE_KEY="test-only"), patch("tests.test_plugins.FakeTmux",return_value=owner), \
+            patch("relay.ask",return_value={"reply":"Please translate.","elapsed":1}) as relay_ask, \
+            make_app(plugins="translate") as plugin:
         plugin.post("/login",data={"password":PASSWORD})
         browser = playwright.chromium.launch()
         for width in (1440,1180,1024,900,834,768,390):
@@ -50,11 +54,16 @@ def main():
                 if url.path in (path,"/api/translate/options","/api/translate/settings"):
                     result=plugin.request(method,url.path,params=url.query,headers=headers,content=req.request.post_data)
                     return req.fulfill(status=result.status_code,json=result.json())
+                if url.path == "/api/hosts/localhost/agents":
+                    return req.fulfill(json={"bots":[{"id":"lingua","name":"测试译员","agent":"hermes"}]})
                 if url.path == "/api/translate/models":
                     return req.fulfill(json={"models":["deepseek-flash","another", long_model]})
                 if url.path == "/api/translate":
                     data = req.request.post_data_json
                     calls.append(data)
+                    if data.get("source"):
+                        result=plugin.post("/api/translate",headers=headers,json=data)
+                        return req.fulfill(status=result.status_code,json=result.json())
                     if data["text"] in ("等一下","直接发送"):
                         held.append(req)
                         return
@@ -362,6 +371,38 @@ def main():
                 chat.get_by_role("button",name="全局默认").click()
                 expect(chat.locator('[name=review]')).to_have_value("preview")
                 other.close()
+            page.goto("http://tmuxweb.test/?pane=%254",wait_until="domcontentloaded")
+            expect(control).to_be_visible()
+            page.evaluate("window.TmuxSettings.open()")
+            page.locator("#ts-plugin-toggle").click()
+            gear.click()
+            panel.locator("[name=engine]").select_option("harness")
+            expect(panel.locator("[name=translation-model]")).to_be_hidden()
+            panel.locator("[name=harness-search]").fill("hermes 測試")
+            choice=panel.locator("[name=harness-choices]")
+            expect(choice.locator('option[value="%5"]')).to_have_count(1)
+            expect(choice).to_have_value("")
+            choice.select_option("%5")
+            panel.locator("[data-save]").click()
+            expect(panel.locator(".ts-state")).to_contain_text("请确认")
+            panel.locator("[name=allow-worker]").check()
+            panel.locator("[name=incoming]").uncheck()
+            panel.locator("[data-save]").click()
+            expect(panel.locator(".ts-state")).to_have_text("已保存")
+            expect(choice).to_have_value("%5")
+            assert panel.evaluate("""p=>[p,...p.querySelectorAll("label,select,button,.ts-hint")].every(
+                n=>!n.clientWidth||n.scrollWidth<=n.clientWidth+1)""")
+            page.keyboard.press("Escape")
+            page.keyboard.press("Escape")
+            field.fill("请翻译")
+            page.locator("#send").click()
+            expect(preview.locator("textarea")).to_have_value("Please translate.")
+            assert relay_ask.call_args.args[1]=="%5" and calls[-1]["source"]=="%4"
+            page.keyboard.press("Escape")
+            page.goto("http://tmuxweb.test/?pane=%255",wait_until="domcontentloaded")
+            expect(page.locator("#selected-title")).to_be_visible()
+            expect(page.locator("html")).to_have_class(re.compile("tr-replies-off"))
+            expect(control).to_be_hidden()
             assert not owner.sent
             page.close()
             print(f"{width}px pass",flush=True)
