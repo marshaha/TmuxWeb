@@ -1657,7 +1657,8 @@ class PushTokenRequest(BaseModel):
 
 class HandoffRequest(BaseModel):
     # Old clients have no grant or model UI. Keep their deliveries excerpt-only.
-    mode: str = Field(default="quick", pattern=r"^(quick|demand|smart)$")
+    mode: str = Field(default="quick", pattern=r"^(quick|demand|smart|harness)$")
+    compressor: str = Field(default="", max_length=64)
     model: str = Field(default="", max_length=48)
     consent: bool = Field(default=False, strict=True)
     source: str = Field(min_length=1, max_length=160)
@@ -8495,7 +8496,7 @@ def create_app(
     async def handoff_options(request: Request, source: str):
         require_auth(request)
         models = [{"id": key, "host": cfg["host"], "model": cfg["model"]}
-                  for key, cfg in handoff_context.models().items()]
+                  for key, cfg in (await asyncio.to_thread(handoff_context.options)).items()]
         return JSONResponse({"models": models, "grants": handoffs.listing(resolve_pane_ref(source))},
                             headers={"Cache-Control":"private, no-store"})
 
@@ -8538,6 +8539,29 @@ def create_app(
         except (ValueError, RuntimeError, OSError, federation.FederationError) as exc:
             raise HTTPException(403, "无法回查，请核对交接授权和接收会话") from exc
 
+    async def compress_with_harness(worker, original, incoming, records, tools):
+        pane, tx, _ = await handoff_snapshot(worker, 1)
+        chat_handoff.identity(worker, tx)
+        if any((tx["provider"], tx["session_id"]) == (t.get("provider"), t.get("session_id"))
+               for t in (original, incoming)):
+            raise HTTPException(422, "压缩会话不能与来源或目标使用同一原生会话")
+        if not pane.get("pane_pid") or pane.get("sleep_session") or pane.get("pane_dead") in (True, "1"):
+            raise HTTPException(409, "请先打开一个空闲的压缩会话")
+        prompt = handoff_context.SUMMARY_INSTRUCTION + "\n" + handoff_context.summary_data(records, tools)
+        if len(prompt.encode()) > 95000:
+            raise HTTPException(422, "节选过长，请使用摘要模型")
+        try:
+            result = await perform_relay_ask(RelayAskRequest(
+                target=worker, source="handover.md", question=prompt, timeout=90),
+                compression_pane=pane)
+        except RelayTimeoutError:
+            raise HTTPException(504, "等待摘要超时，请查看压缩会话，未提交交接") from None
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                raise HTTPException(409, "压缩会话正忙、等待输入或已变化，请检查后再试") from None
+            raise HTTPException(exc.status_code, "压缩未确认，请先检查压缩会话") from None
+        return handoff_context.checked_summary(result.get("reply"))
+
     @app.post("/api/chat/handoff")
     async def handoff(request: Request, payload: HandoffRequest):
         require_auth(request)
@@ -8545,12 +8569,22 @@ def create_app(
         if src == dst:
             raise HTTPException(422, "请选择另一个目标会话")
         config = None
-        if payload.mode == "smart":
+        worker = ""
+        if payload.mode in ("smart", "harness"):
             if request.headers.get("content-type","").split(";")[0].strip() != "application/json":
                 raise HTTPException(415, "请通过交接窗口确认发送")
-            config = handoff_context.models().get(payload.model)
-            if not config or not payload.consent:
-                raise HTTPException(422, "请选择已配置的模型并同意发送对话节选")
+            if not payload.consent:
+                raise HTTPException(422, "请同意发送对话节选")
+            if payload.mode == "smart":
+                models = await asyncio.to_thread(handoff_context.options)
+                config = models.get(payload.model or handoff_context.DEFAULT_ALIAS)
+                if not config or payload.compressor:
+                    raise HTTPException(422, "请选择已配置的摘要模型")
+            else:
+                worker = resolve_pane_ref(payload.compressor)
+                if (not worker or worker in (src, dst) or worker != payload.compressor or
+                        payload.model or len(worker) > 64):
+                    raise HTTPException(422, "请指定独立的压缩会话")
         try:
             limit = 500 if payload.mode == "quick" else 3000
             (_, original, _), (dest, incoming, owner) = await asyncio.gather(
@@ -8572,14 +8606,17 @@ def create_app(
             else:
                 records, limited = await asyncio.to_thread(handoff_context.history, secret.encode(), original)
                 signature = await asyncio.to_thread(chat_handoff.digest, [
-                    basic["revision"], payload.mode, payload.model, config, records, limited, tools, pid])
+                    basic["revision"], payload.mode, payload.model, worker, config, records, limited, tools, pid])
                 if preview:
                     summary = grant = ""
-                    if config:
+                    if config or worker:
                         if compression_slots.locked():
                             raise HTTPException(429, "摘要任务较多，请稍后重试")
                         async with compression_slots:
-                            summary = await asyncio.to_thread(handoff_context.summarize, config, records, tools)
+                            if worker:
+                                summary = await compress_with_harness(worker, original, incoming, records, tools)
+                            else:
+                                summary = await handoff_context.compress(config, records, tools)
                     else:
                         grant = "thx_" + secrets.token_hex(24)
                     plan = await prepare(summary=summary, grant=grant)
@@ -8597,7 +8634,7 @@ def create_app(
                         raise HTTPException(409, "交接内容已变化，请重新预览")
                     plan = item.plan
                 plan = {k:v for k,v in plan.items() if k not in ("grant","request","bound")}
-                if config:
+                if config or worker:
                     plan.update(incremental=False, limited=True)
             plan.update(direct=direct, mode=payload.mode)
             if not preview:
@@ -12717,11 +12754,19 @@ def create_app(
                 "submitted": sent, "retrying": retrying, "return_result": payload.return_result,
                 **({"return_state": "waiting" if sent or retrying else "unsubmitted"} if payload.return_result else {})}
 
-    async def perform_relay_ask(payload: RelayAskRequest) -> dict:
+    async def perform_relay_ask(payload: RelayAskRequest, *, compression_pane=None) -> dict:
         """Ask a pane and wait for the answer: used by the HTTP route and the MCP endpoint."""
         chat_loop()
         transport, pane_id, pane, host_name = await asyncio.to_thread(relay_target, payload.target)
         provider = pane.get("provider") or transcript_reader.provider_for_command(pane.get("command"))
+        # Compression is an explicit, one-shot ask to a live harness. Never substitute
+        # a shell, share, or a recycled pane. Keep excerpts out of the relay ledger.
+        if compression_pane is not None:
+            if (not provider or pane.get("id") != payload.target or
+                    any(pane.get(k) != compression_pane.get(k)
+                        for k in ("pane_pid", "bot_chat", "command")) or pane.get("sleep_session")):
+                raise HTTPException(409, "压缩会话已变化，请重新选择")
+        logged_question = payload.question if compression_pane is None else "[生成 handover.md]"
         target = pane["id"]
         lock = relay_locks.setdefault(target, asyncio.Lock())
         if lock.locked():
@@ -12779,7 +12824,7 @@ def create_app(
                     "host": host_name, "provider": provider, "call": call.id}
         token = secrets.token_hex(12)
         envelope = relay.build_prompt(payload.question.strip(), token, payload.source)
-        call = calls_store.start(parent, target, payload.question, payload.source, timeout=payload.timeout,
+        call = calls_store.start(parent, target, logged_question, payload.source, timeout=payload.timeout,
                                  wire_hash=agent_calls.wire_hash(envelope))
         def waiting():
             with pane_state_lock:
@@ -12800,7 +12845,7 @@ def create_app(
             except relay.RelayTimeout as exc:
                 calls_store.finish(call.id, status="timeout", error=str(exc))
                 relay_log.appendleft({"at": time.time(), "target": payload.target, "source": payload.source,
-                                      "status": "timeout", "question": payload.question[:400],
+                                      "status": "timeout", "question": logged_question[:400],
                                       "elapsed": round(time.monotonic() - started, 2)})
                 raise RelayTimeoutError(str(exc), exc.tail) from exc
             except federation.FederationError as exc:
@@ -12810,12 +12855,13 @@ def create_app(
             except (relay.RelayError, TmuxError, RuntimeError, OSError, ValueError) as exc:
                 calls_store.finish(call.id, status="error", error=str(exc))
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
-            calls_store.finish(call.id, reply=str(result.get("reply") or ""), status="ok")
+            logged_reply = str(result.get("reply") or "") if compression_pane is None else "[摘要已生成]"
+            calls_store.finish(call.id, reply=logged_reply, status="ok")
             result.update({"target": payload.target, "host": host_name, "provider": provider,
                            "call": call.id})
             relay_log.appendleft({"at": time.time(), "target": payload.target, "source": payload.source,
-                                  "status": "ok", "question": payload.question[:400],
-                                  "reply": str(result["reply"])[:400], "elapsed": result["elapsed"]})
+                                  "status": "ok", "question": logged_question[:400],
+                                  "reply": logged_reply[:400], "elapsed": result["elapsed"]})
             return result
 
         # A disconnected HTTP viewer must not release the pane to a second send

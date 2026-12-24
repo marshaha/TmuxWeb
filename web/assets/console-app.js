@@ -374,7 +374,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       sheet.innerHTML='<header><h2 id="layout-actions-title">会话操作</h2><button type="button" autofocus>完成</button></header><div class="layout-action-list"></div>';
       const list=sheet.querySelector('.layout-action-list');
       const items=[
-        ['chat-search-button','对话内搜索'],['share-button','分享'],['fav-toggle','收藏到主页'],
+        ['chat-search-button','对话内搜索'],['share-button','分享'],['handoff-open','🤝🏻 交接到其他会话'],['fav-toggle','收藏到主页'],
         ['grid-add','加到多窗口'],['agents-button','子 Agent'],['fullscreen','全屏'],
         ['tabs-toggle','切换分页栏'],['route-switch','下载线路'],['pane-close','关闭此窗格']
       ];
@@ -608,6 +608,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const live=state.panes.find(p=>p.id===state.selected);
     if(!live){return;}
     paintPaneHeader(live);
+    $('handoff-open').disabled=!isAgentPane(live.id)||!!window.TmuxShare;
     $('share-button').disabled=!live.capabilities?.share;
     const num=$('selected-number');
     if(num&&live.number){num.hidden=false;num.textContent=paneLabel(live);}
@@ -3535,7 +3536,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     applyViewMode(defaultPaneMode(id,mode));
     if(remember){state.wantedPane=null;state.wantedMode=null;rememberPane(id);}
     $('main').toggleAttribute('data-chat-empty',!id);trackWorkspaceTab(fromTab!=='pointer');showOutbound([],[],0);state.stateAt=0;state.transcriptSession=null;state.hibernated=false;refreshPaneStates();state.transcriptProvider='';syncNativeForm();if(window.TmuxPrompt)TmuxPrompt.refresh();state.transcriptMtime=null;state.transcriptSession=null;state.transcriptSig=null;state.transcriptMessages=[];state.transcriptLimit=TRANSCRIPT_PAGE;state.hasMore=false;state.loadingEarlier=false;state.waiting=false;state.waitingSince=null;$('transcript').classList.remove('active');syncProgress();if(state.filesPane&&state.filesPane!==id){state.filesPane=null;state.filesData=null;state.filesPath=null;$('file-list').innerHTML='';showPath('');state.filesPicked.clear();syncFileSelection();$('file-host').textContent='';$('file-host').hidden=true;setFileStatus('');}renderList();term.textContent='';$('transcript-messages').innerHTML='';state.renderedMessages=new Map();$('message-shell').hidden=!id;$('empty').style.display=id?'none':'grid';input.disabled=!id;send.disabled=!id;if($('inspect-interaction'))$('inspect-interaction').disabled=!id;input.value=id?(state.drafts.get(id)||''):'';$('status-dot').className='status-dot';$('status-text').textContent=id?'连接中…':'未连接';if(!id){paintChatTitle();paintChatLanding();$('selected-title').textContent='选择一个会话';document.title='Tmux Chat';$('selected-number').hidden=true;$('selected-sub').textContent='从左侧选择 tmux pane';syncFavButton();const ab=$('agents-button');if(ab)ab.disabled=true;if(window.TmuxAgents)TmuxAgents.close();
-      const sb=$('chat-search-button');if(sb)sb.disabled=true;if(window.TmuxChatSearch)TmuxChatSearch.close();return;}const p=state.panes.find(x=>x.id===id);const num=$('selected-number');if(num){num.hidden=!p.number;num.textContent=p.number?paneLabel(p):'';num.title=p.number?`窗口编号 ${paneLabel(p)}（relay 里可以直接写这个）`:'';}paintChatTitle();paintPaneHeader(p);$('agent-name').textContent=p.command;$('agent-mark').textContent=(p.command||'T')[0].toUpperCase();$('share-button').disabled=!(p.capabilities&&p.capabilities.share);$('agents-button').disabled=false;if(window.TmuxAgents&&!dshPane(id))TmuxAgents.refresh();
+      const sb=$('chat-search-button');if(sb)sb.disabled=true;if(window.TmuxChatSearch)TmuxChatSearch.close();return;}const p=state.panes.find(x=>x.id===id);const num=$('selected-number');if(num){num.hidden=!p.number;num.textContent=p.number?paneLabel(p):'';num.title=p.number?`窗口编号 ${paneLabel(p)}（relay 里可以直接写这个）`:'';}paintChatTitle();paintPaneHeader(p);$('agent-name').textContent=p.command;$('agent-mark').textContent=(p.command||'T')[0].toUpperCase();$('handoff-open').disabled=!isAgentPane(id)||!!window.TmuxShare;$('share-button').disabled=!(p.capabilities&&p.capabilities.share);$('agents-button').disabled=false;if(window.TmuxAgents&&!dshPane(id))TmuxAgents.refresh();
     const searchBtn=$('chat-search-button');if(searchBtn)searchBtn.disabled=false;syncFavButton();
     queueState.items=[];renderQueueStrip();
     if(dshPane(id)){
@@ -5934,9 +5935,17 @@ import {marked} from '/assets/marked.esm.js?v=1';
   $('fav-toggle').onclick=()=>{if(state.selected)toggleFavorite(state.selected);};
   window.TmuxHandoff.setup({
     api, selected:()=>state.selected,
-    targets:()=>state.panes.filter(p=>!dshPane(p.id)&&isAgentPane(p.id)).map(p=>({
-      id:p.id, label:[paneLabel(p),p.provider||p.command,p.custom_name||p.session||p.title,p.host_name||p.host_id].filter(Boolean).join(' · ')
-    })),
+    targets:()=>{
+      const hosts=new Map(state.hosts.map(h=>[h.id,h]));
+      return state.panes.filter(p=>!dshPane(p.id)&&(p.provider||AGENT_COMMAND.test(p.command||'')))
+        .map(p=>{
+          const host=hosts.get(p.host_id),hostId=p.host_id||'localhost';
+          const bot=p.bot_chat?hostId+'/'+p.bot_chat.split('/')[0]:'';
+          return {id:p.id,hostId,bot,
+            label:[paneLabel(p),p.provider||p.command,p.custom_name||p.session||p.title,p.host_name||host?.name||p.host_id].filter(Boolean).join(' · '),
+            matches:(terms,name)=>paneMatchesSearch({...p,custom_name:[p.custom_name,name,bot].join(' ')},host,terms)};
+        });
+    },
     openTarget:(id,text)=>{
       if(!state.panes.some(p=>p.id===id)) throw new Error('目标已关闭');
       if(text && state.drafts.get(id)?.trim()) throw new Error('目标已有草稿，请先处理目标草稿');

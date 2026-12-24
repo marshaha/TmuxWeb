@@ -1,18 +1,61 @@
 /* Only explicit confirmation may deliver a previewed context to a new harness. */
 window.TmuxHandoff = {setup({api,selected,targets,openTarget,closeMenu,toast}) {
   const el = name => document.getElementById('handoff-'+name);
-  const dialog = el('dialog'), target = el('target'), request = el('request');
+  const dialog = el('dialog'), request = el('request'), download=el('download');
   const preview = el('preview'), status = el('status'), review = el('review'), confirm = el('confirm');
   const mode=el('mode'), provider=el('provider'), consent=el('consent');
-  let source, plan, epoch = 0, opening=0, models=[];
+  let source, plan, epoch = 0, opening=0, models=[], rows=[], names=new Map();
+  // Both fields use the sidebar's tokenization, exact #number and Han matching.
+  function picker(id,title){
+    const field=el(id+'-row'),label=document.createElement('label');
+    const search=document.createElement('input'),select=document.createElement('select');
+    select.id='handoff-'+id;
+    label.htmlFor=select.id;label.textContent=title;
+    search.type='search';search.placeholder='搜索编号、主机、会话或 Bot';
+    search.id=select.id+'-search';search.setAttribute('aria-label','搜索'+title);
+    search.autocomplete='off';
+    field.append(label,search,select);
+    function filter(){
+      const previous=select.value,terms=window.TmuxSearch.tokens(search.value);
+      const options=[];
+      for(const row of rows){
+        if(id==='compressor'&&row.id===target.value)continue;
+        const name=row.bot?'Bot · '+(names.get(row.bot)||row.bot.split('/')[1]):'';
+        if(!row.matches(terms,name))continue;
+        options.push(new Option([name,row.label].filter(Boolean).join(' · '),row.id));
+      }
+      select.replaceChildren(...options);
+      if(!options.length)select.add(new Option('没有匹配的会话',''));
+      if(options.some(o=>o.value===previous))select.value=previous;
+    }
+    function changed(){
+      if(id==='target')worker.filter();
+      consent.checked=false;reset();
+    }
+    search.oninput=()=>{filter();changed();};
+    search.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();select.focus();}};
+    select.onchange=changed;
+    return {filter,search,select};
+  }
+  const destination=picker('target','目标会话'),target=destination.select;
+  const worker=picker('compressor','压缩会话'),compressor=worker.select;
+  const fields=[mode,provider,consent,request,target,compressor,destination.search,worker.search];
+  const compression=()=>['smart','harness'].includes(mode.value);
   function describe(){
     const smart=mode.value==='smart';
     el('provider-row').hidden=!smart||!models.length;
-    el('consent-row').hidden=!smart||!models.length;
+    el('compressor-row').hidden=mode.value!=='harness';
+    el('consent-row').hidden=!compression()||(smart&&!models.length);
+    if(mode.value==='harness'){
+      el('hint').textContent=compressor.value?
+        '预览会向所选 Harness 或 Bot 的现有 Chat 发送一次摘要请求。节选将留在该会话中，生成 handover.md 后请核对。':
+        '请另选一个空闲的 Harness 或 Bot Chat，不能与来源或目标相同。';
+      return;
+    }
     const current=models.find(m=>m.id===provider.value);
     el('hint').textContent=smart
-      ? current ? '摘要服务 · '+current.host+' · '+current.model+'。摘要可能遗漏细节，请核对后提交。' :
-        '尚无可用摘要模型，请在交接主机配置 TMUXWEB_HANDOFF_MODELS。'
+      ? current ? '摘要服务 · '+current.host+' · '+current.model+'。生成 handover.md，请核对后提交。' :
+        '未发现摘要服务，可选 Harness / Bot 或按需交接。'
       : mode.value==='quick'?'只发送对话节选和最近的工具状态，不开放历史回查。':
         '提交后，接收方可通过本机的 TmuxWeb MCP 回查这份只读快照，30 分钟内可用，可随时撤销。';
   }
@@ -20,8 +63,8 @@ window.TmuxHandoff = {setup({api,selected,targets,openTarget,closeMenu,toast}) {
     el('manage').hidden=!grants.length;
     el('access').replaceChildren(...grants.map(g=>{
       const row=document.createElement('div'),label=document.createElement('span'),btn=document.createElement('button');
-      const pane=[...target.options].find(o=>o.value===g.target);
-      label.textContent=(pane?.text||g.target)+' · '+(g.active?'剩余约 '+Math.ceil(g.seconds/60)+' 分钟':'未提交');
+      const pane=rows.find(o=>o.id===g.target);
+      label.textContent=(pane?.label||g.target)+' · '+(g.active?'剩余约 '+Math.ceil(g.seconds/60)+' 分钟':'未提交');
       btn.type='button';btn.textContent='撤销';
       btn.onclick=async()=>{
         btn.disabled=true;
@@ -40,47 +83,58 @@ window.TmuxHandoff = {setup({api,selected,targets,openTarget,closeMenu,toast}) {
     epoch++;
     plan = null;
     status.textContent = '';
-    preview.hidden = confirm.hidden = true;
+    preview.hidden = confirm.hidden = download.hidden = true;
+    review.hidden=false;confirm.disabled=false;
     preview.textContent = '';
     describe();
     review.disabled = !target.value || !request.value.trim() ||
-      (mode.value==='smart'&&(!provider.value||!consent.checked));
+      (compression()&&(!consent.checked||!(mode.value==='smart'?provider.value:compressor.value)));
   }
-  for (const field of [target, request]) field.addEventListener('input', reset);
+  request.addEventListener('input', reset);
   for (const field of [mode,provider]) field.addEventListener('change',()=>{consent.checked=false;reset();});
   consent.addEventListener('change',reset);
   dialog.addEventListener('close', () => { opening++;reset(); request.value = ''; });
   el('open').onclick = () => {
+    if(window.TmuxShare||!selected())return;
     closeMenu();
     source = selected();
     const opened=++opening;
-    for(const field of [mode,provider,consent,target,request])field.disabled=false;
-    models=[];provider.replaceChildren();mode.value='demand';consent.checked=false;
+    for(const field of fields)field.disabled=false;
+    models=[];provider.replaceChildren();mode.value='smart';consent.checked=false;
     el('manage').open=false;showAccess([]);
-    target.replaceChildren(...targets().filter(p=>p.id!==source).map(p=>new Option(p.label,p.id)));
+    rows=targets().filter(p=>p.id!==source);names=new Map();
+    for(const x of [destination,worker]){x.search.value='';x.select.replaceChildren();x.filter();}
+    const hosts=rows.filter(r=>r.bot).map(r=>r.hostId);
+    if(hosts.length)window.TmuxBotSidebar?.chatNames?.(hosts).then(result=>{
+      if(opening!==opened||!dialog.open||target.disabled||plan)return;
+      const oldDest=target.value,oldWorker=compressor.value;
+      names=result;destination.filter();worker.filter();
+      if(oldDest!==target.value||oldWorker!==compressor.value){consent.checked=false;reset();}
+    });
     request.value = '';
     reset();
-    if (!target.options.length) status.textContent = '请先打开另一个 harness 会话。';
+    if (!target.value) status.textContent = '请先打开另一个 harness 会话。';
     dialog.showModal();
     api('/api/chat/handoff/options?source='+encodeURIComponent(source)).then(data=>{
       if(opening!==opened||!dialog.open)return;
       models=data.models||[];
       provider.replaceChildren(...models.map(m=>new Option(m.id,m.id)));
       showAccess(data.grants||[]);
-      if(mode.value==='smart')reset();
+      if(mode.value==='smart'){reset();if(!rows.length)status.textContent='请先打开另一个 harness 会话。';}
     }).catch(()=>{if(opening===opened)toast('未能读取回查授权和模型，请稍后重试');});
   };
   async function action(send) {
     const seq = ++epoch, dest = target.value, before = plan;
     if (review.disabled || !dest || !request.value.trim() || source !== selected() || (send && !before)) return;
     review.disabled = confirm.disabled = true;
-    for(const field of [mode,provider,consent,target,request])field.disabled=true;
+    for(const field of fields)field.disabled=true;
     status.textContent = send ? '正在核对接收会话…' :
-      mode.value==='smart'?'正在生成摘要…':'正在读取两个会话…';
+      compression()?'正在生成 handover.md…':'正在读取两个会话…';
     try {
       const result = await api('/api/chat/handoff', {method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({source,target:dest,request:request.value,mode:mode.value,
-          model:mode.value==='smart'?provider.value:'',consent:mode.value==='smart'&&consent.checked,
+          model:mode.value==='smart'?provider.value:'',consent:compression()&&consent.checked,
+          compressor:mode.value==='harness'?compressor.value:'',
           revision:send?before.revision:'',delivery:send?(before.direct?'direct':'draft'):'preview'})});
       if (seq !== epoch || !dialog.open || source !== selected()) return;
       if (send) {
@@ -89,20 +143,32 @@ window.TmuxHandoff = {setup({api,selected,targets,openTarget,closeMenu,toast}) {
         toast(result.submitted?'目标 harness 已接收交接':'已放入目标草稿，核对后点发送。');
       } else {
         plan = result;
-        const info=plan.mode==='smart'?'智能摘要':(plan.incremental?'新增':'历史')+' '+plan.count+' 条';
+        const info=compression()?'handover.md':(plan.incremental?'新增':'历史')+' '+plan.count+' 条';
         status.textContent = info+(plan.mode==='demand'?' · 可回查 '+plan.snapshot_count+' 条'+(plan.snapshot_limited?'（部分历史）':''):'')
           +(plan.omitted || plan.limited?' · 节选':'')+' · '+(plan.direct?'目标支持直接接收':'普通终端会话，将放入目标 Chat 草稿');
-        preview.textContent = plan.history || '没有新增对话。';
+        review.hidden=compression();download.hidden=!compression();
+        preview.textContent = compression()?'# handover.md\n\n'+plan.history+'\n\n## 当前请求\n\n'+request.value.trim()+'\n':
+          plan.history || '没有新增对话。';
         preview.hidden = confirm.hidden = false;
         confirm.textContent = plan.direct?'确认发送':'打开目标草稿';
       }
     } catch (error) {
-      if (seq === epoch) { reset(); status.textContent = error.message; }
+      if (seq === epoch) {
+        for(const field of fields)field.disabled=false;
+        consent.checked=false;reset();status.textContent=error.message;
+      }
     } finally {
-      if (seq === epoch)for(const field of [mode,provider,consent,target,request])field.disabled=false;
+      if (seq === epoch)for(const field of fields)field.disabled=false;
       if (seq === epoch) { review.disabled = false; confirm.disabled = false; }
     }
   }
+  download.onclick=()=>{
+    if(!plan||!compression()||source!==selected())return;
+    const link=document.createElement('a');
+    link.href=URL.createObjectURL(new Blob([preview.textContent],{type:'text/markdown;charset=utf-8'}));
+    link.download='handover.md';link.click();
+    setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+  };
   review.onclick = ()=>action(false);
   confirm.onclick = ()=>action(true);
 }};
