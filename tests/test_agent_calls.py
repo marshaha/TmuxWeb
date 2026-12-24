@@ -121,6 +121,21 @@ class AgentCallStoreTests(unittest.TestCase):
             self.assertCountEqual([future.result() for future in outcomes],[True,False])
         self.assertEqual(len(other.results()["items"]),1)
 
+    def test_recent_receipt_extends_old_task_and_ambiguous_return_is_not_replayed(self):
+        call = self.store.start("%1", "%2", "long", "message", delegate=True, return_session="parent")
+        self.store.progress(call.id, "submitted")
+        self.store.finish(call.id)
+        with self.store._connection as db:
+            db.execute("UPDATE calls SET created=1,finished=2 WHERE id=?", (call.id,))
+        self.assertIn("%2", self.store.pending_recipients())
+        self.assertTrue(self.store.return_transition(call.id, "waiting", "sending"))
+        with self.store._connection as db:
+            db.execute("UPDATE calls SET receipt_changed=? WHERE id=?", (time.time()-600, call.id))
+        self.assertFalse(self.store.ready_return_ids())
+        self.assertEqual(self.store.get(call.id).return_state, "uncertain")
+        self.assertIn("%1", self.store.pending_recipients())
+        self.assertTrue(self.store.unsettled_for("%1"))
+
     def test_delegated_return_binds_both_sessions_and_can_only_be_claimed_once(self):
         call=self.store.start("%1","node~%2","review","message",delegate=True,return_session="parent-session")
         self.store.progress(call.id,"submitted")
@@ -287,6 +302,12 @@ class AgentCallApiTests(unittest.TestCase):
                 turns[pid].append({"id":"answer","role":"assistant","text":marker+' "verified result"',"timestamp":stamp+0.01})
             return True
         self.tmux.send=send
+        wakes = []
+        def wake(pane):
+            wakes.append(pane["sleep_session"])
+            self.tmux.panes[0].pop("sleep_session")
+            return {"phase":"awake"}
+        self.tmux.wake_sleeping = wake
         with self.client as client:
             args = {"target":"%5","caller":"%4","text":"check","return_result":True}
             if via_mcp:
@@ -301,10 +322,13 @@ class AgentCallApiTests(unittest.TestCase):
             self.assertTrue(receipt["return_result"])
             self.assertEqual(receipt["return_state"], "waiting")
             ident=receipt["call"]
-            end=time.monotonic()+32
+            if via_mcp:
+                self.tmux.panes[0]["sleep_session"] = "session%4"
+            end=time.monotonic()+40
             while len(self.tmux.sent)<2 and time.monotonic()<end:
                 time.sleep(.15)
             self.assertEqual([p for p,_,_ in self.tmux.sent],["%5","%4"])
+            self.assertEqual(wakes, ["session%4"] if via_mcp else [])
             self.assertEqual(self.tmux.sent[-1][1],f"[TmuxWeb 委派结果 {ident}]\nverified result")
             for target in ("%4","%5"):
                 data=client.get("/api/panes/"+target.replace("%","%25")+"/transcript?refresh=1").json()

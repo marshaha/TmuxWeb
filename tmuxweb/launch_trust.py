@@ -59,7 +59,8 @@ def prepare(agent, selected, command):
     elif agent == "codex":
         # A single TOML inline table handles literal dots, quotes and Unicode in paths.
         key = json.dumps(str(directory), ensure_ascii=False)
-        command = [command[0], "-c", 'projects={' + key + '={trust_level="trusted"}}', *command[1:]]
+        offset = 3 if len(command) >= 3 and Path(command[1]).name == "codex_shared.py" else 1
+        command = [*command[:offset], "-c", 'projects={' + key + '={trust_level="trusted"}}', *command[offset:]]
     return command
 
 

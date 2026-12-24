@@ -13,7 +13,7 @@ States
     pending → sending → sent
                       ↘ failed (after max_attempts) or cancelled by the user
 
-A row stuck in `sending` when the process died is put back to `pending` on start.
+Only claims that never reached dispatch can safely be replayed after a crash.
 """
 from __future__ import annotations
 
@@ -45,6 +45,10 @@ class QueueItem:
     created: float
     updated: float
     error: str = ""
+    dispatching: bool = False
+    pane_pid: str = ""
+    session: str = ""
+    turn: str = ""
     extra: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
@@ -52,6 +56,7 @@ class QueueItem:
             "id": self.id, "pane": self.pane, "text": self.text, "submit": self.submit,
             "mode": self.mode, "state": self.state, "attempts": self.attempts,
             "created": self.created, "updated": self.updated, "error": self.error,
+            "uncertain": self.state == "failed" and self.dispatching,
         }
 
 
@@ -81,58 +86,79 @@ class QueueStore:
             )
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS pane_queue_pane ON pane_queue (pane, state, created)")
-            self._connection.commit()
+            with self._connection as db:
+                db.execute("BEGIN IMMEDIATE")
+                columns = {row[1] for row in db.execute("PRAGMA table_info(pane_queue)")}
+                if "dispatching" not in columns:
+                    db.execute("ALTER TABLE pane_queue ADD COLUMN dispatching INTEGER NOT NULL DEFAULT 0")
+                    db.execute("UPDATE pane_queue SET dispatching=1 WHERE state='sending'")
+                for name in ("pane_pid", "session", "turn"):
+                    if name not in columns:
+                        db.execute(f"ALTER TABLE pane_queue ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
 
     # -- writing ---------------------------------------------------------
-    def add(self, pane: str, text: str, submit: bool = True, mode: str = "queue") -> QueueItem:
+    def add(self, pane: str, text: str, submit: bool = True, mode: str = "queue",
+            *, pane_pid="", session="", turn="") -> QueueItem:
         if mode not in MODES:
             raise ValueError(f"unknown mode: {mode}")
         if not str(text or "").strip():
             raise ValueError("空的排队消息")
         item = QueueItem(id=uuid.uuid4().hex[:12], pane=pane, text=str(text), submit=bool(submit),
-                         mode=mode, state="pending", attempts=0, created=_now(), updated=_now())
+                         mode=mode, pane_pid=pane_pid, session=session, turn=turn, state="pending", attempts=0, created=_now(), updated=_now())
         with self._lock:
             self._connection.execute(
-                "INSERT INTO pane_queue (id,pane,text,submit,mode,state,attempts,created,updated,error)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO pane_queue (id,pane,text,submit,mode,state,attempts,created,updated,error,pane_pid,session,turn)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (item.id, item.pane, item.text, int(item.submit), item.mode, item.state,
-                 item.attempts, item.created, item.updated, ""))
+                 item.attempts, item.created, item.updated, "", pane_pid, session, turn))
             self._connection.commit()
         return item
 
-    def claim_next(self, pane: str) -> QueueItem | None:
+    def claim_next(self, pane: str, expected_id=None, expected_mode=None) -> QueueItem | None:
         """Take the oldest pending item for a pane and mark it `sending`."""
-        with self._lock:
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
             row = self._connection.execute(
                 "SELECT * FROM pane_queue WHERE pane=? AND state='pending'"
-                " ORDER BY created ASC LIMIT 1", (pane,)).fetchone()
-            if row is None:
+                " AND NOT EXISTS (SELECT 1 FROM pane_queue WHERE pane=? AND state='sending')"
+                " ORDER BY created, rowid LIMIT 1", (pane, pane)).fetchone()
+            if (row is None or expected_id and row["id"] != expected_id
+                    or expected_mode and row["mode"] != expected_mode):
                 return None
             self._connection.execute(
                 "UPDATE pane_queue SET state='sending', attempts=attempts+1, updated=? WHERE id=?",
                 (_now(), row["id"]))
-            self._connection.commit()
             row = self._connection.execute("SELECT * FROM pane_queue WHERE id=?",
                                            (row["id"],)).fetchone()
             return self._item(row)
 
-    def finish(self, item_id: str, state: str, error: str = "") -> None:
+    def begin_dispatch(self, item: QueueItem) -> bool:
+        """Commit the no-replay boundary before the first external side effect."""
+        with self._lock, self._connection as db:
+            return db.execute(
+                "UPDATE pane_queue SET dispatching=1, updated=? WHERE id=? AND state='sending'"
+                " AND attempts=? AND dispatching=0", (_now(), item.id, item.attempts)).rowcount == 1
+
+    def finish(self, item_id: str, state: str, error: str = "", attempt=None) -> None:
         if state not in STATES:
             raise ValueError(f"unknown state: {state}")
         with self._lock:
             self._connection.execute(
-                "UPDATE pane_queue SET state=?, error=?, updated=? WHERE id=?",
-                (state, error or "", _now(), item_id))
+                "UPDATE pane_queue SET state=?, error=?, updated=? WHERE id=? AND state='sending'"
+                " AND (? IS NULL OR attempts=?)", (state, error or "", _now(), item_id, attempt, attempt))
             self._connection.commit()
 
-    def retry_later(self, item_id: str, error: str = "") -> QueueItem | None:
+    def retry_later(self, item_id: str, error: str = "", attempt=None) -> QueueItem | None:
         """Put a claimed item back to pending, unless it has used up its attempts."""
-        with self._lock:
-            row = self._connection.execute("SELECT * FROM pane_queue WHERE id=?",
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            row = self._connection.execute("SELECT * FROM pane_queue WHERE id=? AND state='sending'",
                                            (item_id,)).fetchone()
-            if row is None:
+            if not row or attempt is not None and row["attempts"] != attempt:
                 return None
-            if row["attempts"] >= MAX_ATTEMPTS:
+            if row["dispatching"]:
+                error = "发送未确认，请核对会话，未自动重发"
+            if row["dispatching"] or row["attempts"] >= MAX_ATTEMPTS:
                 self._connection.execute(
                     "UPDATE pane_queue SET state='failed', error=?, updated=? WHERE id=?",
                     (error or "重试次数用完", _now(), item_id))
@@ -147,14 +173,14 @@ class QueueStore:
                 return None
             return self._item(row)
 
-    def set_mode(self, item_id: str, mode: str) -> bool:
+    def set_mode(self, item_id: str, mode: str, pane=None, turn="") -> bool:
         """还没发出去的条目改投递方式（排队 ↔ 打断并立刻发）。"""
         if mode not in MODES:
             raise ValueError(f"unknown mode: {mode}")
         with self._lock:
             cursor = self._connection.execute(
-                "UPDATE pane_queue SET mode=?, updated=? WHERE id=? AND state='pending'",
-                (mode, _now(), item_id))
+                "UPDATE pane_queue SET mode=?, turn=?, updated=? WHERE id=? AND state='pending'"
+                " AND (? IS NULL OR pane=?)", (mode, turn, _now(), item_id, pane, pane))
             self._connection.commit()
             return cursor.rowcount > 0
 
@@ -162,16 +188,18 @@ class QueueStore:
         with self._lock:
             cursor = self._connection.execute(
                 "UPDATE pane_queue SET state='cancelled', updated=? WHERE id=? "
-                "AND state IN ('pending','sending','failed') AND (? IS NULL OR pane=?)",
+                "AND (state IN ('pending','failed') OR (state='sending' AND dispatching=0)) AND (? IS NULL OR pane=?)",
                 (_now(), item_id, pane, pane))
             self._connection.commit()
             return cursor.rowcount > 0
 
     def reset_inflight(self) -> int:
-        """Process restart: anything mid-flight goes back to pending."""
+        """An interrupted send may already have reached the destination."""
         with self._lock:
             cursor = self._connection.execute(
-                "UPDATE pane_queue SET state='pending', updated=? WHERE state='sending'", (_now(),))
+                "UPDATE pane_queue SET state=CASE WHEN dispatching THEN 'failed' ELSE 'pending' END,"
+                " error=CASE WHEN dispatching THEN '服务重启，发送未确认，请核对会话' ELSE error END,"
+                " updated=? WHERE state='sending'", (_now(),))
             self._connection.commit()
             return cursor.rowcount
 
@@ -186,7 +214,7 @@ class QueueStore:
             clauses.append("state IN ('pending','sending','failed')")
         if clauses:
             query += " WHERE " + " AND ".join(clauses)
-        query += " ORDER BY created ASC"
+        query += " ORDER BY created, rowid"
         with self._lock:
             return [self._item(row) for row in self._connection.execute(query, params)]
 
@@ -206,7 +234,9 @@ class QueueStore:
     def _item(row: sqlite3.Row) -> QueueItem:
         return QueueItem(id=row["id"], pane=row["pane"], text=row["text"], submit=bool(row["submit"]),
                          mode=row["mode"], state=row["state"], attempts=row["attempts"],
-                         created=row["created"], updated=row["updated"], error=row["error"] or "")
+                         created=row["created"], updated=row["updated"], error=row["error"] or "",
+                         dispatching=bool(row["dispatching"]), pane_pid=row["pane_pid"],
+                         session=row["session"], turn=row["turn"])
 
     def close(self) -> None:
         with self._lock:

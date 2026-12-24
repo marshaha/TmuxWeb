@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.124.0
+
+- Linux 本机新建 Codex 可选「结构化 Chat + 终端」，共用每个窗格独立的 App Server。Chat 支持原生排队、绑定回合的追加消息、审批与问答，显示后台终端摘要。普通会话保持原有入口。
+- 持久队列在提交之前记录投递阶段，跨进程互斥领取。崩溃或回执丢失时标记「发送未确认」，避免重复输入。切换 Chat 后忽略旧窗格的迟到响应。
+- 委派结果回送前核对原会话，可唤醒匹配的休眠会话。跟踪期限参考最新回执，已开始回送却未确认的结果仅核对记录。
+
 ## 0.123.1
 
 - iOS shared PaneActivity status model: sidebar and Chat use one judgement (needs-answer/busy/idle/unknown), Chat enriches with transcript waiting; fixes Chat idle while sidebar busy.

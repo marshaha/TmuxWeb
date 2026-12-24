@@ -1781,38 +1781,47 @@ import {marked} from '/assets/marked.esm.js?v=1';
   // ---- 排队：agent 正忙时把消息存到服务端，这一轮结束自动发 ---------------
   // 后端是 /api/panes/{pane}/queue（message_queue.py）：持久化，重启不丢；
   // 模式 mode='queue' 等空闲再发，'steer' 先按中断键再发。
-  const queueState={items:[],native:null,timer:null};
+  const queueState={items:[],native:null,timer:null,request:0,pane:null};
   function queueUrl(suffix){return `/api/panes/${encodeURIComponent(state.selected)}/queue${suffix||''}`;}
   function renderQueueStrip(){
     const strip=$('queue-strip');if(!strip)return;
     const items=queueState.items||[];
     // Kimi 自己的队列（它忙的时候直接打进去的消息）：读屏得到，⚡ 就是它的 Ctrl+S。
-    const native=queueState.native?.items?.length?queueState.native:null;
+    const native=queueState.native?.items?.length||queueState.native?.jobs?.length?queueState.native:null;
+    const jobs=native?.jobs||[];
+    const codex=native?.provider==='codex';
     strip.hidden=!items.length&&!native;
     if(!items.length&&!native){strip.textContent='';return;}
     // Kimi 的 Ctrl+S 把消息送进正在跑的这一轮，不打断；其他 harness 先按中断键再发。
     const pane=state.panes.find(p=>p.id===state.selected)||{};
-    const steerNow=(pane.provider||pane.command)==='kimi'?'立刻送进当前这一轮（Kimi Ctrl+S，不打断）':'打断并立刻发';
+    const steerNow=pane.capabilities?.steer==='turn'?'发送到当前回合（不打断）':(pane.provider||pane.command)==='kimi'?'立刻送进当前这一轮（Kimi Ctrl+S，不打断）':'打断并立刻发';
     strip.innerHTML=items.map(item=>
       `<span class="qs-item${item.state==='failed'?' failed':''}" title="${esc(item.error||'')}">`
       +`<span class="qs-text">${esc(String(item.text||'').replace(/\s+/g,' ').slice(0,80))}</span>`
       +(item.state==='pending'
         ? `<button type="button" class="qs-btn" data-queue-steer="${esc(item.id)}" title="${item.mode==='steer'?steerNow+'（已是这个模式）':'改成'+steerNow}">${item.mode==='steer'?'⚡':'⇢⚡'}</button>`
-        : `<span class="qs-state">${item.state==='failed'?'发送失败':''}</span>`)
-      +`<button type="button" class="qs-btn" data-queue-cancel="${esc(item.id)}" title="取消这条">×</button></span>`).join('')
-      +(native?native.items.map((text,index)=>
-        `<span class="qs-item native" title="在 Kimi 自己的队列里等待">`
+        : `<span class="qs-state">${item.uncertain?'发送未确认':item.state==='failed'?'发送失败':'发送中'}</span>`)
+      +(item.state==='sending'?'':`<button type="button" class="qs-btn" data-queue-cancel="${esc(item.id)}" title="${item.state==='failed'?'移除记录':'取消这条'}">×</button>`)+`</span>`).join('')
+      +(jobs.length?`<span class="qs-item native" title="${esc(jobs.map(job=>job.command).join('\n'))}">`
+        +`<span class="qs-state">后台 ${jobs.length}${native.more_jobs?'+':''}</span><span class="qs-text">${esc(jobs[0].command)}</span></span>`:'')
+      +(native?(native.items||[]).map((text,index)=>
+        `<span class="qs-item native" title="在 ${codex?'Codex':'Kimi'} 原生队列中等待">`
         +`<span class="qs-text">${esc(String(text).slice(0,80))}</span>`
         +(index===native.items.length-1
           ?(native.steer
             ?`<button type="button" class="qs-btn" data-queue-native-steer title="立刻送进当前这一轮（Kimi Ctrl+S，不打断）" aria-label="立刻发送 Kimi 队列里的消息">⚡</button>`
-            :`<span class="qs-state">这一轮结束后发出</span>`)
+            :`<span class="qs-state">${codex?'Codex 排队中':'这一轮结束后发出'}</span>`)
           :'')+`</span>`).join(''):'');
   }
   async function loadQueue(){
-    if(!state.selected||dshPane(state.selected)){queueState.items=[];queueState.native=null;renderQueueStrip();return;}
-    try{const data=await api(queueUrl());queueState.items=data.items||[];queueState.native=data.native||null;}
-    catch{queueState.items=[];queueState.native=null;}
+    const pane=state.selected,request=++queueState.request;
+    if(queueState.pane!==pane||!pane||dshPane(pane)){
+      queueState.pane=pane;queueState.items=[];queueState.native=null;renderQueueStrip();
+      if(!pane||dshPane(pane))return;
+    }
+    const data=await api(queueUrl()).catch(()=>null);
+    if(!data||request!==queueState.request||state.selected!==pane)return;
+    queueState.items=data.items||[];queueState.native=data.native||null;
     renderQueueStrip();
   }
   function scheduleQueuePoll(ms){
@@ -1824,10 +1833,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const data=await api(url,{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({text,submit:true,mode:'queue'})});
     if(url!==queueUrl())return data;
-    const current=await api(url).catch(()=>null);
-    if(!current||url!==queueUrl())return data;
-    queueState.items=current.items||[];
-    renderQueueStrip();scheduleQueuePoll(2000);
+    await loadQueue();scheduleQueuePoll(2000);
     return data;
   }
   async function setQueueMode(itemId,mode){
@@ -2424,6 +2430,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const path=(option&&option.dataset.path)||'';const hint=$('session-agent-hint');
     const managedChat=!!select.value && (select.dataset.structuredChat || '').split(' ').includes(select.value) && (state.sessionHost||'localhost')==='localhost';
     $('session-kimi-mode').hidden=!managedChat;
+    $('session-kimi-chat').querySelector('[value="acp"]').textContent=select.value==='codex'?'结构化 Chat + 终端':'结构化 Chat';
     $('session-args-field').hidden=!select.value || managedChat && $('session-kimi-chat').value==='acp';
     if($('session-bot').value)$('session-args-field').hidden=true;
     if(!managedChat)$('session-kimi-chat').value='terminal';

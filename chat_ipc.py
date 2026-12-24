@@ -16,7 +16,7 @@ MAX_FORM = 48 * 1024
 def endpoint(pid, provider="kimi"):
     if not re.fullmatch(r"[1-9][0-9]{0,9}", str(pid)):
         raise ValueError("invalid pane PID")
-    folder = {"kimi": "kimi-acp", "claude": "claude-chat"}[provider]
+    folder = {"kimi": "kimi-acp", "claude": "claude-chat", "codex": "codex-chat"}[provider]
     return Path.home() / ".local/state/tmuxweb" / folder / (str(pid) + ".sock")
 
 
@@ -47,7 +47,7 @@ def foreground_owner(pane_pid, owner):
 
 def is_owner_process(pane_pid, owner, provider="kimi"):
     argv = Path(f"/proc/{owner}/cmdline").read_bytes().split(b"\0")
-    name = {"kimi": "kimi_acp.py", "claude": "claude_chat.py"}[provider]
+    name = {"kimi": "kimi_acp.py", "claude": "claude_chat.py", "codex": "codex_shared.py"}[provider]
     script = Path(__file__).with_name(name).resolve()
     return os.fsencode(script) in argv[:2] and foreground_owner(pane_pid,owner)
 
@@ -78,7 +78,7 @@ def query(pid, pane, action=None, provider="kimi"):
     absent = {"status":"absent" if sending else "closed"}
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(2)
+            sock.settimeout(10 if provider == "codex" else 2)
             try:
                 sock.connect(str(endpoint(pid, provider)))
             except (ConnectionRefusedError, FileNotFoundError):

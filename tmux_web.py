@@ -34,6 +34,7 @@ import federation
 from tmuxweb import git_tools
 import chat_ipc
 import claude_chat
+import codex_shared
 import kimi_acp
 from tmuxweb import kimi_presence
 from tmuxweb import bot_home, bot_workspace, share_console, shell_prompt
@@ -940,6 +941,21 @@ class TmuxBackend:
             if data.get("session_id") != sid:
                 raise TmuxError("找不到休眠前的原会话记录")
             return dict(data, pane=pane_id, hibernated=True)
+        if shared_codex(pane):
+            info = chat_ipc.query(pane["pane_pid"], pane_id, {"binding": True}, "codex")
+            sid = info.get("session", "")
+            if not re.fullmatch(r"[0-9a-f-]{36}", sid):
+                raise TmuxError("Codex 尚未绑定唯一对话，请检查终端")
+            page = {"messages": [], "has_more": False}
+            if info.get("path"):
+                path = Path(info["path"]).resolve()
+                if not path.is_relative_to((home/".codex/sessions").resolve()) or not path.name.endswith("-"+sid+".jsonl"):
+                    raise TmuxError("Codex 会话路径已变化")
+                if path.is_file():
+                    page = transcript_reader._codex_page(path, sid, limit)
+                    page["path"] = str(path)
+            return dict(page, provider="codex", pane=pane_id, session_id=sid,
+                        waiting=bool(info.get("busy")), shared_codex=True)
         managed_claude = chat_ipc.available(pane.get("pane_pid"), "claude")
         if managed_claude:
             binding = chat_ipc.query(pane.get("pane_pid"), pane_id, {"binding": True}, provider="claude")
@@ -1380,6 +1396,14 @@ class TmuxBackend:
         if pane is None:
             pane = self.validate_pane(pane_id)
         self.guard_sleep_input(pane)
+        if submit and (pane.get("shared_session") or shared_codex(pane)):
+            result = chat_ipc.query(pane["pane_pid"], pane_id, {
+                "prompt": text, "session": pane.get("shared_session"), "turn": pane.get("shared_turn")}, "codex")
+            if result.get("status") == "submitted":
+                return True
+            if result.get("status") == "stale":
+                raise TmuxError("Codex 会话或回合已变化，未发送")
+            raise TmuxError("Codex 未确认提交，请检查原生队列，未自动重发")
         if submit and chat_ipc.available(pane.get("pane_pid"), "claude"):
             result = chat_ipc.query(pane["pane_pid"], pane_id, {"prompt": text}, provider="claude")
             if result.get("status") == "submitted":
@@ -2289,6 +2313,10 @@ def invalidate_process_table() -> None:
     _PS_CACHE["table"] = {}
 
 
+def shared_codex(pane):
+    return pane.get("host_id") in (None, "localhost") and chat_ipc.available(pane.get("pane_pid"), "codex")
+
+
 def pane_metadata(pane: dict) -> dict:
     """Annotate a pane with its provider and what TmuxWeb can do with it.
 
@@ -2301,8 +2329,12 @@ def pane_metadata(pane: dict) -> dict:
                 or pane.get("provider") or transcript_reader.provider_for_command(pane.get("command")))
     if pane.get("host_id") in (None, "localhost") and chat_ipc.available(pane.get("pane_pid"), "claude"):
         provider = "claude"
+    shared = shared_codex(pane)
+    if shared:
+        provider = "codex"
     pane["provider"] = provider
     pane["capabilities"] = {
+        **({"delivery": "codex_queue", "steer": "turn", "background_terminals": True} if shared else {}),
         "transcript": bool(provider),
         "terminal": True,
         "relay": bool(provider),
@@ -2989,6 +3021,8 @@ def create_app(
         """Same resolution the pane listing uses (process tree first, then command)."""
         if pane.get("host_id") in (None, "localhost") and chat_ipc.available(pane.get("pane_pid"), "claude"):
             return "claude"
+        if shared_codex(pane):
+            return "codex"
         return (pane.get("provider")
                 or transcript_reader.provider_for_pane(
                     pane, local_process_table() if pane.get("host_id") in (None, "localhost") else None)
@@ -7688,7 +7722,7 @@ def create_app(
                 "launch_permissions": list(agent_catalog.FULL_ACCESS_FLAGS),
                 **({"bots":await asyncio.to_thread(bot_home.listing), "bot_agents":list(bot_home.PROFILES)}
                    if host_id == "localhost" else {}),
-                "structured_chat": ["claude", "kimi"] if local_chat else []}
+                "structured_chat": ["claude", "kimi", "codex"] if local_chat else []}
 
     async def create_session_impl(payload: SessionCreateRequest, window_anchor: str = "", *, bot_instance="") -> dict:
         """Create a detached tmux session on the local host or a remote one.
@@ -7769,7 +7803,7 @@ def create_app(
             raise HTTPException(422, "自动信任需要指定工作目录，并留空自定义启动参数")
         command = None
         managed = payload.structured_chat or payload.kimi_chat
-        if managed and (payload.agent not in ("claude", "kimi") or payload.kimi_chat and payload.agent != "kimi"
+        if managed and (payload.agent not in ("claude", "kimi", "codex") or payload.kimi_chat and payload.agent != "kimi"
                                   or transport is not tmux or payload.agent_args.strip()
                                   or not sys.platform.startswith("linux")):
             raise HTTPException(422, "结构化 Chat 需要在所属 Linux 节点新建本机会话，启动参数留空")
@@ -7789,7 +7823,7 @@ def create_app(
                                                     binary=installed[wanted].get("path", ""),
                                                     full_access=payload.full_access)
                 if managed:
-                    launcher = claude_chat if wanted == "claude" else kimi_acp
+                    launcher = {"claude": claude_chat, "kimi": kimi_acp, "codex": codex_shared}[wanted]
                     command = [sys.executable, str(Path(launcher.__file__).resolve()), *command]
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -8299,8 +8333,8 @@ def create_app(
         """
         messages = data.get("messages") or []
         last_role, last_user_ts = waiting_facts(messages)
-        waiting = last_role == "user" or data.get("waiting") is True
-        if not waiting and pane is not None:
+        waiting = data.get("waiting") is True or (last_role == "user" and not data.get("shared_codex"))
+        if not waiting and pane is not None and not data.get("shared_codex"):
             provider = (data.get("provider") or pane.get("provider")
                         or transcript_reader.provider_for_command(pane.get("command")) or "")
             waiting = agent_busy(provider, pane)
@@ -8317,6 +8351,8 @@ def create_app(
         must never be served stale, or the poll interval decays to 10s while
         a long task is still silently running.
         """
+        if hit.get("shared_codex"):
+            return hit["waiting"], hit.get("waiting_since")
         waiting = (hit.get("last_role") == "user")
         if not waiting:
             provider = (pane.get("provider")
@@ -8816,7 +8852,9 @@ def create_app(
                 if stat is not None:
                     transcript_sig_cache[pane_id] = {
                         "pid": pane.get("pane_pid"),
-                        "expires": time.monotonic() + 5 if data.get("provider") in ("kimi","hermes") else float("inf"),
+                        "shared_codex": data.get("shared_codex", False),
+                        "expires": (time.monotonic() + 3 if data.get("shared_codex") else
+                                    time.monotonic() + 5 if data.get("provider") in ("kimi","hermes") else float("inf")),
                         "path": source_path, "mtime_ns": stat.st_mtime_ns, "size": stat.st_size,
                         "signature": signature, "waiting": data.get("waiting"),
                         "waiting_since": data.get("waiting_since"), "has_more": data.get("has_more"),
@@ -9604,9 +9642,16 @@ def create_app(
         # Claim immediately before I/O. A lost acknowledgement must never cause a second paste.
         parent=call.parent
         pane=await asyncio.to_thread(pane_or_404,parent)
+        transport,actual=pane_transport(parent)
+        if pane.get("sleep_session"):
+            if pane["sleep_session"] != call.return_session:
+                calls_store.return_transition(call.id,"ready","session_changed")
+            elif hasattr(transport, "wake_sleeping"):
+                wake_for_chat(pane, transport)
+            return
         if not pane_provider(pane):
             return
-        data=await read_pane_transcript(parent,pane,8,False)
+        data=await read_pane_transcript(parent,pane,8,True)
         if not data.get("session_id"):
             return
         if data.get("session_id")!=call.return_session:
@@ -9614,7 +9659,12 @@ def create_app(
             return
         if data.get("waiting") or (await read_prompt(parent))[0]:
             return
-        transport,actual=pane_transport(parent)
+        latest = await asyncio.to_thread(pane_or_404, parent)
+        if (latest.get("pane_pid") != pane.get("pane_pid") or latest.get("sleep_session")
+                or pane_provider(latest) != pane_provider(pane)):
+            return
+        if data.get("shared_codex"):
+            pane = dict(latest, shared_session=call.return_session)
         if not calls_store.return_transition(call.id,"ready","sending"):
             return
         try:
@@ -9720,11 +9770,20 @@ def create_app(
     queue_store = message_queue.QueueStore(queue_db or os.environ.get("TMUX_WEB_QUEUE_DB", "")
                                            or str(BASE_DIR / "message_queue.db"))
 
-    async def deliver_queued(item) -> bool:
-        """真正把排队消息发出去；steer 模式先按一次中断键。"""
+    async def deliver_queued(item) -> bool | None:
+        """Pin the destination and commit the dispatch boundary before sending."""
         pane = await asyncio.to_thread(pane_or_404, item.pane)
         transport, actual_pane_id = pane_transport(item.pane)
-        if item.mode == "steer":
+        shared = transport is tmux and shared_codex(pane)
+        if (item.pane_pid and item.pane_pid != str(pane.get("pane_pid"))
+                or shared != bool(item.session) or shared and item.mode == "steer" and not item.turn):
+            await asyncio.to_thread(queue_store.finish, item.id, "failed", "目标已变化，请重新发送", item.attempts)
+            return None
+        if shared:
+            pane = dict(pane, shared_session=item.session, shared_turn=item.turn)
+        if not await asyncio.to_thread(queue_store.begin_dispatch, item):
+            return None
+        if item.mode == "steer" and not shared:
             provider = pane.get("provider") or pane.get("command") or ""
             if provider == "kimi" and item.submit and not (transport is tmux and kimi_acp.available(pane.get("pane_pid"))):
                 # Kimi steers without stopping the turn: Ctrl+S sends what is in its input box
@@ -9746,9 +9805,16 @@ def create_app(
     def pane_is_busy(pane: dict) -> bool:
         provider = (pane.get("provider") or pane.get("command") or "")
         try:
-            return agent_busy(provider, pane)
-        except Exception:                   # noqa: BLE001 - 探针失败就当空闲，别把队列卡死
+            if shared_codex(pane):
+                return False  # The App Server owns native queue scheduling.
+            if provider and pane.get("host_id") in (None, "localhost"):
+                return agent_status.status_for_pane(
+                    provider, pane.get("path", ""), pane.get("title", ""),
+                    **bot_home.status_options(pane)) == agent_status.BUSY
             return False
+        except Exception:
+            LOGGER.warning("Queue status unavailable, deferring dispatch", exc_info=True)
+            return True
 
     async def queue_worker_loop() -> None:
         """每 2 秒扫一遍：某 pane 空闲了就发它队首那条。"""
@@ -9760,23 +9826,26 @@ def create_app(
                         pane = await asyncio.to_thread(pane_or_404, pane_id)
                     except HTTPException:
                         continue                       # 窗格没了：留给用户自己取消
-                    head = await asyncio.to_thread(lambda ref=pane_id: queue_store.list(ref)[:1])
+                    head = await asyncio.to_thread(lambda ref=pane_id: next((i for i in queue_store.list(ref) if i.state == "pending"), None))
                     if not head:
                         continue
-                    if head[0].mode == "queue" and await asyncio.to_thread(pane_is_busy, pane):
+                    if head.mode == "queue" and await asyncio.to_thread(pane_is_busy, pane):
                         continue                       # 还在跑：下一轮再说，不消耗尝试次数
-                    claimed = await asyncio.to_thread(queue_store.claim_next, pane_id)
+                    claimed = await asyncio.to_thread(queue_store.claim_next, pane_id, head.id, head.mode)
                     if claimed is None:
                         continue
                     try:
-                        if await deliver_queued(claimed):
-                            await asyncio.to_thread(queue_store.finish, claimed.id, "sent")
+                        delivered = await deliver_queued(claimed)
+                        if delivered is None:
+                            continue
+                        if delivered:
+                            await asyncio.to_thread(queue_store.finish, claimed.id, "sent", "", claimed.attempts)
                         else:
                             await asyncio.to_thread(queue_store.finish, claimed.id, "failed",
-                                                    "文字已粘贴，未确认回车提交，请检查目标输入框")
+                                                    "文字已粘贴，未确认回车提交，请检查目标输入框", claimed.attempts)
                     except Exception as exc:           # noqa: BLE001
                         LOGGER.warning("queued send failed pane=%s: %s", pane_id, exc)
-                        await asyncio.to_thread(queue_store.retry_later, claimed.id, str(exc))
+                        await asyncio.to_thread(queue_store.retry_later, claimed.id, str(exc), claimed.attempts)
             except asyncio.CancelledError:
                 raise
             except Exception:                          # noqa: BLE001 - worker 不能死
@@ -9788,15 +9857,19 @@ def create_app(
         require_auth(request)
         items = await asyncio.to_thread(queue_store.list, resolve_pane_ref(pane_id))
         answer = {"pane": pane_id, "items": [item.as_dict() for item in items]}
-        native = await kimi_native_queue(pane_id)
+        native = await native_queue(pane_id)
         if native:
             answer["native"] = native
         return answer
 
-    async def kimi_native_queue(pane_id: str):
-        """Messages waiting in Kimi's own queue (typed while it was busy), read off its screen."""
+    async def native_queue(pane_id: str, *, kimi_only=False):
+        """Use the Codex owner protocol or the bounded Kimi screen parser."""
         try:
             pane = await asyncio.to_thread(pane_or_404, pane_id)
+            if not kimi_only and split_pane_ref(resolve_pane_ref(pane_id))[0] == "localhost" and shared_codex(pane):
+                data = await asyncio.to_thread(chat_ipc.query, pane["pane_pid"], resolve_pane_ref(pane_id),
+                                               {"runtime": True}, "codex")
+                return data if data.get("provider") == "codex" else None
             if (pane.get("provider") or pane.get("command") or "") != "kimi":
                 return None
             transport, actual = pane_transport(pane_id)
@@ -9810,13 +9883,24 @@ def create_app(
     async def steer_native_queue(request: Request, pane_id: str):
         """Kimi's Ctrl+S: send what waits in its own queue into the running turn, without stopping it."""
         require_auth(request)
-        native = await kimi_native_queue(pane_id)
+        native = await native_queue(pane_id, kimi_only=True)
         if not native or not native["steer"]:
             raise HTTPException(status_code=409, detail="Kimi 现在没有可以立刻送出的排队消息")
         pane = await asyncio.to_thread(pane_or_404, pane_id)
         transport, actual = pane_transport(pane_id)
         await asyncio.to_thread(transport.send_key, actual, "C-s", pane)
         return {"sent": len(native["items"])}
+
+    async def queue_target(ref, mode, submit=True):
+        pane = await asyncio.to_thread(pane_or_404, ref)
+        target = {"pane_pid": str(pane.get("pane_pid") or "")}
+        if split_pane_ref(ref)[0] == "localhost" and shared_codex(pane):
+            info = await asyncio.to_thread(chat_ipc.query, target["pane_pid"], ref,
+                                           {"binding": True, "steer": mode == "steer"}, "codex")
+            if not submit or not info.get("session") or mode == "steer" and not info.get("turn"):
+                raise HTTPException(409, "Codex 没有可投递的会话或当前回合已变化")
+            target.update(session=info["session"], turn=info.get("turn") or "")
+        return target
 
     @app.post("/api/panes/{pane_id}/queue")
     async def add_to_queue(request: Request, pane_id: str, payload: QueueAddRequest):
@@ -9825,8 +9909,9 @@ def create_app(
             raise HTTPException(status_code=422,
                                 detail=f"mode 只能是 {' / '.join(message_queue.MODES)}")
         try:
-            item = await asyncio.to_thread(queue_store.add, resolve_pane_ref(pane_id),
-                                           payload.text, payload.submit, payload.mode)
+            ref = resolve_pane_ref(pane_id)
+            target = await queue_target(ref, payload.mode, payload.submit)
+            item = await asyncio.to_thread(queue_store.add, ref, payload.text, payload.submit, payload.mode, **target)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         pending = await asyncio.to_thread(queue_store.list, item.pane)
@@ -9837,7 +9922,9 @@ def create_app(
         """把一条还没发的排队消息改成"打断并立刻发"（或改回来）。"""
         require_auth(request)
         try:
-            changed = await asyncio.to_thread(queue_store.set_mode, item_id, payload.mode)
+            ref = resolve_pane_ref(pane_id)
+            target = await queue_target(ref, payload.mode)
+            changed = await asyncio.to_thread(queue_store.set_mode, item_id, payload.mode, ref, target.get("turn", ""))
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if not changed:
@@ -13412,11 +13499,11 @@ def create_app(
             raise
 
     async def start_queue_worker():
-        """重启时先把手里的 sending 放回 pending（那次发送没送达），再开循环。"""
+        """重启时仅重试未开始投递的消息。"""
         try:
             moved = await asyncio.to_thread(queue_store.reset_inflight)
             if moved:
-                LOGGER.info("queue: %d 条上次没送达的消息回到待发", moved)
+                LOGGER.info("queue: %d 条中断的消息已核对投递阶段", moved)
         except Exception:                              # noqa: BLE001
             LOGGER.exception("queue: reset_inflight failed")
         if hibernation.enabled():

@@ -355,6 +355,18 @@ async def exchange(home, pane, pid, snapshot, submission, rpc, channel=None):
                 return {"status":"closed"}
     if not fields or len(fields) != codex_queued_questions(screen):
         return {"status": "closed"}
+    async def capture():
+        current, now_title, now_cwd = snapshot()
+        return current if thread_for_title(home, now_title)[0] == thread and cwd == now_cwd else ""
+    return await async_question(home, pane, pid, submission, rpc, thread, turn, path, capture, item)
+
+
+async def async_question(home, pane, pid, submission, rpc, thread, turn, path, capture, item=None):
+    if item is None:
+        item = question_from_rollout(path, turn)
+    fields = fields_for(item)
+    if not fields:
+        return {"status": "closed"}
     identity = [pane, pid, thread, turn, item["id"], fields]
     revision = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     form = {"provider":"Codex", "kind":"question", "revision":revision, "questions":fields}
@@ -371,9 +383,7 @@ async def exchange(home, pane, pid, snapshot, submission, rpc, channel=None):
     if previous:
         return previous
     reply = "\n".join(q["title"] + "\n" + answers[q["id"]] for q in fields)
-    current, now_title, now_cwd = snapshot()
-    if (thread_for_title(home, now_title)[0] != thread or cwd != now_cwd or not codex_queued_questions(current)
-            or question_from_rollout(path, turn) != item):
+    if not codex_queued_questions(await capture()) or question_from_rollout(path, turn) != item:
         result = "closed"
     else:
         # The async tool delivers an agent message. Its answer is a user message,
@@ -560,6 +570,9 @@ class RequestChannel:
 
 
 async def on_host(home, pane, pid, snapshot, submission=None):
+    import chat_ipc
+    if chat_ipc.available(pid, "codex"):
+        return await asyncio.to_thread(chat_ipc.query, pid, pane, submission, "codex")
     sock = home/".codex/app-server-control/app-server-control.sock"
     try:
         first = snapshot()

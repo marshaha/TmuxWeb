@@ -71,6 +71,12 @@ def main():
                                             service_workers="block")
                     def route(r):
                         u = urlsplit(r.request.url)
+                        if u.path.endswith("/agents"):
+                            return r.fulfill(json={"structured_chat":["codex"],"agents":[{"name":"codex","label":"Codex"}]})
+                        if u.path.endswith("/queue"):
+                            return r.fulfill(json={"items":[{"id":"old","text":"x"*180,"state":"failed","uncertain":True}],
+                                "native":{"provider":"codex","items":["test"*80],
+                                          "jobs":[{"command":"<b>build</b> " + "long"*60}]}})
                         if u.path.endswith("/transcript"):
                             return r.fulfill(json={"provider":"codex","messages":[],"open_questions":[],
                                                    "async_question_record":{"id":"question-id","text":"Which color?\nBlue\nGreen\nOrange"}})
@@ -148,6 +154,22 @@ def main():
                         submit.tap() if width == 390 else submit.press("Enter")
                         expect(card).to_contain_text("审批已结束")
                         assert owner.decisions[-1] == {"decision": "cancel"} and not fixture.tmux.keys
+                        strip = page.locator("#queue-strip")
+                        page.evaluate("TmuxQueue.load()")
+                        expect(strip).to_contain_text("Codex 排队中")
+                        expect(strip).to_contain_text("后台 1")
+                        expect(strip).to_contain_text("发送未确认")
+                        assert not strip.locator("b").count()
+                        assert strip.evaluate("""e=>[e,...e.querySelectorAll('button,.qs-item,.qs-state')]
+                            .every(n=>n.scrollWidth<=n.clientWidth+1)""")
+                        page.locator('[data-new-session="localhost"]').first.evaluate("e=>e.click()")
+                        dialog = page.locator("#session-dialog")
+                        dialog.locator("#session-agent").select_option("codex")
+                        mode = dialog.locator("#session-kimi-chat")
+                        expect(mode).to_have_value("terminal")
+                        mode.select_option("acp")
+                        expect(dialog.locator("#session-args-field")).to_be_hidden()
+                        assert mode.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth+1")
                         page.close()
                     print(f"{width}px pass",flush=True)
             browser.close()

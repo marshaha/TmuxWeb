@@ -25,6 +25,48 @@ class QueueStoreTests(unittest.TestCase):
         self.store = message_queue.QueueStore(str(Path(self.tmp.name) / "q.db"))
         self.addCleanup(self.store.close)
 
+    def test_dispatch_boundary_survives_crash_and_prevents_parallel_paste(self):
+        other = message_queue.QueueStore(self.store.path)
+        self.addCleanup(other.close)
+        first = self.store.add("%4", "once", pane_pid="12", session="thread")
+        second = self.store.add("%4", "then")
+        claim = self.store.claim_next("%4")
+        self.assertIsNone(other.claim_next("%4"))
+        self.assertEqual((claim.pane_pid, claim.session), ("12", "thread"))
+        self.assertTrue(self.store.begin_dispatch(claim))
+        self.assertFalse(other.begin_dispatch(claim))
+        self.assertFalse(other.cancel(first.id))
+        other.reset_inflight()
+        self.assertTrue(other.get(first.id).as_dict()["uncertain"])
+        self.assertEqual(other.claim_next("%4").id, second.id)
+        self.assertTrue(other.cancel(first.id))
+
+    def test_cancel_and_lost_claim_block_dispatch(self):
+        item = self.store.add("%4", "stop")
+        self.assertFalse(self.store.set_mode(item.id, "steer", "%5"))
+        self.assertIsNone(self.store.claim_next("%4", item.id, "steer"))
+        claim = self.store.claim_next("%4")
+        self.store.reset_inflight()
+        new = self.store.claim_next("%4")
+        self.assertFalse(self.store.begin_dispatch(claim))
+        self.store.finish(item.id, "sent", "", claim.attempts)
+        self.store.retry_later(item.id, "late", claim.attempts)
+        self.assertTrue(self.store.cancel(item.id))
+        self.assertFalse(self.store.begin_dispatch(new))
+        self.store.finish(item.id, "sent")
+        self.assertEqual(self.store.get(item.id).state, "cancelled")
+
+    def test_legacy_sending_is_ambiguous(self):
+        path = str(Path(self.tmp.name)/"legacy.db")
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE pane_queue (id,pane,text,submit,mode,state,attempts,created,updated,error)")
+            db.execute("INSERT INTO pane_queue VALUES ('x','%4','msg',1,'queue','sending',1,2,3,'')")
+        store = message_queue.QueueStore(path)
+        self.addCleanup(store.close)
+        store.reset_inflight()
+        self.assertTrue(store.get("x").as_dict()["uncertain"])
+        self.assertFalse(store.panes_with_pending())
+
     def test_items_survive_a_reopen(self):
         item = self.store.add("%4", "边跑边排队", submit=True, mode="queue")
         reopened = message_queue.QueueStore(self.store.path)
@@ -103,6 +145,31 @@ class QueueWorkerTests(unittest.TestCase):
                 return True
             time.sleep(0.2)
         return False
+
+    def test_failure_after_dispatch_not_retried(self):
+        client = self.start()
+        with mock.patch.object(self.tmux, "send", side_effect=OSError("ack lost")) as send:
+            queue = "/api/panes/%254/queue"
+            client.post(queue, json={"text": "first"})
+            client.post(queue, json={"text": "second", "mode": "steer"})
+            def done():
+                return all(row["uncertain"] for row in client.get(queue).json()["items"])
+            self.assertTrue(self.wait_for(done))
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual([k for _,k in self.tmux.keys], ["Escape"])
+
+    def test_shared_codex_steer_pins_turn_without_pressing_escape(self):
+        client = self.start()
+        self.tmux.panes[0].update(provider="codex", command="codex", pane_pid="123")
+        with mock.patch("tmux_web.shared_codex", return_value=True), mock.patch(
+                "chat_ipc.query", return_value={"session":"sid", "turn":"turn1"}), mock.patch.object(
+                self.tmux, "send", return_value=True) as send:
+            response = client.post("/api/panes/%254/queue", json={"text":"steer", "mode":"steer"})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertTrue(self.wait_for(lambda: send.called))
+            self.assertEqual(send.call_args.kwargs["pane"]["shared_turn"], "turn1")
+            self.assertEqual(send.call_args.kwargs["pane"]["shared_session"], "sid")
+            self.assertFalse(self.tmux.keys)
 
     def test_unsubmitted_paste_finishes_without_replaying_the_message(self):
         client = self.start()

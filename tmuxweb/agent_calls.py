@@ -349,10 +349,11 @@ class AgentCallStore:
                 "SELECT child, MAX(created) FROM ("
                 "SELECT child, created FROM calls WHERE source='message' AND parent!='' "
                 "AND progress='submitted' AND received_at=0 AND created>=? UNION ALL "
-                "SELECT child, created FROM calls WHERE return_state='waiting' AND status='ok' "
-                "AND progress='submitted' AND created>=? UNION ALL "
-                "SELECT parent, created FROM calls WHERE return_state IN ('sending','submitted','uncertain') "
-                "AND created>=?) GROUP BY child",
+                "SELECT child, MAX(created,receipt_changed,received_at,finished) FROM calls WHERE return_state='waiting' AND status='ok' "
+                "AND progress='submitted' AND MAX(created,receipt_changed,received_at,finished)>=? UNION ALL "
+                "SELECT parent, MAX(created,receipt_changed,finished) FROM calls "
+                "WHERE return_state IN ('sending','submitted','uncertain') "
+                "AND MAX(created,receipt_changed,finished)>=?) GROUP BY child",
                 (time.time()-86400,time.time()-7*86400,time.time()-7*86400)))
 
     def match_receipts(self, child, transcript, known_only=False):
@@ -464,7 +465,9 @@ class AgentCallStore:
                 active=None
 
     def ready_return_ids(self):
-        with self._lock:
+        with self._lock, self._connection:
+            self._connection.execute("UPDATE calls SET return_state='uncertain' WHERE return_state='sending' "
+                                     "AND receipt_changed<?", (time.time()-300,))
             return [row[0] for row in self._connection.execute(
                 "SELECT id FROM calls WHERE return_state='ready' ORDER BY created")]
 
