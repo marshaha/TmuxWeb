@@ -1,41 +1,68 @@
 /* Only explicit confirmation may deliver a previewed context to a new harness. */
-window.TmuxHandoff = {setup({api,selected,targets,openTarget,closeMenu,toast}) {
+window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMenu,toast}) {
   const el = name => document.getElementById('handoff-'+name);
   const dialog = el('dialog'), request = el('request'), download=el('download');
   const preview = el('preview'), status = el('status'), review = el('review'), confirm = el('confirm');
   const mode=el('mode'), provider=el('provider'), consent=el('consent');
   let source, plan, epoch = 0, opening=0, models=[], rows=[], names=new Map();
-  // Both fields use the sidebar's tokenization, exact #number and Han matching.
+  // Both pickers and the sidebar use the same cancellable metadata + content search.
   function picker(id,title){
     const field=el(id+'-row'),label=document.createElement('label');
     const search=document.createElement('input'),select=document.createElement('select');
     select.id='handoff-'+id;
     label.htmlFor=select.id;label.textContent=title;
-    search.type='search';search.placeholder='搜索编号、主机、会话或 Bot';
+    search.type='search';search.placeholder='搜索编号、主机、Bot 或正文';
     search.id=select.id+'-search';search.setAttribute('aria-label','搜索'+title);
     search.autocomplete='off';
-    field.append(label,search,select);
-    function filter(){
-      const previous=select.value,terms=window.TmuxSearch.tokens(search.value);
+    const progress=document.createElement('small');
+    progress.className='handoff-search-progress';
+    progress.setAttribute('role','status');
+    field.append(label,search,select,progress);
+    let run,signature;
+    function stop(){
+      run?.cancel();run=null;
+      progress.hidden=true;
+    }
+    function updateProgress(task){
+      progress.hidden=!task;
+      if(!task)return;
+      progress.textContent=(task.pending?'正在查正文 '+task.done+'/'+task.total:'搜索完成')+
+        (task.unread?' · '+task.unread+' 个会话未完整搜索':'');
+    }
+    function show(matches,task){
+      if(select.disabled||plan)return;
+      const previous=select.value;
       const options=[];
       for(const row of rows){
-        if(id==='compressor'&&row.id===target.value)continue;
+        if(!matches.has(row.id))continue;
         const name=row.bot?'Bot · '+(names.get(row.bot)||row.bot.split('/')[1]):'';
-        if(!row.matches(terms,name))continue;
-        options.push(new Option([name,row.label].filter(Boolean).join(' · '),row.id));
+        options.push([row.id,[name,row.label].filter(Boolean).join(' · ')]);
       }
-      select.replaceChildren(...options);
-      if(!options.length)select.add(new Option('没有匹配的会话',''));
-      if(options.some(o=>o.value===previous))select.value=previous;
+      if(!options.length)options.push(['',task?.pending?'正在搜索聊天记录…':'没有匹配的会话']);
+      const next=JSON.stringify(options);
+      if(signature===next)return;
+      signature=next;
+      select.replaceChildren(...options.map(([value,text])=>new Option(text,value)));
+      if(previous&&matches.has(previous))select.value=previous;
+      if(previous!==select.value)changed();
+    }
+    function filter(){
+      stop();
+      if(id==='compressor'&&mode.value!=='harness')return;
+      const eligible=new Set(rows.map(row=>row.id));
+      if(id==='compressor')eligible.delete(target.value);
+      run=searchPanes(search.value,eligible,show,updateProgress);
     }
     function changed(){
-      if(id==='target')worker.filter();
       consent.checked=false;reset();
+      if(id==='target')worker.filter();
     }
-    search.oninput=()=>{filter();changed();};
-    search.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();select.focus();}};
+    function onInput(){consent.checked=false;reset();filter();}
+    search.oninput=event=>{if(!event.isComposing)onInput();};
+    search.oncompositionend=onInput;
+    search.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();select.focus();}};
     select.onchange=changed;
-    return {filter,search,select};
+    return {filter,search,select,stop,clear(){stop();signature=null;search.value='';select.replaceChildren();}};
   }
   const destination=picker('target','目标会话'),target=destination.select;
   const worker=picker('compressor','压缩会话'),compressor=worker.select;
@@ -91,9 +118,9 @@ window.TmuxHandoff = {setup({api,selected,targets,openTarget,closeMenu,toast}) {
       (compression()&&(!consent.checked||!(mode.value==='smart'?provider.value:compressor.value)));
   }
   request.addEventListener('input', reset);
-  for (const field of [mode,provider]) field.addEventListener('change',()=>{consent.checked=false;reset();});
+  for (const field of [mode,provider]) field.addEventListener('change',()=>{consent.checked=false;reset();if(field===mode)worker.filter();});
   consent.addEventListener('change',reset);
-  dialog.addEventListener('close', () => { opening++;reset(); request.value = ''; });
+  dialog.addEventListener('close', () => { opening++;destination.clear();worker.clear();reset(); request.value = ''; });
   el('open').onclick = () => {
     if(window.TmuxShare||!selected())return;
     closeMenu();
@@ -103,13 +130,11 @@ window.TmuxHandoff = {setup({api,selected,targets,openTarget,closeMenu,toast}) {
     models=[];provider.replaceChildren();mode.value='smart';consent.checked=false;
     el('manage').open=false;showAccess([]);
     rows=targets().filter(p=>p.id!==source);names=new Map();
-    for(const x of [destination,worker]){x.search.value='';x.select.replaceChildren();x.filter();}
+    destination.clear();worker.clear();destination.filter();
     const hosts=rows.filter(r=>r.bot).map(r=>r.hostId);
     if(hosts.length)window.TmuxBotSidebar?.chatNames?.(hosts).then(result=>{
       if(opening!==opened||!dialog.open||target.disabled||plan)return;
-      const oldDest=target.value,oldWorker=compressor.value;
       names=result;destination.filter();worker.filter();
-      if(oldDest!==target.value||oldWorker!==compressor.value){consent.checked=false;reset();}
     });
     request.value = '';
     reset();
@@ -126,6 +151,7 @@ window.TmuxHandoff = {setup({api,selected,targets,openTarget,closeMenu,toast}) {
   async function action(send) {
     const seq = ++epoch, dest = target.value, before = plan;
     if (review.disabled || !dest || !request.value.trim() || source !== selected() || (send && !before)) return;
+    destination.stop();worker.stop();
     review.disabled = confirm.disabled = true;
     for(const field of fields)field.disabled=true;
     status.textContent = send ? '正在核对接收会话…' :

@@ -27,12 +27,24 @@ def main():
         browser = playwright.chromium.launch()
         for width in (1440,1180,1024,900,834,768,390):
             page = browser.new_page(viewport={"width":width,"height":840}, has_touch=width==390)
-            writes = []
+            writes, searches = [], []
             def route(req):
                 url = urlsplit(req.request.url)
                 method = req.request.method
                 if method=="POST":
                     writes.append(url.path)
+                if url.path=="/api/search/pane-content":
+                    batch=req.request.post_data_json
+                    searches.append(batch)
+                    hits=[]
+                    for row in batch:
+                        hit={"pane":row["pane"]}
+                        if url.query:
+                            hit["next"]="local"
+                        elif row["terms"]==["mcphub"] and row["pane"] in ("%5","%6"):
+                            hit.update(snippet="MCPHub <img>",source="chat",routes=["local"])
+                        hits.append(hit)
+                    return req.fulfill(json={"results":hits})
                 if url.path=="/api/hosts/localhost/agents":
                     return req.fulfill(json={"bots":[{"id":"test","name":"测试机器人","agent":"kimi"}]})
                 if url.path in ("/","/api/hosts","/api/chat/handoff","/api/chat/handoff/options") or url.path.startswith("/assets/") or url.path.endswith(("/transcript","/models","/input")):
@@ -43,14 +55,42 @@ def main():
             page.route("**/*",route)
             page.route_web_socket("**/*",lambda _:None)
             page.goto("http://tmuxweb.test/?pane=%254",wait_until="domcontentloaded")
+            # The identical query must find the same *eligible* panes through both controls.
+            page.wait_for_function("document.querySelector('#handoff-open').disabled===false")
+            page.evaluate("""() => {
+                TmuxPaneCache.saveTranscript('%5',{panePid:'12001',messages:[{text:'会话记录'}]});
+                const q=document.querySelector('#pane-search');
+                q.value='hermes mcphub'; q.dispatchEvent(new Event('input'));
+            }""")
+            expect(page.locator("#pane-search-progress")).to_contain_text("搜索完成")
+            sidebar=page.locator("#sidebar button.pane").evaluate_all("rows=>rows.map(r=>r.dataset.pane)")
+            assert sidebar==["%5"],sidebar
+            searches.clear()
             assert page.locator("#share-button + #handoff-open").count()==1
-            page.locator("#handoff-open").click()
+            handoff=page.locator("#handoff-open")
+            expect(handoff.locator("svg.ico use")).to_have_attribute("href","#i-handoff")
+            assert handoff.evaluate("""el=>{
+              const box=el.querySelector('svg').getBoundingClientRect();
+              const share=document.querySelector('#share-button svg').getBoundingClientRect();
+              return box.width===share.width && box.height===share.height && box.width>0 &&
+                el.scrollWidth<=el.clientWidth+1 && document.querySelector('#i-handoff g').getAttribute('stroke')==='currentColor';
+            }""")
+            handoff.click()
             panel=page.locator("#handoff-dialog")
             expect(panel).to_be_visible()
             mode=page.locator("#handoff-mode")
             expect(mode).to_have_value("smart")
             expect(page.locator("#handoff-provider")).to_have_value("APIRouter · DeepSeek Flash")
             dest=page.locator("#handoff-target-search")
+            dest.fill("hermes mcphub")
+            expect(page.locator("#handoff-target")).to_have_value(sidebar[0])
+            assert page.locator("#handoff-target option").count()==1
+            assert page.locator("#pane-search").input_value()=="hermes mcphub"
+            assert searches and page.locator("#handoff-target-row .handoff-search-progress").text_content()=="搜索完成"
+            assert not any(r["pane"]=="%4" for batch in searches for r in batch)
+            searches.clear()
+            dest.fill("hermes 會話記錄")
+            expect(page.locator("#handoff-target")).to_have_value("%5")
             dest.fill("no-match")
             expect(page.locator("#handoff-target")).to_have_value("")
             dest.fill("hermes")
@@ -74,6 +114,10 @@ def main():
             worker=page.locator("#handoff-compressor-search")
             worker.fill("hermes")
             expect(page.locator("#handoff-compressor")).to_have_value("")
+            searches.clear()
+            worker.fill("kimi mcphub")
+            expect(page.locator("#handoff-compressor")).to_have_value("%6")
+            assert searches and all(r["pane"]=="%6" for batch in searches for r in batch)
             worker.fill("kimi 測試")
             expect(page.locator("#handoff-compressor")).to_have_value("%6")
             page.locator("#handoff-consent").check()
@@ -81,6 +125,13 @@ def main():
             expect(page.locator("#handoff-preview")).to_contain_text("待验证")
             assert panel.evaluate("""e=>[e,...e.querySelectorAll('button,select,label,textarea,p')].every(n=>
                 n.scrollWidth<=n.clientWidth+1 && n.getBoundingClientRect().right<=innerWidth+1)""")
+            if width==390:
+                dest.fill("")
+                page.locator("#handoff-target").select_option("%6")
+                expect(page.locator("#handoff-compressor")).to_have_value("")
+                expect(page.locator("#handoff-confirm")).to_be_hidden()
+                expect(page.locator("#handoff-consent")).not_to_be_checked()
+                page.locator("#handoff-target").select_option("%5")
             mode.select_option("quick")
             expect(page.locator("#handoff-consent")).not_to_be_checked()
             page.locator("#handoff-review").click()
