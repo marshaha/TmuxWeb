@@ -2431,7 +2431,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const managedChat=!!select.value && (select.dataset.structuredChat || '').split(' ').includes(select.value) && (state.sessionHost||'localhost')==='localhost';
     $('session-kimi-mode').hidden=!managedChat;
     $('session-kimi-chat').querySelector('[value="acp"]').textContent=select.value==='codex'?'结构化 Chat + 终端':'结构化 Chat';
-    $('session-args-field').hidden=!select.value || managedChat && $('session-kimi-chat').value==='acp';
+    const agyChat=managedChat && select.value==='agy' && $('session-kimi-chat').value==='acp';
+    $('session-args').placeholder=agyChat?'--conversation ID（留空新建）':'--model sonnet …';
+    $('session-args-field').hidden=!select.value || managedChat && !agyChat && $('session-kimi-chat').value==='acp';
     if($('session-bot').value)$('session-args-field').hidden=true;
     if(!managedChat)$('session-kimi-chat').value='terminal';
     if($('session-bot').value){
@@ -2439,6 +2441,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       hint.textContent=(home?'Bot home：'+home+'。':'')+'每个分 Chat 使用并信任自己的工作目录。';
       hint.hidden=false;return;
     }
+    if(agyChat){hint.textContent='需先在本机运行 agy 登录。填写 --conversation ID 可续聊。';hint.hidden=false;return;}
     hint.textContent=path?`将运行：${option.textContent} · ${path}`+(supportsPermissions?'。指定工作目录并留空启动参数时，自动信任该目录。':''):'';hint.hidden=!path;}
   function openSessionDialog(hostId,path,anchor='',session=''){
     state.sessionHost=hostId;
@@ -2561,7 +2564,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         item.onclick=event=>{event.stopPropagation();switchModel(model,group.provider);};
         items.appendChild(item);}
       wrap.appendChild(items);host.appendChild(wrap);}
-    if(dshPane(state.selected))return;   // dsh accepts only the models its catalog lists
+    if(dshPane(state.selected)||state.panes.find(p=>p.id===state.selected)?.provider==='agy')return;
     const custom=document.createElement('button');
     custom.type='button';custom.className='model-item';custom.style.paddingLeft='8px';
     custom.textContent='自定义模型 id…';custom.onclick=()=>{
@@ -2638,7 +2641,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     openModelMenu(false);
     const pane=state.panes.find(item=>item.id===id);
     const name=pane?.provider||pane?.command||'';
-    $('model-pick-wrap').hidden=!/^(codex|claude|hermes|kimi|dsh)(?:$|[- ])/i.test(name);
+    $('model-pick-wrap').hidden=!/^(codex|claude|hermes|kimi|agy|dsh)(?:$|[- ])/i.test(name);
     $('model-current').textContent='选择模型';
   }
   const modelReads=new Map();
@@ -4253,7 +4256,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const signature=d.signature||transcriptSignature(d),changed=force||signature!==state.transcriptSig;
       state.hasMore=!!d.has_more;syncEarlierBar();
       if(d.model){modelState.current=d.model;$('model-current').textContent=modelLabel();}
-      if(d.provider&&/^(codex|claude|hermes|kimi)$/.test(d.provider))$('model-pick-wrap').hidden=false;
+      if(d.provider&&/^(codex|claude|hermes|kimi|agy)$/.test(d.provider))$('model-pick-wrap').hidden=false;
       state.transcriptProvider=d.provider||'';state.waiting=!!d.waiting;state.waitingSince=d.waiting_since||null;syncProgress();
       const follow=state.stick && !relayView && (atBottom() || fullFirst);
       if(d.incremental){
@@ -4549,7 +4552,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     hideLoadCard();
     const pane=state.panes.find(item=>item.id===id);
     const agent=pane?.provider || launchingAgent(id) || pane?.command;
-    const label=({codex:'Codex',claude:'Claude Code',hermes:'Hermes',kimi:'Kimi'})[agent] || agent;
+    const label=({codex:'Codex',claude:'Claude Code',hermes:'Hermes',kimi:'Kimi',agy:'Antigravity'})[agent] || agent;
     const title=error?'暂时无法读取对话':label?'新的 '+label+' 对话':'新对话';
     const detail=error || '这是一个新会话。在下方提问，或告诉我你想完成什么。';
     if($('empty-ask'))$('empty-ask').hidden=!!error||input.disabled||input.readOnly;
@@ -4613,7 +4616,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         $('transcript').classList.remove('active');if(allowFallback){showError('');connect(id);}else showError('该会话还没有消息');return;}
       showError('');state.transcriptMtime=d.mtime;state.transcriptSig=d.signature||transcriptSignature(d);rememberTranscript(id,d);
       if(d.model){modelState.current=d.model;$('model-current').textContent=modelLabel();}
-      if(d.provider&&/^(codex|claude|hermes|kimi)$/.test(d.provider))$('model-pick-wrap').hidden=false;
+      if(d.provider&&/^(codex|claude|hermes|kimi|agy)$/.test(d.provider))$('model-pick-wrap').hidden=false;
       state.transcriptProvider=d.provider||'';
       state.transcriptSession=d.session_id;
       const placement=d.relay_sender;

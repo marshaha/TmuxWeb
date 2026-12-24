@@ -81,6 +81,11 @@ def present(method, params):
 
 
 class Owner:
+    provider = "kimi"
+    label = "Kimi"
+    replaying = None
+    changing = False
+
     def __init__(self):
         self.session = ""
         self.pending = OrderedDict()
@@ -160,14 +165,14 @@ async def open_session(call, init, resume):
     return resume, result
 
 
-async def run(binary, *launch_args):
+async def run(binary, *launch_args, owner=None):
     import readline
     launch_args, resume = resume_args(launch_args)
-    pane, pid, path, listener = listener_paths("kimi")
+    owner = owner or Owner()
+    pane, pid, path, listener = listener_paths(owner.provider)
     child = await asyncio.create_subprocess_exec(binary, *launch_args,"acp",stdin=asyncio.subprocess.PIPE,
                                                  stdout=asyncio.subprocess.PIPE,limit=MAX_FRAME,
-                                                 env=dict(os.environ,KIMI_CODE_NO_AUTO_UPDATE="1"))
-    owner = Owner()
+                                                 env=dict(os.environ,KIMI_CODE_NO_AUTO_UPDATE="1") if owner.provider == "kimi" else None)
     def write(message):
         child.stdin.write(encode(message))
     turn = None
@@ -183,16 +188,23 @@ async def run(binary, *launch_args):
             if reply.get("stopReason") == "end_turn":
                 completed_at = time.time()
         except (ValueError,OSError) as exc:
-            print(str(exc),file=sys.stderr,flush=True)
+            if owner.provider == "agy":
+                print("Antigravity 请求未完成，请检查登录或网络状态。",file=sys.stderr,flush=True)
+            else:
+                print(str(exc),file=sys.stderr,flush=True)
         finally:
             owner.pending.clear()
+            if owner.provider == "agy":
+                owner.revision += 1
             print(flush=True)
 
     def start_prompt(text):
         nonlocal turn, completed_at
-        if not owner.session or time.monotonic() < switching_until or turn is not None and not turn.done():
+        if owner.changing or not owner.session or time.monotonic() < switching_until or turn is not None and not turn.done():
             return False
         completed_at = None
+        if owner.provider == "agy":
+            owner.append("user", text)
         turn = asyncio.create_task(prompt(text))
         return True
 
@@ -212,6 +224,12 @@ async def run(binary, *launch_args):
                             result = {"status":"stale"}
                         elif not busy:
                             switching_until = time.monotonic()+5
+                elif owner.provider == "agy" and isinstance(action,dict) and ("models" in action or "set_model" in action):
+                    result = await owner.model(call, action, turn is not None and not turn.done())
+                elif owner.provider == "agy" and isinstance(action,dict) and "transcript" in action:
+                    result = owner.page(action["transcript"], turn is not None and not turn.done(), action.get("known"))
+                elif owner.provider == "agy" and action == {"binding":True}:
+                    result = {"session":owner.session, "handoff":1}
                 elif action == {"binding":True}:
                     state_dir = os.environ.get("KIMI_CODE_HOME") or Path.home()/".kimi-code"
                     result = {"session":owner.session,"home":str(Path(state_dir).resolve()),"handoff":1}
@@ -221,7 +239,7 @@ async def run(binary, *launch_args):
                 elif isinstance(action,dict) and "prompt" in action:
                     text = string(action["prompt"],100000)
                     if text.strip() == "/model":
-                        result = {"status":"unsupported","detail":"此 ACP 会话使用 Kimi 配置的模型。交互式 /model 需要终端模式。"}
+                        result = {"status":"unsupported","detail":"此 ACP 会话使用 "+owner.label+" 配置的模型。交互式 /model 需要终端模式。"}
                     else:
                         result = {"status":"submitted" if start_prompt(text) else "busy"}
                 else:
@@ -258,32 +276,39 @@ async def run(binary, *launch_args):
                     future = pending.get(ident)
                     if future and not future.done():
                         if "error" in msg:
-                            future.set_exception(ValueError("Kimi ACP: "+str(msg["error"].get("message","请求失败"))))
+                            future.set_exception(ValueError(owner.label+" ACP: "+str(msg["error"].get("message","请求失败"))))
                         else:
                             future.set_result(msg["result"])
                 elif ident is not None:
                     try:
                         owner.register(ident,method,msg["params"])
-                        print("\nKimi 等待确认，请在本会话的 Chat 中作答。",flush=True)
+                        print("\n"+owner.label+" 等待确认，请在本会话的 Chat 中作答。",flush=True)
                     except (KeyError,TypeError,ValueError,AttributeError):
                         write({"jsonrpc":"2.0","id":ident,"error":{"code":-32602,"message":"Unsupported ACP request"}})
-                elif method == "session/update" and msg["params"].get("sessionId") == owner.session:
+                elif method == "session/update" and (owner.session or owner.replaying) and msg["params"].get("sessionId") == (owner.session or owner.replaying):
                     update = msg["params"].get("update",{})
-                    block = update.get("content",{})
+                    if owner.provider == "agy":
+                        owner.update(update)
+                        if owner.replaying:
+                            continue
+                    block = update.get("content") or {}
+                    if not isinstance(block, dict):
+                        continue
                     if update.get("sessionUpdate") == "agent_message_chunk" and block.get("type") == "text":
                         print("".join(c for c in block["text"] if c.isprintable() or c in "\n\t"),end="",flush=True)
         finally:
             owner.pending.clear()
             for future in pending.values():
                 if not future.done():
-                    future.set_exception(ConnectionError("Kimi ACP 已断开"))
+                    future.set_exception(ConnectionError(owner.label+" ACP 已断开"))
 
     async def interact():
         init = await asyncio.wait_for(call("initialize",{"protocolVersion":1,
             "clientCapabilities":{"elicitation":{"form":{}}},"clientInfo":{"name":"tmuxweb","version":"1"}}),30)
         if init.get("protocolVersion") != 1:
             raise ValueError("不支持此 ACP 版本")
-        session_id, session = await asyncio.wait_for(open_session(call, init, resume),45)
+        opening = owner.open(call, init) if owner.provider == "agy" else open_session(call, init, resume)
+        session_id, session = await asyncio.wait_for(opening,45)
         if resume:
             from tmuxweb import kimi_presence, hibernation
             profile = Path(os.environ.get("KIMI_CODE_HOME") or Path.home()/".kimi-code")
@@ -301,7 +326,9 @@ async def run(binary, *launch_args):
                     raise ValueError("此 Kimi ACP 版本未提供自动模式，请选择终端界面")
                 await asyncio.wait_for(call("session/set_mode", {"sessionId":session_id, "modeId":"auto"}), 15)
         owner.session = session_id
-        print("Kimi Chat 已连接。可在 Chat 或此处输入消息，/exit 退出。",flush=True)
+        if owner.provider == "agy":
+            print("Antigravity 会话 ID "+session_id+"，退出后可用 agy --conversation "+session_id+" 续聊。",flush=True)
+        print(owner.label+" Chat 已连接。可在 Chat 或此处输入消息，/exit 退出。",flush=True)
         loop = asyncio.get_running_loop()
         def read_input():
             while True:
@@ -326,7 +353,7 @@ async def run(binary, *launch_args):
                     owner.pending.clear()
                     write({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":owner.session}})
                 elif line.strip() and not start_prompt(line):
-                    print("Kimi 正在处理当前回合。",flush=True)
+                    print(owner.label+" 正在处理当前回合。",flush=True)
         finally:
             if turn and not turn.done():
                 turn.cancel()

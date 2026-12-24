@@ -16,7 +16,7 @@ MAX_FORM = 48 * 1024
 def endpoint(pid, provider="kimi"):
     if not re.fullmatch(r"[1-9][0-9]{0,9}", str(pid)):
         raise ValueError("invalid pane PID")
-    folder = {"kimi": "kimi-acp", "claude": "claude-chat", "codex": "codex-chat", "claude_hook": "claude-hooks"}[provider]
+    folder = {"agy": "agy-acp", "kimi": "kimi-acp", "claude": "claude-chat", "codex": "codex-chat", "claude_hook": "claude-hooks"}[provider]
     return Path.home() / ".local/state/tmuxweb" / folder / (str(pid) + ".sock")
 
 
@@ -67,7 +67,7 @@ def is_owner_process(pane_pid, owner, provider="kimi"):
     if provider == "claude_hook":
         script = Path(__file__).with_name("claude_hook.py").resolve()
         return os.fsencode(script) in argv[1:3] and bool(claude_ancestor(pane_pid, owner))
-    name = {"kimi": "kimi_acp.py", "claude": "claude_chat.py", "codex": "codex_shared.py"}[provider]
+    name = {"agy": "agy_acp.py", "kimi": "kimi_acp.py", "claude": "claude_chat.py", "codex": "codex_shared.py"}[provider]
     script = Path(__file__).with_name(name).resolve()
     return os.fsencode(script) in argv[:2] and foreground_owner(pane_pid,owner)
 
@@ -98,7 +98,7 @@ def query(pid, pane, action=None, provider="kimi"):
     absent = {"status":"absent" if sending else "closed"}
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(10 if provider == "codex" else 2)
+            sock.settimeout(10 if provider == "codex" or provider == "agy" and isinstance(action, dict) and "set_model" in action else 2)
             try:
                 sock.connect(str(endpoint(pid, provider)))
             except (ConnectionRefusedError, FileNotFoundError):

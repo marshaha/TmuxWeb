@@ -100,6 +100,14 @@ Linux 本机新建 Claude Code 终端或 Bot 对话默认保留原生界面。�
 - 在所属主机 Chat 输入框的模型菜单，选择「切换到结构化 Chat」或「切换到原生终端」。操作会重启这个窗格的 CLI，使用同一会话 ID 续聊。适用于有实际对话记录、空闲且没有草稿的新版托管会话。普通的 Chat / Terminal 视图切换不会重启进程。
 - 结构化模式通过 stream-json 发送和作答。两种模式都由原休眠控制器核对会话，结构化模式另检查本轮完成、未决申请和后台任务。旧窗格不在运行时注入 hook。直接 SSH 启动和自定义参数不保证有切换入口。
 
+### Antigravity CLI（agy）
+
+在运行 TmuxWeb 的 Linux 主机上先运行 `agy` 完成登录。选择「新建 tmux 会话 → Antigravity CLI (agy)」，默认打开原生终端。选择「结构化 Chat」后，TmuxWeb 使用 [Antigravity ACP](https://antigravity.google/docs/cli/acp/) 连接当前会话，展示文本、最近一轮工具状态和 ACP 支持的选项审批。模型菜单读取当前会话的模型，切换仅作用于此会话。
+
+结构化终端显示会话 ID。结束会话后，在相同工作目录新建结构化 Chat 并填写 `--conversation ID`，可从 ACP 载入原对话。也可在原生终端用 `agy --conversation ID` 打开。请勿同时启动两个写入同一对话的客户端。登录、原生 TUI 专用交互和未支持的请求请用终端模式。
+
+TmuxWeb 不扫描 Antigravity 私有对话库，不保存第二份聊天文件。内存中只保留最近 500 条消息，单条上限 256 Ki 个字符，每次传输最多约 2 MiB 文本。现有原生 agy 窗格不会自动转换。此版本不提供 agy 自动休眠、Bot 或运行中界面切换。
+
 ### Kimi 结构化 Chat
 
 在运行 Kimi 的 Linux 节点打开「新建 tmux 会话」，选择 Kimi，再将「Kimi 界面」设为「结构化 Chat（ACP）」。需要已登录并支持 `kimi acp` 的 CLI，启动参数留空。既有 TUI 会话继续沿用终端。联邦端可以通过已有的输入授权操作所属节点上的 ACP 会话。

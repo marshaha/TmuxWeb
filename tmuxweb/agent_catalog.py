@@ -34,6 +34,8 @@ AGENTS = (
      "bins": providers.get("codex").bins},
     {"name": "kimi", "label": providers.get("kimi").label,
      "bins": providers.get("kimi").bins},
+    # Native agy is terminal-only. Live Chat requires its pane-bound ACP owner.
+    {"name": "agy", "label": "Antigravity CLI (agy)", "bins": ("agy",)},
     {"name": "opencode", "label": "OpenCode", "bins": ("opencode",)},
     {"name": "gemini", "label": "Gemini CLI", "bins": ("gemini",)},
 )

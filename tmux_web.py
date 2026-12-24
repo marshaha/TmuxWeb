@@ -36,6 +36,7 @@ import chat_ipc
 import claude_chat
 import codex_shared
 import kimi_acp
+import agy_acp
 from tmuxweb import kimi_presence
 from tmuxweb import bot_home, bot_workspace, share_console, shell_prompt
 from tmuxweb import agent_calls
@@ -838,7 +839,8 @@ class TmuxBackend:
             panes.append(pane)
         table = local_process_table()
         for pane in panes:
-            pane["provider"] = pane.get("sleep_owner") or transcript_reader.provider_for_pane(pane, table)
+            pane["provider"] = ("agy" if chat_ipc.available(pane.get("pane_pid"), "agy") else
+                                pane.get("sleep_owner") or transcript_reader.provider_for_pane(pane, table))
         return panes
 
     def validate_pane(self, pane_id: str) -> dict:
@@ -952,6 +954,11 @@ class TmuxBackend:
             if data.get("session_id") != sid:
                 raise TmuxError("找不到休眠前的原会话记录")
             return dict(data, pane=pane_id, hibernated=True)
+        if pane.get("provider") == "agy" or chat_ipc.available(pane.get("pane_pid"), "agy"):
+            data = agy_acp.transcript(pane["pane_pid"], pane_id, limit)
+            if data.get("provider") != "agy" or not data.get("session_id"):
+                raise TmuxError("Antigravity ACP 尚未连接，请检查终端登录状态")
+            return dict(data, pane=pane_id)
         if shared_codex(pane):
             info = chat_ipc.query(pane["pane_pid"], pane_id, {"binding": True}, "codex")
             sid = info.get("session", "")
@@ -1429,6 +1436,12 @@ class TmuxBackend:
             if result.get("status") == "stale":
                 raise TmuxError("Codex 会话或回合已变化，未发送")
             raise TmuxError("Codex 未确认提交，请检查原生队列，未自动重发")
+        if submit and (pane.get("provider") == "agy" or chat_ipc.available(pane.get("pane_pid"), "agy")):
+            result = chat_ipc.query(pane["pane_pid"], pane_id, {"prompt":text}, "agy")
+            if result.get("status") == "submitted":
+                return True
+            raise TmuxError(result.get("detail") or ("Antigravity 正在处理当前回合" if result.get("status") == "busy"
+                                                    else "Antigravity 未确认接收，未自动重发"))
         if submit and chat_ipc.available(pane.get("pane_pid"), "claude"):
             result = chat_ipc.query(pane["pane_pid"], pane_id, {"prompt": text}, provider="claude")
             if result.get("status") == "submitted":
@@ -2328,6 +2341,8 @@ def remote_skill_names(transport, provider, cwd):
 
 
 def native_form_access(provider, local, pid=""):
+    if provider == "agy":
+        return "owner" if local and chat_ipc.available(pid, "agy") else "terminal"
     if provider == "claude" and (not local or not (chat_ipc.available(pid, "claude")
                                                   or chat_ipc.available(pid, "claude_hook"))):
         return "terminal"
@@ -7826,11 +7841,14 @@ def create_app(
                 raise HTTPException(503, "子节点 Bot 接口不可用") from exc
         agents = await agents_for(host_id, refresh=refresh)
         local_chat = host_id == "localhost" and sys.platform.startswith("linux")
+        structured = ["claude", "kimi", "codex"]
+        if any(item.get("name") == "agy" for item in agents):
+            structured.append("agy")
         return {"host": host_id, "agents": agents, "kimi_chat": local_chat,
                 "launch_permissions": list(agent_catalog.FULL_ACCESS_FLAGS),
                 **({"bots":await asyncio.to_thread(bot_home.listing), "bot_agents":list(bot_home.PROFILES)}
                    if host_id == "localhost" else {}),
-                "structured_chat": ["claude", "kimi", "codex"] if local_chat else []}
+                "structured_chat": structured if local_chat else []}
 
     async def create_session_impl(payload: SessionCreateRequest, window_anchor: str = "", *, bot_instance="") -> dict:
         """Create a detached tmux session on the local host or a remote one.
@@ -7911,8 +7929,8 @@ def create_app(
             raise HTTPException(422, "自动信任需要指定工作目录，并留空自定义启动参数")
         command = None
         managed = payload.structured_chat or payload.kimi_chat
-        if managed and (payload.agent not in ("claude", "kimi", "codex") or payload.kimi_chat and payload.agent != "kimi"
-                                  or transport is not tmux or payload.agent_args.strip()
+        if managed and (payload.agent not in ("claude", "kimi", "codex", "agy") or payload.kimi_chat and payload.agent != "kimi"
+                                  or transport is not tmux or (payload.agent_args.strip() and wanted != "agy")
                                   or not sys.platform.startswith("linux")):
             raise HTTPException(422, "结构化 Chat 需要在所属 Linux 节点新建本机会话，启动参数留空")
         if (payload.agent or "").strip():
@@ -7931,7 +7949,9 @@ def create_app(
                                                     binary=installed[wanted].get("path", ""),
                                                     full_access=payload.full_access)
                 if managed:
-                    launcher = {"claude": claude_chat, "kimi": kimi_acp, "codex": codex_shared}[wanted]
+                    if wanted == "agy":
+                        agy_acp.conversation(command[1:])
+                    launcher = {"agy": agy_acp, "claude": claude_chat, "kimi": kimi_acp, "codex": codex_shared}[wanted]
                     command = [sys.executable, str(Path(launcher.__file__).resolve()), *command]
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -8441,6 +8461,9 @@ def create_app(
         """
         messages = data.get("messages") or []
         last_role, last_user_ts = waiting_facts(messages)
+        if data.get("provider") == "agy":
+            data["waiting_since"] = last_user_ts if data.get("waiting") else None
+            return data
         waiting = data.get("waiting") is True or (last_role == "user" and not data.get("shared_codex"))
         if not waiting and pane is not None and not data.get("shared_codex"):
             provider = (data.get("provider") or pane.get("provider")
@@ -8620,7 +8643,7 @@ def create_app(
         if split_pane_ref(ref)[0] != "localhost":
             return None
         providers = ("kimi","claude") if pane.get("provider") == "kimi" else ("claude","kimi")
-        for provider in providers:
+        for provider in (*providers, "agy"):
             pid = pane.get("pane_pid")
             if chat_ipc.available(pid, provider):
                 binding = chat_ipc.query(pid, ref, {"binding":True}, provider)
@@ -8930,10 +8953,10 @@ def create_app(
             if routes or returned:
                 route_tag = "relay-" + hashlib.sha256(
                     json.dumps([routes,returned], sort_keys=True).encode()).hexdigest()[:16] + ";"
-            if data.get("provider") == "kimi" and data.get("session_id"):
+            if data.get("provider") in ("kimi", "agy") and data.get("session_id"):
                 # A recovered session can contain the very same message IDs.
                 # Never append a new session's tail to another history.
-                route_tag += "kimi-" + str(data["session_id"]) + ";"
+                route_tag += data["provider"] + "-" + str(data["session_id"]) + ";"
                 if not sig.startswith(route_tag):
                     since = ""
             # A tool can return without appending a text message. Keep a separate
@@ -9230,6 +9253,11 @@ def create_app(
             return dict(catalog, pane=pane_id)
         pane = await asyncio.to_thread(pane_or_404, pane_id)
         provider = pane_provider(pane)
+        if provider == "agy" and transport is tmux:
+            info = await asyncio.to_thread(chat_ipc.query, pane["pane_pid"], actual, {"models":True}, "agy")
+            if info.get("provider") != "agy":
+                raise HTTPException(409, "Antigravity 模型列表尚未就绪")
+            return dict(info, pane=pane_id)
         if not agent_models.supported(provider):
             raise HTTPException(status_code=422, detail="this pane is not an agent with a model picker")
         current, current_data = "", {}
@@ -9317,6 +9345,14 @@ def create_app(
     async def apply_pane_model(pane_id, pane, payload):
         provider = pane_provider(pane)
         effort = getattr(payload, "effort", "") or ""
+        if provider == "agy":
+            transport, actual = pane_transport(pane_id)
+            if transport is not tmux or effort:
+                raise HTTPException(422, "请在 Antigravity 所属主机选择模型")
+            result = await asyncio.to_thread(chat_ipc.query, pane["pane_pid"], actual, {"set_model":payload.model}, "agy")
+            if result.get("status") != "applied":
+                raise HTTPException(409, "请等本轮结束，刷新后选择当前 Antigravity 会话提供的模型")
+            return dict(result, pane=pane_id, provider=provider)
         try:
             command = agent_models.switch_command(
                 provider, payload.model,
@@ -9509,7 +9545,10 @@ def create_app(
             return transport.client._post_once(path, json.dumps(submission).encode(), 15)
         pane = pane_or_404(pane_id, prefer_agent=True)
         pid = str(pane.get("pane_pid") or "")
-        adapter = providers.get(pane_provider(pane))
+        provider = pane_provider(pane)
+        if provider == "agy" and transport is tmux and pid.isdigit():
+            return chat_ipc.query(pid, actual, submission, "agy")
+        adapter = providers.get(provider)
         if not pid.isdigit() or not adapter or not adapter.native_form:
             return {"status": "closed"}
         if transport is tmux and adapter.name == "claude" and chat_ipc.available(pid, "claude_hook"):
@@ -9915,6 +9954,9 @@ def create_app(
     def pane_is_busy(pane: dict) -> bool:
         provider = (pane.get("provider") or pane.get("command") or "")
         try:
+            if provider == "agy" and pane.get("host_id") in (None, "localhost"):
+                status = chat_ipc.query(pane.get("pane_pid"),pane["id"],{"mode_status":True},"agy")
+                return status.get("status") != "idle"
             if shared_codex(pane):
                 return False  # The App Server owns native queue scheduling.
             if provider and pane.get("host_id") in (None, "localhost"):

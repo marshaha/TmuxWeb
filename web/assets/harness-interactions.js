@@ -26,6 +26,8 @@
       if (!context.pane) return null;
       if (context.pane.provider === 'claude' && (context.pane.capabilities?.native_form === 'owner' || context.signal))
         return {name:'Claude Code', read:({signal}) => signal || null};
+      if (context.pane.provider === 'agy' && kimi.available(context))
+        return {name:'Antigravity', read:({signal}) => signal || null};
       if (context.pane.provider === 'kimi') return kimi.available(context) ? kimi : null;
       return [codex,hermes].find(adapter => adapter.available(context));
     }
