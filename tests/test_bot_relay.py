@@ -199,3 +199,30 @@ class BotRelayTests(unittest.TestCase):
             self.assertIn("claim_token",self.mcp("claim_request",dict(id=row["id"])))
             self.assertEqual(self.call("claim_request",id=row["id"]).status_code,409)
             self.assertEqual(self.mcp("receive",{})["requests"],[])
+
+    def test_owner_can_replace_lost_bot_key_without_losing_access_or_messages(self):
+        self.grant("ask_agent")
+        self.owner.post("/api/relay/message", json={"target":"ext:demo","text":"notice"}).raise_for_status()
+        before = self.owner.get("/api/ext-bots").json()["bots"][0]
+        url = "/api/ext-bots/demo/rotate-token"
+        payload = {"revision":before["revision"]}
+        self.assertEqual(self.client.post(url, json=payload, headers=self.auth).status_code, 401)
+        self.assertEqual(self.owner.post(url, json=payload, headers={"Sec-Fetch-Site":"cross-site"}).status_code, 403)
+        with self.owner.websocket_connect(self.api+"/ws",headers=self.auth) as ws:
+            self.assertTrue(ws.receive_json()["pending"])
+            res = self.owner.post(url, json=payload)
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.headers["cache-control"], "no-store")
+            self.assertEqual(ws.receive()["code"], 4401)
+        self.assertEqual(self.owner.post(url, json=payload).status_code,409)
+        self.assertEqual(self.call("list_agents").status_code, 401)
+        self.assertEqual(self.client.post("/mcp", headers=self.auth, json={}).status_code,401)
+        self.auth = {"Authorization":"Bearer "+res.json()["token"]}
+        listed = self.owner.get("/api/ext-bots")
+        self.assertNotIn("token_hash", listed.text)
+        self.assertNotIn(res.json()["token"], listed.text)
+        after = listed.json()["bots"][0]
+        self.assertEqual(after["number"], before["number"])
+        self.assertEqual(after["revision"], res.json()["revision"])
+        self.assertEqual(self.mcp("list_agents",{})["agents"][0]["tools"],["ask_agent"])
+        self.assertEqual(self.mcp("receive",{})["requests"][0]["text"],"notice")

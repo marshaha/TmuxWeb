@@ -247,6 +247,33 @@ def main():
             expect(access).to_have_value(__import__("re").compile(r"/bot/dot/api/inbox\?wait=30"))
             row=page.locator('#ts-bots [data-bot="dot"]')
             expect(row).to_contain_text("信箱是空的")
+            key = page.locator("#ts-bot-key")
+            expect(key).to_be_in_viewport()
+            first_key = key.input_value()
+            assert first_key.startswith("twbot_") and first_key in access.input_value()
+            assert page.locator("#ts-bot-access-box button,.ts-bot-credentials button").evaluate_all(
+                """buttons=>buttons.length===4 && buttons.every(b=>b.scrollWidth<=b.clientWidth+1 &&
+                    b.scrollHeight<=b.clientHeight+1 && b.getBoundingClientRect().right<=innerWidth)""")
+            page.evaluate("""() => Object.defineProperty(navigator,'clipboard',{configurable:true,
+                value:{writeText: async t=>{window.testCopy=t}}})""")
+            page.locator("#ts-bot-key-copy").click()
+            expect(page.locator("#ts-bot-copy-state")).to_contain_text("已复制密钥")
+            assert page.evaluate("window.testCopy") == first_key
+            page.locator("#ts-bot-copy").click()
+            expect(page.locator("#ts-bot-copy-state")).to_contain_text("已复制接入说明")
+            assert page.evaluate("window.testCopy") == access.input_value()
+            page.once("dialog",lambda dialog:dialog.dismiss())
+            row.get_by_role("button",name="重置密钥").click()
+            assert key.input_value() == first_key
+            page.once("dialog",lambda dialog:dialog.accept())
+            row.get_by_role("button",name="重置密钥").click()
+            expect(page.locator("#ts-bot-state")).to_contain_text("旧密钥已失效")
+            expect(key).to_be_in_viewport()
+            assert key.input_value() != first_key and key.input_value() in access.input_value()
+            page.evaluate("() => { navigator.clipboard.writeText=async()=>{throw Error('denied')} }")
+            page.locator("#ts-bot-key-copy").click()
+            expect(page.locator("#ts-bot-copy-state")).to_contain_text("手动复制")
+            assert key.evaluate("e=>e.selectionStart===0 && e.selectionEnd===e.value.length")
             assert row.evaluate("e=>e.getBoundingClientRect().right<=innerWidth") and access.evaluate("e=>e.getBoundingClientRect().right<=innerWidth")
             page.evaluate("""() => window.TmuxSidebar.hosts.push(
                 {kind:'fed',panes:[{number:618,provider:'codex',title:'duplicate'}]},
@@ -353,6 +380,7 @@ def main():
             row.get_by_role("button",name="移除机器人",exact=True).click()
             expect(page.locator("#ts-bots")).to_contain_text("还没有登记外部机器人")
             expect(access).to_be_hidden()
+            assert not key.input_value() and not access.input_value()
             expect(page).to_have_url(base+"/home")
             page.locator("#ts-close").click()
             expect(page.locator("#ts-dialog")).not_to_be_visible()

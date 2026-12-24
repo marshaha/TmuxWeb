@@ -43,6 +43,10 @@ class Params(BaseModel, extra="forbid", strict=True):
     pass
 
 
+class RotateToken(Params):
+    revision: str = Field(pattern=r"^[0-9a-f]{24}$")
+
+
 class Target(Params):
     target: str = Field(pattern=r"^#[1-9][0-9]{0,4}$")
 
@@ -287,6 +291,20 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
             return binding, pane, transport, actual
         except (OSError, RuntimeError, ValueError, KeyError):
             raise HTTPException(409, "无法验证目标 Agent 身份") from None
+
+    @app.post("/api/ext-bots/{name}/rotate-token")
+    async def rotate_token(request: Request, name: str, payload: RotateToken):
+        owner(request, name)
+        try:
+            made = await asyncio.to_thread(mailbox.rotate_token, name, payload.revision)
+        except KeyError:
+            raise HTTPException(404, "没有这个外部机器人") from None
+        except bot_mailbox.Stale:
+            raise HTTPException(409, "密钥已变更，请重新打开设置") from None
+        event = news.pop(name, None)
+        if event:
+            event.set()  # recheck credentials for long polls and WebSockets
+        return JSONResponse(made, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/ext-bots/{name}/relay")
     async def grants(request: Request, name: str):

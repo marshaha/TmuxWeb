@@ -199,6 +199,11 @@ def item(row):
 FREE = "(claimed=0 OR (needs_reply=1 AND claim_until<=?))"
 
 
+def token_revision(digest):
+    """Public optimistic concurrency marker for the settings form."""
+    return hashlib.sha256(("revision:" + digest).encode()).hexdigest()[:24]
+
+
 class Mailbox:
     def __init__(self, connection, lock):
         self.db, self.lock = connection, lock
@@ -241,6 +246,19 @@ class Mailbox:
         return {"name": name, "token": token, "webhook_url": webhook_url, "webhook_secret": secret,
                 "notify_email": notify_email}
 
+    def rotate_token(self, name, revision):
+        token = "twbot_" + secrets.token_hex(24)
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        with self.lock, self.db:
+            row = self.db.execute("SELECT token_hash FROM ext_bots WHERE name=?", (name,)).fetchone()
+            if not row:
+                raise KeyError(name)
+            if (token_revision(row[0]) != revision or not self.db.execute(
+                    "UPDATE ext_bots SET token_hash=?, seen=0 WHERE name=? AND token_hash=?",
+                    (digest, name, row[0])).rowcount):
+                raise Stale()
+        return dict(name=name, token=token, revision=token_revision(digest))
+
     def set_notify(self, name, notify_email):
         notify_email = checked_email(notify_email)
         with self.lock:
@@ -265,14 +283,17 @@ class Mailbox:
     def listing(self):
         with self.lock:
             rows = self.db.execute("""
-                SELECT b.name, b.webhook_url, b.created, b.seen, b.notify_email,
+                SELECT b.name, b.token_hash, b.webhook_url, b.created, b.seen, b.notify_email,
                        (SELECT COUNT(*) FROM ext_requests r WHERE r.bot=b.name AND r.answered=0
                             AND (r.needs_reply=1 OR (r.delivered=0 AND r.claimed=0))) AS waiting,
                        COALESCE((SELECT r.notify_error FROM ext_requests r WHERE r.bot=b.name
                             ORDER BY r.rowid DESC LIMIT 1), '') AS notify_error,
                        COALESCE((SELECT MAX(r.notified) FROM ext_requests r WHERE r.bot=b.name), 0) AS notified
                 FROM ext_bots b ORDER BY b.name""").fetchall()
-        return [dict(row) for row in rows]
+        bots = [dict(row) for row in rows]
+        for bot in bots:
+            bot["revision"] = token_revision(bot.pop("token_hash"))
+        return bots
 
     def verify(self, name, token):
         bot = self.get(name) if TOKEN.fullmatch(token or "") else None
