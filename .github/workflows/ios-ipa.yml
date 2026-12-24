@@ -1,10 +1,6 @@
 name: ios-ipa
 
 on:
-  push:
-    paths:
-      - "clients/ios/**"
-      - ".github/workflows/ios-ipa.yml"
   workflow_dispatch:
 
 permissions:

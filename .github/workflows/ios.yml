@@ -1,14 +1,6 @@
 name: ios
 
 on:
-  push:
-    paths:
-      - "clients/ios/**"
-      - ".github/workflows/ios.yml"
-  pull_request:
-    paths:
-      - "clients/ios/**"
-      - ".github/workflows/ios.yml"
   workflow_dispatch:
 
 permissions:
