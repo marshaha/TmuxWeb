@@ -55,14 +55,21 @@ def main():
                 if url.path == "/api/translate":
                     data = req.request.post_data_json
                     calls.append(data)
-                    if data["text"] == "等一下":
+                    if data["text"] in ("等一下","直接发送"):
                         held.append(req)
                         return
-                    if data["text"] == "测试失败":
+                    if data["text"] == "回执丢失":
+                        return req.fulfill(json={"text":"Once only."})
+                    if data["text"] == "禁止翻译":
+                        return req.fulfill(status=400,json={"detail":"内容不可翻译"})
+                    if data["text"] == "测试失败" or (data["text"] == "反复失败" and
+                            sum(c["text"]=="反复失败" for c in calls)<=4):
                         return req.fulfill(status=502,json={"detail":"翻译失败"})
                     return req.fulfill(json={"text":"## 编译通过\n\n- **结果** <b>文本</b>\n\n```py\nprint(1)\n```\n\n| A | B |\n|---|---|\n|1|2|\n\n[新链接](https://invalid.test/) ![图](https://invalid.test/i)" if data["target"]=="zh" else "Please test."})
                 if method=="POST" and url.path.endswith(("/input","/queue")):
                     writes.append(req.request.post_data_json)
+                    if writes[-1]["text"]=="Once only.":
+                        return req.fulfill(status=502,json={"detail":"Unknown delivery"})
                     return req.fulfill(json={"submitted":True,"pending":1})
                 if url.path in ("/","/api/hosts") or url.path.startswith("/assets/") or url.path.endswith(("/transcript","/models")):
                     response = client.request(method,url.path,params=url.query)
@@ -204,6 +211,11 @@ def main():
                 assert len(calls)==count and writes[-1]["text"]=="/help"
             control=page.locator('#tr-chat-options')
             expect(control).to_be_visible()
+            assert control.evaluate("""b=>{
+                const pill=getComputedStyle(b,'::before');
+                return parseFloat(pill.height)<=b.clientHeight*2/3+0.1 &&
+                       parseFloat(pill.borderRadius)>b.clientHeight/2 && b.clientHeight>=24;
+            }""")
             assert control.evaluate("b=>b.offsetHeight<=document.getElementById('attach').offsetHeight")
             assert control.evaluate("""b=>b.scrollWidth<=b.clientWidth+1 && b.parentElement.scrollWidth<=b.parentElement.clientWidth+1""")
             control.click()
@@ -255,11 +267,57 @@ def main():
             chat.locator('[type=submit]').click()
             expect(chat).to_have_count(0)
             before=len(writes)
+            def sent(response):
+                return response.request.method=="POST" and response.url.endswith(("/input","/queue"))
+
             field.fill("直接发送")
-            page.locator("#send").click()
+            with page.expect_request(lambda r:r.url.endswith("/translate")):
+                page.locator("#send").click()
             expect(field).to_have_value("")
             expect(preview).to_have_count(0)
+            pending=page.locator(".pending").filter(has_text="直接发送")
+            expect(pending.locator(".tr-delivery")).to_have_text("翻译中…")
+            assert len(writes)==before
+            field.fill("下一条草稿")
+            with page.expect_response(sent):
+                held[-1].fulfill(json={"text":"Please test."})
+            expect(field).to_have_value("下一条草稿")
             assert len(writes)==before+1 and writes[-1]["text"]=="Please test."
+            if width==1440:
+                field.fill("直接发送")
+                with page.expect_request(lambda r:r.url.endswith("/translate")):
+                    page.locator("#send").click()
+                field.fill("回执丢失")
+                page.locator("#send").click()
+                expect(page.locator(".tr-delivery").filter(has_text="等待翻译")).to_have_count(1)
+                assert not any(c["text"]=="回执丢失" for c in calls)
+                held[-1].fulfill(json={"text":"First."})
+                failed=page.locator(".tr-delivery.failed")
+                expect(failed).to_contain_text("发送未确认")
+                assert [w["text"] for w in writes[-2:]]==["First.","Once only."]
+                before+=2
+                failed.locator("[data-tr-dismiss]").click()
+            if width==390:
+                field.fill("反复失败")
+                page.locator("#send").click()
+                failed=page.locator(".tr-delivery.failed")
+                expect(page.locator(".tr-delivery")).to_contain_text("翻译重试")
+                expect(failed).to_be_visible(timeout=10000)
+                assert sum(c["text"]=="反复失败" for c in calls)==4 and len(writes)==before+1
+                assert failed.evaluate("""b=>[b,...b.querySelectorAll("button")].every(n=>
+                    n.scrollWidth<=n.clientWidth+1 && n.getBoundingClientRect().right<=innerWidth)""")
+                field.fill("保留草稿")
+                with page.expect_response(sent):
+                    failed.locator("[data-resend]").click()
+                expect(field).to_have_value("保留草稿")
+                assert len(writes)==before+2 and writes[-1]["text"]=="Please test."
+                before+=1
+                field.fill("禁止翻译")
+                page.locator("#send").click()
+                expect(failed).to_contain_text("内容不可翻译")
+                failed.locator("[data-tr-dismiss]").click()
+                expect(failed).to_have_count(0)
+                assert sum(c["text"]=="禁止翻译" for c in calls)==1 and len(writes)==before+1
             control.click()
             chat.locator('[name=review]').select_option('preview')
             chat.locator('[type=submit]').click()
@@ -276,7 +334,8 @@ def main():
                 page.goto("http://tmuxweb.test/?pane=%255",wait_until="domcontentloaded")
                 expect(control).to_be_visible()
                 field.fill("其他对话默认直接发送")
-                page.locator("#send").click()
+                with page.expect_response(sent):
+                    page.locator("#send").click()
                 expect(field).to_have_value("")
                 expect(preview).to_have_count(0)
                 assert writes[-1]["text"]=="Please test."
