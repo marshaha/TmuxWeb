@@ -23,13 +23,21 @@ def main():
               const host = document.createElement('section');
               host.id = 'interaction-inline';
               document.body.append(host);
-              host.append(doc.getElementById('native-form'),doc.getElementById('prompt-card'));
+              host.append(doc.getElementById('native-form'),doc.getElementById('prompt-card'),doc.getElementById('terminal-position'));
               window.posts = [];
+              window.keys = [];
+              window.reads = 0;
               window.fetch = async (url, init) => {
+                if (url.endsWith('/key')) {
+                  const {key}=JSON.parse(init.body);
+                  keys.push([url,key]);
+                  return {ok:true,json:async()=>({status:'sent',pane:'%4',key})};
+                }
                 if (init.method === 'POST') {
                   posts.push(JSON.parse(init.body));
                   throw Error('lost acknowledgement');
                 }
+                reads++;
                 if (!window.reply) throw Error('connection interrupted');
                 return {ok:true,json:async () => structuredClone(window.reply)};
               };
@@ -40,7 +48,7 @@ def main():
               window.check = () => TmuxNativeForm.focusRequest('%4','first');
             }""", html)
             page.add_style_tag(content="body{display:block!important;margin:0;padding:8px} #interaction-inline{display:block!important} #prompt-card{position:static!important}")
-            for script in ("native-form", "prompt-card"):
+            for script in ("terminal-selection", "native-form", "prompt-card"):
                 page.add_script_tag(path=WEB / "assets" / (script + ".js"))
             page.evaluate("TmuxNativeForm.sync('%4',null,true,true,'Codex')")
             def check_size():
@@ -51,10 +59,19 @@ def main():
             send = page.locator('#native-form button[type=submit]')
             recheck = page.locator('#native-recheck')
             choice.tap() if width == 390 else choice.click()
+            manual = page.locator('#native-command-key')
+            expect(manual).to_have_text("直接按 Esc · 拒绝")
+            check_size()
             for response in (None, {"status": "unavailable"}, {"status": "closed"}):
                 page.evaluate("value => { window.reply = value; check(); }", response)
                 expect(send).to_be_disabled()
                 expect(choice).to_be_checked()
+                if response and response["status"]=="closed":
+                    expect(manual).to_be_hidden()
+                else:
+                    expect(manual).to_be_enabled()
+                    expect(choice).to_be_enabled()
+                    expect(manual).to_have_text("直接按 Esc · 拒绝")
                 expect(recheck).to_be_visible()
                 check_size()
                 page.evaluate("window.reply = live")
@@ -65,11 +82,27 @@ def main():
             expect(recheck).to_be_visible()
             recheck.click()
             expect(send).to_be_disabled()
+            expect(manual).to_be_hidden()
             assert page.evaluate("posts.length === 1 && posts[0].answers.decision.indices[0] === 1")
             page.evaluate("live.form.revision = 'second'")
             recheck.click()
             expect(send).to_be_enabled()
             expect(choice).not_to_be_checked()
+            page.evaluate("window.reply=null; TmuxNativeForm.focusRequest('%4','second')")
+            expect(manual).to_be_visible()
+            expect(manual).to_be_disabled()
+            choice.click()
+            once=page.locator('#native-form input').first
+            once.tap() if width==390 else once.click()
+            expect(once).to_be_checked()
+            expect(manual).to_have_text("直接按 Y · 仅批准一次")
+            check_size()
+            count=page.evaluate("reads")
+            assert page.evaluate("keys.length===0")
+            manual.tap() if width==390 else manual.click()
+            expect(manual).to_be_hidden()
+            assert page.evaluate("keys") == [["/api/panes/%254/key","y"]]
+            assert page.evaluate("reads")==count
             page.evaluate("""async () => {
               await TmuxNativeForm.sync('',null);
               window.card = {revision:'r1',screen_revision:'s',source:'codex_command_approval',
@@ -86,6 +119,41 @@ def main():
             page.evaluate("TmuxPrompt.observeCodexScreen('%4','s',card,true)")
             expect(decline).to_be_checked()
             expect(page.locator('#prompt-card-confirm')).to_be_enabled()
+            page.evaluate("""() => {
+              TmuxPrompt.refresh();
+              TmuxPrompt.start(()=>'%4',()=>null,()=>{},null,()=>{},()=>true);
+              window.screenOnly = {revision:'screen-raw',source:'codex_screen_notice',kind:'notice',
+                read_only:true,choices:['仅批准这一次','拒绝，返回 Codex'],selected:0,hint:'$ printf hello',options:[]};
+              TmuxPrompt.observeCodexScreen('%4','raw',screenOnly,false,true);
+            }""")
+            expect(decline).to_be_enabled()
+            decline.tap() if width==390 else decline.click()
+            confirm=page.locator('#prompt-card-confirm')
+            expect(confirm).to_have_text('直接按 Esc · 拒绝')
+            before=page.evaluate("reads")
+            confirm.tap() if width==390 else confirm.click()
+            expect(page.locator('#prompt-card')).to_be_hidden()
+            assert page.evaluate("keys") == [["/api/panes/%254/key","y"],["/api/panes/%254/key","Escape"]]
+            assert page.evaluate("reads")==before
+            page.evaluate("""() => {
+              TmuxPrompt.refresh();
+              TmuxPrompt.start(()=>'%4',()=>null,()=>{},null,()=>{},()=>false);
+              TmuxPrompt.observeCodexScreen('%4','raw',screenOnly);
+            }""")
+            expect(page.locator('#prompt-card input')).to_have_count(0)
+            expect(confirm).to_be_hidden()
+            page.evaluate("""() => {
+              TmuxPrompt.refresh();
+              TmuxPrompt.start(()=>'%4',()=>card,()=>{},null,()=>{},()=>true);
+              TmuxPrompt.observeCodexScreen('%4','s',card,true);
+            }""")
+            decline.click()
+            other=page.locator('#prompt-card-key')
+            expect(other).to_have_text('直接按 Esc · 拒绝')
+            check_size()
+            other.click()
+            expect(page.locator('#prompt-card')).to_be_hidden()
+            assert page.evaluate("keys.length === 3 && keys[2][1] === 'Escape'")
             assert not failures, failures
             page.close()
             print(f"{width}px pass", flush=True)

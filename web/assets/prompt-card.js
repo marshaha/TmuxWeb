@@ -27,6 +27,25 @@
   let tickTimer = 0;
   let reshowAt = 0;
 
+  function directCard(data) {
+    if (!canUseTerminal?.() || !window.TmuxTerminalSelection?.commandKey) return data;
+    if (data?.source === 'codex_screen_notice' && data.revision === 'screen-' + observedScreen &&
+        [2,3].includes(data.choices?.length)) {
+      data = {...data, source:'codex_command_approval', screen_revision:observedScreen,
+        options:data.choices.map((label,i)=>({label,description:i===0?data.hint:''}))};
+    }
+    if (!codexCard(data) || data.position || ![2,3].includes(data.options?.length)) return data;
+    if (data.verified && !data.options.some(o=>o.native_only)) return data;
+    return {...data, shortcut:true, title:'Codex 命令审批',
+      hint:data.verified?'选好后确认。记住前缀将直接发送 P。':'确认后直接发送快捷键到当前窗格。请确认仍是这条命令。'};
+  }
+
+  function directKey(data, index, manualKey=false) {
+    if (!codexCard(data) || !data.options[index] || ![2,3].includes(data.options.length)) return '';
+    if (!manualKey && (!data.shortcut || (data.verified && !data.options[index].native_only))) return '';
+    return index === 0 ? 'y' : index === data.options.length-1 ? 'Escape' : 'p';
+  }
+
   function actionable(data) {
     if (codexCard(data) && data.read_only === false && data.position?.confirm_cache === true &&
         data.position.command_revision && data.position.command_revision === data.screen_revision) return true;
@@ -42,7 +61,7 @@
 
   function pauseApproval(on) {
     suspended = on;
-    $('confirm').disabled = on;
+    $('confirm').disabled = on && !directKey(current,cursor);
     $('recheck').hidden = !on;
     $('state').textContent = on ? '核对中断，选择已保留。' : '';
     onNavigation?.();
@@ -50,7 +69,7 @@
 
   function observeCodexScreen(pane, screen, notice = null, checked = false, unavailable = false) {
     if (pane !== paneNow()) return;
-    if (unavailable && codexCard(current) && (!screen || screen === current.screen_revision)) {
+    if (unavailable && !notice && codexCard(current) && (!screen || screen === current.screen_revision)) {
       if (!suspended) pauseApproval(true);
       return;
     }
@@ -108,10 +127,24 @@
   }
 
   function paintCursor() {
-    const terminal = codexCard(current) && (!actionable(current) || (current.options[cursor]?.native_only && !current.position));
+    const key = directKey(current,cursor);
+    const alternate = $('key');
+    if (alternate) {
+      const fallback = !key && actionable(current) && canUseTerminal?.() &&
+        window.TmuxTerminalSelection?.commandKey && directKey(current,cursor,true);
+      alternate.hidden = !fallback;
+      alternate.textContent = !fallback ? '' : fallback === 'y' ? '直接按 Y · 仅批准一次' :
+        fallback === 'p' ? '直接按 P · 记住前缀' : '直接按 Esc · 拒绝';
+    }
+    const terminal = !key && codexCard(current) && (!actionable(current) || (current.options[cursor]?.native_only && !current.position));
     const remember = codexCard(current) && current.options.length === 3 && cursor === 1 && !terminal;
     $('confirm').textContent = terminal ? '在 Codex 中确认' : remember ? '批准并记住前缀' : '确认选择';
     $('confirm').setAttribute('aria-label', terminal ? '在 Codex 中确认' : remember ? '批准并记住前缀' : '确认当前选项');
+    if (key) {
+      const label = key === 'y' ? '直接按 Y · 仅批准一次' : key === 'p' ? '直接按 P · 记住前缀' : '直接按 Esc · 拒绝';
+      $('confirm').textContent = label;
+      $('confirm').setAttribute('aria-label',label);
+    }
     [...$('options').children].forEach((button, index) => {
       const selected = (actionable(current) || codexCard(current)) && index === cursor;
       const radio = button.querySelector?.('input[type="radio"]');
@@ -125,6 +158,7 @@
 
   function render(data, screen = []) {
     cancelTimeout();
+    data = directCard(data);
     // A manual refresh can finish just after the user selects an option.
     if (!data.revision || data.revision !== current?.revision) cursor = data.selected || 0;
     current = data;
@@ -198,11 +232,12 @@
 
     const followup = data.source === 'codex_followup';
     const screenOnly = data.source === 'codex_screen_notice';
+    const fromScreen = data.shortcut && !data.verified;
     if (screenOnly) $('title').textContent = '命令等待终端审批';
-    $('terminal').textContent = screenOnly ? '在终端审批' : followup ? '展开终端作答' : '实时作答';
+    $('terminal').textContent = screenOnly || fromScreen ? '在终端审批' : followup ? '展开终端作答' : '实时作答';
     const list = $('options');
     list.innerHTML = '';
-    const approval = codexCard(data) && actionable(data);
+    const approval = codexCard(data) && (actionable(data) || data.shortcut);
     list.setAttribute('role', approval ? 'radiogroup' : 'listbox');
     if (approval) list.removeAttribute('aria-multiselectable');
     else list.setAttribute('aria-multiselectable', String(data.kind === 'multi'));
@@ -233,7 +268,7 @@
         text.appendChild(description);
       }
       button.appendChild(text);
-      if (codexCard(data) && (!actionable(data) || (option.native_only && !data.position))) {
+      if (!data.shortcut && codexCard(data) && (!actionable(data) || (option.native_only && !data.position))) {
         const link = document.createElement('span');
         link.className = 'prompt-meta';
         link.textContent = '实时确认 ›';
@@ -387,14 +422,20 @@
     }
   }
 
-  async function submit(action) {
+  async function submit(action, manualKey=false) {
     const pane = paneNow(), saved = current, screen = currentScreen, version = epoch;
     const selected = cursor;
+    const key = Number.isInteger(action.index) && directKey(saved,action.index,manualKey);
+    if (manualKey && !key) return;
     const guarded = codexCard(saved) && saved.position && actionable(saved) && Number.isInteger(action.index) &&
       (!saved.verified || saved.options[action.index]?.native_only);
     const viaTerminal = !guarded && codexCard(saved) && Number.isInteger(action.index) &&
       (!actionable(saved) || saved.options[action.index]?.native_only);
-    if (suspended || !pane || (!actionable(saved) && !viaTerminal) || sending) return;
+    if (key && (!canUseTerminal?.() || document.getElementById('native-form')?.hasAttribute('data-open'))) {
+      notify?.('当前窗格不能直接按键，请查看当前请求');
+      return;
+    }
+    if ((suspended && !key) || !pane || (!actionable(saved) && !viaTerminal) || sending) return;
     sending = true;
     reading?.abort();
     reading = null;
@@ -403,10 +444,18 @@
     if (action.key && saved.question_count > 1) {
       render({kind: 'navigating', title: '正在切换题目…', options: []});
       $().focus({preventScroll: true});
-    } else render({kind: 'navigating', title: viaTerminal ? '正在核对终端…' : '正在提交，请稍候…', options: []});
+    } else render({kind: 'navigating', title: key ? '正在发送按键…' : viaTerminal ? '正在核对终端…' : '正在提交，请稍候…', options: []});
     const request = new AbortController();
     const deadline = setTimeout(() => request.abort(), 30000);
     try {
+      if (key) {
+        await window.TmuxTerminalSelection.commandKey(pane,key);
+        if (epoch !== version || paneNow() !== pane) return;
+        manual = false;
+        hide();
+        notify?.('已发送快捷键，等待 Codex 更新');
+        return;
+      }
       if (guarded) {
         await window.TmuxTerminalSelection.confirmCommand(pane, saved.position, action.index);
         if (epoch !== version || paneNow() !== pane) return;
@@ -454,7 +503,7 @@
     } catch (error) {
       if (epoch === version && paneNow() === pane) {
         manual = true;
-        const hint = request.signal.aborted ? '请求超时，请先核对当前状态。' : error.message;
+        const hint = key ? '按键结果未知，请查看当前画面，勿重复发送。' : request.signal.aborted ? '请求超时，请先核对当前状态。' : error.message;
         render({kind: 'screen', title: '请重新查看当前交互', hint, options: []}, screen);
         $('recheck').disabled = false;
         $('recheck').hidden = false;
@@ -495,13 +544,14 @@
     bound = true;
     $('recheck').onclick = () => inspect(paneNow, '', 0, false, true);
     $('confirm').onclick = () => submit({index: cursor});
+    if ($('key')) $('key').onclick = () => submit({index: cursor},true);
     $('close').onclick = () => {
       suppressed = current?.revision || lastStatus;
       reshowAt = Infinity;
       refresh(false);
     };
     $('terminal').onclick = () => {
-      if (['codex_screen_notice', 'codex_followup'].includes(current?.source)) openInlineTerminal();
+      if (current?.shortcut || ['codex_screen_notice', 'codex_followup'].includes(current?.source)) openInlineTerminal();
       else document.getElementById('chat-reply-panel')?.dispatchEvent(new Event('open-reply'));
     };
     $('nav').addEventListener('click', event => {

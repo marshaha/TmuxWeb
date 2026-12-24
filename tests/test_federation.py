@@ -600,6 +600,16 @@ class TransportWriteTests(unittest.TestCase):
         transport.send_key("a1b2c3d4e5f60718~%12", "Escape")
         self.assertEqual(seen, [("%12", "hi", True), ("%12", "Escape")])
 
+    def test_federated_shortcut_uses_one_write_even_after_timeout(self):
+        from unittest.mock import patch
+        client = federation.FedClient("http://first", "http://second", "test-token", 1)
+        client._read_url = "http://first"
+        with patch.object(client, "ping"), patch("urllib.request.urlopen", side_effect=TimeoutError()) as post:
+            with self.assertRaises(federation.FederationError):
+                client.key("%12", "y")
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(json.loads(post.call_args.args[0].data), {"key": "y"})
+
     def test_file_helpers_route_through_the_child_api(self):
         transport = federation.FedTransport(self.node())
         calls = []

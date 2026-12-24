@@ -652,8 +652,9 @@ class FedClient:
 
     def key(self, pane_id: str, key: str) -> dict:
         body = json.dumps({"key": key}).encode()
-        return self._call("POST", f"/api/fed/panes/{urllib.parse.quote(pane_id, safe='')}/key",
-                          body, {"Content-Type": "application/json"})
+        # Decide the route before writing. A lost response must not press the same key twice.
+        return self._post_once(f"/api/fed/panes/{urllib.parse.quote(pane_id, safe='')}/key",
+                               body, self.timeout)
 
     def files(self, path: str = "", hidden: bool = False, limit: int = 2000) -> dict:
         query = urllib.parse.urlencode({"path": path, "hidden": int(bool(hidden)), "limit": int(limit)})

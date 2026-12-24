@@ -7,17 +7,47 @@
   const send = form.querySelector('button');
   const recheck = document.getElementById('native-recheck');
   let paused = false, missingAt = 0;
+  const shortcut = document.createElement('button');
+  shortcut.type = 'button';
+  shortcut.id = 'native-command-key';
+  shortcut.hidden = true;
+  send.after(shortcut);
+  function canPress() {
+    return access === 'owner' && current?.provider === 'Codex' && current.approval_type === 'command'
+      && queue.length === 1 && current.questions.length === 1 && current.questions[0].id === 'decision'
+      && current.questions[0].choices.length === 2 && !uncertain.has(current.revision)
+      && !!window.TmuxTerminalSelection?.commandKey;
+  }
+  function chosenKey() {
+    if (prefixInput?.checked) return 'p';
+    return ['y','Escape'][draft.decision?.indices?.[0]];
+  }
+  function updateShortcut() {
+    const key = chosenKey();
+    shortcut.hidden = !canPress() || (!key && !paused);
+    shortcut.disabled = !key || busy;
+    shortcut.textContent = !key ? '选好后直接按键' : key === 'y' ? '直接按 Y · 仅批准一次'
+      : key === 'p' ? '直接按 P · 记住前缀' : '直接按 Esc · 拒绝';
+  }
   const uncertain = new Set();
   function lock(locked) {
     paused = locked;
+    shortcut.hidden = true;
+    send.hidden = false;
     chooser.disabled = locked;
     send.disabled = locked;
     for (const group of fields.children) group.disabled = locked;
+    if (!locked) updateShortcut();
   }
-  function pause(message) {
+  function pause(message, allowShortcut = false) {
     lock(true);
     recheck.hidden = false;
-    note.textContent = message;
+    if (allowShortcut && canPress()) {
+      for (const group of fields.children) group.disabled = false;
+      send.hidden = true;
+      updateShortcut();
+      note.textContent = '暂时无法读取原生请求。直接按键会发到当前窗格，请确认仍是这条命令。';
+    } else note.textContent = message;
   }
   function markUncertain(revision) {
     uncertain.add(revision);
@@ -166,7 +196,8 @@
     recheck.hidden = true;
     form.hidden = false;
     box.hidden = false;
-    note.textContent = provider === 'Codex' && next.kind !== 'approval' ? '可先改选。提交后，答案会作为聊天消息发回本轮对话。' : '可修改选项，确认后提交';
+    note.textContent = canPress() ? '提交审批决定会核对请求。直接按键会发到当前窗格。' :
+      provider === 'Codex' && next.kind !== 'approval' ? '可先改选。提交后，答案会作为聊天消息发回本轮对话。' : '可修改选项，确认后提交';
     box.toggleAttribute('data-command',next.approval_type==='command');
     if (uncertain.has(next.revision)) resume();
     markOpen(next.revision);
@@ -184,11 +215,34 @@
     } finally { clearTimeout(timer); }
   }
   form.addEventListener('change', () => {
+    if (!paused || !shortcut.hidden) updateShortcut();
     if (prefixInput) send.textContent = prefixInput.checked ? '批准并记住前缀' : '提交审批决定';
   });
   form.addEventListener('keydown', event => {
     if (event.key === 'Enter' && event.target.matches('input')) event.preventDefault();
   });
+  shortcut.onclick = async () => {
+    const key = chosenKey();
+    if (shortcut.hidden || busy || !canPress() || !key || !pane) return;
+    const revision = current.revision, version = ++epoch;
+    reading = false;
+    busy = true;
+    lock(true);
+    recheck.hidden = true;
+    note.textContent = '正在发送按键…';
+    try {
+      await window.TmuxTerminalSelection.commandKey(pane,key);
+      if (version !== epoch) return;
+      completed = revision;
+      current = null;
+      storeDraft(revision,null);
+      status('已发送快捷键，等待 Codex 更新');
+    } catch {
+      if (version === epoch) markUncertain(revision);
+    } finally {
+      if (version === epoch) busy = false;
+    }
+  };
   form.onsubmit = async event => {
     event.preventDefault();
     if (event.submitter !== send || busy || paused || !current) return;
@@ -221,13 +275,13 @@
         lock(false);
         note.textContent = '请检查各题的选择';
       } else if (result.status === 'unavailable') {
-        pause('暂时无法核对请求，选择已保留。请重新核对。');
+        pause('暂时无法核对请求，选择已保留。请重新核对。', true);
       } else {
         markUncertain(revision);
       }
     } catch (error) {
       if (version === epoch) {
-        if (prefix && error.beforeSubmit) pause(error.message);
+        if (prefix && error.beforeSubmit) pause(error.message, true);
         else {
           markUncertain(revision);
           if (prefix) note.textContent = error.message;
@@ -237,6 +291,7 @@
     finally {
       if (version === epoch) {
         busy = false;
+        if (!shortcut.hidden) updateShortcut();
         chooser.disabled = paused && !!current;
         if (queue.length > 1 && completed === revision) {
           lastRead = 0;
@@ -301,11 +356,12 @@
           } else {
             current = selected;
             if (paused) resume();
+            else updateShortcut();
           }
         }
         if (requested) target = null;
       } else if (current && result.status !== 'closed') {
-        pause('暂时无法核对请求，选择已保留。连接恢复后会自动核对。');
+        pause('暂时无法核对请求，选择已保留。连接恢复后会自动核对。', !missingAt);
       } else if (current && (!missingAt || Date.now() - missingAt < 3000)) {
         // A single capture during a resize can lose the live footer.
         missingAt ||= Date.now();
@@ -320,7 +376,7 @@
       }
     } catch {
       if (version !== epoch || busy || completed) return;
-      if (current) pause('读取中断，选择已保留。连接恢复后会自动核对。');
+      if (current) pause('读取中断，选择已保留。连接恢复后会自动核对。', !missingAt);
       else if (signal && signal.source !== 'codex_screen_notice') status('暂时无法核对题目，请查看实时终端');
     } finally {
       if (version === epoch) {

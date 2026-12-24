@@ -1,5 +1,6 @@
-"""Recognize a wrapped approval without a hook and open Codex in the inline terminal."""
+"""Recognize a wrapped approval without a hook and confirm a manually selected shortcut."""
 from pathlib import Path
+import re
 import sys
 from urllib.parse import unquote, urlsplit
 
@@ -96,11 +97,11 @@ def main():
                 fixture.tmux.output = ("Would you like to run the following command?\n"
                                        "Environment: local\nReason: 发布已测试的版本\n" + approval)
                 card = page.locator("#interaction-inline #prompt-card")
-                expect(card.get_by_text("命令等待终端审批")).to_be_visible(timeout=16000)
+                expect(card.get_by_text("Codex 命令审批")).to_be_visible(timeout=16000)
                 expect(card).to_contain_text(cmd)
-                expect(card.get_by_role("radio")).to_have_count(0)
+                expect(card.get_by_role("radio")).to_have_count(3)
                 expect(card.get_by_role("option")).to_have_count(0)
-                expect(card.get_by_text("仅批准这一次", exact=False)).to_have_count(0)
+                expect(card.get_by_role("radio").first).to_be_checked()
                 expect(card.locator("#prompt-card-timeout")).to_be_empty()
                 expect(page.locator("#agent-progress-label")).to_have_text("等待命令审批")
                 expand = card.get_by_role("button", name="在终端审批")
@@ -112,7 +113,7 @@ def main():
                 framed = fixture.tmux.output
                 fixture.tmux.output = framed.replace("› 1.", "  1.").replace("  2.", "› 2.")
                 expect(page.locator("#live-tail-text")).to_contain_text("› 2.")
-                expect(card.get_by_role("radio")).to_have_count(0)
+                expect(card.get_by_role("radio")).to_have_count(3)
                 fixture.tmux.output = framed
                 expect(card.get_by_role("button",name="确认当前选项")).to_be_hidden()
                 expect(inspect).to_be_hidden()
@@ -147,9 +148,9 @@ def main():
                 inspect.click()
                 card = page.locator("#interaction-inline #prompt-card")
                 expect(card.locator("#prompt-card-title")).to_have_text("Codex 命令审批")
-                options = card.get_by_role("option")
+                options = card.get_by_role("radio")
                 expect(options).to_have_count(3)
-                expect(options.nth(1)).to_contain_text(cmd)
+                expect(options.nth(1)).to_have_accessible_name(re.compile("批准并记住命令前缀"))
                 for option in options.all():
                     expect(option).to_be_enabled()
                     assert option.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
@@ -161,7 +162,7 @@ def main():
                 fixture.tmux.output = approval
                 expect(inspect).to_have_text("查看命令审批", timeout=12000)
                 inspect.click()
-                expect(options.nth(1)).to_contain_text("实时确认")
+                expect(options.nth(1)).to_be_enabled()
                 if width == 390:
                     options.nth(1).tap()
                 else:
@@ -169,11 +170,12 @@ def main():
                 panel = page.locator("#interaction-inline #chat-reply-panel")
                 expect(panel).to_be_hidden()
                 assert not submissions and not fixture.tmux.keys
-                card.get_by_role("button",name="在 Codex 中确认").click()
-                expect(panel.locator("iframe")).to_be_visible()
-                expect(panel).to_contain_text("批准并记住命令前缀")
-                assert not submissions and not fixture.tmux.keys
-                panel.get_by_role("button", name="收起").click()
+                direct = card.get_by_role("button",name="直接按 P · 记住前缀")
+                with page.expect_response(lambda response:response.url.endswith('/key')):
+                    direct.tap() if width==390 else direct.click()
+                expect(panel).to_be_hidden()
+                assert not submissions and fixture.tmux.keys == [("%4", "p")]
+                fixture.tmux.keys.clear()
                 session, request, _, title, detail = observation("codex", "PermissionRequest", {
                     "session_id": "session", "turn_id": f"test-{width}", "tool_name": "Bash",
                     "tool_input": {"command": cmd}})
@@ -186,7 +188,7 @@ def main():
                 radios = card.get_by_role("radio")
                 expect(radios).to_have_count(3, timeout=15000)
                 expect(card.get_by_role("radiogroup")).to_be_visible()
-                expect(card.locator("#prompt-card-hint")).to_contain_text("选好后点「确认选择」")
+                expect(card.locator("#prompt-card-hint")).to_contain_text("选好后确认",timeout=14000)
                 decline = card.get_by_role("radio", name="拒绝，返回 Codex")
                 once = card.get_by_role("radio", name="仅批准这一次", exact=False)
                 decline.tap() if width == 390 else decline.click()

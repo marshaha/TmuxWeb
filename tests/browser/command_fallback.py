@@ -52,6 +52,7 @@ def main():
             choice = radios.nth(1)
             choice.tap() if width==390 else choice.click()
             expect(choice).to_be_checked()
+            expect(card.locator("#prompt-card-key")).to_have_text("直接按 P · 记住前缀")
             button = card.get_by_role("button",name="批准并记住前缀")
             expect(button).to_be_visible()
             assert card.evaluate("""el => el.scrollWidth <= el.clientWidth+1 &&

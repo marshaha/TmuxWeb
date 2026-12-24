@@ -201,5 +201,23 @@
       clearTimeout(deadline);
     }
   }
-  window.TmuxTerminalSelection = {sync, clear, confirmCommand, generation: () => generation};
+  // A user-initiated Codex shortcut is one terminal key, never a sequence or a retry.
+  async function commandKey(pane, key) {
+    if (!pane || !['y','p','Escape'].includes(key)) throw Error('没有可用的快捷键');
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 12000);
+    generation++;
+    try {
+      const response = await fetch('/api/panes/' + encodeURIComponent(pane) + '/key', {
+        method:'POST', credentials:'same-origin', signal:controller.signal,
+        headers:{'Content-Type':'application/json'}, body:JSON.stringify({key})
+      });
+      const result = await response.json();
+      if (!response.ok || result.status !== 'sent' || result.key !== key || result.pane !== pane)
+        throw Error('按键结果未知，请查看当前画面，勿重复发送。');
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+  window.TmuxTerminalSelection = {sync, clear, confirmCommand, commandKey, generation: () => generation};
 })();

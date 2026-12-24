@@ -201,7 +201,9 @@
   #native-form input{flex:none;accent-color:var(--accent)}
   #native-form textarea{box-sizing:border-box;width:100%;padding:8px;font:inherit}
   #native-form button{max-width:100%;white-space:normal;overflow-wrap:anywhere;padding:6px 12px;border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--ink)}
-  #native-form button[type=submit]{background:var(--accent);color:white}
+  #native-form button[type=submit],#native-form button[hidden]+#native-command-key{background:var(--accent);color:white}
+  #native-command-key{margin-block:4px}
+  #native-form button:not([hidden])+#native-command-key{margin-inline-start:4px;max-width:calc(100% - 4px)}
   #native-form [role=status]:empty{display:none}
   #native-form .native-terminal{margin-top:6px}
   @media(max-width:600px){#native-form label,#native-form button{min-height:44px}}
@@ -582,6 +584,10 @@
   .prompt-nav button{min-width:36px;min-height:32px;padding:3px 8px;white-space:nowrap}
   #interaction-inline{display:flow-root;min-width:0}
   #interaction-inline .prompt-card{position:static;margin:8px 0 14px;max-width:none;box-shadow:none}
+  #interaction-inline .prompt-card:has(.prompt-option){max-height:none;overflow:visible}
+  #interaction-inline .prompt-card .prompt-options{flex:none}
+  #interaction-inline .prompt-option{box-sizing:border-box;min-width:0;min-height:44px}
+  #interaction-inline .prompt-foot button{max-width:100%;min-height:36px;height:auto;white-space:normal;overflow-wrap:anywhere}
   #interaction-placement{flex:none;max-width:100%;color:var(--ink);background:var(--card);border:1px solid var(--line);
     border-radius:7px;padding:3px 4px;font:inherit;font-size:12px}
   .placement-control{display:inline-flex;align-items:center;position:relative;flex:none}
@@ -677,7 +683,7 @@
     <button class="prompt-btn" type="button" data-nav="BTab" aria-label="上一题">⇤</button>
     <button class="prompt-btn" type="button" data-nav="Tab" aria-label="下一题">Tab ⇥</button>
   </div>
-  <div class="prompt-foot"><button class="prompt-btn" id="prompt-card-confirm" type="button" aria-label="确认当前选项" hidden>确认选择</button><span class="prompt-state" id="prompt-card-state" role="status"></span><button type="button" class="prompt-btn" id="prompt-card-recheck" hidden>重新核对</button><span class="prompt-timeout" id="prompt-card-timeout"></span><button class="prompt-btn" id="prompt-card-terminal" type="button">实时作答</button></div>
+  <div class="prompt-foot"><button class="prompt-btn" id="prompt-card-confirm" type="button" aria-label="确认当前选项" hidden>确认选择</button><button class="prompt-btn" id="prompt-card-key" type="button" hidden></button><span class="prompt-state" id="prompt-card-state" role="status"></span><button type="button" class="prompt-btn" id="prompt-card-recheck" hidden>重新核对</button><span class="prompt-timeout" id="prompt-card-timeout"></span><button class="prompt-btn" id="prompt-card-terminal" type="button">实时作答</button></div>
   <details class="prompt-raw" id="prompt-card-raw-wrap" hidden><summary>屏幕原文</summary><pre id="prompt-card-raw"></pre></details>
 </div>
 <section id="chat-reply-panel" class="prompt-card" hidden aria-label="实时作答">

@@ -4345,8 +4345,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
           syncProgress();
         }
         showApprovalHint(approval);
-        const notice=data.codex_position_approval || data.codex_verified_approval || (data.cursor_menu_notice?.navigation && data.cursor_menu_notice) ||
-          data.codex_screen_notice || data.cursor_menu_notice;
+        const notice=data.codex_position_approval || data.codex_verified_approval || data.codex_screen_notice || data.cursor_menu_notice;
         const cacheWait=notice?.blocking_reason==='kimi_cache_expiry';
         if(loop.cacheWait!==cacheWait){loop.cacheWait=cacheWait;syncProgress();}
         if(positionGeneration===window.TmuxTerminalSelection?.generation())
