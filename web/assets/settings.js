@@ -117,6 +117,7 @@
   .tr-options{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;min-width:0;margin:0;border:0;padding:10px 0 0;border-top:1px solid var(--line);font-size:13px}
   .tr-options legend{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
   .tr-options label,.tr-options [data-custom]:not([hidden]){display:grid;grid-template-columns:minmax(0,1fr);gap:5px;min-width:0;white-space:normal;line-height:1.55}
+  .tr-options [data-engine-model]:not([hidden]),.tr-options [data-engine-harness]:not([hidden]){display:grid;grid-template-columns:minmax(0,1fr);gap:10px;min-width:0}
   .tr-options input[type=checkbox]{flex:none}
   .tr-options [data-model-full]{overflow-wrap:anywhere;color:var(--muted);font-size:13px}
   .ts-plugin-page header .ts-btn{height:auto;min-height:36px;line-height:1.5;white-space:normal}

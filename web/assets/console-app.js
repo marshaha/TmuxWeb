@@ -5953,18 +5953,22 @@ import {marked} from '/assets/marked.esm.js?v=1';
   mountComposerFiles();
   wireChatNameRename();
   $('fav-toggle').onclick=()=>{if(state.selected)toggleFavorite(state.selected);};
+  // One target list for every session picker. Translation also accepts dsh chats
+  // (the relay can ask them); handover compression needs a real pane.
+  function agentTargets(includeDsh){
+    const hosts=new Map(state.hosts.map(h=>[h.id,h]));
+    return state.panes.filter(p=>(includeDsh||!dshPane(p.id))&&(p.provider||p.bot_chat||AGENT_COMMAND.test(p.command||'')))
+      .map(p=>{
+        const host=hosts.get(p.host_id),hostId=p.host_id||'localhost';
+        const bot=p.bot_chat?hostId+'/'+p.bot_chat.split('/')[0]:'';
+        return {id:p.id,hostId,bot,
+          label:[paneLabel(p),p.provider||p.command,p.custom_name||p.session||p.title,p.host_name||host?.name||p.host_id].filter(Boolean).join(' · ')};
+      });
+  }
+  window.TmuxTranslateTargets={targets:()=>agentTargets(true),search:searchHandoffPanes};
   window.TmuxHandoff.setup({
     api, selected:()=>state.selected,searchPanes:searchHandoffPanes,
-    targets:()=>{
-      const hosts=new Map(state.hosts.map(h=>[h.id,h]));
-      return state.panes.filter(p=>!dshPane(p.id)&&(p.provider||AGENT_COMMAND.test(p.command||'')))
-        .map(p=>{
-          const host=hosts.get(p.host_id),hostId=p.host_id||'localhost';
-          const bot=p.bot_chat?hostId+'/'+p.bot_chat.split('/')[0]:'';
-          return {id:p.id,hostId,bot,
-            label:[paneLabel(p),p.provider||p.command,p.custom_name||p.session||p.title,p.host_name||host?.name||p.host_id].filter(Boolean).join(' · ')};
-        });
-    },
+    targets:()=>agentTargets(false),
     openTarget:(id,text)=>{
       if(!state.panes.some(p=>p.id===id)) throw new Error('目标已关闭');
       if(text && state.drafts.get(id)?.trim()) throw new Error('目标已有草稿，请先处理目标草稿');

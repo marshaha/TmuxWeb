@@ -147,7 +147,7 @@ struct TranslateChatOptionsView: View {
             ? "同步到此服务器的所有设备，保留对话单独设置。"
             : "本对话设置跨设备同步。选「跟随默认」恢复全局设置。"
         if !store.prefs.original { text += "原文缓存已关闭。" }
-        text += "翻译会将正文交给插件配置的模型。"
+        text += "翻译会将正文交给插件配置的翻译服务。"
         return text
     }
 
@@ -263,6 +263,13 @@ struct TranslateSettingsView: View {
     @State private var options: TranslateOptions?
     @State private var loading = true
     @State private var loadError: String?
+    @State private var engine = "model"
+    @State private var harness = ""
+    @State private var harnessSearch = ""
+    @State private var harnessTargets: [TranslateHarnessTarget] = []
+    @State private var harnessLoaded = false
+    @State private var loadingHarness = false
+    @State private var harnessError: String?
     @State private var custom = false
     @State private var url = ""
     @State private var key = ""
@@ -303,8 +310,13 @@ struct TranslateSettingsView: View {
                     }
                 }
             } else if let options {
-                routeSection(options)
-                modelSection(options)
+                engineSection
+                if engine == "harness" {
+                    harnessSection
+                } else {
+                    routeSection(options)
+                    modelSection(options)
+                }
                 styleSection
                 toggleSection
                 promptSection(options)
@@ -333,6 +345,257 @@ struct TranslateSettingsView: View {
             model = choice
             modelChoice = ""
         }
+        .onChange(of: engine) { _, newEngine in
+            // Picker data loads only once the harness side is
+            // first shown (fill() landing on a saved harness
+            // engine counts); model mode never fetches it.
+            if newEngine == "harness" { loadHarnessTargets() }
+        }
+    }
+
+    private var engineSection: some View {
+        Section {
+            Picker("翻译引擎", selection: $engine) {
+                Text("模型线路").tag("model")
+                Text("Harness·Bot").tag("harness")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        } header: {
+            Text("翻译引擎")
+        } footer: {
+            Text(engine == "harness"
+                 ? "翻译请求发给所选 Harness / Bot 会话处理，可能占用其上下文。模型线路配置会保留，切回即恢复。"
+                 : "通过服务器配置的模型线路翻译，也可改由某个 Harness / Bot 会话翻译。")
+        }
+    }
+
+    /// Harness target picker: external bots ("ext:<name>") plus
+    /// harness panes (pane ref), the handoff compressor list
+    /// widened with ext bots. Search mirrors HandoffView
+    /// (sidebar content search, `#N` exact); unlike handoff,
+    /// filtering never moves the selection — the saved target
+    /// stays pinned in the 已选 row until another row is tapped.
+    private var harnessSection: some View {
+        let shown = filteredHarnessTargets
+        return Section {
+            LabeledContent("已选", value: selectedHarnessLabel)
+                .font(.callout)
+            if !harnessLoaded && harnessError == nil {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在读取 Harness / Bot…")
+                        .foregroundStyle(.secondary)
+                }
+            } else if let harnessError, harnessTargets.isEmpty {
+                Text(harnessError).foregroundStyle(.red)
+                Button("重试") { loadHarnessTargets(force: true) }
+            } else if harnessLoaded && harnessTargets.isEmpty {
+                Text("没有可用的 Harness 或 Bot，请先打开一个 Harness 会话或创建外部 Bot。")
+                    .foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("搜索编号、主机、会话或 Bot",
+                              text: $harnessSearch)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    if !harnessSearch.isEmpty {
+                        Button {
+                            harnessSearch = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索")
+                    }
+                }
+                if shown.isEmpty {
+                    Text("没有匹配的会话")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(Array(shown.prefix(80))) { target in
+                    Button {
+                        harness = target.id
+                    } label: {
+                        TranslateHarnessRow(
+                            target: target,
+                            selected: target.id == harness)
+                            .equatable()
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        } header: {
+            HStack {
+                Text("翻译会话")
+                Spacer()
+                Button("刷新") { loadHarnessTargets(force: true) }
+                    .font(.caption)
+                    .disabled(loadingHarness)
+            }
+        } footer: {
+            if harnessLoaded && !harnessTargets.isEmpty {
+                Text(shown.count > 80
+                     ? "共 \(harnessTargets.count) 个目标，匹配 \(shown.count) 个，仅显示前 80 个，请搜索缩小范围。支持编号、主机、Bot 名称、多词与简繁匹配。"
+                     : "共 \(harnessTargets.count) 个目标，当前显示 \(shown.count) 个。支持编号、主机、Bot 名称、多词与简繁匹配。")
+            }
+        }
+    }
+
+    private var selectedHarnessLabel: String {
+        if harness.isEmpty { return "未选择" }
+        if let target = harnessTargets.first(where: {
+            $0.id == harness
+        }) {
+            return target.label
+        }
+        // Saved target not in the current list (pane closed,
+        // bot removed, or list not loaded yet): show the raw
+        // ref so the current setting is never invisible.
+        return harnessLoaded ? "\(harness)（当前不可用）" : harness
+    }
+
+    private var filteredHarnessTargets: [TranslateHarnessTarget] {
+        let terms = PaneContentSearch.terms(from: harnessSearch)
+        guard !terms.isEmpty else { return harnessTargets }
+        return harnessTargets.filter { target in
+            terms.allSatisfy { term in
+                if PaneContentSearch.isNumberTerm(term) {
+                    return target.number.map {
+                        term == "#\($0)"
+                    } ?? false
+                }
+                return PaneContentSearch.matches(
+                    target.haystack, terms: [term])
+            }
+        }
+    }
+
+    /// One fetch per settings visit (刷新 forces another):
+    /// hosts for harness panes and the ext-bot list in
+    /// parallel, then Bot names for bot-chat panes, like
+    /// HandoffView.refreshPanesAndBotNames. An ext-bot read
+    /// failure (e.g. non-admin) only drops those rows.
+    private func loadHarnessTargets(force: Bool = false) {
+        guard force || (!harnessLoaded && !loadingHarness)
+        else { return }
+        loadingHarness = true
+        harnessError = nil
+        Task {
+            do {
+                async let hostsTask = store.api.hosts(refresh: false)
+                let extBots = try? await store.api.extBots()
+                let hosts = try await hostsTask
+                let panes = hosts
+                    .flatMap { $0.panes ?? [] }
+                    .filter { $0.isHandoffAgent }
+                let botHosts = panes.compactMap { pane -> String? in
+                    Self.botKey(pane) == nil
+                        ? nil : (pane.hostId ?? "localhost")
+                }
+                var botNames: [String: String] = [:]
+                if !botHosts.isEmpty {
+                    botNames = await store.api.handoffBotNames(
+                        hosts: botHosts)
+                }
+                var targets: [TranslateHarnessTarget] = []
+                for bot in extBots?.bots ?? [] {
+                    // Wire value is the relay mailbox ref
+                    // "ext:<name>"; the #number is display /
+                    // search only.
+                    let number = bot.number
+                    targets.append(TranslateHarnessTarget(
+                        id: "ext:\(bot.name)", number: number,
+                        label: number.map {
+                            "#\($0) · Bot · \(bot.name)"
+                        } ?? "Bot · \(bot.name)",
+                        subtitle: (bot.waiting ?? 0) > 0
+                            ? "外部 Bot · \(bot.waiting ?? 0) 条待处理"
+                            : "外部 Bot",
+                        haystack: "\(bot.name) ext:\(bot.name) "
+                            + (number.map { "#\($0) \($0) " } ?? "")
+                            + "bot 外部"))
+                }
+                for pane in panes {
+                    let label = Self.paneLabel(pane, botNames: botNames)
+                    targets.append(TranslateHarnessTarget(
+                        id: pane.id, number: pane.number,
+                        label: label,
+                        subtitle: Self.paneSubtitle(pane),
+                        haystack: Self.paneHaystack(
+                            pane, label: label, botNames: botNames)))
+                }
+                var seen: Set<String> = []
+                harnessTargets = targets.filter {
+                    seen.insert($0.id).inserted
+                }
+                harnessLoaded = true
+            } catch {
+                harnessError = error.localizedDescription
+            }
+            loadingHarness = false
+        }
+    }
+
+    /// "host/botId" for a Bot pane (web bot key), nil otherwise
+    /// — same helpers as HandoffView, kept minimal here.
+    private static func botKey(_ pane: Pane) -> String? {
+        guard let botChat = pane.botChat, !botChat.isEmpty else {
+            return nil
+        }
+        let botId = botChat.split(separator: "/").first
+            .map(String.init) ?? botChat
+        return (pane.hostId ?? "localhost") + "/" + botId
+    }
+
+    private static func botLabel(_ pane: Pane,
+                                 botNames: [String: String])
+        -> String? {
+        guard let key = botKey(pane) else { return nil }
+        let fallback = key.split(separator: "/").last
+            .map(String.init) ?? key
+        return "Bot · " + (botNames[key] ?? fallback)
+    }
+
+    /// "#N Bot · name · title" (web option label).
+    private static func paneLabel(_ pane: Pane,
+                                  botNames: [String: String]) -> String {
+        var parts: [String] = []
+        if let number = pane.number { parts.append("#\(number)") }
+        if let bot = botLabel(pane, botNames: botNames) {
+            parts.append(bot)
+        }
+        parts.append(pane.displayTitle)
+        return parts.joined(separator: " · ")
+    }
+
+    private static func paneSubtitle(_ pane: Pane) -> String {
+        var parts = [pane.hostName ?? pane.hostId, pane.session,
+                     pane.windowName, pane.provider ?? pane.command,
+                     pane.path]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+        if !pane.hasChat { parts.append("无对话记录") }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func paneHaystack(_ pane: Pane, label: String,
+                                     botNames: [String: String])
+        -> String {
+        [label, pane.customName, pane.title, pane.target,
+         pane.command, pane.provider, pane.id, pane.path,
+         pane.session, pane.window, pane.windowName,
+         pane.hostName, pane.hostId,
+         pane.number.map(String.init),
+         pane.number.map { "#\($0)" },
+         pane.number.map { (pane.prefix ?? "") + "#\($0)" },
+         botLabel(pane, botNames: botNames), botKey(pane),
+         pane.botChat]
+            .compactMap { $0 }
+            .joined(separator: " ")
     }
 
     private func routeSection(_ options: TranslateOptions) -> some View {
@@ -465,8 +728,9 @@ struct TranslateSettingsView: View {
                 Text(error).foregroundStyle(.red)
             }
         } footer: {
-            Text("默认设置同步到此服务器的所有主控制台。翻译会把单条"
-                 + "正文交给所选模型，可能计费。请勿发送敏感内容。")
+            Text(engine == "harness"
+                 ? "默认设置同步到此服务器的所有主控制台。翻译会把单条正文交给所选 Harness / Bot，可能计费。请勿发送敏感内容。"
+                 : "默认设置同步到此服务器的所有主控制台。翻译会把单条正文交给所选模型，可能计费。请勿发送敏感内容。")
         }
     }
 
@@ -498,6 +762,8 @@ struct TranslateSettingsView: View {
         key = ""
         model = options.model
         custom = options.custom
+        harness = options.harness
+        engine = options.engine
         resetModelList()
     }
 
@@ -550,10 +816,17 @@ struct TranslateSettingsView: View {
             error = "请填写两份翻译提示词，每份最多 2000 字"
             return
         }
-        guard !model.trimmingCharacters(in: .whitespacesAndNewlines)
-            .isEmpty else {
-            error = "请检查模型名称"
-            return
+        if engine == "harness" {
+            guard !harness.isEmpty else {
+                error = "请选择翻译用的 Harness / Bot"
+                return
+            }
+        } else {
+            guard !model.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty else {
+                error = "请检查模型名称"
+                return
+            }
         }
         var prefs = store.prefs
         prefs.tone = tone
@@ -574,7 +847,9 @@ struct TranslateSettingsView: View {
             do {
                 let saved = try await store.saveSettings(
                     options: options, custom: custom, url: url, key: key,
-                    model: model, prompts: prompts, preferences: prefs)
+                    model: model, prompts: prompts,
+                    engine: engine, harness: harness,
+                    preferences: prefs)
                 self.options = saved
                 fill(from: saved)
                 status = "已保存"
@@ -583,5 +858,53 @@ struct TranslateSettingsView: View {
             }
             saving = false
         }
+    }
+}
+
+/// One selectable translation target: `id` is the wire value
+/// saved as `harness` (pane ref, or "ext:<name>" for an
+/// external bot); label/subtitle/haystack are precomputed at
+/// load so search and row renders do no string building.
+private struct TranslateHarnessTarget: Identifiable, Equatable {
+    var id: String
+    var number: Int?
+    var label: String
+    var subtitle: String
+    var haystack: String
+}
+
+/// Picker row, Equatable so a search keystroke or selection
+/// tap re-renders only rows whose target/selection changed
+/// (same row shape as HandoffView's pane picker).
+private struct TranslateHarnessRow: View, Equatable {
+    var target: TranslateHarnessTarget
+    var selected: Bool
+
+    static func == (lhs: TranslateHarnessRow,
+                    rhs: TranslateHarnessRow) -> Bool {
+        lhs.target == rhs.target && lhs.selected == rhs.selected
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: selected
+                  ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(selected
+                                 ? Color.accentColor
+                                 : Color.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(target.label)
+                    .lineLimit(1)
+                    .foregroundStyle(.primary)
+                if !target.subtitle.isEmpty {
+                    Text(target.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer()
+        }
+        .contentShape(Rectangle())
     }
 }
