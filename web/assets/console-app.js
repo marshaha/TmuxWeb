@@ -2067,7 +2067,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function paneSearchHaystack(pane,host,prompt){
     const parts=[pane.custom_name,pane.title,pane.target,pane.command,pane.provider,pane.id,pane.path,
       pane.workspace,pane.session,pane.window,pane.window_name,host&&host.name,host&&host.id,
-      pane.muse_id,pane.muse_name,pane.host_name,host&&museIdOf(host)];
+      pane.muse_id,pane.muse_name,pane.host_name,
+      host&&(host.muse_id||(String(host.id||'').startsWith('muse:')?String(host.id).slice(5):''))];
     if(pane.bot_chat)parts.push('Bot',pane.bot_chat,window.TmuxBotSidebar?.cachedName?.(host?.id,pane.bot_chat));
     if(pane.number!=null&&pane.number!==''){parts.push(String(pane.number),(pane.prefix?pane.prefix+'#':'#')+pane.number);}
     if(prompt){parts.push(prompt.title,prompt.hint);
