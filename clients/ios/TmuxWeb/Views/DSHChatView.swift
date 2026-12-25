@@ -376,7 +376,16 @@ struct DSHChatView: View {
     @State private var running = false
     @State private var stateLabel = ""
     @State private var offline = false
-    @State private var draft = ""
+    // Perf isolation (0.130.0): the draft lives in a model only the
+    // composer child observes. Held here as a plain reference (not
+    // @StateObject), so a keystroke/IME composition re-renders the
+    // composer alone -- never the row list, its context menus, or
+    // Markdown. Parent code reads/writes it imperatively via `draft`.
+    @State private var composer = ChatComposerModel()
+    private var draft: String {
+        get { composer.draft }
+        nonmutating set { composer.draft = newValue }
+    }
     @State private var error: String?
     @State private var sending = false
     @State private var scrollBox = ChatScrollBox()
@@ -397,19 +406,19 @@ struct DSHChatView: View {
     @State private var showArchive = false
     @State private var showQueue = false
     @State private var showTranslateOptions = false
-    @State private var draftSaveTask: Task<Void, Never>?
-    @State private var draftRestored = false
     @State private var failedSends: [String: String] = [:]
     @State private var runningSince: Date?
     @State private var scrollTarget: String?
-    @StateObject private var translateStore: TranslationStore
+    // Plain reference for the same reason: TranslationStore publishes
+    // on poll/refresh, and that must not invalidate the whole Chat.
+    @State private var translateStore: TranslationStore
     @State private var replyTranslations: [String: String] = [:]
     @State private var translatingReplies: Set<String> = []
 
     init(api: APIClient, session: DSHSession) {
         self.api = api
         self.session = session
-        _translateStore = StateObject(
+        _translateStore = State(
             wrappedValue: TranslationStore(api: api))
     }
     @Environment(\.scenePhase) private var scenePhase
@@ -425,47 +434,23 @@ struct DSHChatView: View {
         return VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 16) {
-                        ForEach(rows) { row in
-                            VStack(alignment: .leading, spacing: 4) {
-                                DSHRowView(row: row) { file in
-                                    previewFile = PreviewTarget(seq: row.seq,
-                                                                file: file)
-                                }.equatable()
-                                if let pid = row.messageId,
-                                   failedSends[pid] != nil {
-                                    Button("发送失败，点击重发") {
-                                        resend(pid: pid)
-                                    }
-                                    .font(.caption).foregroundStyle(.red)
-                                }
-                                if let translated = replyTranslations[row.id] {
-                                    Text(translated)
-                                        .font(.system(size: 14))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 14)
-                                }
-                            }
-                            .id(row.id)
-                            .contextMenu { rowMenu(row) }
-                        }
-                        if running {
-                            statusCapsule
-                        }
-                        if offline {
-                            Text(isMuse
-                                 ? "Muse 离线，消息将排队，恢复后自动发送"
-                                 : "连接已断开，正在重连…")
-                                .font(.caption).foregroundStyle(.orange)
-                        }
-                        if queuedNotice && !offline {
-                            Text("已排队，Muse 上线后自动发送")
-                                .font(.caption).foregroundStyle(.orange)
-                        }
-                        if let error {
-                            Text(error).font(.caption).foregroundStyle(.red)
-                        }
-                    }
+                    ChatRowsView(
+                        rows: rows, failedSends: failedSends,
+                        replyTranslations: replyTranslations,
+                        running: running, stateLabel: stateLabel,
+                        runningSince: runningSince, offline: offline,
+                        queuedNotice: queuedNotice, error: error,
+                        isMuse: isMuse, canTranslate: caps.translate,
+                        onFileTap: { row, file in
+                            previewFile = PreviewTarget(seq: row.seq,
+                                                        file: file)
+                        },
+                        onResend: { resend(pid: $0) },
+                        onCopy: { UIPasteboard.general.string = $0 },
+                        onQuote: { quote($0) },
+                        onEdit: { draft = $0 },
+                        onTranslate: { toggleTranslation($0) })
+                        .equatable()
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
                     .background {
@@ -543,76 +528,16 @@ struct DSHChatView: View {
                 }
                 .padding(.top, 4)
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                // Unified + menu: only cap-backed entries render.
-                Menu {
-                    if caps.attachments {
-                        Button { showImporter = true } label: {
-                            Label("添加附件", systemImage: "paperclip")
-                        }
-                    }
-                    if caps.translate {
-                        Button { showTranslateOptions = true } label: {
-                            Label("发送翻译", systemImage: "character.bubble")
-                        }
-                    }
-                    Menu {
-                        ForEach(["继续", "请详细说明", "请给出结论",
-                                 "换个角度再想想"], id: \.self) { phrase in
-                            Button(phrase) {
-                                draft = draft.isEmpty ? phrase : draft + phrase
-                            }
-                        }
-                    } label: {
-                        Label("快捷语", systemImage: "text.bubble")
-                    }
-                    if caps.queue {
-                        Button { showQueue = true } label: {
-                            Label("排队消息", systemImage: "tray.full")
-                        }
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 30, height: 30)
-                }
-                .disabled(uploading || pluginDown)
-                .accessibilityLabel("更多操作")
-                TextField("发送消息", text: $draft, axis: .vertical)
-                    .lineLimit(1...5)
-                    .textFieldStyle(.plain)
-                    .padding(.vertical, 5)
-                Button {
-                    send()
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 30, height: 30)
-                        .background(
-                            canSend ? Color.accentColor
-                                : Color.secondary.opacity(0.4),
-                            in: Circle())
-                }
-                .disabled(sending || uploading || !canSend)
-                .accessibilityLabel("发送")
-            }
-            .padding(.leading, 16)
-            .padding(.trailing, 6)
-            .padding(.vertical, 6)
-            .background(Color.twSecondaryBackground.opacity(0.96),
-                        in: RoundedRectangle(cornerRadius: 24,
-                                             style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 24,
-                                 style: .continuous)
-                    .strokeBorder(Color.secondary.opacity(0.15),
-                                  lineWidth: 0.5)
-            }
-            .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
-            .padding(.horizontal, 12)
-            .padding(.top, 4)
-            .padding(.bottom, 8)
+            ChatComposerView(
+                model: composer, caps: caps, draftKey: draftKey,
+                providerName: provider.rawValue,
+                hasAttachments: !attachments.isEmpty,
+                sending: sending, uploading: uploading,
+                pluginDown: pluginDown,
+                onAttach: { showImporter = true },
+                onTranslateOptions: { showTranslateOptions = true },
+                onQueue: { showQueue = true },
+                onSend: { send() })
         }
         .navigationTitle(title ?? session.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
@@ -738,32 +663,8 @@ struct DSHChatView: View {
             if phase == .active && pluginDown { streamToken += 1 }
         }
         .onAppear {
-            if !draftRestored {
-                draftRestored = true
-                if draft.isEmpty {
-                    draft = UserDefaults.standard.string(
-                        forKey: draftKey) ?? ""
-                }
-            }
             if caps.translate {
                 Task { try? await translateStore.checkEnabled() }
-            }
-        }
-        .onChange(of: draft) {
-            PerfProbe.input(provider.rawValue + "Draft")
-            // 300ms-debounced draft persistence; typing itself
-            // never touches disk or re-renders rows.
-            draftSaveTask?.cancel()
-            let value = draft
-            let key = draftKey
-            draftSaveTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(300))
-                if Task.isCancelled { return }
-                if value.isEmpty {
-                    UserDefaults.standard.removeObject(forKey: key)
-                } else {
-                    UserDefaults.standard.set(value, forKey: key)
-                }
             }
         }
         .onChange(of: running, initial: true) { PerfProbe.context(mode: provider.rawValue, activity: running ? "busy" : "idle") }
@@ -776,62 +677,11 @@ struct DSHChatView: View {
             || !attachments.isEmpty
     }
 
-    /// Single activity source: the SSE state frame. Elapsed ticks
-    /// only while running (TimelineView pauses otherwise).
-    private var statusCapsule: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text(stateLabel.isEmpty ? "运行中…" : stateLabel)
-                    .font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(1)
-                if let runningSince {
-                    Text(elapsedText(since: runningSince,
-                                     now: context.date))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 10).padding(.vertical, 5)
-            .background(.quaternary.opacity(0.6), in: Capsule())
-        }
-    }
-
-    private func elapsedText(since: Date, now: Date) -> String {
-        let seconds = max(0, Int(now.timeIntervalSince(since)))
-        return seconds < 60 ? "\(seconds)s"
-            : "\(seconds / 60)m\(seconds % 60)s"
-    }
-
-    @ViewBuilder
-    private func rowMenu(_ row: DSHRow) -> some View {
-        if let text = row.text, !text.isEmpty {
-            Button {
-                UIPasteboard.general.string = text
-            } label: {
-                Label("复制", systemImage: "doc.on.doc")
-            }
-            Button {
-                let quoted = text.split(separator: "\n")
-                    .map { "> " + $0 }.joined(separator: "\n")
-                draft = draft.isEmpty ? quoted + "\n\n"
-                    : draft + "\n" + quoted + "\n\n"
-            } label: {
-                Label("引用", systemImage: "quote.bubble")
-            }
-            if row.role == "user" {
-                Button { draft = text } label: {
-                    Label("编辑重发", systemImage: "pencil")
-                }
-            }
-            if caps.translate, row.role == "assistant" {
-                Button { toggleTranslation(row) } label: {
-                    Label(replyTranslations[row.id] == nil
-                          ? "翻译" : "隐藏译文",
-                          systemImage: "character.bubble")
-                }
-            }
-        }
+    private func quote(_ text: String) {
+        let quoted = text.split(separator: "\n")
+            .map { "> " + $0 }.joined(separator: "\n")
+        draft = draft.isEmpty ? quoted + "\n\n"
+            : draft + "\n" + quoted + "\n\n"
     }
 
     private func toggleTranslation(_ row: DSHRow) {
@@ -1567,6 +1417,270 @@ private struct MuseQueueView: View {
                 self.error = error.localizedDescription
             }
             cancelling.remove(item.id)
+        }
+    }
+}
+
+/// Draft state isolated from the Chat body (perf, 0.130.0): only
+/// ChatComposerView observes this, so typing/IME composition never
+/// re-evaluates the row list. Quantify on device with PerfProbe:
+/// body counters "muse"/"dsh" (parent) vs "composer" vs "rows" --
+/// per keystroke only "composer" should advance.
+final class ChatComposerModel: ObservableObject {
+    @Published var draft = ""
+}
+
+private struct ChatComposerView: View {
+    @ObservedObject var model: ChatComposerModel
+    let caps: ChatCapabilities
+    let draftKey: String
+    let providerName: String
+    let hasAttachments: Bool
+    let sending: Bool
+    let uploading: Bool
+    let pluginDown: Bool
+    var onAttach: () -> Void
+    var onTranslateOptions: () -> Void
+    var onQueue: () -> Void
+    var onSend: () -> Void
+    @State private var saveTask: Task<Void, Never>?
+    @State private var restored = false
+
+    private var canSend: Bool {
+        !model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty || hasAttachments
+    }
+
+    var body: some View {
+        PerfProbe.body("composer")
+        return HStack(alignment: .bottom, spacing: 8) {
+            // Unified + menu: only cap-backed entries render.
+            Menu {
+                if caps.attachments {
+                    Button { onAttach() } label: {
+                        Label("添加附件", systemImage: "paperclip")
+                    }
+                }
+                if caps.translate {
+                    Button { onTranslateOptions() } label: {
+                        Label("发送翻译", systemImage: "character.bubble")
+                    }
+                }
+                Menu {
+                    ForEach(["继续", "请详细说明", "请给出结论",
+                             "换个角度再想想"], id: \.self) { phrase in
+                        Button(phrase) {
+                            model.draft = model.draft.isEmpty
+                                ? phrase : model.draft + phrase
+                        }
+                    }
+                } label: {
+                    Label("快捷语", systemImage: "text.bubble")
+                }
+                if caps.queue {
+                    Button { onQueue() } label: {
+                        Label("排队消息", systemImage: "tray.full")
+                    }
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 30, height: 30)
+            }
+            .disabled(uploading || pluginDown)
+            .accessibilityLabel("更多操作")
+            TextField("发送消息", text: $model.draft, axis: .vertical)
+                .lineLimit(1...5)
+                .textFieldStyle(.plain)
+                .padding(.vertical, 5)
+            Button {
+                onSend()
+            } label: {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(
+                        canSend ? Color.accentColor
+                            : Color.secondary.opacity(0.4),
+                        in: Circle())
+            }
+            .disabled(sending || uploading || !canSend)
+            .accessibilityLabel("发送")
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 6)
+        .padding(.vertical, 6)
+        .background(Color.twSecondaryBackground.opacity(0.96),
+                    in: RoundedRectangle(cornerRadius: 24,
+                                         style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(Color.secondary.opacity(0.15),
+                              lineWidth: 0.5)
+        }
+        .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 8)
+        .onAppear {
+            if !restored {
+                restored = true
+                if model.draft.isEmpty {
+                    model.draft = UserDefaults.standard.string(
+                        forKey: draftKey) ?? ""
+                }
+            }
+        }
+        .onChange(of: model.draft) {
+            PerfProbe.input(providerName + "Draft")
+            // 300ms-debounced persistence; typing never touches
+            // disk synchronously.
+            saveTask?.cancel()
+            let value = model.draft
+            let key = draftKey
+            saveTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(300))
+                if Task.isCancelled { return }
+                if value.isEmpty {
+                    UserDefaults.standard.removeObject(forKey: key)
+                } else {
+                    UserDefaults.standard.set(value, forKey: key)
+                }
+            }
+        }
+    }
+}
+
+/// Row list as an Equatable child: parent body re-evaluations that
+/// change none of these inputs (toolbar state, sheets, composer)
+/// skip the whole list -- no per-row view construction, context
+/// menus, or Markdown. Callbacks are excluded from ==.
+private struct ChatRowsView: View, Equatable {
+    static func == (lhs: ChatRowsView, rhs: ChatRowsView) -> Bool {
+        lhs.rows == rhs.rows
+            && lhs.failedSends == rhs.failedSends
+            && lhs.replyTranslations == rhs.replyTranslations
+            && lhs.running == rhs.running
+            && lhs.stateLabel == rhs.stateLabel
+            && lhs.runningSince == rhs.runningSince
+            && lhs.offline == rhs.offline
+            && lhs.queuedNotice == rhs.queuedNotice
+            && lhs.error == rhs.error
+            && lhs.isMuse == rhs.isMuse
+            && lhs.canTranslate == rhs.canTranslate
+    }
+
+    let rows: [DSHRow]
+    let failedSends: [String: String]
+    let replyTranslations: [String: String]
+    let running: Bool
+    let stateLabel: String
+    let runningSince: Date?
+    let offline: Bool
+    let queuedNotice: Bool
+    let error: String?
+    let isMuse: Bool
+    let canTranslate: Bool
+    var onFileTap: (DSHRow, DSHFile) -> Void
+    var onResend: (String) -> Void
+    var onCopy: (String) -> Void
+    var onQuote: (String) -> Void
+    var onEdit: (String) -> Void
+    var onTranslate: (DSHRow) -> Void
+
+    var body: some View {
+        PerfProbe.body("rows")
+        return LazyVStack(alignment: .leading, spacing: 16) {
+            ForEach(rows) { row in
+                VStack(alignment: .leading, spacing: 4) {
+                    DSHRowView(row: row) { file in
+                        onFileTap(row, file)
+                    }.equatable()
+                    if let pid = row.messageId,
+                       failedSends[pid] != nil {
+                        Button("发送失败，点击重发") {
+                            onResend(pid)
+                        }
+                        .font(.caption).foregroundStyle(.red)
+                    }
+                    if let translated = replyTranslations[row.id] {
+                        Text(translated)
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 14)
+                    }
+                }
+                .id(row.id)
+                .contextMenu { rowMenu(row) }
+            }
+            if running {
+                statusCapsule
+            }
+            if offline {
+                Text(isMuse
+                     ? "Muse 离线，消息将排队，恢复后自动发送"
+                     : "连接已断开，正在重连…")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            if queuedNotice && !offline {
+                Text("已排队，Muse 上线后自动发送")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+        }
+    }
+
+    /// Single activity source: the SSE state frame. Elapsed ticks
+    /// only while running (TimelineView pauses otherwise).
+    private var statusCapsule: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text(stateLabel.isEmpty ? "运行中…" : stateLabel)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if let runningSince {
+                    Text(elapsedText(since: runningSince,
+                                     now: context.date))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(.quaternary.opacity(0.6), in: Capsule())
+        }
+    }
+
+    private func elapsedText(since: Date, now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(since)))
+        return seconds < 60 ? "\(seconds)s"
+            : "\(seconds / 60)m\(seconds % 60)s"
+    }
+
+    @ViewBuilder
+    private func rowMenu(_ row: DSHRow) -> some View {
+        if let text = row.text, !text.isEmpty {
+            Button { onCopy(text) } label: {
+                Label("复制", systemImage: "doc.on.doc")
+            }
+            Button { onQuote(text) } label: {
+                Label("引用", systemImage: "quote.bubble")
+            }
+            if row.role == "user" {
+                Button { onEdit(text) } label: {
+                    Label("编辑重发", systemImage: "pencil")
+                }
+            }
+            if canTranslate, row.role == "assistant" {
+                Button { onTranslate(row) } label: {
+                    Label(replyTranslations[row.id] == nil
+                          ? "翻译" : "隐藏译文",
+                          systemImage: "character.bubble")
+                }
+            }
         }
     }
 }
