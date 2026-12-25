@@ -87,6 +87,8 @@ def hello(client, token=TOKEN, muse_id=None, name=None, capabilities=None,
         frame["channels"] = channels
     if chat_capabilities is not None:
         frame["chat_capabilities"] = chat_capabilities
+    if scopes is not None:
+        frame["scopes"] = scopes
     socket.send_json(frame)
     return stack, socket, socket.receive_json()
 
@@ -169,7 +171,7 @@ class MuseLinkTests(TestCase):
             self.assertEqual(refused.exception.code, 4401)
             context, socket, ok = hello(client, token="env-secret")
             with context:
-                self.assertEqual(ok, {"type": "hello_ok", "queued": 0})
+                self.assertEqual((ok["type"], ok["queued"]), ("hello_ok", 0))
 
     def test_sessions_require_owner(self):
         with muse_app(login=False) as (client, _):
@@ -187,7 +189,7 @@ class MuseLinkTests(TestCase):
                              ("Muse", "chat", "offline", [], []))
             context, socket, ok = hello(client)
             with context:
-                self.assertEqual(ok, {"type": "hello_ok", "queued": 0})
+                self.assertEqual((ok["type"], ok["queued"]), ("hello_ok", 0))
                 items = client.get("/api/muse/sessions").json()
                 self.assertEqual(items["online"], True)
                 (item,) = items["items"]
@@ -324,7 +326,7 @@ class MuseLinkTests(TestCase):
                              [(ids[0], "queued"), (ids[1], "queued")])
             context, socket, ok = hello(client)
             with context:
-                self.assertEqual(ok, {"type": "hello_ok", "queued": 2})
+                self.assertEqual((ok["type"], ok["queued"]), ("hello_ok", 2))
                 prompts = [socket.receive_json(), socket.receive_json()]
                 self.assertEqual([(p["id"], p["text"], p["session"]) for p in prompts],
                                  [(ids[0], "第一条", sid), (ids[1], "第二条", sid)])
@@ -558,7 +560,7 @@ class MuseLinkTests(TestCase):
             bob_ctx, bob, ok = hello(
                 client, muse_id="bob", name="鲍勃", capabilities={"chat": True})
             with alice_ctx, bob_ctx:
-                self.assertEqual(ok, {"type": "hello_ok", "queued": 0})
+                self.assertEqual((ok["type"], ok["queued"]), ("hello_ok", 0))
                 listing = client.get("/api/muse/chats").json()
                 # Registry: capabilities is the unified Chat dict;
                 # the hello routing declaration rides in "routing".
@@ -895,9 +897,17 @@ def bound_item(client, channel_id):
 
 
 def ping_pong(socket):
-    """Frames are handled in order: a pong proves earlier frames settled."""
+    """Frames are handled in order: a pong proves earlier frames settled.
+
+    Rejected frames now answer with an error code before the pong;
+    drain those (they must carry a code) on the way.
+    """
     socket.send_json({"type": "ping"})
-    assert socket.receive_json() == {"type": "pong"}
+    while True:
+        frame = socket.receive_json()
+        if frame == {"type": "pong"}:
+            return
+        assert frame["type"] == "error" and frame["code"], frame
 
 
 class MuseChannelTests(TestCase):
@@ -2264,3 +2274,127 @@ class MuseFileTests(TestCase):
             self.assertEqual(
                 (resp.status_code, resp.json()["detail"]),
                 (503, "Muse 不在线，无法访问文件"))
+
+
+class MuseAcceptanceGapTests(TestCase):
+    """Heartbeat expiry, four scopes, share audit, frame error codes."""
+
+    def test_heartbeat_timeout_marks_offline(self):
+        with muse_app(config_extra={"heartbeat_timeout_s": 5}) as (client, _):
+            context, socket, ok = hello(client, muse_id="sleepy")
+            with context:
+                self.assertEqual(ok["heartbeat_timeout_s"], 5)
+                self.assertTrue(client.get("/api/muse/chats").json()["online"])
+                # No ping ever arrives: the half-open link expires and
+                # every surface derives offline from the same judgement.
+                wait_for(
+                    lambda: not client.get("/api/muse/chats").json()["online"],
+                    timeout=9, description="heartbeat expiry offline")
+                rows = client.get("/api/muse/chats").json()["muses"]
+                self.assertFalse(rows[0]["online"])
+                self.assertGreater(rows[0]["last_seen"], 0)
+
+    def test_scopes_declared_override_and_enforced(self):
+        with muse_app() as (client, data_dir):
+            alice_ctx, alice, ok = hello(
+                client, muse_id="alice",
+                scopes={"chat": True, "delegate": False,
+                        "delegate_out": True, "files": True})
+            bob_ctx, bob, _ = hello(client, muse_id="bob")
+            with alice_ctx, bob_ctx:
+                self.assertEqual(ok["scopes"]["delegate"], False)
+                self.assertEqual(ok["scopes"]["chat"], True)
+                rows = {m["id"]: m for m in
+                        client.get("/api/muse/chats").json()["muses"]}
+                # Legacy bob (no declaration) keeps all scopes on.
+                self.assertTrue(all(rows["bob"]["scopes"].values()))
+                self.assertFalse(rows["alice"]["scopes"]["delegate"])
+                # Owner chat still reaches alice; relay delegate is denied.
+                sent = client.post(
+                    "/api/muse/chats/alice-main/send", headers=CHAT,
+                    json={"id": str(uuid4()), "text": "主人消息"})
+                self.assertEqual(sent.status_code, 200)
+                self.assertEqual(alice.receive_json()["text"], "主人消息")
+                denied = client.post("/api/relay/message", json={
+                    "target": "muse:alice-main", "text": "委派",
+                    "caller": "test"})
+                self.assertIn(denied.status_code, (403, 409, 422))
+                self.assertIn("scope_denied", denied.text)
+                # delegate_out switch: owner turns it off for alice,
+                # override persists and is audited.
+                switched = client.put(
+                    "/api/muse/muses/alice/scopes", headers=CHAT,
+                    json={"delegate_out": False})
+                self.assertEqual(switched.status_code, 200)
+                self.assertFalse(switched.json()["scopes"]["delegate_out"])
+                audit = client.get("/api/muse/audit").json()["items"]
+                self.assertTrue(any(
+                    e["action"] == "scope.changed"
+                    and e["detail"]["changes"] == {"delegate_out": False}
+                    for e in audit))
+                state = read_state(data_dir)
+                self.assertEqual(
+                    state["muses"]["alice"]["scope_overrides"],
+                    {"delegate_out": False})
+
+    def test_share_revoke_blocks_relay_and_audits(self):
+        with muse_app() as (client, _):
+            context, socket, _ = hello(
+                client, muse_id="juyan",
+                channels=[{"channel_id": "side-1", "kind": "side_chat",
+                           "title": "支线"}])
+            with context:
+                # Channel first registration is an audited explicit share.
+                audit = client.get("/api/muse/audit").json()["items"]
+                self.assertTrue(any(
+                    e["action"] == "channel.shared"
+                    and e["detail"]["channel_id"] == "side-1"
+                    for e in audit))
+                revoked = client.post(
+                    "/api/muse/sessions/juyan-main/share", headers=CHAT,
+                    json={"shared": False})
+                self.assertEqual(revoked.json()["shared"], False)
+                denied = client.post("/api/relay/message", json={
+                    "target": "muse:juyan-main", "text": "委派",
+                    "caller": "test"})
+                self.assertIn("share_revoked", denied.text)
+                # Owner chat is unaffected by the revoke.
+                sent = client.post(
+                    "/api/muse/chats/juyan-main/send", headers=CHAT,
+                    json={"id": str(uuid4()), "text": "主人仍可达"})
+                self.assertEqual(sent.status_code, 200)
+                self.assertEqual(socket.receive_json()["text"], "主人仍可达")
+                audit = client.get("/api/muse/audit").json()["items"]
+                self.assertTrue(any(e["action"] == "share.revoked"
+                                    for e in audit))
+
+    def test_cross_muse_frame_gets_error_code(self):
+        with muse_app() as (client, _):
+            alice_ctx, alice, _ = hello(client, muse_id="alice")
+            bob_ctx, bob, _ = hello(client, muse_id="bob")
+            with alice_ctx, bob_ctx:
+                prompt_id = str(uuid4())
+                client.post("/api/muse/chats/bob-main/send", headers=CHAT,
+                            json={"id": prompt_id, "text": "只给鲍勃"})
+                self.assertEqual(bob.receive_json()["id"], prompt_id)
+                alice.send_json({"type": "done", "session": "bob-main",
+                                 "id": prompt_id, "text": "串话"})
+                error = alice.receive_json()
+                self.assertEqual((error["type"], error["code"],
+                                  error["session"], error["id"]),
+                                 ("error", "cross_muse_frame",
+                                  "bob-main", prompt_id))
+                alice.send_json({"type": "done", "session": "nope",
+                                 "id": prompt_id, "text": "?"})
+                self.assertEqual(alice.receive_json()["code"],
+                                 "unknown_session")
+                alice.send_json({"type": "bogus"})
+                self.assertEqual(alice.receive_json()["code"],
+                                 "unknown_frame_type")
+                # Bob's turn is untouched and settles normally.
+                bob.send_json({"type": "done", "session": "bob-main",
+                               "id": prompt_id, "text": "鲍勃答"})
+                wait_for(lambda: client.get(
+                    "/api/muse/chats/bob-main/history").json(
+                    )["messages"][-1]["text"] == "鲍勃答",
+                    description="bob settles")

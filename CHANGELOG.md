@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.145.0
+
+- Muse 插件验收缺口落地：① 心跳超时判定——daemon 20s ping，服务端 75s（可配 `heartbeat_timeout_s`）无帧即判半开连接过期，关闭码 4408、`muse.offline` 带 `reason=heartbeat_timeout`、保留真实 last_seen，online 全表面同一 `_is_online` 判断。② 四级 scope 服务端字段 `chat/delegate/delegate_out/files`：hello.scopes 声明（dict/list）、registry/hello_ok 暴露、服务端强制（chat 关拒主人 prompt、delegate 关拒 relay、delegate_out 关拒该 Muse 发起委派、files 关拒 file.op 与附件链路），主人可 `PUT /api/muse/muses/{id}/scopes` 覆盖开关（持久化、优先于声明）；旧 daemon 未声明保持全开不破生产。③ 显式共享审计：`POST /api/muse/sessions/{sid}/share` 授予/撤销（撤销只挡 relay、主人 Chat 不受影响）、通道首次注册、scope 变更均记审计（持久化保留 500，`GET /api/muse/audit`）。④ 跨 Muse/未知会话/通道不符/未知 prompt/未知帧型不再静默丢弃，回 `error{code}` 帧（cross_muse_frame/unknown_session/channel_mismatch/unknown_prompt/unknown_frame_type），daemon 记日志不盲重试；本地取消后的重复结算仍安静。daemon hello 声明 scopes（`MUSE_LINK_SCOPES` 可调）。无新增轮询。
+
 ## 0.144.0
 
 - 测试补强（用户指出用例不足）：焦点/cover/scene 状态机抽成纯逻辑 `FocusLogic.swift`（无 UIKit/SwiftUI），Chat/DSH 两 composer、AppLog sanitize/tail、画布 rubber-band/手势取消吸附/旋转清 transient 全部走同一决策函数。回归用例 `clients/ios/Tests/main.swift` 覆盖已发货白屏根因：inactive→active→background flap restore 取消且意图 rearm、cover 嵌套二次 resign 不覆盖 resume、covered entry 不聚焦、refocus 非 active 拦截且已聚焦幂等、restore 被 cover 转交、日志逐行 sanitize 保留最新不截断、画布取消吸附与旋转清 offset。macOS CI（ios.yml）与 #614 执行 Swift 用例，robo/Linux 回归以 `tests/test_ios_focus_logic.py` 守逻辑纯度与接线不回退。行为不变，无新增轮询/渲染。

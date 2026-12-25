@@ -45,7 +45,7 @@ daemon 连接 `WS /api/muse/link`，请求头 `X-Muse-Link-Token: <token>`，
   `delta{session,id,text}`、`done{session,id,text}`、
   `error{session,id,error}`、`state{session,running,label}`、`ack{id}`、`ping`，
   通道帧与文件帧（`file.result`/`file.chunk`，见下两节）。
-  daemon 只能为自己名下的会话发帧，跨 Muse 的帧会被忽略。
+  daemon 只能为自己名下的会话发帧，跨 Muse 的帧回 `error{code:cross_muse_frame}`（未知会话/通道不符/未知 prompt/未知帧型同理回码，不静默丢弃）。
 - server → daemon：`hello_ok{queued}`（queued 为该 Muse 的待下发数）、
   `prompt{session,id,text,source,caller,channel_id?}`、
   `cancel{session,id,channel_id?}`、`channel.create{request_id,title}`、
@@ -256,3 +256,27 @@ daemon 之后 hello 会补上 name/capabilities 并接管其排队 prompt。
   （text 为回复摘要，上限 500 字；error 帧时带 `error`）
 
 慢读者丢 `message.delta`、保 snapshot；keepalive 注释行每 15 秒一帧。
+
+## 心跳、scope 与审计（0.145.0）
+
+- 心跳：daemon 每 20s `ping`；服务端 75s（插件配置
+  `heartbeat_timeout_s`，5–3600）无任何帧判半开连接过期，关闭码
+  4408，`muse.offline` 事件带 `reason:"heartbeat_timeout"`，
+  `last_seen` 保留最后真实收到帧的时刻。`hello_ok` 带
+  `heartbeat_timeout_s` 与生效 `scopes`。online 状态所有表面
+  （registry/peers/侧边栏/state 帧）同一判定：已连接且心跳窗内。
+- 四级 scope：`chat`（主人 Chat prompt）/ `delegate`（他人 relay
+  委派进来）/ `delegate_out`（该 Muse 主动委派别人）/ `files`
+  （会话文件 + 附件链路）。daemon 在 `hello.scopes` 声明（dict 或
+  list，`MUSE_LINK_SCOPES` 逗号列表调 daemon 侧）；未声明的旧
+  daemon 默认全开。服务端强制：关掉的 scope 对应入口回
+  `403 scope_denied: …`。主人覆盖开关：
+  `PUT /api/muse/muses/{muse_id}/scopes {delegate_out:false}`（部分
+  更新，持久化 `scope_overrides`，优先于 hello 声明，registry 行
+  `scopes` 为生效值）。
+- 显式共享与审计：`POST /api/muse/sessions/{sid}/share
+  {shared:false}` 撤销显式共享（relay 立即不可达回
+  `403 share_revoked`，主人 Chat 不受影响；`shared:true` 恢复）。
+  共享授予/撤销、通道首次注册（`channel.shared`）、scope 变更
+  记入审计（持久化保留最近 500 条，`GET /api/muse/audit`，
+  事件流 `muse.audit` 同步推送）。

@@ -197,6 +197,10 @@ FILE_CHUNK_SIZE = 256 * 1024
 FILE_LIST_LIMIT = 2000
 FILE_UPLOAD_TTL_SECS = 30 * 60.0
 CAPABILITIES = ("chat", "relay")
+# Four-level delegation scopes declared in hello.scopes; the server
+# enforces them and the owner can override per Muse. MUSE_LINK_SCOPES
+# is a comma list of the scopes to enable (default: all four).
+SCOPE_KEYS = ("chat", "delegate", "delegate_out", "files")
 # Unified Chat capabilities (0.130.0): the same isomorphic dict every
 # chat surface reports (pane / dsh / muse), so clients gate UI on cap
 # fields only, never on id prefixes. This daemon declares what the
@@ -2937,6 +2941,7 @@ class Config:
     provider: str = "Muse"
     model: str = "Muse Spark"
     effort: str = ""
+    scopes: tuple = SCOPE_KEYS
 
     def hello_frame(self, channels: list[dict] | None = None) -> dict:
         """Registration frame: identity (muse_id/name) + capabilities, so
@@ -2955,6 +2960,7 @@ class Config:
             "name": self.name,
             "capabilities": list(self.capabilities),
             "chat_capabilities": dict(CHAT_CAPABILITIES),
+            "scopes": {key: key in self.scopes for key in SCOPE_KEYS},
             "channels": list(channels) if channels else [],
         }
         model = {k: v for k, v in (("provider", self.provider),
@@ -2994,6 +3000,13 @@ class Config:
             model=(os.environ["MUSE_LINK_MODEL"].strip()[:120]
                    if "MUSE_LINK_MODEL" in os.environ else "Muse Spark"),
             effort=os.environ.get("MUSE_LINK_EFFORT", "").strip()[:40],
+            scopes=tuple(
+                key for key in SCOPE_KEYS
+                if key in {part.strip() for part in
+                           os.environ.get("MUSE_LINK_SCOPES", "").split(",")
+                           if part.strip()}
+            ) if os.environ.get("MUSE_LINK_SCOPES", "").strip()
+            else SCOPE_KEYS,
             pool_target=_env_pool_target(
                 os.environ.get("MUSE_LINK_POOL_TARGET")),
             replenish_delay=_env_replenish_delay(
@@ -3111,6 +3124,14 @@ class Daemon:
             log.info("hello_ok queued=%s", frame.get("queued"))
             return True
         if kind == "pong":
+            return False
+        if kind == "error":
+            # Server rejected one of our frames (cross-Muse, unknown
+            # session/prompt, channel mismatch): log the code, never
+            # retry blindly.
+            log.warning("server frame error code=%s session=%s id=%s",
+                        frame.get("code"), frame.get("session"),
+                        frame.get("id"))
             return False
         if kind == "prompt":
             self.bridge.handle_prompt(frame, conn.send_json)
