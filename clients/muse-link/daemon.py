@@ -7,17 +7,33 @@ through an HTTP CONNECT proxy (HTTPS_PROXY / HTTP_PROXY).
 
 Wire contract (JSON text frames, discriminated by "type"):
   daemon -> server:
-    hello {agent, version:1, muse_id, name, capabilities:["chat","relay"]}
-    ack   {id}
-    state {session, running, label}
-    delta {session, id, text}
-    done  {session, id, text}
-    error {session, id, error}
+    hello {agent, version:1, muse_id, name, capabilities:["chat","relay"],
+           channels:[{channel_id, kind, title}]}
+    ack   {id[, channel_id]}
+    state {session, running, label[, channel_id]}
+    delta {session, id, text[, channel_id]}
+    done  {session, id, text[, channel_id]}
+    error {session, id, error[, channel_id]}
+    channels {channels:[{channel_id, kind, title}]}   (registry hot reload)
+    channel.created {request_id, channel_id, title}
+    channel.error   {request_id, error}
+    message {channel_id, session, id, text}  (agent-initiated, via send/)
     ping  {}
   server -> daemon:
     hello_ok {queued}
-    prompt   {session, id, text, source, caller}
+    prompt   {session, id, text, source, caller[, channel_id]}
+    cancel   {id}
+    channel.create {request_id, title}
     pong     {}
+
+Side-chat channels: one daemon multiplexes the default (main chat)
+channel plus any channels registered in home/channels.json
+({"version":1,"channels":{<id>:{kind:"side_chat",chat_id,title,hook_id,
+created_by_request?}}}). chat_id is local-only and never appears in any
+frame (it is not even retained in memory). A prompt without channel_id
+takes the legacy main-chat path unchanged; a prompt naming an unknown
+channel fails closed with `error` and lands in no inbox. Channel jobs
+carry channel_id on ack/state/delta/done/error; main-chat jobs do not.
 
 File bridge under MUSE_LINK_HOME (default ~/workspace/muse-link):
   inbox/<id>.json    prompt, written atomically by the daemon
@@ -25,6 +41,12 @@ File bridge under MUSE_LINK_HOME (default ~/workspace/muse-link):
   outbox/<id>.done   agent writes final full text (atomically); daemon sends
                      `done`, state running=false, then cleans up all files
   outbox/<id>.error  agent writes error message; same finalisation via `error`
+  channels/<cid>/{inbox,outbox,sessions}/   same bridge per channel;
+                     outbox/send/<msg>.json {session?, id?, text} is an
+                     agent-initiated message forwarded as `message`
+  control/inbox/<request>.json   channel.create requests for the local
+                     control plane; it answers in control/outbox/ with
+                     <request>.done {channel_id,title} or <request>.error
 
 Config (env):
   MUSE_LINK_URL    default wss://tmux.122990.xyz/api/muse/link
@@ -471,29 +493,178 @@ def safe_stem(job_id: str) -> str:
     return stem or "_"
 
 
+# Channel ids become directory names under home/channels/, so the
+# alphabet is deliberately tight (no dots/slashes: no traversal).
+CHANNEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+
+
+@dataclass
+class Channel:
+    channel_id: str
+    kind: str = "side_chat"
+    title: str = ""
+    created_by_request: str | None = None
+    # chat_id / hook_id from channels.json are deliberately NOT retained:
+    # chat_id is local-only routing for the hook layer and must never
+    # reach a wire frame; not holding it makes leaking it impossible.
+
+
 @dataclass
 class Job:
     job_id: str
     session: str
     stem: str
     label: str = ""
+    channel_id: str | None = None  # None = main chat (legacy path)
     delta_offset: int = 0
     decoder: codecs.IncrementalDecoder = field(
         default_factory=lambda: codecs.getincrementaldecoder("utf-8")("replace"))
 
 
 class FileBridge:
-    """Owns inbox/outbox and the pending-job table. All send operations go
-    through the `send` callable passed in (dict -> None, raises on failure);
-    a job is only cleaned up after its final frames were sent."""
+    """Owns inbox/outbox (main chat + per-channel), the channel registry,
+    the control-plane directories and the pending-job table. All send
+    operations go through the `send` callable passed in (dict -> None,
+    raises on failure); a job/file is only cleaned up after its frames
+    were sent."""
 
     def __init__(self, home: Path) -> None:
         self.home = home
         self.inbox = home / "inbox"
         self.outbox = home / "outbox"
-        self.inbox.mkdir(parents=True, exist_ok=True)
-        self.outbox.mkdir(parents=True, exist_ok=True)
+        self.channels_dir = home / "channels"
+        self.registry_path = home / "channels.json"
+        self.control_inbox = home / "control" / "inbox"
+        self.control_outbox = home / "control" / "outbox"
+        for directory in (self.inbox, self.outbox,
+                          self.control_inbox, self.control_outbox):
+            directory.mkdir(parents=True, exist_ok=True)
         self.jobs: dict[str, Job] = {}
+        self.channels: dict[str, Channel] = {}
+        # (mtime_ns, size) of channels.json as last loaded; None = absent.
+        # The sentinel forces the initial load below.
+        self._registry_sig: object = object()
+        self.reload_channels()  # initial load; hello carries the list
+
+    # -- channel registry --------------------------------------------------
+    def public_channels(self, channels: dict[str, Channel] | None = None
+                        ) -> list[dict]:
+        """Wire shape of the registry: id/kind/title only, never chat_id."""
+        chans = self.channels if channels is None else channels
+        return [{"channel_id": c.channel_id, "kind": c.kind,
+                 "title": c.title}
+                for c in sorted(chans.values(), key=lambda c: c.channel_id)]
+
+    def reload_channels(self, send=None) -> bool:
+        """Hot-reload channels.json when its mtime/size changed.
+
+        With `send`, a successful reload first emits a `channels` frame
+        (the registry is only committed after the send succeeds, so a
+        dropped connection retries on the next poll / next hello).
+        A missing file means no channels. A parse failure keeps the old
+        registry, warns once per change, and never crashes the daemon.
+        Returns True when a new registry was committed."""
+        sig = self._registry_signature()
+        if sig == self._registry_sig:
+            return False
+        candidate = self._parse_registry()
+        if candidate is None:
+            # Remember the bad signature so we warn once, not every poll;
+            # fixing the file changes the signature and reloads then.
+            self._registry_sig = sig
+            return False
+        if send is not None:
+            send({"type": "channels",
+                  "channels": self.public_channels(candidate)})
+        self.channels = candidate
+        self._registry_sig = sig
+        for channel_id in candidate:
+            self._ensure_channel_dirs(channel_id)
+        log.info("channels registry loaded: %s",
+                 sorted(candidate) or "(none)")
+        return True
+
+    def _registry_signature(self):
+        try:
+            stat = self.registry_path.stat()
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size)
+
+    def _parse_registry(self) -> dict[str, Channel] | None:
+        """Parsed registry, {} when absent, None on parse failure."""
+        try:
+            raw = self.registry_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        except OSError as exc:
+            log.warning("channels.json unreadable (%s); keeping old "
+                        "registry", exc)
+            return None
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            log.warning("channels.json is not valid JSON (%s); keeping "
+                        "old registry", exc)
+            return None
+        if not isinstance(data, dict) \
+                or not isinstance(data.get("channels"), dict):
+            log.warning("channels.json has no channels object; keeping "
+                        "old registry")
+            return None
+        if data.get("version") not in (1, None):
+            log.warning("channels.json version %r unsupported; keeping "
+                        "old registry", data.get("version"))
+            return None
+        channels: dict[str, Channel] = {}
+        for channel_id, entry in data["channels"].items():
+            if not CHANNEL_ID_RE.match(str(channel_id)):
+                log.warning("ignoring channel with invalid id %r",
+                            channel_id)
+                continue
+            if not isinstance(entry, dict):
+                log.warning("ignoring channel %s: entry is not an object",
+                            channel_id)
+                continue
+            title = entry.get("title")
+            created_by = entry.get("created_by_request")
+            channels[channel_id] = Channel(
+                channel_id=channel_id,
+                kind=str(entry.get("kind") or "side_chat"),
+                title=title if isinstance(title, str)
+                else ("" if title is None else str(title)),
+                created_by_request=str(created_by) if created_by else None,
+            )
+        return channels
+
+    def _ensure_channel_dirs(self, channel_id: str) -> Path:
+        base = self.channels_dir / channel_id
+        for sub in ("inbox", "outbox", "sessions", "outbox/send"):
+            (base / sub).mkdir(parents=True, exist_ok=True)
+        return base
+
+    def _inbox_dir(self, channel_id: str | None) -> Path:
+        if channel_id is None:
+            return self.inbox
+        return self.channels_dir / channel_id / "inbox"
+
+    def _outbox_dir(self, channel_id: str | None) -> Path:
+        if channel_id is None:
+            return self.outbox
+        return self.channels_dir / channel_id / "outbox"
+
+    @staticmethod
+    def _frame(kind: str, channel_id: str | None = None, **fields) -> dict:
+        """Job frame: channel jobs carry channel_id, main-chat jobs keep
+        the exact legacy shape (no channel_id key at all)."""
+        frame = {"type": kind, **fields}
+        if channel_id is not None:
+            frame["channel_id"] = channel_id
+        return frame
+
+    def _state_frame(self, job: Job, running: bool) -> dict:
+        return self._frame("state", job.channel_id, session=job.session,
+                           running=running, label=job.label)
 
     # -- inbound -----------------------------------------------------------
     def handle_prompt(self, frame: dict, send) -> None:
@@ -502,30 +673,57 @@ class FileBridge:
         if not job_id:
             log.warning("prompt without id ignored (session=%r)", session)
             return
-        label = " ".join(str(frame.get("text") or "").split())[:60]
+        channel_id = frame.get("channel_id")
+        if channel_id is not None:
+            # The channel may have been registered on disk a moment ago;
+            # give the registry one reload chance before failing closed.
+            # (isinstance first: an unhashable channel_id must not crash
+            # the membership test.)
+            if isinstance(channel_id, str) \
+                    and channel_id not in self.channels:
+                self.reload_channels(send)
+            if not isinstance(channel_id, str) \
+                    or channel_id not in self.channels:
+                # Fail closed: never fall back to the main inbox, never
+                # create a job for a channel we do not know.
+                log.warning("prompt id=%s for unknown channel %r rejected",
+                            job_id, channel_id)
+                send({"type": "error", "session": session, "id": job_id,
+                      "channel_id": channel_id, "error": "未知通道"})
+                return
+            self._ensure_channel_dirs(channel_id)
+        text = frame.get("text")
+        if not isinstance(text, str):
+            text = "" if text is None else str(text)
+        label = " ".join(text.split())[:60]
         existing = self.jobs.get(job_id)
         if existing is None:
             job = Job(job_id=job_id, session=session,
-                      stem=safe_stem(job_id), label=label)
+                      stem=safe_stem(job_id), label=label,
+                      channel_id=channel_id)
             record = {
                 "id": job_id,
                 "session": session,
-                "text": frame.get("text") or "",
+                "text": text,
                 "source": frame.get("source"),
                 "caller": frame.get("caller"),
                 "received_at": time.time(),
             }
-            self._atomic_write(self.inbox / f"{job.stem}.json",
-                               json.dumps(record, ensure_ascii=False, indent=2))
+            if channel_id is not None:
+                record["channel_id"] = channel_id
+            self._atomic_write(
+                self._inbox_dir(channel_id) / f"{job.stem}.json",
+                json.dumps(record, ensure_ascii=False, indent=2))
             self.jobs[job_id] = job
-            log.info("prompt id=%s session=%s chars=%d -> inbox/%s.json",
-                     job_id, session, len(record["text"]), job.stem)
+            log.info("prompt id=%s session=%s channel=%s chars=%d -> %s",
+                     job_id, session, channel_id or "(main)",
+                     len(record["text"]),
+                     self._inbox_dir(channel_id) / f"{job.stem}.json")
         else:
             job = existing
             log.info("duplicate prompt id=%s; re-acking only", job_id)
-        send({"type": "ack", "id": job_id})
-        send({"type": "state", "session": job.session,
-              "running": True, "label": job.label})
+        send(self._frame("ack", job.channel_id, id=job_id))
+        send(self._state_frame(job, running=True))
 
     def handle_cancel(self, frame: dict, send) -> None:
         """Server asked to drop a queued/running prompt (cap interrupt).
@@ -541,44 +739,228 @@ class FileBridge:
             log.info("cancel for unknown id=%s ignored", job_id)
             return
         self._cleanup(job)
-        log.info("cancelled id=%s session=%s", job_id, job.session)
-        send({"type": "error", "session": job.session, "id": job_id,
-              "error": "已取消"})
-        send({"type": "state", "session": job.session,
-              "running": False, "label": job.label})
+        log.info("cancelled id=%s session=%s channel=%s",
+                 job_id, job.session, job.channel_id or "(main)")
+        send(self._frame("error", job.channel_id, session=job.session,
+                         id=job_id, error="已取消"))
+        send(self._state_frame(job, running=False))
+
+    def handle_channel_create(self, frame: dict, send) -> None:
+        """channel.create: hand the request to the local control plane
+        (which owns side-chat creation + channels.json), unless the
+        registry already shows a channel created for this request_id --
+        then answer immediately, so server retries are idempotent."""
+        request_id = str(frame.get("request_id") or "")
+        title = str(frame.get("title") or "")
+        if not request_id:
+            log.warning("channel.create without request_id rejected")
+            send({"type": "channel.error", "request_id": request_id,
+                  "error": "缺少 request_id"})
+            return
+        # The control plane may have just registered the channel.
+        self.reload_channels(send)
+        for channel in self.channels.values():
+            if channel.created_by_request == request_id:
+                send({"type": "channel.created", "request_id": request_id,
+                      "channel_id": channel.channel_id,
+                      "title": channel.title or title})
+                return
+        record = {"request_id": request_id, "title": title,
+                  "received_at": time.time()}
+        path = self.control_inbox / f"{safe_stem(request_id)}.json"
+        if self._atomic_write_new(
+                path, json.dumps(record, ensure_ascii=False, indent=2)):
+            log.info("channel.create request_id=%s -> control/inbox/%s",
+                     request_id, path.name)
+        else:
+            log.info("channel.create request_id=%s already pending; "
+                     "keeping original request file", request_id)
 
     def scan_existing(self) -> None:
-        """Rebuild pending jobs from inbox files left by a previous run."""
-        for path in sorted(self.inbox.glob("*.json")):
+        """Rebuild pending jobs from inbox files left by a previous run:
+        the main inbox plus every channel inbox. The directory a file
+        sits in decides its channel, never the record's own claim.
+        Channel directories left on disk are scanned even if the
+        registry no longer lists them -- the job was already accepted,
+        so finishing it beats orphaning it."""
+        self._scan_inbox(self.inbox, None)
+        channel_ids = set(self.channels)
+        if self.channels_dir.is_dir():
+            for child in self.channels_dir.iterdir():
+                if child.is_dir() and CHANNEL_ID_RE.match(child.name):
+                    channel_ids.add(child.name)
+        for channel_id in sorted(channel_ids):
+            self._scan_inbox(self._inbox_dir(channel_id), channel_id)
+
+    def _scan_inbox(self, inbox: Path, channel_id: str | None) -> None:
+        if not inbox.is_dir():
+            return
+        for path in sorted(inbox.glob("*.json")):
             try:
                 record = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
-                log.warning("unreadable inbox file %s: %s", path.name, exc)
+                log.warning("unreadable inbox file %s: %s", path, exc)
+                continue
+            if not isinstance(record, dict):
+                log.warning("inbox file %s is not an object; skipped", path)
                 continue
             job_id = str(record.get("id") or path.stem)
             if job_id in self.jobs:
+                log.warning("duplicate pending job id=%s in %s; keeping "
+                            "first (channel=%s)", job_id, path,
+                            self.jobs[job_id].channel_id or "(main)")
                 continue
             label = " ".join(str(record.get("text") or "").split())[:60]
-            self.jobs[job_id] = Job(job_id=job_id,
-                                    session=str(record.get("session") or ""),
-                                    stem=path.stem, label=label)
-            log.info("resumed pending job id=%s session=%s",
-                     job_id, self.jobs[job_id].session)
+            self.jobs[job_id] = Job(
+                job_id=job_id,
+                session=str(record.get("session") or ""),
+                stem=path.stem, label=label, channel_id=channel_id)
+            log.info("resumed pending job id=%s session=%s channel=%s",
+                     job_id, self.jobs[job_id].session,
+                     channel_id or "(main)")
 
     def resend_states(self, send) -> None:
         for job in list(self.jobs.values()):
-            send({"type": "state", "session": job.session,
-                  "running": True, "label": job.label})
+            send(self._state_frame(job, running=True))
 
     # -- outbound ----------------------------------------------------------
+    def poll(self, send) -> None:
+        """One poll cycle: registry hot reload, control-plane results,
+        agent-initiated channel messages, then job outboxes. A send
+        failure propagates (the session reconnects and retries); files
+        are only cleaned up after their frame was sent."""
+        self.reload_channels(send)
+        self.poll_control(send)
+        self.poll_send(send)
+        self.poll_outbox(send)
+
+    def poll_control(self, send) -> None:
+        """Forward control/outbox/<stem>.done|.error as
+        channel.created / channel.error, then clean up the request and
+        result files. The stem pairs a result with its request file."""
+        if not self.control_outbox.is_dir():
+            return
+        results = sorted(
+            [*self.control_outbox.glob("*.done"),
+             *self.control_outbox.glob("*.error")],
+            key=lambda p: p.name)
+        for path in results:
+            is_done = path.name.endswith(".done")
+            stem = path.name[:-(len(".done") if is_done else len(".error"))]
+            if not stem:
+                continue
+            inbox_path = self.control_inbox / f"{stem}.json"
+            request_id, inbox_title = stem, ""
+            try:
+                record = json.loads(inbox_path.read_text(encoding="utf-8"))
+                if isinstance(record, dict):
+                    request_id = str(record.get("request_id") or stem)
+                    inbox_title = str(record.get("title") or "")
+            except (OSError, ValueError):
+                pass  # missing request file: the stem is the request id
+            try:
+                raw = path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                log.warning("control result unreadable %s: %s", path, exc)
+                continue
+            if is_done:
+                channel_id, title = None, inbox_title
+                try:
+                    payload = json.loads(raw)
+                    if isinstance(payload, dict):
+                        candidate = payload.get("channel_id")
+                        if isinstance(candidate, str) \
+                                and CHANNEL_ID_RE.match(candidate):
+                            channel_id = candidate
+                        if isinstance(payload.get("title"), str) \
+                                and payload["title"]:
+                            title = payload["title"]
+                except ValueError:
+                    pass
+                if channel_id is None:
+                    log.warning("control result %s has no valid "
+                                "channel_id; reporting channel.error", path)
+                    send({"type": "channel.error",
+                          "request_id": request_id,
+                          "error": "控制面结果无效"})
+                else:
+                    send({"type": "channel.created",
+                          "request_id": request_id,
+                          "channel_id": channel_id, "title": title})
+                    log.info("channel.created request_id=%s channel=%s",
+                             request_id, channel_id)
+            else:
+                error = raw.strip()
+                try:
+                    payload = json.loads(raw)
+                    if isinstance(payload, dict) and payload.get("error"):
+                        error = str(payload["error"])
+                except ValueError:
+                    pass  # plain-text error file
+                send({"type": "channel.error", "request_id": request_id,
+                      "error": error or "未知错误"})
+                log.info("channel.error request_id=%s: %s",
+                         request_id, (error or "未知错误")[:200])
+            # Only reached after a successful send.
+            for done_path in (inbox_path, path):
+                try:
+                    done_path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    log.warning("control cleanup failed %s: %s",
+                                done_path, exc)
+
+    def poll_send(self, send) -> None:
+        """Forward agent-initiated messages dropped in
+        channels/<cid>/outbox/send/<msg>.json ({session?, id?, text})
+        as `message` frames. Bad/empty files are moved to .bad so they
+        cannot spin the poll loop, but stay on disk for inspection."""
+        for channel_id in sorted(self.channels):
+            send_dir = self._outbox_dir(channel_id) / "send"
+            if not send_dir.is_dir():
+                continue
+            for path in sorted(send_dir.glob("*.json")):
+                try:
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    log.warning("send file %s unreadable (%s); moved to "
+                                ".bad", path, exc)
+                    self._move_bad(path)
+                    continue
+                text = record.get("text") if isinstance(record, dict) \
+                    else None
+                if not isinstance(text, str) or not text.strip():
+                    log.warning("send file %s has no text; moved to .bad",
+                                path)
+                    self._move_bad(path)
+                    continue
+                session = record.get("session")
+                send({"type": "message", "channel_id": channel_id,
+                      "session": None if session is None else str(session),
+                      "id": str(record.get("id") or path.stem),
+                      "text": text})
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    log.warning("send cleanup failed %s: %s", path, exc)
+
+    @staticmethod
+    def _move_bad(path: Path) -> None:
+        try:
+            os.replace(path, path.with_name(path.name + ".bad"))
+        except OSError as exc:
+            log.warning("cannot move %s to .bad: %s", path, exc)
+
     def poll_outbox(self, send) -> None:
         for job in list(self.jobs.values()):
             self._poll_job(job, send)
 
     def _poll_job(self, job: Job, send) -> None:
-        delta_path = self.outbox / f"{job.stem}.delta"
-        done_path = self.outbox / f"{job.stem}.done"
-        error_path = self.outbox / f"{job.stem}.error"
+        outbox = self._outbox_dir(job.channel_id)
+        delta_path = outbox / f"{job.stem}.delta"
+        done_path = outbox / f"{job.stem}.done"
+        error_path = outbox / f"{job.stem}.error"
 
         if delta_path.exists():
             try:
@@ -594,8 +976,9 @@ class FileBridge:
                     # Advance offset only after a successful send so a
                     # dropped connection replays this increment.
                     if text:
-                        send({"type": "delta", "session": job.session,
-                              "id": job.job_id, "text": text})
+                        send(self._frame("delta", job.channel_id,
+                                         session=job.session,
+                                         id=job.job_id, text=text))
                     job.delta_offset += len(chunk)
             except OSError as exc:
                 log.warning("delta read failed id=%s: %s", job.job_id, exc)
@@ -618,25 +1001,27 @@ class FileBridge:
             if not content and delta_path.exists():
                 content = delta_path.read_text(encoding="utf-8",
                                                errors="replace")
-            send({"type": "done", "session": job.session,
-                  "id": job.job_id, "text": content})
-            log.info("done id=%s session=%s chars=%d",
-                     job.job_id, job.session, len(content))
+            send(self._frame("done", job.channel_id, session=job.session,
+                             id=job.job_id, text=content))
+            log.info("done id=%s session=%s channel=%s chars=%d",
+                     job.job_id, job.session, job.channel_id or "(main)",
+                     len(content))
         else:
-            send({"type": "error", "session": job.session,
-                  "id": job.job_id, "error": content.strip() or "unknown error"})
-            log.info("error id=%s session=%s: %s",
-                     job.job_id, job.session, content.strip()[:200])
-        send({"type": "state", "session": job.session,
-              "running": False, "label": job.label})
+            send(self._frame("error", job.channel_id, session=job.session,
+                             id=job.job_id,
+                             error=content.strip() or "unknown error"))
+            log.info("error id=%s session=%s channel=%s: %s",
+                     job.job_id, job.session, job.channel_id or "(main)",
+                     content.strip()[:200])
+        send(self._state_frame(job, running=False))
         self._cleanup(job)
         del self.jobs[job.job_id]
 
     def _cleanup(self, job: Job) -> None:
-        for path in (self.inbox / f"{job.stem}.json",
-                     self.outbox / f"{job.stem}.delta",
-                     self.outbox / f"{job.stem}.done",
-                     self.outbox / f"{job.stem}.error"):
+        for path in (self._inbox_dir(job.channel_id) / f"{job.stem}.json",
+                     self._outbox_dir(job.channel_id) / f"{job.stem}.delta",
+                     self._outbox_dir(job.channel_id) / f"{job.stem}.done",
+                     self._outbox_dir(job.channel_id) / f"{job.stem}.error"):
             try:
                 path.unlink()
             except FileNotFoundError:
@@ -652,6 +1037,27 @@ class FileBridge:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+
+    @staticmethod
+    def _atomic_write_new(path: Path, content: str) -> bool:
+        """Atomically create `path` only if absent (tmp + hard link, so
+        readers never see a partial file and an existing file is never
+        overwritten). Returns False when the file already existed."""
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.link(tmp, path)
+            return True
+        except FileExistsError:
+            return False
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 # --------------------------------------------------------------------------
@@ -721,12 +1127,15 @@ class Config:
     model: str = ""
     effort: str = ""
 
-    def hello_frame(self) -> dict:
+    def hello_frame(self, channels: list[dict] | None = None) -> dict:
         """Registration frame: identity (muse_id/name) + capabilities, so
         the server can tell multiple connected Muses apart and route
         chat/relay work only to Muses that declared support for it.
         ``capabilities`` keeps the legacy routing list; ``chat_capabilities``
-        is the unified Chat dict clients gate UI on."""
+        is the unified Chat dict clients gate UI on. ``channels`` is the
+        side-chat registry's public shape ([{channel_id, kind, title}],
+        always present, empty when no channel is registered); chat_id
+        never leaves this machine."""
         frame = {
             "type": "hello",
             "agent": self.agent,
@@ -735,6 +1144,7 @@ class Config:
             "name": self.name,
             "capabilities": list(self.capabilities),
             "chat_capabilities": dict(CHAT_CAPABILITIES),
+            "channels": list(channels) if channels else [],
         }
         model = {k: v for k, v in (("provider", self.provider),
                                    ("model", self.model),
@@ -826,7 +1236,11 @@ class Daemon:
         thread.start()
         hello_ok = False
         try:
-            conn.send_json(self.config.hello_frame())
+            # Pick up registry changes made while disconnected; the
+            # hello itself carries the list, no channels frame needed.
+            self.bridge.reload_channels()
+            conn.send_json(self.config.hello_frame(
+                self.bridge.public_channels()))
             # Resend unfinished state right after hello so the server UI
             # reflects jobs still being worked on across a reconnect.
             self.bridge.resend_states(conn.send_json)
@@ -844,7 +1258,7 @@ class Daemon:
                     last_inbound = now
                     if self._handle_frame(item, conn):
                         hello_ok = True
-                self.bridge.poll_outbox(conn.send_json)
+                self.bridge.poll(conn.send_json)
                 if now - last_heartbeat >= HEARTBEAT_INTERVAL:
                     conn.send_json({"type": "ping"})
                     last_heartbeat = now
@@ -877,6 +1291,9 @@ class Daemon:
             return False
         if kind == "cancel":
             self.bridge.handle_cancel(frame, conn.send_json)
+            return False
+        if kind == "channel.create":
+            self.bridge.handle_channel_create(frame, conn.send_json)
             return False
         log.info("unknown frame type ignored: %r", kind)
         return False

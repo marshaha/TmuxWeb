@@ -7,6 +7,13 @@
 # the woken-id set lives in hook state, so each prompt wakes exactly once.
 # Ids whose inbox file disappeared (job finished + cleaned up) are pruned,
 # so a later prompt reusing the same id wakes again.
+#
+# Side-chat channels: register one hook per channel with
+# MUSE_LINK_INBOX_DIR=<home>/channels/<cid>/inbox and
+# MUSE_LINK_CHANNEL_ID=<cid> (payload then carries channel_id).
+# MUSE_LINK_HOME stays the daemon home either way -- the supervisor
+# revive logic below always looks there. Each hook needs its own
+# hook id/state, or woken-id sets prune each other.
 set -u
 
 RUNTIME="${HATCH_HOOK_RUNTIME:-$HOME/hooks/runtime/hatch_hook_runtime.sh}"
@@ -25,7 +32,14 @@ else
     _state_file() {
         local dir="${HATCH_HOOK_STATE_DIR:-${MUSE_LINK_HOME:-$HOME/workspace/muse-link}/.hook-state}"
         mkdir -p "$dir"
-        printf '%s/%s.json' "$dir" "${HATCH_HOOK_ID:-muse-link}"
+        # Standalone fallback only: a channel hook without an explicit
+        # hook id gets its own state file, so main/channel woken-id
+        # sets cannot prune each other into re-wake loops.
+        local name="${HATCH_HOOK_ID:-muse-link}"
+        if [[ -z "${HATCH_HOOK_ID:-}" && "${MUSE_LINK_CHANNEL_ID:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$ ]]; then
+            name="muse-link-$MUSE_LINK_CHANNEL_ID"
+        fi
+        printf '%s/%s.json' "$dir" "$name"
     }
     hook_state_get() {
         local f; f="$(_state_file)"
@@ -39,7 +53,9 @@ else
 fi
 
 HOME_DIR="${MUSE_LINK_HOME:-$HOME/workspace/muse-link}"
-INBOX="$HOME_DIR/inbox"
+# Channel hooks watch their channel inbox; revive below still uses
+# HOME_DIR (the daemon home) regardless.
+INBOX="${MUSE_LINK_INBOX_DIR:-$HOME_DIR/inbox}"
 mkdir -p "$INBOX"
 
 # Self-heal the daemon (0.130.0): this hook is the one thing the runtime
@@ -98,7 +114,9 @@ new_woken="$(jq -cn --argjson a "$kept_json" --argjson b "$fresh_json" '$a + $b'
 hook_state_set "$(jq -cn --argjson woken "$new_woken" '{woken: $woken}')"
 
 payload="$(jq -cn --argjson ids "$fresh_json" --arg inbox "$INBOX" \
+    --arg channel_id "${MUSE_LINK_CHANNEL_ID:-}" \
     '{ids: $ids, inbox: $inbox,
-      files: [$ids[] | ($inbox + "/" + . + ".json")]}')"
+      files: [$ids[] | ($inbox + "/" + . + ".json")]}
+     + (if $channel_id != "" then {channel_id: $channel_id} else {} end)')"
 count="$(printf '%s' "$fresh_json" | jq 'length')"
 wake "$count new muse-link prompt(s) in inbox" "$payload"

@@ -21,15 +21,21 @@ daemon → server：
 
 | type | 字段 |
 |---|---|
-| `hello` | `agent`, `version: 1`, `muse_id`, `name`, `capabilities: ["chat", "relay"]` |
-| `ack` | `id` |
+| `hello` | `agent`, `version: 1`, `muse_id`, `name`, `capabilities: ["chat", "relay"]`, `channels: [{channel_id, kind, title}]`（无通道时 `[]`） |
+| `ack` | `id`（通道 job 另带 `channel_id`，下同） |
 | `state` | `session`, `running`, `label` |
 | `delta` | `session`, `id`, `text`（增量） |
 | `done` | `session`, `id`, `text`（全文） |
 | `error` | `session`, `id`, `error` |
+| `channels` | `channels: [{channel_id, kind, title}]`（注册表热加载后推送） |
+| `channel.created` | `request_id`, `channel_id`, `title` |
+| `channel.error` | `request_id`, `error` |
+| `message` | `channel_id`, `session`（可为 `null`）, `id`, `text`（agent 主动发送，见「旁聊通道」） |
 | `ping` | —（20s 心跳） |
 
-server → daemon：`hello_ok{queued}`、`prompt{session,id,text,source,caller}`、`pong`。
+server → daemon：`hello_ok{queued}`、`prompt{session,id,text,source,caller[,channel_id]}`、
+`cancel{id}`、`channel.create{request_id,title}`、`pong`。
+主聊 job 的回程帧不带 `channel_id`（旧帧形状不变）；通道 job 带。
 
 连接头带 `X-Muse-Link-Token: <token>`。断线指数退避重连（1s→30s + jitter），
 重连 hello 后重发所有未完成 job 的 `state running=true`；70s 无入站帧判定
@@ -121,6 +127,51 @@ daemon 侧回程不变：`ack` → `state running=true` → `delta`（增量）
   `.delta` 会从头重发一遍，服务端应按 `id` 幂等处理 delta/done。
 - 同一 `id` 重复 prompt 只重发 `ack`+`state`，不覆盖已在处理的文件。
 
+## 旁聊通道（side chat）
+
+同一条 daemon 长连接可多路复用主聊（默认通道）与多个旁聊通道。
+通道注册表是 daemon home 下的 `channels.json`，由本机控制面维护，
+daemon 只读：
+
+```json
+{"version": 1, "channels": {
+  "chan-1": {"kind": "side_chat", "chat_id": "<本机旁聊 id>",
+             "title": "旁聊一", "hook_id": "<hook id>",
+             "created_by_request": "<可选，建通道的 request_id>"}}}
+```
+
+- `chat_id` 只存本机，**绝不出现在任何发送帧里**（daemon 甚至不把它
+  读进内存）；hello/`channels` 帧只带 `{channel_id, kind, title}`。
+- `channel_id` 须匹配 `[A-Za-z0-9][A-Za-z0-9_-]{0,127}`（它同时是
+  目录名）；非法条目忽略并记 warning。文件不存在 = 无通道（旧行为）。
+  mtime 变化即热加载并推 `channels` 帧；解析失败保留旧注册表、
+  记 warning、不崩。
+- 每通道一套文件桥：`channels/<cid>/{inbox,outbox,sessions}/`
+  （daemon 建目录），协议与主聊相同，inbox record 另含 `channel_id`。
+  prompt 带已知 `channel_id` 落该通道 inbox；带未知 `channel_id`
+  **fail-closed**：回 `error{session,id,channel_id,error:"未知通道"}`，
+  不落任何 inbox、不建 job，绝不回落主聊。不带 `channel_id` 即主聊，
+  路径与帧形状完全不变。重启恢复扫描主聊 + 各通道 inbox，
+  channel 以目录为准。
+- **建通道（控制面）**：服务端发 `channel.create{request_id,title}`。
+  若注册表已有通道 `created_by_request == request_id`，daemon 立即回
+  `channel.created`（重试幂等）；否则原子写
+  `control/inbox/<request_id 消毒名>.json`（`{request_id,title,received_at}`，
+  已存在不覆盖）交给本机控制面。控制面建好旁聊、更新 `channels.json`
+  后，在 `control/outbox/` 原子写 `<同名>.done`（`{channel_id,title}`）
+  或 `<同名>.error`（`{"error": "..."}` 或纯文本）；daemon 转发为
+  `channel.created`/`channel.error` 后清理 request+result 文件，
+  发送失败不清理、下轮重试。
+- **主动发送**：agent 把 `{session?, id?, text}` 原子写到
+  `channels/<cid>/outbox/send/<msg>.json`（`id` 缺省用文件名 stem），
+  daemon 转发 `message{channel_id,session,id,text}` 后删文件；
+  JSON 坏或 `text` 为空则记 warning 并改名 `.bad`（留盘备查、防死循环）。
+- **通道 hook**：每个通道注册一个 hook，环境
+  `MUSE_LINK_INBOX_DIR=<home>/channels/<cid>/inbox` +
+  `MUSE_LINK_CHANNEL_ID=<cid>`（payload 带 `channel_id` 与 inbox 路径）；
+  `MUSE_LINK_HOME` 仍是 daemon home（自愈逻辑不变）。每个 hook 必须
+  有自己的 hook id/state，否则已唤醒 id 集会互相修剪导致重复唤醒。
+
 ## 配置（环境变量）
 
 | 变量 | 默认 | 说明 |
@@ -165,17 +216,23 @@ daemon 侧回程不变：`ack` → `state running=true` → `delta`（增量）
 `wake`（payload 含 `ids` 与文件路径），否则 `silent`；已唤醒 id 集存在
 hook state 里防重复唤醒，job 完成文件被清理后 id 自动从集合剔除（同 id
 复用可再次唤醒）。注册为 hook 时脚本路径指向本文件即可，轮询间隔按
-hook 配置；`MUSE_LINK_HOME` 需与 daemon 一致。
+hook 配置；`MUSE_LINK_HOME` 需与 daemon 一致。旁聊通道 hook 另设
+`MUSE_LINK_INBOX_DIR`/`MUSE_LINK_CHANNEL_ID`（见「旁聊通道」）。
 
 ## 自测
 
 ```bash
-python3 -m unittest discover -s clients/muse-link/tests -v
+python3 -m pytest clients/muse-link/tests/test_daemon.py -q
+# 无 pytest 时：python3 -m unittest discover -s clients/muse-link/tests -v
 ```
 
 覆盖：帧编解码（掩码/长度分档 125·126·65535·65536/逐字节增量喂入）、
 分片+交错 ping、多 Muse 注册（env id 优先、id 生成持久化与重启复用、
 空文件重生成、不可写时临时 id 兜底、hello 帧形状、name/capabilities
-默认值），以及完整文件桥集成（本地假服务端验 hello 注册字段 → 发
-prompt → 验 ack/state/inbox 落盘 → 写 delta 两段 → 原子 done → 验
-回传帧与清理，含 error 路径与 token 不落日志）。
+默认值）、旁聊通道（prompt 路由落通道 inbox 且回程帧带 channel_id、
+未知通道 fail-closed 不落主聊、hello/channels 帧不含 chat_id、注册表
+热加载与坏文件保留旧表、control 幂等与 done/error 转发清理、send/
+主动消息转发与坏文件 .bad、scan_existing 恢复通道 job、主聊旧路径
+不变、hook.sh 通道 inbox），以及完整文件桥集成（本地假服务端验
+hello 注册字段 → 发 prompt → 验 ack/state/inbox 落盘 → 写 delta
+两段 → 原子 done → 验回传帧与清理，含 error 路径与 token 不落日志）。
