@@ -2212,26 +2212,15 @@ class MuseLink(Plugin):
             for row in self._visible():
                 if row["muse_id"] == muse_id:
                     self.publish_state(row["id"])
-            while True:
-                # Half-open judgement: no frame (ping included) inside
-                # the heartbeat window means the daemon is gone even
-                # though TCP never said so. Close 4408 and mark offline
-                # through the same path a clean disconnect takes.
-                try:
-                    frame = await asyncio.wait_for(
-                        websocket.receive_json(),
-                        self._heartbeat_timeout())
-                except asyncio.TimeoutError:
-                    self.log.warning(
-                        "muse: heartbeat timeout for %s, marking offline",
-                        muse_id)
-                    with suppress(Exception):
-                        await websocket.close(code=4408)
-                    self._connection_lost(muse_id, websocket,
-                                          reason="heartbeat_timeout")
-                    return
-                if isinstance(frame, dict):
-                    await self._frame(muse_id, websocket, frame)
+            watchdog = asyncio.create_task(
+                self._heartbeat_watchdog(muse_id, websocket))
+            try:
+                while True:
+                    frame = await websocket.receive_json()
+                    if isinstance(frame, dict):
+                        await self._frame(muse_id, websocket, frame)
+            finally:
+                watchdog.cancel()
         except WebSocketDisconnect:
             pass
         except Exception:
@@ -2239,6 +2228,33 @@ class MuseLink(Plugin):
                              exc_info=True)
         finally:
             self._connection_lost(muse_id, websocket)
+
+    async def _heartbeat_watchdog(self, muse_id, websocket):
+        """Half-open judgement for one link.
+
+        No frame (ping included) inside the heartbeat window means
+        the daemon is gone even though TCP never said so: close 4408
+        and mark offline through the same path a clean disconnect
+        takes. A watchdog task (cancelled when the link ends) rather
+        than wait_for around receive, so teardown never waits out the
+        heartbeat window.
+        """
+        while True:
+            row = self.muses.get(muse_id) or {}
+            last_seen = float(row.get("last_seen") or time.time())
+            remaining = last_seen + self._heartbeat_timeout() - time.time()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+                continue
+            if self.connections.get(muse_id) is not websocket:
+                return
+            self.log.warning(
+                "muse: heartbeat timeout for %s, marking offline", muse_id)
+            self._connection_lost(muse_id, websocket,
+                                  reason="heartbeat_timeout")
+            with suppress(Exception):
+                await websocket.close(code=4408)
+            return
 
     def _connection_lost(self, muse_id, websocket, reason="disconnect"):
         if self.connections.get(muse_id) is not websocket:
