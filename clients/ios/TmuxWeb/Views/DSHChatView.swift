@@ -194,7 +194,7 @@ struct DSHListView: View {
             .contextMenu {
                 if session.managed == true {
                     Button {
-                        renameText = session.displayTitle
+                        renameText = session.baseTitle
                         renameChat = session
                     } label: {
                         Label("改对话名", systemImage: "pencil")

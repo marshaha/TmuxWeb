@@ -25,6 +25,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function musePane(id){return typeof id==='string' && id.startsWith('muse:');}
   function harnessPane(id){return dshPane(id) || musePane(id);}
   const harnessLabel = id => harnessOf(id)==='muse' ? 'Muse' : 'dsh';
+  // A Muse host row is id "muse" (legacy single) or "muse:<muse_id>"
+  // (multi-Muse); each such row is its own sidebar group.
+  const isMuseHost = host => host?.id==='muse' || String(host?.id||'').startsWith('muse:');
+  const museIdOf = host => host?.muse_id
+    || (String(host?.id||'').startsWith('muse:') ? String(host.id).slice(5) : '');
   const harnessHeader = id => harnessOf(id)==='muse' ? 'X-Tmuxweb-Muse' : 'X-Tmuxweb-Dsh';
   const harnessEndpoint = id => '/api/' + harnessOf(id) + '/sessions/'
     + encodeURIComponent(id.slice(id.indexOf(':')+1));
@@ -36,8 +41,17 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function consoleHosts(hosts){
     return (hosts || []).map(host=>host.chat_sessions?.length
       ? {...host, panes:[...(host.panes || []).filter(p=>!harnessPane(p.id)),
-          ...host.chat_sessions.map(p=>({session:p.provider,command:p.provider,
-            target:p.workspace||p.provider,path:'',...p}))]} : host);
+          ...host.chat_sessions.map(p=>{
+            const muse=musePane(p.id)||p.provider==='muse';
+            // Fill attribution from the owning Muse row when the
+            // session row itself does not carry it yet.
+            const museName=muse?(p.muse_name||host.name||'Muse'):p.muse_name;
+            return {session:p.provider,command:p.provider,
+              target:p.workspace||p.provider,path:'',...p,
+              ...(muse?{muse_id:p.muse_id||museIdOf(host),muse_name:museName,
+                host_id:host.id,host_name:museName,
+                target:museName}:{})};
+          })]} : host);
   }
   let deltaTimer = null;
   function closeHarnessStream(){
@@ -787,7 +801,18 @@ import {marked} from '/assets/marked.esm.js?v=1';
     try{
       if('museNew' in data){
         button.disabled=true;
-        const made=await call('/api/muse/sessions','POST',{},'X-Tmuxweb-Muse');
+        const museId=data.museId||'', museName=data.museName||'Muse';
+        // Attribute the new chat to this Muse; a server that does not
+        // know muse_id yet (validation error naming it) gets one plain
+        // retry instead of a dead button.
+        const made=await (museId
+          ? call('/api/muse/sessions','POST',{muse_id:museId},'X-Tmuxweb-Muse')
+              .catch(error=>{
+                if(/extra|unsupported|unexpected|unrecognized|unknown field|not supported/i.test(error.message))
+                  return call('/api/muse/sessions','POST',{},'X-Tmuxweb-Muse');
+                throw error;
+              })
+          : call('/api/muse/sessions','POST',{},'X-Tmuxweb-Muse'));
         const sid=made.pane?.startsWith('muse:') ? made.pane.slice(5)
           : [made.session,made.id,made.item?.id].find(v=>typeof v==='string'&&v)?.replace(/^muse:/,'');
         if(sid){
@@ -795,11 +820,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
           await loadPanes();
           if(!state.panes.some(pane=>pane.id===state.wantedPane)){
             // a blank chat may not be listed yet; open it anyway
-            const fresh={id:state.wantedPane,title:'新对话',provider:'muse',workspace:'Muse',
-              session:'muse',command:'muse',target:'Muse',path:'',host_id:'muse',
-              host_name:'Muse',managed:true,capabilities:{terminal:false}};
+            const fresh={id:state.wantedPane,title:'新对话',provider:'muse',workspace:museName,
+              session:'muse',command:'muse',target:museName,path:'',
+              host_id:data.museNew||'muse',host_name:museName,
+              muse_id:made.muse_id||made.item?.muse_id||museId,
+              muse_name:made.muse_name||made.item?.muse_name||museName,
+              managed:true,capabilities:{terminal:false}};
             state.panes.push(fresh);
-            state.hosts.find(h=>h.id==='muse')?.panes?.push(fresh);
+            state.hosts.find(h=>h.id===fresh.host_id)?.panes?.push(fresh);
           }
           if(state.selected!==state.wantedPane)selectPane(state.wantedPane,{mode:'chat'});
           return;
@@ -2038,7 +2066,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function parsePaneSearchTerms(query){return window.TmuxSearch.tokens(query);}
   function paneSearchHaystack(pane,host,prompt){
     const parts=[pane.custom_name,pane.title,pane.target,pane.command,pane.provider,pane.id,pane.path,
-      pane.workspace,pane.session,pane.window,pane.window_name,host&&host.name,host&&host.id];
+      pane.workspace,pane.session,pane.window,pane.window_name,host&&host.name,host&&host.id,
+      pane.muse_id,pane.muse_name,pane.host_name,host&&museIdOf(host)];
     if(pane.bot_chat)parts.push('Bot',pane.bot_chat,window.TmuxBotSidebar?.cachedName?.(host?.id,pane.bot_chat));
     if(pane.number!=null&&pane.number!==''){parts.push(String(pane.number),(pane.prefix?pane.prefix+'#':'#')+pane.number);}
     if(prompt){parts.push(prompt.title,prompt.hint);
@@ -2434,7 +2463,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
   // #N, title, rename/archive on hover (same row language as dsh).
   const museOnline=host.status!=='offline';
   const museRows=museChats.length?treePage('muse:'+host.id,museChats,p=>{
-    const row=`<button type="button" class="pane dsh-row muse-row ${p.id===state.selected?'selected':''}" data-pane="${esc(p.id)}" ${p.id===state.selected?'aria-current="page"':''}><span class="dot ${museOnline?'active':'offline'}" title="${museOnline?'Muse 在线':'Muse 离线'}"></span>${p.number?`<span class="pane-num">${esc(paneLabel(p))}</span>`:''}<span class="dsh-name">${esc(p.title||'Muse 对话')}</span></button>`;
+    const museName=p.muse_name||host.name||'Muse';
+    const row=`<button type="button" class="pane dsh-row muse-row ${p.id===state.selected?'selected':''}" data-pane="${esc(p.id)}" ${p.id===state.selected?'aria-current="page"':''}><span class="dot ${museOnline?'active':'offline'}" title="${esc(museName)} ${museOnline?'在线':'离线'}"></span>${p.number?`<span class="pane-num">${esc(paneLabel(p))}</span>`:''}<span class="dsh-name">${esc(paneDisplayName(p)||'Muse 对话')}</span></button>`;
     return `<div class="dsh-chat">${row}${museTool('rename-chat',p.id,'改对话名','pencil',` data-muse-title="${esc(p.title||'')}"`)}${museTool('archive-chat',p.id,'归档对话','trash',` data-muse-title="${esc(p.title||'')}"`)}</div>`;
   },hostBudget):'';
   const chatRows=hostOpen?window.TmuxSidebar.dshTree?.(host,chats,hostBudget,treePages,expanded,
@@ -2447,7 +2477,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
        +`<button class="host-add dsh-tool" type="button" data-dsh-new-chat="${esc(group.id)}" data-dsh-key="${esc(group.key)}" title="在此工作区新建对话" aria-label="新建对话"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`})||'':'';
   return treeDetails(host.id,host.name||host.id,museRows+chatRows+sessionHtml,'host',host.listing_state==='unavailable'?'待获取':String((host.panes||[]).length),
     `<span class="host-icon" role="img" aria-label="${host.kind==='fed'?'联邦子节点':host.kind==='chat'?'对话':'服务器'}" title="${host.kind==='fed'?'联邦子节点':host.kind==='chat'?'对话':'服务器'}"><svg class="ico" aria-hidden="true"><use href="#i-${host.kind==='fed'?'node':host.kind==='chat'?'chat':'server'}"/></svg></span><span class="host-status" title="${esc(host.error || (host.status==='offline'?'连接不可达':'连接可达'))}"></span>`,
-    host.id==='muse'?`<button class="host-add muse-tool" type="button" data-muse-new="${esc(host.id)}" title="新建 Muse 对话" aria-label="新建 Muse 对话"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`
+    isMuseHost(host)?`<button class="host-add muse-tool" type="button" data-muse-new="${esc(host.id)}" data-muse-id="${esc(museIdOf(host))}" data-muse-name="${esc(host.name||'Muse')}" title="在 ${esc(host.name||'Muse')} 新建对话" aria-label="在 ${esc(host.name||'Muse')} 新建对话"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`
     :host.kind==='chat'?'':`<button class="host-add" type="button" data-new-session="${esc(host.id)}" data-session-path="${esc(firstPath)}"`
     + ` title="在该主机新建 tmux 会话" aria-label="新建 tmux 会话"><svg class="ico"><use href="#i-plus"/></svg></button>`
     + `<button class="host-refresh" type="button" data-refresh-host="${esc(host.id)}"`
@@ -5718,7 +5748,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const eligible = p => p.id !== selected && !dshPane(p.id) && !String(p.id).startsWith('muse:') && (p.provider || /^(codex|claude|claude-code|hermes|kimi|gemini|opencode)$/i.test(p.command));
     const matches=(panes||[]).filter(p => p?.id && (!addressing || eligible(p))).filter(p=>{
       if(!q)return true;
-      return window.TmuxSearch.contains([p.custom_name,p.title,p.target,p.command,p.session,p.host_name,p.host_id,p.prefix,p.id,paneLabel(p),p.number,...groups(p)]
+      return window.TmuxSearch.contains([p.custom_name,p.title,p.target,p.command,p.session,p.host_name,p.host_id,p.muse_id,p.muse_name,p.prefix,p.id,paneLabel(p),p.number,...groups(p)]
         .filter(Boolean).join(' ').toLowerCase(),q);
     });
     const rank = p => (String(p.number)===q.replace(/^#/,'') ? 2 : 0) + Number(groups(p).some(name=>mine.includes(name)));

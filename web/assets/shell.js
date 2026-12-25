@@ -26,6 +26,11 @@
     return response.json();
   }
 
+  // A Muse host row is id "muse" (legacy single) or "muse:<muse_id>"
+  // (multi-Muse); each such row is its own sidebar group.
+  const isMuseHost = host => host?.id === 'muse' || String(host?.id || '').startsWith('muse:');
+  const museIdOf = host => host?.muse_id
+    || (String(host?.id || '').startsWith('muse:') ? String(host.id).slice(5) : '');
   const treePages = new Map();
   let lastTreeMarkup;
   function pageRows(key, rows, render, budget=120, level='panes', expanded=null) {
@@ -103,6 +108,7 @@
     const terms=window.TmuxSearch.tokens(query);
     const matches=(pane,host)=>{
       const text=[host.id,host.name,pane.id,pane.session,pane.title,pane.custom_name,pane.provider,pane.target,
+        pane.muse_id,pane.muse_name,museIdOf(host),
         pane.window_name,pane.workspace,pane.path,pane.command,pane.number && '#'+pane.number].filter(Boolean).join(' ').toLowerCase();
       return terms.every(term=>/^#\d+$/.test(term)?term==='#'+pane.number:window.TmuxSearch.matches(text,term));
     };
@@ -139,7 +145,9 @@
       // host's online dot and their #N, like the console sidebar.
       const museOnline=host.status!=='offline';
       const museRows=pageRows('muse:'+host.id,(host.chat_sessions||[]).filter(p=>String(p.id).startsWith('muse:')),
-        p=>`<a class="tpane dsh-row muse-row" href="/?pane=${encodeURIComponent(p.id)}&amp;mode=chat" title="${museOnline?'Muse 在线':'Muse 离线'}"><span class="tstate ${museOnline?'idle':''}"></span>${p.number?`<span class="pane-num">#${esc(p.number)}</span>`:''}<span>${esc(p.title||'Muse 对话')}</span></a>`,hostBudget);
+        p=>{const museName=p.muse_name||host.name||'Muse';
+          const title=window.TmuxRecents?.displayName?.({...p,muse_name:museName},false)||p.title||'Muse 对话';
+          return `<a class="tpane dsh-row muse-row" href="/?pane=${encodeURIComponent(p.id)}&amp;mode=chat" title="${esc(museName)} ${museOnline?'在线':'离线'}"><span class="tstate ${museOnline?'idle':''}"></span>${p.number?`<span class="pane-num">#${esc(p.number)}</span>`:''}<span>${esc(title)}</span></a>`;},hostBudget);
       return museRows + chats + pageRows(host.id, [...sessions], ([session, windows],sessionBudget) => {
         const key = host.id + '/' + session;
         return treeDetails(key, session, () => pageRows(key, [...windows], ([wkey, panes],windowBudget) => {
@@ -155,8 +163,8 @@
     update(pageRows('/hosts',hosts,(host,hostBudget) => {
       const tail = `<button class="trefresh" type="button" data-refresh-host="${esc(host.id)}"`
         + ` title="刷新这台主机" aria-label="刷新主机"><svg class="ico"><use href="#i-refresh"/></svg></button>`;
-      const museTail = `<button class="trefresh" type="button" data-muse-new title="新建 Muse 对话" aria-label="新建 Muse 对话"><span aria-hidden="true">+</span></button>`;
-      return treeDetails(host.id, host.name || host.id, () => sessionRows(host,hostBudget), (host.panes || []).length+(host.chat_sessions||[]).length, 0, host.id==='muse'?museTail:host.kind==='chat'?'':tail);
+      const museTail = `<button class="trefresh" type="button" data-muse-new="${esc(host.id)}" data-muse-id="${esc(museIdOf(host))}" data-muse-name="${esc(host.name || 'Muse')}" title="在 ${esc(host.name || 'Muse')} 新建对话" aria-label="在 ${esc(host.name || 'Muse')} 新建对话"><span aria-hidden="true">+</span></button>`;
+      return treeDetails(host.id, host.name || host.id, () => sessionRows(host,hostBudget), (host.panes || []).length+(host.chat_sessions||[]).length, 0, isMuseHost(host)?museTail:host.kind==='chat'?'':tail);
     },120,'hosts',host => query || state.open.has(host.id)));
   }
 
@@ -332,8 +340,18 @@
       if (museNew) {
         event.preventDefault(); event.stopPropagation();
         museNew.disabled = true;
-        api('/api/muse/sessions', {method:'POST',
-          headers:{'Content-Type':'application/json','X-Tmuxweb-Muse':'chat'}, body:'{}'})
+        const museId = museNew.dataset.museId || '';
+        const create = body => api('/api/muse/sessions', {method:'POST',
+          headers:{'Content-Type':'application/json','X-Tmuxweb-Muse':'chat'},
+          body:JSON.stringify(body)});
+        // Attribute the new chat to this Muse; a server that does not
+        // know muse_id yet (validation error naming it) gets one plain
+        // retry instead of a dead button.
+        (museId ? create({muse_id:museId}).catch(error => {
+          if (/extra|unsupported|unexpected|unrecognized|unknown field|not supported/i.test(error.message))
+            return create({});
+          throw error;
+        }) : create({}))
           .then(made => {
             const sid = made.pane?.startsWith('muse:') ? made.pane.slice(5)
               : [made.session, made.id, made.item?.id].find(v => typeof v === 'string' && v)?.replace(/^muse:/, '');

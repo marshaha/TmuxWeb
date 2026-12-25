@@ -3,8 +3,10 @@ import Foundation
 // Batch G: dsh structured chats (plugins/dsh/plugin.py), plus
 // Muse harness chats on the same provider-parameterized path.
 // Sessions ride along on GET /api/hosts as chat_sessions on the
-// owner host row (dsh) or their own chat_hosts row (Muse:
-// {id:"muse",name:"Muse",kind:"chat",status,chat_sessions}).
+// owner host row (dsh) or their own chat_hosts row (Muse: one row
+// per Muse, {id:"muse:<muse_id>",name,kind:"chat",status,
+// chat_sessions}; legacy single Muse is id "muse"). Muse session
+// rows carry muse_id / muse_name.
 // Live rows stream over SSE: snapshot{messages},
 // message{message}, delta{id,text} (Muse), state{running,label},
 // offline. Writes require header X-Tmuxweb-Dsh / X-Tmuxweb-Muse: chat.
@@ -32,6 +34,9 @@ struct DSHSession: Decodable, Identifiable, Hashable {
     var active: Bool?
     var managed: Bool?
     var number: Int?
+    /// Owning Muse (multi-Muse); nil for dsh / legacy rows.
+    var museId: String?
+    var museName: String?
 
     init(id: String, title: String? = nil, workspaceId: String? = nil,
          managed: Bool? = nil) {
@@ -51,14 +56,27 @@ struct DSHSession: Decodable, Identifiable, Hashable {
         }
         return id
     }
-    var displayTitle: String {
+    /// The chat's own name, without owner attribution; rename
+    /// fields seed from this so the suffix is never written back.
+    var baseTitle: String {
         if let title, !title.isEmpty { return title }
         return chatProvider == .muse ? "Muse 对话" : "dsh 对话"
+    }
+    /// Title as shown: a Muse session carries its Muse's name
+    /// wherever it surfaces outside that Muse's sidebar group.
+    var displayTitle: String {
+        let base = baseTitle
+        guard chatProvider == .muse, let museName,
+              !museName.isEmpty, museName != "Muse",
+              !base.contains(museName) else { return base }
+        return "\(base) · \(museName)"
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, provider, workspace, active, managed, number
         case workspaceId = "workspace_id"
+        case museId = "muse_id"
+        case museName = "muse_name"
     }
 
     init(from decoder: Decoder) throws {
@@ -71,6 +89,8 @@ struct DSHSession: Decodable, Identifiable, Hashable {
         active = c.flexibleBool(forKey: .active)
         managed = c.flexibleBool(forKey: .managed)
         number = c.flexibleInt(forKey: .number)
+        museId = c.flexibleString(forKey: .museId)
+        museName = c.flexibleString(forKey: .museName)
     }
 }
 
@@ -101,16 +121,33 @@ struct DSHDirectory: Decodable {
     var pending: Bool = false
 
     private struct HostRow: Decodable {
+        var id: String?
+        var name: String?
         var chatSessions: [DSHSession]?
         var workspaces: [DSHWorkspace]?
         enum CodingKeys: String, CodingKey {
+            case id, name
             case chatSessions = "chat_sessions"
             case workspaces = "dsh_workspaces"
         }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = c.flexibleString(forKey: .id)
+            name = c.flexibleString(forKey: .name)
             chatSessions = try? c.decode([DSHSession].self, forKey: .chatSessions)
             workspaces = try? c.decode([DSHWorkspace].self, forKey: .workspaces)
+            // Fill Muse attribution from the owning row when the
+            // session row itself does not carry it yet.
+            if let id, id == "muse" || id.hasPrefix("muse:") {
+                chatSessions = chatSessions?.map { session in
+                    var session = session
+                    if session.museId == nil, id.hasPrefix("muse:") {
+                        session.museId = String(id.dropFirst(5))
+                    }
+                    if session.museName == nil { session.museName = name }
+                    return session
+                }
+            }
         }
     }
 
@@ -515,10 +552,14 @@ extension APIClient {
         return (items, response.online ?? false)
     }
 
-    /// POST /api/muse/sessions {title?}; returns the new sid so
-    /// callers can open the chat immediately like web does.
-    /// Response shape is read tolerantly ({session|pane|id|item}).
-    func museCreateSession(title: String? = nil) async throws -> String? {
+    /// POST /api/muse/sessions {title?, muse_id?}; returns the new
+    /// sid so callers can open the chat immediately like web does.
+    /// museId attributes the chat to that Muse; a server that does
+    /// not know muse_id yet (validation error naming it) gets one
+    /// plain retry instead of a dead button. Response shape is
+    /// read tolerantly ({session|pane|id|item}).
+    func museCreateSession(title: String? = nil,
+                           museId: String? = nil) async throws -> String? {
         struct Made: Decodable {
             var session: String?
             var pane: String?
@@ -541,12 +582,37 @@ extension APIClient {
                 itemId = (try? c.decode(Item.self, forKey: .item))?.id
             }
         }
-        var body: [String: Any] = [:]
-        if let title, !title.isEmpty { body["title"] = title }
-        var req = try twRequest("/api/muse/sessions", method: "POST",
-                                jsonBody: body)
-        req.setValue("chat", forHTTPHeaderField: ChatProvider.muse.header)
-        let made: Made = try await twSend(req)
+        func attempt(withMuseId: Bool) async throws -> Made {
+            var body: [String: Any] = [:]
+            if let title, !title.isEmpty { body["title"] = title }
+            if withMuseId, let museId, !museId.isEmpty {
+                body["muse_id"] = museId
+            }
+            var req = try twRequest("/api/muse/sessions", method: "POST",
+                                    jsonBody: body)
+            req.setValue("chat", forHTTPHeaderField: ChatProvider.muse.header)
+            return try await twSend(req)
+        }
+        let made: Made
+        if let museId, !museId.isEmpty {
+            do {
+                made = try await attempt(withMuseId: true)
+            } catch let error as APIError {
+                let detail: String
+                if case .http(let code, let text) = error,
+                   code == 400 || code == 422 {
+                    detail = text.lowercased()
+                } else { throw error }
+                let unsupported = ["extra", "unsupported", "unexpected",
+                                   "unrecognized", "unknown field",
+                                   "not supported"]
+                    .contains { detail.contains($0) }
+                guard unsupported else { throw error }
+                made = try await attempt(withMuseId: false)
+            }
+        } else {
+            made = try await attempt(withMuseId: false)
+        }
         for raw in [made.pane, made.session, made.id, made.itemId] {
             guard let raw, !raw.isEmpty else { continue }
             return raw.hasPrefix("muse:") ? String(raw.dropFirst(5)) : raw

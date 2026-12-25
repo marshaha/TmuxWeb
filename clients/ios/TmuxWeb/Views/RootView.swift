@@ -2597,7 +2597,8 @@ struct PaneListView: View {
                                                 ? "连接可达" : "连接不可达")
                         collapseHeader(key: "host:\(host.id)", title: host.displayName,
                                        count: (host.panes ?? []).count
-                                           + (host.kind == "chat"
+                                           + ((host.kind == "chat"
+                                               || host.isMuseHost)
                                               ? (host.chatSessions ?? []).count
                                               : 0),
                                        countText: host.listingState == "unavailable"
@@ -2611,8 +2612,8 @@ struct PaneListView: View {
                         }
                         Spacer()
                         Button {
-                            if host.id == "muse" {
-                                museNewChat()
+                            if host.isMuseHost {
+                                museNewChat(host: host)
                             } else {
                                 // Server-row +: new session on
                                 // this host, defaulting to its
@@ -2628,8 +2629,8 @@ struct PaneListView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(host.id == "muse"
-                                            ? "新建 Muse 对话"
+                        .accessibilityLabel(host.isMuseHost
+                                            ? "在 \(host.displayName) 新建对话"
                                             : "在 \(host.displayName) 新建会话")
                         Button {
                             Task { await refreshHost(host) }
@@ -3062,8 +3063,11 @@ struct PaneListView: View {
         let terms = PaneContentSearch.terms(from: search)
         if terms.isEmpty { return sessions }
         return sessions.filter { session in
-            let hay = [session.displayTitle, session.workspace ?? "",
+            let hay = [session.displayTitle, session.baseTitle,
+                       session.workspace ?? "",
                        session.provider ?? "",
+                       session.museId ?? "", session.museName ?? "",
+                       host.id, host.displayName,
                        session.number.map { "#\($0)" } ?? ""]
                 .joined(separator: " ").lowercased()
             return PaneContentSearch.matches(hay, terms: terms)
@@ -3169,7 +3173,7 @@ struct PaneListView: View {
                       : Color.gray.opacity(0.5)))
                 .frame(width: 8, height: 8)
                 .accessibilityLabel(online.map {
-                    $0 ? "Muse 在线" : "Muse 离线"
+                    "\(session.museName ?? "Muse") \($0 ? "在线" : "离线")"
                 } ?? "")
             if let n = session.number {
                 Text("#\(n)").font(.caption.monospaced())
@@ -3204,7 +3208,7 @@ struct PaneListView: View {
         .contextMenu {
             if session.managed == true {
                 Button {
-                    dshRenameText = session.displayTitle
+                    dshRenameText = session.baseTitle
                     dshRenameChat = session
                 } label: {
                     Label("改对话名", systemImage: "pencil")
@@ -3243,7 +3247,7 @@ struct PaneListView: View {
         .padding(.leading, 18)
         .contextMenu {
             Button {
-                dshRenameText = session.displayTitle
+                dshRenameText = session.baseTitle
                 dshRenameChat = session
             } label: {
                 Label("改对话名", systemImage: "pencil")
@@ -3256,17 +3260,20 @@ struct PaneListView: View {
         }
     }
 
-    private func museNewChat() {
+    private func museNewChat(host: Host) {
         Task {
             do {
-                let sid = try await client.museCreateSession()
+                let sid = try await client.museCreateSession(
+                    museId: host.museId)
                 await load(refresh: true)
                 if let sid, !sid.isEmpty {
                     var fresh = DSHSession(id: "muse:" + sid,
                                            title: "新对话",
                                            managed: true)
                     fresh.provider = "muse"
-                    fresh.workspace = "Muse"
+                    fresh.workspace = host.displayName
+                    fresh.museId = host.museId
+                    fresh.museName = host.name
                     openedDSH = fresh
                 }
             } catch {

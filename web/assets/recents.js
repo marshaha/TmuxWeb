@@ -128,13 +128,21 @@
   // then use a distinct tmux window/session without writing to the native title.
   function displayName(pane, recent = true) {
     const saved = pane.custom_name || (recent ? nameFor(pane.id) : customLabel(pane.id));
-    if (saved) return saved;
-    if (pane.provider === 'kimi' && /^greeting$/i.test((pane.title || '').trim())) {
+    let title = saved || '';
+    if (!title && pane.provider === 'kimi' && /^greeting$/i.test((pane.title || '').trim())) {
       const win = pane.window_name;
-      return (win && !/^(greeting|kimi(-code)?|zsh|bash|sh|chat)$/i.test(win) && win)
+      title = (win && !/^(greeting|kimi(-code)?|zsh|bash|sh|chat)$/i.test(win) && win)
         || pane.session || pane.target || pane.id;
     }
-    return pane.title || '';
+    if (!title) title = pane.title || '';
+    // Multi-Muse: a session title carries its Muse's name wherever
+    // it surfaces outside that Muse's own sidebar group (recents,
+    // console header, project view).
+    const museName = pane.provider === 'muse' || String(pane.id).startsWith('muse:')
+      ? (pane.muse_name || pane.host_name || '') : '';
+    if (museName && museName !== 'Muse' && !title.includes(museName))
+      return title ? `${title} · ${museName}` : museName;
+    return title;
   }
 
   function labelFor(id) {
@@ -142,7 +150,12 @@
     if (!found) return null;
     const {pane, host} = found;
     // a harness chat has no window; its own title is what tells it apart
-    if (pane.provider === 'dsh' || pane.provider === 'muse') return `${pane.title || pane.id} · ${pane.provider === 'muse' ? 'Muse' : 'dsh'}`;
+    if (pane.provider === 'dsh' || pane.provider === 'muse') {
+      const owner = pane.provider === 'muse'
+        ? (pane.muse_name || host.name || 'Muse') : 'dsh';
+      const title = displayName(pane, false) || pane.title || pane.id;
+      return title.includes(owner) ? title : `${title} · ${owner}`;
+    }
     const win = `${pane.session}${pane.window_name ? ': ' + pane.window_name : ''}`;
     return `${host.name || host.id} · ${win}`;
   }
