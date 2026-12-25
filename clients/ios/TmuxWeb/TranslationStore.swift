@@ -91,8 +91,13 @@ final class TranslationStore: ObservableObject {
 
     private func updateEnabled() async throws -> Bool {
         let rows = try await api.plugins().plugins ?? []
+        // enabled alone is not enough: a plugin enabled in config
+        // but failed to load has no routes. A recorded load error
+        // also keeps it off; the diagnostic surfaces via the
+        // shared 404 mapping on the next translate call.
         let active = rows.contains { $0.name == "translate"
-            && $0.enabled == true }
+            && $0.enabled == true && $0.loaded == true
+            && ($0.error ?? "").isEmpty }
         if enabled != active {
             enabled = active
             if !active {

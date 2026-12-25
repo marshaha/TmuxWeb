@@ -136,10 +136,17 @@ struct Pane: Decodable, Identifiable, Hashable {
         /// a native form in-app; the others must use the terminal.
         var nativeForm: String?
         var share: Bool?
+        /// Shared Codex (0.124): delivery "codex_queue",
+        /// steer "turn" = send into current turn without
+        /// interrupting; background terminals summary present.
+        var delivery: String?
+        var steer: String?
+        var backgroundTerminals: Bool?
 
         enum CodingKeys: String, CodingKey {
-            case transcript, terminal, relay, share
+            case transcript, terminal, relay, share, delivery, steer
             case nativeForm = "native_form"
+            case backgroundTerminals = "background_terminals"
         }
 
         init(from decoder: Decoder) throws {
@@ -149,6 +156,9 @@ struct Pane: Decodable, Identifiable, Hashable {
             relay = c.flexibleBool(forKey: .relay)
             nativeForm = c.flexibleString(forKey: .nativeForm)
             share = c.flexibleBool(forKey: .share)
+            delivery = c.flexibleString(forKey: .delivery)
+            steer = c.flexibleString(forKey: .steer)
+            backgroundTerminals = c.flexibleBool(forKey: .backgroundTerminals)
         }
     }
 
@@ -909,6 +919,9 @@ struct QueueItem: Decodable, Identifiable, Equatable {
     var mode: String?
     var state: String?
     var attempts: Int?
+    /// 0.124: failed past the delivery boundary = 发送未确认,
+    /// distinct from a plain send failure.
+    var uncertain: Bool?
     var created: Double?
     var updated: Double?
     var error: String?
@@ -931,6 +944,7 @@ struct QueueItem: Decodable, Identifiable, Equatable {
         mode = c.flexibleString(forKey: .mode)
         state = c.flexibleString(forKey: .state)
         attempts = c.flexibleInt(forKey: .attempts)
+        uncertain = c.flexibleBool(forKey: .uncertain)
         created = c.flexibleDouble(forKey: .created)
         updated = c.flexibleDouble(forKey: .updated)
         error = c.flexibleString(forKey: .error)
