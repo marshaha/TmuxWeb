@@ -1929,6 +1929,19 @@ private struct DSHDeliveryView: View {
     }
 }
 
+/// `.searchFocused` is iOS 18+; on iOS 17 the search field
+/// simply does not autofocus (tap to focus still works).
+private struct SearchFocusModifier: ViewModifier {
+    var focused: FocusState<Bool>.Binding
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.searchFocused(focused)
+        } else {
+            content
+        }
+    }
+}
+
 /// In-chat search: the index is built when the sheet opens,
 /// never per keystroke in the composer and never while
 /// scrolling. Hits render highlighted snippets (the sidebar's
@@ -1976,7 +1989,7 @@ private struct ChatSearchSheet: View {
                 }
             }
             .searchable(text: $query, prompt: "搜索消息")
-            .searchFocused($searchFocused)
+            .modifier(SearchFocusModifier(focused: $searchFocused))
             .navigationTitle("搜索对话")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
