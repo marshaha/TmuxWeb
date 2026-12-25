@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.129.0
+
+- 新增 Muse 直连（plugins/muse，多 Muse 注册）：daemon 出站 WebSocket 接入 /api/muse/link，hello 带 muse_id/name/capabilities 注册（共享 token 自动注册或每 Muse 独立 token），registry 持久化，侧边栏每个 Muse 一行 Chat（muse:<session>，默认会话「巨妍」），支持流式 delta、按 Muse 路由的离线队列与重连按序下发；chat.create/list/history/send HTTP 面与 /api/muse/events 状态事件 SSE；relay peers/ask/message 可按 #N 或 muse:<session> 寻址并路由到所属 Muse。未配置 token 时不装饰侧边栏、link 端点拒绝连接。
+
 ## 0.128.0
 
 - iOS 对齐 main 0.127.3 第一批（续）：dsh 补齐会话目录、命令/技能、模型切换、交付文件预览/下载与附件上传；dsh/translate 插件未启用、加载失败与真 404 分开提示，禁用后页面降级、重新启用回前台恢复。

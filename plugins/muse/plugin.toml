@@ -1,0 +1,8 @@
+name = "muse"
+display_name = "Muse"
+version = "1.0.0"
+api = 1
+entry = "plugin.py"
+description = "Muse 直连（多 Muse 注册）：daemon 出站 WebSocket 接入，侧边栏 Chat、chat.* API、状态事件、relay ask/message 与离线队列。"
+default_enabled = true
+permissions = []
