@@ -476,6 +476,28 @@
       <p class="ts-hint" id="ts-sidebar-hint">关闭时每次进控制台都从会话列表开始；开启后每个 pane 记住自己上次是会话列表还是文件面板（含目录）。</p>
     </section>
 
+    <section class="ts-block">
+      <div class="ts-row ts-static"><span>默认界面</span></div>
+      <p class="ts-hint">新建会话时每个 harness 默认用哪种界面；新建时仍可单次覆盖。Hermes 两种都保留终端，只切换普通消息的发送方式（斜杠命令仍走终端）。</p>
+      <label class="ts-row ts-static" for="ts-interface-claude"><span>Claude Code</span>
+        <span class="ts-tail"><select class="ts-select" id="ts-interface-claude" data-interface-default="claude" aria-label="Claude Code 默认界面">
+          <option value="native">原生 TUI</option><option value="structured">结构化</option>
+        </select></span></label>
+      <label class="ts-row ts-static" for="ts-interface-kimi"><span>Kimi</span>
+        <span class="ts-tail"><select class="ts-select" id="ts-interface-kimi" data-interface-default="kimi" aria-label="Kimi 默认界面">
+          <option value="native">原生 TUI</option><option value="structured">结构化</option>
+        </select></span></label>
+      <label class="ts-row ts-static" for="ts-interface-agy"><span>Antigravity (agy)</span>
+        <span class="ts-tail"><select class="ts-select" id="ts-interface-agy" data-interface-default="agy" aria-label="Antigravity 默认界面">
+          <option value="native">原生 TUI</option><option value="structured">结构化</option>
+        </select></span></label>
+      <label class="ts-row ts-static" for="ts-interface-hermes"><span>Hermes</span>
+        <span class="ts-tail"><select class="ts-select" id="ts-interface-hermes" data-interface-default="hermes" aria-label="Hermes 默认发送方式">
+          <option value="native">终端发送</option><option value="structured">网关发送</option>
+        </select></span></label>
+      <p class="ts-state" id="ts-interface-state" role="status"></p>
+    </section>
+
     <div class="ts-actions">
       <button class="ts-btn danger" type="button" id="ts-logout">退出登录</button>
       <button class="ts-btn" type="button" id="ts-close">关闭</button>
@@ -907,6 +929,76 @@
       });
     } catch {
       note($('ts-sidebar-hint'), '保存到账号失败，已记在本浏览器', 'bad');
+    }
+  }
+
+  // ------------------------------------------------- 每 harness 默认界面
+  // prefs key interface_defaults 存 JSON 字符串，如
+  // {"claude":"structured","hermes":"native"}；没设过的 harness 用原生。
+  const INTERFACE_HARNESSES = ['claude', 'kimi', 'agy', 'hermes'];
+  let interfaceDefaults = { claude: 'native', kimi: 'native', agy: 'native', hermes: 'native' };
+  let interfaceWrites = 0;
+
+  function parseInterfaceDefaults(raw) {
+    const out = { claude: 'native', kimi: 'native', agy: 'native', hermes: 'native' };
+    let data = raw;
+    if (typeof raw === 'string' && raw.trim()) {
+      try { data = JSON.parse(raw); } catch { return out; }
+    }
+    if (data && typeof data === 'object') {
+      for (const name of INTERFACE_HARNESSES) {
+        if (data[name] === 'native' || data[name] === 'structured') out[name] = data[name];
+      }
+    }
+    return out;
+  }
+
+  function paintInterfaceDefaults() {
+    for (const name of INTERFACE_HARNESSES) {
+      const select = $('ts-interface-' + name);
+      if (select) select.value = interfaceDefaults[name];
+    }
+  }
+
+  async function loadInterfaceDefaults() {
+    const writes = interfaceWrites;
+    paintInterfaceDefaults();
+    try {
+      const data = await api('/api/prefs');
+      // 读取期间用户已经改过：别用旧响应盖掉他的选择
+      if (writes !== interfaceWrites) return;
+      interfaceDefaults = parseInterfaceDefaults((data.prefs || {}).interface_defaults);
+      paintInterfaceDefaults();
+      window.dispatchEvent(new CustomEvent('tmuxweb:interface-defaults',
+        { detail: { ...interfaceDefaults } }));
+      note($('ts-interface-state'), '');
+    } catch (error) {
+      if (writes === interfaceWrites) {
+        note($('ts-interface-state'), `读取默认界面失败：${error.message}`, 'bad');
+      }
+    }
+  }
+
+  async function saveInterfaceDefault(name, value) {
+    if (!INTERFACE_HARNESSES.includes(name)) return;
+    if (value !== 'native' && value !== 'structured') return;
+    interfaceWrites += 1;
+    interfaceDefaults = { ...interfaceDefaults, [name]: value };
+    paintInterfaceDefaults();
+    // 同页的控制台新建会话立刻沿用新默认，不必等它下次读 prefs
+    window.dispatchEvent(new CustomEvent('tmuxweb:interface-defaults',
+      { detail: { ...interfaceDefaults } }));
+    note($('ts-interface-state'), '正在保存…');
+    try {
+      await api('/api/prefs', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ interface_defaults: JSON.stringify(interfaceDefaults) }),
+      });
+      note($('ts-interface-state'), '已保存，新建会话默认沿用；新建时可单次覆盖。', 'good');
+    } catch (error) {
+      note($('ts-interface-state'), `保存默认界面失败：${error.message}`, 'bad');
+      loadInterfaceDefaults();
     }
   }
 
@@ -1655,6 +1747,7 @@
     renderThemes();
     loadSidebarPref();
     loadPreviewPref();
+    loadInterfaceDefaults();
     loadPlugins();          // fills the row's counter; the list itself stays collapsed
     loadBots();
     loadDirectEntries();
@@ -1815,6 +1908,10 @@
     $('ts-transfer-direct').addEventListener('click', () => toggleTransferDirect());
     $('ts-sidebar-memory').addEventListener('click', () => toggleSidebarMemory());
     $('ts-preview-delay').addEventListener('change', event => savePreviewDelay(event.target.value));
+    for (const select of dialog.querySelectorAll('[data-interface-default]')) {
+      select.addEventListener('change', event =>
+        saveInterfaceDefault(event.target.dataset.interfaceDefault, event.target.value));
+    }
   window.addEventListener('storage', event => {
     if (event.key !== 'tmux-manual-inspect') return;
     inspectWrites++;

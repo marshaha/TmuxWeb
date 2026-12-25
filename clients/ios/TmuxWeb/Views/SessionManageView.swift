@@ -27,8 +27,13 @@ struct NewSessionView: View {
     /// Web dialog default: 完整授权 starts checked, and only
     /// shows for agents in the host's launch_permissions.
     @State private var fullAccess = true
-    /// "terminal" | "structured" (Web 会话界面 picker).
-    @State private var interfaceMode = "terminal"
+    /// One-off interface override for this create only:
+    /// "" follows the per-harness default preference
+    /// (interface_defaults), "native"/"structured" overrides
+    /// it once. Codex has no default, so it starts "native".
+    @State private var interfaceOverride = ""
+    @State private var interfaceDefaults = InterfaceDefaults()
+    @State private var interfaceDefaultsLoaded = false
     @State private var agentArgs = ""
     @State private var agents: [AgentInfo] = []
     @State private var launchPermissions: [String] = []
@@ -72,8 +77,23 @@ struct NewSessionView: View {
             && structuredChatAgents.contains(agent)
     }
 
+    /// Effective interface for the picked agent: the one-off
+    /// override when set, else the saved per-harness default.
+    private var effectiveInterfaceMode: String {
+        if !interfaceOverride.isEmpty { return interfaceOverride }
+        return interfaceDefaults.mode(for: agent)
+    }
+
     private var structuredSelected: Bool {
-        supportsStructuredChat && interfaceMode == "structured"
+        supportsStructuredChat && effectiveInterfaceMode == "structured"
+    }
+
+    /// The 会话界面 picker shows for every harness with a
+    /// default (hermes included: gateway send needs no
+    /// structured launch) and for codex's structured launch.
+    private var showsInterfacePicker: Bool {
+        InterfaceDefaults.supportsDefault(agent)
+            || supportsStructuredChat
     }
 
     /// Args hide for structured launches (server rejects them)
@@ -131,13 +151,8 @@ struct NewSessionView: View {
                             Text(info.displayName).tag(info.name)
                         }
                     }
-                    if supportsStructuredChat {
-                        Picker("会话界面", selection: $interfaceMode) {
-                            Text("终端").tag("terminal")
-                            Text(agent == "codex"
-                                 ? "结构化 Chat + 终端" : "结构化 Chat")
-                                .tag("structured")
-                        }
+                    if showsInterfacePicker {
+                        interfacePicker
                     }
                     if supportsLaunchPermissions {
                         Toggle("完整授权", isOn: $fullAccess)
@@ -152,7 +167,12 @@ struct NewSessionView: View {
                             .textInputAutocapitalization(.never)
                     }
                 } footer: {
-                    if structuredSelected && agent == "agy" {
+                    if agent == "hermes" {
+                        Text("Hermes 终端始终保留；网关发送只改普通消息的发送方式，斜杠命令仍走终端。")
+                    } else if InterfaceDefaults.supportsDefault(agent)
+                                && !supportsStructuredChat {
+                        Text("此主机不支持结构化启动，将以原生 TUI 创建（默认偏好不生效）。")
+                    } else if structuredSelected && agent == "agy" {
                         Text("需先在本机运行 agy 登录。填写 --conversation ID 可续聊。")
                     } else if supportsLaunchPermissions {
                         Text("指定工作目录并留空启动参数时，自动信任该目录。")
@@ -174,11 +194,52 @@ struct NewSessionView: View {
                 }
             }
             .task(id: hostId) { await loadAgents() }
-            .onChange(of: agent) { _, _ in
-                // Web syncAgentHint: an agent without structured
-                // Chat falls back to the terminal interface.
-                if !supportsStructuredChat { interfaceMode = "terminal" }
+            .task { await loadInterfaceDefaults() }
+            .onChange(of: agent) { _, newAgent in
+                // A one-off override belongs to the agent it was
+                // picked for; switching agent re-follows that
+                // harness's default (codex: native, no default).
+                interfaceOverride = InterfaceDefaults
+                    .supportsDefault(newAgent) ? "" : "native"
             }
+        }
+    }
+
+    /// 会话界面 picker: 跟随默认（显示当前默认）/ 原生 / 结构化
+    /// for the four default harnesses; codex keeps the plain
+    /// two-way launch picker. Structured is only offered where
+    /// it can actually start (hermes gateway excepted).
+    @ViewBuilder
+    private var interfacePicker: some View {
+        if let harness = InterfaceDefaults.harness(agent) {
+            let canStructure = agent == "hermes" || supportsStructuredChat
+            Picker("会话界面", selection: $interfaceOverride) {
+                Text(interfaceDefaultsLoaded
+                     ? "跟随默认（\(harness.modeLabel(interfaceDefaults.mode(for: agent)))）"
+                     : "跟随默认").tag("")
+                Text(harness.nativeLabel).tag("native")
+                if canStructure {
+                    Text(harness.structuredLabel).tag("structured")
+                }
+            }
+        } else {
+            Picker("会话界面", selection: $interfaceOverride) {
+                Text("终端").tag("native")
+                Text("结构化 Chat + 终端").tag("structured")
+            }
+        }
+    }
+
+    /// One prefs read when the form opens (no polling): the
+    /// picker label shows the saved default it will follow.
+    /// A failed read still submits interface_mode "" and the
+    /// server applies its own copy of the default.
+    private func loadInterfaceDefaults() async {
+        guard !interfaceDefaultsLoaded else { return }
+        if let fetched = try? await api.prefs() {
+            interfaceDefaults = InterfaceDefaults(
+                raw: fetched["interface_defaults"])
+            interfaceDefaultsLoaded = true
         }
     }
 
@@ -193,7 +254,7 @@ struct NewSessionView: View {
         launchPermissions = []
         structuredChatAgents = []
         agent = ""
-        interfaceMode = "terminal"
+        interfaceOverride = ""
         agentArgs = ""
         fullAccess = true
         error = nil
@@ -222,7 +283,18 @@ struct NewSessionView: View {
         let launchAgent = agent
         let launchFullAccess = supportsLaunchPermissions && fullAccess
         let launchArgs = effectiveAgentArgs
-        let launchStructured = structuredSelected
+        var launchOverride = InterfaceDefaults.supportsDefault(launchAgent)
+            || supportsStructuredChat ? interfaceOverride : ""
+        // Args disable the server-side default lookup (agy
+        // --conversation / hermes flags); pin the followed
+        // structured default explicitly so it still applies.
+        if launchOverride.isEmpty && !launchArgs.isEmpty
+            && effectiveInterfaceMode == "structured"
+            && (supportsStructuredChat || launchAgent == "hermes") {
+            launchOverride = "structured"
+        }
+        let launchStructured = launchOverride == "structured"
+            && structuredSelected
         let launchTrust = trustWorkspace
         Task {
             do {
@@ -241,6 +313,7 @@ struct NewSessionView: View {
                         fullAccess: launchFullAccess,
                         agentArgs: launchArgs,
                         structuredChat: launchStructured,
+                        interfaceMode: launchOverride,
                         trustWorkspace: launchTrust)
                 } else {
                     resp = try await api.createSession(
@@ -249,6 +322,7 @@ struct NewSessionView: View {
                         fullAccess: launchFullAccess,
                         agentArgs: launchArgs,
                         structuredChat: launchStructured,
+                        interfaceMode: launchOverride,
                         trustWorkspace: launchTrust)
                 }
                 onCreated?(resp.panes?.first?.id)

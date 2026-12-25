@@ -1,0 +1,89 @@
+import Foundation
+
+/// Per-harness default interface mode, synced through
+/// GET/PUT /api/prefs as the `interface_defaults` key whose
+/// value is a JSON string, e.g. {"claude":"structured"}.
+/// Missing harnesses fall back to native (原生 TUI is the
+/// universal base; structured is opt-in), mirroring the
+/// server's parse_defaults. Value type + Equatable so
+/// settings / new-session rows can skip re-rendering.
+struct InterfaceDefaults: Equatable {
+    struct Harness: Identifiable, Equatable {
+        var id: String
+        var label: String
+        var nativeLabel: String
+        var structuredLabel: String
+
+        func modeLabel(_ mode: String) -> String {
+            mode == "structured" ? structuredLabel : nativeLabel
+        }
+    }
+
+    static let harnesses: [Harness] = [
+        Harness(id: "claude", label: "Claude Code",
+                nativeLabel: "原生 TUI", structuredLabel: "结构化"),
+        Harness(id: "kimi", label: "Kimi",
+                nativeLabel: "原生 TUI", structuredLabel: "结构化"),
+        Harness(id: "agy", label: "Agy",
+                nativeLabel: "原生 TUI", structuredLabel: "结构化"),
+        Harness(id: "hermes", label: "Hermes",
+                nativeLabel: "终端发送", structuredLabel: "网关发送"),
+    ]
+
+    static func harness(_ id: String) -> Harness? {
+        harnesses.first(where: { $0.id == id })
+    }
+
+    /// Only the four harnesses with a default; codex/shell
+    /// creates keep their explicit picker / no picker.
+    static func supportsDefault(_ agent: String) -> Bool {
+        harness(agent) != nil
+    }
+
+    private var modes: [String: String]
+
+    init(modes: [String: String] = [:]) {
+        var filled: [String: String] = [:]
+        for harness in Self.harnesses {
+            filled[harness.id] = modes[harness.id] == "structured"
+                ? "structured" : "native"
+        }
+        self.modes = filled
+    }
+
+    /// Parse the prefs JSON string; anything malformed or
+    /// unknown degrades to native per harness, never throws.
+    init(raw: String?) {
+        var parsed: [String: String] = [:]
+        if let raw, let data = raw.data(using: .utf8),
+           let object = try? JSONSerialization.jsonObject(with: data),
+           let dict = object as? [String: Any] {
+            for harness in Self.harnesses {
+                if let mode = dict[harness.id] as? String {
+                    parsed[harness.id] = mode
+                }
+            }
+        }
+        self.init(modes: parsed)
+    }
+
+    func mode(for agent: String) -> String {
+        modes[agent] ?? "native"
+    }
+
+    func setting(_ agent: String, to mode: String) -> InterfaceDefaults {
+        var next = modes
+        next[agent] = mode == "structured" ? "structured" : "native"
+        return InterfaceDefaults(modes: next)
+    }
+
+    /// Canonical JSON string for PUT /api/prefs (sorted keys,
+    /// all four harnesses explicit so other faces agree).
+    var jsonString: String {
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: modes, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8)
+        else { return "{}" }
+        return text
+    }
+}

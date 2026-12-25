@@ -533,7 +533,7 @@
         </select>
       </label>
       <label class="field" id="session-kimi-mode" hidden>会话界面
-        <select id="session-kimi-chat"><option value="terminal">终端</option><option value="acp">结构化 Chat</option></select>
+        <select id="session-kimi-chat"><option value="">沿用默认</option><option value="native">原生 TUI</option><option value="structured">结构化</option></select>
       </label>
       <div class="bot-tool-options" id="session-permissions" hidden>
         <label for="session-full-access"><input id="session-full-access" type="checkbox" checked>完整授权</label>
@@ -558,6 +558,22 @@
       <div class="dialog-actions">
         <button type="button" id="pane-close-cancel">取消</button>
         <button type="button" class="danger" id="pane-close-confirm">关闭窗格</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog class="session-dialog" id="interface-mode-dialog" aria-labelledby="interface-mode-title">
+    <form id="interface-mode-form">
+      <h2 id="interface-mode-title">切换会话界面</h2>
+      <p class="dialog-sub" id="interface-mode-sub"></p>
+      <p class="dialog-hint" id="interface-mode-hint"></p>
+      <ul class="dialog-hint" id="interface-mode-blockers" hidden style="margin:0;padding-left:18px"></ul>
+      <p class="dialog-hint" id="interface-mode-draft" hidden></p>
+      <p class="dialog-status" id="interface-mode-status" role="status"></p>
+      <div class="dialog-actions" style="flex-wrap:wrap">
+        <button type="button" id="interface-mode-abandon">放弃</button>
+        <button type="button" id="interface-mode-cancel-queue" hidden>取消队列后切换</button>
+        <button type="button" id="interface-mode-wait" hidden>等排队完成再切换</button>
+        <button type="button" class="primary" id="interface-mode-confirm">确认切换</button>
       </div>
     </form>
   </dialog>

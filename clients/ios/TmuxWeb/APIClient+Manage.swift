@@ -16,10 +16,14 @@ extension APIClient {
 
     /// POST /api/sessions → 201. Returns the raw response decoded
     /// tolerantly; `session`/`panes` shapes vary by host kind.
+    /// `interfaceMode`: "" follows the per-harness default
+    /// preference (interface_defaults), "native"/"structured"
+    /// is a one-off override for this create only.
     func createSession(host: String, name: String, path: String,
                        agent: String, fullAccess: Bool,
                        agentArgs: String = "",
                        structuredChat: Bool = false,
+                       interfaceMode: String = "",
                        trustWorkspace: Bool = false) async throws -> CreateSessionResponse {
         try await twSend(try twRequest("/api/sessions", method: "POST", jsonBody: [
             "host": host,
@@ -29,6 +33,7 @@ extension APIClient {
             "agent_args": agentArgs,
             "full_access": fullAccess,
             "structured_chat": structuredChat,
+            "interface_mode": interfaceMode,
             "trust_workspace": trustWorkspace,
             "create_dir": true,
             "keep_open": true,
@@ -38,25 +43,38 @@ extension APIClient {
     // MARK: - interface mode (native terminal ⇄ structured Chat)
 
     /// GET /api/panes/{id}/{provider}-mode — provider is one of
-    /// claude/kimi/hermes. 409 when the pane is not an awake,
-    /// locally managed session that can switch.
+    /// claude/kimi/agy/hermes. Always reports the current mode
+    /// plus {eligible, reason, revision, blockers}: an
+    /// ineligible session (old managed process, non-local,
+    /// busy, draft) is a 200 with eligible=false and the
+    /// concrete reason, never a silent hide. Older servers
+    /// 409 instead; callers surface that detail as the reason.
     func interfaceMode(paneId: String, provider: String) async throws -> InterfaceModeInfo {
         try await twSend(try twRequest(
             "/api/panes/\(Self.encodePaneId(paneId))/\(provider)-mode"))
     }
 
-    /// POST the same route. `session`/`child` echo the GET
-    /// result: the server 409s if the conversation moved on
-    /// since the picker opened, rather than restarting a
-    /// different one. Returns {mode, session}.
+    /// POST the same route. `session`/`child`/`revision` echo
+    /// the GET result: the server 409s if another face already
+    /// switched (stale revision) or the conversation moved on,
+    /// rather than restarting a different one. `onBusy` is the
+    /// user's explicit choice when blockers exist: "wait" lets
+    /// the queue/turn finish first, "cancel" drops queued
+    /// messages, "reject" (default) 409s listing the blockers.
+    /// Returns {mode, session, revision}.
     @discardableResult
     func switchInterfaceMode(paneId: String, provider: String,
                              mode: String, session: String,
-                             child: Int) async throws -> InterfaceModeInfo {
-        try await twSend(try twRequest(
+                             child: Int, revision: Int? = nil,
+                             onBusy: String = "reject") async throws -> InterfaceModeInfo {
+        var body: [String: Any] = [
+            "mode": mode, "session": session, "child": child,
+            "on_busy": onBusy,
+        ]
+        if let revision { body["revision"] = revision }
+        return try await twSend(try twRequest(
             "/api/panes/\(Self.encodePaneId(paneId))/\(provider)-mode",
-            method: "POST",
-            jsonBody: ["mode": mode, "session": session, "child": child]))
+            method: "POST", jsonBody: body))
     }
 
     func closePane(paneId: String) async throws {
@@ -176,7 +194,9 @@ extension APIClient {
     }
 
     /// GET /api/prefs → {prefs:{theme,layout,sidebar,preview,
-    /// prompt_card,transfer,manual_inspect}} (all string values).
+    /// prompt_card,transfer,manual_inspect,interface_defaults}}
+    /// (all string values; interface_defaults is a JSON string,
+    /// see InterfaceDefaults).
     func prefs() async throws -> [String: String] {
         let resp: PrefsResponse = try await twSend(try twRequest("/api/prefs"))
         return resp.prefs ?? [:]
@@ -255,20 +275,90 @@ struct AgentsResponse: Decodable {
     }
 }
 
+/// What currently blocks an interface switch. The server
+/// sends a dict {queue: Int, pending_calls/resend/
+/// hook_approval: Bool}; a plain string list is also accepted
+/// so a shape change degrades to labels, not a decode failure.
+struct InterfaceBlockers: Decodable, Equatable {
+    var queue = 0
+    var pendingCalls = false
+    var resend = false
+    var hookApproval = false
+    /// Free-form blocker labels (list-shaped payloads).
+    var labels: [String] = []
+
+    var isEmpty: Bool {
+        queue == 0 && !pendingCalls && !resend
+            && !hookApproval && labels.isEmpty
+    }
+
+    /// Human-readable blockers, in the order the user must
+    /// clear them. Empty when nothing blocks the switch.
+    var descriptions: [String] {
+        var out: [String] = []
+        if queue > 0 { out.append("排队消息 \(queue) 条") }
+        if pendingCalls { out.append("待答请求/委派任务未结") }
+        if resend { out.append("消息重发重试中") }
+        if hookApproval { out.append("终端有待确认的授权请求") }
+        out.append(contentsOf: labels)
+        return out
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case queue, resend
+        case pendingCalls = "pending_calls"
+        case hookApproval = "hook_approval"
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        if let list = try? decoder.singleValueContainer()
+            .decode([String].self) {
+            labels = list
+            return
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        queue = c.flexibleInt(forKey: .queue) ?? 0
+        pendingCalls = c.flexibleBool(forKey: .pendingCalls) ?? false
+        resend = c.flexibleBool(forKey: .resend) ?? false
+        hookApproval = c.flexibleBool(forKey: .hookApproval) ?? false
+    }
+}
+
 /// GET/POST /api/panes/{id}/{provider}-mode. GET carries the
-/// `child` identity the POST must echo; POST returns only
-/// {mode, session}. mode is "native" | "structured".
-struct InterfaceModeInfo: Decodable {
+/// `child` identity and `revision` the POST must echo, plus
+/// {eligible, reason, blockers} so ineligibility is shown,
+/// not hidden; POST returns {mode, session, revision}.
+/// mode is "native" | "structured". Equatable so the model
+/// sheet's interface section only re-renders on real change.
+struct InterfaceModeInfo: Decodable, Equatable {
     var session: String?
     var mode: String?
     var child: Int?
+    var revision: Int?
+    var eligible: Bool?
+    var reason: String?
+    var switching: Bool?
+    var blockers: InterfaceBlockers?
 
-    enum CodingKeys: String, CodingKey { case session, mode, child }
+    enum CodingKeys: String, CodingKey {
+        case session, mode, child, revision, eligible, reason
+        case switching, blockers
+    }
 
-    init(session: String?, mode: String?, child: Int?) {
+    init(session: String?, mode: String?, child: Int?,
+         revision: Int? = nil, eligible: Bool? = nil,
+         reason: String? = nil, switching: Bool? = nil,
+         blockers: InterfaceBlockers? = nil) {
         self.session = session
         self.mode = mode
         self.child = child
+        self.revision = revision
+        self.eligible = eligible
+        self.reason = reason
+        self.switching = switching
+        self.blockers = blockers
     }
 
     init(from decoder: Decoder) throws {
@@ -276,6 +366,19 @@ struct InterfaceModeInfo: Decodable {
         session = c.flexibleString(forKey: .session)
         mode = c.flexibleString(forKey: .mode)
         child = c.flexibleInt(forKey: .child)
+        revision = c.flexibleInt(forKey: .revision)
+        eligible = c.flexibleBool(forKey: .eligible)
+        reason = c.flexibleString(forKey: .reason)
+        switching = c.flexibleBool(forKey: .switching)
+        blockers = try? c.decode(InterfaceBlockers.self,
+                                 forKey: .blockers)
+    }
+
+    /// Old servers omit `eligible`: a session/child identity
+    /// was the eligibility signal then.
+    var isEligible: Bool {
+        if let eligible { return eligible }
+        return !(session ?? "").isEmpty && child != nil
     }
 }
 
