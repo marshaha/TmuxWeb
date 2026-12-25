@@ -369,6 +369,7 @@ struct MainTabView: View {
                         }
                     })
             .onAppear {
+                AppLog.log("canvas", "page-cover appear page=\(page.rawValue)")
                 NotificationCenter.default.post(
                     name: .resignComposer, object: nil)
             }
@@ -417,6 +418,7 @@ struct MainTabView: View {
         .onReceive(NotificationCenter.default.publisher(
             for: UIDevice.orientationDidChangeNotification)) { _ in
             orientationTick += 1
+            AppLog.log("rotation", "tick=\(orientationTick) dragX=\(Int(dragX)) pageDragX=\(Int(pageDragX)) sidebar=\(sidebarOpen) page=\(page?.rawValue ?? "-")")
         }
         .onChange(of: orientationTick) { _, _ in
             // Rotation: panelW/mainW/safe-area/keyboard frame
@@ -780,6 +782,7 @@ struct MainTabView: View {
     // MARK: - slide gesture
 
     private func setSidebar(_ open: Bool) {
+        AppLog.log("canvas", "setSidebar open=\(open) dragX=\(Int(dragX)) page=\(page?.rawValue ?? "-")")
         // The spliced canvas keeps Chat alive under the
         // sidebar, so its keyboard would stay up and squeeze
         // the sidebar into the top half (ui30-sidebar).

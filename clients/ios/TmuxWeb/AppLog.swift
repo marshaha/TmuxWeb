@@ -62,6 +62,14 @@ enum AppLog {
         return String(out.prefix(600))
     }
 
+    /// Barrier: all queued writes land on disk before an
+    /// upload reads the file (events must not be lost to
+    /// the async queue when the user uploads right after
+    /// reproducing).
+    static func flush() {
+        queue.sync {}
+    }
+
     static func readAll() -> String {
         queue.sync {
             (try? String(contentsOf: fileURL, encoding: .utf8)) ?? ""
@@ -94,6 +102,7 @@ enum AppLog {
         // 600 chars and destroyed the decision chain
         // (20261225-211220-c8b95a arrived as 799 bytes of
         // stale scroll lines).
+        flush()
         let lines = readAll().split(separator: "\n")
             .map { sanitize(String($0)) }
         var tail: [String] = []

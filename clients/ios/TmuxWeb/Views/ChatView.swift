@@ -823,7 +823,7 @@ struct ChatView: View {
                         UIResponder.keyboardFrameEndUserInfoKey]
                         as? CGRect)?.height ?? -1
                     keyboardVisible = true
-                    AppLog.log("keyboard", "willShow pane=\(pane.id) "
+                    AppLog.log("keyboard", "willShow pane=\(pane.id) fr=\(currentTextInput() != nil) focused=\(composerFocused) "
                                + "kbH=\(Int(h)) msgs=\(messages.count) "
                                + "pinned=\(pinnedToBottom) "
                                + "dist=\(bottomDistance.map { String(Int($0)) } ?? "nil")")
@@ -833,12 +833,12 @@ struct ChatView: View {
                     let h = (note.userInfo?[
                         UIResponder.keyboardFrameEndUserInfoKey]
                         as? CGRect)?.height ?? -1
-                    AppLog.log("keyboard", "didShow pane=\(pane.id) kbH=\(Int(h))")
+                    AppLog.log("keyboard", "didShow pane=\(pane.id) kbH=\(Int(h)) fr=\(currentTextInput() != nil) focused=\(composerFocused)")
                 }
                 .onReceive(NotificationCenter.default.publisher(
                     for: UIResponder.keyboardWillHideNotification)) { _ in
                     keyboardVisible = false
-                    AppLog.log("keyboard", "willHide pane=\(pane.id) "
+                    AppLog.log("keyboard", "willHide pane=\(pane.id) fr=\(currentTextInput() != nil) focused=\(composerFocused) "
                                + "msgs=\(messages.count) pinned=\(pinnedToBottom)")
                 }
                 .onChange(of: composerFocused) { _, focused in
@@ -1334,7 +1334,11 @@ struct ChatView: View {
                                  chatKey: translateChatKey,
                                  waiting: waiting)
         }
-        .onDisappear { directStore.deactivate(paneId: pane.id); PerfProbe.context(mode: "other", activity: "-") }
+        .onDisappear {
+            AppLog.log("chat", "disappear pane=\(pane.id) focused=\(composerFocused)")
+            directStore.deactivate(paneId: pane.id)
+            PerfProbe.context(mode: "other", activity: "-")
+        }
         .onChange(of: activity, initial: true) { PerfProbe.context(mode: immersive ? "chatImm" : "chat", activity: activity.label) }
         .onChange(of: transcriptSessionId) {
             directStore.updateChatKey(paneId: pane.id,
@@ -1352,7 +1356,14 @@ struct ChatView: View {
         // (TimelineView), never this body. Pasteboard state is
         // only read by the + menu, so it is
         // sampled when that menu opens instead of polled.
+        .onChange(of: showModels) { _, open in
+            AppLog.log("sheet", "showModels=\(open) pane=\(pane.id) focused=\(composerFocused)")
+        }
+        .onChange(of: showOutline) { _, open in
+            AppLog.log("sheet", "showOutline=\(open) pane=\(pane.id) focused=\(composerFocused)")
+        }
         .onChange(of: showPlusMenu) { _, open in
+            AppLog.log("sheet", "showPlusMenu=\(open) pane=\(pane.id) focused=\(composerFocused)")
             if open {
                 pasteboardHasImage = UIPasteboard.general.hasImages
             }
