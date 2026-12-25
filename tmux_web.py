@@ -2466,6 +2466,22 @@ def pane_metadata(pane: dict) -> dict:
                         else native_form_access(provider, pane.get("host_id") in (None, "localhost"), pane.get("pane_pid"))),
         # any pane can be shared; ones without a transcript fall back to screen text
         "share": True,
+        # Unified Chat capabilities (0.130.0): same field names the
+        # muse/dsh chat rows report, so clients gate one Chat UI on
+        # caps alone. A pane with a transcript supports the full set;
+        # a bare shell keeps only terminal/files/rename-ish surfaces.
+        "translate": bool(provider),
+        "handoff_source": bool(provider),
+        "handoff_target": bool(provider),
+        "model_label": bool(provider),
+        "model_switch": bool(provider),
+        "attachments": True,
+        "files": True,
+        "queue": bool(provider),
+        "interrupt": bool(provider),
+        "prompt_card": bool(provider),
+        "rename": True,
+        "archive": False,
     }
     return pane
 
@@ -3813,7 +3829,25 @@ def create_app(
         if not hmac.compare_digest(token, share_access_token(row)):
             raise HTTPException(status_code=401, detail="share password required")
 
+    def muse_share_info(row):
+        """Synthetic pane for a shared Muse chat, or None if not muse/gone.
+
+        Share adaptation (0.130.0): snapshot = the plugin message store,
+        input = submit; allow_terminal/allow_model_switch are forced off
+        at creation, so no terminal/model surface ever renders."""
+        if row["provider"] != "muse" or not str(row["pane_id"]).startswith("muse:"):
+            return None
+        plugin = manager.loaded.get("muse") if manager.is_enabled("muse") else None
+        if plugin is None:
+            return None
+        return plugin.session_info(str(row["pane_id"])[5:])
+
     def validate_shared_session(row) -> dict:
+        if row["provider"] == "muse":
+            info = muse_share_info(row)
+            if info is None or info["session_id"] != row["session_id"]:
+                raise HTTPException(status_code=409, detail="shared session is unavailable")
+            return info
         if not row["session_id"]:
             # screen shares follow the pane itself, not a provider session
             return pane_or_404(row["pane_id"])
@@ -5231,22 +5265,37 @@ def create_app(
         if not SHARE_SLUG_RE.fullmatch(payload.slug):
             raise HTTPException(status_code=422, detail="slug must use lowercase letters, numbers, and hyphens")
         pane_id = resolve_pane_ref(payload.pane_id)
-        pane = await asyncio.to_thread(pane_or_404, pane_id)
-        if not (pane.get("capabilities") or {}).get("share", True):
-            raise HTTPException(409, "此子节点未提供唯一的分享目标，请升级子节点")
-        transport, actual_pane_id = pane_transport(pane_id)
-        try:
-            transcript_data = (await asyncio.to_thread(transport.transcript, actual_pane_id, 1, pane=pane)
-                               if pane_provider(pane) else {})
-        except federation.FederationAccessError as exc:
-            raise HTTPException(403, "子节点未授予此操作所需的权限") from exc
-        except federation.FederationError as exc:
-            raise HTTPException(503, "子节点无法读取会话记录，请检查连接和查看权限") from exc
-        except (TmuxError, RuntimeError, ValueError):
-            # a plain shell pane has no transcript: the share shows the screen instead
-            transcript_data = {}
-        if payload.allow_model_switch and not (transcript_data.get("session_id") and agent_models.supported(pane_provider(pane))):
-            raise HTTPException(422, "当前会话没有可切换模型的聊天记录")
+        if chat_ref(pane_id) and pane_id.startswith("muse:"):
+            # Muse share: snapshot from the message store, input via
+            # submit; terminal/model surfaces do not exist, so both
+            # grants are forced off whatever the caller asked for.
+            plugin = manager.loaded["muse"]
+            pane = plugin.session_info(pane_id[5:])
+            if pane is None:
+                raise HTTPException(404, "Muse 会话不存在")
+            if not pane["capabilities"].get("share"):
+                raise HTTPException(409, "此 Muse 对话未开放分享")
+            transcript_data = {"provider": "muse",
+                               "session_id": pane["session_id"]}
+            payload.allow_terminal = False
+            payload.allow_model_switch = False
+        else:
+            pane = await asyncio.to_thread(pane_or_404, pane_id)
+            if not (pane.get("capabilities") or {}).get("share", True):
+                raise HTTPException(409, "此子节点未提供唯一的分享目标，请升级子节点")
+            transport, actual_pane_id = pane_transport(pane_id)
+            try:
+                transcript_data = (await asyncio.to_thread(transport.transcript, actual_pane_id, 1, pane=pane)
+                                   if pane_provider(pane) else {})
+            except federation.FederationAccessError as exc:
+                raise HTTPException(403, "子节点未授予此操作所需的权限") from exc
+            except federation.FederationError as exc:
+                raise HTTPException(503, "子节点无法读取会话记录，请检查连接和查看权限") from exc
+            except (TmuxError, RuntimeError, ValueError):
+                # a plain shell pane has no transcript: the share shows the screen instead
+                transcript_data = {}
+            if payload.allow_model_switch and not (transcript_data.get("session_id") and agent_models.supported(pane_provider(pane))):
+                raise HTTPException(422, "当前会话没有可切换模型的聊天记录")
         now = time.time()
         share_id = secrets.token_hex(16)
         password_hash = hash_share_password(payload.password) if payload.password else None
@@ -5295,6 +5344,8 @@ def create_app(
             raise HTTPException(404, "分享不存在")
         if row["bot_id"] and (payload.allow_terminal or payload.allow_model_switch):
             raise HTTPException(422, "Bot 分享仅支持只读或协作权限")
+        if row["provider"] == "muse" and (payload.allow_terminal or payload.allow_model_switch):
+            raise HTTPException(422, "Muse 分享没有终端或模型切换")
         if payload.allow_model_switch:
             if not row["session_id"]:
                 raise HTTPException(422, "当前分享没有可切换模型的聊天记录")
@@ -5463,6 +5514,12 @@ def create_app(
             if not provider or provider != row["provider"]:
                 raise HTTPException(409, "分享的聊天工具已改变")
             relay_share(request, slug, write=True)
+            if row["provider"] == "muse":
+                # Input = direct submit into the Muse queue (offline
+                # queues durably, same as the owner Chat).
+                await manager.loaded["muse"].submit(
+                    pane["session_id"], payload.text, source="share")
+                return {"status": "submitted"}
             transport, actual = pane_transport(row["pane_id"])
             try:
                 submitted = await asyncio.to_thread(transport.send, actual, payload.text, True, pane=pane)
@@ -5749,6 +5806,23 @@ def create_app(
         return await read_share_transcript(row, limit, sig)
 
     async def read_share_transcript(row, limit, sig=""):
+        if row["provider"] == "muse":
+            info = muse_share_info(row)
+            if info is None:
+                raise HTTPException(409, "共享会话已改变")
+            data = manager.loaded["muse"].transcript(
+                info["session_id"], max(1, min(limit, 500)))
+            grants = share_flags(row)
+            items = data.get("messages") or []
+            revision = hashlib.sha256(repr(
+                (row["session_id"], data.get("mtime"), len(items),
+                 items[-1].get("id") if items else "")).encode()
+            ).hexdigest()[:24]
+            if revision == sig:
+                return {"unchanged": True, "permissions": grants}
+            return data | {"mode": "transcript", "permissions": grants,
+                           "signature": revision,
+                           "capabilities": info["capabilities"]}
         pane = await asyncio.to_thread(pane_or_404, row["pane_id"])
         transport, actual_pane_id = pane_transport(row["pane_id"])
         chat_attention.visit(row["pane_id"])
@@ -8667,6 +8741,14 @@ def create_app(
         return None
 
     async def handoff_snapshot(ref, count):
+        if chat_ref(ref) and ref.startswith("muse:"):
+            # Handoff source/target adaptation: history is the plugin
+            # message store; the target receives via direct submit.
+            plugin = manager.loaded["muse"]
+            info = plugin.session_info(ref[5:])
+            if info is None:
+                raise HTTPException(404, "Muse 会话不存在")
+            return info, plugin.transcript(ref[5:], count), None
         pane = await asyncio.to_thread(pane_or_404, ref)
         owner = await asyncio.to_thread(handoff_owner, ref, pane)
         try:
@@ -8807,7 +8889,9 @@ def create_app(
                 handoff_snapshot(src, limit), handoff_snapshot(dst, 500))
             provider = incoming["provider"]
             pid = dest.get("pane_pid")
-            direct = bool(owner and owner[1].get("handoff") == 1)
+            # A Muse target has no draft box: delivery is always direct.
+            direct = bool(owner and owner[1].get("handoff") == 1) \
+                or dst.startswith("muse:")
             tools = handoff_context.evidence(original)
 
             async def prepare(**options):
@@ -8858,7 +8942,12 @@ def create_app(
                     raise HTTPException(409, "会话或对话记录已变化，请重新预览")
                 if payload.mode == "demand":
                     handoffs.confirm(plan["revision"])
-                if direct:
+                if direct and dst.startswith("muse:"):
+                    await manager.loaded["muse"].submit(
+                        dst[5:], plan["text"], source="handoff")
+                    plan["submitted"] = True
+                    handoffs.activate(plan["revision"])
+                elif direct:
                     reply = await asyncio.to_thread(chat_ipc.query, pid, dst, {
                         "handoff":plan["revision"], "session":plan["target_session"], "text":plan["text"]
                     }, provider)
@@ -13577,6 +13666,9 @@ def create_app(
         relay_target=relay_target, translation_worker=translation_worker,
         collect_pane_states=lambda: collect_pane_states() + external_peers(),
         resend=resend_manager,
+        needs_you=lambda pane_id, title, kind, summary: inbox_store.resolve_record(
+            inbox_store.record(pane_id=pane_id, title=title, kind=kind,
+                               summary=summary), "done"),
         version=os.environ.get("TMUX_WEB_VERSION", ""),
     )
     # Same rule as the password file: an app built with an explicit password (the tests, a throwaway

@@ -41,6 +41,29 @@ fi
 HOME_DIR="${MUSE_LINK_HOME:-$HOME/workspace/muse-link}"
 INBOX="$HOME_DIR/inbox"
 mkdir -p "$INBOX"
+
+# Self-heal the daemon (0.130.0): this hook is the one thing the runtime
+# restarts after a VM reboot, while the supervisor+daemon have no init
+# of their own -- a reboot used to leave Muse offline until a human ran
+# run.sh start. Every poll first revives a dead supervisor idempotently.
+# Cheap when alive (one pidfile read + kill -0, no fork of run.sh), and
+# an explicit `run.sh stop` (the .stop flag) is honoured: a deliberate
+# stop is never resurrected behind the operator's back. Failures are
+# swallowed -- inbox detection below must still run.
+_muse_link_revive() {
+    [[ -f "$HOME_DIR/.stop" ]] && return 0
+    local pid=""
+    [[ -f "$HOME_DIR/supervisor.pid" ]] && pid="$(cat "$HOME_DIR/supervisor.pid" 2>/dev/null)"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        return 0
+    fi
+    local run_sh="${MUSE_LINK_RUN_SH:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/run.sh}"
+    [[ -x "$run_sh" ]] || return 0
+    # Background + disown: a slow start (proxy env, python boot) must not
+    # eat the hook's poll budget; the next 5s poll re-checks the pidfile.
+    nohup "$run_sh" start >>"$HOME_DIR/supervisor.log" 2>&1 &
+}
+_muse_link_revive || true
 # hook_state_set writes into $HATCH_HOOK_STATE_DIR without creating it.
 [[ -n "${HATCH_HOOK_STATE_DIR:-}" ]] && mkdir -p "$HATCH_HOOK_STATE_DIR"
 

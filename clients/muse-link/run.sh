@@ -17,6 +17,25 @@ PYTHON="${PYTHON:-python3}"
 
 mkdir -p "$HOME_DIR"
 
+# Proxy fallback (0.130.0): the daemon dials wss:// through the egress
+# proxy, but a hook/cron/restart environment often lacks HTTPS_PROXY
+# (the login shell exports it, the hook runtime does not). Source the
+# platform egress profile when the proxy vars are missing so a revived
+# daemon can actually connect. The proxy URL may carry credentials: it
+# is only ever read from the environment / that profile at runtime,
+# never written into this repo or the logs.
+if [[ -z "${HTTPS_PROXY:-}" && -z "${https_proxy:-}" \
+      && -z "${HTTP_PROXY:-}" && -z "${http_proxy:-}" ]]; then
+    for _egress in /etc/profile.d/hatch-egress.sh; do
+        # shellcheck disable=SC1090
+        [[ -f "$_egress" ]] && source "$_egress" >/dev/null 2>&1
+    done
+    unset _egress
+fi
+export HTTPS_PROXY="${HTTPS_PROXY:-${https_proxy:-}}"
+export HTTP_PROXY="${HTTP_PROXY:-${http_proxy:-}}"
+export NO_PROXY="${NO_PROXY:-${no_proxy:-}}"
+
 _pid_alive() {
     local pid_file="$1" pid
     [[ -f "$pid_file" ]] || return 1

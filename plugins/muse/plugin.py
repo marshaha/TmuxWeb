@@ -59,6 +59,39 @@ MAIN_TITLE = "巨妍"
 OFFLINE_LABEL = "离线"
 QUEUED_LABEL = "已排队，等待 Muse 上线"
 
+# Unified Chat capabilities (0.130.0): one isomorphic dict for every
+# chat surface (pane / dsh / muse). Clients gate UI on these fields
+# only, never on id prefixes. The daemon declares what its bridge can
+# honour in hello.chat_capabilities; the server merges that over the
+# fail-closed base, so an old daemon that reports nothing hides every
+# optional surface instead of showing dead buttons. Server-side
+# adaptations (transcript/translate/share/handoff/rename/archive over
+# the message store) do not need daemon support and are always on.
+CHAT_CAP_KEYS = ("terminal", "transcript", "translate", "share",
+                 "handoff_source", "handoff_target", "model_label",
+                 "model_switch", "attachments", "files", "queue",
+                 "interrupt", "prompt_card", "rename", "archive")
+_SERVER_CAPS = {"transcript": True, "translate": True, "share": True,
+                "handoff_source": True, "handoff_target": True,
+                "queue": True, "rename": True, "archive": True}
+
+
+def chat_capabilities(declared):
+    """Merge a daemon's declared caps over the fail-closed base.
+
+    ``declared`` is hello.chat_capabilities (dict) from a current
+    daemon; legacy daemons send only the routing list, which carries
+    no Chat surface information, so every daemon-gated cap stays off.
+    Terminal is never negotiable: a Muse chat has no terminal.
+    """
+    caps = {key: bool(_SERVER_CAPS.get(key)) for key in CHAT_CAP_KEYS}
+    if isinstance(declared, dict):
+        for key in CHAT_CAP_KEYS:
+            if key in declared:
+                caps[key] = bool(declared[key])
+    caps["terminal"] = False
+    return caps
+
 
 class Prompt(BaseModel):
     id: UUID4
@@ -282,6 +315,21 @@ class MuseLink(Plugin):
             return await self.submit(sid, prompt.text, source="chat",
                                      prompt_id=str(prompt.id))
 
+        @ctx.app.get("/api/muse/sessions/{sid}/queue")
+        async def queue_list(request: Request, sid: str):
+            owner(request)
+            configured()
+            session_or_404(sid)
+            return {"session": sid, "items": self._queue_items(sid)}
+
+        @ctx.app.delete("/api/muse/sessions/{sid}/queue/{pid}")
+        async def queue_cancel(request: Request, sid: str, pid: str):
+            chat_write(request)
+            configured()
+            session_or_404(sid)
+            self.loop = asyncio.get_running_loop()
+            return await self.cancel(sid, pid)
+
         @ctx.app.get("/api/muse/events")
         async def status_events(request: Request):
             owner(request)
@@ -347,7 +395,8 @@ class MuseLink(Plugin):
             return row["name"]
         return MAIN_TITLE if muse_id == DEFAULT_MUSE else muse_id
 
-    def _ensure_muse(self, muse_id, name=None, capabilities=None):
+    def _ensure_muse(self, muse_id, name=None, capabilities=None,
+                     chat_caps=None, model=None):
         row = self.muses.get(muse_id)
         if row is None:
             row = {"id": muse_id, "name": name or self._muse_name(muse_id),
@@ -357,8 +406,23 @@ class MuseLink(Plugin):
             row["name"] = str(name)[:TITLE_MAX]
         if isinstance(capabilities, (dict, list)):
             row["capabilities"] = capabilities
+        if isinstance(chat_caps, dict):
+            row["chat_capabilities"] = chat_caps
+        if isinstance(model, dict):
+            row["model"] = {k: str(model[k])[:120]
+                            for k in ("provider", "model", "effort")
+                            if model.get(k)}
         row["online"] = muse_id in self.connections
         return row
+
+    def _caps_for(self, muse_id):
+        row = self.muses.get(muse_id) or {}
+        return chat_capabilities(row.get("chat_capabilities"))
+
+    def _model_for(self, muse_id):
+        row = self.muses.get(muse_id) or {}
+        model = row.get("model")
+        return model if isinstance(model, dict) and model else None
 
     def _registry_rows(self):
         ids = set(self.muses) | {r["muse_id"] for r in self.sessions.values()}
@@ -368,7 +432,9 @@ class MuseLink(Plugin):
             rows.append({"id": muse_id, "name": self._muse_name(muse_id),
                          "online": muse_id in self.connections,
                          "last_seen": row.get("last_seen") or 0,
-                         "capabilities": row.get("capabilities") or {}})
+                         "capabilities": self._caps_for(muse_id),
+                         "routing": row.get("capabilities") or {},
+                         "model": self._model_for(muse_id)})
         return sorted(rows, key=lambda r: (r["id"] != DEFAULT_MUSE, r["name"], r["id"]))
 
     def _default_muse(self):
@@ -436,6 +502,10 @@ class MuseLink(Plugin):
                     "last_seen": float(row.get("last_seen") or 0),
                     "capabilities": row.get("capabilities")
                     if isinstance(row.get("capabilities"), (dict, list)) else {},
+                    "chat_capabilities": row.get("chat_capabilities")
+                    if isinstance(row.get("chat_capabilities"), dict) else {},
+                    "model": row.get("model")
+                    if isinstance(row.get("model"), dict) else {},
                 }
         for sid, row in (raw.get("sessions") or {}).items():
             if SID.fullmatch(str(sid)) and isinstance(row, dict):
@@ -563,7 +633,11 @@ class MuseLink(Plugin):
                 "muse_name": self._muse_name(row["muse_id"]),
                 "running": row["id"] in self.running_sids,
                 "blank": self._blank(row["id"]),
-                "online": row["muse_id"] in self.connections}
+                "online": row["muse_id"] in self.connections,
+                "capabilities": self._caps_for(row["muse_id"]),
+                "model": self._model_for(row["muse_id"]),
+                "queued": sum(1 for e in self.pending.values()
+                              if e["session"] == row["id"])}
 
     def _alloc_seq(self, sid):
         seq = self.next_seq.get(sid, 1)
@@ -769,6 +843,59 @@ class MuseLink(Plugin):
         self._refresh_running(entry["session"])
         return True
 
+    def _queue_items(self, sid):
+        return [{"id": e["id"], "text": e["text"][:500],
+                 "status": "running" if e["dispatched"] else "queued",
+                 "source": e["source"], "at": e["at"]}
+                for e in self.queue if e["session"] == sid]
+
+    async def cancel(self, sid, pid):
+        """Cancel one queued/running prompt (cap queue/interrupt).
+
+        A not-yet-dispatched entry settles locally; a dispatched one
+        also gets a cancel frame so the daemon drops its bridge files.
+        Either way the turn ends as an error message (已取消) through
+        the same path a daemon error takes, so every reader settles
+        identically and no waiter hangs."""
+        entry = self.pending.get(pid)
+        if entry is None or entry["session"] != sid:
+            raise HTTPException(404, "没有这个排队消息")
+        websocket = self.connections.get(entry["muse_id"])
+        if entry["dispatched"] and websocket is not None:
+            try:
+                async with self.send_lock:
+                    await websocket.send_json(
+                        {"type": "cancel", "session": sid, "id": pid})
+            except Exception:
+                self._connection_lost(entry["muse_id"], websocket)
+        # Settle now; the daemon's confirming error frame (if any)
+        # finds no pending entry and is ignored.
+        self.pending.pop(pid, None)
+        self.queue = [e for e in self.queue if e is not entry]
+        message = {"seq": entry["seq"], "role": "assistant",
+                   "text": entry["accumulated"], "at": time.time(),
+                   "id": pid, "error": "已取消"}
+        self._append_message(sid, message)
+        if not any(e["session"] == sid and e["dispatched"]
+                   for e in self.pending.values()):
+            self.daemon_running.discard(sid)
+        self._refresh_running(sid)
+        if not any(e["session"] == sid for e in self.pending.values()):
+            self.labels[sid] = ""
+        self.publish(sid, {"type": "message", "message": message})
+        self.publish_event({"type": "message.done", "session": sid,
+                            "muse_id": entry["muse_id"],
+                            "muse_name": self._muse_name(entry["muse_id"]),
+                            "id": pid, "seq": message["seq"],
+                            "text": "", "text_length": 0,
+                            "error": "已取消", "cancelled": True})
+        self.publish_state(sid)
+        waiter = entry.get("future")
+        if waiter is not None and not waiter.done():
+            waiter.set_exception(HTTPException(409, "已取消"))
+        await self.save_now()
+        return {"cancelled": True, "id": pid}
+
     async def ask(self, sid, text, timeout):
         """Send one message and return the chat's reply once its turn ends.
 
@@ -799,6 +926,33 @@ class MuseLink(Plugin):
                 return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result(timeout)
         coroutine.close()
         raise HTTPException(503, "Muse 还没有就绪，请稍后重试")
+
+    # -- core adaptations (share / handoff read the same store) -------------
+    def session_info(self, sid):
+        row = self.sessions.get(sid)
+        if row is None or row.get("archived"):
+            return None
+        return {"id": "muse:" + sid, "provider": "muse", "command": "muse",
+                "title": row["title"], "session_id": sid,
+                "muse_id": row["muse_id"],
+                "muse_name": self._muse_name(row["muse_id"]),
+                "active": sid in self.running_sids,
+                "capabilities": self._caps_for(row["muse_id"]),
+                "model": self._model_for(row["muse_id"])}
+
+    def transcript(self, sid, limit=300):
+        """Share/handoff snapshot: the message store in transcript shape."""
+        info = self.session_info(sid)
+        if info is None:
+            return None
+        rows = self._snapshot_frame(sid)["messages"][-max(1, limit):]
+        return {"provider": "muse", "session_id": sid,
+                "messages": [{"id": m.get("id") or str(m["seq"]),
+                              "role": m["role"], "text": m.get("text") or "",
+                              "timestamp": m.get("at")}
+                             for m in rows],
+                "mtime": rows[-1]["at"] if rows else 0,
+                "waiting": sid in self.running_sids}
 
     def relay_target(self, ref):
         """(transport, session, pane, host) for a relay addressed to ``muse:<session>``. Runs on a worker."""
@@ -869,7 +1023,8 @@ class MuseLink(Plugin):
                              workspace=name, workspace_id="muse:" + muse_id,
                              muse_id=muse_id, muse_name=name,
                              active=r["id"] in self.running_sids, managed=True,
-                             capabilities={"terminal": False})
+                             capabilities=self._caps_for(muse_id),
+                             model=self._model_for(muse_id))
                         for r in rows if r["muse_id"] == muse_id]
             hosts.append(dict(id="muse:" + muse_id, name=name, kind="chat",
                               status="online" if muse["online"] else "offline",
@@ -914,7 +1069,9 @@ class MuseLink(Plugin):
         name = str(hello.get("name") or hello.get("agent") or "")[:TITLE_MAX]
         adopted_main = self._adopt_default_sessions(muse_id)
         registry = self._ensure_muse(muse_id, name or None,
-                                     hello.get("capabilities"))
+                                     hello.get("capabilities"),
+                                     chat_caps=hello.get("chat_capabilities"),
+                                     model=hello.get("model"))
         registry["last_seen"] = time.time()
         default_sid = self._default_sid(muse_id)
         if not adopted_main and default_sid not in self.sessions:
@@ -1058,6 +1215,24 @@ class MuseLink(Plugin):
                                 **({"error": message["error"]}
                                    if "error" in message else {})})
             self.publish_state(sid)
+            # Needs-you: a finished Muse turn lands in the same inbox
+            # history as pane completions (done/error), via the core
+            # callback when present. No new polling: the drawer reads
+            # the inbox it already reads.
+            notify = getattr(self.ctx.services, "needs_you", None)
+            if notify is not None and entry["source"] != "relay":
+                try:
+                    title = "%s · %s" % (self._muse_name(muse_id),
+                                         self.sessions[sid]["title"])
+                    summary = (message.get("error")
+                               or message["text"][:200])
+                    await asyncio.to_thread(
+                        notify, "muse:" + sid, title,
+                        "muse_error" if kind == "error" else "muse_done",
+                        summary)
+                except Exception:
+                    self.log.warning("muse: needs-you record failed",
+                                     exc_info=True)
             waiter = entry.get("future")
             if waiter is not None and not waiter.done():
                 if kind == "done":

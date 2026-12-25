@@ -35,6 +35,12 @@ import {marked} from '/assets/marked.esm.js?v=1';
     + encodeURIComponent(id.slice(id.indexOf(':')+1));
   const dshEndpoint = harnessEndpoint;
   const harnessAttempts = new Map();
+  // Unified Chat capabilities (0.130.0): computed once per selection
+  // from the session row the server sent; every surface below gates
+  // on these fields, never on id prefixes. Missing caps fail closed.
+  const CAP_KEYS=['terminal','transcript','translate','share','handoff_source','handoff_target','model_label','model_switch','attachments','files','queue','interrupt','prompt_card','rename','archive'];
+  function capsOf(pane){const raw=pane?.capabilities||{};const caps={};for(const k of CAP_KEYS)caps[k]=raw[k]===true;return caps;}
+  function selectedCaps(){return state.selectedCaps||capsOf(null);}
   let harnessStream = null, harnessReady = false, harnessOffline = false, directoryRetry;
   // what the open harness chat is doing, as its own event stream reports it
   let harnessState = {running:false, since:null, label:''};
@@ -114,7 +120,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       }
       const showState=()=>{state.waiting=harnessState.running;state.waitingSince=harnessState.running?harnessState.since:null;syncProgress();};
       if(frame.type==='state'){
-        harnessState={running:!!frame.running,since:frame.since||null,label:frame.label||''};
+        harnessState={running:!!frame.running,since:frame.since||(frame.running?(harnessState.running?harnessState.since:Date.now()/1000):null),label:frame.label||''};
         if(musePane(id)){
           harnessOffline=/离线|排队/.test(harnessState.label);
           if(harnessOffline)$('status-text').textContent='Muse '+harnessState.label+'，消息将排队发送';
@@ -174,7 +180,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   async function sendHarness(id,text,draft=text){
     let attempt=harnessAttempts.get(id);
     const files=composerFiles?.snapshot() || [];
-    if(musePane(id) && files.length){setSendState('Muse 暂不支持附件','bad');return;}
+    if(files.length && !capsOf(state.panes.find(x=>x.id===id)).attachments){setSendState('此对话不支持附件','bad');return;}
     if((!harnessReady && !musePane(id)) || attempt?.busy || files.some(f=>!f.receipt || f.pane!==id) || (!text.trim() && !files.length))return;
     const receipts=files.map(f=>f.receipt);
     const signature=JSON.stringify(receipts);
@@ -473,7 +479,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         ['grid-add','加到多窗口'],['agents-button','子 Agent'],['fullscreen','全屏'],
         ['tabs-toggle','切换分页栏'],['route-switch','下载线路'],['pane-close','关闭此窗格']
       ];
-      const canUse=()=>root.dataset.consoleLayout==='compact'&&!$('main').hasAttribute('data-native-chat');
+      const canUse=()=>root.dataset.consoleLayout==='compact';
       more.addEventListener('click',()=>{
         if(sheet.open||!canUse())return;
         list.replaceChildren();
@@ -703,7 +709,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const live=state.panes.find(p=>p.id===state.selected);
     if(!live){return;}
     paintPaneHeader(live);
-    $('handoff-open').disabled=!isAgentPane(live.id)||!!window.TmuxShare;
+    $('handoff-open').disabled=!capsOf(live).handoff_source||!!window.TmuxShare;
     $('share-button').disabled=!live.capabilities?.share;
     const num=$('selected-number');
     if(num&&live.number){num.hidden=false;num.textContent=paneLabel(live);}
@@ -3736,11 +3742,15 @@ import {marked} from '/assets/marked.esm.js?v=1';
     setTimeout(syncAttachments,0);if(window.TmuxRecents){TmuxRecents.touch(id);TmuxRecents.markActive(id);}closeConnections();state.questionNotice=null;state.questionPane=null;state.selected=id;
     $('main').toggleAttribute('data-native-chat',harnessPane(id));
     $('main').toggleAttribute('data-muse-chat',musePane(id));
-    $('attach').title=dshPane(id)?'添加附件到当前 dsh 对话':musePane(id)?'Muse 暂不支持附件':'添加附件（存到 pane 目录下的 upload_files）';
+    state.selectedCaps=capsOf(state.panes.find(x=>x.id===id));
+    $('main').toggleAttribute('data-cap-attachments',state.selectedCaps.attachments);
+    $('main').toggleAttribute('data-cap-model-switch',state.selectedCaps.model_switch);
+    $('main').toggleAttribute('data-cap-translate',state.selectedCaps.translate);
+    $('attach').title=state.selectedCaps.attachments?(dshPane(id)?'添加附件到当前 dsh 对话':'添加附件（存到 pane 目录下的 upload_files）'):'此对话不支持附件';
     applyViewMode(defaultPaneMode(id,mode));
     if(remember){state.wantedPane=null;state.wantedMode=null;rememberPane(id);}
     $('main').toggleAttribute('data-chat-empty',!id);trackWorkspaceTab(fromTab!=='pointer');showOutbound([],[],0);state.stateAt=0;state.transcriptSession=null;state.hibernated=false;refreshPaneStates();state.transcriptProvider='';syncNativeForm();if(window.TmuxPrompt)TmuxPrompt.refresh();state.transcriptMtime=null;state.transcriptSession=null;state.transcriptSig=null;state.transcriptMessages=[];state.transcriptLimit=TRANSCRIPT_PAGE;state.hasMore=false;state.loadingEarlier=false;state.waiting=false;state.waitingSince=null;$('transcript').classList.remove('active');syncProgress();if(state.filesPane&&state.filesPane!==id){state.filesPane=null;state.filesData=null;state.filesPath=null;$('file-list').innerHTML='';showPath('');state.filesPicked.clear();syncFileSelection();$('file-host').textContent='';$('file-host').hidden=true;setFileStatus('');}renderList();term.textContent='';$('transcript-messages').innerHTML='';state.renderedMessages=new Map();$('message-shell').hidden=!id;$('empty').style.display=id?'none':'grid';input.disabled=!id;send.disabled=!id;if($('inspect-interaction'))$('inspect-interaction').disabled=!id;input.value=id?(state.drafts.get(id)||''):'';$('status-dot').className='status-dot';$('status-text').textContent=id?'连接中…':'未连接';if(!id){paintChatTitle();paintChatLanding();$('selected-title').textContent='选择一个会话';document.title='Tmux Chat';$('selected-number').hidden=true;$('selected-sub').textContent='从左侧选择 tmux pane';syncFavButton();const ab=$('agents-button');if(ab)ab.disabled=true;if(window.TmuxAgents)TmuxAgents.close();
-      const sb=$('chat-search-button');if(sb)sb.disabled=true;if(window.TmuxChatSearch)TmuxChatSearch.close();return;}const p=state.panes.find(x=>x.id===id);const num=$('selected-number');if(num){num.hidden=!p.number;num.textContent=p.number?paneLabel(p):'';num.title=p.number?`窗口编号 ${paneLabel(p)}（relay 里可以直接写这个）`:'';}paintChatTitle();paintPaneHeader(p);$('agent-name').textContent=p.command;$('agent-mark').textContent=(p.command||'T')[0].toUpperCase();$('handoff-open').disabled=!isAgentPane(id)||!!window.TmuxShare;$('share-button').disabled=!(p.capabilities&&p.capabilities.share);$('agents-button').disabled=false;if(window.TmuxAgents&&!harnessPane(id))TmuxAgents.refresh();
+      const sb=$('chat-search-button');if(sb)sb.disabled=true;if(window.TmuxChatSearch)TmuxChatSearch.close();return;}const p=state.panes.find(x=>x.id===id);const num=$('selected-number');if(num){num.hidden=!p.number;num.textContent=p.number?paneLabel(p):'';num.title=p.number?`窗口编号 ${paneLabel(p)}（relay 里可以直接写这个）`:'';}paintChatTitle();paintPaneHeader(p);$('agent-name').textContent=p.command;$('agent-mark').textContent=(p.command||'T')[0].toUpperCase();$('handoff-open').disabled=!selectedCaps().handoff_source||!!window.TmuxShare;$('share-button').disabled=!(p.capabilities&&p.capabilities.share);$('agents-button').disabled=false;if(window.TmuxAgents&&!harnessPane(id))TmuxAgents.refresh();
     const searchBtn=$('chat-search-button');if(searchBtn)searchBtn.disabled=false;syncFavButton();
     queueState.items=[];renderQueueStrip();
     if(harnessPane(id)){
@@ -4028,7 +4038,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       return '<article class="chat-message assistant" data-id="'+esc(message.id)+'"><div class="assistant-body"><strong>提问记录</strong><pre class="interaction-text">'+htmlEscape(message.text)+'</pre></div></article>';
     }
     const clock=message.relay_return || wire || message.relay_receipt ? '' : clockTime(message.timestamp);
-    const translate=message.role==='assistant'&&!message.relay_return&&!wire&&!globalThis.TmuxShare&&message.text
+    const translate=message.role==='assistant'&&selectedCaps().translate&&!message.relay_return&&!wire&&!globalThis.TmuxShare&&message.text
       ? `<button class="msg-copy" type="button" data-translate="${esc(message.id)}" title="用翻译模型译为中文">翻译</button>`:'';
     const copy=`<div class="msg-actions">${clock?`<span class="msg-time">${esc(clock)}</span>`:''}${msgResendButton(message)}<button class="msg-copy" type="button" data-msg-copy="${esc(message.id)}" title="复制整条消息（含代码/表格源码）">复制全部</button>${translate}</div>`;
     if(message.relay_return){
@@ -5746,7 +5756,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const mine = memberships.get(selected) || [];
     const q=String(query||'').trim().toLowerCase();
     const groups = p => memberships.get(p.id) || [];
-    const eligible = p => p.id !== selected && !dshPane(p.id) && !String(p.id).startsWith('muse:') && (p.provider || /^(codex|claude|claude-code|hermes|kimi|gemini|opencode)$/i.test(p.command));
+    const eligible = p => p.id !== selected && capsOf(p).handoff_target;
     const matches=(panes||[]).filter(p => p?.id && (!addressing || eligible(p))).filter(p=>{
       if(!q)return true;
       return window.TmuxSearch.contains([p.custom_name,p.title,p.target,p.command,p.session,p.host_name,p.host_id,p.muse_id,p.muse_name,p.prefix,p.id,paneLabel(p),p.number,...groups(p)]
@@ -5866,7 +5876,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const skills=completeMatch.kind==='command'
       ?skillSuggestions(completeMatch.query,completeMatch.start===0):{items:[],hint:''};
     const previous=keepSelection && box.dataset.navigated==='1' && completeItems[completeIndex];
-    const addressing = completeMatch.start === 0 && !dshPane(state.selected) && !String(state.selected).startsWith('muse:');
+    const addressing = completeMatch.start === 0 && !dshPane(state.selected);
     const items=completeMatch.kind==='pane'
       ?filterPaneCompletions(state.panes,completeMatch.query,state.selected,projectMap,addressing).map(p=>{
         const address=p.number?paneLabel(p):p.id;
@@ -5905,7 +5915,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const match=completeMatch;if(!match||!item)return;
     if(item.kind==="more"){completionLimit+=40;renderInputComplete(true);return;}
     // A dsh chat has no delegated tasks: there "@" only writes the agent's address.
-    const route = item.kind === 'pane' && match.start === 0 && !dshPane(state.selected) && !String(state.selected).startsWith('muse:');
+    const route = item.kind === 'pane' && match.start === 0 && !dshPane(state.selected);
     if (route) taskRecipients.set(state.selected,{id:item.id,label:'委派给 '+item.text.trim()+' · '+item.label});
     const done=applyCompletion(input.value,input.selectionStart,match,route?'':item.text);
     closeInputComplete();
@@ -6186,7 +6196,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     },
     closeMenu:()=>openModelMenu(false), toast
   });
-  $('model-toggle').onclick=()=>{const open=$('model-menu').hidden;openModelMenu(open);if(open)loadPaneModels(state.selected);};$('model-filter').oninput=event=>filterModels(event.target.value);document.addEventListener('click',event=>{if($('model-menu').hidden)return;const wrap=$('model-pick-wrap');if(!wrap.contains(event.target))openModelMenu(false);});document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('model-menu').hidden)openModelMenu(false);});$('route-switch').onclick=cycleRoute;paintRoute(currentRoute());window.addEventListener('tmux-route-change',()=>paintRoute(currentRoute()));$('pane-close').onclick=()=>openPaneCloseDialog();$('pane-close-cancel').onclick=()=>$('pane-close-dialog').close();$('pane-close-confirm').onclick=()=>closeSelectedPane();$('refresh').onclick=()=>{if(state.selected&&state.mode==='chat')refreshTranscript(state.selected,{force:true,refresh:true});loadPanes(true);};$('menu').onclick=openSidebar;$('sidebar-close').onclick=closeSidebar;$('drawer-backdrop').onclick=closeSidebar;$('chat-mode').onclick=()=>setMode('chat');$('terminal-mode-button').onclick=()=>setMode('terminal');$('fullscreen').onclick=toggleFullscreen;$('share-button').onclick=()=>{$('share-result').textContent='';$('share-slug').value=`share-${Date.now().toString(36)}`;$('share-allow-input').checked=true;$('share-allow-model').checked=false;$('share-allow-model').disabled=!(state.panes.find(p=>p.id===state.selected)?.provider||isAgentPane(state.selected));$('share-allow-terminal').checked=false;$('share-dialog').showModal();};$('share-cancel').onclick=()=>$('share-dialog').close();$('share-form').onsubmit=createShare;document.addEventListener('fullscreenchange',syncFullscreen);document.addEventListener('visibilitychange',()=>{
+  $('model-toggle').onclick=()=>{const open=$('model-menu').hidden;openModelMenu(open);if(open)loadPaneModels(state.selected);};$('model-filter').oninput=event=>filterModels(event.target.value);document.addEventListener('click',event=>{if($('model-menu').hidden)return;const wrap=$('model-pick-wrap');if(!wrap.contains(event.target))openModelMenu(false);});document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('model-menu').hidden)openModelMenu(false);});$('route-switch').onclick=cycleRoute;paintRoute(currentRoute());window.addEventListener('tmux-route-change',()=>paintRoute(currentRoute()));$('pane-close').onclick=()=>openPaneCloseDialog();$('pane-close-cancel').onclick=()=>$('pane-close-dialog').close();$('pane-close-confirm').onclick=()=>closeSelectedPane();$('refresh').onclick=()=>{if(state.selected&&state.mode==='chat')refreshTranscript(state.selected,{force:true,refresh:true});loadPanes(true);};$('menu').onclick=openSidebar;$('sidebar-close').onclick=closeSidebar;$('drawer-backdrop').onclick=closeSidebar;$('chat-mode').onclick=()=>setMode('chat');$('terminal-mode-button').onclick=()=>setMode('terminal');$('fullscreen').onclick=toggleFullscreen;$('share-button').onclick=()=>{$('share-result').textContent='';$('share-slug').value=`share-${Date.now().toString(36)}`;$('share-allow-input').checked=true;$('share-allow-model').checked=false;$('share-allow-model').disabled=!selectedCaps().model_switch;$('share-allow-terminal').disabled=!selectedCaps().terminal;$('share-allow-terminal').checked=false;$('share-dialog').showModal();};$('share-cancel').onclick=()=>$('share-dialog').close();$('share-form').onsubmit=createShare;document.addEventListener('fullscreenchange',syncFullscreen);document.addEventListener('visibilitychange',()=>{
     clearTimeout(state.hiddenTimer);
     if(state.mode!=='terminal' || !state.selected)return;
     if(document.hidden){

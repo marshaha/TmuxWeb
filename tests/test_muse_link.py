@@ -180,10 +180,19 @@ class MuseLinkTests(TestCase):
                 self.assertEqual(ok, {"type": "hello_ok", "queued": 0})
                 items = client.get("/api/muse/sessions").json()
                 self.assertEqual(items["online"], True)
-                self.assertEqual(items["items"], [
+                (item,) = items["items"]
+                self.assertEqual(
+                    {k: item[k] for k in ("id", "title", "muse_id",
+                                          "muse_name", "running",
+                                          "blank", "online", "queued")},
                     {"id": "main", "title": "巨妍", "muse_id": "default",
                      "muse_name": "巨妍", "running": False,
-                     "blank": True, "online": True}])
+                     "blank": True, "online": True, "queued": 0})
+                # Unified caps: server surfaces on, daemon-gated off
+                # for a legacy hello (fail-closed).
+                self.assertFalse(item["capabilities"]["terminal"])
+                self.assertTrue(item["capabilities"]["share"])
+                self.assertFalse(item["capabilities"]["attachments"])
                 self.assertEqual([(m["id"], m["name"], m["online"])
                                   for m in items["muses"]],
                                  [("default", "巨妍", True)])
@@ -202,7 +211,15 @@ class MuseLinkTests(TestCase):
                      "workspace_id": "muse:default", "muse_id": "default",
                      "muse_name": "巨妍",
                      "active": False, "managed": True,
-                     "capabilities": {"terminal": False}})
+                     "capabilities": {
+                         "terminal": False, "transcript": True,
+                         "translate": True, "share": True,
+                         "handoff_source": True, "handoff_target": True,
+                         "model_label": False, "model_switch": False,
+                         "attachments": False, "files": False,
+                         "queue": True, "interrupt": False,
+                         "prompt_card": False, "rename": True,
+                         "archive": True}})
                 self.assertIsInstance(chat["number"], int)
                 peer = next(p for p in client.get("/api/relay/peers").json()["peers"]
                             if p["id"] == "muse:main")
@@ -533,11 +550,16 @@ class MuseLinkTests(TestCase):
             with alice_ctx, bob_ctx:
                 self.assertEqual(ok, {"type": "hello_ok", "queued": 0})
                 listing = client.get("/api/muse/chats").json()
+                # Registry: capabilities is the unified Chat dict;
+                # the hello routing declaration rides in "routing".
                 self.assertEqual(
-                    [(m["id"], m["name"], m["online"], m["capabilities"])
+                    [(m["id"], m["name"], m["online"], m["routing"],
+                      m["capabilities"]["terminal"],
+                      m["capabilities"]["share"])
                      for m in listing["muses"]],
-                    [("alice", "爱丽丝", True, {"chat": True, "model": "a"}),
-                     ("bob", "鲍勃", True, {"chat": True})])
+                    [("alice", "爱丽丝", True,
+                      {"chat": True, "model": "a"}, False, True),
+                     ("bob", "鲍勃", True, {"chat": True}, False, True)])
                 self.assertTrue(all(m["last_seen"] > 0 for m in listing["muses"]))
                 defaults = {i["id"]: i for i in listing["items"]}
                 self.assertEqual(
@@ -687,3 +709,167 @@ class MuseLinkTests(TestCase):
             offline = reader.wait(lambda f: f["type"] == "muse.offline")
             self.assertEqual(offline["muse_id"], "juyan")
             self.assertGreater(offline["last_seen"], 0)
+
+
+class MuseUnifiedChatTests(TestCase):
+    """0.130.0: capabilities merge, queue cancel, share/handoff."""
+
+    def test_capabilities_fail_closed_and_declared_merge(self):
+        with muse_app() as (client, _):
+            # Legacy daemon: routing list only, no chat_capabilities.
+            stack, socket, _ = hello(client, muse_id="legacy",
+                                     capabilities=["chat", "relay"])
+            with stack:
+                items = client.get("/api/muse/sessions").json()["items"]
+                caps = items[0]["capabilities"]
+                self.assertFalse(caps["terminal"])
+                self.assertTrue(caps["transcript"])
+                self.assertTrue(caps["share"])
+                # Daemon-gated surfaces stay hidden (fail-closed).
+                self.assertFalse(caps["attachments"])
+                self.assertFalse(caps["interrupt"])
+                self.assertFalse(caps["model_switch"])
+            # Current daemon declares caps + model identity.
+            stack = ExitStack()
+            socket = stack.enter_context(client.websocket_connect(
+                "/api/muse/link", headers={"X-Muse-Link-Token": TOKEN}))
+            socket.send_json({
+                "type": "hello", "agent": "muse", "version": 1,
+                "muse_id": "legacy", "name": "巨妍",
+                "capabilities": ["chat", "relay"],
+                "chat_capabilities": {"interrupt": True,
+                                      "model_label": True,
+                                      "terminal": True},
+                "model": {"provider": "meta", "model": "muse-spark",
+                          "effort": "high"}})
+            socket.receive_json()
+            with stack:
+                item = client.get("/api/muse/sessions").json()["items"][0]
+                self.assertTrue(item["capabilities"]["interrupt"])
+                self.assertTrue(item["capabilities"]["model_label"])
+                # Terminal is never negotiable.
+                self.assertFalse(item["capabilities"]["terminal"])
+                self.assertEqual(item["model"]["model"], "muse-spark")
+                hosts = client.get("/api/hosts").json()
+                rows = [s for h in hosts.get("chat_hosts", [])
+                        for s in h.get("chat_sessions", [])]
+                self.assertTrue(rows[0]["capabilities"]["share"])
+                self.assertFalse(rows[0]["capabilities"]["terminal"])
+
+    def test_queue_list_and_cancel_offline_and_online(self):
+        with muse_app() as (client, _):
+            # Offline: prompt queues, cancel settles it locally.
+            made = client.post("/api/muse/sessions", json={},
+                               headers=CHAT).json()
+            sid = made["session"]
+            pid = str(uuid4())
+            sent = client.post("/api/muse/sessions/%s/messages" % sid,
+                               json={"id": pid, "text": "排队问题"},
+                               headers=CHAT)
+            self.assertTrue(sent.json()["queued"])
+            queue = client.get(
+                "/api/muse/sessions/%s/queue" % sid).json()["items"]
+            self.assertEqual([(q["id"], q["status"]) for q in queue],
+                             [(pid, "queued")])
+            cancelled = client.request(
+                "DELETE", "/api/muse/sessions/%s/queue/%s" % (sid, pid),
+                headers=CHAT)
+            self.assertEqual(cancelled.status_code, 200)
+            self.assertEqual(client.get(
+                "/api/muse/sessions/%s/queue" % sid).json()["items"], [])
+            history = client.get(
+                "/api/muse/chats/%s/history" % sid).json()["messages"]
+            self.assertEqual(history[-1]["error"], "已取消")
+            # Online: cancel also sends the daemon a cancel frame.
+            stack, socket, _ = hello(client, muse_id="juyan")
+            with stack:
+                pid2 = str(uuid4())
+                client.post("/api/muse/sessions/%s/messages" % sid,
+                            json={"id": pid2, "text": "在线问题"},
+                            headers=CHAT)
+                frame = socket.receive_json()
+                self.assertEqual(frame["type"], "prompt")
+                client.request(
+                    "DELETE",
+                    "/api/muse/sessions/%s/queue/%s" % (sid, pid2),
+                    headers=CHAT)
+                frame = socket.receive_json()
+                self.assertEqual((frame["type"], frame["id"]),
+                                 ("cancel", pid2))
+
+    def test_share_muse_forces_terminal_and_model_off(self):
+        with muse_app() as (client, _):
+            stack, socket, _ = hello(client, muse_id="juyan")
+            with stack:
+                sid = client.get(
+                    "/api/muse/sessions").json()["items"][0]["id"]
+                pid = str(uuid4())
+                client.post("/api/muse/sessions/%s/messages" % sid,
+                            json={"id": pid, "text": "分享问题"},
+                            headers=CHAT)
+                socket.receive_json()
+                socket.send_json({"type": "done", "session": sid,
+                                  "id": pid, "text": "分享回答"})
+                wait_for(lambda: client.get(
+                    "/api/muse/chats/%s/history" % sid
+                ).json()["messages"][-1]["text"] == "分享回答")
+                made = client.post("/api/shares", json={
+                    "pane_id": "muse:" + sid, "slug": "muse-share-test",
+                    "expires_in": 3600, "allow_input": True,
+                    "allow_terminal": True, "allow_model_switch": True})
+                self.assertEqual(made.status_code, 201, made.text)
+                self.assertFalse(made.json()["allow_terminal"])
+                self.assertFalse(made.json()["allow_model_switch"])
+                meta = client.get(
+                    "/share/muse-share-test/api/meta").json()
+                self.assertEqual(meta["provider"], "muse")
+                self.assertFalse(meta["allow_terminal"])
+                transcript = client.get(
+                    "/share/muse-share-test/api/transcript").json()
+                self.assertEqual(
+                    [m["text"] for m in transcript["messages"]],
+                    ["分享问题", "分享回答"])
+                # Permissions cannot re-enable terminal/model.
+                denied = client.put(
+                    "/api/shares/%s/permissions" % made.json()["id"],
+                    json={"allow_input": True, "allow_terminal": True,
+                          "allow_model_switch": False})
+                self.assertEqual(denied.status_code, 422)
+
+    def test_handoff_to_muse_is_direct_submit(self):
+        with muse_app() as (client, _):
+            stack, socket, _ = hello(client, muse_id="juyan")
+            with stack:
+                items = client.get("/api/muse/sessions").json()["items"]
+                src = items[0]["id"]
+                made = client.post("/api/muse/sessions", json={},
+                                   headers=CHAT).json()
+                dst = made["session"]
+                pid = str(uuid4())
+                client.post("/api/muse/sessions/%s/messages" % src,
+                            json={"id": pid, "text": "源问题"},
+                            headers=CHAT)
+                socket.receive_json()
+                socket.send_json({"type": "done", "session": src,
+                                  "id": pid, "text": "源回答"})
+                wait_for(lambda: len(client.get(
+                    "/api/muse/chats/%s/history" % src
+                ).json()["messages"]) >= 2)
+                preview = client.post("/api/chat/handoff", json={
+                    "source": "muse:" + src, "target": "muse:" + dst,
+                    "request": "接着做", "mode": "quick",
+                    "delivery": "preview"})
+                self.assertEqual(preview.status_code, 200, preview.text)
+                plan = preview.json()
+                self.assertTrue(plan["direct"])
+                sent = client.post("/api/chat/handoff", json={
+                    "source": "muse:" + src, "target": "muse:" + dst,
+                    "request": "接着做", "mode": "quick",
+                    "delivery": "direct",
+                    "revision": plan["revision"]})
+                self.assertEqual(sent.status_code, 200, sent.text)
+                self.assertTrue(sent.json()["submitted"])
+                frame = socket.receive_json()
+                self.assertEqual(frame["type"], "prompt")
+                self.assertEqual(frame["session"], dst)
+                self.assertEqual(frame["source"], "handoff")

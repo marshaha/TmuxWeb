@@ -172,11 +172,32 @@ struct Pane: Decodable, Identifiable, Hashable {
         var delivery: String?
         var steer: String?
         var backgroundTerminals: Bool?
+        // Unified Chat capabilities (0.130.0), same field names as
+        // the dsh/muse session rows (ChatCapabilities).
+        var translate: Bool?
+        var handoffSource: Bool?
+        var handoffTarget: Bool?
+        var modelLabel: Bool?
+        var modelSwitch: Bool?
+        var attachments: Bool?
+        var files: Bool?
+        var queue: Bool?
+        var interrupt: Bool?
+        var promptCard: Bool?
+        var rename: Bool?
+        var archive: Bool?
 
         enum CodingKeys: String, CodingKey {
             case transcript, terminal, relay, share, delivery, steer
+            case translate, attachments, files, queue, interrupt
+            case rename, archive
             case nativeForm = "native_form"
             case backgroundTerminals = "background_terminals"
+            case handoffSource = "handoff_source"
+            case handoffTarget = "handoff_target"
+            case modelLabel = "model_label"
+            case modelSwitch = "model_switch"
+            case promptCard = "prompt_card"
         }
 
         init(from decoder: Decoder) throws {
@@ -189,6 +210,18 @@ struct Pane: Decodable, Identifiable, Hashable {
             delivery = c.flexibleString(forKey: .delivery)
             steer = c.flexibleString(forKey: .steer)
             backgroundTerminals = c.flexibleBool(forKey: .backgroundTerminals)
+            translate = c.flexibleBool(forKey: .translate)
+            handoffSource = c.flexibleBool(forKey: .handoffSource)
+            handoffTarget = c.flexibleBool(forKey: .handoffTarget)
+            modelLabel = c.flexibleBool(forKey: .modelLabel)
+            modelSwitch = c.flexibleBool(forKey: .modelSwitch)
+            attachments = c.flexibleBool(forKey: .attachments)
+            files = c.flexibleBool(forKey: .files)
+            queue = c.flexibleBool(forKey: .queue)
+            interrupt = c.flexibleBool(forKey: .interrupt)
+            promptCard = c.flexibleBool(forKey: .promptCard)
+            rename = c.flexibleBool(forKey: .rename)
+            archive = c.flexibleBool(forKey: .archive)
         }
     }
 
