@@ -180,10 +180,19 @@ class MuseLinkTests(TestCase):
                 self.assertEqual(ok, {"type": "hello_ok", "queued": 0})
                 items = client.get("/api/muse/sessions").json()
                 self.assertEqual(items["online"], True)
-                self.assertEqual(items["items"], [
+                (item,) = items["items"]
+                self.assertEqual(
+                    {k: item[k] for k in ("id", "title", "muse_id",
+                                          "muse_name", "running",
+                                          "blank", "online", "queued")},
                     {"id": "main", "title": "巨妍", "muse_id": "default",
                      "muse_name": "巨妍", "running": False,
-                     "blank": True, "online": True}])
+                     "blank": True, "online": True, "queued": 0})
+                # Unified caps: server surfaces on, daemon-gated off
+                # for a legacy hello (fail-closed).
+                self.assertFalse(item["capabilities"]["terminal"])
+                self.assertTrue(item["capabilities"]["share"])
+                self.assertFalse(item["capabilities"]["attachments"])
                 self.assertEqual([(m["id"], m["name"], m["online"])
                                   for m in items["muses"]],
                                  [("default", "巨妍", True)])
@@ -202,7 +211,15 @@ class MuseLinkTests(TestCase):
                      "workspace_id": "muse:default", "muse_id": "default",
                      "muse_name": "巨妍",
                      "active": False, "managed": True,
-                     "capabilities": {"terminal": False}})
+                     "capabilities": {
+                         "terminal": False, "transcript": True,
+                         "translate": True, "share": True,
+                         "handoff_source": True, "handoff_target": True,
+                         "model_label": False, "model_switch": False,
+                         "attachments": False, "files": False,
+                         "queue": True, "interrupt": False,
+                         "prompt_card": False, "rename": True,
+                         "archive": True}})
                 self.assertIsInstance(chat["number"], int)
                 peer = next(p for p in client.get("/api/relay/peers").json()["peers"]
                             if p["id"] == "muse:main")
@@ -533,11 +550,16 @@ class MuseLinkTests(TestCase):
             with alice_ctx, bob_ctx:
                 self.assertEqual(ok, {"type": "hello_ok", "queued": 0})
                 listing = client.get("/api/muse/chats").json()
+                # Registry: capabilities is the unified Chat dict;
+                # the hello routing declaration rides in "routing".
                 self.assertEqual(
-                    [(m["id"], m["name"], m["online"], m["capabilities"])
+                    [(m["id"], m["name"], m["online"], m["routing"],
+                      m["capabilities"]["terminal"],
+                      m["capabilities"]["share"])
                      for m in listing["muses"]],
-                    [("alice", "爱丽丝", True, {"chat": True, "model": "a"}),
-                     ("bob", "鲍勃", True, {"chat": True})])
+                    [("alice", "爱丽丝", True,
+                      {"chat": True, "model": "a"}, False, True),
+                     ("bob", "鲍勃", True, {"chat": True}, False, True)])
                 self.assertTrue(all(m["last_seen"] > 0 for m in listing["muses"]))
                 defaults = {i["id"]: i for i in listing["items"]}
                 self.assertEqual(
