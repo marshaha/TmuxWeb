@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.146.0
+
+- Muse scope 默认策略收紧：新注册 Muse 必须在 `hello.scopes` 声明四级 scope（`chat/delegate/delegate_out/files`），未声明回 `error{code:"scope_required"}` 并以 4403 关闭、不入 registry；声明含未知 scope/类型错误回 `scope_invalid`。已注册 legacy（scope 字段出现前持久化的行）保留全开，`scopes_source:"legacy_default_open"` 暴露于 registry/hello_ok，未声明 hello 记审计 `legacy_default_open` + 警告日志；主人 `PUT /api/muse/muses/{id}/scopes` overrides 可收紧 legacy/declared。undeclared 占位行生效 scope 全关（发送/文件/委派回 `403 scope_denied`），daemon 声明后转 `declared`。daemon 已同步声明（`MUSE_LINK_SCOPES` 可调）。
+
 ## 0.145.0
 
 - Muse 插件验收缺口落地：① 心跳超时判定——daemon 20s ping，服务端 75s（可配 `heartbeat_timeout_s`）无帧即判半开连接过期，关闭码 4408、`muse.offline` 带 `reason=heartbeat_timeout`、保留真实 last_seen，online 全表面同一 `_is_online` 判断。② 四级 scope 服务端字段 `chat/delegate/delegate_out/files`：hello.scopes 声明（dict/list）、registry/hello_ok 暴露、服务端强制（chat 关拒主人 prompt、delegate 关拒 relay、delegate_out 关拒该 Muse 发起委派、files 关拒 file.op 与附件链路），主人可 `PUT /api/muse/muses/{id}/scopes` 覆盖开关（持久化、优先于声明）；旧 daemon 未声明保持全开不破生产。③ 显式共享审计：`POST /api/muse/sessions/{sid}/share` 授予/撤销（撤销只挡 relay、主人 Chat 不受影响）、通道首次注册、scope 变更均记审计（持久化保留 500，`GET /api/muse/audit`）。④ 跨 Muse/未知会话/通道不符/未知 prompt/未知帧型不再静默丢弃，回 `error{code}` 帧（cross_muse_frame/unknown_session/channel_mismatch/unknown_prompt/unknown_frame_type），daemon 记日志不盲重试；本地取消后的重复结算仍安静。daemon hello 声明 scopes（`MUSE_LINK_SCOPES` 可调）。无新增轮询。

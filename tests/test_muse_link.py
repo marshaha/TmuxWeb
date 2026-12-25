@@ -71,7 +71,9 @@ def muse_app(token=TOKEN, env_token=None, data_dir=None, login=True, tokens=None
 
 
 def hello(client, token=TOKEN, muse_id=None, name=None, capabilities=None,
-          channels=None, chat_capabilities=None, scopes=None):
+          channels=None, chat_capabilities=None,
+          scopes={"chat": True, "delegate": True,
+                  "delegate_out": True, "files": True}):
     """Connect a fake daemon and say hello; returns (context, socket, hello_ok)."""
     stack = ExitStack()
     socket = stack.enter_context(client.websocket_connect(
@@ -308,6 +310,15 @@ class MuseLinkTests(TestCase):
 
     def test_offline_queue_redelivered_in_order_on_hello(self):
         with muse_app() as (client, data_dir):
+            # Register (declaring scopes) first, then go offline:
+            # undeclared placeholders are default-denied, so the queue
+            # forms against a known Muse.
+            context, _socket, _ok = hello(client)
+            with context:
+                pass
+            wait_for(lambda: not client.get(
+                "/api/muse/sessions").json()["online"],
+                description="daemon offline")
             made = client.post("/api/muse/sessions", headers=CHAT,
                                json={"title": "离线会话"})
             self.assertEqual(made.status_code, 201)
@@ -324,9 +335,11 @@ class MuseLinkTests(TestCase):
             state = read_state(data_dir)
             self.assertEqual([(e["id"], e["status"]) for e in state["queue"]],
                              [(ids[0], "queued"), (ids[1], "queued")])
-            context, socket, ok = hello(client)
+            # Declared row may reconnect without redeclaring scopes.
+            context, socket, ok = hello(client, scopes=None)
             with context:
                 self.assertEqual((ok["type"], ok["queued"]), ("hello_ok", 2))
+                self.assertEqual(ok["scopes_source"], "declared")
                 prompts = [socket.receive_json(), socket.receive_json()]
                 self.assertEqual([(p["id"], p["text"], p["session"]) for p in prompts],
                                  [(ids[0], "第一条", sid), (ids[1], "第二条", sid)])
@@ -770,6 +783,12 @@ class MuseUnifiedChatTests(TestCase):
 
     def test_queue_list_and_cancel_offline_and_online(self):
         with muse_app() as (client, _):
+            context, _socket, _ok = hello(client)
+            with context:
+                pass
+            wait_for(lambda: not client.get(
+                "/api/muse/sessions").json()["online"],
+                description="daemon offline")
             # Offline: prompt queues, cancel settles it locally.
             made = client.post("/api/muse/sessions", json={},
                                headers=CHAT).json()
@@ -793,7 +812,7 @@ class MuseUnifiedChatTests(TestCase):
                 "/api/muse/chats/%s/history" % sid).json()["messages"]
             self.assertEqual(history[-1]["error"], "已取消")
             # Online: cancel also sends the daemon a cancel frame.
-            stack, socket, _ = hello(client, muse_id="juyan")
+            stack, socket, _ = hello(client, scopes=None)
             with stack:
                 pid2 = str(uuid4())
                 client.post("/api/muse/sessions/%s/messages" % sid,
@@ -1608,6 +1627,12 @@ class MuseAttachmentTests(TestCase):
 
     def test_offline_queue_persists_attachments(self):
         with muse_app() as (client, data_dir):
+            context, _socket, _ok = hello(client)
+            with context:
+                pass
+            wait_for(lambda: not client.get(
+                "/api/muse/sessions").json()["online"],
+                description="daemon offline")
             sid = client.post("/api/muse/sessions", headers=CHAT,
                               json={"title": "离线附件"}).json()["session"]
             data = b"queued file"
@@ -1623,7 +1648,7 @@ class MuseAttachmentTests(TestCase):
             self.assertEqual(state["queue"][0]["attachments"], [meta])
             self.assertEqual(state["messages"][sid][0]["attachments"],
                              [meta])
-            context, socket, ok = hello(client)
+            context, socket, ok = hello(client, scopes=None)
             with context:
                 self.assertEqual(ok["queued"], 1)
                 frame = socket.receive_json()
@@ -2117,6 +2142,12 @@ class MuseFileTests(TestCase):
 
     def test_offline_unsupported_and_bad_paths(self):
         with muse_app() as (client, _):
+            context, _socket, _ok = hello(client)
+            with context:
+                pass
+            wait_for(lambda: not client.get(
+                "/api/muse/sessions").json()["online"],
+                description="daemon offline")
             sid = client.post("/api/muse/sessions", headers=CHAT,
                               json={"title": "离线文件"}).json()["session"]
             offline = client.get("/api/muse/sessions/%s/files" % sid)
@@ -2295,19 +2326,40 @@ class MuseAcceptanceGapTests(TestCase):
                 self.assertGreater(rows[0]["last_seen"], 0)
 
     def test_scopes_declared_override_and_enforced(self):
-        with muse_app() as (client, data_dir):
+        with tempfile.TemporaryDirectory() as seed_dir:
+            # bob is a pre-scopes registry row: legacy_default_open.
+            Path(seed_dir, "state.json").write_text(json.dumps({
+                "version": 2,
+                "muses": {"bob": {"id": "bob", "name": "bob",
+                                  "online": False, "last_seen": 0,
+                                  "capabilities": {}, "channels": {}}},
+                "sessions": {}, "messages": {}, "queue": [],
+                "next_seq": {}}), encoding="utf-8")
+            self._scopes_declared_override_and_enforced(seed_dir)
+
+    def _scopes_declared_override_and_enforced(self, seed_dir):
+        with muse_app(data_dir=seed_dir) as (client, data_dir):
             alice_ctx, alice, ok = hello(
                 client, muse_id="alice",
                 scopes={"chat": True, "delegate": False,
                         "delegate_out": True, "files": True})
-            bob_ctx, bob, _ = hello(client, muse_id="bob")
+            bob_ctx, bob, bob_ok = hello(client, muse_id="bob", scopes=None)
             with alice_ctx, bob_ctx:
                 self.assertEqual(ok["scopes"]["delegate"], False)
                 self.assertEqual(ok["scopes"]["chat"], True)
                 rows = {m["id"]: m for m in
                         client.get("/api/muse/chats").json()["muses"]}
-                # Legacy bob (no declaration) keeps all scopes on.
+                # Legacy bob (no declaration) keeps all scopes on,
+                # audited as legacy_default_open.
                 self.assertTrue(all(rows["bob"]["scopes"].values()))
+                self.assertEqual(rows["bob"]["scopes_source"],
+                                 "legacy_default_open")
+                self.assertEqual(bob_ok["scopes_source"],
+                                 "legacy_default_open")
+                audit = client.get("/api/muse/audit").json()["items"]
+                self.assertTrue(any(
+                    e["action"] == "legacy_default_open"
+                    and e["muse_id"] == "bob" for e in audit))
                 self.assertFalse(rows["alice"]["scopes"]["delegate"])
                 # Owner chat still reaches alice; relay delegate is denied.
                 sent = client.post(
@@ -2398,3 +2450,59 @@ class MuseAcceptanceGapTests(TestCase):
                     "/api/muse/chats/bob-main/history").json(
                     )["messages"][-1]["text"] == "鲍勃答",
                     description="bob settles")
+
+
+    def test_new_registration_without_scopes_refused(self):
+        with muse_app() as (client, _):
+            stack = ExitStack()
+            socket = stack.enter_context(client.websocket_connect(
+                "/api/muse/link", headers={"X-Muse-Link-Token": TOKEN}))
+            with stack:
+                socket.send_json({"type": "hello", "muse_id": "newbie",
+                                  "name": "新人"})
+                error = socket.receive_json()
+                self.assertEqual((error["type"], error["code"]),
+                                 ("error", "scope_required"))
+                with self.assertRaises(WebSocketDisconnect) as caught:
+                    socket.receive_json()
+                self.assertEqual(caught.exception.code, 4403)
+            muses = client.get("/api/muse/sessions").json()["muses"]
+            self.assertNotIn("newbie", [m["id"] for m in muses])
+
+    def test_invalid_scopes_refused(self):
+        with muse_app() as (client, _):
+            for bad in (["chat", "root"], {"root": True}, {}, "chat"):
+                stack = ExitStack()
+                socket = stack.enter_context(client.websocket_connect(
+                    "/api/muse/link",
+                    headers={"X-Muse-Link-Token": TOKEN}))
+                with stack:
+                    socket.send_json({"type": "hello", "muse_id": "bad",
+                                      "scopes": bad})
+                    self.assertEqual(socket.receive_json()["code"],
+                                     "scope_invalid", bad)
+
+    def test_legacy_override_tightens(self):
+        with tempfile.TemporaryDirectory() as seed_dir:
+            Path(seed_dir, "state.json").write_text(json.dumps({
+                "version": 2,
+                "muses": {"old": {"id": "old", "name": "旧",
+                                  "online": False, "last_seen": 0,
+                                  "capabilities": {}, "channels": {}}},
+                "sessions": {}, "messages": {}, "queue": [],
+                "next_seq": {}}), encoding="utf-8")
+            with muse_app(data_dir=seed_dir) as (client, _):
+                context, _socket, ok = hello(
+                    client, muse_id="old", scopes=None)
+                with context:
+                    self.assertTrue(all(ok["scopes"].values()))
+                    switched = client.put(
+                        "/api/muse/muses/old/scopes", headers=CHAT,
+                        json={"files": False, "delegate": False})
+                    self.assertEqual(switched.status_code, 200)
+                    self.assertFalse(switched.json()["scopes"]["files"])
+                    self.assertTrue(switched.json()["scopes"]["chat"])
+                    denied = client.post("/api/relay/message", json={
+                        "target": "muse:old-main", "text": "委派",
+                        "caller": "test"})
+                    self.assertIn("scope_denied", denied.text)
