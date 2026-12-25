@@ -155,6 +155,12 @@ struct Pane: Decodable, Identifiable, Hashable {
     /// Parked conversation id while asleep; non-empty means
     /// the pane is hibernating, not switchable.
     var sleepSession: String?
+    /// Top-level interface_revision when the server reports it
+    /// there; the capabilities copy is the usual home. A change
+    /// means another face switched this pane's interface mode,
+    /// so an open model sheet refreshes its mode display off
+    /// the existing hosts poll — no extra polling.
+    var interfaceRevision: Int?
     var active: Bool?
     var capabilities: Capabilities?
 
@@ -184,6 +190,7 @@ struct Pane: Decodable, Identifiable, Hashable {
         var queue: Bool?
         var interrupt: Bool?
         var promptCard: Bool?
+        var interfaceRevision: Int?
         var rename: Bool?
         var archive: Bool?
         /// Multifaced ACP (0.139): same session on web/iOS/terminal.
@@ -216,6 +223,7 @@ struct Pane: Decodable, Identifiable, Hashable {
             case modelLabel = "model_label"
             case modelSwitch = "model_switch"
             case promptCard = "prompt_card"
+            case interfaceRevision = "interface_revision"
             case multiface
         }
 
@@ -239,6 +247,7 @@ struct Pane: Decodable, Identifiable, Hashable {
             queue = c.flexibleBool(forKey: .queue)
             interrupt = c.flexibleBool(forKey: .interrupt)
             promptCard = c.flexibleBool(forKey: .promptCard)
+            interfaceRevision = c.flexibleInt(forKey: .interfaceRevision)
             rename = c.flexibleBool(forKey: .rename)
             archive = c.flexibleBool(forKey: .archive)
             multiface = try? c.decode(Multifaced.self, forKey: .multiface)
@@ -255,6 +264,7 @@ struct Pane: Decodable, Identifiable, Hashable {
         case panePid = "pane_pid"
         case sleepOwner = "sleep_owner"
         case sleepSession = "sleep_session"
+        case interfaceRevision = "interface_revision"
     }
 
     init(id: String) { self.id = id }
@@ -280,6 +290,7 @@ struct Pane: Decodable, Identifiable, Hashable {
         panePid = c.flexibleString(forKey: .panePid)
         sleepOwner = c.flexibleString(forKey: .sleepOwner)
         sleepSession = c.flexibleString(forKey: .sleepSession)
+        interfaceRevision = c.flexibleInt(forKey: .interfaceRevision)
         active = c.flexibleBool(forKey: .active)
         capabilities = try? c.decode(Capabilities.self, forKey: .capabilities)
     }
@@ -293,6 +304,11 @@ struct Pane: Decodable, Identifiable, Hashable {
             return title
         }
         return windowName ?? session ?? title ?? id
+    }
+
+    /// Authoritative mode revision wherever the server put it.
+    var effectiveInterfaceRevision: Int? {
+        interfaceRevision ?? capabilities?.interfaceRevision
     }
 
     var isBot: Bool { botChat != nil && !(botChat ?? "").isEmpty }

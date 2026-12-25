@@ -147,3 +147,7 @@ Kimi/agy（ACP）与 Claude Code（stream-json）结构化会话由 pane 内单�
 | agy | 不能 | `agy acp` stdio 子进程，无 --server attach；--conversation 是 resume 接管 |
 
 结论：都开 TUI 的同时，只有 Hermes/Codex 有官方旁路通道；Claude/Kimi/agy 不双写同一对话，最接近方案是单一 owner 三面镜像（终端可看可输可作答，但不是原生 TUI）或原生 TUI + hook/transcript 观察审批。`capabilities.multiface.attach` 声明：gateway/app_server/hook/owner_mirror/tui_only。
+
+### 默认界面与切换安全（0.141.0）
+
+设置页可为每个 harness 设默认界面（Claude/Kimi/agy：原生 TUI / 结构化 Chat；Hermes：终端发送 / 网关发送），存账号 prefs `interface_defaults`，Web/iOS 同步。新建会话默认沿用，可单次覆盖（`interface_mode`）；Hermes 网关默认在会话身份可核时自动应用，终端不关。模式切换服务端权威：`GET .../{provider}-mode` 返回当前模式、`revision`、`eligible/reason`（不 eligible 也明说原因，如旧托管进程/非本机/agy 运行中不可切）与 `blockers`（队列/待答/重发/hook 审批）；模型 sheet 恒显当前模式与切换入口，不静默隐藏。`POST` 带 `revision` 与 `on_busy`（reject 明示 blockers / wait 等排队完成 / cancel 用户明确取消队列，不静默丢消息；草稿由客户端警告）。多端同时切换服务端锁串行化，败者 409；失败尝试回滚原模式同会话续接。成功/回滚都发 `mode_changed` 事件（`GET /api/interface-events?since=`）并 bump pane `interface_revision`，各端靠既有 hosts 轮询刷新。切到终端后后台 owner/队列/事件继续，手机/Web 仍可看可控。

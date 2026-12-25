@@ -77,6 +77,7 @@ from tmuxweb import agent_models, search_query
 import agent_skills
 from tmuxweb import pane_restart, harness_maintenance, hibernation, sleep_owner, sleep_history, hermes_sleep, sleep_adoption
 from tmuxweb import compression
+from tmuxweb import interface_modes
 from tmuxweb import bot_mailbox, bot_relay
 import agent_prompts
 import terminal_selection
@@ -1957,6 +1958,10 @@ class InterfaceModeRequest(BaseModel):
     session: str
     child: int
     mode: str
+    revision: int | None = None
+    # reject: 409 listing blockers; wait: let queue/turn finish first;
+    # cancel: explicitly cancel queued messages (never silent)
+    on_busy: str = "reject"
 
 
 class QueueAddRequest(BaseModel):
@@ -2147,6 +2152,8 @@ class SessionCreateRequest(BaseModel):
     trust_workspace: bool = Field(default=False, strict=True)
     kimi_chat: bool = False
     structured_chat: bool = False
+    # "" = per-harness default preference; native|structured = one-off override
+    interface_mode: str = Field(default="", max_length=16)
     create_dir: bool = True
     # Keep the pane alive (and say why) when the agent exits immediately.
     keep_open: bool = True
@@ -2462,6 +2469,9 @@ def pane_metadata(pane: dict) -> dict:
     if shared:
         provider = "codex"
     pane["provider"] = provider
+    # mode_changed broadcast via existing hosts polling
+    pane["interface_revision"] = interface_modes.LEDGER.state(
+        pane.get("id") or "")["revision"]
     pane["capabilities"] = {
         **({"delivery": "codex_queue", "steer": "turn", "background_terminals": True} if shared else {}),
         "transcript": bool(provider),
@@ -4111,7 +4121,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="invalid JSON") from None
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="expected an object of preferences")
-        allowed = {"theme", "layout", "sidebar", "preview", "prompt_card", "transfer", "manual_inspect"}
+        allowed = {"theme", "layout", "sidebar", "preview", "prompt_card", "transfer", "manual_inspect", "interface_defaults"}
         # preview = 侧栏悬停预览的延迟（off 关闭；1/2/3 秒）
         # Older clients still PUT prompt_card. This legacy screen poll is always off.
         # transfer = 下载文件时要不要把字节改走直连源站（off 就一律走当前页面/CF）
@@ -4124,6 +4134,11 @@ def create_app(
                 raise HTTPException(status_code=400, detail=f"unknown preference {key}")
             if not isinstance(value, str) or not value.strip():
                 raise HTTPException(status_code=400, detail=f"preference {key} must be a non-empty string")
+            if key == "interface_defaults":
+                try:
+                    value = interface_modes.validate_defaults(value)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
             if key in choices and value not in choices[key]:
                 raise HTTPException(status_code=400,
                                     detail=f"preference {key} must be one of {sorted(choices[key])}")
@@ -8049,7 +8064,20 @@ def create_app(
         if payload.trust_workspace and not bot_request and (not payload.path.strip() or payload.agent_args.strip()):
             raise HTTPException(422, "自动信任需要指定工作目录，并留空自定义启动参数")
         command = None
-        managed = payload.structured_chat or payload.kimi_chat
+        # Per-harness default interface (设置页) unless this create
+        # overrides it once via interface_mode / legacy structured flag.
+        # Defaults only apply where structured can actually start, so a
+        # remote/args create never fails because of a preference.
+        _defaultable = (transport is tmux and sys.platform.startswith("linux")
+                        and wanted in interface_modes.HARNESSES
+                        and not payload.agent_args.strip())
+        _resolved_mode = interface_modes.resolve_new_session_mode(
+            wanted, payload.interface_mode,
+            payload.structured_chat or payload.kimi_chat,
+            home.get_prefs().get("interface_defaults") if _defaultable else None)
+        if payload.interface_mode not in ("", "native", "structured"):
+            raise HTTPException(422, "interface_mode 必须是 native 或 structured")
+        managed = _resolved_mode == "structured" and wanted in ("claude", "kimi", "codex", "agy")
         if managed and (payload.agent not in ("claude", "kimi", "codex", "agy") or payload.kimi_chat and payload.agent != "kimi"
                                   or transport is not tmux or (payload.agent_args.strip() and wanted != "agy")
                                   or not sys.platform.startswith("linux")):
@@ -8102,6 +8130,16 @@ def create_app(
                 status = 503
             raise HTTPException(status_code=status, detail=message) from exc
         session = created["session"]
+        if wanted == "hermes" and _resolved_mode == "structured" and transport is tmux:
+            # Gateway send needs the live Hermes session id, unknown at
+            # create time; mark the pane and interface_info/send path
+            # applies it once identity is verifiable (terminal stays).
+            try:
+                await asyncio.to_thread(tmux._run, "set-option", "-p", "-t",
+                                        created["pane_id"],
+                                        "@tmuxweb_hermes_gateway_default", "1")
+            except Exception:
+                pass
         fresh = []
         for pane in panes:
             if pane.get("session") != session or ((window_anchor or bot_request) and
@@ -10287,6 +10325,7 @@ def create_app(
         }
 
     restarting_panes = set()
+    mode_ledger = interface_modes.LEDGER
 
     @app.post("/api/panes/{pane_id}/restart-resume")
     async def restart_resume_pane(request: Request, pane_id: str):
@@ -10306,9 +10345,29 @@ def create_app(
         pane = pane_or_404(ref)
         if provider == "hermes":
             try:
-                sid, child, _ = hermes_identity(pane)
+                sid, child, profile = hermes_identity(pane)
             except (OSError, ValueError, TmuxError):
                 raise HTTPException(409, "当前 Hermes 终端尚未就绪") from None
+            if not pane.get("hermes_gateway"):
+                # Default-interface preference marked at create time:
+                # apply gateway send now identity is verifiable; the
+                # terminal stays open either way (background owner).
+                try:
+                    pending = tmux._run("show-options", "-p", "-v", "-t", ref,
+                                        "@tmuxweb_hermes_gateway_default").strip()
+                except Exception:
+                    pending = ""
+                if pending == "1":
+                    try:
+                        gateway_delivery(pane, profile, sid)
+                        tmux._run("set-option", "-p", "-t", ref,
+                                  "@tmuxweb_hermes_gateway", gateway_key(sid))
+                        tmux._run("set-option", "-p", "-t", ref,
+                                  "@tmuxweb_hermes_gateway_default", "")
+                        pane["hermes_gateway"] = gateway_key(sid)
+                        mode_ledger.finish_switch(ref, "structured", True, provider)
+                    except Exception:
+                        pass  # stay native; user can switch manually
             mode = "structured" if pane.get("hermes_gateway") else "native"
             return pane, {"session":sid, "mode":mode, "child":child}
         if pane.get("sleep_owner") != provider or pane.get("sleep_session"):
@@ -10322,13 +10381,63 @@ def create_app(
             raise HTTPException(409, "当前启动方式不支持切换")
         return pane, {"session":info["session"], "mode":info[provider+"_mode"], "child":info["child"]}
 
+    def mode_blockers(ref, pane):
+        return {
+            "queue": sum(1 for i in queue_store.list(ref)
+                         if i.state in ("pending", "sending")),
+            "pending_calls": bool(calls_store.unsettled_for(ref)),
+            "resend": (resend_manager.status(ref) or {}).get("status") == "retrying",
+            "hook_approval": bool(chat_ipc.available(pane.get("pane_pid"), "claude_hook")),
+        }
+
+    @app.get("/api/interface-events")
+    async def interface_events(request: Request, since: int = 0):
+        require_auth(request)
+        return {"events": mode_ledger.events(since)}
+
     @app.get("/api/panes/{pane_id}/hermes-mode")
     @app.get("/api/panes/{pane_id}/kimi-mode")
     @app.get("/api/panes/{pane_id}/claude-mode")
+    @app.get("/api/panes/{pane_id}/agy-mode")
     async def get_interface_mode(request: Request, pane_id: str):
         require_auth(request)
         provider = request.scope["route"].path.rsplit("/", 1)[-1].removesuffix("-mode")
-        return (await asyncio.to_thread(interface_info, resolve_pane_ref(pane_id), provider))[1]
+        ref = resolve_pane_ref(pane_id)
+        if not PANE_RE.fullmatch(ref):
+            raise HTTPException(409, "请在所属主机切换界面")
+        # Never silently hide the switch: ineligible sessions still
+        # report current mode + the concrete reason (old managed
+        # process, non-local, busy, draft...) for the model sheet.
+        try:
+            pane = await asyncio.to_thread(pane_or_404, ref)
+        except HTTPException:
+            raise
+        if provider == "agy":
+            mode = "structured" if chat_ipc.available(
+                pane.get("pane_pid"), "agy") else "native"
+            state = mode_ledger.state(ref, mode)
+            return {"mode": mode, "session": "", "child": 0,
+                    "eligible": False,
+                    "reason": "agy 运行中不能切换界面：结束会话后新建结构化 Chat 填 --conversation ID，或终端 agy --conversation ID",
+                    "revision": state["revision"],
+                    "switching": state["switching"],
+                    "blockers": await asyncio.to_thread(mode_blockers, ref, pane)}
+        try:
+            pane, info = await asyncio.to_thread(interface_info, ref, provider)
+        except HTTPException as exc:
+            mode = "structured" if chat_ipc.available(
+                pane.get("pane_pid"), provider) else "native"
+            state = mode_ledger.state(ref, mode)
+            return {"mode": mode, "session": "", "child": 0,
+                    "eligible": False, "reason": str(exc.detail),
+                    "revision": state["revision"],
+                    "switching": state["switching"],
+                    "blockers": await asyncio.to_thread(mode_blockers, ref, pane)}
+        state = mode_ledger.state(ref, info["mode"])
+        return {**info, "eligible": True, "reason": "",
+                "revision": state["revision"],
+                "switching": state["switching"],
+                "blockers": await asyncio.to_thread(mode_blockers, ref, pane)}
 
     @app.post("/api/panes/{pane_id}/hermes-mode")
     @app.post("/api/panes/{pane_id}/kimi-mode")
@@ -10339,31 +10448,61 @@ def create_app(
         if request.headers.get("sec-fetch-site") == "cross-site" or request.scope.get("tmuxweb.share"):
             raise HTTPException(403, "需要在本机控制台发起切换")
         ref = resolve_pane_ref(pane_id)
+        if payload.on_busy not in ("reject", "wait", "cancel"):
+            raise HTTPException(422, "on_busy 必须是 reject/wait/cancel")
         if ref in restarting_panes or harness_jobs.get("localhost", {}).get("running"):
-            raise HTTPException(409, "会话正在重启或升级")
+            raise HTTPException(409, "会话正在重启或升级（另一端可能正在切换）")
+        # Server-authoritative switch lock + revision: multi-device
+        # simultaneous switches serialize, loser gets 409.
+        if mode_ledger.begin_switch(ref, payload.revision) is None:
+            raise HTTPException(409, "模式已被其他端切换或正在切换，请刷新后重试")
         restarting_panes.add(ref)
+        before = None
         try:
             pane, before = await asyncio.to_thread(interface_info, ref, provider)
             if (payload.mode not in ("native", "structured") or payload.mode == before["mode"]
                     or before["session"] != payload.session or before["child"] != payload.child):
                 raise HTTPException(409, "会话已变化，请重新打开模型菜单")
-            if (any(item.state in ("pending","sending") for item in queue_store.list(ref))
-                    or calls_store.unsettled_for(ref) or (resend_manager.status(ref) or {}).get("status") == "retrying"
-                    or chat_ipc.available(pane["pane_pid"], "claude_hook")):
-                raise HTTPException(409, "请先处理排队消息、待答请求或委派任务")
+            # Busy handling is explicit, never silent: reject lists the
+            # blockers, wait lets queue/approvals finish, cancel drops
+            # queued messages only because the user chose it.
+            for _ in range(240 if payload.on_busy == "wait" else 1):
+                blockers = await asyncio.to_thread(mode_blockers, ref, pane)
+                if not any(blockers.values()):
+                    break
+                if payload.on_busy == "cancel" and blockers["queue"] and not (
+                        blockers["pending_calls"] or blockers["resend"]
+                        or blockers["hook_approval"]):
+                    for item in queue_store.list(ref):
+                        if item.state == "pending":
+                            await asyncio.to_thread(queue_store.cancel, item.id, ref)
+                    blockers = await asyncio.to_thread(mode_blockers, ref, pane)
+                    if not any(blockers.values()):
+                        break
+                if payload.on_busy != "wait":
+                    break
+                await asyncio.sleep(.5)
+            if any(blockers.values()):
+                raise HTTPException(409, "切换被阻止：" + "、".join(
+                    f"{k}={v}" for k, v in blockers.items() if v)
+                    + "。可选等待排队完成或取消队列后重试")
             if provider == "hermes":
                 enable = payload.mode == "structured"
                 try:
                     if enable:
                         _, _, profile = await asyncio.to_thread(hermes_identity, pane)
                         await asyncio.to_thread(gateway_delivery, pane, profile, payload.session)
-                    if (await asyncio.to_thread(interface_info, ref, provider))[1] != before:
+                    _now = (await asyncio.to_thread(interface_info, ref, provider))[1]
+                    if (_now["session"], _now["mode"], _now["child"]) != (
+                            before["session"], before["mode"], before["child"]):
                         raise HTTPException(409, "Hermes 会话已变化")
                     await asyncio.to_thread(tmux._run, "set-option", "-p", "-t", ref,
                                             "@tmuxweb_hermes_gateway", gateway_key(payload.session) if enable else "")
                 except TmuxError as exc:
                     raise HTTPException(409, str(exc)) from None
-                return {"mode":payload.mode, "session":payload.session}
+                event = mode_ledger.finish_switch(ref, payload.mode, True, provider)
+                return {"mode":payload.mode, "session":payload.session,
+                        "revision":event["revision"], "event":"mode_changed"}
             result = await asyncio.to_thread(sleep_owner.exchange, pane, "to-"+payload.mode,
                                              session=payload.session, child=payload.child)
             if result.get("phase") != "parking" or result.get(provider+"_mode") != payload.mode:
@@ -10381,9 +10520,27 @@ def create_app(
                                                      session=payload.session, child=state["child"])
                 if state["phase"] == "awake" and state["child"] != before["child"]:
                     invalidate_process_table()
-                    return {"mode":payload.mode, "session":payload.session}
-            raise HTTPException(409, "原对话已保留，尚未确认恢复，请检查终端")
+                    event = mode_ledger.finish_switch(ref, payload.mode, True, provider)
+                    return {"mode":payload.mode, "session":payload.session,
+                            "revision":event["revision"], "event":"mode_changed"}
+            # Rollback: ask the owner to resume the original mode with
+            # the same session; ledger records ok=False either way so
+            # every face refreshes to the authoritative mode.
+            try:
+                await asyncio.to_thread(sleep_owner.exchange, pane,
+                                        "to-" + before["mode"],
+                                        session=payload.session,
+                                        child=before["child"])
+            except Exception:
+                pass
+            raise HTTPException(409, "切换未确认，已尝试回滚原模式续接，请检查终端")
+        except HTTPException:
+            mode_ledger.finish_switch(
+                ref, before["mode"] if before else payload.mode, False, provider)
+            raise
         except (OSError, ValueError, TmuxError):
+            mode_ledger.finish_switch(
+                ref, before["mode"] if before else payload.mode, False, provider)
             raise HTTPException(409, "无法确认切换结果，请检查终端") from None
         finally:
             restarting_panes.discard(ref)

@@ -53,6 +53,57 @@ import {marked} from '/assets/marked.esm.js?v=1';
       handoff_source:false,handoff_target:false,model_label:true,
       model_switch:true,attachments:true,files:false,queue:false,
       interrupt:false,prompt_card:false,rename:true,archive:true}};
+  // 每 harness 默认界面（设置页存 prefs interface_defaults 的 JSON 字符串）：
+  // 新建会话默认沿用、可单次覆盖；这里只缓存一份，打开新建对话框时再读一次，
+  // 设置页改完也会发 tmuxweb:interface-defaults 事件过来。不新增轮询。
+  const INTERFACE_HARNESSES=['claude','kimi','agy','hermes'];
+  const INTERFACE_NAMES={claude:'Claude Code',kimi:'Kimi',agy:'Antigravity',hermes:'Hermes'};
+  function interfaceModeLabel(provider,mode){
+    if(provider==='hermes')return mode==='structured'?'网关发送':'终端发送';
+    return mode==='structured'?'结构化':'原生 TUI';}
+  let interfaceDefaults={claude:'native',kimi:'native',agy:'native',hermes:'native'};
+  function parseInterfaceDefaults(raw){
+    const out={claude:'native',kimi:'native',agy:'native',hermes:'native'};
+    let data=raw;
+    if(typeof raw==='string'&&raw.trim()){try{data=JSON.parse(raw);}catch{return out;}}
+    if(data&&typeof data==='object')for(const name of INTERFACE_HARNESSES)
+      if(data[name]==='native'||data[name]==='structured')out[name]=data[name];
+    return out;}
+  function applyInterfaceDefaults(raw){
+    interfaceDefaults=parseInterfaceDefaults(raw);
+    // 新建对话框开着时只更新「沿用默认（…）」的标注，保留用户已选的单次覆盖
+    if($('session-dialog')?.open)syncAgentHint();}
+  async function loadInterfaceDefaults(){
+    try{const data=await api('/api/prefs');
+      applyInterfaceDefaults((data&&data.prefs||{}).interface_defaults);}catch{/* 用缓存的默认 */}}
+  globalThis.addEventListener?.('tmuxweb:interface-defaults',event=>applyInterfaceDefaults(event.detail));
+  // 当前会话的界面模式显示：knownInterfaceModes 是最近一次 GET/POST 确认的模式，
+  // pane 数据里的 interface_revision 变了（其他端切换的 mode_changed 广播经既有
+  // hosts 轮询带回来）就刷新显示，不另起轮询。
+  const knownInterfaceModes=new Map(),paneInterfaceRevisions=new Map();
+  function paneInterfaceRevision(pane){
+    const rev=pane?.interface_revision??pane?.capabilities?.interface_revision;
+    return rev==null?null:rev;}
+  function noteInterfaceRevisions(panes){
+    for(const pane of panes||[]){
+      const rev=paneInterfaceRevision(pane);if(rev==null||!pane.id)continue;
+      const prev=paneInterfaceRevisions.get(pane.id);
+      paneInterfaceRevisions.set(pane.id,rev);
+      if(prev!==undefined&&prev!==rev&&pane.id===state.selected)
+        refreshInterfaceModeDisplay(pane.id);}}
+  async function refreshInterfaceModeDisplay(id){
+    const pane=state.panes.find(p=>p.id===id),provider=pane?.provider;
+    if(!INTERFACE_HARNESSES.includes(provider))return;
+    try{const info=await api(`/api/panes/${encodeURIComponent(id)}/${provider}-mode`);
+      if(state.selected!==id)return;
+      if(info&&(info.mode==='native'||info.mode==='structured'))
+        knownInterfaceModes.set(id,{provider,mode:info.mode});
+      if(info&&info.revision!=null)paneInterfaceRevisions.set(id,info.revision);
+    }catch{knownInterfaceModes.delete(id);}
+    if(state.selected!==id)return;
+    paintPaneHeader(state.panes.find(p=>p.id===id));
+    if(!$('model-menu').hidden)showInterfaceMode(true);
+    refreshTranscript(id,{force:true,refresh:true});}
   let harnessStream = null, harnessReady = false, harnessOffline = false, directoryRetry;
   // what the open harness chat is doing, as its own event stream reports it
   let harnessState = {running:false, since:null, label:''};
@@ -715,6 +766,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const push=value=>{const text=(value==null?'':String(value)).trim();if(text&&!parts.includes(text))parts.push(text);};
     push(p&&p.target);
     push(p&&p.command);
+    // 界面模式（原生 TUI/结构化，Hermes 为终端/网关发送）：pane 自带优先，
+    // 否则用最近一次 GET/POST 确认的值；revision 变化时会刷新这一行。
+    const known=p&&knownInterfaceModes.get(p.id);
+    const mode=(p&&(p.interface_mode==='native'||p.interface_mode==='structured'))
+      ?p.interface_mode:(known&&known.provider===p.provider?known.mode:'');
+    if(mode&&INTERFACE_HARNESSES.includes(p.provider))
+      push(interfaceModeLabel(p.provider,mode));
     push(p&&p.path);
     if(!parts.length)push(p&&p.session);
     return parts;
@@ -723,7 +781,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const sub=$('selected-sub');if(!sub)return;
     sub.textContent=paneHeaderParts(p).join(' · ')||'（缺少窗格信息）';
   }
-  function applyHosts(d){directoryRead='ready';state.hosts=consoleHosts([...(d.hosts||[]), ...(d.chat_hosts||[])]);if(window.TmuxRecents)TmuxRecents.setHosts(state.hosts);state.panes=flattenHostPanes(state.hosts);window.TmuxSidebar.setHosts(state.hosts);renderHostList();syncFilesEntry();applyWantedPane();paintChatLanding();repaintSelectedHeader();loadFavorites();refreshPaneStates();}
+  function applyHosts(d){directoryRead='ready';state.hosts=consoleHosts([...(d.hosts||[]), ...(d.chat_hosts||[])]);if(window.TmuxRecents)TmuxRecents.setHosts(state.hosts);state.panes=flattenHostPanes(state.hosts);noteInterfaceRevisions(state.panes);window.TmuxSidebar.setHosts(state.hosts);renderHostList();syncFilesEntry();applyWantedPane();paintChatLanding();repaintSelectedHeader();loadFavorites();refreshPaneStates();}
 
   /** hosts 刷新后把已选中 pane 的顶栏对齐真数据（缓存先画过头时不会一直停在旧值）。 */
   function repaintSelectedHeader(){
@@ -766,7 +824,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       
       clearTimeout(directoryRetry);
       if(d.dsh_pending)directoryRetry=setTimeout(()=>loadPanes(),1500);
-      if(window.TmuxPaneCache&&d.hosts)TmuxPaneCache.saveHosts([...(d.hosts||[]), ...(d.chat_hosts||[])]);if(window.TmuxRecents)TmuxRecents.setHosts(state.hosts);state.panes=flattenHostPanes(state.hosts);const valid=new Set();for(const host of state.hosts){valid.add(host.id);for(const key of (window.TmuxSidebar.dshKeys?.(host)||[]))valid.add(key);for(const p of host.panes||[]){const session=ownerSession(p);valid.add(`${host.id}/${session}`);valid.add(`${host.id}/${session}/${p.window}:${p.window_name||''}`);}}state.treeOpen=new Set([...state.treeOpen].filter(key=>valid.has(key)||key.startsWith('project:')));localStorage.setItem('tmux-tree-open',JSON.stringify([...state.treeOpen]));window.TmuxSidebar.setHosts(state.hosts);renderHostList();syncFilesEntry();applyWantedPane();loadFavorites();refreshPaneStates();if(state.selected)repaintSelectedHeader();if(state.selected&&!state.panes.some(p=>p.id===state.selected)){
+      if(window.TmuxPaneCache&&d.hosts)TmuxPaneCache.saveHosts([...(d.hosts||[]), ...(d.chat_hosts||[])]);if(window.TmuxRecents)TmuxRecents.setHosts(state.hosts);state.panes=flattenHostPanes(state.hosts);noteInterfaceRevisions(state.panes);const valid=new Set();for(const host of state.hosts){valid.add(host.id);for(const key of (window.TmuxSidebar.dshKeys?.(host)||[]))valid.add(key);for(const p of host.panes||[]){const session=ownerSession(p);valid.add(`${host.id}/${session}`);valid.add(`${host.id}/${session}/${p.window}:${p.window_name||''}`);}}state.treeOpen=new Set([...state.treeOpen].filter(key=>valid.has(key)||key.startsWith('project:')));localStorage.setItem('tmux-tree-open',JSON.stringify([...state.treeOpen]));window.TmuxSidebar.setHosts(state.hosts);renderHostList();syncFilesEntry();applyWantedPane();loadFavorites();refreshPaneStates();if(state.selected)repaintSelectedHeader();if(state.selected&&!state.panes.some(p=>p.id===state.selected)){
         // A partial hosts response can temporarily omit a remote pane.
         state.wantedPane=state.selected;
         state.wantedMode=state.mode;
@@ -2019,6 +2077,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     TmuxPanePreview.bind($('pane-list'),{selector:'[data-pane]',paneOf:element=>element.dataset.pane});
     // 账号级偏好（设置面板里改的）覆盖本浏览器一次，之后每页都读 localStorage
     api('/api/prefs').then(data=>{
+      applyInterfaceDefaults((data&&data.prefs||{}).interface_defaults);
       const stored=(data&&data.prefs||{}).preview;
       if(stored==='off'||stored==='1'||stored==='2'||stored==='3'){
         try{localStorage.setItem('tmux-preview-delay',stored);}catch{}
@@ -2820,7 +2879,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     select.dataset.launchPermissions='';
     $('session-bot-field').hidden=true;
     select.disabled=false;
-    $('session-kimi-mode').hidden=true;$('session-kimi-chat').value='terminal';
+    $('session-kimi-mode').hidden=true;$('session-kimi-chat').dataset.agent='';$('session-kimi-chat').value='';
     select.innerHTML='<option value="">无（普通 shell）</option>';$('session-args-field').hidden=true;$('session-args').value='';
     try{const data=await api(`/api/hosts/${encodeURIComponent(hostId)}/agents`);
       if(state.sessionHost!==hostId || request!==sessionCatalogRequest)return;
@@ -2849,27 +2908,56 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(!(data.agents||[]).length){const option=document.createElement('option');option.value='';option.disabled=true;
         option.textContent='这台主机没检测到 agent';select.appendChild(option);}
     }catch(error){select.dataset.count='0';}}
+  // 会话界面选择：claude/kimi/agy/hermes 默认「沿用默认」（设置页的每 harness
+  // 默认，提交 interface_mode:""），选原生/结构化即单次覆盖；codex 没有默认
+  // 界面设置，保留原终端/结构化 Chat 二选一（structured_chat）。
   function syncAgentHint(){
     $('session-bot-tools').hidden=$('session-bot').value!=='new'||$('session-agent').value!=='hermes';
     const select=$('session-agent');const option=select.options[select.selectedIndex];
-    const supportsPermissions=!!select.value && (select.dataset.launchPermissions||'').split(' ').includes(select.value);
+    const agent=select.value;
+    const supportsPermissions=!!agent && (select.dataset.launchPermissions||'').split(' ').includes(agent);
     $('session-permissions').hidden=!supportsPermissions;
     const path=(option&&option.dataset.path)||'';const hint=$('session-agent-hint');
-    const managedChat=!!select.value && (select.dataset.structuredChat || '').split(' ').includes(select.value) && (state.sessionHost||'localhost')==='localhost';
-    $('session-kimi-mode').hidden=!managedChat;
-    $('session-kimi-chat').querySelector('[value="acp"]').textContent=select.value==='codex'?'结构化 Chat + 终端':'结构化 Chat';
-    const agyChat=managedChat && select.value==='agy' && $('session-kimi-chat').value==='acp';
+    const local=(state.sessionHost||'localhost')==='localhost';
+    const managedChat=!!agent && (select.dataset.structuredChat || '').split(' ').includes(agent) && local;
+    const harness=INTERFACE_HARNESSES.includes(agent);
+    // hermes 两种界面都保留终端，不在 structured_chat 名单里，本机即可选发送方式
+    const showInterface=local && (harness ? (agent==='hermes'||managedChat) : managedChat);
+    const modeSelect=$('session-kimi-chat');
+    if(modeSelect.dataset.agent!==agent){
+      // 换了 agent 就回到「沿用默认」，不把上一个 harness 的覆盖带过来
+      modeSelect.dataset.agent=agent;
+      modeSelect.replaceChildren(...(harness
+        ? [new Option('沿用默认',''),new Option(interfaceModeLabel(agent,'native'),'native'),
+           new Option(interfaceModeLabel(agent,'structured'),'structured')]
+        : [new Option('终端','terminal'),new Option('结构化 Chat + 终端','acp')]));
+      modeSelect.value=harness?'':'terminal';
+    }
+    if(harness){
+      const fallback=modeSelect.querySelector('[value=""]');
+      if(fallback)fallback.textContent=
+        `沿用默认（${interfaceModeLabel(agent,interfaceDefaults[agent])}）`;
+    }
+    $('session-kimi-mode').hidden=!showInterface;
+    const effective=!showInterface?'native'
+      :harness?(modeSelect.value||interfaceDefaults[agent])
+      :(modeSelect.value==='acp'?'structured':'native');
+    const agyChat=showInterface && agent==='agy' && effective==='structured';
     $('session-args').placeholder=agyChat?'--conversation ID（留空新建）':'--model sonnet …';
-    $('session-args-field').hidden=!select.value || managedChat && !agyChat && $('session-kimi-chat').value==='acp';
+    // 结构化 claude/kimi/codex 不吃启动参数；agy 要 --conversation，hermes 终端照常
+    $('session-args-field').hidden=!agent ||
+      (showInterface && effective==='structured' && agent!=='agy' && agent!=='hermes');
     if($('session-bot').value)$('session-args-field').hidden=true;
-    if(!managedChat)$('session-kimi-chat').value='terminal';
     if($('session-bot').value){
       const home=$('session-bot').selectedOptions[0]?.dataset.home;
       hint.textContent=(home?'Bot home：'+home+'。':'')+'每个分 Chat 使用并信任自己的工作目录。';
       hint.hidden=false;return;
     }
     if(agyChat){hint.textContent='需先在本机运行 agy 登录。填写 --conversation ID 可续聊。';hint.hidden=false;return;}
-    hint.textContent=path?`将运行：${option.textContent} · ${path}`+(supportsPermissions?'。指定工作目录并留空启动参数时，自动信任该目录。':''):'';hint.hidden=!path;}
+    let text=path?`将运行：${option.textContent} · ${path}`+(supportsPermissions?'。指定工作目录并留空启动参数时，自动信任该目录。':''):'';
+    if(showInterface&&agent==='hermes')
+      text+=(text?'。':'')+'网关发送保留 Hermes 终端，斜杠命令仍走终端。';
+    hint.textContent=text;hint.hidden=!text;}
   function openSessionDialog(hostId,path,anchor='',session=''){
     state.sessionHost=hostId;
     $('session-dialog').dataset.anchor=anchor;
@@ -2886,6 +2974,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const host=state.hosts.find(item=>item.id===hostId);
     $('session-host-label').textContent=`主机：${host?host.name:hostId}`+(anchor?' · '+session:'');$('session-name').value='';$('session-path').value=path||'';
     $('session-status').textContent='';$('session-create').disabled=false;loadSessionAgents(hostId);
+    loadInterfaceDefaults();
     if(typeof $('session-dialog').showModal==='function')$('session-dialog').showModal();else $('session-dialog').setAttribute('open','');
     $('session-name').focus();}
   let launchingPane=null;
@@ -2905,7 +2994,12 @@ import {marked} from '/assets/marked.esm.js?v=1';
         ...(!$('session-permissions').hidden && !botChoice && $('session-path').value.trim() &&
           ($('session-args-field').hidden || !$('session-args').value.trim())?{trust_workspace:true}:{}),
         agent,agent_args:$('session-args-field').hidden?'':$('session-args').value.trim(),
-        structured_chat:!$('session-kimi-mode').hidden && $('session-kimi-chat').value==='acp'})});
+        // "" = 沿用设置页的每 harness 默认；native/structured = 本次覆盖。
+        // structured_chat 只留给没有默认界面设置的 codex 旧路径。
+        interface_mode:INTERFACE_HARNESSES.includes(agent)&&!$('session-kimi-mode').hidden
+          ?$('session-kimi-chat').value:'',
+        structured_chat:agent==='codex'&&!$('session-kimi-mode').hidden &&
+          $('session-kimi-chat').value==='acp'})});
       state.treeOpen.add(hostId);if(result.session&&result.session.session)state.treeOpen.add(`${hostId}/${result.session.session}`);
       $('session-dialog').close();
       const fresh=result.panes?.[0];
@@ -2942,7 +3036,28 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(typeof $('pane-close-dialog').showModal==='function')$('pane-close-dialog').showModal();
     else $('pane-close-dialog').setAttribute('open','');
     $('pane-close-cancel').focus();}
-  // 模型选择：按 provider 分组、可折叠（Hermes 一个 config 里常有好几组）
+  // 模型选择：按 provider 分组、可折叠（Hermes 一个 config 里常有好几组）。
+  // 默认当前模型所在组展开、其余折叠；用户手动折叠/展开过的 provider
+  // 按 provider 记在 localStorage，之后以记住的状态为准。搜索时的临时
+  // 展开不写记忆，清空搜索恢复记住的状态。
+  const MODEL_GROUP_FOLD_KEY='tmuxweb.model-group-fold';
+  function modelGroupFoldMemory(){
+    try{const data=JSON.parse(localStorage.getItem(MODEL_GROUP_FOLD_KEY)||'{}');
+      return data&&typeof data==='object'&&!Array.isArray(data)?data:{};}catch{return {};}}
+  function rememberModelGroupFold(provider,open){
+    if(!provider)return;
+    try{const memory=modelGroupFoldMemory();memory[provider]=!!open;
+      localStorage.setItem(MODEL_GROUP_FOLD_KEY,JSON.stringify(memory));}catch{}}
+  function isCurrentModelGroup(group){
+    return group.provider===modelState.currentProvider ||
+      (!!modelState.current && group.models.includes(modelState.current) &&
+       (!modelState.currentProvider || group.synthetic));}
+  function defaultOpenModelGroups(groups){
+    const memory=modelGroupFoldMemory();
+    return new Set(groups.filter(group=>
+      typeof memory[group.provider]==='boolean'
+        ? memory[group.provider] : isCurrentModelGroup(group))
+      .map(group=>group.provider));}
   let modelState={groups:[],current:'',currentProvider:'',pickerOnly:false,open:new Set()};
   function modelLabel(){const name=(modelState.current||'选择模型')+(modelState.current&&modelState.currentEffort?' · '+modelState.currentEffort:'');
     return modelState.currentProvider?`${modelState.currentProvider} · ${name}`:name;}
@@ -2977,11 +3092,16 @@ import {marked} from '/assets/marked.esm.js?v=1';
       wrap.dataset.provider=group.provider;
       const head=document.createElement('button');
       head.type='button';head.className='model-group-head';
+      head.setAttribute('aria-expanded',String(modelState.open.has(group.provider)));
       head.innerHTML=`<svg class="ico model-caret"><use href="#i-chevron"/></svg><span>${esc(group.provider+(modelState.source==='host_cache'?' · 主机缓存':modelState.source==='aliases'?' · 常用别名':''))}</span><span class="count">${group.models.length}</span>`;
       // 重绘会把被点的节点从文档里摘掉，若不拦住冒泡，外面那层"点别处就关"会当成点了外面
       head.onclick=event=>{event.stopPropagation();
-        if(modelState.open.has(group.provider))modelState.open.delete(group.provider);
-        else modelState.open.add(group.provider);renderModelMenu();};
+        const open=!modelState.open.has(group.provider);
+        if(open)modelState.open.add(group.provider);
+        else modelState.open.delete(group.provider);
+        rememberModelGroupFold(group.provider,open);
+        renderModelMenu();
+        filterModels($('model-filter').value);};
       wrap.appendChild(head);
       const items=document.createElement('div');items.className='model-group-items';
       for(const model of group.models){
@@ -3006,41 +3126,207 @@ import {marked} from '/assets/marked.esm.js?v=1';
         const hit=!q||window.TmuxSearch.contains(item.textContent.toLowerCase(),q);
         item.style.display=hit?'':'none';if(hit)shown++;}
       group.style.display=shown?'':'none';
-      if(q)group.classList.toggle('open',shown>0);}}
-  let interfaceRevision=0;
+      // 搜索时临时展开命中组；清空后恢复记住的折叠状态（不写记忆）
+      group.classList.toggle('open',q?shown>0:modelState.open.has(group.dataset.provider));
+      group.querySelector('.model-group-head')
+        ?.setAttribute('aria-expanded',String(group.classList.contains('open')));}}
+  let interfaceModeVersion=0;
+  // blockers 归一化：服务端给 {queue,pending_calls,resend,hook_approval}，
+  // 也容忍数组/字符串形态，免得契约演进时 UI 静默吞掉阻止原因。
+  function interfaceBlockers(info){
+    const raw=info?.blockers,out=[];
+    const push=(key,text)=>out.push({key,text});
+    if(Array.isArray(raw)){
+      for(const item of raw){
+        if(!item)continue;
+        if(typeof item==='string')push(item,item);
+        else push(String(item.kind||item.type||item.code||'blocker'),
+          String(item.message||item.detail||item.label||item.kind||item.type||JSON.stringify(item)));}
+      return out;}
+    if(raw&&typeof raw==='object'){
+      if(raw.queue)push('queue',`排队消息 ${raw.queue} 条尚未发送`);
+      if(raw.pending_calls)push('pending_calls','有待答请求或委派任务未结清');
+      if(raw.resend)push('resend','有消息正在重试发送');
+      if(raw.hook_approval)push('hook_approval','终端里有待批准的请求');
+      if(raw.draft)push('draft','终端里有未发送草稿');
+      for(const [key,value] of Object.entries(raw)){
+        if(!value||['queue','pending_calls','resend','hook_approval','draft'].includes(key))continue;
+        push(key,`${key}=${value}`);}
+      return out;}
+    if(typeof raw==='string'&&raw)push(raw,raw);
+    return out;}
+  const interfaceHasDraft=blockers=>
+    blockers.some(b=>/draft|草稿/i.test(b.key+' '+b.text));
   async function showInterfaceMode(open){
-    const version=++interfaceRevision,id=state.selected;
+    const version=++interfaceModeVersion,id=state.selected;
     document.querySelector('#model-menu [data-chat-interface]')?.remove();
+    document.querySelector('#model-menu [data-chat-interface-note]')?.remove();
     const pane=state.panes.find(p=>p.id===id);
-    const provider=pane?.provider,hermes=provider==='hermes';
-    if(!open||!['claude','kimi','hermes'].includes(provider)||(!hermes&&pane.sleep_owner!==provider)||pane.sleep_session||
-       (pane.host_id&&pane.host_id!=='localhost'))return;
+    const provider=pane?.provider;
+    if(!open||!INTERFACE_HARNESSES.includes(provider))return;
     const url=`/api/panes/${encodeURIComponent(id)}/${provider}-mode`;
-    const info=await api(url).catch(()=>null);
-    if(!info||version!==interfaceRevision||state.selected!==id||$('model-menu').hidden)return;
-    const next=info.mode==='structured'?'native':'structured';
-    const name={claude:'Claude Code',kimi:'Kimi',hermes:'Hermes'}[provider];
-    const label=hermes?(next==='native'?'终端发送':'网关发送'):(next==='native'?'原生终端':'结构化 Chat');
-    const prompt=hermes?'保留 Hermes 终端，普通消息改用'+label+'。斜杠命令仍走终端。确认切换？':
-      '将重启此窗格的 '+name+' 并续接原对话。切换到'+label+'？';
+    let info=null,error=null;
+    try{info=await api(url);}catch(e){error=e;}
+    if(version!==interfaceModeVersion||state.selected!==id||$('model-menu').hidden)return;
     const button=document.createElement('button');
-    button.id=provider+'-interface';button.dataset.chatInterface=provider;button.type='button';button.className='model-item';
-    button.textContent='切换到'+label;
-    button.title=hermes?'保留当前终端，切换消息发送方式':'重启 '+name+' 并续接当前会话';
-    button.onclick=async event=>{
-      event.stopPropagation();
-      if(id!==state.selected||version!==interfaceRevision||
-         !confirm(prompt))return;
-      openModelMenu(false);
-      toast(hermes?'正在切换发送方式…':'正在恢复 '+name+' 对话…',3000);
-      try{
-        await api(url,{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({mode:next,session:info.session,child:info.child})});
-        if(id===state.selected){toast('已切换到'+label,2600);refreshTranscript(id,{force:true,refresh:true});}
-      }catch(error){toast(error.message||'请检查 '+name+' 终端',4500);}
-      finally{loadPanes(true);}
-    };
+    button.id=provider+'-interface';button.dataset.chatInterface=provider;
+    button.type='button';button.className='model-item';
+    const note=document.createElement('div');
+    note.className='model-empty';note.dataset.chatInterfaceNote=provider;
+    if(error||!info||!['native','structured'].includes(info.mode)){
+      button.disabled=true;button.textContent='界面模式读取失败';
+      note.textContent=(error&&error.message)||'服务端没有返回当前模式';
+      $('model-filter').after(note);note.before(button);return;}
+    knownInterfaceModes.set(id,{provider,mode:info.mode});
+    if(info.revision!=null)paneInterfaceRevisions.set(id,info.revision);
+    paintPaneHeader(state.panes.find(p=>p.id===id));
+    const current=interfaceModeLabel(provider,info.mode);
+    const next=info.mode==='structured'?'native':'structured';
+    const nextLabel=interfaceModeLabel(provider,next);
+    if(info.switching){
+      button.disabled=true;button.textContent=`当前${current} · 正在切换…`;
+      note.textContent='另一端正在切换这个会话的界面，等它完成后再操作。';
+    }else if(info.eligible===false){
+      // 不可切换也要明示当前模式和原因（如 agy 运行中、非本机托管会话）
+      button.disabled=true;button.textContent=`当前${current}（不可切换）`;
+      note.textContent=info.reason||'当前启动方式不支持切换';
+    }else{
+      button.textContent=`当前${current} · 切换到${nextLabel}`;
+      button.title=provider==='hermes'?'保留当前终端，切换消息发送方式'
+        :'重启 '+INTERFACE_NAMES[provider]+' 并续接当前会话';
+      button.onclick=event=>{event.stopPropagation();
+        if(id===state.selected)openInterfaceSwitchDialog(id,provider);};
+      const blockers=interfaceBlockers(info);
+      if(blockers.length)
+        note.textContent='切换前需处理：'+blockers.map(b=>b.text).join('；');
+    }
     $('model-filter').after(button);
+    if(note.textContent)button.after(note);
+  }
+  // 模式切换确认：切换前重新 GET 拿 {mode,revision,blockers}，有 blockers 时
+  // 让用户选等排队完成 / 取消队列 / 放弃，草稿明确警告，绝不静默丢。
+  let interfaceSwitch=null,interfaceSwitchWired=false;
+  function wireInterfaceSwitch(){
+    if(interfaceSwitchWired)return;interfaceSwitchWired=true;
+    $('interface-mode-abandon').onclick=()=>{
+      if(interfaceSwitch?.busy)return;$('interface-mode-dialog').close();};
+    $('interface-mode-confirm').onclick=()=>submitInterfaceSwitch('reject');
+    $('interface-mode-wait').onclick=()=>submitInterfaceSwitch('wait');
+    $('interface-mode-cancel-queue').onclick=()=>submitInterfaceSwitch('cancel');
+    $('interface-mode-dialog').addEventListener('cancel',event=>{
+      if(interfaceSwitch?.busy)event.preventDefault();});
+    $('interface-mode-dialog').addEventListener('close',()=>{
+      if(!interfaceSwitch?.busy)interfaceSwitch=null;});
+  }
+  async function openInterfaceSwitchDialog(id,provider){
+    wireInterfaceSwitch();
+    if(interfaceSwitch?.busy)return;
+    openModelMenu(false);
+    let info;
+    try{info=await api(`/api/panes/${encodeURIComponent(id)}/${provider}-mode`);}
+    catch(error){toast(`读取当前模式失败：${error.message}`,4500);loadPanes(true);return;}
+    if(state.selected!==id)return;
+    if(!info||!['native','structured'].includes(info.mode)){
+      toast('服务端没有返回当前模式',4500);return;}
+    knownInterfaceModes.set(id,{provider,mode:info.mode});
+    if(info.revision!=null)paneInterfaceRevisions.set(id,info.revision);
+    if(info.switching||info.eligible===false){
+      toast(info.switching?'另一端正在切换这个会话的界面':(info.reason||'当前启动方式不支持切换'),4500);
+      loadPanes(true);return;}
+    interfaceSwitch={id,provider,info,busy:false,status:''};
+    renderInterfaceSwitch();
+    const dialog=$('interface-mode-dialog');
+    if(typeof dialog.showModal==='function'&&!dialog.open)dialog.showModal();
+    else dialog.setAttribute('open','');
+    $('interface-mode-abandon').focus();
+  }
+  function renderInterfaceSwitch(){
+    const sw=interfaceSwitch;if(!sw)return;
+    const {id,provider,info}=sw;
+    const next=info.mode==='structured'?'native':'structured';
+    const current=interfaceModeLabel(provider,info.mode);
+    const nextLabel=interfaceModeLabel(provider,next);
+    $('interface-mode-title').textContent=
+      `切换到${nextLabel}`;
+    $('interface-mode-sub').textContent=
+      `${INTERFACE_NAMES[provider]} · 当前${current} → ${nextLabel}`;
+    $('interface-mode-hint').textContent=info.eligible===false
+      ?(info.reason||'当前启动方式不支持切换')
+      :provider==='hermes'
+        ?'保留 Hermes 终端，普通消息改用'+nextLabel+'。斜杠命令仍走终端。'
+        :'将重启此窗格的 '+INTERFACE_NAMES[provider]+' 并续接原对话。';
+    const blockers=interfaceBlockers(info);
+    const list=$('interface-mode-blockers');
+    list.replaceChildren(...blockers.map(b=>{
+      const item=document.createElement('li');item.textContent=b.text;return item;}));
+    list.hidden=!blockers.length;
+    // 草稿警告：终端草稿可能随重启丢失；本页输入框草稿保留、不静默丢
+    const warnings=[];
+    if(interfaceHasDraft(blockers))
+      warnings.push('终端里有未发送草稿：切换可能丢失它，不会替你保存。建议放弃切换，先处理草稿。');
+    const localDraft=(state.selected===id?input.value:state.drafts.get(id))||'';
+    if(localDraft.trim())
+      warnings.push('输入框里有未发送草稿：切换不会删除它，会保留在本页输入框里。');
+    const draftEl=$('interface-mode-draft');
+    draftEl.textContent=warnings.join(' ');
+    draftEl.hidden=!warnings.length;
+    const blocked=blockers.length>0,eligible=info.eligible!==false&&!info.switching;
+    $('interface-mode-confirm').hidden=blocked||!eligible;
+    $('interface-mode-wait').hidden=!blocked||!eligible;
+    const cancelBtn=$('interface-mode-cancel-queue');
+    cancelBtn.hidden=!blocked||!eligible;
+    const hasQueue=blockers.some(b=>b.key==='queue');
+    cancelBtn.disabled=sw.busy||!hasQueue;
+    cancelBtn.title=hasQueue?'只取消尚未发送的排队消息，其他阻止项仍需处理'
+      :'没有排队消息可取消，其他阻止项需等它完成或放弃切换';
+    for(const btn of [$('interface-mode-confirm'),$('interface-mode-wait'),
+                      $('interface-mode-abandon')])btn.disabled=sw.busy;
+    $('interface-mode-status').textContent=sw.status||'';
+  }
+  async function submitInterfaceSwitch(onBusy){
+    const sw=interfaceSwitch;if(!sw||sw.busy)return;
+    const {id,provider,info}=sw;
+    const next=info.mode==='structured'?'native':'structured';
+    const nextLabel=interfaceModeLabel(provider,next);
+    sw.busy=true;
+    sw.status=onBusy==='wait'?'正在等排队完成，完成后自动切换…'
+      :onBusy==='cancel'?'正在取消队列并切换…':'正在切换…';
+    renderInterfaceSwitch();
+    try{
+      const result=await api(`/api/panes/${encodeURIComponent(id)}/${provider}-mode`,
+        {method:'POST',headers:{'Content-Type':'application/json'},
+         body:JSON.stringify({mode:next,session:info.session,child:info.child,
+           revision:info.revision??null,on_busy:onBusy})});
+      knownInterfaceModes.set(id,{provider,mode:result?.mode||next});
+      if(result?.revision!=null)paneInterfaceRevisions.set(id,result.revision);
+      sw.busy=false;interfaceSwitch=null;
+      $('interface-mode-dialog').close();
+      toast('已切换到'+nextLabel,2600);
+      if(state.selected===id){
+        paintPaneHeader(state.panes.find(p=>p.id===id));
+        refreshTranscript(id,{force:true,refresh:true});}
+      loadPanes(true);
+    }catch(error){
+      sw.busy=false;
+      if(error.status===409){
+        // 显示服务端原因并刷新：重读 mode/revision/blockers 后可重新选择
+        sw.status=`切换被拒绝（409）：${error.message}。已刷新当前状态，可重新选择。`;
+        toast(error.message,4500);
+        loadPanes(true);
+        if(state.selected===id)refreshTranscript(id,{force:true,refresh:true});
+        try{
+          const fresh=await api(`/api/panes/${encodeURIComponent(id)}/${provider}-mode`);
+          if(fresh&&['native','structured'].includes(fresh.mode)){
+            sw.info=fresh;
+            knownInterfaceModes.set(id,{provider,mode:fresh.mode});
+            if(fresh.revision!=null)paneInterfaceRevisions.set(id,fresh.revision);
+            if(state.selected===id)paintPaneHeader(state.panes.find(p=>p.id===id));}
+        }catch{/* 保留旧状态，状态行已说明原因 */}
+      }else{
+        sw.status=`切换失败：${error.message}`;
+      }
+      if(interfaceSwitch===sw&&$('interface-mode-dialog').open)renderInterfaceSwitch();
+    }
   }
   function openModelMenu(open){
     void showInterfaceMode(open);
@@ -3057,10 +3343,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
     modelState={groups:[],current,currentProvider:(data.current_provider||data.provider_label||'').trim(),
       pickerOnly:!!data.picker_only,nativePicker:!!data.native_picker,source:data.catalog_source,open:new Set(),
       currentPreset:data.current_preset||'',currentEffort:data.current_effort||'',efforts:data.efforts||{}};
-    if(modelState.currentProvider)modelState.open.add(modelState.currentProvider);
     const groups=(data.groups||[]).filter(group=>(group.models||[]).length);
     modelState.groups=groups.length?groups:
       (data.presets||[]).length?[{provider:modelState.currentProvider||'模型',models:data.presets,synthetic:true}]:[];
+    modelState.open=defaultOpenModelGroups(modelState.groups);
     renderModelMenu();}
   function resetPaneModels(id){
     state.modelsToken=(state.modelsToken||0)+1;
@@ -3097,11 +3383,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const data=await pending;
       if(id!==state.selected||token!==state.modelsToken)return;
       cache?.saveModels(key,data);
-      if(!cached || JSON.stringify(cached)!==JSON.stringify(data)){
-        const open=new Set(modelState.open);
-        applyModels(data);
-        if(cached){modelState.open=open;renderModelMenu();}
-      }
+      // 折叠状态在 localStorage 里，applyModels 会按记忆/默认重算，
+      // 缓存先画再换新数据不会把用户刚折叠的组又展开
+      if(!cached || JSON.stringify(cached)!==JSON.stringify(data))applyModels(data);
       filterModels($('model-filter').value);
     }catch(error){
       if(id!==state.selected||token!==state.modelsToken)return;
@@ -3123,6 +3407,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
           headers:{'Content-Type':'application/json','X-Tmuxweb-Dsh':'chat'},body:JSON.stringify({model,provider})});
         if(id!==state.selected)return;
         window.TmuxPaneCache?.saveModels(modelCacheKey(id),null);
+        rememberModelGroupFold(provider,true);
         applyModels({...chosen,provider:'dsh',catalog_source:'provider'});
         toast(`已切换到 ${chosen.current_provider} · ${chosen.current}，从下一步开始生效`,2600);
       }catch(error){toast(`切换模型失败：${error.message}`,5200);}
@@ -3139,6 +3424,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       }
       if(result.status==='applied'){
         // the CLI confirmed it: show the new model now, then read the list again
+        if(provider)rememberModelGroupFold(provider,true);
         modelState.current=model;modelState.currentPreset='';if(result.effort)modelState.currentEffort=result.effort;
         renderModelMenu();
         toast(`已切换到 ${model}${result.effort?' · '+result.effort:''}${result.saved_default?'；'+(modelState.label||'agent')+' 同时把它存成了新会话的默认模型':''}`,result.saved_default?4200:2400);

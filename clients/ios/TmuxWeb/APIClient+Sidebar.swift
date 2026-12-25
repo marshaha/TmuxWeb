@@ -22,6 +22,7 @@ extension APIClient {
                           fullAccess: Bool = false,
                           agentArgs: String = "",
                           structuredChat: Bool = false,
+                          interfaceMode: String = "",
                           trustWorkspace: Bool = false) async throws -> CreateSessionResponse {
         var body: [String: Any] = [
             "name": name.isEmpty ? (anchor.session ?? "pane") : name,
@@ -29,6 +30,9 @@ extension APIClient {
             "agent_args": agentArgs,
             "full_access": fullAccess,
             "structured_chat": structuredChat,
+            // "" = per-harness default preference; native /
+            // structured = one-off override (see createSession).
+            "interface_mode": interfaceMode,
             "trust_workspace": trustWorkspace,
             "create_dir": true,
             "keep_open": true,

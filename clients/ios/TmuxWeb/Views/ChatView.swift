@@ -311,6 +311,14 @@ struct ChatView: View {
     /// tell "focused and keyboard up" (no-op) from "focused
     /// but keyboard resigned" (needs the toggle).
     @State private var keyboardVisible = false
+    /// Keyboard self-check (真机 #369: composer focused, cursor
+    /// blinking, keyboard area whole white): track the last
+    /// willShow frame and whether didShow ever landed, so a
+    /// blank/reserved-but-not-rendered IME window is detected
+    /// and recovered here instead of waiting for a user log.
+    @State private var keyboardFrameHeight: CGFloat = 0
+    @State private var keyboardDidShow = false
+    @State private var keyboardRecoveryAt: Date?
     @State private var lastViewportHeight: CGFloat = 0
     @State private var unseenCount = 0
     @State private var lastSeenCount = 0
@@ -428,6 +436,45 @@ struct ChatView: View {
         input.selectedTextRange = range
         AppLog.log("keyboard", "cursor-restored pane=\(pane.id) "
                    + "offset=\(clamped) draftLen=\(draft.count)")
+    }
+
+    /// Validate the keyboard after focus/willShow settles.
+    /// Anomalies: focused but no willShow/didShow, frame height
+    /// implausible (<120 or >65% of screen), or didShow never
+    /// arrived while the safe area already reserved space
+    /// (white keyboard area). Recovery is one resign+refocus
+    /// toggle, rate-limited, logged with the decision chain.
+    private func scheduleKeyboardCheck(reason: String) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+            guard scenePhase == .active, composerFocused else { return }
+            if let until = restoreInFlightUntil,
+               Date() < until.addingTimeInterval(0.5) { return }
+            let screenH = UIScreen.main.bounds.height
+            let frameBad = keyboardVisible
+                && (keyboardFrameHeight < 120
+                    || keyboardFrameHeight > screenH * 0.65)
+            let missing = !keyboardVisible || !keyboardDidShow
+            guard frameBad || missing else { return }
+            if let last = keyboardRecoveryAt,
+               Date().timeIntervalSince(last) < 10 {
+                AppLog.log("keyboard", "anomaly-suppressed pane=\(pane.id) "
+                           + "reason=\(reason) kbH=\(Int(keyboardFrameHeight)) "
+                           + "visible=\(keyboardVisible) didShow=\(keyboardDidShow)")
+                return
+            }
+            keyboardRecoveryAt = Date()
+            AppLog.log("keyboard", "anomaly-recover pane=\(pane.id) "
+                       + "reason=\(reason) kbH=\(Int(keyboardFrameHeight)) "
+                       + "screenH=\(Int(screenH)) visible=\(keyboardVisible) "
+                       + "didShow=\(keyboardDidShow) focused=\(composerFocused)")
+            keyboardVisible = false
+            keyboardDidShow = false
+            composerFocused = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                guard scenePhase == .active else { return }
+                composerFocused = true
+            }
+        }
     }
 
     private func refocusComposer() {
@@ -829,14 +876,26 @@ struct ChatView: View {
                         UIResponder.keyboardFrameEndUserInfoKey]
                         as? CGRect)?.height ?? -1
                     keyboardVisible = true
+                    keyboardFrameHeight = h
+                    scheduleKeyboardCheck(reason: "willShow")
                     AppLog.log("keyboard", "willShow pane=\(pane.id) "
                                + "kbH=\(Int(h)) msgs=\(messages.count) "
                                + "pinned=\(pinnedToBottom) "
                                + "dist=\(bottomDistance.map { String(Int($0)) } ?? "nil")")
                 }
                 .onReceive(NotificationCenter.default.publisher(
+                    for: UIResponder.keyboardDidShowNotification)) { note in
+                    let h = (note.userInfo?[
+                        UIResponder.keyboardFrameEndUserInfoKey]
+                        as? CGRect)?.height ?? -1
+                    keyboardDidShow = true
+                    if h > 0 { keyboardFrameHeight = h }
+                    AppLog.log("keyboard", "didShow pane=\(pane.id) kbH=\(Int(h))")
+                }
+                .onReceive(NotificationCenter.default.publisher(
                     for: UIResponder.keyboardWillHideNotification)) { _ in
                     keyboardVisible = false
+                    keyboardDidShow = false
                     AppLog.log("keyboard", "willHide pane=\(pane.id) "
                                + "msgs=\(messages.count) pinned=\(pinnedToBottom)")
                 }
@@ -852,6 +911,7 @@ struct ChatView: View {
                     // instead of leaving it over the tail
                     // until the sentinel reappears.
                     if focused {
+                        scheduleKeyboardCheck(reason: "focus")
                         repinToLatest(proxy: proxy,
                                       delays: [0.35, 0.7])
                     }

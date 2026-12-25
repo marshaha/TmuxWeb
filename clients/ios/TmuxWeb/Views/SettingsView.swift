@@ -21,6 +21,9 @@ struct SettingsView: View {
     @State private var updateAvailable = false
     @State private var prefs: [String: String] = [:]
     @State private var prefsLoaded = false
+    /// Per-harness default interface (prefs interface_defaults,
+    /// a JSON string); native until the server copy loads.
+    @State private var interfaceDefaults = InterfaceDefaults()
     @State private var error: String?
     @State private var notice: String?
     @State private var confirmingSignOut = false
@@ -160,6 +163,32 @@ struct SettingsView: View {
                 Text("主题")
             } footer: {
                 Text("与 Web 控制台共用同一偏好，切换会同步到服务器（/api/prefs）。")
+            }
+            Section {
+                ForEach(InterfaceDefaults.harnesses) { harness in
+                    InterfaceDefaultRow(
+                        harness: harness,
+                        mode: interfaceDefaults.mode(for: harness.id),
+                        disabled: !prefsLoaded
+                    ) { mode in
+                        interfaceDefaults = interfaceDefaults
+                            .setting(harness.id, to: mode)
+                        let json = interfaceDefaults.jsonString
+                        prefs["interface_defaults"] = json
+                        syncPrefs(["interface_defaults": json])
+                    }
+                    .equatable()
+                }
+                if !prefsLoaded {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("默认界面加载中…").foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("默认会话界面")
+            } footer: {
+                Text("新建会话默认使用的界面，与 Web 控制台共用同一偏好（/api/prefs 的 interface_defaults）。新建时可单次覆盖，不改变这里的默认。Hermes 的终端始终保留，只切换普通消息的发送方式。")
             }
             Section {
                 Toggle("性能探针（PerfProbe）", isOn: $perfProbe)
@@ -454,6 +483,8 @@ struct SettingsView: View {
                let layout = AppLayout(rawValue: serverLayout) {
                 AppLayout.stored = layout
             }
+            interfaceDefaults = InterfaceDefaults(
+                raw: fetched["interface_defaults"])
         }
         if let current = try? await api.version() {
             version = current
@@ -502,6 +533,32 @@ struct SettingsView: View {
             busy = false
             onSignOut()
         }
+    }
+}
+
+/// One harness's default-interface picker. Equatable on its
+/// value inputs so the settings form skips rows that did not
+/// change (the closure is re-created every render).
+private struct InterfaceDefaultRow: View, Equatable {
+    var harness: InterfaceDefaults.Harness
+    var mode: String
+    var disabled: Bool
+    var onChange: (String) -> Void
+
+    static func == (lhs: InterfaceDefaultRow,
+                    rhs: InterfaceDefaultRow) -> Bool {
+        lhs.harness == rhs.harness && lhs.mode == rhs.mode
+            && lhs.disabled == rhs.disabled
+    }
+
+    var body: some View {
+        Picker(harness.label, selection: Binding(
+            get: { mode },
+            set: { onChange($0) })) {
+            Text(harness.nativeLabel).tag("native")
+            Text(harness.structuredLabel).tag("structured")
+        }
+        .disabled(disabled)
     }
 }
 
