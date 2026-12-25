@@ -1659,7 +1659,7 @@ class TmuxWebTests(unittest.TestCase):
         self.login()
         page = self.console_surface()
         # The shared bubble template keeps the action row inside the message body.
-        self.assertIn('<div class="assistant-body">${text??markdown(message.text)}${copy}</div>', page)
+        self.assertIn('<div class="assistant-body">${text??markdown(message.text)}${attachments}${copy}</div>', page)
         self.assertNotIn('class="assistant-wrap"', page)
         self.assertIn(".assistant-body>.msg-actions{margin-top:8px;justify-content:flex-start}", page)
         # 气泡自己限制宽度并裁掉溢出（fit-content 不会再被宽内容撑大）
