@@ -6242,7 +6242,7 @@ class TmuxWebTests(unittest.TestCase):
         for marker in ('id="file-rename"', 'id="file-delete"', 'id="file-dialog"', 'id="file-menu"',
                        'id="fd-input"', 'id="fd-recursive"', "fileDialog(options)", "function renameFile(path)",
                        "async function deleteFiles(paths)", "function setupFileMenu()",
-                       "/files/rename`", "/files/delete`", "contextmenu", "event.pointerType==='mouse'",
+                       "filesEndpoint(state.selected)}/rename`", "filesEndpoint(state.selected)}/delete`", "contextmenu", "event.pointerType==='mouse'",
                        "520)", "event.key==='F2'", "symbol id=\"i-trash\""):
             self.assertIn(marker, page)
 
