@@ -1145,7 +1145,8 @@ class MuseChannelTests(TestCase):
         # Both Web entries ask virtual-vs-Side-Chat first (virtual
         # preselected), claim a side chat through the channels
         # endpoint, and never offer a model picker for a Muse chat
-        # (model_switch off hides the wrap; the toggle is guarded).
+        # (0.136: model_label shows the read-only chip, model_switch
+        # off hides the caret and the toggle is guarded).
         root = Path(__file__).resolve().parent.parent
         console = (root / "web/assets/console-app.js").read_text(
             encoding="utf-8")
@@ -1163,8 +1164,11 @@ class MuseChannelTests(TestCase):
         self.assertIn("choice:'virtual'", console)
         self.assertIn("let selected = 'virtual'", shell)
         self.assertIn(
-            "#main[data-native-chat]:not([data-cap-model-switch]) "
-            "#model-pick-wrap", base_css)
+            "#main:not([data-cap-model-label]) #model-pick-wrap",
+            base_css)
+        self.assertIn(
+            "#main:not([data-cap-model-switch]) .model-caret",
+            base_css)
         self.assertIn("!selectedCaps().model_switch", console)
 
     def test_message_frame_appends_dedupes_and_validates(self):
