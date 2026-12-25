@@ -2496,8 +2496,15 @@ class TmuxWebTests(unittest.TestCase):
         # 忙的时候走排队，而不是硬塞
         self.assertIn("if(!prompt&&state.waiting){", app)
         self.assertIn("enqueueMessage(text)", app)
+        # muse/dsh 同一队列条：caps.queue 门控、harness 端点、status 归一
+        for marker in ("capsOf(state.panes.find(x=>x.id===pane)).queue",
+                       "harnessEndpoint(id)", "item.status||'queued'",
+                       "selectedCaps().interrupt"):
+            self.assertIn(marker, app)
+        self.assertNotIn("#main[data-native-chat] #handoff-open", page)
         css = self.client.get("/assets/console.css").text
         self.assertIn(".queue-strip{", css)
+        self.assertIn("[data-cap-handoff-source]", css)
         self.assertIn(".qs-text{max-width", css)
 
     def test_a_terminal_key_is_sent_exactly_once(self):
