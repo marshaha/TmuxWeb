@@ -7,7 +7,7 @@ through an HTTP CONNECT proxy (HTTPS_PROXY / HTTP_PROXY).
 
 Wire contract (JSON text frames, discriminated by "type"):
   daemon -> server:
-    hello {agent, version:1}
+    hello {agent, version:1, muse_id, name, capabilities:["chat","relay"]}
     ack   {id}
     state {session, running, label}
     delta {session, id, text}
@@ -31,6 +31,9 @@ Config (env):
   MUSE_LINK_TOKEN  else read ~/.muse-link-token; never logged
   MUSE_LINK_HOME   default ~/workspace/muse-link
   MUSE_LINK_AGENT  default "muse"
+  MUSE_LINK_ID     else read ~/.muse-link-id, generating+persisting one
+                   (uuid4) on first run; each Muse registers its own id
+  MUSE_LINK_NAME   default "巨妍" (display name in hello)
   HTTPS_PROXY / HTTP_PROXY / NO_PROXY honoured for the CONNECT tunnel
 """
 
@@ -56,6 +59,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -67,6 +71,8 @@ HEARTBEAT_INTERVAL = 20.0
 LIVENESS_TIMEOUT = 70.0  # no inbound frame for this long -> reconnect
 BACKOFF_MIN = 1.0
 BACKOFF_MAX = 30.0
+DEFAULT_NAME = "巨妍"
+CAPABILITIES = ("chat", "relay")
 
 OP_CONTINUATION = 0x0
 OP_TEXT = 0x1
@@ -606,12 +612,75 @@ class FileBridge:
 # Daemon
 # --------------------------------------------------------------------------
 
+def resolve_muse_id(env_value: str | None, id_file: Path) -> str:
+    """Stable per-Muse registration id.
+
+    Precedence: MUSE_LINK_ID env > ~/.muse-link-id file > freshly generated
+    uuid4 persisted to that file (O_EXCL create, so two daemons racing on
+    first run converge on the winner's id). An empty/blank file is treated
+    as missing and rewritten. If the file cannot be written at all, fall
+    back to an ephemeral id for this process (logged) rather than refusing
+    to register -- it just will not be stable across restarts.
+    """
+    env_id = (env_value or "").strip()
+    if env_id:
+        return env_id
+    try:
+        existing = id_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        existing = ""
+    if existing:
+        return existing
+    muse_id = str(uuid.uuid4())
+    try:
+        fd = os.open(id_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        # Lost the first-run race (or a blank file is in the way): re-read;
+        # only rewrite when it is still blank.
+        try:
+            existing = id_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            existing = ""
+        if existing:
+            return existing
+        try:
+            id_file.write_text(muse_id + "\n", encoding="utf-8")
+        except OSError as exc:
+            log.warning("cannot persist muse_id to %s (%s); "
+                        "using ephemeral id", id_file, exc)
+        return muse_id
+    except OSError as exc:
+        log.warning("cannot persist muse_id to %s (%s); using ephemeral id",
+                    id_file, exc)
+        return muse_id
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(muse_id + "\n")
+    log.info("generated muse_id %s -> %s", muse_id, id_file)
+    return muse_id
+
+
 @dataclass
 class Config:
     url: str
     token: str
     home: Path
     agent: str
+    muse_id: str = ""
+    name: str = DEFAULT_NAME
+    capabilities: tuple = CAPABILITIES
+
+    def hello_frame(self) -> dict:
+        """Registration frame: identity (muse_id/name) + capabilities, so
+        the server can tell multiple connected Muses apart and route
+        chat/relay work only to Muses that declared support for it."""
+        return {
+            "type": "hello",
+            "agent": self.agent,
+            "version": 1,
+            "muse_id": self.muse_id,
+            "name": self.name,
+            "capabilities": list(self.capabilities),
+        }
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -633,6 +702,10 @@ class Config:
             token=token,
             home=home,
             agent=os.environ.get("MUSE_LINK_AGENT", "muse"),
+            muse_id=resolve_muse_id(os.environ.get("MUSE_LINK_ID"),
+                                    Path.home() / ".muse-link-id"),
+            name=(os.environ.get("MUSE_LINK_NAME", "").strip()
+                  or DEFAULT_NAME),
         )
 
 
@@ -689,8 +762,7 @@ class Daemon:
         thread.start()
         hello_ok = False
         try:
-            conn.send_json({"type": "hello", "agent": self.config.agent,
-                            "version": 1})
+            conn.send_json(self.config.hello_frame())
             # Resend unfinished state right after hello so the server UI
             # reflects jobs still being worked on across a reconnect.
             self.bridge.resend_states(conn.send_json)
@@ -790,8 +862,10 @@ def main() -> int:
     daemon = Daemon(config)
     signal.signal(signal.SIGTERM, daemon.request_stop)
     signal.signal(signal.SIGINT, daemon.request_stop)
-    log.info("muse-link daemon starting: url=%s home=%s agent=%s pid=%d",
-             config.url, config.home, config.agent, os.getpid())
+    log.info("muse-link daemon starting: url=%s home=%s agent=%s "
+             "muse_id=%s name=%s pid=%d",
+             config.url, config.home, config.agent, config.muse_id,
+             config.name, os.getpid())
     try:
         return daemon.run()
     finally:

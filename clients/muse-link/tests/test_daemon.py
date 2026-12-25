@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Self-tests for muse-link daemon: frame codec + file-bridge integration.
+"""Self-tests for muse-link daemon: frame codec, multi-Muse registration
+(hello muse_id/name/capabilities + id persistence), file-bridge integration.
 
 Run:  python3 -m unittest discover -s clients/muse-link/tests -v
   or: python3 clients/muse-link/tests/test_daemon.py
@@ -17,6 +18,8 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -92,6 +95,86 @@ class FrameCodecTest(unittest.TestCase):
     def test_oversized_control_frame_rejected(self):
         with self.assertRaises(ValueError):
             daemon.encode_frame(daemon.OP_PING, b"x" * 126, mask_key=MASK)
+
+
+class RegistrationTest(unittest.TestCase):
+    """Multi-Muse registration: stable muse_id + name + capabilities."""
+
+    def test_env_id_wins_and_file_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            id_file = Path(tmp) / ".muse-link-id"
+            self.assertEqual(
+                daemon.resolve_muse_id("  muse-a  ", id_file), "muse-a")
+            self.assertFalse(id_file.exists())
+
+    def test_generated_id_persisted_and_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            id_file = Path(tmp) / ".muse-link-id"
+            first = daemon.resolve_muse_id(None, id_file)
+            uuid.UUID(first)  # generated ids are uuid4 strings
+            self.assertEqual(id_file.read_text(encoding="utf-8").strip(),
+                             first)
+            self.assertEqual(oct(id_file.stat().st_mode & 0o777), "0o600")
+            # Restart (no env) reuses the persisted id, never regenerates.
+            self.assertEqual(daemon.resolve_muse_id("", id_file), first)
+            self.assertEqual(daemon.resolve_muse_id("   ", id_file), first)
+
+    def test_existing_file_id_read_stripped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            id_file = Path(tmp) / ".muse-link-id"
+            id_file.write_text("  muse-b\n", encoding="utf-8")
+            self.assertEqual(daemon.resolve_muse_id(None, id_file), "muse-b")
+
+    def test_blank_file_regenerated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            id_file = Path(tmp) / ".muse-link-id"
+            id_file.write_text("  \n", encoding="utf-8")
+            muse_id = daemon.resolve_muse_id(None, id_file)
+            uuid.UUID(muse_id)
+            self.assertEqual(id_file.read_text(encoding="utf-8").strip(),
+                             muse_id)
+
+    def test_unwritable_id_file_falls_back_ephemeral(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            id_file = Path(tmp) / "missing-dir" / ".muse-link-id"
+            muse_id = daemon.resolve_muse_id(None, id_file)  # must not raise
+            uuid.UUID(muse_id)
+
+    def test_hello_frame_shape(self):
+        config = daemon.Config(url="ws://127.0.0.1/", token="t",
+                               home=Path("/tmp"), agent="muse",
+                               muse_id="muse-a", name="巨妍")
+        self.assertEqual(config.hello_frame(), {
+            "type": "hello", "agent": "muse", "version": 1,
+            "muse_id": "muse-a", "name": "巨妍",
+            "capabilities": ["chat", "relay"],
+        })
+
+    def test_from_env_defaults_generate_and_persist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"HOME": tmp, "MUSE_LINK_TOKEN": "t",
+                   "MUSE_LINK_HOME": str(Path(tmp) / "home")}
+            with unittest.mock.patch.dict(os.environ, env, clear=True):
+                first = daemon.Config.from_env()
+                second = daemon.Config.from_env()
+            self.assertEqual(first.name, "巨妍")
+            self.assertEqual(first.capabilities, ("chat", "relay"))
+            uuid.UUID(first.muse_id)
+            self.assertEqual(second.muse_id, first.muse_id)
+            self.assertEqual(
+                (Path(tmp) / ".muse-link-id").read_text(
+                    encoding="utf-8").strip(), first.muse_id)
+
+    def test_from_env_id_and_name_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"HOME": tmp, "MUSE_LINK_TOKEN": "t",
+                   "MUSE_LINK_HOME": str(Path(tmp) / "home"),
+                   "MUSE_LINK_ID": "muse-peer", "MUSE_LINK_NAME": "伙伴妍"}
+            with unittest.mock.patch.dict(os.environ, env, clear=True):
+                config = daemon.Config.from_env()
+            self.assertEqual(config.muse_id, "muse-peer")
+            self.assertEqual(config.name, "伙伴妍")
+            self.assertFalse((Path(tmp) / ".muse-link-id").exists())
 
 
 class FakeServer:
@@ -202,6 +285,9 @@ class FileBridgeIntegrationTest(unittest.TestCase):
                 "MUSE_LINK_TOKEN": "test-token-not-real",
                 "MUSE_LINK_HOME": str(home),
                 "MUSE_LINK_AGENT": "test-agent",
+                "MUSE_LINK_ID": "test-muse-1",
+                "MUSE_LINK_NAME": "测试妍",
+                "HOME": tmp,
                 "HTTPS_PROXY": "", "https_proxy": "",
                 "HTTP_PROXY": "", "http_proxy": "",
                 "NO_PROXY": "127.0.0.1",
@@ -215,6 +301,11 @@ class FileBridgeIntegrationTest(unittest.TestCase):
                                         desc="hello")
                 self.assertEqual(hello["agent"], "test-agent")
                 self.assertEqual(hello["version"], 1)
+                self.assertEqual(hello["muse_id"], "test-muse-1")
+                self.assertEqual(hello["name"], "测试妍")
+                self.assertEqual(hello["capabilities"], ["chat", "relay"])
+                # Env id wins: no ~/.muse-link-id generated under HOME.
+                self.assertFalse((Path(tmp) / ".muse-link-id").exists())
                 self.assertIn("X-Muse-Link-Token: test-token-not-real",
                               server.handshake_headers)
                 server.send_json({"type": "hello_ok", "queued": 1})
