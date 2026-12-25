@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.138.0
+
+- Muse 会话（虚拟/Side Chat）附件与普通 session 一致：Web/iOS 导入附件先上传服务器存档，daemon 拉取验 sha256 落盘到对应通道 attachments 目录，落盘绝对路径写进 prompt 正文首行 `user uploaded file “<path>”`（每文件一行，同 pane upload_files 惯例），AI 在会话里直接看到路径打开文件，不再只靠 inbox JSON sidecar 与 hook 措辞。无附件 prompt 形状不变。性能：仅附件消息拼几行文本，无新增轮询/渲染。
+
 ## 0.137.0
 
 - iOS muse/dsh 会话与普通 pane（如 hermes）同一拼接画布：侧边栏点击不再弹出 sheet/fullScreenCover，原地换入主画布并左右滑出，左边缘滑回侧边栏、点/拖露出切片、横屏分栏、冷启动恢复上次会话、打开侧边栏展开定位当前行、选中高亮互斥，全部与 pane Chat 一致；除无终端面外一模一样（顶栏无返回键，滑动即返回）。新建 muse/dsh 对话与 # 编号跳转同走画布入口。性能：无新增轮询/呈现层，冷启动无上次会话不拉 hosts。

@@ -1420,6 +1420,11 @@ class AttachmentTest(ChannelHelpers, unittest.TestCase):
                 "size": len(data),
                 "sha256": hashlib.sha256(data).hexdigest(),
                 "path": str(landed)}])
+            # Like pane sessions, the landed path is in the prompt
+            # text itself so the agent sees it in the conversation.
+            self.assertEqual(
+                record["text"],
+                f"user uploaded file “{landed}”\n看图")
             self.assertEqual([f["type"] for f in sent], ["ack", "state"])
             for frame in sent:
                 self.assertNotIn("channel_id", frame)
@@ -1446,6 +1451,26 @@ class AttachmentTest(ChannelHelpers, unittest.TestCase):
                  / "job-1.json").read_text(encoding="utf-8"))
             self.assertEqual(record["attachments"][0]["path"],
                              str(landed))
+            self.assertEqual(
+                record["text"],
+                f"user uploaded file “{landed}”\n看附件")
+
+    def test_inbound_attachment_only_text_is_path_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = b"x"
+            bridge = self.make_bridge(
+                tmp, download_fn=lambda session, aid: data)
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "s", "text": "",
+                 "attachments": [self.meta(data, name="a & b.txt",
+                                           mime="text/plain")]},
+                [].append)
+            record = json.loads((Path(tmp) / "inbox" / "job-1.json")
+                                .read_text(encoding="utf-8"))
+            landed = (Path(tmp) / "attachments" / "job-1"
+                      / "a & b.txt")
+            self.assertEqual(record["text"],
+                             f"user uploaded file “{landed}”")
 
     def test_inbound_no_attachments_shape_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:

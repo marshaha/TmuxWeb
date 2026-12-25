@@ -169,7 +169,10 @@ daemon 逐个拉取
   也不覆盖同 job id 旧附件。
 - inbox record 另带
   `attachments: [{name, mime, size, sha256, path}]`，`name` 是消毒/
-  去重后的最终文件名，`path` 是绝对路径。
+  去重后的最终文件名，`path` 是绝对路径。与普通 pane session
+  （upload_files + 消息首行）一致，落盘绝对路径同时写进 prompt
+  正文首行 `user uploaded file “<path>”`（每文件一行），AI 在
+  会话里直接看到路径，不依赖 hook 措辞。
 - **fail-closed**：超限（>8 个、单个 >32MiB）、元数据不合法、下载
   失败（重试 1 次后）、size/sha256 校验不符，任一发生都回 `error`
   帧拒绝整个 job（错误信息写明哪个附件、什么原因），**不写 inbox、
