@@ -80,6 +80,10 @@ def present(method, params):
     return form, values
 
 
+def revision_of(form):
+    return form["revision"]
+
+
 class Owner:
     provider = "kimi"
     label = "Kimi"
@@ -90,6 +94,61 @@ class Owner:
         self.session = ""
         self.pending = OrderedDict()
         self.completed = {}
+        # Multifaced (0.139): one owner, one ordered event journal.
+        # Web/iOS/terminal all read this seq stream; prompts from any
+        # face enter one FIFO queue, approvals resolve exactly once.
+        self.seq = 0
+        self.journal = []
+        self.queue = []          # [(source, text, client_id)]
+        self.seen_clients = OrderedDict()
+
+    def emit(self, kind, **fields):
+        self.seq += 1
+        event = dict(seq=self.seq, kind=kind, **fields)
+        self.journal.append(event)
+        del self.journal[:-500]
+        return event
+
+    def events_since(self, since):
+        since = since if type(since) is int and since >= 0 else 0
+        return {"seq": self.seq, "session": self.session,
+                "events": [e for e in self.journal if e["seq"] > since],
+                "pending": [item[1] for item in self.pending.values()],
+                "queued": len(self.queue), "caps": self.caps()}
+
+    def caps(self):
+        return {"multiface": True, "faces": ["web", "ios", "terminal"],
+                "terminal": "control", "queue": "fifo", "steer": False,
+                "approval": "once", "events": "seq"}
+
+    def enqueue(self, source, text, client_id=None):
+        if client_id:
+            if client_id in self.seen_clients:
+                return {"status": "duplicate", "seq": self.seen_clients[client_id]}
+            self.seen_clients[client_id] = self.seq + 1
+            while len(self.seen_clients) > 128:
+                self.seen_clients.popitem(last=False)
+        if len(self.queue) >= 8:
+            return {"status": "busy", "detail": "队列已满（8），请稍后再发"}
+        self.queue.append((source, text, client_id))
+        event = self.emit("user_prompt", source=source, text=text[:2000])
+        return {"status": "queued", "seq": event["seq"], "position": len(self.queue)}
+
+    def answer_terminal(self, choice, write):
+        """Terminal face answers the oldest pending form by 1-based index.
+        Same single-resolve path as Web/iOS: first answer wins."""
+        if not self.pending:
+            return {"status": "closed"}
+        revision, (_, form, values) = next(iter(self.pending.items()))
+        answers = {}
+        for q in form["questions"]:
+            if q["multi"] or not 1 <= choice <= len(q["choices"]):
+                return {"status": "invalid"}
+            answers[q["id"]] = {"indices": [choice - 1]}
+        result = self.handle({"revision": revision, "answers": answers}, write)
+        if result["status"] == "resolved":
+            self.emit("approval_resolved", source="terminal", revision=revision)
+        return result
 
     def register(self, ident, method, params):
         if (not self.session or params.get("sessionId") != self.session or len(self.pending) >= 16
@@ -97,6 +156,7 @@ class Owner:
             raise ValueError("unbound request")
         form, values = present(method,params)
         self.pending[form["revision"]] = ident, form, values
+        self.emit("approval_pending", revision=revision_of(form), form=form)
 
     def handle(self, action, write):
         if action is None:
@@ -196,17 +256,34 @@ async def run(binary, *launch_args, owner=None, child_env=None):
             owner.pending.clear()
             if owner.provider == "agy":
                 owner.revision += 1
+            owner.emit("turn_done")
             print(flush=True)
+            drain_queue()
 
-    def start_prompt(text):
+    def start_prompt(text, source="terminal", client_id=None):
+        # Single writer: every face enqueues; owner runs FIFO one turn
+        # at a time. Returns status dict (submitted|queued|duplicate|busy).
+        if owner.changing or not owner.session or time.monotonic() < switching_until:
+            return {"status": "busy"}
+        idle = turn is None or turn.done()
+        result = owner.enqueue(source, text, client_id)
+        if result["status"] == "queued":
+            print(f"\n[{source}] {text}", flush=True)
+            drain_queue()
+            if idle and result["position"] == 1:
+                result["status"] = "submitted"
+        return result
+
+    def drain_queue():
         nonlocal turn, completed_at
-        if owner.changing or not owner.session or time.monotonic() < switching_until or turn is not None and not turn.done():
-            return False
+        current = asyncio.current_task()
+        if turn is not None and not turn.done() and turn is not current or not owner.queue:
+            return
+        _source, text, _cid = owner.queue.pop(0)
         completed_at = None
         if owner.provider == "agy":
             owner.append("user", text)
         turn = asyncio.create_task(prompt(text))
-        return True
 
     async def serve(reader,writer):
         nonlocal switching_until
@@ -234,14 +311,21 @@ async def run(binary, *launch_args, owner=None, child_env=None):
                     state_dir = os.environ.get("KIMI_CODE_HOME") or Path.home()/".kimi-code"
                     result = {"session":owner.session,"home":str(Path(state_dir).resolve()),"handoff":1}
                 elif isinstance(action, dict) and "handoff" in action:
-                    result = deliver_handoff(owner, action, lambda text: {
-                        "status":"submitted" if start_prompt(text) else "busy"})
+                    result = deliver_handoff(owner, action, lambda text: start_prompt(text, "handoff"))
+                elif isinstance(action,dict) and "events" in action:
+                    result = owner.events_since(action.get("events"))
+                elif action == {"cancel":True}:
+                    owner.queue.clear(); owner.pending.clear()
+                    owner.emit("cancelled", source="web")
+                    write({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":owner.session}})
+                    result = {"status":"cancelled"}
                 elif isinstance(action,dict) and "prompt" in action:
                     text = string(action["prompt"],100000)
                     if text.strip() == "/model":
                         result = {"status":"unsupported","detail":"此 ACP 会话使用 "+owner.label+" 配置的模型。交互式 /model 需要终端模式。"}
                     else:
-                        result = {"status":"submitted" if start_prompt(text) else "busy"}
+                        result = start_prompt(text, action.get("source") or "web",
+                                              action.get("client_id"))
                 else:
                     result = owner.handle(action,write)
                 await child.stdin.drain()
@@ -282,7 +366,13 @@ async def run(binary, *launch_args, owner=None, child_env=None):
                 elif ident is not None:
                     try:
                         owner.register(ident,method,msg["params"])
-                        print("\n"+owner.label+" 等待确认，请在本会话的 Chat 中作答。",flush=True)
+                        form = list(owner.pending.values())[-1][1]
+                        lines = [f"\n{owner.label} 等待确认（Chat/手机/终端任一作答，先答生效）："]
+                        for q in form["questions"]:
+                            lines.append(q["title"])
+                            lines += [f"  {i}. {c}" for i, c in enumerate(q["choices"], 1)]
+                        lines.append("终端输入 /a <序号> 作答（多选/多题请用 Chat）。")
+                        print("\n".join(lines), flush=True)
                     except (KeyError,TypeError,ValueError,AttributeError):
                         write({"jsonrpc":"2.0","id":ident,"error":{"code":-32602,"message":"Unsupported ACP request"}})
                 elif method == "session/update" and (owner.session or owner.replaying) and msg["params"].get("sessionId") == (owner.session or owner.replaying):
@@ -291,6 +381,12 @@ async def run(binary, *launch_args, owner=None, child_env=None):
                         owner.update(update)
                         if owner.replaying:
                             continue
+                    if update.get("sessionUpdate") in ("tool_call", "tool_call_update"):
+                        title = update.get("title") or update.get("toolCallId") or "tool"
+                        status = update.get("status") or ""
+                        owner.emit("tool", title=str(title)[:200], status=str(status)[:40])
+                        print(f"\n[tool] {title} {status}".rstrip(), flush=True)
+                        continue
                     block = update.get("content") or {}
                     if not isinstance(block, dict):
                         continue
@@ -352,8 +448,12 @@ async def run(binary, *launch_args, owner=None, child_env=None):
                 if line.strip() == "/cancel":
                     owner.pending.clear()
                     write({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":owner.session}})
-                elif line.strip() and not start_prompt(line):
-                    print(owner.label+" 正在处理当前回合。",flush=True)
+                elif line.strip():
+                    result = start_prompt(line, "terminal")
+                    if result["status"] == "queued":
+                        print(f"已排队（第 {result['position']} 位）。", flush=True)
+                    elif result["status"] == "busy":
+                        print(owner.label+" 队列已满或正在切换。",flush=True)
         finally:
             if turn and not turn.done():
                 turn.cancel()

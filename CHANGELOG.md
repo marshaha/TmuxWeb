@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.139.0
+
+- ACP 多面共看共控第一批（Kimi/agy）：单一 owner 持有 ACP 连接，Web/iOS/终端三面同一会话——任一面发送都在终端镜像回显（带来源）、工具步骤与待审批三面可见；忙时不再拒绝，prompt 进 owner FIFO 队列（上限 8）顺序执行，client_id 去重；审批先答生效只解一次，终端可用 `/a <序号>` 作答单选/审批（多选多题仍用 Chat）；owner 事件日志 seq 编号（user_prompt/tool/approval/turn_done/cancelled，保留 500），IPC `{"events": since}` 断线补齐，`{"cancel": true}` 停止并清队列。caps 新增 `multiface` 声明每 harness 多面能力：Kimi/agy terminal=control+events=seq，Claude 结构化 terminal=view，Codex shared steer=turn，普通 TUI 终端主控。性能：事件增量、无新增轮询。
+
 ## 0.138.0
 
 - Muse 会话（虚拟/Side Chat）附件与普通 session 一致：Web/iOS 导入附件先上传服务器存档，daemon 拉取验 sha256 落盘到对应通道 attachments 目录，落盘绝对路径写进 prompt 正文首行 `user uploaded file “<path>”`（每文件一行，同 pane upload_files 惯例），AI 在会话里直接看到路径打开文件，不再只靠 inbox JSON sidecar 与 hook 措辞。无附件 prompt 形状不变。性能：仅附件消息拼几行文本，无新增轮询/渲染。

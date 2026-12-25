@@ -2311,7 +2311,10 @@ class TmuxWebTests(unittest.TestCase):
             "model_label": True, "model_switch": True,
             "attachments": True, "files": True, "queue": True,
             "interrupt": True, "prompt_card": True, "rename": True,
-            "archive": False})
+            "archive": False,
+            "multiface": {"faces": ["web", "ios", "terminal"], "terminal": "control",
+                          "queue": False, "steer": False, "approval": "terminal",
+                          "events": "transcript"}})
         # a plain shell has no transcript but is still shareable (screen mode)
         # 列表会把 provider 写进 pane 字典（真实后端每次都返回新字典，这里是假后端在复用，
         # 所以要把它一起清掉，否则测的还是上一轮的判定）
