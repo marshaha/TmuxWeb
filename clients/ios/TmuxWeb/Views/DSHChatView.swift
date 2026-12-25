@@ -442,9 +442,11 @@ struct DSHChatView: View {
     @State private var editItem: EditImageItem?
     @State private var pasteboardHasImage = false
 
-    init(api: APIClient, session: DSHSession) {
+    init(api: APIClient, session: DSHSession,
+         canvasEmbedded: Bool = false) {
         self.api = api
         self.session = session
+        self.canvasEmbedded = canvasEmbedded
         _translateStore = State(
             wrappedValue: TranslationStore(api: api))
     }
