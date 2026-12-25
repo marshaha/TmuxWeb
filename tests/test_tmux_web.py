@@ -162,7 +162,7 @@ class FakeTmux(TmuxBackend):
     def capture_screen(self, pane_id, history, *, visible_only=False):
         return self.capture_ansi(pane_id, history, visible_only=visible_only), {"x": 2, "below": 1, "command": "zsh"}
 
-    def send(self, pane_id, text, submit=True, pane=None):
+    def send(self, pane_id, text, submit=True, pane=None, **_kw):
         self.validate_pane(pane_id)
         self.sent.append((pane_id, text, submit))
         if self.auto_reply:
@@ -387,7 +387,7 @@ class FakeSSHRunner:
             archive.writestr("remote.txt", b"remote bytes")
         return buffer.getvalue()
 
-    def send(self, pane_id, text, submit=True, pane=None):
+    def send(self, pane_id, text, submit=True, pane=None, **_kw):
         self.sent.append((self.host["id"], pane_id, text, submit))
         if FakeSSHRunner.auto_reply:
             match = re.search(r"TMUXWEB_REPLY_([0-9a-f]{24}):", text)
@@ -6797,12 +6797,12 @@ class SendSubmittedTests(unittest.TestCase):
     """
 
     class NeverSubmits(FakeTmux):
-        def send(self, pane_id, text, submit=True, pane=None):
+        def send(self, pane_id, text, submit=True, pane=None, **_kw):
             self.sent.append((pane_id, text, submit))
             return False if submit else True
 
     class AlwaysSubmits(FakeTmux):
-        def send(self, pane_id, text, submit=True, pane=None):
+        def send(self, pane_id, text, submit=True, pane=None, **_kw):
             self.sent.append((pane_id, text, submit))
             return True
 
@@ -7061,7 +7061,7 @@ class BackgroundResendRouteTests(unittest.TestCase):
                 return self.screens.pop(0) if self.screens else ""
             return ""
 
-        def send(self, pane_id, text, submit=True, pane=None):
+        def send(self, pane_id, text, submit=True, pane=None, **_kw):
             return tmux_web.TmuxBackend.send(self, pane_id, text, submit, pane=pane)
 
     def client_for(self, tmux, manager=None):

@@ -19,7 +19,7 @@ class FakeTransport:
             self.screen = self.replies.pop(0)
         return self.screen
 
-    def send(self, pane_id, text, submit=True, pane=None):
+    def send(self, pane_id, text, submit=True, pane=None, **_kw):
         self.sent.append((pane_id, text, submit))
 
 
