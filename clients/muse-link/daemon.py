@@ -12,19 +12,38 @@ Wire contract (JSON text frames, discriminated by "type"):
     ack   {id[, channel_id]}
     state {session, running, label[, channel_id]}
     delta {session, id, text[, channel_id]}
-    done  {session, id, text[, channel_id]}
+    done  {session, id, text[, channel_id][, attachments:[meta]]}
     error {session, id, error[, channel_id]}
     channels {channels:[{channel_id, kind, title}]}   (registry hot reload)
     channel.created {request_id, channel_id, title}
     channel.error   {request_id, error}
-    message {channel_id, session, id, text}  (agent-initiated, via send/)
+    message {channel_id, session, id, text[, attachments:[meta]]}
+            (agent-initiated, via send/)
     ping  {}
   server -> daemon:
     hello_ok {queued}
-    prompt   {session, id, text, source, caller[, channel_id]}
+    prompt   {session, id, text, source, caller[, channel_id]
+              [, attachments:[{id, name, mime, size, sha256}]]}
     cancel   {id}
     channel.create {request_id, title}
     pong     {}
+
+Attachments (cap attachments=True, files stays False): at most 8 per
+message, each at most 32 MiB, moved over plain HTTP beside the WS
+connection (same proxy path, X-Muse-Link-Token header). Inbound, the
+daemon GETs {http_base}/api/muse/link/attachments/{session}/{id} for
+each prompt attachment, verifies size+sha256, and lands the files
+under attachments/<job_id>/ (channels/<cid>/attachments/<job_id>/ for
+channel jobs) before writing the inbox record, which then carries
+attachments:[{name, mime, size, sha256, path}] with absolute paths.
+Any failure rejects the whole job with `error` and writes no inbox
+(fail-closed). Outbound, a done/send JSON `attachments` list of local
+paths is PUT to .../attachments/{session}/{aid}?name=<basename> with
+aid a fresh uuid4; the done/message frame then carries the meta list.
+Per-file outbound failures never block the text: the file is skipped
+and a failure note is appended to the reply text. http_base is derived
+from the WS URL (ws->http, wss->https, /api/muse/link/ws suffix -- or
+the legacy /api/muse/link -- stripped).
 
 Side-chat channels: one daemon multiplexes the default (main chat)
 channel plus any channels registered in home/channels.json
@@ -56,9 +75,16 @@ File bridge under MUSE_LINK_HOME (default ~/workspace/muse-link):
   outbox/<id>.done   agent writes final full text (atomically); daemon sends
                      `done`, state running=false, then cleans up all files
   outbox/<id>.error  agent writes error message; same finalisation via `error`
+  attachments/<job_id>/<name>   inbound prompt attachments (main chat);
+                     channels/<cid>/attachments/<job_id>/<name> for
+                     channel jobs; kept after the job finishes
+  outbox/<id>.done   may instead be a JSON envelope
+                     {text, attachments:[path, ...]} (absolute paths,
+                     or relative to the daemon home / channel dir)
   channels/<cid>/{inbox,outbox,sessions}/   same bridge per channel;
-                     outbox/send/<msg>.json {session?, id?, text} is an
-                     agent-initiated message forwarded as `message`
+                     outbox/send/<msg>.json {session?, id?, text,
+                     attachments?} is an agent-initiated message
+                     forwarded as `message`
   control/queue/<request>.json   channel.create requests waiting for a
                      pooled channel (daemon-owned, survives restarts)
   control/inbox/replenish-<epoch>.json   async pool-refill request for
@@ -82,6 +108,7 @@ Config (env):
                    refill request is written (default 120; a queued
                    create triggers one immediately)
   HTTPS_PROXY / HTTP_PROXY / NO_PROXY honoured for the CONNECT tunnel
+                   and for attachment HTTP transfer (same proxy path)
 """
 
 from __future__ import annotations
@@ -94,6 +121,7 @@ import hashlib
 import json
 import logging
 import logging.handlers
+import mimetypes
 import os
 import queue
 import random
@@ -105,7 +133,9 @@ import struct
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -125,6 +155,13 @@ DEFAULT_REPLENISH_DELAY_SECS = 120.0
 # older one is deleted and rewritten under a fresh name (the control
 # hook dedupes wakes by file stem, so only a new id can wake it again).
 REPLENISH_TTL_SECS = 15 * 60.0
+# Attachment limits (both directions, mirrored by the server): at most
+# 8 files per message, each at most 32 MiB. One HTTP attempt gets 60s;
+# a failed transfer is retried once before giving up.
+MAX_ATTACHMENTS = 8
+MAX_ATTACHMENT_SIZE = 32 * 1024 * 1024
+ATTACHMENT_TIMEOUT_SECS = 60.0
+ATTACHMENT_ATTEMPTS = 2  # initial try + 1 retry
 CAPABILITIES = ("chat", "relay")
 # Unified Chat capabilities (0.130.0): the same isomorphic dict every
 # chat surface reports (pane / dsh / muse), so clients gate UI on cap
@@ -132,9 +169,11 @@ CAPABILITIES = ("chat", "relay")
 # file bridge can actually honour: transcript/translate/share/handoff
 # are server-side adaptations over the message store, queue+interrupt
 # ride the cancel frame, rename/archive are server session ops.
-# attachments/files/model_switch stay False until the bridge can carry
-# them -- a cap the daemon does not report renders no button at all
-# (fail-closed), never a dead one.
+# attachments is True: the bridge carries files both ways over HTTP
+# beside the WS connection (see the module docstring). files and
+# model_switch stay False until the bridge can carry them -- a cap the
+# daemon does not report renders no button at all (fail-closed), never
+# a dead one.
 CHAT_CAPABILITIES = {
     "terminal": False,
     "transcript": True,
@@ -144,7 +183,7 @@ CHAT_CAPABILITIES = {
     "handoff_target": True,
     "model_label": True,
     "model_switch": False,
-    "attachments": False,
+    "attachments": True,
     "files": False,
     "queue": True,
     "interrupt": True,
@@ -312,7 +351,9 @@ def _proxy_for(url: urllib.parse.ParseResult) -> urllib.parse.ParseResult | None
             return None
     if host in ("localhost", "127.0.0.1", "::1"):
         return None
-    if url.scheme == "wss":
+    # wss/https share the HTTPS proxy, ws/http the HTTP proxy, so the
+    # attachment HTTP transfer takes exactly the WS connection's path.
+    if url.scheme in ("wss", "https"):
         raw = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
     else:
         raw = os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy")
@@ -321,6 +362,177 @@ def _proxy_for(url: urllib.parse.ParseResult) -> urllib.parse.ParseResult | None
     if "://" not in raw:
         raw = "http://" + raw
     return urllib.parse.urlparse(raw)
+
+
+# --------------------------------------------------------------------------
+# Attachment HTTP transfer (same proxy path as the WS connection)
+# --------------------------------------------------------------------------
+
+class AttachmentError(Exception):
+    """Attachment validation/transfer failure; str() is user-facing
+    (it lands in an `error` frame or a reply-text failure note) and
+    never contains the token."""
+
+
+def http_base_from_ws_url(url: str) -> str:
+    """HTTP base for attachment transfer, derived from the WS URL:
+    ws->http, wss->https, and the /api/muse/link/ws path suffix (or
+    the legacy /api/muse/link the default URL still uses) stripped,
+    keeping any prefix in front of it. Query/fragment are dropped.
+    Raises ValueError for a non-ws(s) URL or a missing host."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("ws", "wss"):
+        raise ValueError(f"unsupported URL scheme: {parsed.scheme!r}")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("URL has no host")
+    scheme = "https" if parsed.scheme == "wss" else "http"
+    netloc = f"[{host}]" if ":" in host else host  # IPv6 literal
+    if parsed.port:
+        netloc += f":{parsed.port}"
+    path = (parsed.path or "").rstrip("/")
+    for suffix in ("/api/muse/link/ws", "/api/muse/link"):
+        if path == suffix:
+            path = ""
+            break
+        if path.endswith(suffix):
+            path = path[:-len(suffix)].rstrip("/")
+            break
+    return urllib.parse.urlunsplit((scheme, netloc, path, "", ""))
+
+
+def sanitize_attachment_name(name) -> str:
+    """Safe on-disk filename for an inbound attachment: basename only
+    (both / and \\ separators), rejecting empty/`.`/`..` results and
+    any control character. Overlong names are truncated (extension
+    kept) to stay inside filesystem limits. Raises ValueError."""
+    if not isinstance(name, str):
+        raise ValueError("attachment name is not a string")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+        raise ValueError("attachment name contains control characters")
+    base = name.replace("\\", "/").rsplit("/", 1)[-1]
+    if base in ("", ".", ".."):
+        raise ValueError("attachment name has no usable basename")
+    while len(base.encode("utf-8")) > 200:
+        stem, dot, ext = base.rpartition(".")
+        if dot and stem:
+            base = stem[:-1] + dot + ext
+        else:
+            base = base[:-1]
+        if base in ("", ".", ".."):
+            raise ValueError("attachment name has no usable basename")
+    return base
+
+
+def _dedupe_attachment_name(name: str, used: set) -> str:
+    """name, or name-1/name-2/... (before the extension) when taken;
+    records the result in `used`."""
+    if name not in used:
+        used.add(name)
+        return name
+    stem, dot, ext = name.rpartition(".")
+    if not (dot and stem):
+        stem, dot, ext = name, "", ""
+    index = 1
+    while True:
+        candidate = f"{stem}-{index}{dot}{ext}"
+        if candidate not in used:
+            used.add(candidate)
+            return candidate
+        index += 1
+
+
+def _proxy_opener(url: str) -> urllib.request.OpenerDirector:
+    """urllib opener honouring exactly the WS proxy decision for this
+    URL (_proxy_for: env proxy + NO_PROXY + localhost bypass). No
+    proxy means an explicit empty ProxyHandler, so urllib's own env
+    lookup cannot quietly take a different path."""
+    parsed = urllib.parse.urlparse(url)
+    proxy = _proxy_for(parsed)
+    if proxy is None:
+        handlers = [urllib.request.ProxyHandler({})]
+    else:
+        handlers = [urllib.request.ProxyHandler(
+            {parsed.scheme: proxy.geturl()})]
+    return urllib.request.build_opener(*handlers)
+
+
+def _http_request(method: str, url: str, token: str,
+                  body: bytes | None = None,
+                  content_type: str | None = None,
+                  timeout: float = ATTACHMENT_TIMEOUT_SECS,
+                  max_bytes: int = MAX_ATTACHMENT_SIZE) -> bytes:
+    """One HTTP attempt (no retry here; callers retry). Returns the
+    response body, capped at max_bytes. Raises AttachmentError."""
+    headers = {"X-Muse-Link-Token": token,
+               "User-Agent": "muse-link-daemon"}
+    if body is not None:
+        headers["Content-Type"] = content_type or "application/octet-stream"
+        headers["Content-Length"] = str(len(body))
+    request = urllib.request.Request(url, data=body, headers=headers,
+                                     method=method)
+    try:
+        with _proxy_opener(url).open(request, timeout=timeout) as resp:
+            data = resp.read(max_bytes + 1)
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read(512).decode("utf-8", "replace").strip()
+        except Exception:  # noqa: BLE001 - detail is best-effort only
+            pass
+        raise AttachmentError(
+            f"HTTP {exc.code}" + (f"：{detail}" if detail else "")
+        ) from exc
+    except (urllib.error.URLError, OSError) as exc:
+        reason = getattr(exc, "reason", None) or exc
+        raise AttachmentError(str(reason)) from exc
+    if len(data) > max_bytes:
+        raise AttachmentError(
+            f"响应超过大小上限（{max_bytes} 字节）")
+    return data
+
+
+def _attachment_url(http_base: str, session: str,
+                    attachment_id: str) -> str:
+    return (f"{http_base.rstrip('/')}/api/muse/link/attachments/"
+            f"{urllib.parse.quote(str(session), safe='')}/"
+            f"{urllib.parse.quote(str(attachment_id), safe='')}")
+
+
+def download_attachment(http_base: str, token: str, session: str,
+                        attachment_id: str,
+                        timeout: float = ATTACHMENT_TIMEOUT_SECS) -> bytes:
+    """GET one inbound attachment's raw bytes (single attempt)."""
+    return _http_request(
+        "GET", _attachment_url(http_base, session, attachment_id),
+        token, timeout=timeout, max_bytes=MAX_ATTACHMENT_SIZE)
+
+
+def upload_attachment(http_base: str, token: str, session: str,
+                      attachment_id: str, name: str, data: bytes,
+                      mime: str,
+                      timeout: float = ATTACHMENT_TIMEOUT_SECS) -> dict:
+    """PUT one outbound attachment's raw bytes (single attempt) and
+    return the server's meta dict ({} when it returns none / non-JSON;
+    the caller assembles the frame meta locally either way)."""
+    url = (_attachment_url(http_base, session, attachment_id)
+           + "?name=" + urllib.parse.quote(name, safe=""))
+    raw = _http_request("PUT", url, token, body=data,
+                        content_type=mime, timeout=timeout,
+                        max_bytes=1024 * 1024)
+    if not raw.strip():
+        return {}
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    for key in ("attachment", "meta"):
+        nested = payload.get(key)
+        if isinstance(nested, dict):
+            return nested
+    return payload
 
 
 class _BufferedSocket:
@@ -574,8 +786,23 @@ class FileBridge:
     def __init__(self, home: Path,
                  pool_target: int = DEFAULT_POOL_TARGET,
                  replenish_delay: float = DEFAULT_REPLENISH_DELAY_SECS,
-                 now_fn=None) -> None:
+                 now_fn=None,
+                 http_base: str | None = None,
+                 token: str = "",
+                 download_fn=None,
+                 upload_fn=None) -> None:
         self.home = home
+        # Attachment transfer: http_base/token drive the real HTTP
+        # GET/PUT; download_fn(session, id) -> bytes and
+        # upload_fn(session, aid, name, data, mime) -> server meta
+        # dict are injectable for tests. Without either, attachment
+        # prompts fail closed and outbound files report a failure
+        # note -- never a silent drop.
+        self.attachment_http_base = http_base.rstrip("/") \
+            if isinstance(http_base, str) and http_base else None
+        self._attachment_token = token or ""
+        self._download_fn = download_fn
+        self._upload_fn = upload_fn
         self.inbox = home / "inbox"
         self.outbox = home / "outbox"
         self.channels_dir = home / "channels"
@@ -780,6 +1007,307 @@ class FileBridge:
         return self._frame("state", job.channel_id, session=job.session,
                            running=running, label=job.label)
 
+    # -- attachments -------------------------------------------------------
+    def _attachments_dir(self, channel_id: str | None,
+                         job_id: str) -> Path:
+        base = self.home if channel_id is None \
+            else self.channels_dir / channel_id
+        return base / "attachments" / safe_stem(job_id)
+
+    def _download(self, session: str, attachment_id: str) -> bytes:
+        if self._download_fn is not None:
+            data = self._download_fn(session, attachment_id)
+        elif self.attachment_http_base and self._attachment_token:
+            data = download_attachment(
+                self.attachment_http_base, self._attachment_token,
+                session, attachment_id)
+        else:
+            raise AttachmentError(
+                "附件下载未配置（缺少 http_base/token）")
+        if isinstance(data, (bytearray, memoryview)):
+            data = bytes(data)
+        if not isinstance(data, bytes):
+            raise AttachmentError("附件下载返回的不是字节数据")
+        return data
+
+    def _upload(self, session: str, aid: str, name: str, data: bytes,
+                mime: str) -> dict:
+        if self._upload_fn is not None:
+            meta = self._upload_fn(session, aid, name, data, mime)
+        elif self.attachment_http_base and self._attachment_token:
+            meta = upload_attachment(
+                self.attachment_http_base, self._attachment_token,
+                session, aid, name, data, mime)
+        else:
+            raise AttachmentError(
+                "附件上传未配置（缺少 http_base/token）")
+        return meta if isinstance(meta, dict) else {}
+
+    def _receive_attachments(self, raw, session: str,
+                             channel_id: str | None,
+                             job_id: str) -> list[dict]:
+        """Validate + download a prompt's attachments and land them
+        under attachments/<job_id>/ (channel jobs under the channel
+        dir). Returns the inbox meta list [{name, mime, size, sha256,
+        path}] with absolute paths. Raises AttachmentError on any
+        problem -- the caller rejects the whole job and writes no
+        inbox; files already landed for this job are removed again,
+        so a failed job leaves nothing behind (fail-closed)."""
+        if not isinstance(raw, list):
+            raise AttachmentError("附件列表不合法（attachments 必须是数组）")
+        if len(raw) > MAX_ATTACHMENTS:
+            raise AttachmentError(
+                f"附件超过数量上限（最多 {MAX_ATTACHMENTS} 个，"
+                f"收到 {len(raw)} 个）")
+        if not raw:
+            return []
+        if not session:
+            raise AttachmentError("附件下载失败：prompt 缺少 session")
+        # Validate every meta before downloading anything, so a bad
+        # entry never leaves a half-downloaded set behind.
+        entries = []
+        for item in raw:
+            if not isinstance(item, dict):
+                raise AttachmentError("附件元数据不合法（必须是对象）")
+            attachment_id = item.get("id")
+            if not isinstance(attachment_id, str) \
+                    or not attachment_id \
+                    or attachment_id in (".", "..") \
+                    or any(ch in attachment_id for ch in "/\\") \
+                    or any(ord(ch) < 0x20 or ord(ch) == 0x7F
+                           for ch in attachment_id):
+                raise AttachmentError(
+                    f"附件 id 不合法：{attachment_id!r}")
+            try:
+                name = sanitize_attachment_name(item.get("name"))
+            except ValueError:
+                raise AttachmentError(
+                    f"附件文件名不合法：{item.get('name')!r}") from None
+            size = item.get("size")
+            if not isinstance(size, int) or isinstance(size, bool) \
+                    or size < 0:
+                raise AttachmentError(
+                    f"附件「{name}」大小不合法：{size!r}")
+            if size > MAX_ATTACHMENT_SIZE:
+                raise AttachmentError(
+                    f"附件「{name}」超过大小上限"
+                    f"（单个最多 {MAX_ATTACHMENT_SIZE // (1024 * 1024)}"
+                    f"MiB，声明 {size} 字节）")
+            sha256 = item.get("sha256")
+            if not isinstance(sha256, str) \
+                    or not re.fullmatch(r"[0-9a-fA-F]{64}", sha256):
+                raise AttachmentError(
+                    f"附件「{name}」sha256 不合法：{sha256!r}")
+            mime = item.get("mime")
+            if not isinstance(mime, str) or not mime.strip() \
+                    or any(ord(ch) < 0x20 or ord(ch) == 0x7F
+                           for ch in mime):
+                mime = "application/octet-stream"
+            entries.append({"id": attachment_id, "name": name,
+                            "mime": mime, "size": size,
+                            "sha256": sha256.lower()})
+        dest_dir = self._attachments_dir(channel_id, job_id)
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            # Dedupe against files already there (a reused job id must
+            # not overwrite an earlier job's attachments) and within
+            # this batch.
+            used = {p.name for p in dest_dir.iterdir()}
+        except OSError as exc:
+            raise AttachmentError(
+                f"附件目录创建失败：{dest_dir}（{exc}）") from exc
+        records: list[dict] = []
+        written: list[Path] = []
+        try:
+            for entry in entries:
+                entry["name"] = _dedupe_attachment_name(
+                    entry["name"], used)
+                data = self._download_verified(entry, session)
+                path = dest_dir / entry["name"]
+                try:
+                    self._atomic_write_bytes(path, data)
+                except OSError as exc:
+                    raise AttachmentError(
+                        f"附件「{entry['name']}」落盘失败：{exc}"
+                    ) from exc
+                written.append(path)
+                records.append({
+                    "name": entry["name"], "mime": entry["mime"],
+                    "size": entry["size"], "sha256": entry["sha256"],
+                    "path": str(path.absolute()),
+                })
+                log.info("attachment id=%s job=%s channel=%s -> %s "
+                         "(%d bytes)", entry["id"], job_id,
+                         channel_id or "(main)", path, entry["size"])
+        except BaseException:
+            for path in written:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            try:
+                dest_dir.rmdir()  # only when now empty
+            except OSError:
+                pass
+            raise
+        return records
+
+    def _download_verified(self, entry: dict, session: str) -> bytes:
+        """Download one attachment and verify size+sha256, retrying
+        the whole attempt once on any failure. Nothing is written to
+        disk here, so a corrupt download never becomes a bad file."""
+        last: AttachmentError | None = None
+        for _attempt in range(ATTACHMENT_ATTEMPTS):
+            try:
+                try:
+                    data = self._download(session, entry["id"])
+                except AttachmentError as exc:
+                    raise AttachmentError(
+                        f"附件「{entry['name']}」下载失败：{exc}"
+                    ) from exc
+                except Exception as exc:  # noqa: BLE001 - reported
+                    raise AttachmentError(
+                        f"附件「{entry['name']}」下载失败：{exc}"
+                    ) from exc
+                if len(data) != entry["size"]:
+                    raise AttachmentError(
+                        f"附件「{entry['name']}」大小校验不符"
+                        f"（期望 {entry['size']} 字节，"
+                        f"实际 {len(data)} 字节）")
+                digest = hashlib.sha256(data).hexdigest()
+                if digest != entry["sha256"]:
+                    raise AttachmentError(
+                        f"附件「{entry['name']}」sha256 校验不符"
+                        f"（期望 {entry['sha256']}，实际 {digest}）")
+                return data
+            except AttachmentError as exc:
+                last = exc
+        assert last is not None
+        raise last
+
+    def _resolve_outbound_path(self, raw: str,
+                               channel_id: str | None) -> Path:
+        """Outbound attachment path: absolute as-is; relative tried
+        against the channel dir first (channel jobs), then the daemon
+        home -- both are supported, whichever exists wins."""
+        path = Path(raw).expanduser()
+        if path.is_absolute():
+            return path
+        candidates = []
+        if channel_id is not None:
+            candidates.append(self.channels_dir / channel_id / path)
+        candidates.append(self.home / path)
+        for candidate in candidates:
+            if candidate.exists():
+                return candidate
+        return candidates[0]
+
+    def _send_attachments(self, raw, session: str,
+                          channel_id: str | None
+                          ) -> tuple[list[dict], list[str]]:
+        """Upload an outbox `attachments` path list. Returns (metas,
+        failures): metas [{id, name, mime, size, sha256}] for the
+        frame (mime guessed locally, server-returned fields merged
+        over the local assembly), failures one explicit reason per
+        skipped file (over the count/size limits, missing, unreadable,
+        upload error after one retry). Never raises for a bad file:
+        the reply text always goes out, with the failures appended."""
+        if raw is None:
+            return [], []
+        if not isinstance(raw, list):
+            return [], [f"{raw!r}（attachments 必须是路径数组）"]
+        metas: list[dict] = []
+        failures: list[str] = []
+        for index, item in enumerate(raw):
+            label = item if isinstance(item, str) else repr(item)
+            if index >= MAX_ATTACHMENTS:
+                failures.append(
+                    f"{label}（超过最多 {MAX_ATTACHMENTS} 个附件上限）")
+                continue
+            if not isinstance(item, str) or not item.strip():
+                failures.append(f"{label}（附件路径不合法）")
+                continue
+            if not session:
+                failures.append(
+                    f"{label}（缺少 session，无法上传附件）")
+                continue
+            path = self._resolve_outbound_path(item, channel_id)
+            name = path.name
+            if not name:
+                failures.append(f"{label}（附件路径不合法）")
+                continue
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+                failures.append(
+                    f"{label}（文件名含控制字符，服务端不接受）")
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError:
+                failures.append(f"{label}（文件不存在或不可读）")
+                continue
+            if not path.is_file():
+                failures.append(f"{label}（不是文件）")
+                continue
+            if size > MAX_ATTACHMENT_SIZE:
+                failures.append(
+                    f"{label}（超过单个附件 "
+                    f"{MAX_ATTACHMENT_SIZE // (1024 * 1024)}MiB 上限，"
+                    f"{size} 字节）")
+                continue
+            try:
+                data = path.read_bytes()
+            except OSError as exc:
+                failures.append(f"{label}（读取失败：{exc}）")
+                continue
+            if len(data) > MAX_ATTACHMENT_SIZE:
+                failures.append(
+                    f"{label}（超过单个附件 "
+                    f"{MAX_ATTACHMENT_SIZE // (1024 * 1024)}MiB 上限，"
+                    f"{len(data)} 字节）")
+                continue
+            mime = mimetypes.guess_type(name)[0] \
+                or "application/octet-stream"
+            aid = str(uuid.uuid4())
+            server_meta = None
+            last: Exception | None = None
+            for _attempt in range(ATTACHMENT_ATTEMPTS):
+                try:
+                    server_meta = self._upload(
+                        session, aid, name, data, mime)
+                    break
+                except Exception as exc:  # noqa: BLE001 - reported
+                    last = exc
+            if server_meta is None:
+                failures.append(f"{label}（上传失败：{last}）")
+                continue
+            meta = {"id": aid, "name": name, "mime": mime,
+                    "size": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest()}
+            # The server's returned meta wins where it speaks (it is
+            # the stored object's record), except mime, which the
+            # contract guesses locally.
+            for key in ("id", "name", "sha256"):
+                value = server_meta.get(key)
+                if isinstance(value, str) and value:
+                    meta[key] = value
+            value = server_meta.get("size")
+            if isinstance(value, int) and not isinstance(value, bool) \
+                    and value >= 0:
+                meta["size"] = value
+            metas.append(meta)
+            log.info("attachment uploaded aid=%s session=%s name=%s "
+                     "(%d bytes)", meta["id"], session, name, len(data))
+        return metas, failures
+
+    @staticmethod
+    def _append_attachment_failures(text: str,
+                                    failures: list[str]) -> str:
+        if not failures:
+            return text
+        note = "\n".join(f"[附件发送失败：{failure}]"
+                         for failure in failures)
+        return f"{text}\n\n{note}" if text else note
+
     # -- inbound -----------------------------------------------------------
     def handle_prompt(self, frame: dict, send) -> None:
         job_id = str(frame.get("id") or "")
@@ -815,31 +1343,51 @@ class FileBridge:
             text = "" if text is None else str(text)
         label = " ".join(text.split())[:60]
         existing = self.jobs.get(job_id)
-        if existing is None:
-            job = Job(job_id=job_id, session=session,
-                      stem=safe_stem(job_id), label=label,
-                      channel_id=channel_id)
-            record = {
-                "id": job_id,
-                "session": session,
-                "text": text,
-                "source": frame.get("source"),
-                "caller": frame.get("caller"),
-                "received_at": time.time(),
-            }
-            if channel_id is not None:
-                record["channel_id"] = channel_id
-            self._atomic_write(
-                self._inbox_dir(channel_id) / f"{job.stem}.json",
-                json.dumps(record, ensure_ascii=False, indent=2))
-            self.jobs[job_id] = job
-            log.info("prompt id=%s session=%s channel=%s chars=%d -> %s",
-                     job_id, session, channel_id or "(main)",
-                     len(record["text"]),
-                     self._inbox_dir(channel_id) / f"{job.stem}.json")
-        else:
+        if existing is not None:
             job = existing
             log.info("duplicate prompt id=%s; re-acking only", job_id)
+            send(self._frame("ack", job.channel_id, id=job_id))
+            send(self._state_frame(job, running=True))
+            return
+        # Attachments land (verified) before the inbox record exists:
+        # any failure rejects the whole job with `error`, no inbox, no
+        # ack/state, nothing half-written for the hook to wake on.
+        attachment_records: list[dict] = []
+        if frame.get("attachments") is not None:
+            try:
+                attachment_records = self._receive_attachments(
+                    frame["attachments"], session, channel_id, job_id)
+            except AttachmentError as exc:
+                log.warning("prompt id=%s session=%s channel=%s "
+                            "rejected: %s", job_id, session,
+                            channel_id or "(main)", exc)
+                send(self._frame("error", channel_id, session=session,
+                                 id=job_id, error=str(exc)))
+                return
+        job = Job(job_id=job_id, session=session,
+                  stem=safe_stem(job_id), label=label,
+                  channel_id=channel_id)
+        record = {
+            "id": job_id,
+            "session": session,
+            "text": text,
+            "source": frame.get("source"),
+            "caller": frame.get("caller"),
+            "received_at": time.time(),
+        }
+        if channel_id is not None:
+            record["channel_id"] = channel_id
+        if attachment_records:
+            record["attachments"] = attachment_records
+        self._atomic_write(
+            self._inbox_dir(channel_id) / f"{job.stem}.json",
+            json.dumps(record, ensure_ascii=False, indent=2))
+        self.jobs[job_id] = job
+        log.info("prompt id=%s session=%s channel=%s chars=%d "
+                 "attachments=%d -> %s",
+                 job_id, session, channel_id or "(main)",
+                 len(record["text"]), len(attachment_records),
+                 self._inbox_dir(channel_id) / f"{job.stem}.json")
         send(self._frame("ack", job.channel_id, id=job_id))
         send(self._state_frame(job, running=True))
 
@@ -1281,8 +1829,11 @@ class FileBridge:
 
     def poll_send(self, send) -> None:
         """Forward agent-initiated messages dropped in
-        channels/<cid>/outbox/send/<msg>.json ({session?, id?, text})
-        as `message` frames. Bad/empty files are moved to .bad so they
+        channels/<cid>/outbox/send/<msg>.json ({session?, id?, text,
+        attachments?}) as `message` frames. `attachments` is a path
+        list uploaded first (needs `session` for the upload URL);
+        per-file failures append a note to the text and never block
+        the message. Bad/empty files are moved to .bad so they
         cannot spin the poll loop, but stay on disk for inspection.
         Pooled channels are skipped: unclaimed, they must not emit
         frames for a channel the server has never been told about."""
@@ -1302,16 +1853,33 @@ class FileBridge:
                     continue
                 text = record.get("text") if isinstance(record, dict) \
                     else None
-                if not isinstance(text, str) or not text.strip():
+                raw_attachments = record.get("attachments") \
+                    if isinstance(record, dict) else None
+                has_attachments = isinstance(raw_attachments, list) \
+                    and bool(raw_attachments)
+                if not isinstance(text, str):
+                    text = "" if has_attachments else None
+                if text is None or (not text.strip()
+                                    and not has_attachments):
                     log.warning("send file %s has no text; moved to .bad",
                                 path)
                     self._move_bad(path)
                     continue
                 session = record.get("session")
-                send({"type": "message", "channel_id": channel_id,
-                      "session": None if session is None else str(session),
-                      "id": str(record.get("id") or path.stem),
-                      "text": text})
+                session_str = None if session is None else str(session)
+                metas: list[dict] = []
+                if raw_attachments is not None:
+                    metas, failures = self._send_attachments(
+                        raw_attachments, session_str or "", channel_id)
+                    text = self._append_attachment_failures(
+                        text, failures)
+                frame = {"type": "message", "channel_id": channel_id,
+                         "session": session_str,
+                         "id": str(record.get("id") or path.stem),
+                         "text": text}
+                if metas:
+                    frame["attachments"] = metas
+                send(frame)
                 try:
                     path.unlink()
                 except OSError as exc:
@@ -1370,14 +1938,43 @@ class FileBridge:
             log.warning("final read failed id=%s: %s", job.job_id, exc)
             return
         if kind == "done":
-            if not content and delta_path.exists():
-                content = delta_path.read_text(encoding="utf-8",
-                                               errors="replace")
-            send(self._frame("done", job.channel_id, session=job.session,
-                             id=job.job_id, text=content))
-            log.info("done id=%s session=%s channel=%s chars=%d",
+            # Plain text is the legacy shape. A JSON envelope carrying
+            # an `attachments` path list ({text, attachments:[...]})
+            # opts into attachment upload; JSON without that key is
+            # still plain reply text, verbatim.
+            text = content
+            raw_attachments = None
+            stripped = content.strip()
+            if stripped.startswith("{"):
+                try:
+                    payload = json.loads(stripped)
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict) \
+                        and "attachments" in payload:
+                    raw_attachments = payload["attachments"]
+                    payload_text = payload.get("text")
+                    text = payload_text \
+                        if isinstance(payload_text, str) else ""
+            if not text and delta_path.exists():
+                text = delta_path.read_text(encoding="utf-8",
+                                            errors="replace")
+            frame = self._frame("done", job.channel_id,
+                                session=job.session, id=job.job_id,
+                                text=text)
+            if raw_attachments is not None:
+                metas, failures = self._send_attachments(
+                    raw_attachments, job.session, job.channel_id)
+                frame["text"] = self._append_attachment_failures(
+                    text, failures)
+                if metas:
+                    frame["attachments"] = metas
+            send(frame)
+            log.info("done id=%s session=%s channel=%s chars=%d "
+                     "attachments=%d",
                      job.job_id, job.session, job.channel_id or "(main)",
-                     len(content))
+                     len(frame["text"]),
+                     len(frame.get("attachments") or []))
         else:
             send(self._frame("error", job.channel_id, session=job.session,
                              id=job.job_id,
@@ -1404,14 +2001,27 @@ class FileBridge:
     @staticmethod
     def _atomic_write(path: Path, content: str,
                       mode: int | None = None) -> None:
+        FileBridge._atomic_write_bytes(
+            path, content.encode("utf-8"), mode=mode)
+
+    @staticmethod
+    def _atomic_write_bytes(path: Path, content: bytes,
+                            mode: int | None = None) -> None:
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        with tmp.open("w", encoding="utf-8") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if mode is not None:
-            os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        try:
+            with tmp.open("wb") as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if mode is not None:
+                os.chmod(tmp, mode)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def _atomic_write_new(path: Path, content: str) -> bool:
@@ -1596,7 +2206,9 @@ class Daemon:
         self.config = config
         self.bridge = FileBridge(
             config.home, pool_target=config.pool_target,
-            replenish_delay=config.replenish_delay)
+            replenish_delay=config.replenish_delay,
+            http_base=http_base_from_ws_url(config.url),
+            token=config.token)
         self.stop_event = threading.Event()
         self._conn: WSConnection | None = None
 

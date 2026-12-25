@@ -6,6 +6,8 @@ WebSocket 长连接，收到 prompt 落文件到 `inbox/`，Muse hook 被唤醒�
 
 纯 Python 标准库实现（沙箱无 `websockets` 库）：手写 WS 握手、帧编解码、
 ping/pong、分片重组；经 `HTTPS_PROXY` 的 HTTP CONNECT 隧道连 `wss://`。
+附件（双向，见「附件」）走同一条代理路径的普通 HTTP GET/PUT 传输，
+不进 WS 帧。
 
 ## 架构
 
@@ -25,17 +27,21 @@ daemon → server：
 | `ack` | `id`（通道 job 另带 `channel_id`，下同） |
 | `state` | `session`, `running`, `label` |
 | `delta` | `session`, `id`, `text`（增量） |
-| `done` | `session`, `id`, `text`（全文） |
+| `done` | `session`, `id`, `text`（全文）[, `attachments: [{id, name, mime, size, sha256}]`] |
 | `error` | `session`, `id`, `error` |
 | `channels` | `channels: [{channel_id, kind, title}]`（仅 active；注册表热加载/池领取后推送，pooled 永不出现） |
 | `channel.created` | `request_id`, `channel_id`, `title` |
 | `channel.error` | `request_id`, `error` |
-| `message` | `channel_id`, `session`（可为 `null`）, `id`, `text`（agent 主动发送，见「旁聊通道」） |
+| `message` | `channel_id`, `session`（可为 `null`）, `id`, `text`[, `attachments: [{id, name, mime, size, sha256}]`]（agent 主动发送，见「旁聊通道」） |
 | `ping` | —（20s 心跳） |
 
-server → daemon：`hello_ok{queued}`、`prompt{session,id,text,source,caller[,channel_id]}`、
+server → daemon：`hello_ok{queued}`、
+`prompt{session,id,text,source,caller[,channel_id][,attachments:[{id,name,mime,size,sha256}]]}`、
 `cancel{id}`、`channel.create{request_id,title}`、`pong`。
 主聊 job 的回程帧不带 `channel_id`（旧帧形状不变）；通道 job 带。
+无附件时 `done`/`message`/inbox 的形状与旧版完全一致（不带
+`attachments` 键）。hello 的 `chat_capabilities` 中
+`attachments: true`、`files: false`。
 
 连接头带 `X-Muse-Link-Token: <token>`。断线指数退避重连（1s→30s + jitter），
 重连 hello 后重发所有未完成 job 的 `state running=true`；70s 无入站帧判定
@@ -111,12 +117,16 @@ daemon 侧回程不变：`ack` → `state running=true` → `delta`（增量）
 目录 `MUSE_LINK_HOME`（默认 `~/workspace/muse-link`）：
 
 - `inbox/<id>.json` — daemon 原子写入的 prompt：
-  `{id, session, text, source, caller, received_at}`。只读，不要改。
+  `{id, session, text, source, caller, received_at}`；带附件时另有
+  `attachments: [{name, mime, size, sha256, path}]`（`path` 为绝对
+  路径，见「附件」）。只读，不要改。
 - `outbox/<id>.delta` — 流式输出：**追加**写。daemon 每 0.2s 轮询，
   把新增字节作为 `delta` 帧转发（UTF-8 安全，半个多字节字符不会被拆坏）。
 - `outbox/<id>.done` — 最终全文。**必须原子写**（先写临时文件再 rename），
   daemon 读到即发 `done` + `state running=false` 并清理
   inbox/delta/done/error 全部文件。`.done` 为空时用 `.delta` 全文兜底。
+  要回传附件时写 JSON 信封 `{text, attachments: [路径, ...]}`
+  （见「附件」）；不带 `attachments` 键的 JSON 仍按纯文本原文发送。
 - `outbox/<id>.error` — 错误信息，同样原子写；daemon 发 `error` 帧收尾。
 
 注意：
@@ -126,6 +136,78 @@ daemon 侧回程不变：`ack` → `state running=true` → `delta`（增量）
 - daemon 重启后会从残留 `inbox/*.json` 恢复未完成 job 并重发 state；
   `.delta` 会从头重发一遍，服务端应按 `id` 幂等处理 delta/done。
 - 同一 `id` 重复 prompt 只重发 `ack`+`state`，不覆盖已在处理的文件。
+
+## 附件（双向）
+
+限制（双向一致）：每条消息最多 **8** 个附件，单个最多 **32MiB**。
+附件本体走普通 HTTP（不进 WS 帧），与 WS 连接走**同一条代理路径**
+（`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` 的判定与 WS 完全相同，
+urllib `ProxyHandler` 实现），请求头带 `X-Muse-Link-Token`。
+HTTP 基址由 WS URL 推导：`ws→http`、`wss→https`，路径去掉
+`/api/muse/link/ws` 后缀（旧默认 URL 的 `/api/muse/link` 同样剥掉，
+前缀保留）。单次传输超时 60s，失败重试 1 次。
+
+### 入站（用户 → agent）
+
+`prompt` 帧可带 `attachments: [{id, name, mime, size, sha256}]`。
+daemon 逐个拉取
+`GET {http_base}/api/muse/link/attachments/{session}/{id}`，
+校验 `size` 与 `sha256` 后落盘，再写 inbox（顺序保证 hook 醒来时
+文件已就绪）：
+
+- 主聊/虚拟通道：`attachments/<job_id>/<文件名>`（daemon home 下）；
+  通道 job：`channels/<cid>/attachments/<job_id>/<文件名>`。
+- 文件名消毒：只取 basename（`/` 与 `\` 都算分隔符），拒绝
+  `..`/`.`/空名与控制字符；重名自动加序号（`a.txt`、`a-1.txt`、…），
+  也不覆盖同 job id 旧附件。
+- inbox record 另带
+  `attachments: [{name, mime, size, sha256, path}]`，`name` 是消毒/
+  去重后的最终文件名，`path` 是绝对路径。
+- **fail-closed**：超限（>8 个、单个 >32MiB）、元数据不合法、下载
+  失败（重试 1 次后）、size/sha256 校验不符，任一发生都回 `error`
+  帧拒绝整个 job（错误信息写明哪个附件、什么原因），**不写 inbox、
+  不建 job**，本次已落盘的附件一并删除。无附件 prompt 形状不变。
+- 附件文件在 job 完成后**保留**在原地（daemon 不自动清理），
+  需要时由 agent/运维自行删除。
+
+### 出站（agent → 用户）
+
+回复带附件时，`outbox/<id>.done` 写 JSON 信封（仍须原子写）：
+
+```json
+{"text": "好了，图在附件里",
+ "attachments": ["/abs/path/chart.png", "note.txt"]}
+```
+
+- `attachments` 是本地路径数组：绝对路径直接用；相对路径先按
+  通道目录（通道 job 的 `channels/<cid>/`）找，再按 daemon home
+  找，哪个存在用哪个（主聊只按 home）。
+- daemon 逐个读文件，生成 `aid`（uuid4），
+  `PUT {http_base}/api/muse/link/attachments/{session}/{aid}?name=<urlencoded basename>`
+  原始 body 上传；`done` 帧带
+  `attachments: [{id, name, mime, size, sha256}]`（`mime` 本地按
+  扩展名 guess，服务端返回的 meta 字段优先合并）。
+- 单个文件失败不拖垮回复：超限（第 9 个起、单个 >32MiB）、不存在、
+  不是文件、上传失败（重试 1 次后）的文件被跳过，并在回复文本
+  **末尾**追加一行明确说明，如
+  `[附件发送失败：missing.txt（文件不存在或不可读）]`。全部失败时
+  `done` 仍发送（文本含失败说明，不带 `attachments` 键）。
+- 主动发送同样支持：`channels/<cid>/outbox/send/<msg>.json` 写
+  `{session, id?, text, attachments: [路径, ...]}`，daemon 先上传
+  再发带 meta 的 `message` 帧；相对路径规则同上。带附件的 send
+  **必须带 `session`**（上传 URL 需要它）；缺失时附件跳过并在文本
+  末尾注明，消息本身仍发送。附件-only 的 send（无 `text`）也允许。
+
+### Hook 指令（必须告知 agent）
+
+注册 hook / 写 agent 指令时必须包含附件约定，否则 agent 不会去读
+文件、也不会回传文件：
+
+> inbox JSON 若带 `attachments`，逐个打开其中 `path` 指向的本地
+> 文件再回答——**不要只看文件名猜内容**；图片用读图工具看，
+> 文本/文档用读文件工具读。回复需要给用户文件时，把文件路径写进
+> `outbox/<id>.done` 的 JSON 信封 `attachments` 数组（或主动发送
+> JSON 的 `attachments`），daemon 会上传并附到消息上。
 
 ## 旁聊通道（side chat）
 
@@ -200,10 +282,12 @@ daemon 侧回程不变：`ack` → `state running=true` → `delta`（增量）
   或 `<request>.error`（`{"error": "..."}` 或纯文本）；daemon 转发为
   `channel.created`/`channel.error` 后清理 request+result 文件，
   发送失败不清理、下轮重试。新 create 不再走这条路。
-- **主动发送**：agent 把 `{session?, id?, text}` 原子写到
+- **主动发送**：agent 把 `{session?, id?, text, attachments?}` 原子写到
   `channels/<cid>/outbox/send/<msg>.json`（`id` 缺省用文件名 stem），
-  daemon 转发 `message{channel_id,session,id,text}` 后删文件；
-  JSON 坏或 `text` 为空则记 warning 并改名 `.bad`（留盘备查、防死循环）。
+  daemon 转发 `message{channel_id,session,id,text[,attachments]}` 后
+  删文件；`attachments` 路径数组先上传（见「附件」，带附件必须带
+  `session`，失败在文本末尾注明、消息仍发）。JSON 坏或 `text` 为空
+  且无附件则记 warning 并改名 `.bad`（留盘备查、防死循环）。
 - **通道 hook**：每个通道注册一个 hook，环境
   `MUSE_LINK_INBOX_DIR=<home>/channels/<cid>/inbox` +
   `MUSE_LINK_CHANNEL_ID=<cid>`（payload 带 `channel_id` 与 inbox 路径）；
@@ -220,7 +304,7 @@ daemon 侧回程不变：`ack` → `state running=true` → `delta`（增量）
 | `MUSE_LINK_AGENT` | `muse` | hello 里的 agent 名 |
 | `MUSE_LINK_ID` | 读/生成 `~/.muse-link-id` | 本 Muse 的注册 id（见「多 Muse 注册」） |
 | `MUSE_LINK_NAME` | `巨妍` | hello 里的展示名，仅展示、不作路由键 |
-| `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` | — | CONNECT 隧道代理；run.sh 在缺失时 source 平台 egress profile 兜底（代理 URL 可能含凭据，只从环境/profile 运行时取，绝不进仓库/日志） |
+| `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` | — | CONNECT 隧道代理，附件 HTTP 传输走同一判定；run.sh 在缺失时 source 平台 egress profile 兜底（代理 URL 可能含凭据，只从环境/profile 运行时取，绝不进仓库/日志） |
 | `MUSE_LINK_PROVIDER`/`MUSE_LINK_MODEL`/`MUSE_LINK_EFFORT` | `Muse` / `Muse Spark` / — | 只读 model 标签（hello.model），Chat 模型 chip 展示，无选择器（model_switch=False）；env 可覆盖，provider 与 model 显式设空隐藏 chip。标签是静态声明，运行时模型变更时改默认值或 env |
 | `MUSE_LINK_POOL_TARGET` | `3` | 预创建 pooled 通道目标数；`0` 禁用补池请求（池空 create 仍排队） |
 | `MUSE_LINK_REPLENISH_DELAY_SECS` | `120` | pooled 低于目标持续多久才写补池请求；有排队 create 时立即写 |
@@ -254,7 +338,10 @@ daemon 侧回程不变：`ack` → `state running=true` → `delta`（增量）
 `hook.sh` 是 Muse hook detector 模板（兼 daemon 自愈，见「运行」）：
 `inbox/` 出现未唤醒过的新文件时
 `wake`（payload 含 `ids` 与文件路径），否则 `silent`；已唤醒 id 集存在
-hook state 里防重复唤醒，job 完成文件被清理后 id 自动从集合剔除（同 id
+hook state 里防重复唤醒。被唤醒的 agent 指令必须包含「附件」一节的
+hook 约定：读 inbox `attachments[].path` 的文件（图片用读图工具），
+回传文件写 done/send JSON 的 `attachments` 路径数组。
+job 完成文件被清理后 id 自动从集合剔除（同 id
 复用可再次唤醒）。注册为 hook 时脚本路径指向本文件即可，轮询间隔按
 hook 配置；`MUSE_LINK_HOME` 需与 daemon 一致。旁聊通道 hook 另设
 `MUSE_LINK_INBOX_DIR`/`MUSE_LINK_CHANNEL_ID`（见「旁聊通道」）；
@@ -270,7 +357,13 @@ python3 -m pytest clients/muse-link/tests/test_daemon.py -q
 # 无 pytest 时：python3 -m unittest discover -s clients/muse-link/tests -v
 ```
 
-覆盖：帧编解码（掩码/长度分档 125·126·65535·65536/逐字节增量喂入）、
+覆盖：附件（http_base 推导、主聊/通道落盘路径与 inbox meta、
+sha256/size 不符 fail-closed 不写 inbox 且删已落盘文件、超限拒绝不
+下载、文件名消毒与重名序号、下载重试、出站 done/send 上传 meta
+组装与服务端 meta 合并、相对路径 home/通道两种解析、失败说明追加
+且 done/message 仍发、caps attachments=True/files=False、本地假
+HTTP 验 GET/PUT 路径与 token 头、代理路径与 WS 一致）、
+帧编解码（掩码/长度分档 125·126·65535·65536/逐字节增量喂入）、
 分片+交错 ping、多 Muse 注册（env id 优先、id 生成持久化与重启复用、
 空文件重生成、不可写时临时 id 兜底、hello 帧形状、name/capabilities
 默认值）、旁聊通道（prompt 路由落通道 inbox 且回程帧带 channel_id、

@@ -12,8 +12,9 @@ import Foundation
 // offline. Writes require header X-Tmuxweb-Dsh / X-Tmuxweb-Muse: chat.
 
 /// Structured-chat provider. dsh-only surfaces (workspaces,
-/// uploads, models, commands, deliveries) stay dsh-gated at
-/// their call sites; everything shared goes through here.
+/// models, commands, deliveries) stay dsh-gated at their call
+/// sites; uploads/attachments are shared (caps.attachments
+/// gates the entry); everything shared goes through here.
 enum ChatProvider: String, Hashable {
     case dsh, muse
     var displayName: String { self == .muse ? "Muse" : "dsh" }
@@ -300,6 +301,42 @@ struct DSHFile: Decodable, Hashable {
     }
 }
 
+/// History attachment on a harness row (user or assistant):
+/// {id,name,mime,size,sha256}. Bytes ride
+/// GET .../sessions/{sid}/attachments/{id} (owner auth).
+struct ChatAttachment: Decodable, Identifiable, Hashable {
+    var id: String
+    var name: String?
+    var mime: String?
+    var size: Int64?
+    var sha256: String?
+
+    var displayName: String {
+        if let name, !name.isEmpty { return name }
+        return "附件"
+    }
+    /// Raster images the client can thumbnail inline; svg and
+    /// everything else stay a file chip (download/share).
+    var isImage: Bool {
+        guard let mime = mime?.lowercased() else { return false }
+        return ["image/png", "image/jpeg", "image/gif", "image/webp",
+                "image/heic", "image/heif", "image/avif",
+                "image/bmp"].contains(mime)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, mime, size, sha256
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.flexibleString(forKey: .id) ?? ""
+        name = c.flexibleString(forKey: .name)
+        mime = c.flexibleString(forKey: .mime)
+        size = c.flexibleInt(forKey: .size).map(Int64.init)
+        sha256 = c.flexibleString(forKey: .sha256)
+    }
+}
+
 struct DSHRow: Decodable, Identifiable, Hashable {
     var seq: Int
     /// Server message id when the provider keys rows by id
@@ -308,6 +345,7 @@ struct DSHRow: Decodable, Identifiable, Hashable {
     var role: String?
     var text: String?
     var files: [DSHFile]?
+    var attachments: [ChatAttachment]?
     var failed: Bool?
     /// Streaming placeholder fed by delta frames; the final
     /// message row supersedes it.
@@ -326,7 +364,8 @@ struct DSHRow: Decodable, Identifiable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case seq, id, role, text, content, files, failed, time, at, error
+        case seq, id, role, text, content, files, attachments
+        case failed, time, at, error
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -343,6 +382,8 @@ struct DSHRow: Decodable, Identifiable, Hashable {
             failed = c.flexibleBool(forKey: .failed)
         }
         files = try? c.decode([DSHFile].self, forKey: .files)
+        attachments = try? c.decode([ChatAttachment].self,
+                                     forKey: .attachments)
     }
 }
 
@@ -541,9 +582,13 @@ extension APIClient {
 
     /// PUT .../uploads/{token}?name&total&offset, chunked at the
     /// server's 4MiB cap; returns the receipt id to attach to a
-    /// prompt. 409 carries the server's offset for resume.
-    func dshUpload(sid: String, name: String, data: Data)
-        async throws -> String {
+    /// prompt. 409 carries the server's offset for resume. One
+    /// protocol for both providers; only the path prefix and
+    /// write header differ (Muse: X-Tmuxweb-Muse: chat, single
+    /// file <=32MiB, <=8 receipts per message -- enforced at
+    /// the composer call site).
+    func chatUpload(provider: ChatProvider, sid: String,
+                    name: String, data: Data) async throws -> String {
         struct Chunk: Decodable {
             var offset: Int?
             var receipt: String?
@@ -561,16 +606,21 @@ extension APIClient {
             let end = min(offset + chunkSize, data.count)
             let slice = data.subdata(in: offset..<end)
             var req = try extRequest(
-                "/api/dsh/sessions/\(sid)/uploads/\(token)",
+                provider.sessionPath(sid) + "/uploads/\(token)",
                 method: "PUT",
                 query: [URLQueryItem(name: "name", value: name),
                         URLQueryItem(name: "total", value: String(data.count)),
                         URLQueryItem(name: "offset", value: String(offset))],
                 rawBody: slice)
-            req.setValue("chat", forHTTPHeaderField: "X-Tmuxweb-Dsh")
+            req.setValue("chat", forHTTPHeaderField: provider.header)
             do {
-                let result: Chunk = try await dshMapped {
-                    try await extSend(req)
+                let result: Chunk
+                if provider == .dsh {
+                    result = try await dshMapped {
+                        try await extSend(req)
+                    }
+                } else {
+                    result = try await extSend(req)
                 }
                 if let receipt = result.receipt, !receipt.isEmpty {
                     return receipt
@@ -595,9 +645,41 @@ extension APIClient {
         throw APIError.http(502, "附件传输未确认，请重试")
     }
 
-    /// POST .../messages {id:uuid,text}. The uuid is the
-    /// idempotency key. Returns the server's queued flag (Muse
-    /// queues offline prompts server-side and delivers on hello).
+    func dshUpload(sid: String, name: String, data: Data)
+        async throws -> String {
+        try await chatUpload(provider: .dsh, sid: sid,
+                             name: name, data: data)
+    }
+
+    func museUpload(sid: String, name: String, data: Data)
+        async throws -> String {
+        try await chatUpload(provider: .muse, sid: sid,
+                             name: name, data: data)
+    }
+
+    /// GET .../attachments/{aid} — raw bytes (owner auth rides
+    /// the shared cookie/Bearer plumbing, like pane uploads).
+    func chatAttachmentData(provider: ChatProvider, sid: String,
+                            attachmentId: String) async throws -> Data {
+        let aid = attachmentId.addingPercentEncoding(
+            withAllowedCharacters: CharacterSet(
+                charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                    + "abcdefghijklmnopqrstuvwxyz0123456789-._~"))
+            ?? attachmentId
+        let send = {
+            try await self.extSendData(try self.extRequest(
+                provider.sessionPath(sid) + "/attachments/\(aid)"))
+        }
+        if provider == .dsh {
+            return try await dshMapped(send)
+        }
+        return try await send()
+    }
+
+    /// POST .../messages {id:uuid,text,receipts?}. The uuid is
+    /// the idempotency key; text may be empty when receipts are
+    /// present. Returns the server's queued flag (Muse queues
+    /// offline prompts server-side and delivers on hello).
     @discardableResult
     func chatSend(provider: ChatProvider, sid: String, text: String,
                   id: String = UUID().uuidString,
@@ -611,7 +693,7 @@ extension APIClient {
             }
         }
         var body: [String: Any] = ["id": id, "text": text]
-        if provider == .dsh { body["receipts"] = receipts }
+        if !receipts.isEmpty { body["receipts"] = receipts }
         let send = {
             var req = try self.twRequest(
                 provider.sessionPath(sid) + "/messages",

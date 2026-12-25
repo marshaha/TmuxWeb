@@ -31,6 +31,16 @@ prompt sent while that Muse is offline is delivered, in order, on its next
 hello; an entry leaves the queue only on done/error. Delivery is
 at-least-once (an unacknowledged prompt is re-sent after a reconnect), so
 the daemon dedupes by prompt id.
+
+Attachments (plugins/muse/attachments.py) ride beside the frames: the
+browser uploads chunks to ``PUT /api/muse/sessions/{sid}/uploads/{token}``
+and sends the returned receipt with the prompt; the prompt frame then
+carries ``attachments`` metadata (absent when there are none, so an old
+daemon sees the frame it knows) and the daemon pulls each blob from
+``GET /api/muse/link/attachments/{sid}/{aid}`` with its link token. The
+agent returns files the other way: ``PUT`` to that same link path, then
+a done frame listing the attachments, which the server validates against
+the store before mounting them on the assistant message.
 """
 
 import asyncio
@@ -41,17 +51,22 @@ import json
 import os
 from pathlib import Path
 import re
+from tempfile import TemporaryFile
 import threading
 import time
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 from fastapi import HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field, UUID4
 
 from plugin_api import Plugin
+from plugins.muse.attachments import (
+    ATTACHMENT_MAX_BYTES, ATTACHMENT_MAX_PER_MESSAGE, AttachmentStore,
+    AttachmentUploads, clean_attachment_metas, parse_aid, public_meta,
+    valid_name, validate_upload)
 
 SID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 MUSE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -101,7 +116,11 @@ def chat_capabilities(declared):
 
 class Prompt(BaseModel):
     id: UUID4
-    text: str = Field(min_length=1, max_length=TEXT_MAX)
+    # Empty text is allowed when the message carries attachments; the
+    # send endpoints reject a message with neither (422).
+    text: str = Field(default="", max_length=TEXT_MAX)
+    receipts: list[UUID4] = Field(
+        default_factory=list, max_length=ATTACHMENT_MAX_PER_MESSAGE)
 
 
 # The two session modes: "virtual" (no channel; invisible in the Muse
@@ -184,6 +203,8 @@ class MuseLink(Plugin):
         self.save_task = None
         self.save_dirty = False
         self.numbers_cache = {}
+        self.attachments = AttachmentStore(self.data_dir)
+        self.uploads = AttachmentUploads()
         self._load()
 
         def owner(request):
@@ -208,6 +229,12 @@ class MuseLink(Plugin):
             if row is None or row.get("archived"):
                 raise HTTPException(404, "Muse 会话不存在")
             return row
+
+        def prompt_attachments(sid, prompt):
+            """Validate a send body; returns the resolved attachment metas."""
+            if not prompt.text.strip() and not prompt.receipts:
+                raise HTTPException(422, "无效的消息")
+            return self._resolve_receipts(sid, prompt.receipts)
 
         def checked_muse_id(value):
             if not value or not MUSE_ID.fullmatch(value):
@@ -302,16 +329,48 @@ class MuseLink(Plugin):
             await self.save_now()
             return {"session": sid, "archived": True, "muse_id": row["muse_id"]}
 
+        @ctx.app.put("/api/muse/sessions/{sid}/uploads/{token}")
+        async def upload(request: Request, sid: str, token: UUID4,
+                         name: str, offset: int, total: int):
+            chat_write(request)
+            configured()
+            session_or_404(sid)
+            validate_upload(name, total, offset)
+            aid = str(token)
+            # A completed upload stays completed: a retried final chunk
+            # (even after the in-memory entry expired or a restart) gets
+            # the same receipt, as long as it describes the same file.
+            existing = self.attachments.load(sid, aid)
+            if existing is not None:
+                if (existing["name"], existing["size"]) != (name, total):
+                    raise HTTPException(422, "附件信息不一致")
+                return {"receipt": aid}
+
+            async def finish(file):
+                await asyncio.to_thread(
+                    self.attachments.save_file, sid, aid, name, file)
+                return {"receipt": aid}
+
+            return await self.uploads.chunk(
+                (sid, aid), name, total, offset, request, finish)
+
+        @ctx.app.get("/api/muse/sessions/{sid}/attachments/{aid}")
+        async def download(request: Request, sid: str, aid: str):
+            owner(request)
+            configured()
+            session_or_404(sid)
+            return self._attachment_response(sid, aid)
+
         @ctx.app.post("/api/muse/sessions/{sid}/messages")
         async def send(request: Request, sid: str, prompt: Prompt):
             chat_write(request)
             configured()
             session_or_404(sid)
-            if not prompt.text.strip():
-                raise HTTPException(422, "无效的消息")
+            attachments = prompt_attachments(sid, prompt)
             self.loop = asyncio.get_running_loop()
             return await self.submit(sid, prompt.text, source="chat",
-                                     prompt_id=str(prompt.id))
+                                     prompt_id=str(prompt.id),
+                                     attachments=attachments)
 
         @ctx.app.get("/api/muse/sessions/{sid}/events")
         async def events(request: Request, sid: str):
@@ -419,11 +478,11 @@ class MuseLink(Plugin):
             chat_write(request)
             configured()
             session_or_404(sid)
-            if not prompt.text.strip():
-                raise HTTPException(422, "无效的消息")
+            attachments = prompt_attachments(sid, prompt)
             self.loop = asyncio.get_running_loop()
             return await self.submit(sid, prompt.text, source="chat",
-                                     prompt_id=str(prompt.id))
+                                     prompt_id=str(prompt.id),
+                                     attachments=attachments)
 
         @ctx.app.get("/api/muse/sessions/{sid}/queue")
         async def queue_list(request: Request, sid: str):
@@ -451,6 +510,46 @@ class MuseLink(Plugin):
                                      media_type="text/event-stream",
                                      headers={"Cache-Control": "no-store",
                                               "X-Accel-Buffering": "no"})
+
+        # -- daemon attachment transfer (link-token auth, like the socket) --
+        @ctx.app.get("/api/muse/link/attachments/{sid}/{aid}")
+        async def link_download(request: Request, sid: str, aid: str):
+            self._link_session(sid, request.headers.get(
+                "x-muse-link-token", ""))
+            return self._attachment_response(sid, aid,
+                                             disposition="attachment")
+
+        @ctx.app.put("/api/muse/link/attachments/{sid}/{aid}")
+        async def link_upload(request: Request, sid: str, aid: str,
+                              name: str):
+            self._link_session(sid, request.headers.get(
+                "x-muse-link-token", ""))
+            if parse_aid(aid) is None:
+                raise HTTPException(422, "无效的附件 id")
+            if not valid_name(name or ""):
+                raise HTTPException(422, "无效的附件名")
+            # One request body, capped while streaming: an agent file is
+            # produced whole on the daemon side, so there is no resume
+            # state to keep here (unlike the browser upload above).
+            try:
+                declared = int(request.headers.get("content-length") or 0)
+            except ValueError:
+                declared = 0
+            if declared > ATTACHMENT_MAX_BYTES:
+                raise HTTPException(413, "附件大小超出范围")
+            spool = TemporaryFile()
+            try:
+                size = 0
+                async for part in request.stream():
+                    size += len(part)
+                    if size > ATTACHMENT_MAX_BYTES:
+                        raise HTTPException(413, "附件大小超出范围")
+                    await asyncio.to_thread(spool.write, part)
+                meta = await asyncio.to_thread(
+                    self.attachments.save_file, sid, aid, name, spool)
+            finally:
+                spool.close()
+            return public_meta(meta)
 
         @ctx.app.websocket("/api/muse/link")
         async def link(websocket: WebSocket):
@@ -507,6 +606,115 @@ class MuseLink(Plugin):
             return True
         own = self._muse_tokens().get(muse_id)
         return bool(own) and hmac.compare_digest(provided, own)
+
+    # -- attachments ---------------------------------------------------------
+    def _resolve_receipts(self, sid, receipts):
+        """Receipts -> attachment metas, each owned by this session.
+
+        A receipt from another session (or one that never completed) is
+        a 409: the client re-uploads rather than the server guessing.
+        """
+        metas = []
+        seen = set()
+        for receipt in receipts:
+            aid = str(receipt)
+            if aid in seen:
+                continue
+            seen.add(aid)
+            meta = self.attachments.load(sid, aid)
+            if meta is None:
+                raise HTTPException(
+                    409, "附件不存在或不属于该会话，请重新上传")
+            metas.append(public_meta(meta))
+        return metas
+
+    def _link_session(self, sid, provided):
+        """The session row a link-token request may touch, or raise.
+
+        The token must be the shared one or the owning Muse's own
+        (403 otherwise); a missing/archived session is a 404, but only
+        once the token is known at all, mirroring the socket handshake.
+        """
+        row = self.sessions.get(sid) if SID.fullmatch(sid or "") else None
+        if row is None or row.get("archived"):
+            if not self._token_known(provided):
+                raise HTTPException(403, "Muse link token 无效")
+            raise HTTPException(404, "Muse 会话不存在")
+        if not self._token_authorized(row["muse_id"], provided):
+            raise HTTPException(403, "Muse link token 无效")
+        return row
+
+    def _attachment_response(self, sid, aid, disposition=None):
+        meta = self.attachments.load(sid, aid)
+        if meta is None:
+            raise HTTPException(404, "附件不存在")
+        if disposition is None:
+            disposition = "inline" if meta["mime"].startswith("image/") \
+                else "attachment"
+        headers = {
+            "Content-Disposition": "%s; filename*=UTF-8''%s" % (
+                disposition, quote(meta["name"], safe="")),
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            # An inline SVG must not script in this origin.
+            "Content-Security-Policy": "sandbox",
+        }
+        return FileResponse(self.attachments.blob_path(sid, aid),
+                            media_type=meta["mime"], headers=headers)
+
+    def _done_attachments(self, sid, claimed):
+        """Validate a done frame's attachments against the store.
+
+        Returns (accepted metas, rejected labels). Each claimed id must
+        exist under this session with the claimed size and sha256; the
+        stored metadata wins over the claimed name/mime. A rejected
+        attachment is never silent: the caller appends a notice naming
+        it to the message text.
+        """
+        if claimed is None:
+            return [], []
+        if not isinstance(claimed, list):
+            return [], ["（附件列表格式无效）"]
+        accepted, rejected, seen = [], [], set()
+        for item in claimed:
+            label = None
+            if isinstance(item, dict):
+                name = item.get("name")
+                if isinstance(name, str) and name.strip():
+                    label = "".join(
+                        c for c in name if ord(c) >= 32 and ord(c) != 127
+                    )[:120] or None
+                if label is None and isinstance(item.get("id"), str):
+                    label = item["id"][:64]
+            meta = None
+            aid = parse_aid(item.get("id")) if isinstance(item, dict) else None
+            if aid is not None and aid in seen:
+                continue  # the same attachment listed twice is one file
+            if aid is not None and len(accepted) + len(rejected) \
+                    < ATTACHMENT_MAX_PER_MESSAGE:
+                seen.add(aid)
+                stored = self.attachments.load(sid, aid)
+                sha = item.get("sha256")
+                if stored is not None \
+                        and item.get("size") == stored["size"] \
+                        and isinstance(sha, str) \
+                        and sha.lower() == stored["sha256"]:
+                    meta = public_meta(stored)
+            if meta is not None:
+                accepted.append(meta)
+            else:
+                rejected.append(label or "未知附件")
+        return accepted, rejected
+
+    @staticmethod
+    def _with_rejected_notice(text, rejected):
+        """Message text plus a visible notice for dropped attachments."""
+        if not rejected:
+            return text[:REPLY_MAX]
+        notice = "[附件未接收：%s（校验不通过，已忽略）]" % "、".join(rejected)
+        if not text.strip():
+            return notice
+        return text[:REPLY_MAX - len(notice) - 2] + "\n\n" + notice
 
     # -- registry ------------------------------------------------------------
     def _muse_name(self, muse_id):
@@ -789,6 +997,9 @@ class MuseLink(Plugin):
                 "status": "queued", "at": float(entry.get("at") or time.time()),
                 "seq": entry.get("seq") if isinstance(entry.get("seq"), int)
                        else self._alloc_seq(sid),
+                # Absent in pre-attachment state: a text-only prompt.
+                "attachments": clean_attachment_metas(
+                    entry.get("attachments")),
                 "dispatched": False, "accumulated": "", "future": None,
             }
             self.queue.append(restored)
@@ -806,7 +1017,7 @@ class MuseLink(Plugin):
             "messages": self.messages,
             "queue": [{k: e[k] for k in
                        ("id", "session", "muse_id", "text", "source", "caller",
-                        "status", "at", "seq")}
+                        "status", "at", "seq", "attachments")}
                       for e in self.queue],
             "next_seq": self.next_seq,
         }, ensure_ascii=False)
@@ -1039,10 +1250,13 @@ class MuseLink(Plugin):
 
     # -- prompts -------------------------------------------------------------
     async def submit(self, sid, text, source="chat", caller="",
-                     prompt_id=None, waiter=None):
+                     prompt_id=None, waiter=None, attachments=None):
         """Persist the user message + queue entry, then dispatch if online.
 
         Never blocks on the daemon: the reply arrives as delta/done frames.
+        ``attachments`` are resolved metas (see _resolve_receipts); they
+        ride on the user message, the persisted queue entry and the
+        prompt frame, so an offline prompt keeps them across restarts.
         """
         self.loop = asyncio.get_running_loop()
         pid = prompt_id or str(uuid4())
@@ -1052,15 +1266,20 @@ class MuseLink(Plugin):
         if any(m.get("id") == pid and m.get("role") == "user"
                for m in self.messages.get(sid, [])):
             return {"queued": False, "id": pid}  # a client retry of a settled send
+        if not text.strip() and not attachments:
+            raise HTTPException(422, "无效的消息")
         row = self.sessions[sid]
         now = time.time()
         user = {"seq": self._alloc_seq(sid), "role": "user", "text": text,
                 "at": now, "id": pid}
+        if attachments:
+            user["attachments"] = attachments
         self._append_message(sid, user)
         entry = {"id": pid, "session": sid, "muse_id": row["muse_id"],
                  "text": text, "source": source, "caller": caller,
                  "status": "queued", "at": now,
                  "seq": self._alloc_seq(sid), "dispatched": False,
+                 "attachments": attachments or [],
                  "accumulated": "", "future": waiter}
         self.queue.append(entry)
         self.pending[pid] = entry
@@ -1079,6 +1298,9 @@ class MuseLink(Plugin):
         frame = {"type": "prompt", "session": entry["session"], "id": entry["id"],
                  "text": entry["text"], "source": entry["source"],
                  "caller": entry["caller"]}
+        # No attachments, no key: an old daemon sees the frame it knows.
+        if entry.get("attachments"):
+            frame["attachments"] = entry["attachments"]
         # The binding lives on the session row (persisted), so a queued
         # prompt re-dispatched after a restart still carries it.
         channel_id = (self.sessions.get(entry["session"]) or {}).get("channel_id")
@@ -1101,7 +1323,8 @@ class MuseLink(Plugin):
         return [{"id": e["id"], "text": e["text"][:500],
                  "channel_id": channel_id,
                  "status": "running" if e["dispatched"] else "queued",
-                 "source": e["source"], "at": e["at"]}
+                 "source": e["source"], "at": e["at"],
+                 "attachments": e.get("attachments") or []}
                 for e in self.queue if e["session"] == sid]
 
     async def cancel(self, sid, pid):
@@ -1210,7 +1433,9 @@ class MuseLink(Plugin):
         return {"provider": "muse", "session_id": sid,
                 "messages": [{"id": m.get("id") or str(m["seq"]),
                               "role": m["role"], "text": m.get("text") or "",
-                              "timestamp": m.get("at")}
+                              "timestamp": m.get("at"),
+                              **({"attachments": m["attachments"]}
+                                 if m.get("attachments") else {})}
                              for m in rows],
                 "mtime": rows[-1]["at"] if rows else 0,
                 "waiting": sid in self.running_sids}
@@ -1495,9 +1720,17 @@ class MuseLink(Plugin):
             if kind == "done":
                 text = frame.get("text")
                 final = text if isinstance(text, str) else entry["accumulated"]
+                # Agent attachments: only ids stored under this session
+                # with matching size/sha256 are mounted; anything else
+                # is dropped with a visible notice, never silently.
+                accepted, rejected = self._done_attachments(
+                    sid, frame.get("attachments"))
                 message = {"seq": entry["seq"], "role": "assistant",
-                           "text": final[:REPLY_MAX], "at": time.time(),
-                           "id": entry["id"]}
+                           "text": self._with_rejected_notice(
+                               final, rejected),
+                           "at": time.time(), "id": entry["id"]}
+                if accepted:
+                    message["attachments"] = accepted
             else:
                 error = str(frame.get("error") or "Muse 出错")[:2000]
                 message = {"seq": entry["seq"], "role": "assistant",
@@ -1520,6 +1753,8 @@ class MuseLink(Plugin):
                                 "id": entry["id"], "seq": message["seq"],
                                 "text": message["text"][:500],
                                 "text_length": len(message["text"]),
+                                **({"attachments": message["attachments"]}
+                                   if message.get("attachments") else {}),
                                 **({"error": message["error"]}
                                    if "error" in message else {})})
             self.publish_state(sid)
@@ -1597,7 +1832,10 @@ class MuseLink(Plugin):
         message_id = frame.get("id")
         if not isinstance(channel_id, str) or not SID.fullmatch(channel_id):
             return
-        if not isinstance(text, str) or not text.strip():
+        # Attachment-only messages are allowed, like attachment prompts.
+        if not isinstance(text, str) or (not text.strip() and not (
+                isinstance(frame.get("attachments"), list)
+                and frame["attachments"])):
             return
         if not isinstance(message_id, str) or not message_id:
             return
@@ -1617,9 +1855,14 @@ class MuseLink(Plugin):
         if any(m.get("id") == message_id
                for m in self.messages.get(sid, [])):
             return
+        # Same store validation as a done frame's attachments.
+        accepted, rejected = self._done_attachments(
+            sid, frame.get("attachments"))
         message = {"seq": self._alloc_seq(sid), "role": "assistant",
-                   "text": text[:REPLY_MAX], "at": time.time(),
-                   "id": message_id}
+                   "text": self._with_rejected_notice(text, rejected),
+                   "at": time.time(), "id": message_id}
+        if accepted:
+            message["attachments"] = accepted
         self._append_message(sid, message)
         self.publish(sid, {"type": "message", "message": message})
         self.publish_event({"type": "message.done", "session": sid,
@@ -1628,5 +1871,7 @@ class MuseLink(Plugin):
                             "channel_id": channel_id,
                             "id": message_id, "seq": message["seq"],
                             "text": message["text"][:500],
-                            "text_length": len(message["text"])})
+                            "text_length": len(message["text"]),
+                            **({"attachments": accepted}
+                               if accepted else {})})
         self.schedule_save()

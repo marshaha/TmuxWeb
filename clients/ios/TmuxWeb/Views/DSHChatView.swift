@@ -407,6 +407,9 @@ struct DSHChatView: View {
     @State private var showQueue = false
     @State private var showTranslateOptions = false
     @State private var failedSends: [String: String] = [:]
+    /// Receipts of a failed send, kept so resend replays the
+    /// same attachment references (409 = expired, re-upload).
+    @State private var failedReceipts: [String: [String]] = [:]
     @State private var runningSince: Date?
     @State private var scrollTarget: String?
     // Plain reference for the same reason: TranslationStore publishes
@@ -435,6 +438,7 @@ struct DSHChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     ChatRowsView(
+                        api: api, provider: provider, sid: session.sid,
                         rows: rows, failedSends: failedSends,
                         replyTranslations: replyTranslations,
                         running: running, stateLabel: stateLabel,
@@ -731,17 +735,33 @@ struct DSHChatView: View {
     }
 
     private func upload(_ urls: [URL]) async {
+        // Fail-closed: no caps.attachments, no upload -- the
+        // composer entry is already hidden in that case.
+        guard caps.attachments else {
+            error = "此对话不支持附件"
+            return
+        }
         uploading = true
         error = nil
         defer { uploading = false }
-        for url in urls.prefix(32 - attachments.count) {
+        // Muse contract: <=8 receipts per message, <=32MiB per
+        // file. dsh keeps its wider 32-attachment composer cap.
+        let limit = isMuse ? 8 : 32
+        if urls.count > limit - attachments.count {
+            error = "每条消息最多 \(limit) 个附件，多余的已忽略"
+        }
+        for url in urls.prefix(max(0, limit - attachments.count)) {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
                 let data = try Data(contentsOf: url)
-                let receipt = try await api.dshUpload(
-                    sid: session.sid, name: url.lastPathComponent,
-                    data: data)
+                if isMuse, data.count > 32 * 1024 * 1024 {
+                    error = "\(url.lastPathComponent) 超过 32 MiB，未上传"
+                    continue
+                }
+                let receipt = try await api.chatUpload(
+                    provider: provider, sid: session.sid,
+                    name: url.lastPathComponent, data: data)
                 attachments.append((url.lastPathComponent, receipt))
             } catch {
                 self.error = "附件上传失败：\(error.localizedDescription)"
@@ -886,8 +906,12 @@ struct DSHChatView: View {
         if !rows.contains(where: {
             $0.messageId == pid && $0.role == "user"
         }) {
+            // Attachment-only send: a placeholder line until
+            // the server echo replaces it with real chips.
+            let shown = text.isEmpty && !receipts.isEmpty
+                ? "已发送 \(receipts.count) 个附件" : text
             rows.append(DSHRow(messageId: pid, role: "user",
-                               text: text, streaming: true))
+                               text: shown, streaming: true))
         }
         sending = true
         error = nil
@@ -896,10 +920,12 @@ struct DSHChatView: View {
                 provider: provider, sid: session.sid, text: text,
                 id: pid, receipts: receipts)
             failedSends[pid] = nil
+            failedReceipts[pid] = nil
             queuedNotice = queued
             if queued { offline = true }
         } catch {
             failedSends[pid] = text
+            failedReceipts[pid] = receipts.isEmpty ? nil : receipts
             self.error = error.localizedDescription
             if !isMuse,
                await api.pluginAvailability(name: "dsh") != .available {
@@ -911,7 +937,10 @@ struct DSHChatView: View {
 
     private func resend(pid: String) {
         guard let text = failedSends[pid] else { return }
-        Task { await performSend(text: text, receipts: [], pid: pid) }
+        let receipts = failedReceipts[pid] ?? []
+        Task {
+            await performSend(text: text, receipts: receipts, pid: pid)
+        }
     }
 }
 
@@ -924,9 +953,13 @@ struct DSHChatView: View {
 // (Markdown parse included), like Chat's MessageRow.
 private struct DSHRowView: View, Equatable {
     static func == (lhs: DSHRowView, rhs: DSHRowView) -> Bool {
-        lhs.row == rhs.row
+        lhs.provider == rhs.provider && lhs.sid == rhs.sid
+            && lhs.row == rhs.row
     }
 
+    let api: APIClient
+    let provider: ChatProvider
+    let sid: String
     let row: DSHRow
     var onFileTap: (DSHFile) -> Void = { _ in }
 
@@ -935,23 +968,30 @@ private struct DSHRowView: View, Equatable {
         case "user":
             HStack {
                 Spacer(minLength: 56)
-                Text(row.text ?? "")
-                    .font(.system(size: 15.5))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    // Solid fill, no material/gradient/shadow:
-                    // dozens of rows must stay cheap to scroll
-                    // and to re-render while streaming.
-                    .background(Color.accentColor.opacity(0.16),
-                                in: RoundedRectangle(cornerRadius: 18,
-                                                     style: .continuous))
+                VStack(alignment: .leading, spacing: 6) {
+                    if let text = row.text, !text.isEmpty {
+                        Text(text).font(.system(size: 15.5))
+                    }
+                    attachmentChips
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                // Solid fill, no material/gradient/shadow:
+                // dozens of rows must stay cheap to scroll
+                // and to re-render while streaming.
+                .background(Color.accentColor.opacity(0.16),
+                            in: RoundedRectangle(cornerRadius: 18,
+                                                 style: .continuous))
             }
         case "assistant":
             // Full Markdown like pane Chat; plain Text left
             // ## / ** / [text](path) raw on screen
             // (2026-12-21 ui12-chat screenshot).
             VStack(alignment: .leading, spacing: 4) {
-                MarkdownView(text: row.text ?? "")
+                if let text = row.text, !text.isEmpty {
+                    MarkdownView(text: text)
+                }
+                attachmentChips
                 fileChips
             }
             .padding(.horizontal, 14)
@@ -983,6 +1023,19 @@ private struct DSHRowView: View, Equatable {
         }
     }
 
+    /// History attachments (user + assistant): image thumbnail
+    /// chips / file chips, bytes fetched lazily per chip --
+    /// the row list itself does no network or decode work.
+    @ViewBuilder
+    private var attachmentChips: some View {
+        if let attachments = row.attachments, !attachments.isEmpty {
+            ForEach(attachments) { attachment in
+                ChatAttachmentChip(api: api, provider: provider,
+                                   sid: sid, attachment: attachment)
+            }
+        }
+    }
+
     @ViewBuilder
     private var fileChips: some View {
         if let files = row.files, !files.isEmpty {
@@ -995,6 +1048,153 @@ private struct DSHRowView: View, Equatable {
                 }
                 .buttonStyle(.plain)
             }
+        }
+    }
+}
+
+/// One history attachment chip, mirroring pane Chat's
+/// AttachmentChip: authenticated bytes via the API client
+/// (cookie/Bearer plumbing), downsampled thumbnail cached by
+/// provider:sid:aid, tap an image to view full-screen, tap a
+/// file to download it into the share sheet.
+private struct ChatAttachmentChip: View {
+    let api: APIClient
+    let provider: ChatProvider
+    let sid: String
+    let attachment: ChatAttachment
+    @State private var thumb: UIImage?
+    @State private var fullImage: UIImage?
+    @State private var shareItem: ShareItem?
+    @State private var showFull = false
+    @State private var loading = false
+    @State private var error: String?
+
+    private struct ShareItem: Identifiable {
+        let url: URL
+        var id: String { url.path }
+    }
+
+    private var cacheKey: String {
+        "chat-attachment:\(provider.rawValue):\(sid):\(attachment.id)"
+    }
+
+    var body: some View {
+        Button {
+            Task { await open() }
+        } label: {
+            HStack(spacing: 6) {
+                if let thumb {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                } else if loading {
+                    ProgressView().frame(width: 44, height: 44)
+                } else {
+                    Image(systemName: attachment.isImage
+                          ? "photo" : "doc")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(attachment.displayName)
+                        .font(.caption).lineLimit(1)
+                    if let size = attachment.size {
+                        Text(SharedFormat.byteCount.string(
+                            fromByteCount: size))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(.quaternary,
+                        in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(attachment.isImage
+            ? "图片 \(attachment.displayName)，点击放大"
+            : "附件 \(attachment.displayName)，点击下载")
+        .task {
+            guard attachment.isImage, thumb == nil else { return }
+            if let cached = ImageDecode.cached(key: cacheKey) {
+                thumb = cached
+                return
+            }
+            guard let data = try? await api.chatAttachmentData(
+                provider: provider, sid: sid,
+                attachmentId: attachment.id),
+                  let image = ImageDecode.downsampled(
+                    data, maxPixel: 320) else { return }
+            ImageDecode.store(image, key: cacheKey)
+            thumb = image
+        }
+        .fullScreenCover(isPresented: $showFull) {
+            if let fullImage {
+                FullScreenImageView(image: fullImage,
+                                    title: attachment.displayName)
+            }
+        }
+        .sheet(item: $shareItem) { item in
+            VStack(spacing: 16) {
+                Text(item.url.lastPathComponent).font(.headline)
+                ShareLink(item: item.url) {
+                    Label("分享 / 保存文件",
+                          systemImage: "square.and.arrow.up")
+                }
+            }
+            .padding()
+            .presentationDetents([.large])
+        }
+        .alert("无法打开", isPresented: Binding(
+            get: { error != nil },
+            set: { if !$0 { error = nil } })) {
+            Button("好") { error = nil }
+        } message: {
+            Text(error ?? "")
+        }
+    }
+
+    private func open() async {
+        loading = true
+        defer { loading = false }
+        do {
+            if attachment.isImage {
+                if fullImage == nil {
+                    let data = try await api.chatAttachmentData(
+                        provider: provider, sid: sid,
+                        attachmentId: attachment.id)
+                    guard let image = ImageDecode.downsampled(data)
+                    else {
+                        error = "图片无法解码：\(attachment.displayName)"
+                        return
+                    }
+                    fullImage = image
+                }
+                showFull = true
+            } else {
+                let data = try await api.chatAttachmentData(
+                    provider: provider, sid: sid,
+                    attachmentId: attachment.id)
+                let dir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("tmuxweb-downloads",
+                                            isDirectory: true)
+                try FileManager.default.createDirectory(
+                    at: dir, withIntermediateDirectories: true)
+                // Attachment names are server/peer supplied:
+                // keep only the last component inside the dir.
+                let name = (attachment.displayName as NSString)
+                    .lastPathComponent
+                let url = dir.appendingPathComponent(
+                    name.isEmpty ? "file" : name)
+                try data.write(to: url)
+                shareItem = ShareItem(url: url)
+            }
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 }
@@ -1558,7 +1758,9 @@ private struct ChatComposerView: View {
 /// menus, or Markdown. Callbacks are excluded from ==.
 private struct ChatRowsView: View, Equatable {
     static func == (lhs: ChatRowsView, rhs: ChatRowsView) -> Bool {
-        lhs.rows == rhs.rows
+        lhs.provider == rhs.provider
+            && lhs.sid == rhs.sid
+            && lhs.rows == rhs.rows
             && lhs.failedSends == rhs.failedSends
             && lhs.replyTranslations == rhs.replyTranslations
             && lhs.running == rhs.running
@@ -1571,6 +1773,9 @@ private struct ChatRowsView: View, Equatable {
             && lhs.canTranslate == rhs.canTranslate
     }
 
+    let api: APIClient
+    let provider: ChatProvider
+    let sid: String
     let rows: [DSHRow]
     let failedSends: [String: String]
     let replyTranslations: [String: String]
@@ -1594,7 +1799,8 @@ private struct ChatRowsView: View, Equatable {
         return LazyVStack(alignment: .leading, spacing: 16) {
             ForEach(rows) { row in
                 VStack(alignment: .leading, spacing: 4) {
-                    DSHRowView(row: row) { file in
+                    DSHRowView(api: api, provider: provider,
+                               sid: sid, row: row) { file in
                         onFileTap(row, file)
                     }.equatable()
                     if let pid = row.messageId,

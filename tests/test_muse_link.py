@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import contextmanager, ExitStack
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1396,3 +1397,367 @@ class MuseChannelTests(TestCase):
                 self.assertEqual((item["id"], item["channel_id"]),
                                  ("juyan-main", None))
                 self.assertEqual(listing["muses"][0]["channels"], [])
+
+
+def upload_attachment(client, sid, data, name="note.txt", token=None,
+                      chunk_sizes=None):
+    """Upload one attachment in chunks; returns (token, last response)."""
+    token = token or str(uuid4())
+    parts, at = [], 0
+    for size in chunk_sizes or [len(data)]:
+        parts.append(data[at:at + size])
+        at += size
+    if at < len(data):
+        parts.append(data[at:])
+    offset, response = 0, None
+    for part in parts:
+        response = client.put(
+            "/api/muse/sessions/%s/uploads/%s" % (sid, token),
+            params={"name": name, "offset": offset, "total": len(data)},
+            content=part, headers=CHAT)
+        offset += len(part)
+    return token, response
+
+
+def attachment_meta(aid, name, mime, data):
+    return {"id": aid, "name": name, "mime": mime, "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def history_messages(client, sid):
+    return client.get("/api/muse/chats/%s/history" % sid).json()["messages"]
+
+
+class MuseAttachmentTests(TestCase):
+    def test_chunked_upload_receipt_idempotent_and_download(self):
+        with muse_app() as (client, data_dir):
+            context, socket, _ = hello(client)
+            with context:
+                data = "hello attachment world".encode()
+                token = str(uuid4())
+                # The same-origin chat header is required, like other writes.
+                refused = client.put(
+                    "/api/muse/sessions/main/uploads/%s" % token,
+                    params={"name": "截图.png", "offset": 0,
+                            "total": len(data)}, content=data)
+                self.assertEqual(refused.status_code, 403)
+                missing = client.put(
+                    "/api/muse/sessions/nope/uploads/%s" % token,
+                    params={"name": "截图.png", "offset": 0,
+                            "total": len(data)},
+                    content=data, headers=CHAT)
+                self.assertEqual(missing.status_code, 404)
+                # A gap in the chunks conflicts with the expected offset.
+                gap = client.put(
+                    "/api/muse/sessions/main/uploads/%s" % token,
+                    params={"name": "截图.png", "offset": 5,
+                            "total": len(data)},
+                    content=data[5:], headers=CHAT)
+                self.assertEqual((gap.status_code, gap.json(),
+                                  gap.headers["x-upload-offset"]),
+                                 (409, {"offset": 0}, "0"))
+                def chunk(offset, part):
+                    return client.put(
+                        "/api/muse/sessions/main/uploads/%s" % token,
+                        params={"name": "截图.png", "offset": offset,
+                                "total": len(data)},
+                        content=part, headers=CHAT)
+                self.assertEqual(chunk(0, data[:5]).json(), {"offset": 5})
+                self.assertEqual(chunk(5, data[5:12]).json(), {"offset": 12})
+                done = chunk(12, data[12:])
+                self.assertEqual(done.status_code, 200, done.text)
+                self.assertEqual(done.json(), {"receipt": token})
+                # Repeating the completion is idempotent.
+                again = client.put(
+                    "/api/muse/sessions/main/uploads/%s" % token,
+                    params={"name": "截图.png", "offset": len(data),
+                            "total": len(data)},
+                    content=b"", headers=CHAT)
+                self.assertEqual(again.json(), {"receipt": token})
+                blob = data_dir / "attachments" / "main" / (token + ".bin")
+                sidecar = data_dir / "attachments" / "main" / (token + ".json")
+                self.assertEqual(blob.read_bytes(), data)
+                meta = json.loads(sidecar.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    {k: meta[k] for k in
+                     ("id", "name", "mime", "size", "sha256")},
+                    attachment_meta(token, "截图.png", "image/png", data))
+                self.assertIsInstance(meta["created"], float)
+                got = client.get(
+                    "/api/muse/sessions/main/attachments/%s" % token)
+                self.assertEqual((got.status_code, got.content),
+                                 (200, data))
+                self.assertTrue(got.headers["content-disposition"]
+                                .startswith("inline; filename*=UTF-8''%E6"))
+                self.assertEqual(
+                    client.get("/api/muse/sessions/main/attachments/%s"
+                               % uuid4()).status_code, 404)
+                self.assertEqual(
+                    client.get("/api/muse/sessions/main/attachments/"
+                               "not-a-uuid").status_code, 404)
+
+    def test_upload_limits_and_bad_names(self):
+        with muse_app() as (client, _):
+            context, socket, _ = hello(client)
+            with context:
+                def put(params, content=b"x"):
+                    return client.put(
+                        "/api/muse/sessions/main/uploads/%s" % uuid4(),
+                        params=params, content=content, headers=CHAT)
+                oversize = put({"name": "big.bin", "offset": 0,
+                                "total": 32 * 1024 * 1024 + 1})
+                self.assertEqual(oversize.status_code, 413)
+                chunk_past_total = put({"name": "a.txt", "offset": 0,
+                                        "total": 4}, content=b"12345")
+                self.assertEqual(chunk_past_total.status_code, 413)
+                big_chunk = put({"name": "a.txt", "offset": 0,
+                                 "total": 8 * 1024 * 1024},
+                                content=b"x" * (4 * 1024 * 1024 + 1))
+                self.assertEqual(big_chunk.status_code, 413)
+                for name in ("../evil.txt", "a/b.txt", "a\\b.txt", "..", ".",
+                             "bad\x01name.txt", "x" * 256, ""):
+                    refused = put({"name": name, "offset": 0, "total": 1})
+                    self.assertEqual(refused.status_code, 422, name)
+                too_many = client.post(
+                    "/api/muse/sessions/main/messages", headers=CHAT,
+                    json={"id": str(uuid4()), "text": "x",
+                          "receipts": [str(uuid4()) for _ in range(9)]})
+                self.assertEqual(too_many.status_code, 422)
+
+    def test_send_with_receipts_frame_history_and_cross_session_409(self):
+        with muse_app() as (client, _):
+            context, socket, _ = hello(client)
+            with context:
+                data = b"attachment body"
+                token, done = upload_attachment(client, "main", data)
+                self.assertEqual(done.json(), {"receipt": token})
+                meta = attachment_meta(token, "note.txt", "text/plain", data)
+                other = client.post("/api/muse/sessions", headers=CHAT,
+                                    json={"title": "别的会话"}).json()["session"]
+                crossed = client.post(
+                    "/api/muse/sessions/%s/messages" % other, headers=CHAT,
+                    json={"id": str(uuid4()), "text": "看附件",
+                          "receipts": [token]})
+                self.assertEqual(crossed.status_code, 409)
+                unknown = client.post(
+                    "/api/muse/sessions/main/messages", headers=CHAT,
+                    json={"id": str(uuid4()), "text": "看附件",
+                          "receipts": [str(uuid4())]})
+                self.assertEqual(unknown.status_code, 409)
+                prompt_id = str(uuid4())
+                sent = client.post(
+                    "/api/muse/sessions/main/messages", headers=CHAT,
+                    json={"id": prompt_id, "text": "看附件",
+                          "receipts": [token]})
+                self.assertEqual(sent.json(),
+                                 {"queued": False, "id": prompt_id})
+                frame = socket.receive_json()
+                self.assertEqual(frame["attachments"], [meta])
+                socket.send_json({"type": "done", "session": "main",
+                                  "id": prompt_id, "text": "看到了"})
+                messages = wait_for(
+                    lambda: len(history_messages(client, "main")) == 2
+                    and history_messages(client, "main"),
+                    description="settled history")
+                self.assertEqual(messages[0]["attachments"], [meta])
+                self.assertNotIn("attachments", messages[1])
+
+    def test_empty_text_with_receipts_and_without(self):
+        with muse_app() as (client, _):
+            context, socket, _ = hello(client)
+            with context:
+                token, _ = upload_attachment(client, "main", b"only file")
+                prompt_id = str(uuid4())
+                # chat.* send surface, text omitted entirely.
+                sent = client.post(
+                    "/api/muse/chats/main/send", headers=CHAT,
+                    json={"id": prompt_id, "receipts": [token]})
+                self.assertEqual(sent.status_code, 200, sent.text)
+                frame = socket.receive_json()
+                self.assertEqual(frame["text"], "")
+                self.assertEqual([a["id"] for a in frame["attachments"]],
+                                 [token])
+                socket.send_json({"type": "done", "session": "main",
+                                  "id": prompt_id, "text": "收到文件"})
+                wait_for(lambda: len(history_messages(client, "main")) == 2,
+                         description="attachment-only turn settles")
+                for path, body in (
+                        ("/api/muse/sessions/main/messages",
+                         {"id": str(uuid4()), "text": ""}),
+                        ("/api/muse/chats/main/send",
+                         {"id": str(uuid4()), "text": "  "})):
+                    refused = client.post(path, headers=CHAT, json=body)
+                    self.assertEqual(refused.status_code, 422, path)
+
+    def test_offline_queue_persists_attachments(self):
+        with muse_app() as (client, data_dir):
+            sid = client.post("/api/muse/sessions", headers=CHAT,
+                              json={"title": "离线附件"}).json()["session"]
+            data = b"queued file"
+            token, _ = upload_attachment(client, sid, data)
+            meta = attachment_meta(token, "note.txt", "text/plain", data)
+            prompt_id = str(uuid4())
+            sent = client.post(
+                "/api/muse/sessions/%s/messages" % sid, headers=CHAT,
+                json={"id": prompt_id, "text": "离线看",
+                      "receipts": [token]})
+            self.assertEqual(sent.json(), {"queued": True, "id": prompt_id})
+            state = read_state(data_dir)
+            self.assertEqual(state["queue"][0]["attachments"], [meta])
+            self.assertEqual(state["messages"][sid][0]["attachments"],
+                             [meta])
+            context, socket, ok = hello(client)
+            with context:
+                self.assertEqual(ok["queued"], 1)
+                frame = socket.receive_json()
+                self.assertEqual((frame["session"], frame["attachments"]),
+                                 (sid, [meta]))
+                socket.send_json({"type": "done", "session": sid,
+                                  "id": prompt_id, "text": "上线看到了"})
+                wait_for(lambda: (read_state(data_dir) or {}).get("queue")
+                         == [], description="queue drained")
+
+    def test_link_pull_token_auth(self):
+        with muse_app() as (client, _):
+            context, socket, _ = hello(client)
+            with context:
+                data = b"pull me"
+                token, _ = upload_attachment(client, "main", data)
+                path = "/api/muse/link/attachments/main/%s" % token
+                self.assertEqual(client.get(path).status_code, 403)
+                self.assertEqual(client.get(
+                    path, headers={"x-muse-link-token": "wrong"}
+                ).status_code, 403)
+                got = client.get(path,
+                                 headers={"x-muse-link-token": TOKEN})
+                self.assertEqual((got.status_code, got.content),
+                                 (200, data))
+                self.assertEqual(client.get(
+                    "/api/muse/link/attachments/main/%s" % uuid4(),
+                    headers={"x-muse-link-token": TOKEN}).status_code, 404)
+                self.assertEqual(client.get(
+                    "/api/muse/link/attachments/nope/%s" % token,
+                    headers={"x-muse-link-token": TOKEN}).status_code, 404)
+                self.assertEqual(client.get(
+                    "/api/muse/link/attachments/nope/%s" % token,
+                    headers={"x-muse-link-token": "wrong"}).status_code, 403)
+        # Per-Muse tokens: only the owning Muse's token (or shared) pulls.
+        with muse_app(token=None, tokens={"alice": "alice-secret",
+                                          "bob": "bob-secret"}) as (client, _):
+            context, socket, _ = hello(client, token="alice-secret",
+                                       muse_id="alice")
+            with context:
+                data = b"alice file"
+                token, _ = upload_attachment(client, "alice-main", data)
+                path = "/api/muse/link/attachments/alice-main/%s" % token
+                self.assertEqual(client.get(
+                    path, headers={"x-muse-link-token": "bob-secret"}
+                ).status_code, 403)
+                got = client.get(
+                    path, headers={"x-muse-link-token": "alice-secret"})
+                self.assertEqual((got.status_code, got.content),
+                                 (200, data))
+
+    def test_agent_outbound_upload_and_done_mounts(self):
+        with muse_app() as (client, _):
+            context, socket, _ = hello(client)
+            with context:
+                prompt_id = str(uuid4())
+                client.post("/api/muse/sessions/main/messages",
+                            headers=CHAT,
+                            json={"id": prompt_id, "text": "给我报告"})
+                self.assertNotIn("attachments", socket.receive_json())
+                data = b"%PDF-fake"
+                aid = str(uuid4())
+                refused = client.put(
+                    "/api/muse/link/attachments/main/%s" % aid,
+                    params={"name": "报告.pdf"}, content=data,
+                    headers={"x-muse-link-token": "wrong"})
+                self.assertEqual(refused.status_code, 403)
+                put = client.put(
+                    "/api/muse/link/attachments/main/%s" % aid,
+                    params={"name": "报告.pdf"}, content=data,
+                    headers={"x-muse-link-token": TOKEN})
+                self.assertEqual(put.status_code, 200, put.text)
+                meta = attachment_meta(aid, "报告.pdf",
+                                       "application/pdf", data)
+                self.assertEqual(put.json(), meta)
+                socket.send_json({"type": "done", "session": "main",
+                                  "id": prompt_id, "text": "报告好了",
+                                  "attachments": [meta]})
+                messages = wait_for(
+                    lambda: len(history_messages(client, "main")) == 2
+                    and history_messages(client, "main"),
+                    description="done with attachment settles")
+                self.assertEqual(messages[1]["text"], "报告好了")
+                self.assertEqual(messages[1]["attachments"], [meta])
+                got = client.get(
+                    "/api/muse/sessions/main/attachments/%s" % aid)
+                self.assertEqual((got.status_code, got.content),
+                                 (200, data))
+                self.assertTrue(got.headers["content-disposition"]
+                                .startswith("attachment; filename*=UTF-8''"))
+
+    def test_done_bad_sha_and_cross_session_rejected_with_notice(self):
+        with muse_app() as (client, _):
+            context, socket, _ = hello(client)
+            with context:
+                other = client.post("/api/muse/sessions", headers=CHAT,
+                                    json={"title": "别的"}).json()["session"]
+                other_data = b"other session file"
+                other_token, _ = upload_attachment(
+                    client, other, other_data, name="other.txt")
+                other_meta = attachment_meta(
+                    other_token, "other.txt", "text/plain", other_data)
+                data = b"real file"
+                aid = str(uuid4())
+                put = client.put(
+                    "/api/muse/link/attachments/main/%s" % aid,
+                    params={"name": "real.txt"}, content=data,
+                    headers={"x-muse-link-token": TOKEN})
+                self.assertEqual(put.status_code, 200, put.text)
+                prompt_id = str(uuid4())
+                client.post("/api/muse/sessions/main/messages",
+                            headers=CHAT,
+                            json={"id": prompt_id, "text": "发文件"})
+                socket.receive_json()
+                socket.send_json({
+                    "type": "done", "session": "main", "id": prompt_id,
+                    "text": "发了",
+                    "attachments": [
+                        dict(put.json(), sha256="0" * 64), other_meta]})
+                messages = wait_for(
+                    lambda: len(history_messages(client, "main")) == 2
+                    and history_messages(client, "main"),
+                    description="done with bad attachments settles")
+                reply = messages[1]
+                self.assertNotIn("attachments", reply)
+                self.assertTrue(reply["text"].startswith("发了"))
+                self.assertIn("附件未接收", reply["text"])
+                self.assertIn("real.txt", reply["text"])
+                self.assertIn("other.txt", reply["text"])
+
+    def test_channel_message_frame_attachments(self):
+        with muse_app() as (client, _):
+            context, socket, _ = hello(client, channels=[{
+                "channel_id": "side-1", "kind": "side_chat",
+                "title": "支线"}])
+            with context:
+                sid = next(i["id"] for i in
+                           client.get("/api/muse/sessions").json()["items"]
+                           if i["channel_id"] == "side-1")
+                data = b"side file"
+                aid = str(uuid4())
+                put = client.put(
+                    "/api/muse/link/attachments/%s/%s" % (sid, aid),
+                    params={"name": "side.txt"}, content=data,
+                    headers={"x-muse-link-token": TOKEN})
+                self.assertEqual(put.status_code, 200, put.text)
+                socket.send_json({
+                    "type": "message", "channel_id": "side-1",
+                    "session": sid, "id": "msg-1", "text": "",
+                    "attachments": [put.json()]})
+                messages = wait_for(
+                    lambda: history_messages(client, sid),
+                    description="channel attachment message lands")
+                self.assertEqual(messages[0]["attachments"], [put.json()])

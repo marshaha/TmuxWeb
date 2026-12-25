@@ -8,6 +8,7 @@ Run:  python3 -m unittest discover -s clients/muse-link/tests -v
 
 import base64
 import hashlib
+import http.server
 import importlib.util
 import json
 import os
@@ -151,7 +152,10 @@ class RegistrationTest(unittest.TestCase):
         caps = frame["chat_capabilities"]
         self.assertFalse(caps["terminal"])
         self.assertTrue(caps["interrupt"])
-        self.assertFalse(caps["attachments"])
+        # Attachments ride HTTP beside the WS connection; the files
+        # browser cap stays off.
+        self.assertTrue(caps["attachments"])
+        self.assertFalse(caps["files"])
         # Read-only model label: shown by default, never switchable.
         self.assertTrue(caps["model_label"])
         self.assertFalse(caps["model_switch"])
@@ -1317,6 +1321,705 @@ class HookTest(unittest.TestCase):
             self.assertEqual(result["payload"]["inbox"],
                              str(home / "inbox"))
             self.assertNotIn("channel_id", result["payload"])
+
+
+class AttachmentTest(ChannelHelpers, unittest.TestCase):
+    """Attachments both ways: HTTP transfer beside the WS connection,
+    verified inbound landing, outbound upload + failure notes."""
+
+    @staticmethod
+    def meta(data, name="pic.png", mime="image/png", aid="att-1"):
+        return {"id": aid, "name": name, "mime": mime,
+                "size": len(data),
+                "sha256": hashlib.sha256(data).hexdigest()}
+
+    def make_bridge(self, home, channels=None, download_fn=None,
+                    upload_fn=None):
+        if channels is not None:
+            self.write_registry(home, channels)
+        return daemon.FileBridge(
+            Path(home), pool_target=0,
+            download_fn=download_fn, upload_fn=upload_fn)
+
+    # -- derivation / sanitising / wiring ---------------------------------
+    def test_http_base_derivation(self):
+        cases = {
+            "wss://tmux.example.test/api/muse/link/ws":
+                "https://tmux.example.test",
+            "ws://127.0.0.1:8080/api/muse/link/ws":
+                "http://127.0.0.1:8080",
+            "wss://tmux.example.test/prefix/api/muse/link/ws":
+                "https://tmux.example.test/prefix",
+            "wss://tmux.example.test/api/muse/link/ws/":
+                "https://tmux.example.test",
+            # Legacy default URL (no /ws) derives to the same base.
+            "wss://tmux.122990.xyz/api/muse/link":
+                "https://tmux.122990.xyz",
+            "ws://[::1]:9000/api/muse/link/ws": "http://[::1]:9000",
+        }
+        for url, expected in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(daemon.http_base_from_ws_url(url),
+                                 expected)
+        for bad in ("https://x.test/api/muse/link/ws", "ftp://x.test/",
+                    "ws:///api/muse/link/ws"):
+            with self.subTest(url=bad):
+                with self.assertRaises(ValueError):
+                    daemon.http_base_from_ws_url(bad)
+
+    def test_daemon_wires_http_base_and_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = daemon.Config(
+                url="wss://tmux.example.test/api/muse/link/ws",
+                token="link-token", home=Path(tmp), agent="muse",
+                muse_id="muse-a", name="巨妍")
+            instance = daemon.Daemon(config)
+            self.assertEqual(instance.bridge.attachment_http_base,
+                             "https://tmux.example.test")
+            self.assertEqual(instance.bridge._attachment_token,
+                             "link-token")
+
+    def test_sanitize_attachment_name(self):
+        self.assertEqual(
+            daemon.sanitize_attachment_name("../../etc/passwd"),
+            "passwd")
+        self.assertEqual(
+            daemon.sanitize_attachment_name("a/b/c.png"), "c.png")
+        self.assertEqual(
+            daemon.sanitize_attachment_name("a\\b\\c.png"), "c.png")
+        self.assertEqual(
+            daemon.sanitize_attachment_name("报告.pdf"), "报告.pdf")
+        for bad in ("..", ".", "", "dir/", "bad\x01name", "a\nb",
+                    None, 42):
+            with self.subTest(name=bad):
+                with self.assertRaises(ValueError):
+                    daemon.sanitize_attachment_name(bad)
+
+    # -- inbound -----------------------------------------------------------
+    def test_inbound_main_chat_lands_under_home_attachments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = b"\x89PNG-fake"
+            calls = []
+
+            def download(session, aid):
+                calls.append((session, aid))
+                return data
+
+            bridge = self.make_bridge(tmp, download_fn=download)
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "sess-1", "text": "看图",
+                 "attachments": [self.meta(data)]}, sent.append)
+            self.assertEqual(calls, [("sess-1", "att-1")])
+            landed = Path(tmp) / "attachments" / "job-1" / "pic.png"
+            self.assertEqual(landed.read_bytes(), data)
+            record = json.loads((Path(tmp) / "inbox" / "job-1.json")
+                                .read_text(encoding="utf-8"))
+            self.assertEqual(record["attachments"], [{
+                "name": "pic.png", "mime": "image/png",
+                "size": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "path": str(landed)}])
+            self.assertEqual([f["type"] for f in sent], ["ack", "state"])
+            for frame in sent:
+                self.assertNotIn("channel_id", frame)
+
+    def test_inbound_channel_lands_under_channel_attachments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = b"channel-bytes"
+            bridge = self.make_bridge(
+                tmp, {"chan-1": self.channel_entry()},
+                download_fn=lambda session, aid: data)
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "sess-c", "text": "看附件",
+                 "channel_id": "chan-1",
+                 "attachments": [self.meta(data, name="a.txt",
+                                           mime="text/plain")]},
+                sent.append)
+            landed = (Path(tmp) / "channels" / "chan-1" / "attachments"
+                      / "job-1" / "a.txt")
+            self.assertEqual(landed.read_bytes(), data)
+            self.assertFalse((Path(tmp) / "attachments").exists())
+            record = json.loads(
+                (Path(tmp) / "channels" / "chan-1" / "inbox"
+                 / "job-1.json").read_text(encoding="utf-8"))
+            self.assertEqual(record["attachments"][0]["path"],
+                             str(landed))
+
+    def test_inbound_no_attachments_shape_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp)
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "s", "text": "hi"},
+                sent.append)
+            record = json.loads((Path(tmp) / "inbox" / "job-1.json")
+                                .read_text(encoding="utf-8"))
+            self.assertNotIn("attachments", record)
+            (Path(tmp) / "outbox" / "job-1.done").write_text(
+                "答", encoding="utf-8")
+            sent.clear()
+            bridge.poll(sent.append)
+            self.assertEqual(sent[0]["type"], "done")
+            self.assertNotIn("attachments", sent[0])
+            # An explicit empty list is also "no attachments".
+            bridge.handle_prompt(
+                {"id": "job-2", "session": "s", "text": "hi",
+                 "attachments": []}, sent.append)
+            record = json.loads((Path(tmp) / "inbox" / "job-2.json")
+                                .read_text(encoding="utf-8"))
+            self.assertNotIn("attachments", record)
+
+    def test_inbound_duplicate_names_deduped_and_traversal_stripped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blobs = {"a1": b"one", "a2": b"two", "a3": b"three"}
+            bridge = self.make_bridge(
+                tmp, download_fn=lambda session, aid: blobs[aid])
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "s", "text": "x",
+                 "attachments": [
+                     self.meta(b"one", name="../../a.txt",
+                               mime="text/plain", aid="a1"),
+                     self.meta(b"two", name="a.txt",
+                               mime="text/plain", aid="a2"),
+                     self.meta(b"three", name="dir\\a.txt",
+                               mime="text/plain", aid="a3"),
+                 ]}, sent.append)
+            dest = Path(tmp) / "attachments" / "job-1"
+            self.assertEqual(sorted(p.name for p in dest.iterdir()),
+                             ["a-1.txt", "a-2.txt", "a.txt"])
+            self.assertEqual((dest / "a.txt").read_bytes(), b"one")
+            self.assertEqual((dest / "a-1.txt").read_bytes(), b"two")
+            self.assertEqual((dest / "a-2.txt").read_bytes(), b"three")
+            record = json.loads((Path(tmp) / "inbox" / "job-1.json")
+                                .read_text(encoding="utf-8"))
+            self.assertEqual(
+                [a["name"] for a in record["attachments"]],
+                ["a.txt", "a-1.txt", "a-2.txt"])
+
+    def test_inbound_sha_mismatch_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = b"real-bytes"
+            calls = []
+
+            def download(session, aid):
+                calls.append(aid)
+                return data
+
+            bridge = self.make_bridge(tmp, download_fn=download)
+            meta = self.meta(data)
+            meta["sha256"] = hashlib.sha256(b"other").hexdigest()
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "sess-1", "text": "x",
+                 "attachments": [meta]}, sent.append)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["type"], "error")
+            self.assertEqual(sent[0]["session"], "sess-1")
+            self.assertEqual(sent[0]["id"], "job-1")
+            self.assertIn("sha256 校验不符", sent[0]["error"])
+            self.assertNotIn("channel_id", sent[0])
+            # Retried once, then rejected: no inbox, no job, no file.
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(bridge.jobs, {})
+            self.assertEqual(list((Path(tmp) / "inbox").glob("*.json")),
+                             [])
+            self.assertFalse(
+                (Path(tmp) / "attachments" / "job-1").exists())
+
+    def test_inbound_size_mismatch_and_second_failure_cleans_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blobs = {"a1": b"one", "a2": b"two"}
+            bridge = self.make_bridge(
+                tmp, download_fn=lambda session, aid: blobs[aid])
+            bad = self.meta(b"two", name="b.txt", mime="text/plain",
+                            aid="a2")
+            bad["size"] = 99
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "s", "text": "x",
+                 "channel_id": None,
+                 "attachments": [
+                     self.meta(b"one", name="a.txt",
+                               mime="text/plain", aid="a1"),
+                     bad]}, sent.append)
+            self.assertEqual([f["type"] for f in sent], ["error"])
+            self.assertIn("大小校验不符", sent[0]["error"])
+            self.assertEqual(bridge.jobs, {})
+            self.assertEqual(list((Path(tmp) / "inbox").glob("*.json")),
+                             [])
+            # The first, good file was removed again with the job.
+            self.assertFalse(
+                (Path(tmp) / "attachments" / "job-1").exists())
+
+    def test_inbound_over_limits_rejected_without_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+            bridge = self.make_bridge(
+                tmp,
+                download_fn=lambda s, a: calls.append(a) or b"x")
+            sent = []
+            many = [self.meta(b"x", name=f"f{i}.txt",
+                              mime="text/plain", aid=f"a{i}")
+                    for i in range(daemon.MAX_ATTACHMENTS + 1)]
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "s", "text": "x",
+                 "attachments": many}, sent.append)
+            self.assertEqual([f["type"] for f in sent], ["error"])
+            self.assertIn("超过数量上限", sent[0]["error"])
+            big = self.meta(b"x")
+            big["size"] = daemon.MAX_ATTACHMENT_SIZE + 1
+            sent.clear()
+            bridge.handle_prompt(
+                {"id": "job-2", "session": "s", "text": "x",
+                 "attachments": [big]}, sent.append)
+            self.assertEqual([f["type"] for f in sent], ["error"])
+            self.assertIn("超过大小上限", sent[0]["error"])
+            self.assertEqual(calls, [])
+            self.assertEqual(bridge.jobs, {})
+            self.assertEqual(list((Path(tmp) / "inbox").glob("*.json")),
+                             [])
+
+    def test_inbound_bad_name_rejected_without_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+            bridge = self.make_bridge(
+                tmp,
+                download_fn=lambda s, a: calls.append(a) or b"x")
+            for name in ("..", "bad\x01name"):
+                sent = []
+                bridge.handle_prompt(
+                    {"id": "job-1", "session": "s", "text": "x",
+                     "attachments": [self.meta(b"x", name=name)]},
+                    sent.append)
+                self.assertEqual([f["type"] for f in sent], ["error"])
+                self.assertIn("文件名不合法", sent[0]["error"])
+            self.assertEqual(calls, [])
+            self.assertEqual(list((Path(tmp) / "inbox").glob("*.json")),
+                             [])
+
+    def test_inbound_download_retry_then_success_and_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = b"flaky"
+            attempts = []
+
+            def flaky(session, aid):
+                attempts.append(aid)
+                if len(attempts) == 1:
+                    raise daemon.AttachmentError("HTTP 502")
+                return data
+
+            bridge = self.make_bridge(tmp, download_fn=flaky)
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "s", "text": "x",
+                 "attachments": [self.meta(data)]}, sent.append)
+            self.assertEqual([f["type"] for f in sent],
+                             ["ack", "state"])
+            self.assertEqual(len(attempts), 2)
+
+            def always_fail(session, aid):
+                raise daemon.AttachmentError("HTTP 404")
+
+            bridge = self.make_bridge(tmp, download_fn=always_fail)
+            sent.clear()
+            bridge.handle_prompt(
+                {"id": "job-2", "session": "s", "text": "x",
+                 "attachments": [self.meta(data)]}, sent.append)
+            self.assertEqual([f["type"] for f in sent], ["error"])
+            self.assertIn("下载失败", sent[0]["error"])
+            self.assertIn("HTTP 404", sent[0]["error"])
+            self.assertFalse((Path(tmp) / "inbox" / "job-2.json")
+                             .exists())
+
+    # -- outbound ----------------------------------------------------------
+    def test_outbound_done_json_uploads_and_assembles_meta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            uploads = []
+
+            def upload(session, aid, name, data, mime):
+                uploads.append((session, aid, name, data, mime))
+                return {}
+
+            bridge = self.make_bridge(tmp, upload_fn=upload)
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "sess-1", "text": "画图"},
+                sent.append)
+            pic = Path(tmp) / "out.png"
+            pic.write_bytes(b"png-bytes")
+            note = Path(tmp) / "note.txt"
+            note.write_text("说明", encoding="utf-8")
+            (Path(tmp) / "outbox" / "job-1.done").write_text(
+                json.dumps({"text": "好了",
+                            "attachments": [str(pic), "note.txt"]},
+                           ensure_ascii=False), encoding="utf-8")
+            sent.clear()
+            bridge.poll(sent.append)
+            self.assertEqual([f["type"] for f in sent],
+                             ["done", "state"])
+            done = sent[0]
+            self.assertEqual(done["text"], "好了")
+            self.assertEqual(len(done["attachments"]), 2)
+            first, second = done["attachments"]
+            uuid.UUID(first["id"])  # aid is a uuid4 string
+            self.assertEqual(first["name"], "out.png")
+            self.assertEqual(first["mime"], "image/png")
+            self.assertEqual(first["size"], len(b"png-bytes"))
+            self.assertEqual(first["sha256"],
+                             hashlib.sha256(b"png-bytes").hexdigest())
+            self.assertEqual(second["name"], "note.txt")
+            self.assertEqual(second["mime"], "text/plain")
+            # Relative path resolved against the daemon home.
+            self.assertEqual([u[0] for u in uploads],
+                             ["sess-1", "sess-1"])
+            self.assertEqual(uploads[1][3], "说明".encode())
+            self.assertEqual(uploads[0][1], first["id"])
+            self.assertEqual(bridge.jobs, {})
+
+    def test_outbound_server_meta_merged_mime_stays_local(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def upload(session, aid, name, data, mime):
+                return {"id": "server-id", "name": "srv.png",
+                         "mime": "text/plain", "size": 999,
+                         "sha256": "a" * 64}
+
+            bridge = self.make_bridge(tmp, upload_fn=upload)
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "s", "text": "x"},
+                sent.append)
+            pic = Path(tmp) / "out.png"
+            pic.write_bytes(b"png")
+            (Path(tmp) / "outbox" / "job-1.done").write_text(
+                json.dumps({"text": "t",
+                            "attachments": [str(pic)]}),
+                encoding="utf-8")
+            sent.clear()
+            bridge.poll(sent.append)
+            self.assertEqual(sent[0]["attachments"], [{
+                "id": "server-id", "name": "srv.png",
+                "mime": "image/png", "size": 999, "sha256": "a" * 64}])
+
+    def test_outbound_channel_relative_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            uploads = []
+
+            def upload(session, aid, name, data, mime):
+                uploads.append((name, data))
+                return {}
+
+            bridge = self.make_bridge(
+                tmp, {"chan-1": self.channel_entry()},
+                upload_fn=upload)
+            chan_dir = Path(tmp) / "channels" / "chan-1"
+            (chan_dir / "both.txt").write_text("channel",
+                                               encoding="utf-8")
+            (Path(tmp) / "both.txt").write_text("home",
+                                                encoding="utf-8")
+            (Path(tmp) / "home-only.txt").write_text("home-only",
+                                                     encoding="utf-8")
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "sess-c", "text": "x",
+                 "channel_id": "chan-1"}, sent.append)
+            (chan_dir / "outbox" / "job-1.done").write_text(
+                json.dumps({"text": "t", "attachments": [
+                    "both.txt", "home-only.txt"]}), encoding="utf-8")
+            sent.clear()
+            bridge.poll(sent.append)
+            done = sent[0]
+            self.assertEqual(done["channel_id"], "chan-1")
+            self.assertEqual(len(done["attachments"]), 2)
+            # Channel dir wins for the shared name; home is the
+            # fallback for names only present there.
+            self.assertEqual(uploads, [("both.txt", b"channel"),
+                                       ("home-only.txt",
+                                        b"home-only")])
+
+    def test_outbound_failures_note_and_done_still_sent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            upload_calls = []
+
+            def upload(session, aid, name, data, mime):
+                upload_calls.append(name)
+                raise RuntimeError("boom")
+
+            bridge = self.make_bridge(tmp, upload_fn=upload)
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "s", "text": "x"},
+                sent.append)
+            big = Path(tmp) / "big.bin"
+            with big.open("wb") as fh:
+                fh.truncate(daemon.MAX_ATTACHMENT_SIZE + 1)
+            present = Path(tmp) / "present.txt"
+            present.write_text("here", encoding="utf-8")
+            (Path(tmp) / "outbox" / "job-1.done").write_text(
+                json.dumps({"text": "正文", "attachments": [
+                    "missing.txt", str(big), str(present)]}),
+                encoding="utf-8")
+            sent.clear()
+            bridge.poll(sent.append)
+            self.assertEqual([f["type"] for f in sent],
+                             ["done", "state"])
+            done = sent[0]
+            self.assertNotIn("attachments", done)  # all failed
+            self.assertTrue(done["text"].startswith("正文"))
+            self.assertIn("[附件发送失败：missing.txt"
+                          "（文件不存在或不可读）]", done["text"])
+            self.assertIn("超过单个附件 32MiB 上限", done["text"])
+            self.assertIn("上传失败：boom", done["text"])
+            # Only the present file reached upload, retried once.
+            self.assertEqual(upload_calls,
+                             ["present.txt", "present.txt"])
+            self.assertEqual(bridge.jobs, {})
+
+    def test_outbound_mixed_success_and_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(
+                tmp, upload_fn=lambda *args: {})
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "s", "text": "x"},
+                sent.append)
+            good = Path(tmp) / "good.txt"
+            good.write_text("ok", encoding="utf-8")
+            (Path(tmp) / "outbox" / "job-1.done").write_text(
+                json.dumps({"text": "正文", "attachments": [
+                    str(good), "nope.txt"]}), encoding="utf-8")
+            sent.clear()
+            bridge.poll(sent.append)
+            done = sent[0]
+            self.assertEqual(len(done["attachments"]), 1)
+            self.assertEqual(done["attachments"][0]["name"],
+                             "good.txt")
+            self.assertTrue(done["text"].endswith(
+                "[附件发送失败：nope.txt（文件不存在或不可读）]"))
+
+    def test_outbound_over_count_limit_skips_excess(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            uploads = []
+            bridge = self.make_bridge(
+                tmp,
+                upload_fn=lambda s, a, n, d, m: uploads.append(n)
+                or {})
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "s", "text": "x"},
+                sent.append)
+            paths = []
+            for i in range(daemon.MAX_ATTACHMENTS + 1):
+                path = Path(tmp) / f"f{i}.txt"
+                path.write_text(str(i), encoding="utf-8")
+                paths.append(str(path))
+            (Path(tmp) / "outbox" / "job-1.done").write_text(
+                json.dumps({"text": "t", "attachments": paths}),
+                encoding="utf-8")
+            sent.clear()
+            bridge.poll(sent.append)
+            done = sent[0]
+            self.assertEqual(len(done["attachments"]),
+                             daemon.MAX_ATTACHMENTS)
+            self.assertEqual(len(uploads), daemon.MAX_ATTACHMENTS)
+            self.assertIn("超过最多 8 个附件上限", done["text"])
+
+    def test_outbound_invalid_attachments_value_noted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp, upload_fn=lambda *a: {})
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "s", "text": "x"},
+                sent.append)
+            (Path(tmp) / "outbox" / "job-1.done").write_text(
+                json.dumps({"text": "正文",
+                            "attachments": "not-a-list"}),
+                encoding="utf-8")
+            sent.clear()
+            bridge.poll(sent.append)
+            self.assertNotIn("attachments", sent[0])
+            self.assertIn("attachments 必须是路径数组",
+                          sent[0]["text"])
+
+    # -- proactive send ------------------------------------------------------
+    def test_send_with_attachments_uploads_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            uploads = []
+
+            def upload(session, aid, name, data, mime):
+                uploads.append((session, name, data, mime))
+                return {}
+
+            bridge = self.make_bridge(
+                tmp, {"chan-1": self.channel_entry()},
+                upload_fn=upload)
+            chan_dir = Path(tmp) / "channels" / "chan-1"
+            (chan_dir / "chart.png").write_bytes(b"chart")
+            send_dir = chan_dir / "outbox" / "send"
+            (send_dir / "msg-1.json").write_text(json.dumps({
+                "session": "sess-c", "text": "看图",
+                "attachments": ["chart.png"]}), encoding="utf-8")
+            # Attachment-only send (empty text) is allowed too.
+            (send_dir / "msg-2.json").write_text(json.dumps({
+                "session": "sess-c",
+                "attachments": ["chart.png"]}), encoding="utf-8")
+            sent = []
+            bridge.poll(sent.append)
+            self.assertEqual([f["type"] for f in sent],
+                             ["message", "message"])
+            self.assertEqual(sent[0]["text"], "看图")
+            self.assertEqual(len(sent[0]["attachments"]), 1)
+            self.assertEqual(sent[0]["attachments"][0]["name"],
+                             "chart.png")
+            self.assertEqual(sent[0]["attachments"][0]["mime"],
+                             "image/png")
+            self.assertEqual(sent[1]["text"], "")
+            self.assertEqual(len(sent[1]["attachments"]), 1)
+            self.assertEqual(uploads[0],
+                             ("sess-c", "chart.png", b"chart",
+                              "image/png"))
+            self.assertEqual(list(send_dir.glob("*.json")), [])
+
+    def test_send_attachment_failure_noted_message_still_sent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(
+                tmp, {"chan-1": self.channel_entry()},
+                upload_fn=lambda *args: {})
+            send_dir = (Path(tmp) / "channels" / "chan-1" / "outbox"
+                        / "send")
+            # No session: the upload URL cannot be built, so the file
+            # is skipped with a note; the message still goes out.
+            (send_dir / "msg-1.json").write_text(json.dumps({
+                "text": "主动消息",
+                "attachments": ["chart.png"]}), encoding="utf-8")
+            sent = []
+            bridge.poll(sent.append)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["type"], "message")
+            self.assertNotIn("attachments", sent[0])
+            self.assertIn("缺少 session，无法上传附件",
+                          sent[0]["text"])
+            self.assertEqual(list(send_dir.glob("*.json")), [])
+
+    # -- real HTTP transfer (local fake server / proxy) ----------------------
+    def test_http_transfer_against_local_server(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                seen.append(("GET", self.path,
+                             self.headers.get("X-Muse-Link-Token")))
+                if "missing" in self.path:
+                    self.send_response(404)
+                    self.end_headers()
+                    self.wfile.write(b"nope")
+                    return
+                body = b"hello-bytes"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_PUT(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length)
+                seen.append(("PUT", self.path,
+                             self.headers.get("X-Muse-Link-Token"),
+                             self.headers.get("Content-Type"), body))
+                payload = json.dumps({
+                    "id": "srv-id", "name": "a b.png",
+                    "mime": "image/png", "size": len(body),
+                    "sha256": hashlib.sha256(body).hexdigest(),
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
+                                                 Handler)
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        env = {"HTTPS_PROXY": "", "https_proxy": "",
+               "HTTP_PROXY": "", "http_proxy": "",
+               "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+        try:
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            with unittest.mock.patch.dict(os.environ, env):
+                data = daemon.download_attachment(
+                    base, "tok-1", "sess 1", "att-1")
+                self.assertEqual(data, b"hello-bytes")
+                meta = daemon.upload_attachment(
+                    base, "tok-1", "sess 1", "aid-1", "a b.png",
+                    b"png-data", "image/png")
+                self.assertEqual(meta["id"], "srv-id")
+                self.assertEqual(meta["size"], len(b"png-data"))
+                with self.assertRaises(daemon.AttachmentError) as ctx:
+                    daemon.download_attachment(
+                        base, "tok-1", "sess-1", "missing")
+                self.assertIn("HTTP 404", str(ctx.exception))
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(
+            seen[0],
+            ("GET", "/api/muse/link/attachments/sess%201/att-1",
+             "tok-1"))
+        self.assertEqual(seen[1][0], "PUT")
+        self.assertEqual(
+            seen[1][1],
+            "/api/muse/link/attachments/sess%201/aid-1"
+            "?name=a%20b.png")
+        self.assertEqual(seen[1][2], "tok-1")
+        self.assertEqual(seen[1][3], "image/png")
+        self.assertEqual(seen[1][4], b"png-data")
+
+    def test_http_transfer_uses_same_proxy_as_websocket(self):
+        seen = []
+
+        class ProxyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                # A proxied plain-HTTP request arrives in absolute
+                # form; a direct one would never reach this server.
+                seen.append((self.path,
+                             self.headers.get("X-Muse-Link-Token")))
+                body = b"via-proxy"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
+                                                 ProxyHandler)
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        proxy = f"http://127.0.0.1:{server.server_address[1]}"
+        env = {"HTTPS_PROXY": "", "https_proxy": "",
+               "HTTP_PROXY": proxy, "http_proxy": "",
+               "NO_PROXY": "", "no_proxy": ""}
+        try:
+            with unittest.mock.patch.dict(os.environ, env):
+                data = daemon.download_attachment(
+                    "http://attachments.example.test", "tok-2",
+                    "sess-1", "att-9")
+            self.assertEqual(data, b"via-proxy")
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(seen, [(
+            "http://attachments.example.test/api/muse/link/"
+            "attachments/sess-1/att-9", "tok-2")])
 
 
 if __name__ == "__main__":
