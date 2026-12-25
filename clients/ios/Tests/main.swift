@@ -1,0 +1,128 @@
+// Standalone regression tests for the pure focus/cover/
+// scene/canvas/log logic. Run with:
+//   swift clients/ios/TmuxWeb/FocusLogic.swift \
+//         clients/ios/Tests/main.swift
+// Each case is a shipped white-screen bug; see FocusLogic.
+import Foundation
+
+var failures = 0
+func check(_ cond: Bool, _ name: String) {
+    if cond { print("ok - \(name)") }
+    else { failures += 1; print("FAIL - \(name)") }
+}
+
+// 1. inactive->active->background flap: scheduled restore
+//    cancelled, resume intent stays armed, fire in
+//    background does not focus (0.142 log e30c6a).
+var s = FocusCoverState()
+s.resumeOnForeground = true
+let gen = s.scheduleRestore()
+check(gen != nil && s.restoreScheduled, "flap: restore scheduled")
+check(s.scheduleRestore() == nil, "flap: no double schedule")
+check(s.cancelPendingRestore(), "flap: background cancels restore")
+check(s.resumeOnForeground, "flap: resume intent kept armed")
+check(s.restoreFireDecision(generation: gen!, app: .background)
+      == .staleGeneration, "flap: stale closure no-ops")
+let gen2 = s.scheduleRestore()!
+check(s.restoreFireDecision(generation: gen2, app: .inactive)
+      == .cancelledNotActive, "flap: fire while inactive cancels")
+check(s.resumeOnForeground && !s.restoreScheduled,
+      "flap: intent re-armed after cancelled fire")
+let gen3 = s.scheduleRestore()!
+check(s.restoreFireDecision(generation: gen3, app: .active)
+      == .focus, "flap: true active edge focuses")
+check(!s.resumeOnForeground, "flap: intent consumed on focus")
+
+// 2. Cover nesting: sidebar -> settings, second resign
+//    must not overwrite resume=true; closing inner cover
+//    defers, closing outer restores.
+var c = FocusCoverState()
+c.coverResign(focused: true)
+check(c.coverDepth == 1 && c.resumeAfterCover,
+      "cover: first resign remembers editing")
+c.coverResign(focused: false)
+check(c.coverDepth == 2 && c.resumeAfterCover,
+      "cover: second resign keeps resume=true")
+check(c.coverRestore() == .deferredStillCovered
+      && c.coverDepth == 1 && c.resumeAfterCover,
+      "cover: inner close defers restore")
+check(c.coverRestore() == .restoreNow && c.coverDepth == 0,
+      "cover: outer close restores")
+c.consumeCoverResume()
+check(!c.resumeAfterCover, "cover: resume consumed after focus")
+
+// 3. Covered entry does not focus; intent inherited.
+var e = FocusCoverState()
+e.coverResign(focused: false)
+check(e.refocusDecision(focused: false, app: .active)
+      == .blockedCovered, "entry: covered refocus blocked")
+check(e.resumeAfterCover, "entry: intent inherited by cover")
+var e2 = FocusCoverState()
+e2.entryFocusPending = true
+e2.coverResign(focused: false)
+check(e2.resumeAfterCover && !e2.entryFocusPending,
+      "entry: pending entry focus inherited on resign")
+
+// 4. Refocus non-active intercepted; already-focused
+//    idempotent (never toggle).
+var r = FocusCoverState()
+check(r.refocusDecision(focused: false, app: .inactive)
+      == .blockedNotActive, "refocus: inactive blocked")
+check(r.refocusDecision(focused: false, app: .background)
+      == .blockedNotActive, "refocus: background blocked")
+check(r.refocusDecision(focused: true, app: .background)
+      == .alreadyFocused, "refocus: focused is idempotent no-op")
+check(r.refocusDecision(focused: false, app: .active) == .focus,
+      "refocus: active focuses")
+r.resumeOnForeground = true
+check(r.refocusDecision(focused: false, app: .active)
+      == .blockedRestorePending,
+      "refocus: foreground restore owns the raise")
+
+// 5. Restore firing under a cover transfers intent.
+var t = FocusCoverState()
+t.resumeOnForeground = true
+let tg = t.scheduleRestore()!
+t.coverResign(focused: false)
+check(t.restoreFireDecision(generation: tg, app: .active)
+      == .transferredToCover, "restore: covered fire transfers")
+check(t.resumeAfterCover && !t.resumeOnForeground,
+      "restore: intent now owned by cover")
+
+// 6. Log sanitize per line, newest kept, no 600-char
+//    whole-log truncation (20261225-211220-c8b95a).
+let secret = LogLogic.sanitizeLine("token=abc123 hello")
+check(!secret.contains("abc123"), "log: secret redacted")
+let longLine = String(repeating: "x", count: 900)
+check(LogLogic.sanitizeLine(longLine).count == 600,
+      "log: single line capped at 600")
+let lines = (0..<50).map { "line-\($0) " + String(repeating: "y", count: 40) }
+let tail = LogLogic.reportTail(lines: lines, maxBytes: 1024)
+check(tail.last == lines.last, "log: newest line kept")
+check(!tail.contains(lines.first!), "log: oldest dropped over budget")
+check(tail.joined().count > 600,
+      "log: report not truncated to oldest 600 chars")
+check(LogLogic.reportTail(lines: ["a", "b"], maxBytes: 1024)
+      == ["a", "b"], "log: small log intact")
+
+// 7. Canvas: gesture cancel snaps to settled; rotation
+//    clears transient offsets; rubber-band bounded.
+check(CanvasLogic.snapAfterGestureCancel(dragX: 120) == 0,
+      "canvas: cancel snaps dragX to settled")
+check(CanvasLogic.snapAfterGestureCancel(dragX: 0) == 0,
+      "canvas: cancel at settled stays")
+let rot = CanvasLogic.rotationReset(dragX: 80, pageDragX: -40)
+check(rot.dragX == 0 && rot.pageDragX == 0,
+      "canvas: rotation clears transient offsets")
+check(CanvasLogic.canvasOffset(base: 0, dragX: -500, panelW: 300)
+      >= -28, "canvas: rubber-band bounded left")
+check(CanvasLogic.canvasOffset(base: 300, dragX: 500, panelW: 300)
+      <= 328, "canvas: rubber-band bounded right")
+check(CanvasLogic.canvasOffset(base: 0, dragX: 100, panelW: 300)
+      == 100, "canvas: in-range offset exact")
+
+if failures > 0 {
+    print("\(failures) FAILURES")
+    exit(1)
+}
+print("ALL PASS")

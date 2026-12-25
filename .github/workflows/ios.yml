@@ -11,6 +11,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Focus state machine regression tests
+        run: swift clients/ios/TmuxWeb/FocusLogic.swift clients/ios/Tests/main.swift
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project

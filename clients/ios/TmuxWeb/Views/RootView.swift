@@ -238,17 +238,11 @@ struct MainTabView: View {
             // so the sidebar shows with chat's left slice beside
             // it. Pinned (wide): both fully visible, no slide.
             let base = (pinned || sidebarOpen) ? panelW : 0
-            let raw = base + dragX
-            // Bounded rubber-band: past either end the canvas
-            // yields at most 28pt, never a growing white edge
-            // (continued swipe past open showed a huge blank
-            // column). Asymptotic so it still feels elastic.
-            let rubber: (CGFloat) -> CGFloat = { over in
-                28 * over / (over + 56)
-            }
-            let offset = raw < 0 ? -rubber(-raw)
-                : raw > panelW ? panelW + rubber(raw - panelW)
-                : raw
+            // Bounded rubber-band (CanvasLogic, tested):
+            // past either end at most 28pt of white edge.
+            let offset = CGFloat(CanvasLogic.canvasOffset(
+                base: Double(base), dragX: Double(dragX),
+                panelW: Double(panelW)))
             // Landscape is Web-PC split view: sidebar and
             // the right Chat (with its horizontal tab
             // strip above it) coexist — as the sidebar
@@ -427,8 +421,11 @@ struct MainTabView: View {
             // over (log page overlapping Chat, half-open
             // canvas over reserved keyboard area). Settled
             // state (sidebarOpen/page) is the single source.
-            if dragX != 0 { dragX = 0 }
-            if pageDragX != 0 { pageDragX = 0 }
+            let reset = CanvasLogic.rotationReset(
+                dragX: Double(dragX),
+                pageDragX: Double(pageDragX))
+            dragX = CGFloat(reset.dragX)
+            pageDragX = CGFloat(reset.pageDragX)
             slideEngaged = false
             slideRejected = false
         }
@@ -439,7 +436,9 @@ struct MainTabView: View {
             if !active, dragX != 0 {
                 withAnimation(.spring(response: 0.35,
                                       dampingFraction: 0.85)) {
-                    dragX = 0
+                    dragX = CGFloat(CanvasLogic
+                        .snapAfterGestureCancel(
+                            dragX: Double(dragX)))
                 }
                 slideEngaged = false
                 slideRejected = false
