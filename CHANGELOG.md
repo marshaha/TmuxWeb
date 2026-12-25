@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.134.0
+
+- Muse 会话文件管理（虚拟会话与 Side Chat 通道均支持）：每会话文件根在 Muse 本机（通道 channels/<cid>/files、虚拟 sessions/<sid>/files），服务端经 daemon file.op/file.chunk 请求-响应帧代理 list/stat/download/raw 预览/upload/rename/delete/mkdir，Web/iOS 复用现有文件浏览器（入口「会话文件」）。单文件 ≤32MiB、分片传输、路径 jail 在根目录内、符号链接逃逸拒绝、根目录不可删改。
+- daemon 声明 files=True；旧 daemon 未声明时 API 501、UI 不渲染入口（fail-closed）；daemon 离线 503、超时 504、错误 code 映射 404/403/409/413/422。
+
 ## 0.133.0
 
 - Muse 会话附件双向（虚拟会话与 Side Chat 通道均支持）：Web/iOS composer「+」上传图片/文件（单文件 ≤32MiB、每消息 ≤8 个、分片上传），服务端存档并在历史中预览/下载；prompt 帧带附件元数据，daemon 用 link token 拉取、验 sha256 后落到对应通道 attachments 目录，inbox JSON 列本地路径供 agent 读图/读文件，校验失败 fail-closed 明确 error。离线排队附件随 prompt 持久化、上线投递。

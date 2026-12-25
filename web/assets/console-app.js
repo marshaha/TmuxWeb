@@ -710,7 +710,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const sub=$('selected-sub');if(!sub)return;
     sub.textContent=paneHeaderParts(p).join(' · ')||'（缺少窗格信息）';
   }
-  function applyHosts(d){directoryRead='ready';state.hosts=consoleHosts([...(d.hosts||[]), ...(d.chat_hosts||[])]);if(window.TmuxRecents)TmuxRecents.setHosts(state.hosts);state.panes=flattenHostPanes(state.hosts);window.TmuxSidebar.setHosts(state.hosts);renderHostList();applyWantedPane();paintChatLanding();repaintSelectedHeader();loadFavorites();refreshPaneStates();}
+  function applyHosts(d){directoryRead='ready';state.hosts=consoleHosts([...(d.hosts||[]), ...(d.chat_hosts||[])]);if(window.TmuxRecents)TmuxRecents.setHosts(state.hosts);state.panes=flattenHostPanes(state.hosts);window.TmuxSidebar.setHosts(state.hosts);renderHostList();syncFilesEntry();applyWantedPane();paintChatLanding();repaintSelectedHeader();loadFavorites();refreshPaneStates();}
 
   /** hosts 刷新后把已选中 pane 的顶栏对齐真数据（缓存先画过头时不会一直停在旧值）。 */
   function repaintSelectedHeader(){
@@ -745,7 +745,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       
       clearTimeout(directoryRetry);
       if(d.dsh_pending)directoryRetry=setTimeout(()=>loadPanes(),1500);
-      if(window.TmuxPaneCache&&d.hosts)TmuxPaneCache.saveHosts([...(d.hosts||[]), ...(d.chat_hosts||[])]);if(window.TmuxRecents)TmuxRecents.setHosts(state.hosts);state.panes=flattenHostPanes(state.hosts);const valid=new Set();for(const host of state.hosts){valid.add(host.id);for(const key of (window.TmuxSidebar.dshKeys?.(host)||[]))valid.add(key);for(const p of host.panes||[]){const session=ownerSession(p);valid.add(`${host.id}/${session}`);valid.add(`${host.id}/${session}/${p.window}:${p.window_name||''}`);}}state.treeOpen=new Set([...state.treeOpen].filter(key=>valid.has(key)||key.startsWith('project:')));localStorage.setItem('tmux-tree-open',JSON.stringify([...state.treeOpen]));window.TmuxSidebar.setHosts(state.hosts);renderHostList();applyWantedPane();loadFavorites();refreshPaneStates();if(state.selected)repaintSelectedHeader();if(state.selected&&!state.panes.some(p=>p.id===state.selected)){
+      if(window.TmuxPaneCache&&d.hosts)TmuxPaneCache.saveHosts([...(d.hosts||[]), ...(d.chat_hosts||[])]);if(window.TmuxRecents)TmuxRecents.setHosts(state.hosts);state.panes=flattenHostPanes(state.hosts);const valid=new Set();for(const host of state.hosts){valid.add(host.id);for(const key of (window.TmuxSidebar.dshKeys?.(host)||[]))valid.add(key);for(const p of host.panes||[]){const session=ownerSession(p);valid.add(`${host.id}/${session}`);valid.add(`${host.id}/${session}/${p.window}:${p.window_name||''}`);}}state.treeOpen=new Set([...state.treeOpen].filter(key=>valid.has(key)||key.startsWith('project:')));localStorage.setItem('tmux-tree-open',JSON.stringify([...state.treeOpen]));window.TmuxSidebar.setHosts(state.hosts);renderHostList();syncFilesEntry();applyWantedPane();loadFavorites();refreshPaneStates();if(state.selected)repaintSelectedHeader();if(state.selected&&!state.panes.some(p=>p.id===state.selected)){
         // A partial hosts response can temporarily omit a remote pane.
         state.wantedPane=state.selected;
         state.wantedMode=state.mode;
@@ -1552,7 +1552,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(active && active.offsetLeft<list.scrollLeft)list.scrollLeft=active.offsetLeft;
       else if(active && active.offsetLeft+active.offsetWidth>list.scrollLeft+list.clientWidth)list.scrollLeft=active.offsetLeft+active.offsetWidth-list.clientWidth;
     }
-    $('workspace-show-files').disabled=!state.selected;
+    $('workspace-show-files').disabled=!state.selected||(harnessPane(state.selected)&&!museFilesOn());
   }
   $('bot-panel')?.addEventListener('click',event=>{
     const link=event.target.closest('a[data-bot-pane]');
@@ -1600,19 +1600,82 @@ import {marked} from '/assets/marked.esm.js?v=1';
     $('files-toggle').click();
   };
   wideWorkspace.addEventListener('change',dockWorkspaceFiles);
-  function syncFilesPanel(){const panel=$('file-panel');panel.hidden=!state.filesMode;dockWorkspaceFiles();$('files-toggle').classList.toggle('active',state.filesMode);$('files-toggle').title=state.filesMode?'隐藏文件面板':'显示文件面板';if(!state.filesMode){setFileStatus('');}writeFilesView();}
-  async function openFiles(path){if(harnessPane(state.selected))return;if(!state.selected){setFileStatus('先选择一个 pane');return;}state.filesMode=true;syncFilesPanel();setFileStatus('读取目录…');const query=[`hidden=${state.filesHidden?1:0}`];if(path)query.push(`path=${encodeURIComponent(path)}`);const pane=state.selected;const seq=(state.filesSeq||0)+1;state.filesSeq=seq;try{const d=await api(`/api/panes/${encodeURIComponent(pane)}/files?${query.join('&')}`);if(!state.filesMode||pane!==state.selected||seq!==state.filesSeq)return;state.filesPane=pane;state.filesData=d;state.filesPath=d.path;state.filesPicked.clear();writeFilesView();showPath(d.path);syncFileSelection();const owner=state.hosts.find(h=>(h.panes||[]).some(x=>x.id===pane));$('file-host').textContent=owner?owner.name:pane.includes('~')?'remote':'localhost';$('file-host').hidden=false;renderFiles();syncFileSelection();setFileStatus(`${d.entries.length} 项${d.truncated?'（已截断）':''} · 拖拽文件可上传`);}catch(e){setFileStatus(e.message);}}
+  // Muse 会话文件：caps.files 为真才有入口（旧 daemon 不渲染）；
+  // dsh 行为不变（无入口）。路径一律相对会话根（根 path=""、
+  // parent=null），端点 /api/muse/sessions/{sid}/files*，写操作带
+  // X-Tmuxweb-Muse: chat。离线 503 / 超时 504 的 detail 由 api()
+  // 原样抛到文件状态行。
+  function museFilesOn(id=state.selected){
+    return musePane(id)&&capsOf(state.panes.find(x=>x.id===id)).files;}
+  function filesEndpoint(id){
+    return musePane(id)?harnessEndpoint(id)+'/files'
+      :`/api/panes/${encodeURIComponent(id)}/files`;}
+  function filesWriteHeaders(id){
+    return musePane(id)?{'Content-Type':'application/json','X-Tmuxweb-Muse':'chat'}
+      :{'Content-Type':'application/json'};}
+  // 入口显隐：原生聊天 CSS 默认藏 files-toggle / workspace-show-files，
+  // muse 且 caps.files 时内联覆盖显示，其余情况清掉内联让 CSS 决定
+  // （dsh / 旧 daemon 不渲染入口）。git / 打包下载是 pane 专属，muse 藏。
+  function syncFilesEntry(){
+    const on=museFilesOn()&&!window.TmuxShare;
+    $('main')?.toggleAttribute('data-cap-files',
+      capsOf(state.panes.find(x=>x.id===state.selected)).files);
+    for(const id of ['files-toggle','workspace-show-files']){
+      const el=$(id);if(!el)continue;
+      if(on){el.style.setProperty('display','inline-flex','important');
+        el.title='会话文件';el.setAttribute('aria-label','会话文件');
+        if(id==='workspace-show-files')el.disabled=false;}
+      else{el.style.removeProperty('display');
+        if(id==='workspace-show-files'){el.title='文件浏览器';
+          el.setAttribute('aria-label','文件浏览器');
+          el.disabled=!state.selected||harnessPane(state.selected);}
+        else{el.title='文件（当前 pane 目录）';
+          el.setAttribute('aria-label','文件');}}
+    }
+    const git=$('git-open');if(git)git.hidden=on;
+    const dl=$('file-download');if(dl)dl.hidden=on;
+    if(harnessPane(state.selected)&&!on&&state.filesMode){
+      state.filesMode=false;syncFilesPanel();}
+  }
+  function syncFilesPanel(){const panel=$('file-panel');panel.hidden=!state.filesMode;dockWorkspaceFiles();const muse=museFilesOn();panel.setAttribute('aria-label',muse?'会话文件':'Pane files');$('file-path').placeholder=muse?'会话文件 · 相对路径（空 = 根目录）':'';$('files-toggle').classList.toggle('active',state.filesMode);$('files-toggle').title=state.filesMode?'隐藏文件面板':(muse?'会话文件':'显示文件面板');if(!state.filesMode){setFileStatus('');}writeFilesView();}
+  async function openFiles(path){
+    const pane=state.selected;
+    if(!pane){setFileStatus('先选择一个 pane');return;}
+    const muse=musePane(pane);
+    if(harnessPane(pane)&&!museFilesOn(pane))return;
+    state.filesMode=true;syncFilesPanel();setFileStatus('读取目录…');
+    // muse 相对路径：空 = 会话根；容忍用户输入的开头的 / 或 ./
+    const rel=muse?String(path??'').replace(/^\/+/, '').replace(/^\.\//,''):path;
+    const query=[`hidden=${state.filesHidden?1:0}`];
+    if(muse)query.push(`path=${encodeURIComponent(rel)}`);
+    else if(path)query.push(`path=${encodeURIComponent(path)}`);
+    const seq=(state.filesSeq||0)+1;state.filesSeq=seq;
+    try{
+      const d=await api(`${filesEndpoint(pane)}?${query.join('&')}`,
+        muse?{headers:{'X-Tmuxweb-Muse':'chat'}}:{});
+      if(!state.filesMode||pane!==state.selected||seq!==state.filesSeq)return;
+      state.filesPane=pane;state.filesData=d;
+      state.filesPath=d.path??rel??'';state.filesPicked.clear();
+      writeFilesView();showPath(state.filesPath);syncFileSelection();
+      if(muse){$('file-host').textContent='会话文件';}
+      else{const owner=state.hosts.find(h=>(h.panes||[]).some(x=>x.id===pane));
+        $('file-host').textContent=owner?owner.name:pane.includes('~')?'remote':'localhost';}
+      $('file-host').hidden=false;
+      renderFiles();syncFileSelection();
+      setFileStatus(`${(d.entries||[]).length} 项${d.truncated?'（已截断）':''} · 拖拽文件可上传`);
+    }catch(e){setFileStatus(e.message);}
+  }
   function showPath(path){const field=$('file-path');field.value=path||'';field.title=path||'';field.scrollLeft=field.scrollWidth;}
   function togglePick(path){if(!path)return;if(state.filesPicked.has(path))state.filesPicked.delete(path);else state.filesPicked.add(path);state.filesAnchor=path;syncFileSelection();}
   function selectRange(path){const entries=(state.filesData&&state.filesData.entries)||[];const order=entries.map(entry=>entry.path);const anchor=order.indexOf(state.filesAnchor);const target=order.indexOf(path);if(anchor<0||target<0){togglePick(path);return;}const [from,to]=anchor<target?[anchor,target]:[target,anchor];for(let index=from;index<=to;index+=1)state.filesPicked.add(order[index]);state.filesAnchor=path;syncFileSelection();}
-  function syncFileSelection(){const picked=state.filesPicked;const download=$('file-download');if(download)download.title=picked.size?`打包下载选中的 ${picked.size} 项`:'打包下载当前目录';const total=((state.filesData&&state.filesData.entries)||[]).length;const all=total>0&&picked.size===total;$('file-pick-all').hidden=!picked.size;$('file-pick-all').textContent=all?'取消全选':'全选';$('file-pick-none').hidden=!picked.size||all;$('file-zip').hidden=!picked.size;const renameBtn=$('file-rename');if(renameBtn)renameBtn.hidden=picked.size!==1;const deleteBtn=$('file-delete');if(deleteBtn)deleteBtn.hidden=!picked.size;const zip=$('file-zip');if(zip){zip.disabled=!picked.size;zip.textContent=picked.size?`下载 zip (${picked.size})`:'下载 zip';}document.querySelectorAll('.file-row[data-entry]').forEach(row=>{const on=picked.has(row.dataset.entry);row.classList.toggle('picked',on);const box=row.querySelector('.file-check');if(box)box.checked=on;});}
-  function renderFiles(){const data=state.filesData;if(!data)return;$('file-list').innerHTML=(data.parent?`<button class="file-row" data-dir="${esc(data.parent)}"><span class="file-icon dir"><svg class="ico"><use href="#i-parent"/></svg></span><span class="file-name dir">..</span></button>`:'')+data.entries.map(entry=>{const isDir=entry.type==='dir';return `<button class="file-row${state.filesPicked.has(entry.path)?' picked':''}" data-entry="${esc(entry.path)}" data-type="${esc(entry.type)}"><input class="file-check" type="checkbox" tabindex="-1" aria-label="选择 ${esc(entry.name)}"><span class="file-icon${isDir?' dir':''}"><svg class="ico"><use href="#i-${isDir?'folder':(entry.type==='link'?'link':'file')}"/></svg></span><span class="file-name${isDir?' dir':''}">${esc(entry.name)}</span><span class="file-meta">${isDir?'':formatSize(entry.size)}</span></button>`;}).join('');}
-  function downloadFile(path){const href=`/api/panes/${encodeURIComponent(state.selected)}/files/download?path=${encodeURIComponent(path)}`;
+  function syncFileSelection(){const picked=state.filesPicked;const download=$('file-download');if(download)download.title=picked.size?`打包下载选中的 ${picked.size} 项`:'打包下载当前目录';const total=((state.filesData&&state.filesData.entries)||[]).length;const all=total>0&&picked.size===total;$('file-pick-all').hidden=!picked.size;$('file-pick-all').textContent=all?'取消全选':'全选';$('file-pick-none').hidden=!picked.size||all;$('file-zip').hidden=!picked.size||museFilesOn();const mkdirBtn=$('file-mkdir');if(mkdirBtn)mkdirBtn.hidden=!museFilesOn();const renameBtn=$('file-rename');if(renameBtn)renameBtn.hidden=picked.size!==1;const deleteBtn=$('file-delete');if(deleteBtn)deleteBtn.hidden=!picked.size;const zip=$('file-zip');if(zip){zip.disabled=!picked.size;zip.textContent=picked.size?`下载 zip (${picked.size})`:'下载 zip';}document.querySelectorAll('.file-row[data-entry]').forEach(row=>{const on=picked.has(row.dataset.entry);row.classList.toggle('picked',on);const box=row.querySelector('.file-check');if(box)box.checked=on;});}
+  function renderFiles(){const data=state.filesData;if(!data)return;$('file-list').innerHTML=(data.parent!=null?`<button class="file-row" data-dir="${esc(data.parent)}"><span class="file-icon dir"><svg class="ico"><use href="#i-parent"/></svg></span><span class="file-name dir">..</span></button>`:'')+data.entries.map(entry=>{const isDir=entry.type==='dir';return `<button class="file-row${state.filesPicked.has(entry.path)?' picked':''}" data-entry="${esc(entry.path)}" data-type="${esc(entry.type)}"><input class="file-check" type="checkbox" tabindex="-1" aria-label="选择 ${esc(entry.name)}"><span class="file-icon${isDir?' dir':''}"><svg class="ico"><use href="#i-${isDir?'folder':(entry.type==='link'?'link':'file')}"/></svg></span><span class="file-name${isDir?' dir':''}">${esc(entry.name)}</span><span class="file-meta">${isDir?'':formatSize(entry.size)}</span></button>`;}).join('');}
+  function downloadFile(path){const href=`${filesEndpoint(state.selected)}/download?path=${encodeURIComponent(path)}`;
     const name=String(path||'').split('/').filter(Boolean).pop()||'文件';
     // 移动端必须先确认：iOS 直接打开下载链接会跳进没返回按钮的预览
     const ask=TmuxDownload.maybe(href,{name,meta:path});
     setFileStatus(`下载 ${name}`);return ask;}
-  async function downloadArchive(paths,label){if(!paths.length||!state.selected)return;const button=$('file-zip');if(button)button.disabled=true;setFileStatus(`打包 ${label}…`);try{
+  async function downloadArchive(paths,label){if(!paths.length||!state.selected)return;if(musePane(state.selected)){setFileStatus('会话文件不支持打包下载，请逐个下载');return;}const button=$('file-zip');if(button)button.disabled=true;setFileStatus(`打包 ${label}…`);try{
     if(TmuxDownload.isIOSApp){
       const name=(fileBase(state.filesPath)||'files')+'.zip';
       const saved=await TmuxDownload.maybe(`/api/panes/${encodeURIComponent(state.selected)}/files/zip`,
@@ -1624,7 +1687,52 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const direct=(window.TmuxTransfer&&TmuxTransfer.zipHref)?await TmuxTransfer.zipHref({pane:state.selected,base:state.filesPath||'',paths:paths}).catch(()=>null):null;
     if(direct){TmuxDownload.maybe(direct,{name:`${((state.filesPath||'files').split('/').filter(Boolean).pop())||'files'}.zip`});setFileStatus(`已交给直连下载：${label}`);return;}
     const response=await fetch(`/api/panes/${encodeURIComponent(state.selected)}/files/zip`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({base:state.filesPath||'',paths:paths})});if(!response.ok){let detail=`HTTP ${response.status}`;try{detail=(await response.json()).detail||detail;}catch{}throw new Error(detail);}const blob=await response.blob();const stem=((state.filesPath||'files').split('/').filter(Boolean).pop())||'files';const url=URL.createObjectURL(blob);TmuxDownload.maybe(url,{name:`${stem}.zip`,meta:formatSize(blob.size)});setTimeout(()=>URL.revokeObjectURL(url),60000);setFileStatus(`已打包 ${label} · ${formatSize(blob.size)}`);}catch(e){setFileStatus(`打包失败：${e.message}`);}finally{if(button)button.disabled=false;syncFileSelection();}}
-  async function uploadFiles(files,directory){if(!files.length||!state.selected)return;const pane=state.selected;for(const file of files){setFileStatus(`上传 ${file.name}…`);try{if(!window.TmuxUpload)throw new Error('上传模块未加载');await TmuxUpload.upload({pane,dir:directory,name:file.name,file,onProgress:(done,total)=>setFileStatus(`上传 ${file.name} ${Math.round(done/total*100)}%`)});}catch(e){setFileStatus(`${file.name}: ${e.message}`);return;}}setFileStatus(`已上传 ${files.length} 个文件`);openFiles(directory);}
+  // muse 上传：PUT .../files/upload?name=&dir=&offset=&total= 分片
+  // （块 ≤4MiB，头 X-Tmuxweb-Muse: chat，完成回 {path,name,size}）。
+  // 不复用 TmuxUpload.chunkUrl：它要求完成回 {receipt}（附件协议），
+  // 会话文件完成回的是 {path,name,size}。409 带服务端 offset 时对齐续传。
+  async function uploadMuseFile(pane,file,directory,onProgress){
+    const total=file.size,chunkMax=4*1024*1024;
+    let offset=0,guard=0,result=null;
+    do{
+      if(++guard>Math.ceil(total/chunkMax)+8)throw new Error('上传进度不一致，请重试');
+      const end=Math.min(offset+chunkMax,total);
+      const query=new URLSearchParams({name:file.name,dir:directory||'',
+        offset:String(offset),total:String(total)});
+      const response=await fetch(`${harnessEndpoint(pane)}/files/upload?${query}`,
+        {method:'PUT',headers:{'X-Tmuxweb-Muse':'chat'},
+         body:file.slice(offset,end)});
+      const data=await response.json().catch(()=>({}));
+      if(response.status===409&&Number.isFinite(Number(data.offset))){
+        offset=Number(data.offset);onProgress?.(offset,total);continue;}
+      if(!response.ok)throw new Error(data.detail||`HTTP ${response.status}`);
+      result=data;
+      const acked=Number(data.offset);
+      offset=end<total&&Number.isFinite(acked)&&acked>offset?acked:end;
+      onProgress?.(offset,total);
+    }while(offset<total);
+    return result;
+  }
+  async function uploadFiles(files,directory){
+    if(!files.length||!state.selected)return;
+    const pane=state.selected,muse=musePane(pane);
+    if(harnessPane(pane)&&!museFilesOn(pane))return;
+    for(const file of files){
+      setFileStatus(`上传 ${file.name}…`);
+      try{
+        const onProgress=(done,total)=>setFileStatus(
+          `上传 ${file.name} ${total?Math.round(done/total*100):100}%`);
+        if(muse&&file.size>32*1024*1024)throw new Error('单个文件不能超过 32 MiB');
+        if(muse)await uploadMuseFile(pane,file,directory||'',onProgress);
+        else{
+          if(!window.TmuxUpload)throw new Error('上传模块未加载');
+          await TmuxUpload.upload({pane,dir:directory,name:file.name,file,onProgress});
+        }
+      }catch(e){setFileStatus(`${file.name}: ${e.message}`);return;}
+    }
+    setFileStatus(`已上传 ${files.length} 个文件`);
+    openFiles(directory??state.filesPath??(muse?'':null));
+  }
   // ---- 文件面板：重命名 / 删除 ----
   function fileBase(path){return String(path||'').split('/').filter(Boolean).pop()||String(path||'');}
   function fileEntry(path){const entries=(state.filesData&&state.filesData.entries)||[];return entries.find(entry=>entry.path===path)||null;}
@@ -1702,8 +1810,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const name=answer.value;
     if(!name||name===before)return false;
     try{
-      const response=await fetch(`/api/panes/${encodeURIComponent(state.selected)}/files/rename`,{method:'POST',
-        headers:{'Content-Type':'application/json'},body:JSON.stringify({path,name})});
+      const response=await fetch(`${filesEndpoint(state.selected)}/rename`,{method:'POST',
+        headers:filesWriteHeaders(state.selected),body:JSON.stringify({path,name})});
       const data=await response.json().catch(()=>({}));
       if(!response.ok)throw new Error(data.detail||`HTTP ${response.status}`);
       setFileStatus(`已重命名 → ${data.name||name}`);
@@ -1726,15 +1834,36 @@ import {marked} from '/assets/marked.esm.js?v=1';
       confirmLabel:'删除',danger:true,recursive:hasDir});
     if(!answer.ok)return false;
     try{
-      const response=await fetch(`/api/panes/${encodeURIComponent(state.selected)}/files/delete`,{method:'POST',
-        headers:{'Content-Type':'application/json'},body:JSON.stringify({paths:list,recursive:answer.recursive})});
+      const response=await fetch(`${filesEndpoint(state.selected)}/delete`,{method:'POST',
+        headers:filesWriteHeaders(state.selected),body:JSON.stringify({paths:list,recursive:answer.recursive})});
       const data=await response.json().catch(()=>({}));
       if(!response.ok)throw new Error(data.detail||`HTTP ${response.status}`);
-      setFileStatus(`已删除 ${(data.deleted||[]).length} 项`);
+      const failed=data.failed||[];
+      setFileStatus(failed.length?`已删除 ${(data.deleted||[]).length} 项，${failed.length} 项失败：${failed[0].error||failed[0].path||''}`:`已删除 ${(data.deleted||list).length} 项`);
       list.forEach(path=>state.filesPicked.delete(path));
       await openFiles(state.filesPath);
       return true;
     }catch(error){setFileStatus(`删除失败：${error.message}`);return false;}
+  }
+
+  async function mkdirFile(){
+    if(!museFilesOn())return;
+    const dir=state.filesPath||'';
+    const answer=await fileDialog({title:'新建文件夹',
+      message:`当前目录：${dir||'根目录'}`,input:true,value:'',
+      confirmLabel:'创建'});
+    if(!answer.ok)return;
+    const name=answer.value;
+    if(!name||name.includes('/')){setFileStatus('文件夹名不能为空且不能含 /');return;}
+    try{
+      const response=await fetch(`${filesEndpoint(state.selected)}/mkdir`,
+        {method:'POST',headers:filesWriteHeaders(state.selected),
+         body:JSON.stringify({path:dir?`${dir}/${name}`:name})});
+      const data=await response.json().catch(()=>({}));
+      if(!response.ok)throw new Error(data.detail||`HTTP ${response.status}`);
+      setFileStatus(`已创建文件夹 ${name}`);
+      await openFiles(dir);
+    }catch(error){setFileStatus(`创建失败：${error.message}`);}
   }
 
   let fileMenuTarget=null;
@@ -1744,16 +1873,31 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const entry=fileEntry(path)||{type:'file',path,name:fileBase(path)};
     fileMenuTarget=entry;
     menu.querySelector('[data-fm="open"]').hidden=entry.type!=='dir';
-    menu.querySelector('[data-fm="download"]').textContent=entry.type==='dir'?'打包下载':'下载';
+    const previewBtn=menu.querySelector('[data-fm="preview"]');
+    if(previewBtn)previewBtn.hidden=!(museFilesOn()&&entry.type!=='dir');
+    const downloadBtn=menu.querySelector('[data-fm="download"]');
+    downloadBtn.hidden=musePane(state.selected)&&entry.type==='dir';
+    downloadBtn.textContent=entry.type==='dir'?'打包下载':'下载';
     menu.hidden=false;
     const width=menu.offsetWidth||140,height=menu.offsetHeight||132;
     menu.style.left=`${Math.round(Math.max(6,Math.min(x,window.innerWidth-width-8)))}px`;
     menu.style.top=`${Math.round(Math.max(6,Math.min(y,window.innerHeight-height-8)))}px`;
   }
 
+  // muse 文件预览走 raw（inline）；pane 点击仍是下载，行为不变。
+  function previewFile(path){
+    const name=fileBase(path);
+    openMarkdownViewer(
+      `${filesEndpoint(state.selected)}/raw?path=${encodeURIComponent(path)}`,name);
+  }
   function setupFileMenu(){
     const list=$('file-list'),menu=$('file-menu');
     if(!list||!menu)return;
+    if(!menu.querySelector('[data-fm="preview"]')){
+      const preview=document.createElement('button');
+      preview.type='button';preview.dataset.fm='preview';preview.textContent='预览';
+      menu.querySelector('[data-fm="download"]').before(preview);
+    }
     list.addEventListener('contextmenu',event=>{
       const row=event.target.closest('.file-row[data-entry]');
       if(!row)return;
@@ -1783,6 +1927,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       hideFileMenu();
       const action=button.dataset.fm;
       if(action==='open')openFiles(entry.path);
+      else if(action==='preview')previewFile(entry.path);
       else if(action==='download'){
         if(entry.type==='dir')downloadArchive([entry.path],entry.name||fileBase(entry.path));
         else downloadFile(entry.path);
@@ -2116,10 +2261,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(event.key==='Escape'&&!panel.hidden){panel.hidden=true;}
     });
   }
-  function setupFiles(){$('files-toggle').onclick=()=>{state.filesMode=!state.filesMode;syncFilesPanel();if(state.filesMode)openFiles(state.filesPane===state.selected?state.filesPath:null);};
+  function setupFiles(){$('files-toggle').onclick=()=>{if(!state.filesMode&&harnessPane(state.selected)&&!museFilesOn())return;state.filesMode=!state.filesMode;syncFilesPanel();if(state.filesMode)openFiles(state.filesPane===state.selected?state.filesPath:null);};
     $('file-reload').onclick=()=>{if(state.filesMode)openFiles(state.filesPath);};
     $('file-close').onclick=()=>{state.filesMode=false;syncFilesPanel();};
-    $('file-path').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();const value=$('file-path').value.trim();if(!value){showPath(state.filesPath);return;}openFiles(value);$('file-path').blur();}else if(e.key==='Escape'){showPath(state.filesPath);$('file-path').blur();}});
+    $('file-path').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();const value=$('file-path').value.trim();if(!value){if(museFilesOn()){openFiles('');$('file-path').blur();}else showPath(state.filesPath);return;}openFiles(value);$('file-path').blur();}else if(e.key==='Escape'){showPath(state.filesPath);$('file-path').blur();}});
     $('file-path').addEventListener('focus',()=>{const field=$('file-path');field.scrollLeft=field.scrollWidth;try{field.setSelectionRange(field.value.length,field.value.length);}catch{}});
     $('file-path').addEventListener('blur',()=>{if($('file-path').value!==(state.filesPath||''))showPath(state.filesPath);});
         $('file-pick-all').onclick=()=>{const entries=(state.filesData&&state.filesData.entries)||[];const all=entries.length>0&&state.filesPicked.size===entries.length;state.filesPicked.clear();if(!all)entries.forEach(entry=>state.filesPicked.add(entry.path));syncFileSelection();};
@@ -2127,16 +2272,27 @@ import {marked} from '/assets/marked.esm.js?v=1';
     $('file-zip').onclick=()=>downloadArchive([...state.filesPicked],`${state.filesPicked.size} 项`);
     $('file-rename').onclick=()=>{const picked=[...state.filesPicked];renameFile(picked[0]||state.filesAnchor||'');};
     $('file-delete').onclick=()=>deleteFiles([...state.filesPicked]);
+    if(!$('file-mkdir')){
+      const mkdirBtn=document.createElement('button');
+      mkdirBtn.className='chip-btn';mkdirBtn.id='file-mkdir';mkdirBtn.type='button';
+      mkdirBtn.textContent='新建文件夹';mkdirBtn.hidden=true;
+      mkdirBtn.onclick=()=>mkdirFile();
+      $('file-actions').prepend(mkdirBtn);
+    }
     setupFileMenu();
     $('file-download').onclick=()=>{const picked=[...state.filesPicked];if(picked.length){downloadArchive(picked,`${picked.length} 项`);return;}if(!state.filesPath)return;downloadArchive([state.filesPath],`${state.filesPath.split('/').filter(Boolean).pop()||'目录'}`);};
     $('file-input').onchange=e=>{const files=Array.from(e.target.files||[]);e.target.value='';if(files.length)uploadFiles(files,state.filesPath||'');};
     $('file-list').onclick=e=>{const row=e.target.closest('.file-row');if(!row)return;
       const box=e.target.closest('.file-check');
       if(box){if(box.checked)state.filesPicked.add(row.dataset.entry);else state.filesPicked.delete(row.dataset.entry);state.filesAnchor=row.dataset.entry;syncFileSelection();return;}
-      if(row.dataset.dir){if(!(e.ctrlKey||e.metaKey||e.shiftKey))openFiles(row.dataset.dir);return;}
+      if(row.dataset.dir!==undefined){if(!(e.ctrlKey||e.metaKey||e.shiftKey))openFiles(row.dataset.dir);return;}
       if(e.shiftKey){selectRange(row.dataset.entry);return;}
       if(e.ctrlKey||e.metaKey){togglePick(row.dataset.entry);return;}
       if(row.dataset.type==='dir'){openFiles(row.dataset.entry);return;}
+      if(museFilesOn()&&(textPreviewFile(fileBase(row.dataset.entry))
+          ||IMAGE_VIEWER_EXTS.test((row.dataset.entry.split('.').pop()||''))
+          ||/\.pdf$/i.test(row.dataset.entry))){
+        previewFile(row.dataset.entry);return;}
       downloadFile(row.dataset.entry);};
     const panel=$('file-panel');let depth=0;
     panel.addEventListener('dragenter',e=>{e.preventDefault();depth++;panel.classList.add('dragging');});
@@ -3278,7 +3434,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
 
   async function loadHtmlPreview(view,name,href){
     const response=await fetch(href,{cache:'no-store',signal:view.controller.signal});
-    if(!response.ok)throw new Error('读取失败（'+response.status+'）');
+    if(!response.ok){let detail='';try{detail=(await response.clone().json()).detail||'';}catch{}
+      throw new Error(detail||'读取失败（'+response.status+'）');}
     const body=$('md-body');
     const tooLarge='网页超过 8 MiB，可下载后查看。';
     if(Number(response.headers.get('Content-Length'))>HTML_PREVIEW_LIMIT){
@@ -3409,7 +3566,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const downloadButton=$('md-download');
     if(downloadButton&&path){
       downloadButton.download=markdownViewerName(href);
-      downloadButton.setAttribute('href',fileDownloadHref(path));
+      downloadButton.setAttribute('href',href.includes('/files/raw?')?href.replace('/files/raw?','/files/download?'):fileDownloadHref(path));
       bindPreviewDownload(downloadButton,path.split('/').filter(Boolean).pop()||'文件',path);
     }else if(downloadButton){
       downloadButton.hidden=true;
@@ -3433,12 +3590,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(!textPreviewFile(markdownViewerName(href))){body.textContent='此格式可下载后查看。';return;}
     try{
       const response=await fetch(href,{cache:'no-store',signal:view.controller.signal});
-      if(!response.ok)throw new Error(response.status===404?'文件不存在':'读取失败（'+response.status+'）');
+      if(!response.ok){let detail='';try{detail=(await response.json()).detail||'';}catch{}
+        throw new Error(detail||(response.status===404?'文件不存在':'读取失败（'+response.status+'）'));}
       const {text,truncated}=await readPreviewText(response);
       if(state.viewer!==view)return;
       const path=markdownViewerName(href);
       $('md-path').textContent=(truncated?'仅预览前 128 KiB · ':'')+(new URL(href,location.origin).searchParams.get('path')||'');
-      showTextPreview(view,path,text);
+      showTextPreview(view,path,text,musePane(state.selected));
     }catch(error){
       if(state.viewer===view)body.textContent=String(error.message||error);
     }
@@ -3824,6 +3982,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     $('main').toggleAttribute('data-cap-attachments',state.selectedCaps.attachments);
     $('main').toggleAttribute('data-cap-model-switch',state.selectedCaps.model_switch);
     $('main').toggleAttribute('data-cap-translate',state.selectedCaps.translate);
+    syncFilesEntry();
     $('attach').title=state.selectedCaps.attachments?(harnessPane(id)?'添加附件到当前 '+harnessLabel(id)+' 对话':'添加附件（存到 pane 目录下的 upload_files）'):'此对话不支持附件';
     applyViewMode(defaultPaneMode(id,mode));
     if(remember){state.wantedPane=null;state.wantedMode=null;rememberPane(id);}
@@ -3833,7 +3992,16 @@ import {marked} from '/assets/marked.esm.js?v=1';
     queueState.items=[];renderQueueStrip();
     if(harnessPane(id)){
       clearTimeout(queueState.timer);
-      state.filesMode=false;syncFilesPanel();resetPaneModels(id);window.TmuxAgents?.close();
+      if(museFilesOn(id)){
+        // muse 会话文件面板和 pane 一样按记忆恢复；相对路径，根为 ''
+        const memory=filesMemoryOn(),remembered=memory?readFilesView(id):null;
+        if(memory){
+          if(remembered&&remembered.open){state.filesMode=true;openFiles(remembered.path||'');}
+          else{state.filesMode=false;syncFilesPanel();}
+        }else if(state.filesMode)openFiles(state.filesPane===id?state.filesPath:'');
+        else syncFilesPanel();
+      }else{state.filesMode=false;syncFilesPanel();}
+      resetPaneModels(id);window.TmuxAgents?.close();
       state.stick=true;state.transcriptSession=id;state.transcriptProvider=harnessOf(id);
       $('transcript').classList.add('active');$('message-shell').hidden=true;
       syncEarlierBar();syncProgress();showError('');setSendState('');

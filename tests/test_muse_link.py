@@ -1,6 +1,7 @@
 """Muse 直连: the daemon link, chat directory, offline queue and relay surface."""
 
 import asyncio
+from base64 import b64encode, b64decode
 from contextlib import contextmanager, ExitStack
 import hashlib
 import json
@@ -70,7 +71,7 @@ def muse_app(token=TOKEN, env_token=None, data_dir=None, login=True, tokens=None
 
 
 def hello(client, token=TOKEN, muse_id=None, name=None, capabilities=None,
-          channels=None):
+          channels=None, chat_capabilities=None):
     """Connect a fake daemon and say hello; returns (context, socket, hello_ok)."""
     stack = ExitStack()
     socket = stack.enter_context(client.websocket_connect(
@@ -84,6 +85,8 @@ def hello(client, token=TOKEN, muse_id=None, name=None, capabilities=None,
         frame["capabilities"] = capabilities
     if channels is not None:
         frame["channels"] = channels
+    if chat_capabilities is not None:
+        frame["chat_capabilities"] = chat_capabilities
     socket.send_json(frame)
     return stack, socket, socket.receive_json()
 
@@ -1761,3 +1764,499 @@ class MuseAttachmentTests(TestCase):
                     lambda: history_messages(client, sid),
                     description="channel attachment message lands")
                 self.assertEqual(messages[0]["attachments"], [put.json()])
+
+
+
+def files_hello(client, muse_id="juyan", channels=None):
+    """A fake daemon declaring chat_capabilities.files."""
+    return hello(client, muse_id=muse_id, channels=channels,
+                 chat_capabilities={"files": True})
+
+
+def call_async(fn):
+    """Run one HTTP call on a thread so the test can play the daemon."""
+    result = {}
+
+    def run():
+        try:
+            result["resp"] = fn()
+        except Exception as exc:  # surfaced by finish_call, not swallowed
+            result["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return result, thread
+
+
+def finish_call(result, thread):
+    thread.join(10)
+    assert not thread.is_alive(), "HTTP call did not finish"
+    if "error" in result:
+        raise result["error"]
+    return result["resp"]
+
+
+def file_result(socket, frame, data):
+    socket.send_json({"type": "file.result",
+                      "request_id": frame["request_id"],
+                      "ok": True, "data": data})
+
+
+def file_error(socket, frame, code, message):
+    socket.send_json({"type": "file.result",
+                      "request_id": frame["request_id"], "ok": False,
+                      "error": {"code": code, "message": message}})
+
+
+class MuseFileTests(TestCase):
+    """Session files: file.op proxying between HTTP and the daemon."""
+
+    def test_file_ops_round_trip_and_channel_binding(self):
+        with muse_app() as (client, _):
+            context, socket, _ = files_hello(
+                client, channels=CHANNELS[:1])
+            with context:
+                bound = bound_item(client, "side-1")["id"]
+                # list on the bound session: frame carries channel_id.
+                result, thread = call_async(lambda: client.get(
+                    "/api/muse/sessions/%s/files" % bound,
+                    params={"path": "docs", "hidden": "1"}))
+                frame = socket.receive_json()
+                self.assertEqual(
+                    (frame["type"], frame["op"], frame["session"],
+                     frame["channel_id"], frame["path"], frame["hidden"]),
+                    ("file.op", "list", bound, "side-1", "docs", True))
+                file_result(socket, frame, {
+                    "path": "docs", "parent": "",
+                    "entries": [
+                        {"name": "a.txt", "path": "docs/a.txt",
+                         "type": "file", "size": 3, "mtime": 1.5,
+                         "mode": "0644"},
+                        {"name": ".hidden", "path": "docs/.hidden",
+                         "type": "file", "size": 0, "mtime": 2.0,
+                         "mode": "0600"}],
+                    "truncated": False})
+                resp = finish_call(result, thread)
+                self.assertEqual(resp.status_code, 200, resp.text)
+                body = resp.json()
+                self.assertEqual(
+                    (body["session"], body["path"], body["parent"],
+                     body["truncated"],
+                     [e["name"] for e in body["entries"]]),
+                    (bound, "docs", "", False, ["a.txt", ".hidden"]))
+                # stat on the virtual session: no channel_id key at all.
+                result, thread = call_async(lambda: client.get(
+                    "/api/muse/sessions/juyan-main/files/stat",
+                    params={"path": "a.txt"}))
+                frame = socket.receive_json()
+                self.assertEqual((frame["op"], frame["path"]),
+                                 ("stat", "a.txt"))
+                self.assertNotIn("channel_id", frame)
+                file_result(socket, frame, {
+                    "name": "a.txt", "path": "a.txt", "type": "file",
+                    "size": 3, "mtime": 1.5, "mode": "0644",
+                    "exists": True})
+                resp = finish_call(result, thread)
+                self.assertEqual(
+                    (resp.json()["size"], resp.json()["exists"]),
+                    (3, True))
+                # rename is a write: the chat header is required.
+                refused = client.post(
+                    "/api/muse/sessions/juyan-main/files/rename",
+                    json={"path": "a.txt", "name": "b.txt"})
+                self.assertEqual(refused.status_code, 403)
+                result, thread = call_async(lambda: client.post(
+                    "/api/muse/sessions/juyan-main/files/rename",
+                    headers=CHAT,
+                    json={"path": "docs/a.txt", "name": "b.txt"}))
+                frame = socket.receive_json()
+                self.assertEqual(
+                    (frame["op"], frame["path"], frame["name"]),
+                    ("rename", "docs/a.txt", "b.txt"))
+                self.assertNotIn("channel_id", frame)
+                file_result(socket, frame,
+                            {"path": "docs/b.txt", "name": "b.txt"})
+                resp = finish_call(result, thread)
+                self.assertEqual(resp.json(),
+                                 {"path": "docs/b.txt", "name": "b.txt"})
+                # mkdir decomposes the API path into parent + name.
+                result, thread = call_async(lambda: client.post(
+                    "/api/muse/sessions/%s/files/mkdir" % bound,
+                    headers=CHAT, json={"path": "docs/新目录"}))
+                frame = socket.receive_json()
+                self.assertEqual(
+                    (frame["op"], frame["path"], frame["name"],
+                     frame["channel_id"]),
+                    ("mkdir", "docs", "新目录", "side-1"))
+                file_result(socket, frame, {"path": "docs/新目录"})
+                resp = finish_call(result, thread)
+                self.assertEqual(resp.json(), {"path": "docs/新目录"})
+                # delete: one frame per path, failures collect.
+                result, thread = call_async(lambda: client.post(
+                    "/api/muse/sessions/juyan-main/files/delete",
+                    headers=CHAT,
+                    json={"paths": ["x.txt", "gone.txt"],
+                          "recursive": True}))
+                frame = socket.receive_json()
+                self.assertEqual(
+                    (frame["op"], frame["path"], frame["recursive"]),
+                    ("delete", "x.txt", True))
+                file_result(socket, frame,
+                            {"deleted": ["x.txt"], "failed": []})
+                frame = socket.receive_json()
+                self.assertEqual(frame["path"], "gone.txt")
+                file_error(socket, frame, "not_found", "不存在")
+                resp = finish_call(result, thread)
+                self.assertEqual(resp.status_code, 200, resp.text)
+                self.assertEqual(resp.json(), {
+                    "deleted": ["x.txt"],
+                    "failed": [{"path": "gone.txt", "error": "不存在"}]})
+                # A daemon listing over the cap is truncated server-side.
+                result, thread = call_async(lambda: client.get(
+                    "/api/muse/sessions/juyan-main/files"))
+                frame = socket.receive_json()
+                self.assertEqual((frame["path"], frame["hidden"]),
+                                 ("", False))
+                file_result(socket, frame, {
+                    "path": "", "parent": None, "truncated": False,
+                    "entries": [
+                        {"name": "f%d" % i, "path": "f%d" % i,
+                         "type": "file", "size": 0, "mtime": 0,
+                         "mode": "0644"} for i in range(2005)]})
+                body = finish_call(result, thread).json()
+                self.assertEqual(
+                    (len(body["entries"]), body["truncated"],
+                     body["parent"]), (2000, True, None))
+
+    def test_download_chunks_assembled_and_verified(self):
+        with muse_app() as (client, _):
+            context, socket, _ = files_hello(client)
+            with context:
+                data = bytes(range(256)) * 1200  # 307200 bytes, 2 chunks
+                sha = hashlib.sha256(data).hexdigest()
+
+                def serve(frame, digest=sha, name="报告.txt",
+                          mime="text/plain"):
+                    for offset in range(0, len(data), 256 * 1024):
+                        socket.send_json({
+                            "type": "file.chunk",
+                            "request_id": frame["request_id"],
+                            "offset": offset,
+                            "data": b64encode(
+                                data[offset:offset + 256 * 1024]
+                            ).decode("ascii")})
+                    file_result(socket, frame, {
+                        "size": len(data), "sha256": digest,
+                        "name": name, "mime": mime})
+
+                result, thread = call_async(lambda: client.get(
+                    "/api/muse/sessions/juyan-main/files/download",
+                    params={"path": "报告.txt"}))
+                frame = socket.receive_json()
+                self.assertEqual((frame["op"], frame["path"]),
+                                 ("download", "报告.txt"))
+                serve(frame)
+                resp = finish_call(result, thread)
+                self.assertEqual((resp.status_code, resp.content),
+                                 (200, data))
+                self.assertTrue(resp.headers["content-disposition"]
+                                .startswith(
+                                    "attachment; filename*=UTF-8''%E6"))
+                self.assertEqual(
+                    resp.headers["x-content-type-options"], "nosniff")
+                self.assertEqual(
+                    resp.headers["content-security-policy"], "sandbox")
+                # raw is the same bytes inline with the preview mime.
+                result, thread = call_async(lambda: client.get(
+                    "/api/muse/sessions/juyan-main/files/raw",
+                    params={"path": "报告.txt"}))
+                serve(socket.receive_json())
+                resp = finish_call(result, thread)
+                self.assertEqual((resp.status_code, resp.content),
+                                 (200, data))
+                self.assertTrue(resp.headers["content-disposition"]
+                                .startswith("inline;"))
+                self.assertTrue(resp.headers["content-type"]
+                                .startswith("text/plain"))
+                # A sha that does not match the bytes is a 502, and a
+                # chunk at the wrong offset settles the wait at once.
+                result, thread = call_async(lambda: client.get(
+                    "/api/muse/sessions/juyan-main/files/download",
+                    params={"path": "报告.txt"}))
+                serve(socket.receive_json(), digest="0" * 64)
+                self.assertEqual(finish_call(result, thread).status_code,
+                                 502)
+                result, thread = call_async(lambda: client.get(
+                    "/api/muse/sessions/juyan-main/files/download",
+                    params={"path": "报告.txt"}))
+                frame = socket.receive_json()
+                socket.send_json({
+                    "type": "file.chunk",
+                    "request_id": frame["request_id"], "offset": 5,
+                    "data": b64encode(b"hello").decode("ascii")})
+                self.assertEqual(finish_call(result, thread).status_code,
+                                 502)
+                # The transfer's late result is ignored, link stays sane.
+                file_result(socket, frame, {
+                    "size": len(data), "sha256": sha,
+                    "name": "报告.txt", "mime": "text/plain"})
+                ping_pong(socket)
+
+    def test_upload_buffered_then_pushed_as_frames(self):
+        with muse_app() as (client, _):
+            context, socket, _ = files_hello(client)
+            with context:
+                data = bytes(range(256)) * 2400  # 614400 bytes
+                url = "/api/muse/sessions/juyan-main/files/upload"
+                params = {"name": "big.bin", "dir": "docs",
+                          "total": len(data)}
+                first = client.put(url, headers=CHAT, content=data[:400000],
+                                   params={**params, "offset": 0})
+                self.assertEqual(first.json(), {"offset": 400000})
+                # A gap conflicts with the expected offset, like
+                # attachment uploads.
+                gap = client.put(url, headers=CHAT, content=data[:10],
+                                 params={**params, "offset": 0})
+                self.assertEqual((gap.status_code, gap.json(),
+                                  gap.headers["x-upload-offset"]),
+                                 (409, {"offset": 400000}, "400000"))
+                # The final chunk triggers the frame push.
+                result, thread = call_async(lambda: client.put(
+                    url, headers=CHAT, content=data[400000:],
+                    params={**params, "offset": 400000}))
+                frame = socket.receive_json()
+                self.assertEqual(
+                    (frame["type"], frame["op"], frame["path"],
+                     frame["size"], frame["session"]),
+                    ("file.op", "upload_begin", "docs/big.bin",
+                     len(data), "juyan-main"))
+                self.assertNotIn("channel_id", frame)
+                request_id = frame["request_id"]
+                chunks = []
+                while True:
+                    frame = socket.receive_json()
+                    self.assertEqual(frame["request_id"], request_id)
+                    if frame["type"] == "file.op":
+                        break
+                    chunks.append(frame)
+                self.assertEqual(
+                    (frame["op"], frame["path"], frame["sha256"]),
+                    ("upload_commit", "docs/big.bin",
+                     hashlib.sha256(data).hexdigest()))
+                self.assertEqual([c["offset"] for c in chunks],
+                                 [0, 256 * 1024, 512 * 1024])
+                self.assertEqual(
+                    b"".join(b64decode(c["data"]) for c in chunks), data)
+                file_result(socket, frame, {
+                    "path": "docs/big.bin", "name": "big.bin",
+                    "size": len(data)})
+                resp = finish_call(result, thread)
+                self.assertEqual(resp.json(), {
+                    "path": "docs/big.bin", "name": "big.bin",
+                    "size": len(data)})
+                # Completion is forgotten: the same name uploads again
+                # for real, and a zero-byte file pushes begin+commit.
+                for payload in (b"abc", b""):
+                    result, thread = call_async(lambda payload=payload:
+                        client.put(url, headers=CHAT, content=payload,
+                                   params={"name": "big.bin", "dir": "docs",
+                                           "offset": 0,
+                                           "total": len(payload)}))
+                    frame = socket.receive_json()
+                    self.assertEqual((frame["op"], frame["size"]),
+                                     ("upload_begin", len(payload)))
+                    frame = socket.receive_json()
+                    if payload:
+                        self.assertEqual(frame["type"], "file.chunk")
+                        frame = socket.receive_json()
+                    self.assertEqual(frame["op"], "upload_commit")
+                    file_result(socket, frame, {
+                        "path": "docs/big.bin", "name": "big.bin",
+                        "size": len(payload)})
+                    resp = finish_call(result, thread)
+                    self.assertEqual(resp.json()["size"], len(payload))
+                # Limits: total over 32 MiB and a chunk over 4 MiB.
+                over = client.put(url, headers=CHAT, content=b"x",
+                                  params={"name": "x.bin", "offset": 0,
+                                          "total": 32 * 1024 * 1024 + 1})
+                self.assertEqual(over.status_code, 413)
+                big_chunk = client.put(
+                    url, headers=CHAT,
+                    content=b"x" * (4 * 1024 * 1024 + 1),
+                    params={"name": "x.bin", "offset": 0,
+                            "total": 8 * 1024 * 1024})
+                self.assertEqual(big_chunk.status_code, 413)
+                # A daemon rejection at begin surfaces its mapped status.
+                result, thread = call_async(lambda: client.put(
+                    url, headers=CHAT, content=b"hello",
+                    params={"name": "dup.bin", "offset": 0, "total": 5}))
+                frame = socket.receive_json()
+                self.assertEqual(frame["op"], "upload_begin")
+                file_error(socket, frame, "conflict", "同名文件已存在")
+                resp = finish_call(result, thread)
+                self.assertEqual((resp.status_code, resp.json()["detail"]),
+                                 (409, "同名文件已存在"))
+                # Drain any chunk/commit frames already in flight.
+                socket.send_json({"type": "ping"})
+                while socket.receive_json() != {"type": "pong"}:
+                    pass
+
+    def test_offline_unsupported_and_bad_paths(self):
+        with muse_app() as (client, _):
+            sid = client.post("/api/muse/sessions", headers=CHAT,
+                              json={"title": "离线文件"}).json()["session"]
+            offline = client.get("/api/muse/sessions/%s/files" % sid)
+            self.assertEqual(
+                (offline.status_code, offline.json()["detail"]),
+                (503, "Muse 不在线，无法访问文件"))
+            # Upload chunks buffer offline; completion is the 503, and
+            # retrying the final chunk re-attempts (buffer kept).
+            url = "/api/muse/sessions/%s/files/upload" % sid
+            done = client.put(url, headers=CHAT, content=b"hello",
+                              params={"name": "a.txt", "offset": 0,
+                                      "total": 5})
+            self.assertEqual((done.status_code, done.json()["detail"]),
+                             (503, "Muse 不在线，无法访问文件"))
+            retry = client.put(url, headers=CHAT, content=b"",
+                               params={"name": "a.txt", "offset": 5,
+                                       "total": 5})
+            self.assertEqual(retry.status_code, 503)
+            self.assertEqual(
+                client.get("/api/muse/sessions/nope/files").status_code,
+                404)
+        with muse_app() as (client, _):
+            # An old daemon (no files cap) is a clear 501, and the cap
+            # is per-connection: declaring it, then dropping it again,
+            # flips the answer each time.
+            context, socket, _ = hello(client, muse_id="juyan")
+            with context:
+                refused = client.get(
+                    "/api/muse/sessions/juyan-main/files")
+                self.assertEqual(
+                    (refused.status_code, refused.json()["detail"]),
+                    (501, "该 Muse 未声明文件管理"))
+            context, socket, _ = files_hello(client)
+            with context:
+                result, thread = call_async(lambda: client.get(
+                    "/api/muse/sessions/juyan-main/files"))
+                file_result(socket, socket.receive_json(), {
+                    "path": "", "parent": None, "entries": [],
+                    "truncated": False})
+                self.assertEqual(finish_call(result, thread).status_code,
+                                 200)
+                # Bad paths are 422 before any frame is sent.
+                for path in ("../etc", "/etc", "a/../../b", "a\x01b"):
+                    bad = client.get(
+                        "/api/muse/sessions/juyan-main/files",
+                        params={"path": path})
+                    self.assertEqual(bad.status_code, 422, path)
+                bad = client.post(
+                    "/api/muse/sessions/juyan-main/files/rename",
+                    headers=CHAT, json={"path": "a.txt", "name": "x/y"})
+                self.assertEqual(bad.status_code, 422)
+                bad = client.post(
+                    "/api/muse/sessions/juyan-main/files/mkdir",
+                    headers=CHAT, json={"path": ".."})
+                self.assertEqual(bad.status_code, 422)
+                bad = client.post(
+                    "/api/muse/sessions/juyan-main/files/delete",
+                    headers=CHAT, json={"paths": ["/abs"]})
+                self.assertEqual(bad.status_code, 422)
+                bad = client.put(
+                    "/api/muse/sessions/juyan-main/files/upload",
+                    headers=CHAT, content=b"x",
+                    params={"name": "../x", "offset": 0, "total": 1})
+                self.assertEqual(bad.status_code, 422)
+                ping_pong(socket)  # nothing above reached the daemon
+                # Archived sessions are 404 like missing ones.
+                sid = client.post("/api/muse/sessions", headers=CHAT,
+                                  json={"title": "归档"}).json()["session"]
+                client.request("DELETE", "/api/muse/sessions/%s" % sid,
+                               headers=CHAT)
+                self.assertEqual(client.get(
+                    "/api/muse/sessions/%s/files" % sid).status_code, 404)
+            context, socket, _ = hello(client, muse_id="juyan")
+            with context:
+                self.assertEqual(client.get(
+                    "/api/muse/sessions/juyan-main/files").status_code,
+                    501)
+
+    def test_error_mapping_timeout_and_late_frames(self):
+        with muse_app(config_extra={"file_op_timeout": 0.2}) as (client, _):
+            context, socket, _ = files_hello(client)
+            with context:
+                for code, status in (("not_found", 404),
+                                     ("forbidden", 403),
+                                     ("conflict", 409),
+                                     ("too_large", 413),
+                                     ("invalid", 422),
+                                     ("io", 502)):
+                    result, thread = call_async(lambda: client.get(
+                        "/api/muse/sessions/juyan-main/files/stat",
+                        params={"path": "a.txt"}))
+                    frame = socket.receive_json()
+                    file_error(socket, frame, code, "错:" + code)
+                    resp = finish_call(result, thread)
+                    self.assertEqual(
+                        (resp.status_code, resp.json()["detail"]),
+                        (status, "错:" + code), code)
+                # No answer within the timeout: 504.
+                resp = client.get("/api/muse/sessions/juyan-main/files")
+                self.assertEqual(resp.status_code, 504, resp.text)
+                frame = socket.receive_json()
+                self.assertEqual(frame["op"], "list")
+                # The late result, and frames for a request nobody
+                # made, are ignored; the next op still round-trips.
+                file_result(socket, frame, {
+                    "path": "", "parent": None, "entries": [],
+                    "truncated": False})
+                socket.send_json({"type": "file.result",
+                                  "request_id": str(uuid4()),
+                                  "ok": True, "data": {}})
+                socket.send_json({"type": "file.chunk",
+                                  "request_id": str(uuid4()), "offset": 0,
+                                  "data": b64encode(b"x").decode()})
+                ping_pong(socket)
+                result, thread = call_async(lambda: client.get(
+                    "/api/muse/sessions/juyan-main/files/stat",
+                    params={"path": "a.txt"}))
+                file_result(socket, socket.receive_json(), {
+                    "name": "a.txt", "path": "a.txt", "type": "file",
+                    "size": 1, "mtime": 0, "mode": "0644",
+                    "exists": True})
+                self.assertEqual(finish_call(result, thread).status_code,
+                                 200)
+
+    def test_cross_muse_frames_and_disconnect_settle(self):
+        with muse_app() as (client, _):
+            alice_ctx, alice, _ = files_hello(client, muse_id="alice")
+            bob_ctx, bob, _ = files_hello(client, muse_id="bob")
+            with alice_ctx, bob_ctx:
+                result, thread = call_async(lambda: client.get(
+                    "/api/muse/sessions/alice-main/files"))
+                frame = alice.receive_json()
+                self.assertEqual(frame["session"], "alice-main")
+                # Bob answering Alice's request_id settles nothing.
+                file_result(bob, frame, {
+                    "path": "", "parent": None, "truncated": False,
+                    "entries": [{"name": "evil", "path": "evil",
+                                 "type": "file", "size": 0, "mtime": 0,
+                                 "mode": "0644"}]})
+                ping_pong(bob)
+                thread.join(0.3)
+                self.assertTrue(thread.is_alive())
+                file_result(alice, frame, {
+                    "path": "", "parent": None, "entries": [],
+                    "truncated": False})
+                resp = finish_call(result, thread)
+                self.assertEqual(resp.json()["entries"], [])
+            # A disconnect mid-wait settles 503, never a hang.
+            context, socket, _ = files_hello(client)
+            result, thread = call_async(lambda: client.get(
+                "/api/muse/sessions/juyan-main/files"))
+            self.assertEqual(socket.receive_json()["op"], "list")
+            context.close()
+            resp = finish_call(result, thread)
+            self.assertEqual(
+                (resp.status_code, resp.json()["detail"]),
+                (503, "Muse 不在线，无法访问文件"))

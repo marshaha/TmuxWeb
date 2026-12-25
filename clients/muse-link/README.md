@@ -7,7 +7,8 @@ WebSocket 长连接，收到 prompt 落文件到 `inbox/`，Muse hook 被唤醒�
 纯 Python 标准库实现（沙箱无 `websockets` 库）：手写 WS 握手、帧编解码、
 ping/pong、分片重组；经 `HTTPS_PROXY` 的 HTTP CONNECT 隧道连 `wss://`。
 附件（双向，见「附件」）走同一条代理路径的普通 HTTP GET/PUT 传输，
-不进 WS 帧。
+不进 WS 帧。会话文件（见「会话文件」）则走 WS 帧本身
+（`file.op`/`file.chunk`/`file.result`）。
 
 ## 架构
 
@@ -33,15 +34,19 @@ daemon → server：
 | `channel.created` | `request_id`, `channel_id`, `title` |
 | `channel.error` | `request_id`, `error` |
 | `message` | `channel_id`, `session`（可为 `null`）, `id`, `text`[, `attachments: [{id, name, mime, size, sha256}]`]（agent 主动发送，见「旁聊通道」） |
+| `file.result` | `request_id`, `ok`, `data`[, `error: {code, message}`]（`file.op` 的应答，见「会话文件」） |
+| `file.chunk` | `request_id`, `offset`, `data`（base64；download 数据块，在其 `file.result` 之前发） |
 | `ping` | —（20s 心跳） |
 
 server → daemon：`hello_ok{queued}`、
 `prompt{session,id,text,source,caller[,channel_id][,attachments:[{id,name,mime,size,sha256}]]}`、
-`cancel{id}`、`channel.create{request_id,title}`、`pong`。
+`cancel{id}`、`channel.create{request_id,title}`、
+`file.op{request_id,session,op,path[,channel_id][,name][,recursive][,hidden][,size][,sha256]}`、
+`file.chunk{request_id,offset,data}`（upload 数据块）、`pong`。
 主聊 job 的回程帧不带 `channel_id`（旧帧形状不变）；通道 job 带。
 无附件时 `done`/`message`/inbox 的形状与旧版完全一致（不带
 `attachments` 键）。hello 的 `chat_capabilities` 中
-`attachments: true`、`files: false`。
+`attachments: true`、`files: true`。
 
 连接头带 `X-Muse-Link-Token: <token>`。断线指数退避重连（1s→30s + jitter），
 重连 hello 后重发所有未完成 job 的 `state running=true`；70s 无入站帧判定
@@ -128,6 +133,8 @@ daemon 侧回程不变：`ack` → `state running=true` → `delta`（增量）
   要回传附件时写 JSON 信封 `{text, attachments: [路径, ...]}`
   （见「附件」）；不带 `attachments` 键的 JSON 仍按纯文本原文发送。
 - `outbox/<id>.error` — 错误信息，同样原子写；daemon 发 `error` 帧收尾。
+- `sessions/<sid>/files/`、`channels/<cid>/files/` — 会话文件根
+  （见「会话文件」），agent 把产物放这里供用户在 TmuxWeb 浏览/下载。
 
 注意：
 
@@ -208,6 +215,96 @@ daemon 逐个拉取
 > 文本/文档用读文件工具读。回复需要给用户文件时，把文件路径写进
 > `outbox/<id>.done` 的 JSON 信封 `attachments` 数组（或主动发送
 > JSON 的 `attachments`），daemon 会上传并附到消息上。
+
+## 会话文件（files）
+
+每个会话一个文件根，用户在 TmuxWeb 里浏览/下载/上传/改名/删除，
+agent 把产物放进去即可被用户取走（与附件的区别：附件随消息走，
+文件根是会话级常驻目录）。hello 的 `chat_capabilities.files: true`。
+
+### 文件根
+
+- 帧带 `channel_id`（绑定通道会话）→ `channels/<cid>/files/`；
+  未知或 pooled 通道 **fail-closed** 回 `forbidden`，绝不回落虚拟根，
+  也不为未知通道建目录。
+- 帧不带 `channel_id`（虚拟/主聊会话）→
+  `sessions/<sid>/files/`，`<sid>` 是 session id 经 `safe_stem`
+  消毒（`[^A-Za-z0-9._-]` → `_`，再剥掉开头的 `.`）后的结果，
+  均相对 daemon home。
+- 根不存在时 daemon 逐级创建（新建组件权限 0700）；根路径任一组件
+  是符号链接则拒绝（`forbidden`），jail 不会锚到 home 之外。
+  同一 session id 的通道根与虚拟根互不相通。
+
+### 帧契约
+
+server → daemon：
+
+- `file.op{request_id, session, channel_id?, op, path, name?,
+  recursive?, hidden?, size?, sha256?}`，`op` ∈
+  `list|stat|rename|delete|mkdir|download|upload_begin|
+  upload_commit|upload_abort`，`path` 是根内相对路径（根为 `""`）。
+- `file.chunk{request_id, offset, data}` — upload 数据块，
+  `data` 为 base64。
+
+daemon → server：每个 `file.op` 恰回一帧
+`file.result{request_id, ok, data[, error: {code, message}]}`；
+`code` ∈ `not_found|forbidden|conflict|too_large|invalid|io`。
+download 先发若干 `file.chunk{request_id, offset, data}`（每块
+256KiB 原始字节，base64 后约 341KiB，远低于帧上限），再发
+`file.result`。upload 的 chunk 成功**不回帧**（结果帧属于
+begin/commit/abort）；chunk 出错（offset 乱序/越界、base64 不合法）
+回 `file.result ok=false, code=invalid` 并 abort 该上传、删临时文件。
+大文件传输在主循环同步进行（与附件一致），期间其他帧排队。
+
+各 op 的 `data`：
+
+| op | data / 语义 |
+|---|---|
+| `list` | `{path, parent（相对路径，根为 null）, entries: [{name, path（相对）, type: dir\|file\|link, size, mtime（秒，float）, mode（八进制字符串如 "0644"）}], truncated}`。目录优先、名称排序（链接到根内目录的条目随目录排序，`type` 仍为 `link`）；上限 2000 条，超出 `truncated: true`；`hidden: true` 才显示点文件（默认隐藏） |
+| `stat` | `{name, path, type, size, mtime, mode, exists}`。不存在仍 `ok` 且 `exists: false`（`type: null, size: 0, mtime: 0.0, mode: "0000"`）；符号链接 `type: link`（lstat 口径） |
+| `rename` | `{path, name}`。同目录改名（`name` 为单个文件名），不覆盖已有文件（冲突 `conflict`）；改成同名是无操作成功；根目录不可改名（`forbidden`） |
+| `delete` | `{deleted: [path], failed: [{path, error（消息字符串）, code}]}`。单个 path（服务端逐个发 op 再汇总）；文件系统层失败（不存在 `not_found`、非空目录未带 `recursive` 时 `conflict`、逃逸链接 `forbidden`）进 `failed[]` 且 `ok: true`，路径穿越/根目录/未知通道才是顶层 error。根目录不可删除 |
+| `mkdir` | `{path, name}`。帧形 `mkdir{path: 父目录, name: 新目录名}`（服务端拆分其 API 路径）；不带 `name` 时 `path` 即目标全相对路径，两种都接受。父目录不存在逐级创建（0700）；已存在 `conflict` |
+| `download` | 先 chunk 后 `{size, sha256, name, mime}`。文件 >32MiB 回 `too_large` 且不发任何 chunk；目录/非普通文件 `invalid` |
+| `upload_begin` | `{path, size}`。`path` 为目标相对路径，`size` ≤32MiB（超限 `too_large`）；**父目录不存在自动创建**（0700，同 mkdir）；目标是已存在目录 `conflict`；同 `request_id` 重复 begin 替换（abort）旧上传 |
+| `upload_commit` | `{path, name, size, sha256}`。校验已收字节数与帧带 `sha256`（begin 时声明的 sha256 若有也须一致）后，把隐藏临时文件（目标目录内 `.muse-upload-*.tmp`，0600）fsync 并原子 rename 到位；**覆盖同名文件允许**。校验失败 abort 并删临时文件，原文件原样保留 |
+| `upload_abort` | `{path}`。清理临时文件；无进行中上传时也 `ok`（幂等） |
+
+upload 的 `request_id` 贯穿 begin→chunk→commit/abort 全程；
+chunk 必须按 offset 严格顺序到达。commit/abort 不复查
+`path`/`session`（事务已在 begin 时授权），但帧若带 `channel_id`
+仍须是已知 active 通道且与 begin 的根一致。连接断开或 30 分钟无
+chunk 的上传被 abort（临时文件删除、目标不动），服务端重试需重新
+begin。上传落盘文件权限 0600（覆盖已有文件时权限随之变为 0600）。
+
+### 路径 jail
+
+- 拒绝绝对路径与 `..` 段（`forbidden`）；拒绝空段（`a//b`、
+  尾随 `/`）、`.` 段与控制字符（`invalid`）。根就是 `""`。
+- realpath 解析后必须在根内：任一中间或最终组件是符号链接且指向
+  根外 → `forbidden`。逃逸链接可在 `list` 中显示为 `link` 条目，
+  但 `stat`/`download`/`rename`/`delete`/`mkdir`/`upload` 经它
+  一律拒绝；**删除逃逸链接本身也拒绝**（保守选择，进
+  `delete` 的 `failed[]`），递归删除含逃逸链接的目录树整体拒绝、
+  什么都不删。根内链接正常跟随：download 读目标、delete 只删
+  链接本身、upload 覆盖链接本身（不写穿到目标）。
+- 限制汇总：单文件双向 ≤32MiB、list ≤2000 条、download chunk
+  256KiB。没有总量配额，根内文件由 agent/用户自行清理。
+
+### Hook 指令（必须告知 agent）
+
+注册 hook / 写 agent 指令时必须包含文件根约定，否则 agent 不知道
+把产物放哪、用户也无从下载：
+
+> 需要给用户留文件（报告、图、数据、构建产物等）时，把文件放进
+> 本会话的 files 目录，用户即可在 TmuxWeb 里浏览下载：通道会话是
+> `<daemon home>/channels/<channel_id>/files/`，虚拟/主聊会话是
+> `<daemon home>/sessions/<sid>/files/`（`<sid>` 为 inbox record
+> 的 `session` 经 `[^A-Za-z0-9._-]` → `_`、剥开头 `.` 消毒）。
+> 目录不存在就自己建（或等用户首次打开文件页时 daemon 建）。
+> 不要在 files 里放指向目录外的符号链接——用户侧所有操作都会被
+> jail 拒绝。随消息即时回传的文件仍走附件（done/send JSON 的
+> `attachments`），files 目录适合常驻、可反复取用的产物。
 
 ## 旁聊通道（side chat）
 
@@ -343,7 +440,10 @@ hook 约定：读 inbox `attachments[].path` 的文件（图片用读图工具�
 回传文件写 done/send JSON 的 `attachments` 路径数组。
 job 完成文件被清理后 id 自动从集合剔除（同 id
 复用可再次唤醒）。注册为 hook 时脚本路径指向本文件即可，轮询间隔按
-hook 配置；`MUSE_LINK_HOME` 需与 daemon 一致。旁聊通道 hook 另设
+hook 配置；`MUSE_LINK_HOME` 需与 daemon 一致。被唤醒的 agent 指令
+还必须包含「会话文件」一节的 hook 约定：产物放本会话 files 目录
+（通道 `channels/<cid>/files/`、虚拟 `sessions/<sid>/files/`）
+供用户在 TmuxWeb 下载。旁聊通道 hook 另设
 `MUSE_LINK_INBOX_DIR`/`MUSE_LINK_CHANNEL_ID`（见「旁聊通道」）；
 控制面 hook 设 `MUSE_LINK_INBOX_DIR=<home>/control/inbox`，只会被
 `replenish-<epoch>.json` 补池请求（及旧在途 create）唤醒——池空排队的
@@ -361,7 +461,7 @@ python3 -m pytest clients/muse-link/tests/test_daemon.py -q
 sha256/size 不符 fail-closed 不写 inbox 且删已落盘文件、超限拒绝不
 下载、文件名消毒与重名序号、下载重试、出站 done/send 上传 meta
 组装与服务端 meta 合并、相对路径 home/通道两种解析、失败说明追加
-且 done/message 仍发、caps attachments=True/files=False、本地假
+且 done/message 仍发、caps attachments=True/files=True、本地假
 HTTP 验 GET/PUT 路径与 token 头、代理路径与 WS 一致）、
 帧编解码（掩码/长度分档 125·126·65535·65536/逐字节增量喂入）、
 分片+交错 ping、多 Muse 注册（env id 优先、id 生成持久化与重启复用、
@@ -375,6 +475,13 @@ chat_id/hook_id 且帧序 channels→created 不写 control/inbox、并发领取
 不重、幂等重发不重复领取、池空入队+补池后 poll 按序自动完成、队列
 重启恢复、补池去重与过期重写、延迟触发与排队紧急补池、领取不瞬间
 唤醒控制面、目标 0 禁用、pooled prompt fail-closed、旧注册表无 state
-默认 active、领取发送失败经队列恢复），以及完整文件桥集成（本地假服务端验
+默认 active、领取发送失败经队列恢复）、会话文件（list/stat/rename/
+delete/mkdir 往返与冲突/failed[] 形状、hidden 与 truncated、
+download 分片 offset+sha256、upload 分片+commit 覆盖与父目录自动建、
+sha 不符保原文件、chunk 乱序/越界 abort 清临时文件、abort 幂等与
+过期清理、../ 与绝对路径拒绝、符号链接逃逸拒绝而根内链接可用、
+递归删除含逃逸链接整体拒绝、超限 too_large 不发 chunk、通道根与
+虚拟根隔离、pooled/未知通道 forbidden、session 消毒、caps
+files=True、daemon 帧分发），以及完整文件桥集成（本地假服务端验
 hello 注册字段 → 发 prompt → 验 ack/state/inbox 落盘 → 写 delta
 两段 → 原子 done → 验回传帧与清理，含 error 路径与 token 不落日志）。
