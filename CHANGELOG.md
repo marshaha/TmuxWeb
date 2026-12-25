@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.140.0
+
+- Claude 结构化会话补齐多面共看共控（与 Kimi/agy 同等，不再 terminal=view）：stream-json 单一 owner 三面同时共控——Web/iOS/终端发送进同一 FIFO 队列（上限 8、client_id 去重、忙时排队不拒绝），终端镜像回显来源 `[web]/[ios]/[terminal]`，工具步骤 `[tool]` 与待审批选项终端可见，终端可直接输入、`/a <序号>` 作答单选/审批（先答只解一次，多选多题仍 Chat）、`/cancel` 发 interrupt 控制帧并清队列、`/exit` 退出；owner seq 事件日志 `{"events": since}` 断线补齐，caps multiface terminal=control+events=seq。Web/iOS 发送带 source/client_id，停止按钮对 Claude 结构化走 owner cancel。原生 TUI 不变。性能：事件增量、无新增轮询。
+
 ## 0.139.0
 
 - ACP 多面共看共控第一批（Kimi/agy）：单一 owner 持有 ACP 连接，Web/iOS/终端三面同一会话——任一面发送都在终端镜像回显（带来源）、工具步骤与待审批三面可见；忙时不再拒绝，prompt 进 owner FIFO 队列（上限 8）顺序执行，client_id 去重；审批先答生效只解一次，终端可用 `/a <序号>` 作答单选/审批（多选多题仍用 Chat）；owner 事件日志 seq 编号（user_prompt/tool/approval/turn_done/cancelled，保留 500），IPC `{"events": since}` 断线补齐，`{"cancel": true}` 停止并清队列。caps 新增 `multiface` 声明每 harness 多面能力：Kimi/agy terminal=control+events=seq，Claude 结构化 terminal=view，Codex shared steer=turn，普通 TUI 终端主控。性能：事件增量、无新增轮询。

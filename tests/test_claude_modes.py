@@ -106,3 +106,61 @@ class ClaudeModeApiTests(unittest.TestCase):
                 "chat_ipc.query",return_value={"status":"closed"}) as ipc:
             self.assertEqual(self.client.get("/api/panes/%254/native-form").json(),{"status":"closed"})
             ipc.assert_called_once_with("601","%4",None,"claude_hook")
+
+
+class ClaudeMultifaceTests(unittest.TestCase):
+    def test_queue_mirror_dedup_events_and_drain(self):
+        owner = claude_chat.Owner()
+        frames = []
+        first = owner.handle({"prompt": "one", "source": "ios", "client_id": "a"}, frames.append)
+        second = owner.handle({"prompt": "two", "source": "terminal", "client_id": "b"}, frames.append)
+        dup = owner.handle({"prompt": "two", "source": "ios", "client_id": "b"}, frames.append)
+        self.assertEqual(first["status"], "submitted")
+        self.assertEqual(second["status"], "queued")
+        self.assertEqual(dup["status"], "duplicate")
+        self.assertEqual(len(frames), 1)
+        owner.receive({"type": "assistant", "session_id": owner.session,
+                       "message": {"content": [{"type": "tool_use", "name": "Bash", "id": "t1"}]}}, frames.append)
+        owner.receive({"type": "result", "session_id": owner.session, "subtype": "success"}, frames.append)
+        self.assertEqual(len(frames), 2)  # queued prompt drained in FIFO order
+        self.assertEqual(frames[1]["message"]["content"], "two")
+        events = owner.handle({"events": 0}, frames.append)
+        kinds = [e["kind"] for e in events["events"]]
+        self.assertEqual(kinds, ["user_prompt", "user_prompt", "tool", "turn_done"])
+        self.assertEqual([e["source"] for e in events["events"][:2]], ["ios", "terminal"])
+        self.assertEqual(events["caps"]["terminal"], "control")
+        self.assertEqual(owner.handle({"events": events["seq"]}, frames.append)["events"], [])
+
+    def test_terminal_answer_once_and_cancel_clears_queue(self):
+        owner = claude_chat.Owner()
+        frames = []
+        owner.handle({"prompt": "go", "source": "web"}, frames.append)
+        owner.handle({"prompt": "later", "source": "ios"}, frames.append)
+        owner.receive({"type": "control_request", "request_id": "r1", "session_id": owner.session,
+                       "request": {"subtype": "can_use_tool", "tool_name": "Bash",
+                                   "input": {"command": "echo x"}, "tool_use_id": "t1"}}, frames.append)
+        self.assertEqual(owner.answer_terminal(1, frames.append)["status"], "resolved")
+        self.assertEqual(owner.answer_terminal(1, frames.append)["status"], "closed")
+        self.assertEqual(frames[-1]["response"]["response"]["behavior"], "allow")
+        result = owner.handle({"cancel": True, "source": "terminal"}, frames.append)
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(owner.queue, [])
+        self.assertEqual(frames[-1]["request"]["subtype"], "interrupt")
+        kinds = [e["kind"] for e in owner.events_since(0)["events"]]
+        self.assertIn("approval_pending", kinds)
+        self.assertIn("approval_resolved", kinds)
+        self.assertEqual(kinds[-1], "cancelled")
+
+    def test_terminal_answer_rejects_multi_question(self):
+        owner = claude_chat.Owner()
+        frames = []
+        owner.receive({"type": "control_request", "request_id": "r2", "session_id": owner.session,
+                       "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+                                   "tool_use_id": "t2", "input": {"questions": [
+                                       {"question": "A?", "multiSelect": True,
+                                        "options": [{"label": "x"}, {"label": "y"}]}]}}}, frames.append)
+        self.assertEqual(owner.answer_terminal(1, frames.append)["status"], "invalid")
+        form = owner.handle(None, frames.append)["form"]  # Chat path untouched
+        answers = {"0": {"indices": [0, 1]}}
+        self.assertEqual(owner.handle({"revision": form["revision"], "answers": answers},
+                                      frames.append)["status"], "resolved")

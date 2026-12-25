@@ -9,6 +9,7 @@ import signal
 import sqlite3
 import time
 import sys
+import threading
 import uuid
 
 import chat_ipc as ipc
@@ -64,6 +65,90 @@ class Owner:
         self.switching_until = 0.0
         self.background = set()
         self.completed_at = None
+        # Multifaced: one owner, one FIFO queue, one seq journal.
+        # Web/iOS/terminal are faces of this same stream-json session;
+        # no mode switch, no second client writing the conversation.
+        self.seq = 0
+        self.journal = []
+        self.queue = []          # [(source, text, client_id)]
+        self.seen_clients = OrderedDict()
+
+    def emit(self, kind, **fields):
+        self.seq += 1
+        event = dict(seq=self.seq, kind=kind, **fields)
+        self.journal.append(event)
+        del self.journal[:-500]
+        return event
+
+    def caps(self):
+        return {"multiface": True, "faces": ["web", "ios", "terminal"],
+                "terminal": "control", "queue": "fifo", "steer": False,
+                "approval": "once", "events": "seq"}
+
+    def events_since(self, since):
+        since = since if type(since) is int and since >= 0 else 0
+        return {"seq": self.seq, "session": self.session,
+                "events": [e for e in self.journal if e["seq"] > since],
+                "pending": [form for form, _ in self.requests.values()],
+                "queued": len(self.queue), "caps": self.caps()}
+
+    def _drain(self, write):
+        if self.busy or not self.queue:
+            return
+        _source, text, _cid = self.queue.pop(0)
+        write({"type": "user", "session_id": self.session, "parent_tool_use_id": None,
+               "message": {"role": "user", "content": text}})
+        self.busy = True
+        self.completed_at = None
+
+    def submit(self, text, source, client_id, write):
+        if time.monotonic() < self.switching_until:
+            return {"status": "busy"}
+        if client_id:
+            if client_id in self.seen_clients:
+                return {"status": "duplicate", "seq": self.seen_clients[client_id]}
+            self.seen_clients[client_id] = self.seq + 1
+            while len(self.seen_clients) > 128:
+                self.seen_clients.popitem(last=False)
+        if len(self.queue) >= 8:
+            return {"status": "busy", "detail": "队列已满（8），请稍后再发"}
+        idle = not self.busy
+        self.queue.append((source, text, client_id))
+        event = self.emit("user_prompt", source=source, text=text[:2000])
+        print(f"\n[{source}] {text}", flush=True)
+        self._drain(write)
+        if idle and not self.queue:
+            return {"status": "submitted", "seq": event["seq"]}
+        return {"status": "queued", "seq": event["seq"], "position": len(self.queue)}
+
+    def cancel(self, write, source="web"):
+        self.queue.clear()
+        for rid, (_, request) in list(self.requests.items()):
+            write(control_reply(rid, {"behavior": "deny", "message": "Turn cancelled",
+                                      "toolUseID": request["tool_use_id"]}))
+            del self.requests[rid]
+        self.changed()
+        self.emit("cancelled", source=source)
+        if self.busy:
+            write({"type": "control_request", "request_id": "interrupt-" + secrets.token_hex(8),
+                   "request": {"subtype": "interrupt"}})
+        return {"status": "cancelled"}
+
+    def answer_terminal(self, choice, write):
+        """Terminal face answers the oldest pending form by 1-based index.
+        Same single-resolve path as Web/iOS: first answer wins.
+        Multi-select / multi-question stay in Chat (not weakened)."""
+        if not self.requests:
+            return {"status": "closed"}
+        form, _request = next(iter(self.requests.values()))
+        if len(form["questions"]) != 1:
+            return {"status": "invalid", "detail": "多题请用 Chat 作答"}
+        q = form["questions"][0]
+        if q["multi"] or not 1 <= choice <= len(q["choices"]):
+            return {"status": "invalid"}
+        answers = {q["id"]: {"indices": [choice - 1]}}
+        return self.handle({"revision": form["revision"], "answers": answers,
+                            "_source": "terminal"}, write)
 
     def receive(self, msg, write):
         kind, rid = msg.get("type"), msg.get("request_id")
@@ -96,7 +181,13 @@ class Owner:
                     "request_id": rid, "revision": secrets.token_hex(32), "questions": fields}
             self.requests[rid] = form, request
             self.changed()
-            print("Claude Code 等待你在 Chat 中确认。", flush=True)
+            self.emit("approval_pending", revision=form["revision"], form=form)
+            lines = ["\nClaude Code 等待确认（Chat/手机/终端任一作答，先答生效）："]
+            for q in form["questions"]:
+                lines.append(q["title"])
+                lines += [f"  {i}. {c}" for i, c in enumerate(q["choices"], 1)]
+            lines.append("终端输入 /a <序号> 作答（多选/多题请用 Chat）。")
+            print("\n".join(lines), flush=True)
         elif kind == "result":
             self.busy = False
             self.completed_at = time.time() if not msg.get("is_error") and msg.get("subtype") == "success" else None
@@ -109,17 +200,24 @@ class Owner:
                     self.changed()
             if msg.get("is_error"):
                 print(str(msg.get("result") or "Claude Code 请求失败"), flush=True)
+            self.emit("turn_done")
+            print(flush=True)
+            self._drain(write)
         elif kind == "assistant":
             for block in msg.get("message", {}).get("content", []):
                 if block.get("type") == "text":
                     print("".join(c for c in block["text"] if c.isprintable() or c in "\n\t"), flush=True)
+                elif block.get("type") == "tool_use":
+                    title = str(block.get("name") or "tool")[:200]
+                    self.emit("tool", title=title, status="running")
+                    print(f"\n[tool] {title}", flush=True)
 
     def handle(self, action, write):
         if action is None:
             forms = [form for form, _ in self.requests.values()]
             return {"status": "open", "form": forms[0], "forms": forms} if forms else {"status": "closed"}
         if action == {"mode_status": True} or "reserve_switch" in action:
-            if self.busy or self.requests or self.background:
+            if self.busy or self.requests or self.background or self.queue:
                 return {"session": self.session, "status": "busy"}
             if "reserve_switch" in action:
                 if action["reserve_switch"] != self.session:
@@ -129,16 +227,15 @@ class Owner:
         if action == {"binding": True}:
             return {"session": self.session, "handoff": 1}
         if "handoff" in action:
-            return ipc.deliver_handoff(self, action, lambda text: self.handle({"prompt":text}, write))
+            return ipc.deliver_handoff(self, action, lambda text: self.handle({"prompt":text, "source":"handoff"}, write))
+        if "events" in action:
+            return self.events_since(action.get("events"))
+        if action == {"cancel": True} or action.get("cancel") is True:
+            return self.cancel(write, action.get("source") or "web")
         if "prompt" in action:
             text = ipc.string(action["prompt"], 100000)
-            if self.busy or time.monotonic() < self.switching_until:
-                return {"status": "busy"}
-            write({"type": "user", "session_id": self.session, "parent_tool_use_id": None,
-                   "message": {"role": "user", "content": text}})
-            self.busy = True
-            self.completed_at = None
-            return {"status": "submitted"}
+            return self.submit(text, action.get("source") or "web",
+                               action.get("client_id"), write)
         revision = action.get("revision")
         if revision in self.completed:
             return {"status": "resolved" if self.completed[revision] == action.get("answers") else "closed"}
@@ -160,6 +257,8 @@ class Owner:
             write(control_reply(rid, result))
             self.requests.pop(rid)
             self.changed()
+            self.emit("approval_resolved", source=action.get("_source") or "web",
+                      revision=revision)
             self.completed[revision] = action["answers"]
             if len(self.completed) > 64:
                 self.completed.popitem(last=False)
@@ -228,6 +327,48 @@ async def run(binary, *launch_args):
             await child.stdin.drain()
 
     loop = asyncio.get_running_loop()
+    lines = asyncio.Queue()
+    def read_input():
+        while True:
+            try:
+                value = input("› ")
+            except (EOFError, OSError):
+                value = None
+            if loop.is_closed():
+                return
+            loop.call_soon_threadsafe(lines.put_nowait, value)
+            if value is None:
+                return
+    async def terminal_face():
+        # The pane terminal is a full face of the same owner session:
+        # input enters the same FIFO queue as Web/iOS, /a answers the
+        # pending single-choice form, /cancel interrupts + clears queue.
+        while True:
+            line = await lines.get()
+            if line is None or line.strip() == "/exit":
+                task.cancel()
+                return
+            text = line.strip()
+            if not text:
+                continue
+            if text == "/cancel":
+                owner.cancel(write, "terminal")
+                print("已取消当前回合并清队列。", flush=True)
+            elif text.startswith("/a "):
+                try:
+                    choice = int(text[3:].strip())
+                except ValueError:
+                    choice = 0
+                result = owner.answer_terminal(choice, write)
+                print("已作答。" if result["status"] == "resolved"
+                      else result.get("detail") or "无待答项或序号无效（多选/多题请用 Chat）。", flush=True)
+            else:
+                result = owner.submit(line, "terminal", None, write)
+                if result["status"] == "queued":
+                    print(f"已排队（第 {result['position']} 位）。", flush=True)
+                elif result["status"] == "busy":
+                    print(result.get("detail") or "队列已满或正在切换。", flush=True)
+            await child.stdin.drain()
     task = asyncio.current_task()
     for sig in (signal.SIGHUP, signal.SIGTERM):
         loop.add_signal_handler(sig, task.cancel)
@@ -235,8 +376,13 @@ async def run(binary, *launch_args):
     try:
         async with await asyncio.start_unix_server(serve, path=listener, limit=ipc.MAX_FRAME):
             path.symlink_to(listener.name)
-            print("Claude Code 结构化会话已启动。请在 Chat 中发送消息和作答，Ctrl+C 退出。", flush=True)
-            await messages()
+            print("Claude Code 结构化会话已启动。Chat/手机/终端三面共控：此处可直接输入，/a <序号> 作答，/cancel 停止，/exit 退出。", flush=True)
+            threading.Thread(target=read_input, daemon=True).start()
+            face = asyncio.create_task(terminal_face())
+            try:
+                await messages()
+            finally:
+                face.cancel()
         if await child.wait():
             raise RuntimeError("Claude Code 进程退出，请核对已安装的 CLI 和登录状态")
     finally:
