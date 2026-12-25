@@ -1,7 +1,10 @@
 // Standalone regression tests for the pure focus/cover/
 // scene/canvas/log logic. Run with:
-//   swift clients/ios/TmuxWeb/FocusLogic.swift \
-//         clients/ios/Tests/main.swift
+//   swiftc clients/ios/TmuxWeb/FocusLogic.swift \
+//          clients/ios/Tests/main.swift -o /tmp/focus_test
+//   /tmp/focus_test
+// (swift interpreter runs only the first file; swiftc
+// links both so the cases actually execute.)
 // Each case is a shipped white-screen bug; see FocusLogic.
 import Foundation
 

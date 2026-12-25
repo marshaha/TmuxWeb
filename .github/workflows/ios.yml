@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Focus state machine regression tests
-        run: swift clients/ios/TmuxWeb/FocusLogic.swift clients/ios/Tests/main.swift
+        run: swiftc clients/ios/TmuxWeb/FocusLogic.swift clients/ios/Tests/main.swift -o /tmp/focus_test && /tmp/focus_test
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project
