@@ -2,6 +2,8 @@
 
 ## 0.140.0
 
+- TUI+ACP 并发实证与 caps 声明：Hermes gateway、Codex shared app-server 可与原生 TUI 并发同一会话；Claude/Kimi/agy 结构化为 stdio 子进程、无 attach 运行中 TUI 入口，不双写，单一 owner 镜像终端（Claude 原生 TUI 另有 hook 审批并发）。`capabilities.multiface.attach` 新增 gateway/app_server/hook/owner_mirror/tui_only。
+
 - Claude 结构化会话补齐多面共看共控（与 Kimi/agy 同等，不再 terminal=view）：stream-json 单一 owner 三面同时共控——Web/iOS/终端发送进同一 FIFO 队列（上限 8、client_id 去重、忙时排队不拒绝），终端镜像回显来源 `[web]/[ios]/[terminal]`，工具步骤 `[tool]` 与待审批选项终端可见，终端可直接输入、`/a <序号>` 作答单选/审批（先答只解一次，多选多题仍 Chat）、`/cancel` 发 interrupt 控制帧并清队列、`/exit` 退出；owner seq 事件日志 `{"events": since}` 断线补齐，caps multiface terminal=control+events=seq。Web/iOS 发送带 source/client_id，停止按钮对 Claude 结构化走 owner cancel。原生 TUI 不变：tmux TUI 是通用底座，结构化是增强层不替代 TUI、不降级终端控制。性能：事件增量、无新增轮询。
 
 ## 0.139.0

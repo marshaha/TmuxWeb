@@ -135,3 +135,15 @@ Chat 的请求选择器和「等你回答」使用同一份实时队列。选择
 ### 多面共看共控（0.139.0 ACP，0.140.0 Claude 补齐）
 
 Kimi/agy（ACP）与 Claude Code（stream-json）结构化会话由 pane 内单一 owner 持有连接，手机、Web、终端是同一会话的三个面，不另起第二个 ACP 客户端，也不用切换时关 CLI 续接。任一面发送的 prompt 都会在终端镜像回显并标注来源，工具步骤、待审批与回合结束三面可见。忙时发送进入 owner 的 FIFO 队列（上限 8）按序执行，带 `client_id` 的重复发送去重。审批只能解一次、先答生效：Chat/手机点选，或终端输入 `/a <序号>` 回答单选与审批；多选、多题在 Chat 作答。owner 事件带 `seq` 编号保留最近 500 条，客户端可用 `{"events": since}` 断线补齐；`{"cancel": true}` 停止当前回合并清队列。`capabilities.multiface` 声明每 harness 的多面能力：Kimi/agy 与 Claude 结构化同为 terminal=control、events=seq、steer 不支持（排队代替）；Codex shared 支持 steer 进当前回合；普通 TUI 终端主控、Chat 镜像。Claude 终端面可直接输入进同一 FIFO 队列，`/a <序号>` 作答、`/cancel` 发 stream-json interrupt 并清队列、`/exit` 退出；Web/iOS 的停止按钮对 Claude 结构化会话走 owner cancel 而非往 pane 发 Escape。原生 TUI 与 Chat 多选/多题作答不变。定调：tmux TUI 是更通用的底座——任何 CLI 都能在 pane 里跑、终端永远可控；结构化（ACP/stream-json/app-server）是增强层，提供 Chat 气泡、结构化审批、队列与 seq 事件，不替代 TUI、不降级终端控制。单 owner 三面同时共控是与 HAPI 本地/远程接力、Orca structured/terminal 二选一的差异点，不退回模式切换；caps 中 terminal=control 表示终端面不因结构化而降级。
+
+### TUI 与 ACP 能否同时开（2026-12-25 实证）
+
+| harness | 原生 TUI + 结构化并发 attach 同一会话 | 机制 |
+|---|---|---|
+| Hermes | 能 | TUI 主控 + gateway 旁路发送/作答，不重启 |
+| Codex | 能（shared opt-in） | TUI + app-server 同 thread，queue/steer/审批 |
+| Claude | 不能 attach；TUI 时 hook 审批并发 | stream-json 是独立子进程，无 attach 运行中 TUI 的入口；结构化时单一 owner 镜像终端 |
+| Kimi | 不能 | `kimi acp` 是 stdio 子进程，session/load/resume 是另起进程接管，TUI 同时写会双写 |
+| agy | 不能 | `agy acp` stdio 子进程，无 --server attach；--conversation 是 resume 接管 |
+
+结论：都开 TUI 的同时，只有 Hermes/Codex 有官方旁路通道；Claude/Kimi/agy 不双写同一对话，最接近方案是单一 owner 三面镜像（终端可看可输可作答，但不是原生 TUI）或原生 TUI + hook/transcript 观察审批。`capabilities.multiface.attach` 声明：gateway/app_server/hook/owner_mirror/tui_only。

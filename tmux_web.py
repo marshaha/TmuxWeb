@@ -2492,18 +2492,29 @@ def pane_metadata(pane: dict) -> dict:
         # web/iOS/terminal; terminal can view+input+answer for Kimi/agy
         # ACP and Claude stream-json alike. Codex shared steers via
         # its queue, plain TUI is terminal-owned (Chat mirrors).
+        # attach: can native TUI and a structured client concurrently
+        # attach the same session? Hermes gateway and Codex shared
+        # app-server yes (TUI stays master, structured side channel);
+        # Claude/Kimi/agy structured protocols are stdio subprocesses
+        # with no attach to a running TUI, so one owner mirrors to the
+        # terminal instead of dual-writing. Claude native TUI still
+        # gets concurrent hook approvals (attach=hook).
         "multiface": (
             {"faces": ["web", "ios", "terminal"], "terminal": "control",
-             "queue": "fifo", "steer": False, "approval": "once", "events": "seq"}
+             "queue": "fifo", "steer": False, "approval": "once", "events": "seq",
+             "attach": "owner_mirror"}
             if pane.get("host_id") in (None, "localhost") and (
                 chat_ipc.available(pane.get("pane_pid"), "kimi")
                 or chat_ipc.available(pane.get("pane_pid"), "agy")
                 or chat_ipc.available(pane.get("pane_pid"), "claude"))
             else {"faces": ["web", "ios", "terminal"], "terminal": "control",
-                  "queue": "codex_queue", "steer": "turn", "approval": "once", "events": "transcript"}
+                  "queue": "codex_queue", "steer": "turn", "approval": "once",
+                  "events": "transcript", "attach": "app_server"}
             if shared else
             {"faces": ["web", "ios", "terminal"], "terminal": "control",
-             "queue": False, "steer": False, "approval": "terminal", "events": "transcript"}),
+             "queue": False, "steer": False, "approval": "terminal",
+             "events": "transcript",
+             "attach": {"hermes": "gateway", "claude": "hook"}.get(provider, "tui_only")}),
     }
     return pane
 
