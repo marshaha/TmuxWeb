@@ -2242,6 +2242,9 @@ private struct ChatComposerView: View {
     @State private var saveTask: Task<Void, Never>?
     @State private var restored = false
     @FocusState private var focused: Bool
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var resumeAfterCover = false
+    @State private var resumeOnForeground = false
 
     private var canSend: Bool {
         !model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2337,6 +2340,31 @@ private struct ChatComposerView: View {
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + 0.35) {
                 focused = true
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .resignComposer)) { _ in
+            resumeAfterCover = focused
+            if focused { focused = false }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .refocusComposer)) { _ in
+            if resumeAfterCover {
+                resumeAfterCover = false
+                if scenePhase == .active { focused = true }
+            }
+        }
+        .onChange(of: scenePhase) { oldPhase, phase in
+            if oldPhase == .active, phase == .inactive {
+                resumeOnForeground = focused
+            } else if phase == .background {
+                if focused { focused = false }
+            } else if phase == .active, resumeOnForeground {
+                resumeOnForeground = false
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.35) {
+                    if scenePhase == .active { focused = true }
+                }
             }
         }
         .onChange(of: model.focusTick) {

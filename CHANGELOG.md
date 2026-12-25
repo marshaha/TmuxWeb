@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.142.0
+
+- 输入法白屏正面修复（删 0.141 自检恢复补锅）：根因是焦点所有权分裂——侧边栏/全屏页全局 resignFirstResponder 绕过 FocusState，refocus 再 false→true toggle 打断键盘升起动画，IME 窗口占位未渲染（光标在、安全区预留、键盘区整片白）；画布滑动中 onAppear 立即聚焦、sheet 关闭无交还后点按走 toggle、.inactive 瞬态全拆全建同理。修：FocusState 唯一真相，外部表面经通知请 owner resign/恢复，refocus 幂等永不 toggle，入口聚焦等画布滑动完成，sheet 关闭 onDismiss 恢复，scene 只在 .background resign；DSH composer 同步所有权（此前无后台 resign）。画布手势取消（无 onEnded）用 GestureState 吸附回 settled，不再半开停在键盘安全区上。诊断日志上传修复 sanitize 截断（此前只剩最旧 600 字）。旋转时清 transient drag offset（画布/page cover 同一 settled 状态源），防日志页与 Chat 重叠几何错位。
+
 ## 0.141.0
 
 - 输入法白屏自检恢复（真机 #369 hermes：composer 已聚焦、键盘区整片白）：跟踪 willShow frame 与 didShow，聚焦后键盘未出现/frame 高度异常（<120 或 >65% 屏高）/safe area 已预留但 IME 未渲染时，自动 resign+refocus 一次恢复（10s 限频、避开后台恢复窗口），决策链记入诊断日志，不再只靠用户传日志。
