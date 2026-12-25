@@ -311,14 +311,15 @@ struct ChatView: View {
     /// tell "focused and keyboard up" (no-op) from "focused
     /// but keyboard resigned" (needs the toggle).
     @State private var keyboardVisible = false
-    /// Keyboard self-check (真机 #369: composer focused, cursor
-    /// blinking, keyboard area whole white): track the last
-    /// willShow frame and whether didShow ever landed, so a
-    /// blank/reserved-but-not-rendered IME window is detected
-    /// and recovered here instead of waiting for a user log.
-    @State private var keyboardFrameHeight: CGFloat = 0
-    @State private var keyboardDidShow = false
-    @State private var keyboardRecoveryAt: Date?
+    /// Focus ownership: composerFocused (FocusState) is the
+    /// single truth. Nothing resigns the UIKit first
+    /// responder behind its back (no global sendAction), and
+    /// refocus never toggles false->true: toggling during
+    /// the keyboard raise animation is what left the IME
+    /// window allocated-but-blank (white keyboard area,
+    /// cursor blinking, safe area reserved).
+    @State private var resumeAfterCover = false
+    @State private var entryFocusGeneration = 0
     @State private var lastViewportHeight: CGFloat = 0
     @State private var unseenCount = 0
     @State private var lastSeenCount = 0
@@ -382,7 +383,6 @@ struct ChatView: View {
     /// later active transition, and refocusComposer's
     /// toggle could fire between focus=true and willShow.
     @State private var restoreGeneration = 0
-    @State private var restoreInFlightUntil: Date?
     @State private var savedComposerCursor: Int?
     @State private var pasteboardHasImage = false
 
@@ -438,86 +438,33 @@ struct ChatView: View {
                    + "offset=\(clamped) draftLen=\(draft.count)")
     }
 
-    /// Validate the keyboard after focus/willShow settles.
-    /// Anomalies: focused but no willShow/didShow, frame height
-    /// implausible (<120 or >65% of screen), or didShow never
-    /// arrived while the safe area already reserved space
-    /// (white keyboard area). Recovery is one resign+refocus
-    /// toggle, rate-limited, logged with the decision chain.
-    private func scheduleKeyboardCheck(reason: String) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-            guard scenePhase == .active, composerFocused else { return }
-            if let until = restoreInFlightUntil,
-               Date() < until.addingTimeInterval(0.5) { return }
-            let screenH = UIScreen.main.bounds.height
-            let frameBad = keyboardVisible
-                && (keyboardFrameHeight < 120
-                    || keyboardFrameHeight > screenH * 0.65)
-            let missing = !keyboardVisible || !keyboardDidShow
-            guard frameBad || missing else { return }
-            if let last = keyboardRecoveryAt,
-               Date().timeIntervalSince(last) < 10 {
-                AppLog.log("keyboard", "anomaly-suppressed pane=\(pane.id) "
-                           + "reason=\(reason) kbH=\(Int(keyboardFrameHeight)) "
-                           + "visible=\(keyboardVisible) didShow=\(keyboardDidShow)")
-                return
-            }
-            keyboardRecoveryAt = Date()
-            AppLog.log("keyboard", "anomaly-recover pane=\(pane.id) "
-                       + "reason=\(reason) kbH=\(Int(keyboardFrameHeight)) "
-                       + "screenH=\(Int(screenH)) visible=\(keyboardVisible) "
-                       + "didShow=\(keyboardDidShow) focused=\(composerFocused)")
-            keyboardVisible = false
-            keyboardDidShow = false
-            composerFocused = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                guard scenePhase == .active else { return }
-                composerFocused = true
-            }
-        }
+    private func refocusComposer() {
+        // Idempotent single write. Already focused = the
+        // keyboard is up or raising; touching FocusState
+        // again (the old false->true toggle) interrupts the
+        // raise animation and blanks the IME window.
+        guard scenePhase == .active, !composerFocused else { return }
+        if resumeComposerOnForeground { return }
+        composerFocused = true
     }
 
-    private func refocusComposer() {
-        // Never raise the IME from the background (e.g.
-        // generation finishing while away): foreground
-        // return restores focus only if it was held when
-        // leaving, per the scenePhase handler below.
-        guard scenePhase == .active else { return }
-        // A foreground restore owns focus right now: any
-        // refocus trigger landing between its focus=true
-        // and the keyboard's willShow would see focused &&
-        // !keyboardVisible and toggle false->true, which
-        // is exactly the raise-then-exit flash on return.
-        if let until = restoreInFlightUntil, Date() < until {
-            AppLog.log("keyboard", "refocus-skipped-restore-inflight "
-                       + "pane=\(pane.id) focused=\(composerFocused) "
-                       + "kbVisible=\(keyboardVisible)")
-            return
-        }
-        // Restore scheduled but not yet fired: let the
-        // scene handler raise it once, not onAppear /
-        // waiting / notification racing ahead of it.
-        if resumeComposerOnForeground {
-            AppLog.log("keyboard", "refocus-skipped-restore-pending "
-                       + "pane=\(pane.id)")
-            return
-        }
-        // Toggling through false unconditionally resigns and
-        // re-raises the keyboard on every call (appear, send,
-        // generation end, sidebar return): willHide/willShow
-        // churn, viewport height flapping 703<->352 and
-        // collapsing through 46pt frames (user log %566),
-        // each flap firing another repin storm. Only toggle
-        // when focus is claimed but the keyboard is down.
-        if composerFocused && keyboardVisible { return }
-        if !composerFocused {
-            composerFocused = true
-            return
-        }
-        composerFocused = false
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            composerFocused = true
-        }
+    /// External surfaces (sidebar, page cover, sheets) ask
+    /// the owner to resign instead of broadcasting
+    /// resignFirstResponder: FocusState and UIKit stay in
+    /// sync, and return restores only if it was editing.
+    private func resignComposerForCover() {
+        entryFocusGeneration += 1
+        resumeAfterCover = composerFocused
+        if composerFocused { composerFocused = false }
+        AppLog.log("keyboard", "cover-resign pane=\(pane.id) "
+                   + "resume=\(resumeAfterCover)")
+    }
+
+    private func restoreComposerAfterCover() {
+        guard resumeAfterCover else { return }
+        resumeAfterCover = false
+        AppLog.log("keyboard", "cover-restore pane=\(pane.id)")
+        refocusComposer()
     }
 
     /// Sentinel within this many points of the viewport
@@ -876,8 +823,6 @@ struct ChatView: View {
                         UIResponder.keyboardFrameEndUserInfoKey]
                         as? CGRect)?.height ?? -1
                     keyboardVisible = true
-                    keyboardFrameHeight = h
-                    scheduleKeyboardCheck(reason: "willShow")
                     AppLog.log("keyboard", "willShow pane=\(pane.id) "
                                + "kbH=\(Int(h)) msgs=\(messages.count) "
                                + "pinned=\(pinnedToBottom) "
@@ -888,14 +833,11 @@ struct ChatView: View {
                     let h = (note.userInfo?[
                         UIResponder.keyboardFrameEndUserInfoKey]
                         as? CGRect)?.height ?? -1
-                    keyboardDidShow = true
-                    if h > 0 { keyboardFrameHeight = h }
                     AppLog.log("keyboard", "didShow pane=\(pane.id) kbH=\(Int(h))")
                 }
                 .onReceive(NotificationCenter.default.publisher(
                     for: UIResponder.keyboardWillHideNotification)) { _ in
                     keyboardVisible = false
-                    keyboardDidShow = false
                     AppLog.log("keyboard", "willHide pane=\(pane.id) "
                                + "msgs=\(messages.count) pinned=\(pinnedToBottom)")
                 }
@@ -911,7 +853,6 @@ struct ChatView: View {
                     // instead of leaving it over the tail
                     // until the sentinel reappears.
                     if focused {
-                        scheduleKeyboardCheck(reason: "focus")
                         repinToLatest(proxy: proxy,
                                       delays: [0.35, 0.7])
                     }
@@ -1180,7 +1121,7 @@ struct ChatView: View {
             outlineSheet
                 .presentationDetents([.large])
         }
-        .sheet(isPresented: $showModels) {
+        .sheet(isPresented: $showModels, onDismiss: { restoreComposerAfterCover() }) {
             NavigationStack {
                 ModelPickerView(client: client, pane: pane) { _ in
                     Task { await loadCatalog() }
@@ -1194,7 +1135,7 @@ struct ChatView: View {
             }
             .presentationDetents([.large])
         }
-        .sheet(isPresented: $showPlusMenu) {
+        .sheet(isPresented: $showPlusMenu, onDismiss: { restoreComposerAfterCover() }) {
             plusMenuSheet
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
@@ -1255,7 +1196,19 @@ struct ChatView: View {
                 draft = UserDefaults.standard.string(forKey: draftKey) ?? ""
             }
         }
-        .onAppear { refocusComposer() }
+        .onAppear {
+            // Entry auto-focus waits out the canvas slide
+            // (spring 0.35): becoming first responder while
+            // the chat is still translating blanks the IME
+            // window. Generation guard cancels on cover
+            // resign / scene change.
+            entryFocusGeneration += 1
+            let generation = entryFocusGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                guard generation == entryFocusGeneration else { return }
+                refocusComposer()
+            }
+        }
         .onChange(of: scenePhase) { oldPhase, phase in
             AppLog.log("scene", "phase=\(oldPhase)->\(phase) "
                        + "pane=\(pane.id) "
@@ -1283,23 +1236,23 @@ struct ChatView: View {
                     savedComposerCursor = composerFocused
                         ? captureComposerCursor() : nil
                 }
-                if composerFocused {
-                    composerFocused = false
-                }
+                // Transient .inactive (notification shade,
+                // control center, Face ID) must not tear the
+                // keyboard down; only record intent here and
+                // resign on .background below.
                 visibleBox.draftSaveWork?.cancel()
                 UserDefaults.standard.set(draft, forKey: draftKey)
-                keyboardVisible = false
-                AppLog.log("keyboard", "background-resign "
+                AppLog.log("keyboard", "background-capture "
                            + "pane=\(pane.id) "
                            + "resume=\(resumeComposerOnForeground) "
                            + "cursor="
                            + "\(savedComposerCursor.map(String.init) ?? "nil") "
                            + "draftLen=\(draft.count)")
             } else if phase == .background {
-                // Keep the resume decision from the
-                // active->inactive edge; only the keyboard
-                // flag goes stale across suspension.
-                keyboardVisible = false
+                // Real suspension: resign through FocusState
+                // so the IME window is not held across it.
+                entryFocusGeneration += 1
+                if composerFocused { composerFocused = false }
             } else if phase == .active {
                 if resumeComposerOnForeground {
                     // Was editing when leaving: raise the
@@ -1312,9 +1265,6 @@ struct ChatView: View {
                     resumeComposerOnForeground = false
                     restoreGeneration += 1
                     let generation = restoreGeneration
-                    restoreInFlightUntil =
-                        Date().addingTimeInterval(1.2)
-                    keyboardVisible = false
                     AppLog.log("keyboard", "restore-scheduled "
                                + "pane=\(pane.id) gen=\(generation)")
                     DispatchQueue.main.asyncAfter(
@@ -1325,7 +1275,6 @@ struct ChatView: View {
                             // Left again before firing: re-arm
                             // for the next foregrounding.
                             resumeComposerOnForeground = true
-                            restoreInFlightUntil = nil
                             AppLog.log("keyboard", "restore-deferred "
                                        + "pane=\(pane.id) gen=\(generation)")
                             return
@@ -1363,12 +1312,16 @@ struct ChatView: View {
         }
         .onReceive(NotificationCenter.default.publisher(
             for: .refocusComposer)) { _ in
-            refocusComposer()
+            restoreComposerAfterCover()
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .resignComposer)) { _ in
+            resignComposerForCover()
         }
         .onChange(of: waiting) { _, nowWaiting in
-            // Generation finished: hand the keyboard back so the
-            // next message needs no manual tap to activate.
-            if !nowWaiting { refocusComposer() }
+            // No refocus on generation end: async moments
+            // (sheet up, sidebar open, user dismissed the
+            // keyboard) must not raise the IME uninvited.
             directStore.noteWaiting(paneId: pane.id,
                                     waiting: nowWaiting)
         }
@@ -2034,9 +1987,9 @@ struct ChatView: View {
                     : activity == .needsAnswer ? .needsAnswer
                     : .idle,
                 since: agentWorking ? waitingSince : nil),
-            onTap: { refocusComposer() }) {
+            onTap: nil) {
             HStack(alignment: .bottom, spacing: 4) {
-                Button { showPlusMenu = true } label: {
+                Button { resignComposerForCover(); showPlusMenu = true } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(.secondary)

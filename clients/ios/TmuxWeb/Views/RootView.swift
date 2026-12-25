@@ -115,6 +115,11 @@ extension Notification.Name {
     /// so Chat can re-activate its composer (the keyboard is
     /// resigned while the sidebar is open).
     static let refocusComposer = Notification.Name("refocusComposer")
+    /// Ask the composer owner to resign through its
+    /// FocusState (never a global resignFirstResponder
+    /// broadcast, which desyncs SwiftUI focus belief from
+    /// UIKit and forced the toggle that blanked the IME).
+    static let resignComposer = Notification.Name("resignComposer")
     /// Workspace tab ids changed (sidebar chips row or the
     /// landscape tab strip above Chat); userInfo["tabs"].
     static let workspaceTabsChanged =
@@ -160,6 +165,11 @@ struct MainTabView: View {
     /// live preview; portrait keeps its proportion.
     @AppStorage("sidebarWidthLandscape") private var sidebarWidthLandscape = 300.0
     @State private var dragX: CGFloat = 0
+    /// GestureState resets on end AND on cancellation
+    /// (keyboard/layout change stealing the touch): a
+    /// cancelled slide used to strand dragX half-open with
+    /// the keyboard safe area still reserved below.
+    @GestureState private var slideTouchActive = false
     /// Direction lock for the open-canvas slide: once a touch
     /// reads vertical it is rejected for its whole lifetime;
     /// horizontal takeover needs |dx| > 2|dy|.
@@ -357,7 +367,14 @@ struct MainTabView: View {
                             pageDragX = 0
                         }
                     })
-            .onAppear { resignKeyboard() }
+            .onAppear {
+                NotificationCenter.default.post(
+                    name: .resignComposer, object: nil)
+            }
+            .onDisappear {
+                NotificationCenter.default.post(
+                    name: .refocusComposer, object: nil)
+            }
         }
         .sheet(isPresented: Binding(
             get: { shareSlug != nil },
@@ -394,6 +411,19 @@ struct MainTabView: View {
             if let ids = note.userInfo?["tabs"] as? [String],
                ids != tabIds {
                 tabIds = ids
+            }
+        }
+        .onChange(of: slideTouchActive) { _, active in
+            // Touch cancelled (no onEnded): snap the canvas
+            // back to its settled state instead of stranding
+            // it half-open over the keyboard safe area.
+            if !active, dragX != 0 {
+                withAnimation(.spring(response: 0.35,
+                                      dampingFraction: 0.85)) {
+                    dragX = 0
+                }
+                slideEngaged = false
+                slideRejected = false
             }
         }
         .onChange(of: currentPane?.id) { _, _ in
@@ -732,29 +762,31 @@ struct MainTabView: View {
 
     // MARK: - slide gesture
 
-    private func resignKeyboard() {
-        UIApplication.shared.sendAction(
-            #selector(UIResponder.resignFirstResponder),
-            to: nil, from: nil, for: nil)
-    }
-
     private func setSidebar(_ open: Bool) {
         // The spliced canvas keeps Chat alive under the
         // sidebar, so its keyboard would stay up and squeeze
         // the sidebar into the top half (ui30-sidebar).
-        // Resign on open; hand focus back on return so the
-        // composer is active without a manual tap.
+        // Resign through the composer owner on open; restore
+        // only after the slide animation completes, never
+        // mid-translation (becoming first responder during
+        // the canvas move blanks the IME window).
         if open {
-            resignKeyboard()
+            NotificationCenter.default.post(
+                name: .resignComposer, object: nil)
+            withAnimation(.spring(response: 0.35,
+                                  dampingFraction: 0.85)) {
+                sidebarOpen = true
+                dragX = 0
+            }
         } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            withAnimation(.spring(response: 0.35,
+                                  dampingFraction: 0.85)) {
+                sidebarOpen = false
+                dragX = 0
+            } completion: {
                 NotificationCenter.default.post(
                     name: .refocusComposer, object: nil)
             }
-        }
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-            sidebarOpen = open
-            dragX = 0
         }
     }
 
@@ -772,6 +804,9 @@ struct MainTabView: View {
         -> some Gesture {
         DragGesture(minimumDistance: lockDirection ? 6 : 0,
                     coordinateSpace: .global)
+            .updating($slideTouchActive) { _, state, _ in
+                state = true
+            }
             .onChanged { value in
                 if CanvasGestureExclusion.suppressed
                     || CanvasGestureExclusion.contains(
