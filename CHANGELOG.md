@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.135.0
+
+- Muse/dsh Chat 交互 UI 与普通 pane Chat 统一复用共享组件（ChatSharedUI：ComposerShell 状态胶囊、MessageFooter、TopBar、PlusSheet、SidebarRow），终端不显示，其余 caps 驱动同形态；补分享/交接/Stop 入口。
+
 ## 0.134.0
 
 - Muse 会话文件管理（虚拟会话与 Side Chat 通道均支持）：每会话文件根在 Muse 本机（通道 channels/<cid>/files、虚拟 sessions/<sid>/files），服务端经 daemon file.op/file.chunk 请求-响应帧代理 list/stat/download/raw 预览/upload/rename/delete/mkdir，Web/iOS 复用现有文件浏览器（入口「会话文件」）。单文件 ≤32MiB、分片传输、路径 jail 在根目录内、符号链接逃逸拒绝、根目录不可删改。
