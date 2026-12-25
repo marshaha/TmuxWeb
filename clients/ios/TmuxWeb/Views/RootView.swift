@@ -170,6 +170,7 @@ struct MainTabView: View {
     /// cancelled slide used to strand dragX half-open with
     /// the keyboard safe area still reserved below.
     @GestureState private var slideTouchActive = false
+    @State private var orientationTick = 0
     /// Direction lock for the open-canvas slide: once a touch
     /// reads vertical it is rejected for its whole lifetime;
     /// horizontal takeover needs |dx| > 2|dy|.
@@ -412,6 +413,22 @@ struct MainTabView: View {
                ids != tabIds {
                 tabIds = ids
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIDevice.orientationDidChangeNotification)) { _ in
+            orientationTick += 1
+        }
+        .onChange(of: orientationTick) { _, _ in
+            // Rotation: panelW/mainW/safe-area/keyboard frame
+            // all change under the canvas; transient drag
+            // offsets from the old geometry must not carry
+            // over (log page overlapping Chat, half-open
+            // canvas over reserved keyboard area). Settled
+            // state (sidebarOpen/page) is the single source.
+            if dragX != 0 { dragX = 0 }
+            if pageDragX != 0 { pageDragX = 0 }
+            slideEngaged = false
+            slideRejected = false
         }
         .onChange(of: slideTouchActive) { _, active in
             // Touch cancelled (no onEnded): snap the canvas
