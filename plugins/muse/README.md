@@ -57,6 +57,37 @@ daemon 连接 `WS /api/muse/link`，请求头 `X-Muse-Link-Token: <token>`，
 - 拒绝连接的关闭码：4401 token 错误或与 muse_id 不匹配、4404 插件关闭、
   4503 未配置 token、4409 被同 muse_id 的更新连接顶替。
 
+## 两种会话模式
+
+两种模式并存、都是一等公民，按创建方式区分：
+
+- **虚拟会话（原模式，默认）**：`chat.create` / `POST /api/muse/sessions`
+  不带 `channel_id`（可显式带 `mode:"virtual"`）。TmuxWeb 侧创建即
+  完成，纯服务端 + daemon，不建 side chat、不经任何现有对话中转；
+  Muse app 里看不到这个会话，上下文靠 daemon 本地
+  `sessions/<sid>.md`，prompt 不带 `channel_id`、落默认（主聊）
+  inbox 由主聊 hook 处理。
+- **side chat 通道（新模式）**：会话绑定一个真实可见的 side chat
+  （`channel_id` 非空），prompt 带 `channel_id` 路由到该通道专属
+  inbox，hook 只唤醒该 side chat。新建通道走 daemon 预创建池领取
+  （见下），不依赖任何现有会话同步中转；agent 只参与异步补池。
+
+`chat.create` / `POST /api/muse/sessions` 可带
+`mode:"virtual"|"side_chat"`（可选，缺省即虚拟；带 `channel_id`
+时缺省或 `side_chat` 都是绑定会话，响应带回 `mode`）。
+`mode:"side_chat"` 但不带 `channel_id` → `422`，提示新建 Side Chat
+用 `POST /api/muse/channels {title, muse_id?}`（池空时排队等待补池，
+API 长等待最长 600s，该 Muse 离线 → `503`）；`mode:"virtual"` 带
+`channel_id` → `422` 冲突；非法 `mode` → `422`。
+
+Web 两处新建入口（console 侧栏与 shell 侧栏的「+」）点击后先弹模式
+选择：虚拟会话（预选，说明「Muse app 不可见，由主聊处理（默认）」）
+或 Side Chat（「绑定真实对话，隔离唤醒」），取消不创建。选 Side Chat
+走 `POST /api/muse/channels`，等待期间按钮禁用并提示排队补池，
+成功打开返回的 `muse:<session>`，离线（503）提示「Muse 离线，
+无法创建 Side Chat」。模型 chip 只读：`model_switch` 关闭时 Web 不
+出现模型选择器（选择器隐藏且切换入口有 guard），不新增选择器。
+
 ## 通道（side chat）
 
 daemon 可在 hello 里声明它持有的通道（服务端只见不透明的 `channel_id`，
@@ -107,8 +138,8 @@ daemon 可在 hello 里声明它持有的通道（服务端只见不透明的 `c
 
 | 操作 | HTTP | 请求 | 响应 |
 |---|---|---|---|
-| `chat.create` | `POST /api/muse/chats` | `{muse_id, title?, channel_id?}` | `201 {session, pane, muse_id, muse_name, title, channel_id}` |
-| 新建通道 | `POST /api/muse/channels` | `{title, muse_id?}` | `201 {channel_id, session, pane, muse_id, title}`；离线 503 / daemon 拒绝 502 / 超时 504 |
+| `chat.create` | `POST /api/muse/chats` | `{muse_id, title?, channel_id?, mode?}` | `201 {session, pane, muse_id, muse_name, title, channel_id, mode}`；mode 与 channel_id 矛盾 → 422（见上） |
+| 新建通道 | `POST /api/muse/channels` | `{title, muse_id?}` | `201 {channel_id, session, pane, muse_id, title, mode:"side_chat"}`；离线 503 / daemon 拒绝 502 / 超时 504 |
 | `chat.list` | `GET /api/muse/chats?muse_id=` | `muse_id` 可选过滤 | `{items:[{id,title,muse_id,muse_name,running,blank,online}], muses:[{id,name,online,last_seen,capabilities}], online}` |
 | `chat.history` | `GET /api/muse/chats/{sid}/history?before=&limit=` | `before` 为 seq 上界（不含），`limit` 默认 100、上限 500 | `{session, muse_id, muse_name, messages:[{seq,role,text,at,id}], has_more, next_before}` |
 | `chat.send` | `POST /api/muse/chats/{sid}/send` | `{id: uuid, text}` | `{queued: bool, id}`，不阻塞；离线入队 |

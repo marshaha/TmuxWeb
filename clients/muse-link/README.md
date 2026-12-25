@@ -27,7 +27,7 @@ daemon → server：
 | `delta` | `session`, `id`, `text`（增量） |
 | `done` | `session`, `id`, `text`（全文） |
 | `error` | `session`, `id`, `error` |
-| `channels` | `channels: [{channel_id, kind, title}]`（注册表热加载后推送） |
+| `channels` | `channels: [{channel_id, kind, title}]`（仅 active；注册表热加载/池领取后推送，pooled 永不出现） |
 | `channel.created` | `request_id`, `channel_id`, `title` |
 | `channel.error` | `request_id`, `error` |
 | `message` | `channel_id`, `session`（可为 `null`）, `id`, `text`（agent 主动发送，见「旁聊通道」） |
@@ -130,38 +130,76 @@ daemon 侧回程不变：`ack` → `state running=true` → `delta`（增量）
 ## 旁聊通道（side chat）
 
 同一条 daemon 长连接可多路复用主聊（默认通道）与多个旁聊通道。
-通道注册表是 daemon home 下的 `channels.json`，由本机控制面维护，
-daemon 只读：
+通道注册表是 daemon home 下的 `channels.json`，由本机控制面与 daemon
+（领取写回）共同维护：
 
 ```json
 {"version": 1, "channels": {
   "chan-1": {"kind": "side_chat", "chat_id": "<本机旁聊 id>",
              "title": "旁聊一", "hook_id": "<hook id>",
-             "created_by_request": "<可选，建通道的 request_id>"}}}
+             "state": "active", "title_synced": true,
+             "created_by_request": "<可选，建通道的 request_id>"},
+  "pool-1": {"kind": "side_chat", "chat_id": "<预创建旁聊 id>",
+             "title": "<占位标题>", "hook_id": "<hook id>",
+             "state": "pooled", "title_synced": true}}}
 ```
 
+- `state: "pooled"` 是**预创建池**：agent 提前建好旁聊、注册 hook 并
+  以 pooled 登记，daemon 在 `channel.create` 到达时直接领取（见下）。
+  pooled 通道**不出现在 hello/`channels` 广告里**，prompt 路由到它按
+  未知通道 fail-closed。`state` 缺失默认 `active`（旧注册表兼容）；
+  `title_synced` 缺失默认 `true`，领取后 daemon 置 `false`，表示
+  side chat 本体还没改名到领取标题，等 agent 异步改名后置回 `true`。
 - `chat_id` 只存本机，**绝不出现在任何发送帧里**（daemon 甚至不把它
-  读进内存）；hello/`channels` 帧只带 `{channel_id, kind, title}`。
+  读进内存；领取写回时合并原始 JSON，`chat_id`/`hook_id` 等字段原样
+  保留）；hello/`channels` 帧只带 active 通道的
+  `{channel_id, kind, title}`。
 - `channel_id` 须匹配 `[A-Za-z0-9][A-Za-z0-9_-]{0,127}`（它同时是
   目录名）；非法条目忽略并记 warning。文件不存在 = 无通道（旧行为）。
-  mtime 变化即热加载并推 `channels` 帧；解析失败保留旧注册表、
-  记 warning、不崩。
+  mtime 变化即热加载，服务端可见列表变化时推 `channels` 帧（pooled
+  增减不推）；解析失败保留旧注册表、记 warning、不崩。
 - 每通道一套文件桥：`channels/<cid>/{inbox,outbox,sessions}/`
   （daemon 建目录），协议与主聊相同，inbox record 另含 `channel_id`。
-  prompt 带已知 `channel_id` 落该通道 inbox；带未知 `channel_id`
-  **fail-closed**：回 `error{session,id,channel_id,error:"未知通道"}`，
-  不落任何 inbox、不建 job，绝不回落主聊。不带 `channel_id` 即主聊，
-  路径与帧形状完全不变。重启恢复扫描主聊 + 各通道 inbox，
-  channel 以目录为准。
-- **建通道（控制面）**：服务端发 `channel.create{request_id,title}`。
-  若注册表已有通道 `created_by_request == request_id`，daemon 立即回
-  `channel.created`（重试幂等）；否则原子写
-  `control/inbox/<request_id 消毒名>.json`（`{request_id,title,received_at}`，
-  已存在不覆盖）交给本机控制面。控制面建好旁聊、更新 `channels.json`
-  后，在 `control/outbox/` 原子写 `<同名>.done`（`{channel_id,title}`）
-  或 `<同名>.error`（`{"error": "..."}` 或纯文本）；daemon 转发为
+  prompt 带已知 active `channel_id` 落该通道 inbox；带未知或 pooled
+  `channel_id` **fail-closed**：回
+  `error{session,id,channel_id,error:"未知通道"}`，不落任何 inbox、
+  不建 job，绝不回落主聊。不带 `channel_id` 即主聊，路径与帧形状
+  完全不变。重启恢复扫描主聊 + 各通道 inbox，channel 以目录为准。
+- **建通道（预创建池，daemon 秒回）**：服务端发
+  `channel.create{request_id,title}`，**创建不依赖任何 chat side 在线
+  或被唤醒**——daemon 自己完成，全程不写 `control/inbox`、不唤醒
+  chat：
+  1. 已有 active 通道 `created_by_request == request_id` → 立即回
+     `channel.created`（重试幂等，不重复领取）；
+  2. 池里有 pooled 通道 → 原子领取一个：`state`→`active`、
+     `title`=请求标题（空则保留占位标题）、
+     `created_by_request`=`request_id`、`title_synced`=`false`，
+     合并原始 JSON 原子写回 `channels.json`（0600，其他条目全部
+     字段保留），先发 `channels` 更新帧、再发 `channel.created`；
+     并发多个 create 领取不同通道；
+  3. 池空 → 请求持久化排队到
+     `control/queue/<request_id 消毒名>.json`
+     （`{request_id,title,received_at}`，同 `request_id` 不重复入队），
+     **不回 error**；补池落地后 daemon 在 poll 时按 `received_at`
+     顺序逐个领取完成（发 `channels`+`channel.created` 后删队列
+     文件）。daemon 重启后队列仍在，scan/poll 自动恢复。
+- **异步补池（agent 唯一参与点）**：池目标 `MUSE_LINK_POOL_TARGET`
+  （默认 3，0=禁用）。pooled 数低于目标持续
+  `MUSE_LINK_REPLENISH_DELAY_SECS`（默认 120s，避免领取瞬间唤醒控制
+  chat）后，daemon 写补池请求
+  `control/inbox/replenish-<epoch>.json`
+  （`{type:"replenish",pooled,target,needed,requested_at}`）；有排队
+  create 时立即写（紧急）。已有未过期（<15min）的 `replenish-*.json`
+  不重复写；过期的先删再写新 id（hook 按文件名 stem 去重，新 id 才能
+  再唤醒）。控制面被唤醒后预创建 `needed` 个 side chat、登记 pooled
+  通道与 hook、删掉请求文件即可；daemon 不等结果，热加载发现 pooled
+  恢复后自动停写。agent 的另一项异步职责是把 `title_synced: false`
+  的已领取 side chat 改名为领取标题并置回 `true`。
+- **旧控制面路径（兼容）**：预创建池上线前在途的 create 仍可由控制面
+  在 `control/outbox/` 原子写 `<request>.done`（`{channel_id,title}`）
+  或 `<request>.error`（`{"error": "..."}` 或纯文本）；daemon 转发为
   `channel.created`/`channel.error` 后清理 request+result 文件，
-  发送失败不清理、下轮重试。
+  发送失败不清理、下轮重试。新 create 不再走这条路。
 - **主动发送**：agent 把 `{session?, id?, text}` 原子写到
   `channels/<cid>/outbox/send/<msg>.json`（`id` 缺省用文件名 stem），
   daemon 转发 `message{channel_id,session,id,text}` 后删文件；
@@ -183,7 +221,9 @@ daemon 只读：
 | `MUSE_LINK_ID` | 读/生成 `~/.muse-link-id` | 本 Muse 的注册 id（见「多 Muse 注册」） |
 | `MUSE_LINK_NAME` | `巨妍` | hello 里的展示名，仅展示、不作路由键 |
 | `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` | — | CONNECT 隧道代理；run.sh 在缺失时 source 平台 egress profile 兜底（代理 URL 可能含凭据，只从环境/profile 运行时取，绝不进仓库/日志） |
-| `MUSE_LINK_PROVIDER`/`MUSE_LINK_MODEL`/`MUSE_LINK_EFFORT` | — | 只读 model 标签（hello.model），Chat 模型 chip 展示；未设不显示 |
+| `MUSE_LINK_PROVIDER`/`MUSE_LINK_MODEL`/`MUSE_LINK_EFFORT` | `Muse` / `Muse Spark` / — | 只读 model 标签（hello.model），Chat 模型 chip 展示，无选择器（model_switch=False）；env 可覆盖，provider 与 model 显式设空隐藏 chip。标签是静态声明，运行时模型变更时改默认值或 env |
+| `MUSE_LINK_POOL_TARGET` | `3` | 预创建 pooled 通道目标数；`0` 禁用补池请求（池空 create 仍排队） |
+| `MUSE_LINK_REPLENISH_DELAY_SECS` | `120` | pooled 低于目标持续多久才写补池请求；有排队 create 时立即写 |
 
 ## 运行
 
@@ -217,7 +257,11 @@ daemon 只读：
 hook state 里防重复唤醒，job 完成文件被清理后 id 自动从集合剔除（同 id
 复用可再次唤醒）。注册为 hook 时脚本路径指向本文件即可，轮询间隔按
 hook 配置；`MUSE_LINK_HOME` 需与 daemon 一致。旁聊通道 hook 另设
-`MUSE_LINK_INBOX_DIR`/`MUSE_LINK_CHANNEL_ID`（见「旁聊通道」）。
+`MUSE_LINK_INBOX_DIR`/`MUSE_LINK_CHANNEL_ID`（见「旁聊通道」）；
+控制面 hook 设 `MUSE_LINK_INBOX_DIR=<home>/control/inbox`，只会被
+`replenish-<epoch>.json` 补池请求（及旧在途 create）唤醒——池空排队的
+create 在 `control/queue/`，不唤醒任何 chat，补池后由 daemon 自行
+领取完成。
 
 ## 自测
 
@@ -231,8 +275,13 @@ python3 -m pytest clients/muse-link/tests/test_daemon.py -q
 空文件重生成、不可写时临时 id 兜底、hello 帧形状、name/capabilities
 默认值）、旁聊通道（prompt 路由落通道 inbox 且回程帧带 channel_id、
 未知通道 fail-closed 不落主聊、hello/channels 帧不含 chat_id、注册表
-热加载与坏文件保留旧表、control 幂等与 done/error 转发清理、send/
+热加载与坏文件保留旧表、control 幂等与旧 done/error 转发清理、send/
 主动消息转发与坏文件 .bad、scan_existing 恢复通道 job、主聊旧路径
-不变、hook.sh 通道 inbox），以及完整文件桥集成（本地假服务端验
+不变、hook.sh 通道 inbox）、预创建池（pooled 不广告、领取写回不丢
+chat_id/hook_id 且帧序 channels→created 不写 control/inbox、并发领取
+不重、幂等重发不重复领取、池空入队+补池后 poll 按序自动完成、队列
+重启恢复、补池去重与过期重写、延迟触发与排队紧急补池、领取不瞬间
+唤醒控制面、目标 0 禁用、pooled prompt fail-closed、旧注册表无 state
+默认 active、领取发送失败经队列恢复），以及完整文件桥集成（本地假服务端验
 hello 注册字段 → 发 prompt → 验 ack/state/inbox 落盘 → 写 delta
 两段 → 原子 done → 验回传帧与清理，含 error 路径与 token 不落日志）。

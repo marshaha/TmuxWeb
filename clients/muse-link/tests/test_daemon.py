@@ -152,9 +152,32 @@ class RegistrationTest(unittest.TestCase):
         self.assertFalse(caps["terminal"])
         self.assertTrue(caps["interrupt"])
         self.assertFalse(caps["attachments"])
-        self.assertNotIn("model", frame)
+        # Read-only model label: shown by default, never switchable.
+        self.assertTrue(caps["model_label"])
+        self.assertFalse(caps["model_switch"])
+        self.assertEqual(frame["model"], {"provider": "Muse",
+                                          "model": "Muse Spark"})
         # No channels registered: hello still carries an empty list.
         self.assertEqual(frame["channels"], [])
+
+    def test_model_label_env_override_and_hide(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = {"HOME": tmp, "MUSE_LINK_TOKEN": "t",
+                    "MUSE_LINK_HOME": str(Path(tmp) / "home")}
+            env = {**base, "MUSE_LINK_PROVIDER": "Other",
+                   "MUSE_LINK_MODEL": "Other Model",
+                   "MUSE_LINK_EFFORT": "high"}
+            with unittest.mock.patch.dict(os.environ, env, clear=True):
+                frame = daemon.Config.from_env().hello_frame()
+            self.assertEqual(frame["model"],
+                             {"provider": "Other", "model": "Other Model",
+                              "effort": "high"})
+            # Explicitly empty provider+model hides the chip entirely.
+            env = {**base, "MUSE_LINK_PROVIDER": "",
+                   "MUSE_LINK_MODEL": ""}
+            with unittest.mock.patch.dict(os.environ, env, clear=True):
+                frame = daemon.Config.from_env().hello_frame()
+            self.assertNotIn("model", frame)
 
     def test_from_env_defaults_generate_and_persist(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -165,6 +188,8 @@ class RegistrationTest(unittest.TestCase):
                 second = daemon.Config.from_env()
             self.assertEqual(first.name, "巨妍")
             self.assertEqual(first.capabilities, ("chat", "relay"))
+            self.assertEqual(first.pool_target, 3)
+            self.assertEqual(first.replenish_delay, 120.0)
             uuid.UUID(first.muse_id)
             self.assertEqual(second.muse_id, first.muse_id)
             self.assertEqual(
@@ -175,11 +200,15 @@ class RegistrationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = {"HOME": tmp, "MUSE_LINK_TOKEN": "t",
                    "MUSE_LINK_HOME": str(Path(tmp) / "home"),
-                   "MUSE_LINK_ID": "muse-peer", "MUSE_LINK_NAME": "伙伴妍"}
+                   "MUSE_LINK_ID": "muse-peer", "MUSE_LINK_NAME": "伙伴妍",
+                   "MUSE_LINK_POOL_TARGET": "5",
+                   "MUSE_LINK_REPLENISH_DELAY_SECS": "30"}
             with unittest.mock.patch.dict(os.environ, env, clear=True):
                 config = daemon.Config.from_env()
             self.assertEqual(config.muse_id, "muse-peer")
             self.assertEqual(config.name, "伙伴妍")
+            self.assertEqual(config.pool_target, 5)
+            self.assertEqual(config.replenish_delay, 30.0)
             self.assertFalse((Path(tmp) / ".muse-link-id").exists())
 
 
@@ -293,6 +322,7 @@ class FileBridgeIntegrationTest(unittest.TestCase):
                 "MUSE_LINK_AGENT": "test-agent",
                 "MUSE_LINK_ID": "test-muse-1",
                 "MUSE_LINK_NAME": "测试妍",
+                "MUSE_LINK_POOL_TARGET": "0",
                 "HOME": tmp,
                 "HTTPS_PROXY": "", "https_proxy": "",
                 "HTTP_PROXY": "", "http_proxy": "",
@@ -428,9 +458,7 @@ class CancelTest(unittest.TestCase):
             self.assertEqual(sent, [])
 
 
-class ChannelTest(unittest.TestCase):
-    """Side-chat channels: registry, routing, control plane, send/."""
-
+class ChannelHelpers:
     CHAT_ID = "chat-secret-local-only"
 
     def write_registry(self, home, channels):
@@ -454,10 +482,53 @@ class ChannelTest(unittest.TestCase):
         entry.update(overrides)
         return entry
 
-    def make_bridge(self, home, channels=None):
+    def pooled_entry(self, **overrides):
+        entry = self.channel_entry(title="预创建占位", state="pooled",
+                                   title_synced=True)
+        entry.update(overrides)
+        return entry
+
+    def make_bridge(self, home, channels=None, **kwargs):
         if channels is not None:
             self.write_registry(home, channels)
-        return daemon.FileBridge(Path(home))
+        return daemon.FileBridge(Path(home), **kwargs)
+
+    @staticmethod
+    def read_registry(home):
+        return json.loads((Path(home) / "channels.json")
+                          .read_text(encoding="utf-8"))["channels"]
+
+    @staticmethod
+    def control_inbox_names(home):
+        return sorted(p.name for p in
+                      (Path(home) / "control" / "inbox").glob("*.json"))
+
+    @staticmethod
+    def replenish_files(home):
+        return sorted((Path(home) / "control" / "inbox")
+                      .glob("replenish-*.json"))
+
+    @staticmethod
+    def queue_files(home):
+        return sorted((Path(home) / "control" / "queue").glob("*.json"))
+
+
+class FakeClock:
+    """Injectable epoch clock for pool timing tests. Starts at real
+    time so file-mtime ages line up with fake advances."""
+
+    def __init__(self):
+        self.now = time.time()
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, secs):
+        self.now += secs
+
+
+class ChannelTest(ChannelHelpers, unittest.TestCase):
+    """Side-chat channels: registry, routing, control plane, send/."""
 
     def test_channel_prompt_routes_to_channel_inbox(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -627,25 +698,17 @@ class ChannelTest(unittest.TestCase):
             self.assertEqual(
                 list((Path(tmp) / "control" / "inbox").glob("*.json")), [])
 
-    def test_control_create_done_and_error_forwarded_and_cleaned(self):
+    def test_control_legacy_done_and_error_forwarded_and_cleaned(self):
+        # Pre-pool in-flight requests: the request file already sits in
+        # control/inbox (new creates never write one -- they claim from
+        # the pool or queue), and control/outbox answers still forward.
         with tempfile.TemporaryDirectory() as tmp:
             bridge = daemon.FileBridge(Path(tmp))
             sent = []
-            bridge.handle_channel_create(
-                {"request_id": "req-2", "title": "新旁聊"}, sent.append)
-            self.assertEqual(sent, [])  # pending until control plane acts
             request_file = Path(tmp) / "control" / "inbox" / "req-2.json"
-            record = json.loads(request_file.read_text(encoding="utf-8"))
-            self.assertEqual(record["request_id"], "req-2")
-            self.assertEqual(record["title"], "新旁聊")
-            self.assertIn("received_at", record)
-
-            # A retry with a different title must not overwrite the
-            # pending request.
-            bridge.handle_channel_create(
-                {"request_id": "req-2", "title": "改名了"}, sent.append)
-            record = json.loads(request_file.read_text(encoding="utf-8"))
-            self.assertEqual(record["title"], "新旁聊")
+            request_file.write_text(json.dumps(
+                {"request_id": "req-2", "title": "新旁聊",
+                 "received_at": time.time()}), encoding="utf-8")
 
             done_file = Path(tmp) / "control" / "outbox" / "req-2.done"
             done_file.write_text(json.dumps(
@@ -659,8 +722,9 @@ class ChannelTest(unittest.TestCase):
             self.assertFalse(done_file.exists())
 
             # Error result: JSON and plain-text forms both forward.
-            bridge.handle_channel_create(
-                {"request_id": "req-3", "title": "x"}, sent.append)
+            (Path(tmp) / "control" / "inbox" / "req-3.json").write_text(
+                json.dumps({"request_id": "req-3", "title": "x"}),
+                encoding="utf-8")
             (Path(tmp) / "control" / "outbox" / "req-3.error").write_text(
                 json.dumps({"error": "建不了"}), encoding="utf-8")
             sent.clear()
@@ -671,8 +735,9 @@ class ChannelTest(unittest.TestCase):
             self.assertFalse(
                 (Path(tmp) / "control" / "inbox" / "req-3.json").exists())
 
-            bridge.handle_channel_create(
-                {"request_id": "req-4", "title": "x"}, sent.append)
+            (Path(tmp) / "control" / "inbox" / "req-4.json").write_text(
+                json.dumps({"request_id": "req-4", "title": "x"}),
+                encoding="utf-8")
             (Path(tmp) / "control" / "outbox" / "req-4.error").write_text(
                 "plain failure\n", encoding="utf-8")
             sent.clear()
@@ -682,8 +747,9 @@ class ChannelTest(unittest.TestCase):
     def test_control_send_failure_keeps_files_for_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             bridge = daemon.FileBridge(Path(tmp))
-            bridge.handle_channel_create(
-                {"request_id": "req-5", "title": "x"}, [].append)
+            (Path(tmp) / "control" / "inbox" / "req-5.json").write_text(
+                json.dumps({"request_id": "req-5", "title": "x"}),
+                encoding="utf-8")
             done_file = Path(tmp) / "control" / "outbox" / "req-5.done"
             done_file.write_text(json.dumps(
                 {"channel_id": "chan-5", "title": "x"}), encoding="utf-8")
@@ -796,8 +862,396 @@ class ChannelTest(unittest.TestCase):
             instance._handle_frame(json.dumps(
                 {"type": "channel.create", "request_id": "req-9",
                  "title": "旁聊九"}), FakeConn())
+            # Empty pool: queued for later claiming, never handed to
+            # the control plane as a create request (only the async
+            # replenishment ask lands in control/inbox).
+            self.assertEqual(sent, [])
             self.assertTrue(
-                (Path(tmp) / "control" / "inbox" / "req-9.json").exists())
+                (Path(tmp) / "control" / "queue" / "req-9.json").exists())
+            self.assertNotIn("req-9.json", self.control_inbox_names(tmp))
+            self.assertEqual(len(self.replenish_files(tmp)), 1)
+
+
+class ChannelPoolTest(ChannelHelpers, unittest.TestCase):
+    """Pre-created pool: daemon-only channel.create, queue, replenish."""
+
+    def test_pooled_not_advertised(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp, {
+                "chan-1": self.channel_entry(),
+                "pool-1": self.pooled_entry(),
+            })
+            self.assertEqual(bridge.public_channels(), [{
+                "channel_id": "chan-1", "kind": "side_chat",
+                "title": "旁聊一"}])
+            config = daemon.Config(url="ws://127.0.0.1/", token="t",
+                                   home=Path(tmp), agent="muse",
+                                   muse_id="muse-a", name="巨妍")
+            hello = config.hello_frame(bridge.public_channels())
+            self.assertEqual([c["channel_id"] for c in hello["channels"]],
+                             ["chan-1"])
+            self.assertNotIn("pool-1", json.dumps(hello))
+            # Hot-adding another pooled channel changes nothing the
+            # server may see: no channels frame at all.
+            sent = []
+            self.write_registry(tmp, {
+                "chan-1": self.channel_entry(),
+                "pool-1": self.pooled_entry(),
+                "pool-2": self.pooled_entry(title="占位二"),
+            })
+            bridge.poll(sent.append)
+            self.assertEqual(sent, [])
+            self.assertEqual(bridge.pooled_count(), 2)
+
+    def test_claim_success_writeback_and_frame_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp, {
+                "chan-1": self.channel_entry(custom="keep-me"),
+                "pool-1": self.pooled_entry(chat_id="chat-pool-1",
+                                            hook_id="hook-pool-1",
+                                            custom_pool={"nested": 1}),
+            })
+            sent = []
+            bridge.handle_channel_create(
+                {"request_id": "req-1", "title": "新旁聊"}, sent.append)
+            # channels update first, then channel.created; nothing else.
+            self.assertEqual([f["type"] for f in sent],
+                             ["channels", "channel.created"])
+            self.assertEqual(sent[0]["channels"], [
+                {"channel_id": "chan-1", "kind": "side_chat",
+                 "title": "旁聊一"},
+                {"channel_id": "pool-1", "kind": "side_chat",
+                 "title": "新旁聊"}])
+            self.assertEqual(sent[1], {
+                "type": "channel.created", "request_id": "req-1",
+                "channel_id": "pool-1", "title": "新旁聊"})
+            self.assertNotIn("chat-pool-1", json.dumps(sent))
+            # Registry write-back: claimed entry flipped, local-only
+            # fields and every other entry preserved verbatim.
+            channels = self.read_registry(tmp)
+            claimed = channels["pool-1"]
+            self.assertEqual(claimed["state"], "active")
+            self.assertEqual(claimed["title"], "新旁聊")
+            self.assertEqual(claimed["created_by_request"], "req-1")
+            self.assertIs(claimed["title_synced"], False)
+            self.assertEqual(claimed["chat_id"], "chat-pool-1")
+            self.assertEqual(claimed["hook_id"], "hook-pool-1")
+            self.assertEqual(claimed["custom_pool"], {"nested": 1})
+            self.assertEqual(channels["chan-1"]["custom"], "keep-me")
+            self.assertEqual(channels["chan-1"]["chat_id"], self.CHAT_ID)
+            registry = Path(tmp) / "channels.json"
+            self.assertEqual(oct(registry.stat().st_mode & 0o777), "0o600")
+            # Memory agrees, and no agent was involved: no control
+            # request, no queue file, no replenish wake (delayed).
+            self.assertFalse(bridge.channels["pool-1"].pooled)
+            self.assertFalse(bridge.channels["pool-1"].title_synced)
+            self.assertEqual(self.control_inbox_names(tmp), [])
+            self.assertEqual(self.queue_files(tmp), [])
+
+    def test_claim_empty_title_keeps_placeholder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(
+                tmp, {"pool-1": self.pooled_entry(title="占位标题")})
+            sent = []
+            bridge.handle_channel_create(
+                {"request_id": "req-1", "title": ""}, sent.append)
+            self.assertEqual(sent[-1]["title"], "占位标题")
+            claimed = self.read_registry(tmp)["pool-1"]
+            self.assertEqual(claimed["title"], "占位标题")
+            self.assertIs(claimed["title_synced"], False)
+
+    def test_concurrent_claims_never_double_claim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp, {
+                f"pool-{i}": self.pooled_entry(chat_id=f"chat-{i}",
+                                               hook_id=f"hook-{i}")
+                for i in range(3)})
+            results = {}
+
+            def create(i):
+                sent = []
+                bridge.handle_channel_create(
+                    {"request_id": f"req-{i}", "title": f"旁聊{i}"},
+                    sent.append)
+                results[i] = sent
+
+            threads = [threading.Thread(target=create, args=(i,))
+                       for i in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            claimed_ids = []
+            for i in range(3):
+                created = [f for f in results[i]
+                           if f["type"] == "channel.created"]
+                self.assertEqual(len(created), 1)
+                self.assertEqual(created[0]["request_id"], f"req-{i}")
+                claimed_ids.append(created[0]["channel_id"])
+            self.assertEqual(sorted(claimed_ids),
+                             ["pool-0", "pool-1", "pool-2"])
+            channels = self.read_registry(tmp)
+            self.assertEqual(
+                sorted(c["created_by_request"]
+                       for c in channels.values()),
+                ["req-0", "req-1", "req-2"])
+            self.assertTrue(all(c["state"] == "active"
+                                for c in channels.values()))
+            self.assertEqual(self.queue_files(tmp), [])
+
+    def test_idempotent_resend_does_not_claim_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp, {
+                "pool-1": self.pooled_entry(),
+                "pool-2": self.pooled_entry(title="占位二"),
+            })
+            sent = []
+            bridge.handle_channel_create(
+                {"request_id": "req-1", "title": "旁聊"}, sent.append)
+            first = sent[-1]["channel_id"]
+            sent.clear()
+            bridge.handle_channel_create(
+                {"request_id": "req-1", "title": "改名重试"}, sent.append)
+            self.assertEqual(sent, [{
+                "type": "channel.created", "request_id": "req-1",
+                "channel_id": first, "title": "旁聊"}])
+            channels = self.read_registry(tmp)
+            self.assertEqual(channels["pool-2"]["state"], "pooled")
+            self.assertNotIn("created_by_request", channels["pool-2"])
+            self.assertEqual(self.queue_files(tmp), [])
+            self.assertEqual(self.control_inbox_names(tmp), [])
+
+    def test_pool_empty_queues_then_poll_completes_after_refill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            bridge = self.make_bridge(tmp, now_fn=clock,
+                                      replenish_delay=9999)
+            sent = []
+            bridge.handle_channel_create(
+                {"request_id": "req-1", "title": "排队旁聊"}, sent.append)
+            self.assertEqual(sent, [])  # no error frame, just queued
+            queue = self.queue_files(tmp)
+            self.assertEqual([p.name for p in queue], ["req-1.json"])
+            record = json.loads(queue[0].read_text(encoding="utf-8"))
+            self.assertEqual(record["request_id"], "req-1")
+            self.assertEqual(record["title"], "排队旁聊")
+            self.assertIn("received_at", record)
+            # Emergency replenishment despite the huge delay; the
+            # create itself never lands in control/inbox.
+            self.assertEqual(self.control_inbox_names(tmp),
+                             [self.replenish_files(tmp)[0].name])
+            # Resend while queued: still one queue file, title kept.
+            bridge.handle_channel_create(
+                {"request_id": "req-1", "title": "改名了"}, sent.append)
+            self.assertEqual(len(self.queue_files(tmp)), 1)
+            record = json.loads(queue[0].read_text(encoding="utf-8"))
+            self.assertEqual(record["title"], "排队旁聊")
+            self.assertEqual(len(self.replenish_files(tmp)), 1)
+            # Agent refills the pool (and consumes the request file);
+            # the next poll claims and completes the queued create.
+            self.replenish_files(tmp)[0].unlink()
+            self.write_registry(tmp, {"pool-1": self.pooled_entry()})
+            bridge.poll(sent.append)
+            self.assertEqual([f["type"] for f in sent],
+                             ["channels", "channel.created"])
+            self.assertEqual(sent[-1], {
+                "type": "channel.created", "request_id": "req-1",
+                "channel_id": "pool-1", "title": "排队旁聊"})
+            self.assertEqual(self.queue_files(tmp), [])
+            claimed = self.read_registry(tmp)["pool-1"]
+            self.assertEqual(claimed["state"], "active")
+            self.assertEqual(claimed["created_by_request"], "req-1")
+
+    def test_queue_drains_in_received_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            bridge = self.make_bridge(tmp, now_fn=clock)
+            sent = []
+            bridge.handle_channel_create(
+                {"request_id": "req-b", "title": "先到"}, sent.append)
+            clock.advance(5)
+            bridge.handle_channel_create(
+                {"request_id": "req-a", "title": "后到"}, sent.append)
+            self.write_registry(tmp, {
+                "pool-1": self.pooled_entry(),
+                "pool-2": self.pooled_entry(title="占位二"),
+            })
+            bridge.poll(sent.append)
+            created = [f for f in sent if f["type"] == "channel.created"]
+            self.assertEqual([f["request_id"] for f in created],
+                             ["req-b", "req-a"])
+            self.assertEqual(len({f["channel_id"] for f in created}), 2)
+            self.assertEqual(self.queue_files(tmp), [])
+
+    def test_queue_survives_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp)
+            bridge.handle_channel_create(
+                {"request_id": "req-1", "title": "重启旁聊"}, [].append)
+            self.assertEqual(len(self.queue_files(tmp)), 1)
+            # Daemon restarts; pool was refilled meanwhile. scan + poll
+            # recover the queued create without a server resend.
+            self.write_registry(tmp, {"pool-1": self.pooled_entry()})
+            restarted = daemon.FileBridge(Path(tmp))
+            restarted.scan_existing()
+            sent = []
+            restarted.poll(sent.append)
+            self.assertEqual([f["type"] for f in sent],
+                             ["channels", "channel.created"])
+            self.assertEqual(sent[-1]["request_id"], "req-1")
+            self.assertEqual(sent[-1]["title"], "重启旁聊")
+            self.assertEqual(self.queue_files(tmp), [])
+
+    def test_replenish_dedup_and_expiry_rewrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            bridge = self.make_bridge(tmp, now_fn=clock, pool_target=3)
+            sent = []
+            bridge.handle_channel_create(
+                {"request_id": "req-1", "title": "x"}, sent.append)
+            files = self.replenish_files(tmp)
+            self.assertEqual(len(files), 1)
+            record = json.loads(files[0].read_text(encoding="utf-8"))
+            self.assertEqual(record["type"], "replenish")
+            self.assertEqual(record["pooled"], 0)
+            self.assertEqual(record["target"], 3)
+            self.assertEqual(record["needed"], 3)
+            self.assertIn("requested_at", record)
+            # Unexpired request suppresses duplicates across polls and
+            # further queued creates.
+            clock.advance(60)
+            bridge.poll(sent.append)
+            bridge.handle_channel_create(
+                {"request_id": "req-2", "title": "y"}, sent.append)
+            self.assertEqual([p.name for p in self.replenish_files(tmp)],
+                             [files[0].name])
+            # Past the 15min TTL the stale file is deleted and a fresh
+            # stem written, so the control hook can wake again.
+            clock.advance(15 * 60)
+            bridge.poll(sent.append)
+            files_after = self.replenish_files(tmp)
+            self.assertEqual(len(files_after), 1)
+            self.assertNotEqual(files_after[0].name, files[0].name)
+            record = json.loads(files_after[0].read_text(encoding="utf-8"))
+            self.assertAlmostEqual(record["requested_at"], clock.now,
+                                   delta=1)
+
+    def test_replenish_delayed_until_below_target_sustained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            bridge = self.make_bridge(
+                tmp, {"pool-1": self.pooled_entry()}, now_fn=clock,
+                pool_target=2, replenish_delay=10)
+            sent = []
+            bridge.poll(sent.append)  # below target, timer running
+            self.assertEqual(self.replenish_files(tmp), [])
+            clock.advance(9)
+            bridge.poll(sent.append)
+            self.assertEqual(self.replenish_files(tmp), [])
+            clock.advance(2)  # 11s below target: ask now
+            bridge.poll(sent.append)
+            files = self.replenish_files(tmp)
+            self.assertEqual(len(files), 1)
+            record = json.loads(files[0].read_text(encoding="utf-8"))
+            self.assertEqual((record["pooled"], record["target"],
+                              record["needed"]), (1, 2, 1))
+            # Pool refills to target: no further requests, ever.
+            files[0].unlink()
+            self.write_registry(tmp, {
+                "pool-1": self.pooled_entry(),
+                "pool-2": self.pooled_entry(title="占位二"),
+            })
+            clock.advance(3600)
+            bridge.poll(sent.append)
+            self.assertEqual(self.replenish_files(tmp), [])
+
+    def test_claim_does_not_instantly_wake_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            bridge = self.make_bridge(
+                tmp, {"pool-1": self.pooled_entry()}, now_fn=clock,
+                pool_target=1, replenish_delay=10)
+            sent = []
+            bridge.handle_channel_create(
+                {"request_id": "req-1", "title": "旁聊"}, sent.append)
+            bridge.poll(sent.append)
+            self.assertEqual(self.replenish_files(tmp), [])
+            clock.advance(11)
+            bridge.poll(sent.append)
+            self.assertEqual(len(self.replenish_files(tmp)), 1)
+
+    def test_pool_target_zero_disables_replenish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            bridge = self.make_bridge(tmp, now_fn=clock, pool_target=0,
+                                      replenish_delay=0)
+            sent = []
+            bridge.handle_channel_create(
+                {"request_id": "req-1", "title": "x"}, sent.append)
+            clock.advance(3600)
+            bridge.poll(sent.append)
+            self.assertEqual(self.replenish_files(tmp), [])
+            self.assertEqual(len(self.queue_files(tmp)), 1)  # still queued
+
+    def test_pooled_prompt_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(
+                tmp, {"pool-1": self.pooled_entry()})
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "sess", "text": "hi",
+                 "channel_id": "pool-1"}, sent.append)
+            self.assertEqual(sent, [{
+                "type": "error", "session": "sess", "id": "job-1",
+                "channel_id": "pool-1", "error": "未知通道"}])
+            self.assertEqual(bridge.jobs, {})
+            self.assertEqual(list((Path(tmp) / "inbox").glob("*.json")), [])
+            chan_inbox = (Path(tmp) / "channels" / "pool-1" / "inbox")
+            self.assertEqual(list(chan_inbox.glob("*.json")), [])
+
+    def test_claim_hot_added_pooled_no_extra_channels_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp)
+            self.write_registry(tmp, {"pool-1": self.pooled_entry()})
+            sent = []
+            bridge.handle_channel_create(
+                {"request_id": "req-1", "title": "旁聊"}, sent.append)
+            self.assertEqual([f["type"] for f in sent],
+                             ["channels", "channel.created"])
+
+    def test_claim_send_failure_recovers_via_queue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp)
+            bridge.handle_channel_create(
+                {"request_id": "req-1", "title": "旁聊"}, [].append)
+            self.write_registry(tmp, {"pool-1": self.pooled_entry()})
+
+            def failing_send(_frame):
+                raise ConnectionError("dropped")
+
+            with self.assertRaises(ConnectionError):
+                bridge.poll(failing_send)
+            # Claim persisted, queue file kept for the retry.
+            self.assertEqual(self.read_registry(tmp)["pool-1"]["state"],
+                             "active")
+            self.assertEqual(len(self.queue_files(tmp)), 1)
+            sent = []
+            bridge.poll(sent.append)
+            self.assertEqual([f["type"] for f in sent],
+                             ["channels", "channel.created"])
+            self.assertEqual(sent[-1]["channel_id"], "pool-1")
+            self.assertEqual(self.queue_files(tmp), [])
+
+    def test_legacy_registry_defaults_active(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp, {"chan-1": self.channel_entry()})
+            channel = bridge.channels["chan-1"]
+            self.assertEqual(channel.state, "active")
+            self.assertFalse(channel.pooled)
+            self.assertTrue(channel.title_synced)
+            self.assertEqual(
+                [c["channel_id"] for c in bridge.public_channels()],
+                ["chan-1"])
 
 
 @unittest.skipUnless(shutil.which("jq"), "hook.sh fallback needs jq")

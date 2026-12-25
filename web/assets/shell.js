@@ -21,7 +21,12 @@
     if (!response.ok) {
       let detail = {};
       try { detail = await response.json(); } catch {}
-      throw new Error((detail && detail.detail) || `HTTP ${response.status}`);
+      const raw = detail && detail.detail;
+      const text = Array.isArray(raw)
+        ? raw.map(item => item?.msg || JSON.stringify(item)).join('；')
+        : raw;
+      throw Object.assign(new Error(text || `HTTP ${response.status}`),
+                          {status: response.status});
     }
     return response.json();
   }
@@ -278,14 +283,76 @@
     }
   }
 
-  function toast(text) {
+  function toast(text, ms = 1800) {
     const el = document.querySelector('.shell-toast');
     if (!el) { alert(text); return; }
     el.textContent = text;
     el.classList.add('show');
     clearTimeout(toast.timer);
-    toast.timer = setTimeout(() => el.classList.remove('show'), 1800);
+    toast.timer = setTimeout(() => el.classList.remove('show'), ms);
   }
+
+  // 新建 Muse 对话先选模式（与 console 同文案）：虚拟会话（默认）走
+  // POST sessions，Side Chat 从 daemon 预创建池领取真实对话。
+  // Resolves 'virtual' | 'side_chat' | null (cancelled).
+  function chooseMuseMode(museName) {
+    return new Promise(resolve => {
+      let selected = 'virtual';
+      const box = document.createElement('div');
+      box.style.cssText = 'position:fixed;inset:0;z-index:94;display:flex;'
+        + 'align-items:center;justify-content:center;padding:20px;'
+        + 'background:rgba(0,0,0,.32)';
+      const choice = (value, label, description) =>
+        `<button type="button" data-muse-mode="${value}" aria-pressed="${value === selected}"
+          style="display:block;width:100%;text-align:left;margin-top:8px;padding:10px 12px;
+          border:1px solid var(--line,#ddd);border-radius:10px;background:var(--card,#fff);
+          color:var(--ink,#222);cursor:pointer;font:inherit">
+          <strong>${label}</strong>
+          <span style="display:block;margin-top:2px;color:var(--muted,#777);font-size:11.5px">${description}</span>
+        </button>`;
+      box.innerHTML = `<div role="dialog" aria-modal="true" aria-label="新建 Muse 对话"
+          style="width:100%;max-width:360px;background:var(--card,#fff);color:var(--ink,#222);
+          border:1px solid var(--line,#ddd);border-radius:14px;padding:16px">
+        <div style="font-size:13px;font-weight:600">新建 Muse 对话</div>
+        <div style="margin-top:6px;font-size:11.5px;line-height:1.55;color:var(--muted,#777)">在 ${esc(museName)} 新建对话，选择模式</div>
+        ${choice('virtual', '虚拟会话', 'Muse app 不可见，由主聊处理（默认）')}
+        ${choice('side_chat', 'Side Chat', '绑定真实对话，隔离唤醒')}
+        <div style="display:flex;gap:10px;margin-top:14px">
+          <button type="button" data-muse-mode-cancel
+            style="flex:1;height:34px;border-radius:9px;border:1px solid var(--line,#ddd);
+            background:var(--card,#fff);color:var(--ink,#222);cursor:pointer;font:inherit">取消</button>
+          <button type="button" data-muse-mode-ok
+            style="flex:1;height:34px;border-radius:9px;border:1px solid var(--accent,#c96442);
+            background:var(--accent,#c96442);color:#fff;cursor:pointer;font:inherit">创建</button>
+        </div>
+      </div>`;
+      const paint = () => {
+        for (const node of box.querySelectorAll('[data-muse-mode]')) {
+          const on = node.dataset.museMode === selected;
+          node.setAttribute('aria-pressed', on ? 'true' : 'false');
+          node.style.borderColor = on ? 'var(--accent,#c96442)' : 'var(--line,#ddd)';
+          node.style.background = on ? 'var(--card-hover,#f3f2ed)' : 'var(--card,#fff)';
+          node.style.boxShadow = on ? 'inset 0 0 0 1px var(--accent,#c96442)' : 'none';
+        }
+      };
+      const finish = value => { box.remove(); resolve(value); };
+      for (const node of box.querySelectorAll('[data-muse-mode]')) {
+        node.onclick = () => { selected = node.dataset.museMode; paint(); };
+        node.ondblclick = () => finish(selected);
+      }
+      box.querySelector('[data-muse-mode-cancel]').onclick = () => finish(null);
+      box.querySelector('[data-muse-mode-ok]').onclick = () => finish(selected);
+      box.onclick = event => { if (event.target === box) finish(null); };
+      box.onkeydown = event => {
+        if (event.key === 'Escape') { event.preventDefault(); finish(null); }
+      };
+      paint();
+      document.body.appendChild(box);
+      // Default action is the preselected virtual session.
+      box.querySelector('[data-muse-mode-ok]').focus();
+    });
+  }
+  let museNewBusy = false;
 
   const narrow = () => matchMedia('(max-width:860px)').matches;
 
@@ -339,26 +406,55 @@
       const museNew = event.target.closest('[data-muse-new]');
       if (museNew) {
         event.preventDefault(); event.stopPropagation();
+        if (museNewBusy) {
+          toast('正在创建 Side Chat（池空时排队等待补池）…', 4200);
+          return;
+        }
         museNew.disabled = true;
         const museId = museNew.dataset.museId || '';
-        const create = body => api('/api/muse/sessions', {method:'POST',
+        const museName = museNew.dataset.museName || 'Muse';
+        const post = (url, body) => api(url, {method:'POST',
           headers:{'Content-Type':'application/json','X-Tmuxweb-Muse':'chat'},
           body:JSON.stringify(body)});
-        // Attribute the new chat to this Muse; a server that does not
-        // know muse_id yet (validation error naming it) gets one plain
-        // retry instead of a dead button.
-        (museId ? create({muse_id:museId}).catch(error => {
-          if (/extra|unsupported|unexpected|unrecognized|unknown field|not supported/i.test(error.message))
-            return create({});
-          throw error;
-        }) : create({}))
-          .then(made => {
+        (async () => {
+          const mode = await chooseMuseMode(museName);
+          if (!mode) { museNew.disabled = false; return; }
+          museNewBusy = true;
+          try {
+            let made;
+            if (mode === 'side_chat') {
+              // The claim long-waits server-side while the pool
+              // refills (up to 600s); keep the toast up until it
+              // settles, and never leave the click unanswered.
+              toast('正在创建 Side Chat（池空时排队等待补池）…', 600000);
+              made = await post('/api/muse/channels',
+                                museId ? {muse_id:museId, title:''} : {title:''});
+              toast('Side Chat 已创建');
+            } else {
+              // Attribute the new chat to this Muse; a server that
+              // does not know muse_id/mode yet (validation error
+              // naming it) gets one plain retry, not a dead button.
+              const body = museId ? {muse_id:museId, mode:'virtual'}
+                                  : {mode:'virtual'};
+              made = await post('/api/muse/sessions', body).catch(error => {
+                if (/extra|unsupported|unexpected|unrecognized|unknown field|not supported/i.test(error.message))
+                  return post('/api/muse/sessions', {});
+                throw error;
+              });
+            }
             const sid = made.pane?.startsWith('muse:') ? made.pane.slice(5)
               : [made.session, made.id, made.item?.id].find(v => typeof v === 'string' && v)?.replace(/^muse:/, '');
             if (sid) location = '/?pane=' + encodeURIComponent('muse:' + sid) + '&mode=chat';
-            else loadHosts();
-          })
-          .catch(error => { museNew.disabled = false; toast('Muse 操作失败：' + error.message); });
+            else { museNew.disabled = false; loadHosts(); }
+          } catch (error) {
+            museNew.disabled = false;
+            if (mode === 'side_chat' && error.status === 503)
+              toast('Muse 离线，无法创建 Side Chat', 4200);
+            else if (mode === 'side_chat')
+              toast('创建 Side Chat 失败：' + error.message, 4200);
+            else toast('Muse 操作失败：' + error.message, 4200);
+          } finally { museNewBusy = false; }
+        })();
         return;
       }
       const refresh = event.target.closest('[data-refresh-host]');

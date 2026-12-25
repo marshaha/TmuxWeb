@@ -29,11 +29,26 @@ Wire contract (JSON text frames, discriminated by "type"):
 Side-chat channels: one daemon multiplexes the default (main chat)
 channel plus any channels registered in home/channels.json
 ({"version":1,"channels":{<id>:{kind:"side_chat",chat_id,title,hook_id,
-created_by_request?}}}). chat_id is local-only and never appears in any
-frame (it is not even retained in memory). A prompt without channel_id
-takes the legacy main-chat path unchanged; a prompt naming an unknown
+state?:"pooled"|"active",title_synced?,created_by_request?}}}).
+chat_id is local-only and never appears in any frame (it is not even
+retained in memory). A prompt without channel_id takes the legacy
+main-chat path unchanged; a prompt naming an unknown or still-pooled
 channel fails closed with `error` and lands in no inbox. Channel jobs
 carry channel_id on ack/state/delta/done/error; main-chat jobs do not.
+
+Channel creation is served from a pre-created pool: the local agent
+keeps `state:"pooled"` side chats registered ahead of time (never
+advertised in hello/channels), and channel.create is completed by the
+daemon alone -- it atomically claims one pooled channel (state ->
+active, title/created_by_request set, title_synced=false, all other
+registry fields preserved), then sends `channels` + `channel.created`
+with no agent round-trip. An empty pool queues the request durably
+under control/queue/ (no error frame) until replenishment lands, and
+the daemon asks the agent to refill the pool asynchronously via
+control/inbox/replenish-<epoch>.json (delayed, or immediately when a
+create is queued). The agent's only remaining creation duties are
+that async replenishment and renaming the claimed side chat
+(title_synced=false marks it pending).
 
 File bridge under MUSE_LINK_HOME (default ~/workspace/muse-link):
   inbox/<id>.json    prompt, written atomically by the daemon
@@ -44,9 +59,14 @@ File bridge under MUSE_LINK_HOME (default ~/workspace/muse-link):
   channels/<cid>/{inbox,outbox,sessions}/   same bridge per channel;
                      outbox/send/<msg>.json {session?, id?, text} is an
                      agent-initiated message forwarded as `message`
-  control/inbox/<request>.json   channel.create requests for the local
-                     control plane; it answers in control/outbox/ with
-                     <request>.done {channel_id,title} or <request>.error
+  control/queue/<request>.json   channel.create requests waiting for a
+                     pooled channel (daemon-owned, survives restarts)
+  control/inbox/replenish-<epoch>.json   async pool-refill request for
+                     the local control plane {type:"replenish",pooled,
+                     target,needed,requested_at}
+  control/outbox/<request>.done|.error   legacy control-plane answers
+                     for in-flight pre-pool creates; still forwarded
+                     as channel.created / channel.error
 
 Config (env):
   MUSE_LINK_URL    default wss://tmux.122990.xyz/api/muse/link
@@ -56,6 +76,11 @@ Config (env):
   MUSE_LINK_ID     else read ~/.muse-link-id, generating+persisting one
                    (uuid4) on first run; each Muse registers its own id
   MUSE_LINK_NAME   default "巨妍" (display name in hello)
+  MUSE_LINK_POOL_TARGET  pre-created pooled channels to keep ready
+                   (default 3; 0 disables replenishment requests)
+  MUSE_LINK_REPLENISH_DELAY_SECS  pool below target this long before a
+                   refill request is written (default 120; a queued
+                   create triggers one immediately)
   HTTPS_PROXY / HTTP_PROXY / NO_PROXY honoured for the CONNECT tunnel
 """
 
@@ -94,6 +119,12 @@ LIVENESS_TIMEOUT = 70.0  # no inbound frame for this long -> reconnect
 BACKOFF_MIN = 1.0
 BACKOFF_MAX = 30.0
 DEFAULT_NAME = "巨妍"
+DEFAULT_POOL_TARGET = 3
+DEFAULT_REPLENISH_DELAY_SECS = 120.0
+# A replenish request file younger than this suppresses duplicates; an
+# older one is deleted and rewritten under a fresh name (the control
+# hook dedupes wakes by file stem, so only a new id can wake it again).
+REPLENISH_TTL_SECS = 15 * 60.0
 CAPABILITIES = ("chat", "relay")
 # Unified Chat capabilities (0.130.0): the same isomorphic dict every
 # chat surface reports (pane / dsh / muse), so clients gate UI on cap
@@ -504,9 +535,21 @@ class Channel:
     kind: str = "side_chat"
     title: str = ""
     created_by_request: str | None = None
+    # "pooled" = pre-created, unclaimed, never advertised or routed to;
+    # "active" = claimed (or a legacy entry with no state at all).
+    state: str = "active"
+    # False after a pool claim until the agent renames the side chat to
+    # the claimed title; legacy entries default to True.
+    title_synced: bool = True
     # chat_id / hook_id from channels.json are deliberately NOT retained:
     # chat_id is local-only routing for the hook layer and must never
     # reach a wire frame; not holding it makes leaking it impossible.
+    # (Claim write-back merges into the raw registry JSON instead, so
+    # those fields survive without ever entering memory.)
+
+    @property
+    def pooled(self) -> bool:
+        return self.state == "pooled"
 
 
 @dataclass
@@ -522,13 +565,16 @@ class Job:
 
 
 class FileBridge:
-    """Owns inbox/outbox (main chat + per-channel), the channel registry,
-    the control-plane directories and the pending-job table. All send
-    operations go through the `send` callable passed in (dict -> None,
-    raises on failure); a job/file is only cleaned up after its frames
-    were sent."""
+    """Owns inbox/outbox (main chat + per-channel), the channel registry
+    (incl. the pre-created pool), the control-plane directories and the
+    pending-job table. All send operations go through the `send`
+    callable passed in (dict -> None, raises on failure); a job/file is
+    only cleaned up after its frames were sent."""
 
-    def __init__(self, home: Path) -> None:
+    def __init__(self, home: Path,
+                 pool_target: int = DEFAULT_POOL_TARGET,
+                 replenish_delay: float = DEFAULT_REPLENISH_DELAY_SECS,
+                 now_fn=None) -> None:
         self.home = home
         self.inbox = home / "inbox"
         self.outbox = home / "outbox"
@@ -536,9 +582,23 @@ class FileBridge:
         self.registry_path = home / "channels.json"
         self.control_inbox = home / "control" / "inbox"
         self.control_outbox = home / "control" / "outbox"
-        for directory in (self.inbox, self.outbox,
-                          self.control_inbox, self.control_outbox):
+        self.control_queue = home / "control" / "queue"
+        for directory in (self.inbox, self.outbox, self.control_inbox,
+                          self.control_outbox, self.control_queue):
             directory.mkdir(parents=True, exist_ok=True)
+        self.pool_target = max(0, int(pool_target))
+        self.replenish_delay = max(0.0, float(replenish_delay))
+        # Injectable clock (epoch seconds) for pool timing tests.
+        self._now = now_fn or time.time
+        # Serialises channel.create handling / queue draining / claims.
+        # The daemon loop is single-threaded, so this is belt-and-braces
+        # making concurrent create calls claim distinct pooled channels.
+        self._create_lock = threading.RLock()
+        # When the pool was first seen below target (None = at/above
+        # target or replenishment disabled); in-memory only, so a
+        # restart restarts the delay rather than waking the control
+        # chat the moment the daemon boots.
+        self._pool_below_since: float | None = None
         self.jobs: dict[str, Job] = {}
         self.channels: dict[str, Channel] = {}
         # (mtime_ns, size) of channels.json as last loaded; None = absent.
@@ -549,11 +609,27 @@ class FileBridge:
     # -- channel registry --------------------------------------------------
     def public_channels(self, channels: dict[str, Channel] | None = None
                         ) -> list[dict]:
-        """Wire shape of the registry: id/kind/title only, never chat_id."""
+        """Wire shape of the registry: id/kind/title only, never chat_id.
+        Pooled (pre-created, unclaimed) channels are not advertised --
+        the server only ever sees active ones."""
         chans = self.channels if channels is None else channels
         return [{"channel_id": c.channel_id, "kind": c.kind,
                  "title": c.title}
-                for c in sorted(chans.values(), key=lambda c: c.channel_id)]
+                for c in sorted(chans.values(), key=lambda c: c.channel_id)
+                if not c.pooled]
+
+    def pooled_count(self) -> int:
+        return sum(1 for c in self.channels.values() if c.pooled)
+
+    def _note_pool_level(self) -> None:
+        """Track how long the pool has been below target, for the
+        delayed replenishment trigger. Recovery to target (or a zero
+        target) clears the timer."""
+        if self.pool_target <= 0 \
+                or self.pooled_count() >= self.pool_target:
+            self._pool_below_since = None
+        elif self._pool_below_since is None:
+            self._pool_below_since = self._now()
 
     def reload_channels(self, send=None) -> bool:
         """Hot-reload channels.json when its mtime/size changed.
@@ -574,12 +650,17 @@ class FileBridge:
             self._registry_sig = sig
             return False
         if send is not None:
-            send({"type": "channels",
-                  "channels": self.public_channels(candidate)})
+            public = self.public_channels(candidate)
+            # Only push a frame when the server-visible list changed:
+            # a pooled channel appearing/disappearing (or being
+            # retitled) is not something the server may ever see.
+            if public != self.public_channels():
+                send({"type": "channels", "channels": public})
         self.channels = candidate
         self._registry_sig = sig
         for channel_id in candidate:
             self._ensure_channel_dirs(channel_id)
+        self._note_pool_level()
         log.info("channels registry loaded: %s",
                  sorted(candidate) or "(none)")
         return True
@@ -616,24 +697,57 @@ class FileBridge:
             log.warning("channels.json version %r unsupported; keeping "
                         "old registry", data.get("version"))
             return None
+        return self._channels_from_data(data)
+
+    def _read_raw_registry(self) -> dict | None:
+        """Raw channels.json object, or None when absent/unreadable/
+        malformed. Pool claims merge into this raw form so fields the
+        in-memory Channel deliberately drops (chat_id, hook_id, any
+        future keys) survive the write-back untouched."""
+        try:
+            data = json.loads(
+                self.registry_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) \
+                or not isinstance(data.get("channels"), dict) \
+                or data.get("version") not in (1, None):
+            return None
+        return data
+
+    @staticmethod
+    def _channels_from_data(data: dict, warn: bool = True
+                            ) -> dict[str, Channel]:
         channels: dict[str, Channel] = {}
         for channel_id, entry in data["channels"].items():
             if not CHANNEL_ID_RE.match(str(channel_id)):
-                log.warning("ignoring channel with invalid id %r",
-                            channel_id)
+                if warn:
+                    log.warning("ignoring channel with invalid id %r",
+                                channel_id)
                 continue
             if not isinstance(entry, dict):
-                log.warning("ignoring channel %s: entry is not an object",
-                            channel_id)
+                if warn:
+                    log.warning("ignoring channel %s: entry is not an "
+                                "object", channel_id)
                 continue
             title = entry.get("title")
             created_by = entry.get("created_by_request")
+            state = entry.get("state")
+            if state not in ("pooled", "active"):
+                if warn and state is not None:
+                    log.warning("channel %s: unknown state %r, treating "
+                                "as active", channel_id, state)
+                state = "active"  # legacy entries have no state
+            title_synced = entry.get("title_synced")
             channels[channel_id] = Channel(
                 channel_id=channel_id,
                 kind=str(entry.get("kind") or "side_chat"),
                 title=title if isinstance(title, str)
                 else ("" if title is None else str(title)),
                 created_by_request=str(created_by) if created_by else None,
+                state=state,
+                title_synced=title_synced
+                if isinstance(title_synced, bool) else True,
             )
         return channels
 
@@ -675,17 +789,21 @@ class FileBridge:
             return
         channel_id = frame.get("channel_id")
         if channel_id is not None:
-            # The channel may have been registered on disk a moment ago;
-            # give the registry one reload chance before failing closed.
-            # (isinstance first: an unhashable channel_id must not crash
-            # the membership test.)
-            if isinstance(channel_id, str) \
-                    and channel_id not in self.channels:
+            # The channel may have been registered (or claimed from the
+            # pool) on disk a moment ago; give the registry one reload
+            # chance before failing closed. (isinstance first: an
+            # unhashable channel_id must not crash the membership test.)
+            if isinstance(channel_id, str) and (
+                    channel_id not in self.channels
+                    or self.channels[channel_id].pooled):
                 self.reload_channels(send)
-            if not isinstance(channel_id, str) \
-                    or channel_id not in self.channels:
+            channel = self.channels.get(channel_id) \
+                if isinstance(channel_id, str) else None
+            if channel is None or channel.pooled:
                 # Fail closed: never fall back to the main inbox, never
-                # create a job for a channel we do not know.
+                # create a job for a channel we do not know -- and a
+                # pooled channel is not addressable until claimed, so
+                # it is unknown as far as routing is concerned.
                 log.warning("prompt id=%s for unknown channel %r rejected",
                             job_id, channel_id)
                 send({"type": "error", "session": session, "id": job_id,
@@ -746,10 +864,20 @@ class FileBridge:
         send(self._state_frame(job, running=False))
 
     def handle_channel_create(self, frame: dict, send) -> None:
-        """channel.create: hand the request to the local control plane
-        (which owns side-chat creation + channels.json), unless the
-        registry already shows a channel created for this request_id --
-        then answer immediately, so server retries are idempotent."""
+        """channel.create, completed by the daemon alone from the
+        pre-created pool -- no agent round-trip, nothing written to
+        control/inbox, no chat woken:
+
+        - already claimed for this request_id -> channel.created again
+          (server retries are idempotent);
+        - a pooled channel is available -> claim it atomically, send
+          `channels` then `channel.created`;
+        - pool empty -> queue durably under control/queue/ (no error
+          frame) and trigger an emergency replenishment request; the
+          poll loop completes it once the pool refills.
+
+        Older queued requests drain first, so a fresh create never
+        jumps ahead of one already waiting."""
         request_id = str(frame.get("request_id") or "")
         title = str(frame.get("title") or "")
         if not request_id:
@@ -757,24 +885,248 @@ class FileBridge:
             send({"type": "channel.error", "request_id": request_id,
                   "error": "缺少 request_id"})
             return
-        # The control plane may have just registered the channel.
-        self.reload_channels(send)
-        for channel in self.channels.values():
-            if channel.created_by_request == request_id:
-                send({"type": "channel.created", "request_id": request_id,
-                      "channel_id": channel.channel_id,
-                      "title": channel.title or title})
+        with self._create_lock:
+            # The pool may have been refilled on disk a moment ago.
+            self.reload_channels(send)
+            existing = self._claimed_for(request_id)
+            if existing is not None:
+                send({"type": "channel.created",
+                      "request_id": request_id,
+                      "channel_id": existing.channel_id,
+                      "title": existing.title or title})
+                # A queue file may linger if an earlier claim persisted
+                # but its frames never landed; it is answered now.
+                self._discard_queued(request_id)
                 return
+            if request_id in self._drain_queue(send):
+                return  # queued earlier; drain just completed it
+            if self._claim_pooled(request_id, title, send) is not None:
+                self._discard_queued(request_id)
+                return
+            self._enqueue_create(request_id, title)
+            self._maybe_replenish(emergency=True)
+
+    def _claimed_for(self, request_id: str) -> Channel | None:
+        """Active channel already claimed for this request, if any.
+        (A pooled entry carrying the request id is not claimed yet;
+        _claim_pooled prefers it so it gets activated, not bypassed.)"""
+        for channel in self.channels.values():
+            if not channel.pooled \
+                    and channel.created_by_request == request_id:
+                return channel
+        return None
+
+    def _claim_pooled(self, request_id: str, title: str, send
+                      ) -> Channel | None:
+        """Atomically claim one pooled channel for this request.
+
+        Merges into the raw registry JSON (preserving chat_id/hook_id
+        and every other field of every entry), writes channels.json
+        back atomically at 0600, updates memory, then sends `channels`
+        before `channel.created`. Returns None when no pooled channel
+        is claimable (empty pool, or an unreadable registry we must
+        not overwrite blind). A send failure propagates: the claim is
+        already persisted with created_by_request, so the server's
+        retry (or the queued copy) completes idempotently.
+        Caller holds _create_lock."""
+        raw = self._read_raw_registry()
+        if raw is None:
+            if self.pooled_count():
+                log.warning("channels.json unreadable; cannot claim a "
+                            "pooled channel safely, queueing instead")
+            return None
+        candidates = [
+            channel_id for channel_id, entry in raw["channels"].items()
+            if isinstance(entry, dict) and entry.get("state") == "pooled"
+            and CHANNEL_ID_RE.match(str(channel_id))]
+        if not candidates:
+            # Memory may lag a registry rewritten under us; resync so
+            # pooled_count / routing reflect disk before queueing.
+            self.channels = self._channels_from_data(raw, warn=False)
+            self._registry_sig = self._registry_signature()
+            for channel_id in self.channels:
+                self._ensure_channel_dirs(channel_id)
+            self._note_pool_level()
+            return None
+        candidates.sort(key=lambda cid: (
+            raw["channels"][cid].get("created_by_request") != request_id,
+            cid))
+        channel_id = candidates[0]
+        entry = dict(raw["channels"][channel_id])
+        placeholder = entry.get("title")
+        final_title = title if title.strip() else (
+            placeholder if isinstance(placeholder, str)
+            else ("" if placeholder is None else str(placeholder)))
+        entry.update(state="active", title=final_title,
+                     created_by_request=request_id, title_synced=False)
+        raw["channels"][channel_id] = entry
+        raw.setdefault("version", 1)
+        try:
+            self._atomic_write(
+                self.registry_path,
+                json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
+                mode=0o600)
+        except OSError as exc:
+            log.warning("pool claim write-back failed (%s); queueing "
+                        "request_id=%s instead", exc, request_id)
+            return None
+        self.channels = self._channels_from_data(raw, warn=False)
+        self._registry_sig = self._registry_signature()
+        self._ensure_channel_dirs(channel_id)
+        self._note_pool_level()
+        claimed = self.channels[channel_id]
+        log.info("channel.create request_id=%s claimed pooled channel "
+                 "%s title=%r (pool left=%d)", request_id, channel_id,
+                 final_title, self.pooled_count())
+        send({"type": "channels", "channels": self.public_channels()})
+        send({"type": "channel.created", "request_id": request_id,
+              "channel_id": channel_id, "title": claimed.title})
+        return claimed
+
+    # -- create queue (pool-empty path) ------------------------------------
+    def _enqueue_create(self, request_id: str, title: str) -> None:
+        self.control_queue.mkdir(parents=True, exist_ok=True)
         record = {"request_id": request_id, "title": title,
-                  "received_at": time.time()}
-        path = self.control_inbox / f"{safe_stem(request_id)}.json"
+                  "received_at": self._now()}
+        path = self.control_queue / f"{safe_stem(request_id)}.json"
         if self._atomic_write_new(
                 path, json.dumps(record, ensure_ascii=False, indent=2)):
-            log.info("channel.create request_id=%s -> control/inbox/%s",
-                     request_id, path.name)
+            log.info("channel.create request_id=%s queued (pool empty) "
+                     "-> control/queue/%s", request_id, path.name)
         else:
-            log.info("channel.create request_id=%s already pending; "
-                     "keeping original request file", request_id)
+            log.info("channel.create request_id=%s already queued; "
+                     "keeping original queue file", request_id)
+
+    def _discard_queued(self, request_id: str) -> None:
+        try:
+            (self.control_queue
+             / f"{safe_stem(request_id)}.json").unlink()
+        except OSError:
+            pass
+
+    def _queued_requests(self) -> list[tuple[Path, dict]]:
+        """Queued creates in received_at order. Unreadable files move
+        to .bad (kept for inspection, cannot spin the poll loop)."""
+        queued: list[tuple[float, str, Path, dict]] = []
+        if not self.control_queue.is_dir():
+            return []
+        for path in self.control_queue.glob("*.json"):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                log.warning("queue file %s unreadable (%s); moved to "
+                            ".bad", path, exc)
+                self._move_bad(path)
+                continue
+            if not isinstance(record, dict):
+                log.warning("queue file %s is not an object; moved to "
+                            ".bad", path)
+                self._move_bad(path)
+                continue
+            received = record.get("received_at")
+            if not isinstance(received, (int, float)):
+                try:
+                    received = path.stat().st_mtime
+                except OSError:
+                    received = 0.0
+            queued.append((float(received), path.name, path, record))
+        queued.sort(key=lambda item: (item[0], item[1]))
+        return [(path, record) for _r, _n, path, record in queued]
+
+    def _drain_queue(self, send) -> set[str]:
+        """Complete queued creates from the pool, oldest first, while
+        pooled channels last. Returns the request_ids completed (and
+        already answered) here. Queue files are deleted only after
+        their frames were sent; a claim persisted before a send
+        failure is recognised next time via created_by_request.
+        Caller holds _create_lock."""
+        completed: set[str] = set()
+        for path, record in self._queued_requests():
+            request_id = str(record.get("request_id") or path.stem)
+            title = str(record.get("title") or "")
+            if request_id in completed:
+                # Duplicate queue file for a request just answered.
+                self._unlink_quiet(path)
+                continue
+            existing = self._claimed_for(request_id)
+            if existing is not None:
+                send({"type": "channels",
+                      "channels": self.public_channels()})
+                send({"type": "channel.created",
+                      "request_id": request_id,
+                      "channel_id": existing.channel_id,
+                      "title": existing.title or title})
+            elif self._claim_pooled(request_id, title, send) is None:
+                break  # pool empty again; the rest keep waiting
+            self._unlink_quiet(path)
+            completed.add(request_id)
+        return completed
+
+    @staticmethod
+    def _unlink_quiet(path: Path) -> None:
+        try:
+            path.unlink()
+        except OSError as exc:
+            log.warning("queue cleanup failed %s: %s", path, exc)
+
+    # -- pool replenishment (async, agent-side) -----------------------------
+    def _maybe_replenish(self, emergency: bool = False) -> None:
+        """Ask the agent to refill the pool when it sits below target.
+
+        Normal path waits until the pool has been below target for
+        replenish_delay, so claiming a channel does not instantly wake
+        the control chat; a queued create (emergency) asks at once.
+        The request is just a file in control/inbox/ -- the daemon
+        never waits on it, and hot reload noticing a refilled pool
+        stops further requests. Deduped by an unexpired request file;
+        expired ones are deleted first so the new file stem can wake
+        the control hook again."""
+        with self._create_lock:
+            self._note_pool_level()
+            if self.pool_target <= 0:
+                return
+            pooled = self.pooled_count()
+            if pooled >= self.pool_target:
+                return
+            now = self._now()
+            if not emergency:
+                if self._pool_below_since is None:
+                    return
+                if now - self._pool_below_since < self.replenish_delay:
+                    return
+            fresh = False
+            for path in self.control_inbox.glob("replenish-*.json"):
+                try:
+                    age = now - path.stat().st_mtime
+                except OSError:
+                    continue
+                if age < REPLENISH_TTL_SECS:
+                    fresh = True
+                else:
+                    self._unlink_quiet(path)
+            if fresh:
+                return
+            record = {"type": "replenish", "pooled": pooled,
+                      "target": self.pool_target,
+                      "needed": self.pool_target - pooled,
+                      "requested_at": now}
+            self.control_inbox.mkdir(parents=True, exist_ok=True)
+            epoch = int(now)
+            try:
+                while not self._atomic_write_new(
+                        self.control_inbox / f"replenish-{epoch}.json",
+                        json.dumps(record, ensure_ascii=False, indent=2)):
+                    epoch += 1  # stem collision: next free epoch name
+            except OSError as exc:
+                log.warning("replenishment request write failed: %s", exc)
+                return
+            # Restart the delay clock: if the agent consumes the file
+            # without refilling, the next ask waits a full delay
+            # (emergency asks are still gated by the file dedup above).
+            self._pool_below_since = now
+            log.info("pool replenishment requested: pooled=%d target=%d "
+                     "needed=%d emergency=%s", pooled, self.pool_target,
+                     record["needed"], emergency)
 
     def scan_existing(self) -> None:
         """Rebuild pending jobs from inbox files left by a previous run:
@@ -791,6 +1143,13 @@ class FileBridge:
                     channel_ids.add(child.name)
         for channel_id in sorted(channel_ids):
             self._scan_inbox(self._inbox_dir(channel_id), channel_id)
+        # Queued creates are durable files; the first poll after
+        # reconnect drains them once the pool has channels to claim.
+        queued = len(list(self.control_queue.glob("*.json"))) \
+            if self.control_queue.is_dir() else 0
+        if queued:
+            log.info("%d channel.create request(s) still queued for a "
+                     "pooled channel", queued)
 
     def _scan_inbox(self, inbox: Path, channel_id: str | None) -> None:
         if not inbox.is_dir():
@@ -825,19 +1184,28 @@ class FileBridge:
 
     # -- outbound ----------------------------------------------------------
     def poll(self, send) -> None:
-        """One poll cycle: registry hot reload, control-plane results,
-        agent-initiated channel messages, then job outboxes. A send
-        failure propagates (the session reconnects and retries); files
-        are only cleaned up after their frame was sent."""
+        """One poll cycle: registry hot reload, legacy control-plane
+        results, queued creates drained from the pool, replenishment
+        check, agent-initiated channel messages, then job outboxes.
+        A send failure propagates (the session reconnects and retries);
+        files are only cleaned up after their frame was sent."""
         self.reload_channels(send)
         self.poll_control(send)
+        with self._create_lock:
+            self._drain_queue(send)
+        # Emergency when creates are still queued after draining
+        # (pool ran dry mid-queue); delayed trigger otherwise.
+        self._maybe_replenish(
+            emergency=bool(list(self.control_queue.glob("*.json"))))
         self.poll_send(send)
         self.poll_outbox(send)
 
     def poll_control(self, send) -> None:
         """Forward control/outbox/<stem>.done|.error as
         channel.created / channel.error, then clean up the request and
-        result files. The stem pairs a result with its request file."""
+        result files. The stem pairs a result with its request file.
+        Legacy path: new creates claim from the pool and never land
+        here, but in-flight pre-pool requests still complete this way."""
         if not self.control_outbox.is_dir():
             return
         results = sorted(
@@ -915,8 +1283,12 @@ class FileBridge:
         """Forward agent-initiated messages dropped in
         channels/<cid>/outbox/send/<msg>.json ({session?, id?, text})
         as `message` frames. Bad/empty files are moved to .bad so they
-        cannot spin the poll loop, but stay on disk for inspection."""
+        cannot spin the poll loop, but stay on disk for inspection.
+        Pooled channels are skipped: unclaimed, they must not emit
+        frames for a channel the server has never been told about."""
         for channel_id in sorted(self.channels):
+            if self.channels[channel_id].pooled:
+                continue
             send_dir = self._outbox_dir(channel_id) / "send"
             if not send_dir.is_dir():
                 continue
@@ -1030,12 +1402,15 @@ class FileBridge:
                 log.warning("cleanup failed %s: %s", path, exc)
 
     @staticmethod
-    def _atomic_write(path: Path, content: str) -> None:
+    def _atomic_write(path: Path, content: str,
+                      mode: int | None = None) -> None:
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         with tmp.open("w", encoding="utf-8") as fh:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
         os.replace(tmp, path)
 
     @staticmethod
@@ -1111,6 +1486,26 @@ def resolve_muse_id(env_value: str | None, id_file: Path) -> str:
     return muse_id
 
 
+def _env_pool_target(raw: str | None) -> int:
+    try:
+        return max(0, int(str(raw).strip()))
+    except (TypeError, ValueError):
+        if raw:
+            log.warning("MUSE_LINK_POOL_TARGET=%r invalid; using %d",
+                        raw, DEFAULT_POOL_TARGET)
+        return DEFAULT_POOL_TARGET
+
+
+def _env_replenish_delay(raw: str | None) -> float:
+    try:
+        return max(0.0, float(str(raw).strip()))
+    except (TypeError, ValueError):
+        if raw:
+            log.warning("MUSE_LINK_REPLENISH_DELAY_SECS=%r invalid; "
+                        "using %.0f", raw, DEFAULT_REPLENISH_DELAY_SECS)
+        return DEFAULT_REPLENISH_DELAY_SECS
+
+
 @dataclass
 class Config:
     url: str
@@ -1120,11 +1515,17 @@ class Config:
     muse_id: str = ""
     name: str = DEFAULT_NAME
     capabilities: tuple = CAPABILITIES
-    # Read-only model identity for the Chat model chip; empty strings
-    # mean "not reported" and the chip stays hidden (cap model_label
-    # alone never invents a label).
-    provider: str = ""
-    model: str = ""
+    pool_target: int = DEFAULT_POOL_TARGET
+    replenish_delay: float = DEFAULT_REPLENISH_DELAY_SECS
+    # Read-only model identity for the Chat model chip (model_label
+    # cap, model_switch stays False: no picker, the model is whatever
+    # the Muse runtime runs). Static declaration, defaulting to the
+    # current runtime model; MUSE_LINK_PROVIDER / MUSE_LINK_MODEL /
+    # MUSE_LINK_EFFORT override, and explicitly setting provider and
+    # model empty hides the chip. When the runtime model changes,
+    # update these defaults (or the env) -- nothing probes it live.
+    provider: str = "Muse"
+    model: str = "Muse Spark"
     effort: str = ""
 
     def hello_frame(self, channels: list[dict] | None = None) -> dict:
@@ -1177,16 +1578,25 @@ class Config:
                                     Path.home() / ".muse-link-id"),
             name=(os.environ.get("MUSE_LINK_NAME", "").strip()
                   or DEFAULT_NAME),
-            provider=os.environ.get("MUSE_LINK_PROVIDER", "").strip()[:80],
-            model=os.environ.get("MUSE_LINK_MODEL", "").strip()[:120],
+            # Present-but-empty env hides that field (see Config.model).
+            provider=(os.environ["MUSE_LINK_PROVIDER"].strip()[:80]
+                      if "MUSE_LINK_PROVIDER" in os.environ else "Muse"),
+            model=(os.environ["MUSE_LINK_MODEL"].strip()[:120]
+                   if "MUSE_LINK_MODEL" in os.environ else "Muse Spark"),
             effort=os.environ.get("MUSE_LINK_EFFORT", "").strip()[:40],
+            pool_target=_env_pool_target(
+                os.environ.get("MUSE_LINK_POOL_TARGET")),
+            replenish_delay=_env_replenish_delay(
+                os.environ.get("MUSE_LINK_REPLENISH_DELAY_SECS")),
         )
 
 
 class Daemon:
     def __init__(self, config: Config) -> None:
         self.config = config
-        self.bridge = FileBridge(config.home)
+        self.bridge = FileBridge(
+            config.home, pool_target=config.pool_target,
+            replenish_delay=config.replenish_delay)
         self.stop_event = threading.Event()
         self._conn: WSConnection | None = None
 

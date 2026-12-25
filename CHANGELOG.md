@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.132.0
+
+- Muse 通道预创建池：channel.create 由 daemon 原子领取预建 pooled side chat 通道秒回，零 agent 中转、不唤醒任何现有对话；池目标 3，低于水位异步补池（控制 agent 只做补池与改名维护），池空请求排队等待补池自动完成。pooled 通道不广告、服务端不建会话。
+- Web/iOS 创建 Muse 会话可选模式、默认虚拟会话：虚拟会话 Muse app 不可见由主聊处理，Side Chat 绑定真实对话隔离唤醒；API mode 参数默认 virtual，side_chat 无 channel 时 422 指引 /api/muse/channels。离线/排队状态明确提示。
+- 模型只读标签默认 Muse Spark（provider Muse，env 可覆盖、显式设空隐藏），model_switch 保持 False 无选择器。
+
 ## 0.131.1
 
 - Muse 通道创建超时默认 120s→600s：实测 Muse 侧创建 side chat+注册表+hook 约 4 分钟，120s 会把最终成功的创建报成 504。

@@ -389,6 +389,22 @@ private enum DSHStreamSession {
     }()
 }
 
+/// Side Chat creation session: claiming a pooled channel can
+/// queue server-side for up to 600s with no bytes flowing, so
+/// this request cannot ride the shared 40s request timeout
+/// (BatchCSession in APIClient+Home.swift). 660s covers the
+/// server queue plus the round trip.
+private enum MuseChannelSession {
+    static let shared: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.httpCookieStorage = .shared
+        cfg.httpShouldSetCookies = true
+        cfg.timeoutIntervalForRequest = 660
+        cfg.timeoutIntervalForResource = 660
+        return URLSession(configuration: cfg)
+    }()
+}
+
 /// Delivery-file preview (GET .../deliveries/{seq}/{index}):
 /// kind text (<=128KiB prefix), media (image/pdf <=2MiB, base64
 /// in `data`), large, or binary (download only).
@@ -697,12 +713,15 @@ extension APIClient {
         return (items, response.online ?? false)
     }
 
-    /// POST /api/muse/sessions {title?, muse_id?}; returns the new
-    /// sid so callers can open the chat immediately like web does.
-    /// museId attributes the chat to that Muse; a server that does
-    /// not know muse_id yet (validation error naming it) gets one
-    /// plain retry instead of a dead button. Response shape is
-    /// read tolerantly ({session|pane|id|item}).
+    /// POST /api/muse/sessions {title?, muse_id?, mode:"virtual"};
+    /// returns the new sid so callers can open the chat immediately
+    /// like web does. This is the virtual-session mode (invisible
+    /// in the Muse app, handled by the main chat); Side Chat goes
+    /// through museCreateChannel instead. museId attributes the
+    /// chat to that Muse; a server that does not know muse_id /
+    /// mode yet (validation error naming it) gets plainer retries
+    /// instead of a dead button. Response shape is read tolerantly
+    /// ({session|pane|id|item}).
     func museCreateSession(title: String? = nil,
                            museId: String? = nil) async throws -> String? {
         struct Made: Decodable {
@@ -727,38 +746,98 @@ extension APIClient {
                 itemId = (try? c.decode(Item.self, forKey: .item))?.id
             }
         }
-        func attempt(withMuseId: Bool) async throws -> Made {
+        func attempt(withMuseId: Bool, withMode: Bool) async throws -> Made {
             var body: [String: Any] = [:]
             if let title, !title.isEmpty { body["title"] = title }
             if withMuseId, let museId, !museId.isEmpty {
                 body["muse_id"] = museId
             }
+            if withMode { body["mode"] = "virtual" }
             var req = try twRequest("/api/muse/sessions", method: "POST",
                                     jsonBody: body)
             req.setValue("chat", forHTTPHeaderField: ChatProvider.muse.header)
             return try await twSend(req)
         }
-        let made: Made
-        if let museId, !museId.isEmpty {
-            do {
-                made = try await attempt(withMuseId: true)
-            } catch let error as APIError {
-                let detail: String
-                if case .http(let code, let text) = error,
-                   code == 400 || code == 422 {
-                    detail = text.lowercased()
-                } else { throw error }
-                let unsupported = ["extra", "unsupported", "unexpected",
-                                   "unrecognized", "unknown field",
-                                   "not supported"]
-                    .contains { detail.contains($0) }
-                guard unsupported else { throw error }
-                made = try await attempt(withMuseId: false)
-            }
-        } else {
-            made = try await attempt(withMuseId: false)
+        func isUnsupported(_ error: APIError) -> Bool {
+            guard case .http(let code, let text) = error,
+                  code == 400 || code == 422 else { return false }
+            let detail = text.lowercased()
+            return ["extra", "unsupported", "unexpected",
+                    "unrecognized", "unknown field", "not supported"]
+                .contains { detail.contains($0) }
         }
+        // Full body first; an older server that rejects an unknown
+        // field drops mode, then muse_id, one field at a time.
+        let hasMuseId = !(museId ?? "").isEmpty
+        let combos: [(withMuseId: Bool, withMode: Bool)] = hasMuseId
+            ? [(withMuseId: true, withMode: true),
+               (withMuseId: true, withMode: false),
+               (withMuseId: false, withMode: false)]
+            : [(withMuseId: false, withMode: true),
+               (withMuseId: false, withMode: false)]
+        var made: Made?
+        for (index, combo) in combos.enumerated() {
+            do {
+                made = try await attempt(withMuseId: combo.withMuseId,
+                                         withMode: combo.withMode)
+                break
+            } catch let error as APIError {
+                guard index < combos.count - 1,
+                      isUnsupported(error) else { throw error }
+            }
+        }
+        guard let made else { return nil }
         for raw in [made.pane, made.session, made.id, made.itemId] {
+            guard let raw, !raw.isEmpty else { continue }
+            return raw.hasPrefix("muse:") ? String(raw.dropFirst(5)) : raw
+        }
+        return nil
+    }
+
+    /// POST /api/muse/channels {title?, muse_id?}: claim a pooled
+    /// pre-created channel bound to a real Side Chat and return
+    /// its sid (server: {channel_id, session, pane, muse_id,
+    /// title}). An empty pool queues server-side for up to 600s
+    /// while the daemon refills it; Muse offline is a 503. Runs
+    /// on MuseChannelSession (660s) instead of twSend's 40s
+    /// session, with the same status/detail error mapping.
+    func museCreateChannel(title: String? = nil,
+                           museId: String? = nil) async throws -> String? {
+        struct Made: Decodable {
+            var session: String?
+            var pane: String?
+            enum CodingKeys: String, CodingKey { case session, pane }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                session = c.flexibleString(forKey: .session)
+                pane = c.flexibleString(forKey: .pane)
+            }
+        }
+        var body: [String: Any] = [:]
+        if let title, !title.isEmpty { body["title"] = title }
+        if let museId, !museId.isEmpty { body["muse_id"] = museId }
+        var req = try twRequest("/api/muse/channels", method: "POST",
+                                jsonBody: body)
+        req.setValue("chat", forHTTPHeaderField: ChatProvider.muse.header)
+        req.timeoutInterval = 660
+        let (data, response) = try await MuseChannelSession.shared
+            .data(for: req)
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 401 { throw APIError.unauthorized }
+            guard (200..<300).contains(http.statusCode) else {
+                let object = try? JSONSerialization.jsonObject(with: data)
+                let detail = (object as? [String: Any])?["detail"] as? String
+                throw APIError.http(http.statusCode, detail ?? "")
+            }
+        }
+        let made: Made
+        do {
+            made = try JSONDecoder().decode(Made.self, from: data)
+        } catch {
+            throw APIError.http(
+                0, "/api/muse/channels 解码失败: \(error.localizedDescription)")
+        }
+        for raw in [made.session, made.pane] {
             guard let raw, !raw.isEmpty else { continue }
             return raw.hasPrefix("muse:") ? String(raw.dropFirst(5)) : raw
         }
