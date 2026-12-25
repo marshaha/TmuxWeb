@@ -342,6 +342,9 @@
 .dsh-row small {flex:none;color:var(--muted);font:inherit;font-size:.76em}
 .dsh-row span {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsh-row .pane-num {flex:none;overflow:visible}
+.dsh-row .dot {width:7px;height:7px;border-radius:50%;flex:none;background:var(--faint,#b8b4a8)}
+.dsh-row .dot.active {background:var(--green,#4f9a65)}
+.dsh-row .dot.offline {background:#e0563f}
 
 .tree-group[data-dsh-root] > summary::before,
 .tree details[data-dsh-root] > summary > .caret {color:var(--accent)}

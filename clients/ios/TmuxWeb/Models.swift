@@ -49,7 +49,8 @@ struct Host: Decodable, Identifiable, Hashable {
     var stale: Bool?
     var error: String?
     var panes: [Pane]?
-    /// dsh structured chats ride on the owner host row.
+    /// Structured harness chats (dsh on its owner host row,
+    /// Muse on its own chat host row).
     var chatSessions: [DSHSession]?
     /// dsh workspaces in the harness's own order; empty ones stay
     /// listed in the sidebar tree (web dshGroups).
@@ -92,7 +93,18 @@ struct Host: Decodable, Identifiable, Hashable {
 }
 
 struct HostsResponse: Decodable {
+    /// hosts + chat_hosts merged: chat-only rows (the Muse host,
+    /// a dsh gateway with no owner host) are sidebar hosts too.
     var hosts: [Host]
+
+    enum CodingKeys: String, CodingKey {
+        case hosts, chatHosts = "chat_hosts"
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hosts = ((try? c.decode([Host].self, forKey: .hosts)) ?? [])
+            + ((try? c.decode([Host].self, forKey: .chatHosts)) ?? [])
+    }
 }
 
 struct Pane: Decodable, Identifiable, Hashable {

@@ -1,7 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// dsh structured chats: list (grouped by workspace) + chat over SSE.
+/// Structured harness chats: dsh list (grouped by workspace)
+/// + provider-parameterized chat (dsh / Muse) over SSE.
 struct DSHListView: View {
     let api: APIClient
     @State private var directory = DSHDirectory()
@@ -294,6 +295,9 @@ struct DSHListView: View {
                 let known = Set(next.sessions.map(\.id))
                 next.sessions += catalog.filter { !known.contains($0.id) }
             }
+            next.sessions = next.sessions.filter {
+                $0.chatProvider == .dsh
+            }
             directory = next
             error = nil
         } catch {
@@ -352,7 +356,15 @@ struct DSHListView: View {
 struct DSHChatView: View {
     let api: APIClient
     let session: DSHSession
+    private var provider: ChatProvider { session.chatProvider }
+    private var isMuse: Bool { provider == .muse }
     @State private var rows: [DSHRow] = []
+    /// Delta text waiting for the next 100ms flush, keyed by
+    /// prompt id; merging off-view keeps token bursts from
+    /// re-rendering (and re-parsing Markdown) per token.
+    @State private var pendingDelta: [String: String] = [:]
+    @State private var deltaFlushTask: Task<Void, Never>?
+    @State private var queuedNotice = false
     @State private var running = false
     @State private var stateLabel = ""
     @State private var offline = false
@@ -377,7 +389,7 @@ struct DSHChatView: View {
     }
 
     var body: some View {
-        PerfProbe.body("dsh")
+        PerfProbe.body(provider.rawValue)
         return VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -386,7 +398,7 @@ struct DSHChatView: View {
                             DSHRowView(row: row) { file in
                                 previewFile = PreviewTarget(seq: row.seq,
                                                             file: file)
-                            }.equatable().id(row.seq)
+                            }.equatable().id(row.id)
                         }
                         if running {
                             HStack(spacing: 6) {
@@ -396,7 +408,13 @@ struct DSHChatView: View {
                             }
                         }
                         if offline {
-                            Text("连接已断开，正在重连…")
+                            Text(isMuse
+                                 ? "Muse 离线，消息将排队，恢复后自动发送"
+                                 : "连接已断开，正在重连…")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                        if queuedNotice && !offline {
+                            Text("已排队，Muse 上线后自动发送")
                                 .font(.caption).foregroundStyle(.orange)
                         }
                         if let error {
@@ -418,7 +436,7 @@ struct DSHChatView: View {
                             deadline: .now() + delay) {
                             if !scrollBox.scrollToBottom(),
                                let last = rows.last {
-                                proxy.scrollTo(last.seq, anchor: .bottom)
+                                proxy.scrollTo(last.id, anchor: .bottom)
                             }
                         }
                     }
@@ -426,7 +444,14 @@ struct DSHChatView: View {
                 .onChange(of: rows.count) {
                     if !scrollBox.scrollToBottom(animated: true),
                        let last = rows.last {
-                        withAnimation { proxy.scrollTo(last.seq, anchor: .bottom) }
+                        withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
+                }
+                // Streaming growth: follow only while already
+                // near the bottom, never yank a reader back.
+                .onChange(of: rows.last?.text?.count ?? 0) {
+                    if (scrollBox.distanceToBottom ?? 0) < 160 {
+                        scrollBox.scrollToBottom()
                     }
                 }
             }
@@ -434,7 +459,7 @@ struct DSHChatView: View {
             // composer; the plain rounded-border field read as
             // a different, older app (ui12-chat screenshot).
             if pluginDown {
-                Text("dsh 插件未启用，消息无法发送。启用后回到本页即可恢复。")
+                Text("\(provider.displayName) 插件未启用，消息无法发送。启用后回到本页即可恢复。")
                     .font(.caption).foregroundStyle(.orange)
                     .padding(.horizontal, 16).padding(.top, 4)
             }
@@ -466,6 +491,7 @@ struct DSHChatView: View {
                 .padding(.top, 4)
             }
             HStack(alignment: .bottom, spacing: 8) {
+                if !isMuse {
                 Button { showImporter = true } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 16, weight: .semibold))
@@ -473,6 +499,7 @@ struct DSHChatView: View {
                 }
                 .disabled(uploading || pluginDown)
                 .accessibilityLabel("添加附件")
+                }
                 TextField("发送消息", text: $draft, axis: .vertical)
                     .lineLimit(1...5)
                     .textFieldStyle(.plain)
@@ -512,6 +539,7 @@ struct DSHChatView: View {
         .navigationTitle(session.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            if !isMuse {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button { showCommands = true } label: {
                     Image(systemName: "slash.circle")
@@ -521,6 +549,7 @@ struct DSHChatView: View {
                     Image(systemName: "cpu")
                 }
                 .accessibilityLabel("切换模型")
+            }
             }
         }
         .sheet(isPresented: $showModels) {
@@ -553,8 +582,8 @@ struct DSHChatView: View {
             // Plugin re-enabled while backgrounded: restart stream.
             if phase == .active && pluginDown { streamToken += 1 }
         }
-        .onChange(of: draft) { PerfProbe.input("dshDraft") }
-        .onChange(of: running, initial: true) { PerfProbe.context(mode: "dsh", activity: running ? "busy" : "idle") }
+        .onChange(of: draft) { PerfProbe.input(provider.rawValue + "Draft") }
+        .onChange(of: running, initial: true) { PerfProbe.context(mode: provider.rawValue, activity: running ? "busy" : "idle") }
         .onDisappear { PerfProbe.context(mode: "other", activity: "-") }
         .task(id: streamToken) { await streamLoop() }
     }
@@ -583,28 +612,80 @@ struct DSHChatView: View {
         }
     }
 
+    /// Apply buffered deltas in one mutation: the Equatable
+    /// row view then re-renders only the streaming bubble.
+    private func flushDelta() {
+        deltaFlushTask = nil
+        guard !pendingDelta.isEmpty else { return }
+        let pending = pendingDelta
+        pendingDelta = [:]
+        for (pid, text) in pending {
+            // delta{id} is the prompt id, shared by the user row
+            // and its reply: only the assistant row grows.
+            if let i = rows.firstIndex(where: {
+                $0.messageId == pid && $0.role == "assistant"
+            }) {
+                rows[i].text = (rows[i].text ?? "") + text
+            } else {
+                rows.append(DSHRow(messageId: pid, role: "assistant",
+                                   text: text, streaming: true))
+            }
+        }
+    }
+
+    private func scheduleDeltaFlush() {
+        guard deltaFlushTask == nil else { return }
+        deltaFlushTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(100))
+            if !Task.isCancelled { flushDelta() }
+        }
+    }
+
     private func streamLoop() async {
         while !Task.isCancelled {
             do {
-                for try await event in api.dshEvents(sid: session.sid) {
+                for try await event in api.chatEvents(
+                    provider: provider, sid: session.sid) {
                     switch event {
                     case .snapshot(let messages):
                         pluginDown = false
-                        PerfProbe.mark("dshSnap", value: messages.count)
+                        PerfProbe.mark(provider.rawValue + "Snap",
+                                       value: messages.count)
+                        deltaFlushTask?.cancel()
+                        deltaFlushTask = nil
+                        pendingDelta = [:]
                         let next = messages.sorted { $0.seq < $1.seq }
                         if next != rows { rows = next }
                         if offline { offline = false }
                     case .message(let row):
-                        if let i = rows.firstIndex(where: { $0.seq == row.seq }) {
+                        if let pid = row.messageId {
+                            pendingDelta[pid] = nil
+                        }
+                        if let i = rows.firstIndex(where: {
+                            row.seq > 0 && $0.seq == row.seq
+                        }) {
+                            rows[i] = row
+                        } else if let i = rows.firstIndex(where: {
+                            $0.streaming && $0.messageId == row.messageId
+                        }) {
+                            // Final row takes its placeholder's place.
                             rows[i] = row
                         } else {
                             rows.append(row)
-                            rows.sort { $0.seq < $1.seq }
                         }
                         offline = false
+                    case .delta(let pid, let text):
+                        pendingDelta[pid, default: ""] += text
+                        scheduleDeltaFlush()
                     case .state(let isRunning, let label):
                         if running != isRunning { running = isRunning }
                         if stateLabel != label { stateLabel = label }
+                        if isMuse {
+                            let away = label.contains("离线")
+                                || label.contains("排队")
+                            if offline != away { offline = away }
+                            if !away { queuedNotice = false }
+                        }
                     case .offline:
                         offline = true
                         running = false
@@ -614,7 +695,9 @@ struct DSHChatView: View {
                 if Task.isCancelled { return }
                 // Plugin disabled/unloaded: degrade instead of
                 // retrying forever; scenePhase return restarts.
-                if await api.pluginAvailability(name: "dsh") != .available {
+                // Muse is not a plugin surface: just reconnect.
+                if !isMuse,
+                   await api.pluginAvailability(name: "dsh") != .available {
                     pluginDown = true
                     offline = false
                     running = false
@@ -635,13 +718,17 @@ struct DSHChatView: View {
         error = nil
         Task {
             do {
-                try await api.dshSend(sid: session.sid, text: text,
-                                      receipts: receipts)
+                let queued = try await api.chatSend(
+                    provider: provider, sid: session.sid, text: text,
+                    receipts: receipts)
+                queuedNotice = queued
+                if queued { offline = true }
                 draft = ""
                 attachments = []
             } catch {
                 self.error = error.localizedDescription
-                if await api.pluginAvailability(name: "dsh") != .available {
+                if !isMuse,
+                   await api.pluginAvailability(name: "dsh") != .available {
                     pluginDown = true
                 }
             }
@@ -674,7 +761,12 @@ private struct DSHRowView: View, Equatable {
                     .font(.system(size: 15.5))
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    .glassUserBubble()
+                    // Solid fill, no material/gradient/shadow:
+                    // dozens of rows must stay cheap to scroll
+                    // and to re-render while streaming.
+                    .background(Color.accentColor.opacity(0.16),
+                                in: RoundedRectangle(cornerRadius: 18,
+                                                     style: .continuous))
             }
         case "assistant":
             // Full Markdown like pane Chat; plain Text left
@@ -684,7 +776,12 @@ private struct DSHRowView: View, Equatable {
                 MarkdownView(text: row.text ?? "")
                 fileChips
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.twSecondaryBackground,
+                        in: RoundedRectangle(cornerRadius: 18,
+                                             style: .continuous))
         case "delivery":
             VStack(alignment: .leading, spacing: 4) {
                 Label("交付文件", systemImage: "paperclip")

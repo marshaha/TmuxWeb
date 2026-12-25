@@ -135,7 +135,12 @@
       const chats=window.TmuxSidebar.dshTree?.(host,host.chat_sessions||[],hostBudget,treePages,
         key=>query||state.open.has(key),(key,label,count,children,dshRoot)=>treeDetails(key,label,children,count,4,'',!!dshRoot),
         p=>`<a class="tpane dsh-row" href="/?pane=${encodeURIComponent(p.id)}&amp;mode=chat">${p.number?`<span class="pane-num">#${esc(p.number)}</span>`:''}<span>${esc(p.title)}</span></a>`)||'';
-      return chats + pageRows(host.id, [...sessions], ([session, windows],sessionBudget) => {
+      // Muse sessions sit flat under their own host row, with the
+      // host's online dot and their #N, like the console sidebar.
+      const museOnline=host.status!=='offline';
+      const museRows=pageRows('muse:'+host.id,(host.chat_sessions||[]).filter(p=>String(p.id).startsWith('muse:')),
+        p=>`<a class="tpane dsh-row muse-row" href="/?pane=${encodeURIComponent(p.id)}&amp;mode=chat" title="${museOnline?'Muse 在线':'Muse 离线'}"><span class="tstate ${museOnline?'idle':''}"></span>${p.number?`<span class="pane-num">#${esc(p.number)}</span>`:''}<span>${esc(p.title||'Muse 对话')}</span></a>`,hostBudget);
+      return museRows + chats + pageRows(host.id, [...sessions], ([session, windows],sessionBudget) => {
         const key = host.id + '/' + session;
         return treeDetails(key, session, () => pageRows(key, [...windows], ([wkey, panes],windowBudget) => {
           const first = panes[0], windowKey = key + '/' + wkey;
@@ -150,7 +155,8 @@
     update(pageRows('/hosts',hosts,(host,hostBudget) => {
       const tail = `<button class="trefresh" type="button" data-refresh-host="${esc(host.id)}"`
         + ` title="刷新这台主机" aria-label="刷新主机"><svg class="ico"><use href="#i-refresh"/></svg></button>`;
-      return treeDetails(host.id, host.name || host.id, () => sessionRows(host,hostBudget), (host.panes || []).length+(host.chat_sessions||[]).length, 0, host.kind==='chat'?'':tail);
+      const museTail = `<button class="trefresh" type="button" data-muse-new title="新建 Muse 对话" aria-label="新建 Muse 对话"><span aria-hidden="true">+</span></button>`;
+      return treeDetails(host.id, host.name || host.id, () => sessionRows(host,hostBudget), (host.panes || []).length+(host.chat_sessions||[]).length, 0, host.id==='muse'?museTail:host.kind==='chat'?'':tail);
     },120,'hosts',host => query || state.open.has(host.id)));
   }
 
@@ -322,6 +328,21 @@
       }
       const star = event.target.closest('[data-star]');
       if (star) { event.preventDefault(); event.stopPropagation(); toggleStar(star.dataset.star); return; }
+      const museNew = event.target.closest('[data-muse-new]');
+      if (museNew) {
+        event.preventDefault(); event.stopPropagation();
+        museNew.disabled = true;
+        api('/api/muse/sessions', {method:'POST',
+          headers:{'Content-Type':'application/json','X-Tmuxweb-Muse':'chat'}, body:'{}'})
+          .then(made => {
+            const sid = made.pane?.startsWith('muse:') ? made.pane.slice(5)
+              : [made.session, made.id, made.item?.id].find(v => typeof v === 'string' && v)?.replace(/^muse:/, '');
+            if (sid) location = '/?pane=' + encodeURIComponent('muse:' + sid) + '&mode=chat';
+            else loadHosts();
+          })
+          .catch(error => { museNew.disabled = false; toast('Muse 操作失败：' + error.message); });
+        return;
+      }
       const refresh = event.target.closest('[data-refresh-host]');
       if (refresh) { event.preventDefault(); event.stopPropagation(); refreshHost(refresh.dataset.refreshHost, refresh); return; }
       const row = event.target.closest('[data-pane]');

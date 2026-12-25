@@ -142,7 +142,7 @@
     if (!found) return null;
     const {pane, host} = found;
     // a harness chat has no window; its own title is what tells it apart
-    if (pane.provider === 'dsh') return `${pane.title || pane.id} · dsh`;
+    if (pane.provider === 'dsh' || pane.provider === 'muse') return `${pane.title || pane.id} · ${pane.provider === 'muse' ? 'Muse' : 'dsh'}`;
     const win = `${pane.session}${pane.window_name ? ': ' + pane.window_name : ''}`;
     return `${host.name || host.id} · ${win}`;
   }
