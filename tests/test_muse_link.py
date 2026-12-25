@@ -71,7 +71,7 @@ def muse_app(token=TOKEN, env_token=None, data_dir=None, login=True, tokens=None
 
 
 def hello(client, token=TOKEN, muse_id=None, name=None, capabilities=None,
-          channels=None, chat_capabilities=None):
+          channels=None, chat_capabilities=None, scopes=None):
     """Connect a fake daemon and say hello; returns (context, socket, hello_ok)."""
     stack = ExitStack()
     socket = stack.enter_context(client.websocket_connect(
