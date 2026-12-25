@@ -2,6 +2,8 @@
 
 ## 0.141.0
 
+- 输入法白屏自检恢复（真机 #369 hermes：composer 已聚焦、键盘区整片白）：跟踪 willShow frame 与 didShow，聚焦后键盘未出现/frame 高度异常（<120 或 >65% 屏高）/safe area 已预留但 IME 未渲染时，自动 resign+refocus 一次恢复（10s 限频、避开后台恢复窗口），决策链记入诊断日志，不再只靠用户传日志。
+
 - 默认界面与切换安全：设置页每 harness 默认界面（Claude/Kimi/agy 原生 TUI/结构化，Hermes 终端/网关发送）存账号 prefs `interface_defaults`，Web/iOS 同步；新建会话沿用、可单次覆盖，Hermes 网关默认身份可核时自动应用且终端不关。模式切换服务端权威 mode+revision+锁，多端同时切败者 409；忙/待审批/队列明示 blockers，等排队完成或明确取消队列二选一、不静默丢，草稿警告；失败回滚原模式续接；`mode_changed` 事件+pane `interface_revision` 靠既有轮询广播各端刷新。切到终端后台 owner/队列/事件继续，手机/Web 仍可看可控。
 - 模型 sheet 恒显当前界面模式+切换入口，不 eligible 明说原因（旧托管进程/非本机/休眠/agy 运行中不可切），不再静默隐藏；provider 分组可折叠/展开，当前模型所在组默认展开、其余折叠，折叠状态记住，Web/iOS 同步。性能：无新增轮询，折叠组不构建模型行。
 
