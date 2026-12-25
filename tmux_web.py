@@ -1415,7 +1415,8 @@ class TmuxBackend:
                 break
         return presses
 
-    def send(self, pane_id: str, text: str, submit: bool = True, pane: dict | None = None) -> bool:
+    def send(self, pane_id: str, text: str, submit: bool = True, pane: dict | None = None,
+             source: str = "web", client_id: str | None = None) -> bool:
         """Paste text into a pane and, when asked, press Enter until it submits.
 
         Returns True when the text is in (and, for submit, no longer sitting in
@@ -1441,18 +1442,21 @@ class TmuxBackend:
                 raise TmuxError("Codex 会话或回合已变化，未发送")
             raise TmuxError("Codex 未确认提交，请检查原生队列，未自动重发")
         if submit and (pane.get("provider") == "agy" or chat_ipc.available(pane.get("pane_pid"), "agy")):
-            result = chat_ipc.query(pane["pane_pid"], pane_id, {"prompt":text}, "agy")
+            result = chat_ipc.query(pane["pane_pid"], pane_id, {"prompt":text, "source":source, "client_id":client_id}, "agy")
             if result.get("status") in ("submitted", "queued", "duplicate"):
                 return True
             raise TmuxError(result.get("detail") or ("Antigravity 正在处理当前回合" if result.get("status") == "busy"
                                                     else "Antigravity 未确认接收，未自动重发"))
         if submit and chat_ipc.available(pane.get("pane_pid"), "claude"):
-            result = chat_ipc.query(pane["pane_pid"], pane_id, {"prompt": text}, provider="claude")
-            if result.get("status") == "submitted":
+            result = chat_ipc.query(pane["pane_pid"], pane_id,
+                                    {"prompt": text, "source": source, "client_id": client_id},
+                                    provider="claude")
+            if result.get("status") in ("submitted", "queued", "duplicate"):
                 return True
-            raise TmuxError("Claude Code 正在处理当前回合" if result.get("status") == "busy" else "Claude Code 尚未确认接收")
+            raise TmuxError(result.get("detail") or ("Claude Code 正在切换界面" if result.get("status") == "busy"
+                                                     else "Claude Code 尚未确认接收"))
         if submit and kimi_acp.available(pane.get("pane_pid")):
-            result = kimi_acp.query(pane["pane_pid"], pane_id, {"prompt":text})
+            result = kimi_acp.query(pane["pane_pid"], pane_id, {"prompt":text, "source":source, "client_id":client_id})
             if result.get("status") in ("submitted", "queued", "duplicate"):
                 return True
             if result.get("status") != "absent":
@@ -1790,6 +1794,8 @@ class ShellAnswer(BaseModel):
 class InputRequest(BaseModel):
     text: str = Field(min_length=1, max_length=100_000)
     submit: bool = True
+    source: str = Field(default="web", max_length=16)
+    client_id: str | None = Field(default=None, max_length=128)
 
 
 ALLOWED_KEYS = {"BSpace", "DC", "Home", "End", "PPage", "NPage", "Escape", "Enter", "Tab", "BTab", "S-Left", "Space", "C-c", "C-d", "C-q", "C-s", "C-u", "Up", "Down", "Left", "Right"}
@@ -2482,24 +2488,33 @@ def pane_metadata(pane: dict) -> dict:
         "prompt_card": bool(provider),
         "rename": True,
         "archive": False,
-        # Multifaced ACP (0.139): one owner broadcasts seq events to
-        # web/iOS/terminal; terminal can view+input+answer. Claude
-        # structured is terminal view-only, Codex shared steers via
+        # Multifaced (0.139/0.140): one owner broadcasts seq events to
+        # web/iOS/terminal; terminal can view+input+answer for Kimi/agy
+        # ACP and Claude stream-json alike. Codex shared steers via
         # its queue, plain TUI is terminal-owned (Chat mirrors).
+        # attach: can native TUI and a structured client concurrently
+        # attach the same session? Hermes gateway and Codex shared
+        # app-server yes (TUI stays master, structured side channel);
+        # Claude/Kimi/agy structured protocols are stdio subprocesses
+        # with no attach to a running TUI, so one owner mirrors to the
+        # terminal instead of dual-writing. Claude native TUI still
+        # gets concurrent hook approvals (attach=hook).
         "multiface": (
             {"faces": ["web", "ios", "terminal"], "terminal": "control",
-             "queue": "fifo", "steer": False, "approval": "once", "events": "seq"}
+             "queue": "fifo", "steer": False, "approval": "once", "events": "seq",
+             "attach": "owner_mirror"}
             if pane.get("host_id") in (None, "localhost") and (
                 chat_ipc.available(pane.get("pane_pid"), "kimi")
-                or chat_ipc.available(pane.get("pane_pid"), "agy"))
-            else {"faces": ["web", "ios", "terminal"], "terminal": "view",
-                  "queue": "fifo", "steer": False, "approval": "once", "events": "transcript"}
-            if pane.get("host_id") in (None, "localhost") and chat_ipc.available(pane.get("pane_pid"), "claude")
+                or chat_ipc.available(pane.get("pane_pid"), "agy")
+                or chat_ipc.available(pane.get("pane_pid"), "claude"))
             else {"faces": ["web", "ios", "terminal"], "terminal": "control",
-                  "queue": "codex_queue", "steer": "turn", "approval": "once", "events": "transcript"}
+                  "queue": "codex_queue", "steer": "turn", "approval": "once",
+                  "events": "transcript", "attach": "app_server"}
             if shared else
             {"faces": ["web", "ios", "terminal"], "terminal": "control",
-             "queue": False, "steer": False, "approval": "terminal", "events": "transcript"}),
+             "queue": False, "steer": False, "approval": "terminal",
+             "events": "transcript",
+             "attach": {"hermes": "gateway", "claude": "hook"}.get(provider, "tui_only")}),
     }
     return pane
 
@@ -9252,7 +9267,10 @@ def create_app(
             # this pane, so its Enter can never land in this paste.
             resend_manager.cancel(pane_id, "superseded")
             transport, actual_pane_id = pane_transport(pane_id)
-            submitted = await asyncio.to_thread(transport.send, actual_pane_id, payload.text, payload.submit, pane=pane)
+            submitted = await asyncio.to_thread(
+                transport.send, actual_pane_id, payload.text, payload.submit, pane=pane,
+                source=payload.source if payload.source in ("web", "ios") else "web",
+                client_id=payload.client_id)
             if submitted is None:
                 submitted = True
             if payload.submit and not submitted:
@@ -9539,6 +9557,12 @@ def create_app(
         provider = pane.get("provider") or transcript_reader.provider_for_command(pane.get("command"))
         key = interrupt_key(provider)
         try:
+            if pane.get("host_id") in (None, "localhost") and chat_ipc.available(pane.get("pane_pid"), "claude"):
+                result = await asyncio.to_thread(
+                    chat_ipc.query, pane["pane_pid"], pane_id,
+                    {"cancel": True, "source": "web"}, "claude")
+                if result.get("status") == "cancelled":
+                    return {"status": "sent", "pane": pane_id, "key": "cancel", "provider": provider}
             transport, actual_pane_id = pane_transport(pane_id)
             await asyncio.to_thread(transport.send_key, actual_pane_id, key, pane=pane)
             return {"status": "sent", "pane": pane_id, "key": key, "provider": provider}

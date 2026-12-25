@@ -172,7 +172,8 @@ final class APIClient {
 
     func sendInput(pane: Pane, text: String) async throws -> InputResponse {
         try await send(try request("/api/panes/\(pane.encodedId)/input", method: "POST",
-                                   jsonBody: ["text": text, "submit": true]))
+                                   jsonBody: ["text": text, "submit": true, "source": "ios",
+                                              "client_id": UUID().uuidString]))
     }
 
     func interrupt(pane: Pane) async throws {

@@ -974,7 +974,7 @@ class FedTransport:
         return []
 
     # -- 写操作：等价于在对端敲键盘（需要 input 作用域，对端自己校验）-------
-    def send(self, pane_id: str, text: str, submit: bool = True, pane: dict | None = None) -> bool:
+    def send(self, pane_id: str, text: str, submit: bool = True, pane: dict | None = None, **_kw) -> bool:
         payload = self.client.input(self.raw_pane(pane_id), text, submit)
         return payload.get("submitted", True)
 
