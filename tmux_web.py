@@ -2469,6 +2469,9 @@ def pane_metadata(pane: dict) -> dict:
     if shared:
         provider = "codex"
     pane["provider"] = provider
+    # mode_changed broadcast via existing hosts polling
+    pane["interface_revision"] = interface_modes.LEDGER.state(
+        pane.get("id") or "")["revision"]
     pane["capabilities"] = {
         **({"delivery": "codex_queue", "steer": "turn", "background_terminals": True} if shared else {}),
         "transcript": bool(provider),
@@ -2506,8 +2509,6 @@ def pane_metadata(pane: dict) -> dict:
         # with no attach to a running TUI, so one owner mirrors to the
         # terminal instead of dual-writing. Claude native TUI still
         # gets concurrent hook approvals (attach=hook).
-        "interface_revision": interface_modes.LEDGER.state(
-            pane.get("id") or "")["revision"],
         "multiface": (
             {"faces": ["web", "ios", "terminal"], "terminal": "control",
              "queue": "fifo", "steer": False, "approval": "once", "events": "seq",
