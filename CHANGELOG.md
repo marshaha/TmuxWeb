@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.131.1
+
+- Muse 通道创建超时默认 120s→600s：实测 Muse 侧创建 side chat+注册表+hook 约 4 分钟，120s 会把最终成功的创建报成 504。
+
 ## 0.131.0
 
 - Muse side chat 通道：同一 muse-link daemon 多路复用主聊默认通道与本地 channels.json 注册的 side chat 通道（channel_id 不透明，chat_id 只存 Muse 本地、绝不发服务端）。hello/channels 帧注册通道，服务端为每通道自动建绑定会话（侧边栏可见），prompt/cancel 带 channel_id 路由到该通道专属 inbox/outbox 与 hook（delivery 到对应 side chat），未知通道 fail-closed 回 error 不落主聊；state/delta/done/error 严格校验通道绑定，跨通道帧忽略。POST /api/muse/channels 经 control 面在 Muse 侧新建 side chat+通道+hook 并返回绑定会话（离线 503、超时 504、request_id 幂等）；chat.create 可带 channel_id 建绑定会话；side chat 可经 outbox/send 主动发消息进绑定会话历史（按 id 去重）。旧 daemon 无 channels 时行为不变。

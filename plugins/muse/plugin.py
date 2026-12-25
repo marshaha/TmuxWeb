@@ -445,11 +445,14 @@ class MuseLink(Plugin):
         return bool(self._shared_token() or self._muse_tokens())
 
     def _channel_create_timeout(self):
+        # Creating a channel is an agent turn on the Muse side (new
+        # side chat + registry + hook), measured ~4 minutes live;
+        # 120s timed out a creation that then succeeded anyway.
         try:
             value = float(self.ctx.config.get("channel_create_timeout"))
         except (TypeError, ValueError):
-            return 120.0
-        return value if value > 0 else 120.0
+            return 600.0
+        return value if value > 0 else 600.0
 
     def _token_known(self, provided):
         """True if the presented token is the shared one or some Muse's own.

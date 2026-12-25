@@ -92,7 +92,7 @@ daemon 可在 hello 里声明它持有的通道（服务端只见不透明的 `c
   daemon 回 `channel.created{request_id,channel_id,title}`（成功后确保
   绑定会话存在，返回 `201 {channel_id,session,pane,muse_id,title}`）或
   `channel.error{request_id,error}`（→ `502` 带 error）。等待超时
-  （默认 120s，插件配置 `channel_create_timeout` 秒可调）→ `504`，
+  （默认 600s，插件配置 `channel_create_timeout` 秒可调）→ `504`，
   迟到的 `channel.created` 仍会注册通道；等待期间连接断开 → `503`。
 - `chat.create` 与 `POST /api/muse/sessions` 可选带 `channel_id` 创建
   同通道的更多会话；通道不属于目标 Muse（或 id 非法）→ `422`。
