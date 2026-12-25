@@ -1434,6 +1434,16 @@ class FileBridge:
         job = Job(job_id=job_id, session=session,
                   stem=safe_stem(job_id), label=label,
                   channel_id=channel_id)
+        if attachment_records:
+            # Like pane sessions (upload_files + a leading
+            # `user uploaded file “...”` line in the message), the
+            # landed absolute paths go into the prompt text itself,
+            # so the agent sees them in the conversation without
+            # depending on hook wording or digging the JSON sidecar.
+            # One line per file: paths may contain " & ".
+            lines = [f"user uploaded file “{a['path']}”"
+                     for a in attachment_records]
+            text = "\n".join(lines + ([text] if text.strip() else []))
         record = {
             "id": job_id,
             "session": session,
