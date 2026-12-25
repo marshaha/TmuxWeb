@@ -171,23 +171,187 @@ private enum DSHStreamSession {
     }()
 }
 
+/// Delivery-file preview (GET .../deliveries/{seq}/{index}):
+/// kind text (<=128KiB prefix), media (image/pdf <=2MiB, base64
+/// in `data`), large, or binary (download only).
+struct DSHDeliveryPreview: Decodable {
+    var name: String?
+    var size: Int64?
+    var kind: String?
+    var mime: String?
+    var text: String?
+    var data: String?
+    var truncated: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case name, size, kind, mime, text, data, truncated
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = c.flexibleString(forKey: .name)
+        size = c.flexibleInt(forKey: .size).map(Int64.init)
+        kind = c.flexibleString(forKey: .kind)
+        mime = c.flexibleString(forKey: .mime)
+        text = c.flexibleString(forKey: .text)
+        data = c.flexibleString(forKey: .data)
+        truncated = c.flexibleBool(forKey: .truncated)
+    }
+}
+
 extension APIClient {
 
     func dshDirectory() async throws -> DSHDirectory {
         try await twSend(try twRequest("/api/hosts"))
     }
 
-    private func dshWrite(_ path: String, method: String,
-                          jsonBody: [String: Any]? = nil) async throws {
-        var req = try twRequest(path, method: method, jsonBody: jsonBody)
-        req.setValue("chat", forHTTPHeaderField: "X-Tmuxweb-Dsh")
-        try await twSendVoid(req)
+    /// All dsh calls funnel plugin 404s through the shared
+    /// judgement: 未启用 only when /api/plugins agrees, load
+    /// errors keep their diagnostic, real 404s pass through.
+    private func dshMapped<T>(_ body: () async throws -> T) async throws -> T {
+        do {
+            return try await body()
+        } catch {
+            throw await mapPluginError(name: "dsh", displayName: "dsh", error)
+        }
     }
 
-    func dshSend(sid: String, text: String) async throws {
+    private func dshWrite(_ path: String, method: String,
+                          jsonBody: [String: Any]? = nil) async throws {
+        try await dshMapped {
+            var req = try twRequest(path, method: method, jsonBody: jsonBody)
+            req.setValue("chat", forHTTPHeaderField: "X-Tmuxweb-Dsh")
+            try await twSendVoid(req)
+        }
+    }
+
+    /// GET /api/dsh/sessions — the catalog list (items carry
+    /// id "dsh:{sid}"). Complements the hosts-embedded directory.
+    func dshSessions() async throws -> [DSHSession] {
+        struct Response: Decodable {
+            var items: [DSHSession]?
+            enum CodingKeys: String, CodingKey { case items }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                items = try? c.decode([DSHSession].self, forKey: .items)
+            }
+        }
+        let response: Response = try await dshMapped {
+            try await twSend(try twRequest("/api/dsh/sessions"))
+        }
+        return response.items ?? []
+    }
+
+    /// GET .../commands -> {provider, commands, skills}; same
+    /// shape the pane composer already consumes.
+    func dshCommands(sid: String) async throws -> PaneSkills {
+        try await dshMapped {
+            try await twSend(try twRequest(
+                "/api/dsh/sessions/\(sid)/commands"))
+        }
+    }
+
+    /// GET .../models -> ModelCatalog shape (groups/current/
+    /// current_provider), same picker as panes.
+    func dshModels(sid: String) async throws -> ModelCatalog {
+        try await dshMapped {
+            try await twSend(try twRequest(
+                "/api/dsh/sessions/\(sid)/models"))
+        }
+    }
+
+    /// POST .../model {provider, model}; returns the refreshed
+    /// catalog. Applies from the chat's next step (web parity).
+    func dshChooseModel(sid: String, provider: String, model: String)
+        async throws -> ModelCatalog {
+        try await dshMapped {
+            var req = try twRequest("/api/dsh/sessions/\(sid)/model",
+                                    method: "POST",
+                                    jsonBody: ["provider": provider,
+                                               "model": model])
+            req.setValue("chat", forHTTPHeaderField: "X-Tmuxweb-Dsh")
+            return try await twSend(req)
+        }
+    }
+
+    func dshDeliveryPreview(sid: String, seq: Int, index: Int)
+        async throws -> DSHDeliveryPreview {
+        try await dshMapped {
+            try await twSend(try twRequest(
+                "/api/dsh/sessions/\(sid)/deliveries/\(seq)/\(index)"))
+        }
+    }
+
+    /// GET .../deliveries/{seq}/{index}?download=true — raw bytes.
+    func dshDeliveryDownload(sid: String, seq: Int, index: Int)
+        async throws -> Data {
+        try await dshMapped {
+            try await extSendData(try extRequest(
+                "/api/dsh/sessions/\(sid)/deliveries/\(seq)/\(index)",
+                query: [URLQueryItem(name: "download", value: "true")]))
+        }
+    }
+
+    /// PUT .../uploads/{token}?name&total&offset, chunked at the
+    /// server's 4MiB cap; returns the receipt id to attach to a
+    /// prompt. 409 carries the server's offset for resume.
+    func dshUpload(sid: String, name: String, data: Data)
+        async throws -> String {
+        struct Chunk: Decodable {
+            var offset: Int?
+            var receipt: String?
+            enum CodingKeys: String, CodingKey { case offset, receipt }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                offset = c.flexibleInt(forKey: .offset)
+                receipt = c.flexibleString(forKey: .receipt)
+            }
+        }
+        let token = UUID().uuidString.lowercased()
+        let chunkSize = 4 * 1024 * 1024
+        var offset = 0
+        while true {
+            let end = min(offset + chunkSize, data.count)
+            let slice = data.subdata(in: offset..<end)
+            var req = try extRequest(
+                "/api/dsh/sessions/\(sid)/uploads/\(token)",
+                method: "PUT",
+                query: [URLQueryItem(name: "name", value: name),
+                        URLQueryItem(name: "total", value: String(data.count)),
+                        URLQueryItem(name: "offset", value: String(offset))],
+                rawBody: slice)
+            req.setValue("chat", forHTTPHeaderField: "X-Tmuxweb-Dsh")
+            do {
+                let result: Chunk = try await dshMapped {
+                    try await extSend(req)
+                }
+                if let receipt = result.receipt, !receipt.isEmpty {
+                    return receipt
+                }
+                offset = result.offset ?? end
+                if offset >= data.count && data.count > 0 {
+                    // Final chunk answered without a receipt: ask
+                    // once more at EOF (server replays the receipt).
+                    if end == data.count && slice.isEmpty {
+                        throw APIError.http(502, "附件传输未确认，请重试")
+                    }
+                }
+            } catch let APIError.http(409, _) {
+                // Offset drift: the 409 body is not surfaced by
+                // extSend; restart from the server's last ack by
+                // re-probing with an empty final chunk is unsafe,
+                // so surface for a fresh retry with a new token.
+                throw APIError.http(409, "附件上传进度不一致，请重试")
+            }
+            if data.isEmpty { break }
+        }
+        throw APIError.http(502, "附件传输未确认，请重试")
+    }
+
+    func dshSend(sid: String, text: String,
+                 receipts: [String] = []) async throws {
         try await dshWrite("/api/dsh/sessions/\(sid)/messages", method: "POST",
                            jsonBody: ["id": UUID().uuidString, "text": text,
-                                      "receipts": [String]()])
+                                      "receipts": receipts])
     }
 
     func dshRenameSession(sid: String, title: String) async throws {
@@ -196,10 +360,12 @@ extension APIClient {
     }
 
     func dshArchiveSession(sid: String, stop: Bool = false) async throws {
-        var req = try twRequest("/api/dsh/sessions/\(sid)", method: "DELETE",
-                                query: stop ? [URLQueryItem(name: "stop", value: "true")] : [])
-        req.setValue("chat", forHTTPHeaderField: "X-Tmuxweb-Dsh")
-        try await twSendVoid(req)
+        try await dshMapped {
+            var req = try twRequest("/api/dsh/sessions/\(sid)", method: "DELETE",
+                                    query: stop ? [URLQueryItem(name: "stop", value: "true")] : [])
+            req.setValue("chat", forHTTPHeaderField: "X-Tmuxweb-Dsh")
+            try await twSendVoid(req)
+        }
     }
 
     /// Returns the new session id (server: {session, pane:"dsh:<sid>"}),
@@ -215,10 +381,12 @@ extension APIClient {
                 pane = c.flexibleString(forKey: .pane)
             }
         }
-        var req = try twRequest("/api/dsh/workspaces/\(workspaceId)/sessions",
-                                method: "POST")
-        req.setValue("chat", forHTTPHeaderField: "X-Tmuxweb-Dsh")
-        let made: Made = try await twSend(req)
+        let made: Made = try await dshMapped {
+            var req = try twRequest("/api/dsh/workspaces/\(workspaceId)/sessions",
+                                    method: "POST")
+            req.setValue("chat", forHTTPHeaderField: "X-Tmuxweb-Dsh")
+            return try await twSend(req)
+        }
         if let session = made.session, !session.isEmpty { return session }
         if let pane = made.pane, pane.hasPrefix("dsh:") {
             return String(pane.dropFirst(4))

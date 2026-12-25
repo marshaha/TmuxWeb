@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// dsh structured chats: list (grouped by workspace) + chat over SSE.
 struct DSHListView: View {
@@ -15,17 +16,27 @@ struct DSHListView: View {
     @State private var archiveChat: DSHSession?
     @State private var stopArchiveChat: DSHSession?
     @State private var openedChat: DSHSession?
+    @State private var availability: PluginAvailability = .unknown
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         List {
             if let error {
                 Text(error).foregroundStyle(.red)
             }
-            if loaded && directory.sessions.isEmpty && directory.workspaces.isEmpty {
+            if availability == .unavailable {
+                ContentUnavailableView("dsh 插件未启用",
+                                       systemImage: "puzzlepiece.extension",
+                                       description: Text("服务端未启用或未加载 dsh 插件。启用后回到本页或下拉刷新即可恢复。"))
+            } else if case .failed(let diagnostic) = availability {
+                ContentUnavailableView("dsh 插件加载失败",
+                                       systemImage: "exclamationmark.triangle",
+                                       description: Text(diagnostic))
+            } else if loaded && directory.sessions.isEmpty && directory.workspaces.isEmpty {
                 ContentUnavailableView("没有 dsh 对话", systemImage: "bubble.left.and.bubble.right",
                                        description: Text(directory.pending
                                            ? "dsh 目录加载中，稍后下拉刷新"
-                                           : "服务端未启用 dsh 插件或暂无会话"))
+                                           : "暂无会话"))
             }
             ForEach(grouped, id: \.id) { group in
                 groupSection(group)
@@ -40,7 +51,12 @@ struct DSHListView: View {
                 Button { showNewWorkspace = true } label: {
                     Label("新建工作区", systemImage: "folder.badge.plus")
                 }
+                .disabled(availability != .available && availability != .unknown)
             }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // Re-enabled while backgrounded: re-check on return.
+            if phase == .active { Task { await load() } }
         }
         .alert("新建工作区", isPresented: $showNewWorkspace) {
             TextField("服务器上的文件夹路径", text: $newWorkspacePath)
@@ -268,8 +284,17 @@ struct DSHListView: View {
     }
 
     private func load() async {
+        availability = await api.pluginAvailability(name: "dsh")
         do {
-            directory = try await api.dshDirectory()
+            var next = try await api.dshDirectory()
+            // Merge the catalog endpoint: sessions the hosts
+            // embedding has not caught up with still list.
+            if availability == .available,
+               let catalog = try? await api.dshSessions() {
+                let known = Set(next.sessions.map(\.id))
+                next.sessions += catalog.filter { !known.contains($0.id) }
+            }
+            directory = next
             error = nil
         } catch {
             self.error = error.localizedDescription
@@ -335,6 +360,21 @@ struct DSHChatView: View {
     @State private var error: String?
     @State private var sending = false
     @State private var scrollBox = ChatScrollBox()
+    @State private var showModels = false
+    @State private var showCommands = false
+    @State private var showImporter = false
+    @State private var attachments: [(name: String, receipt: String)] = []
+    @State private var uploading = false
+    @State private var previewFile: PreviewTarget?
+    @State private var pluginDown = false
+    @State private var streamToken = 0
+    @Environment(\.scenePhase) private var scenePhase
+
+    private struct PreviewTarget: Identifiable {
+        var seq: Int
+        var file: DSHFile
+        var id: String { "\(seq)/\(file.index ?? -1)" }
+    }
 
     var body: some View {
         PerfProbe.body("dsh")
@@ -343,7 +383,10 @@ struct DSHChatView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
                         ForEach(rows) { row in
-                            DSHRowView(row: row).equatable().id(row.seq)
+                            DSHRowView(row: row) { file in
+                                previewFile = PreviewTarget(seq: row.seq,
+                                                            file: file)
+                            }.equatable().id(row.seq)
                         }
                         if running {
                             HStack(spacing: 6) {
@@ -390,7 +433,46 @@ struct DSHChatView: View {
             // Same floating glass capsule as the pane Chat
             // composer; the plain rounded-border field read as
             // a different, older app (ui12-chat screenshot).
+            if pluginDown {
+                Text("dsh 插件未启用，消息无法发送。启用后回到本页即可恢复。")
+                    .font(.caption).foregroundStyle(.orange)
+                    .padding(.horizontal, 16).padding(.top, 4)
+            }
+            if !attachments.isEmpty || uploading {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(attachments.enumerated()),
+                                id: \.offset) { index, item in
+                            HStack(spacing: 4) {
+                                Label(item.name, systemImage: "paperclip")
+                                    .font(.caption).lineLimit(1)
+                                Button {
+                                    attachments.remove(at: index)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                }
+                                .accessibilityLabel("移除附件 \(item.name)")
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(.quaternary, in: Capsule())
+                        }
+                        if uploading {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .padding(.top, 4)
+            }
             HStack(alignment: .bottom, spacing: 8) {
+                Button { showImporter = true } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 30, height: 30)
+                }
+                .disabled(uploading || pluginDown)
+                .accessibilityLabel("添加附件")
                 TextField("发送消息", text: $draft, axis: .vertical)
                     .lineLimit(1...5)
                     .textFieldStyle(.plain)
@@ -403,13 +485,11 @@ struct DSHChatView: View {
                         .foregroundStyle(.white)
                         .frame(width: 30, height: 30)
                         .background(
-                            draft.trimmingCharacters(
-                                in: .whitespacesAndNewlines).isEmpty
-                                ? Color.secondary.opacity(0.4)
-                                : Color.accentColor,
+                            canSend ? Color.accentColor
+                                : Color.secondary.opacity(0.4),
                             in: Circle())
                 }
-                .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(sending || uploading || !canSend)
                 .accessibilityLabel("发送")
             }
             .padding(.leading, 16)
@@ -431,10 +511,76 @@ struct DSHChatView: View {
         }
         .navigationTitle(session.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button { showCommands = true } label: {
+                    Image(systemName: "slash.circle")
+                }
+                .accessibilityLabel("命令与技能")
+                Button { showModels = true } label: {
+                    Image(systemName: "cpu")
+                }
+                .accessibilityLabel("切换模型")
+            }
+        }
+        .sheet(isPresented: $showModels) {
+            NavigationStack {
+                DSHModelPickerView(api: api, sid: session.sid)
+            }
+        }
+        .sheet(isPresented: $showCommands) {
+            NavigationStack {
+                DSHCommandsView(api: api, sid: session.sid) { command in
+                    draft = command.hasPrefix("/") ? command + " " : "/" + command + " "
+                    showCommands = false
+                }
+            }
+        }
+        .sheet(item: $previewFile) { target in
+            NavigationStack {
+                DSHDeliveryView(api: api, sid: session.sid,
+                                seq: target.seq, file: target.file)
+            }
+        }
+        .fileImporter(isPresented: $showImporter,
+                      allowedContentTypes: [.item],
+                      allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result {
+                Task { await upload(urls) }
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // Plugin re-enabled while backgrounded: restart stream.
+            if phase == .active && pluginDown { streamToken += 1 }
+        }
         .onChange(of: draft) { PerfProbe.input("dshDraft") }
         .onChange(of: running, initial: true) { PerfProbe.context(mode: "dsh", activity: running ? "busy" : "idle") }
         .onDisappear { PerfProbe.context(mode: "other", activity: "-") }
-        .task { await streamLoop() }
+        .task(id: streamToken) { await streamLoop() }
+    }
+
+    private var canSend: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !attachments.isEmpty
+    }
+
+    private func upload(_ urls: [URL]) async {
+        uploading = true
+        error = nil
+        defer { uploading = false }
+        for url in urls.prefix(32 - attachments.count) {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let data = try Data(contentsOf: url)
+                let receipt = try await api.dshUpload(
+                    sid: session.sid, name: url.lastPathComponent,
+                    data: data)
+                attachments.append((url.lastPathComponent, receipt))
+            } catch {
+                self.error = "附件上传失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     private func streamLoop() async {
@@ -443,6 +589,7 @@ struct DSHChatView: View {
                 for try await event in api.dshEvents(sid: session.sid) {
                     switch event {
                     case .snapshot(let messages):
+                        pluginDown = false
                         PerfProbe.mark("dshSnap", value: messages.count)
                         let next = messages.sorted { $0.seq < $1.seq }
                         if next != rows { rows = next }
@@ -465,6 +612,14 @@ struct DSHChatView: View {
                 }
             } catch {
                 if Task.isCancelled { return }
+                // Plugin disabled/unloaded: degrade instead of
+                // retrying forever; scenePhase return restarts.
+                if await api.pluginAvailability(name: "dsh") != .available {
+                    pluginDown = true
+                    offline = false
+                    running = false
+                    return
+                }
                 offline = true
             }
             if Task.isCancelled { return }
@@ -474,15 +629,21 @@ struct DSHChatView: View {
 
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard canSend else { return }
+        let receipts = attachments.map(\.receipt)
         sending = true
         error = nil
         Task {
             do {
-                try await api.dshSend(sid: session.sid, text: text)
+                try await api.dshSend(sid: session.sid, text: text,
+                                      receipts: receipts)
                 draft = ""
+                attachments = []
             } catch {
                 self.error = error.localizedDescription
+                if await api.pluginAvailability(name: "dsh") != .available {
+                    pluginDown = true
+                }
             }
             sending = false
         }
@@ -502,6 +663,7 @@ private struct DSHRowView: View, Equatable {
     }
 
     let row: DSHRow
+    var onFileTap: (DSHFile) -> Void = { _ in }
 
     var body: some View {
         switch row.role {
@@ -550,11 +712,264 @@ private struct DSHRowView: View, Equatable {
     private var fileChips: some View {
         if let files = row.files, !files.isEmpty {
             ForEach(Array(files.enumerated()), id: \.offset) { _, file in
-                Label(file.name ?? "文件", systemImage: "doc")
-                    .font(.caption)
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(.quaternary, in: Capsule())
+                Button { onFileTap(file) } label: {
+                    Label(file.name ?? "文件", systemImage: "doc")
+                        .font(.caption)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(.quaternary, in: Capsule())
+                }
+                .buttonStyle(.plain)
             }
+        }
+    }
+}
+
+/// DSH model picker: GET .../models, POST .../model.
+/// Applies from the chat's next step (web parity).
+private struct DSHModelPickerView: View {
+    let api: APIClient
+    let sid: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var catalog: ModelCatalog?
+    @State private var error: String?
+    @State private var switching: String?
+
+    var body: some View {
+        List {
+            if let catalog {
+                Section {
+                    LabeledContent("当前模型",
+                                   value: catalog.current ?? "-")
+                    if let provider = catalog.currentProvider {
+                        LabeledContent("Provider", value: provider)
+                    }
+                }
+                ForEach(catalog.groups) { group in
+                    Section(group.provider) {
+                        ForEach(group.models, id: \.self) { model in
+                            Button {
+                                Task { await choose(provider: group.provider,
+                                                    model: model) }
+                            } label: {
+                                HStack {
+                                    Text(model).foregroundStyle(.primary)
+                                    Spacer()
+                                    if switching == model {
+                                        ProgressView().controlSize(.small)
+                                    } else if catalog.isCurrent(
+                                        model: model,
+                                        groupProvider: group.provider) {
+                                        Image(systemName: "checkmark")
+                                            .foregroundStyle(.blue)
+                                    }
+                                }
+                            }
+                            .disabled(switching != nil)
+                        }
+                    }
+                }
+                if catalog.groups.isEmpty {
+                    Section { Text("没有可切换的模型目录")
+                        .foregroundStyle(.secondary) }
+                }
+            } else if let error {
+                Section { Text(error).foregroundStyle(.red) }
+            } else {
+                Section { ProgressView("加载模型…") }
+            }
+            if let error, catalog != nil {
+                Section { Text(error).foregroundStyle(.red) }
+            }
+        }
+        .navigationTitle("切换模型")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+    }
+
+    private func load() async {
+        do {
+            catalog = try await api.dshModels(sid: sid)
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func choose(provider: String, model: String) async {
+        switching = model
+        defer { switching = nil }
+        do {
+            catalog = try await api.dshChooseModel(
+                sid: sid, provider: provider, model: model)
+            error = nil
+            dismiss()
+        } catch {
+            self.error = "切换模型失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+/// DSH slash commands + skills: GET .../commands. Tapping one
+/// seeds the composer (web completes inline; same end state).
+private struct DSHCommandsView: View {
+    let api: APIClient
+    let sid: String
+    var onPick: (String) -> Void
+    @State private var skills: PaneSkills?
+    @State private var error: String?
+
+    var body: some View {
+        List {
+            if let skills {
+                if !skills.commands.isEmpty {
+                    Section("命令") {
+                        ForEach(skills.commands, id: \.self) { command in
+                            Button(command) { onPick(command) }
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                }
+                if !skills.skills.isEmpty {
+                    Section("技能") {
+                        ForEach(skills.skills, id: \.self) { skill in
+                            Button(skill) { onPick(skill) }
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                }
+                if skills.commands.isEmpty && skills.skills.isEmpty {
+                    Section { Text("暂无命令或技能")
+                        .foregroundStyle(.secondary) }
+                }
+            } else if let error {
+                Section { Text(error).foregroundStyle(.red) }
+            } else {
+                Section { ProgressView("加载中…") }
+            }
+        }
+        .navigationTitle("命令与技能")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            do {
+                skills = try await api.dshCommands(sid: sid)
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+/// Delivery file preview/download: GET .../deliveries/{seq}/{index}
+/// (+ ?download=true for the raw bytes via share sheet).
+private struct DSHDeliveryView: View {
+    let api: APIClient
+    let sid: String
+    let seq: Int
+    let file: DSHFile
+    @State private var preview: DSHDeliveryPreview?
+    @State private var error: String?
+    @State private var shareURL: URL?
+    @State private var downloading = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if let description = file.description,
+                   !description.isEmpty {
+                    Text(description).font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let preview {
+                    if let size = preview.size {
+                        Text(ByteCountFormatter.string(
+                            fromByteCount: size, countStyle: .file))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    switch preview.kind {
+                    case "text":
+                        if preview.truncated == true {
+                            Text("仅预览前 128 KiB").font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                        Text(preview.text ?? "")
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                    case "media":
+                        if let data = preview.data,
+                           let bytes = Data(base64Encoded: data),
+                           let image = UIImage(data: bytes) {
+                            Image(uiImage: image)
+                                .resizable().scaledToFit()
+                        } else {
+                            Text("此格式可下载后查看。")
+                                .foregroundStyle(.secondary)
+                        }
+                    case "large":
+                        Text("文件超过 2 MiB，可下载查看。")
+                            .foregroundStyle(.secondary)
+                    default:
+                        Text("此格式可下载后查看。")
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let error {
+                    Text(error).foregroundStyle(.red)
+                } else {
+                    ProgressView("加载预览…")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+        }
+        .navigationTitle(file.name ?? "交付文件")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if let shareURL {
+                    ShareLink(item: shareURL) {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                    .accessibilityLabel("下载/分享")
+                } else {
+                    Button { Task { await download() } } label: {
+                        if downloading {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.down.circle")
+                        }
+                    }
+                    .disabled(downloading)
+                    .accessibilityLabel("下载")
+                }
+            }
+        }
+        .task { await load() }
+    }
+
+    private func load() async {
+        do {
+            preview = try await api.dshDeliveryPreview(
+                sid: sid, seq: seq, index: file.index ?? 0)
+        } catch {
+            self.error = "预览失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func download() async {
+        downloading = true
+        defer { downloading = false }
+        do {
+            let data = try await api.dshDeliveryDownload(
+                sid: sid, seq: seq, index: file.index ?? 0)
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("tmuxweb-downloads",
+                                        isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent(file.name ?? "file")
+            try data.write(to: url)
+            shareURL = url
+        } catch {
+            self.error = "下载失败：\(error.localizedDescription)"
         }
     }
 }

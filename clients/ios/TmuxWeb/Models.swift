@@ -136,10 +136,17 @@ struct Pane: Decodable, Identifiable, Hashable {
         /// a native form in-app; the others must use the terminal.
         var nativeForm: String?
         var share: Bool?
+        /// Shared Codex (0.124): delivery "codex_queue",
+        /// steer "turn" = send into current turn without
+        /// interrupting; background terminals summary present.
+        var delivery: String?
+        var steer: String?
+        var backgroundTerminals: Bool?
 
         enum CodingKeys: String, CodingKey {
-            case transcript, terminal, relay, share
+            case transcript, terminal, relay, share, delivery, steer
             case nativeForm = "native_form"
+            case backgroundTerminals = "background_terminals"
         }
 
         init(from decoder: Decoder) throws {
@@ -149,6 +156,9 @@ struct Pane: Decodable, Identifiable, Hashable {
             relay = c.flexibleBool(forKey: .relay)
             nativeForm = c.flexibleString(forKey: .nativeForm)
             share = c.flexibleBool(forKey: .share)
+            delivery = c.flexibleString(forKey: .delivery)
+            steer = c.flexibleString(forKey: .steer)
+            backgroundTerminals = c.flexibleBool(forKey: .backgroundTerminals)
         }
     }
 

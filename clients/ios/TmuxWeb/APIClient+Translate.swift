@@ -334,14 +334,16 @@ extension APIClient {
         return req
     }
 
-    /// extSend with the web client's 404 wording: a missing route
-    /// means the plugin is not enabled on this server.
+    /// extSend with shared plugin-404 judgement: "未启用" only
+    /// when /api/plugins says translate is off/unloaded; a healthy
+    /// plugin's real 404 (missing resource) passes through.
     private func translateSend<T: Decodable>(_ req: URLRequest)
         async throws -> T {
         do {
             return try await extSend(req)
-        } catch APIError.http(404, _) {
-            throw APIError.http(404, "智能翻译插件未启用")
+        } catch {
+            throw await mapPluginError(name: "translate",
+                                       displayName: "智能翻译", error)
         }
     }
 
