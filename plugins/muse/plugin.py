@@ -43,6 +43,7 @@ from pathlib import Path
 import re
 import threading
 import time
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -103,16 +104,27 @@ class Prompt(BaseModel):
     text: str = Field(min_length=1, max_length=TEXT_MAX)
 
 
+# The two session modes: "virtual" (no channel; invisible in the Muse
+# app, handled by the main chat) and "side_chat" (bound to a real side
+# chat via channel_id). ``mode`` is optional on create: omitted means
+# virtual, unless a channel_id is given, which makes it a bound
+# side_chat session. Creating a *new* side chat is not this endpoint's
+# job -- that claims one from the daemon pool via POST /api/muse/channels.
+SessionMode = Literal["virtual", "side_chat"]
+
+
 class NewSession(BaseModel):
     title: str | None = Field(default=None, max_length=TITLE_MAX)
     muse_id: str | None = Field(default=None, max_length=64)
     channel_id: str | None = Field(default=None, max_length=128)
+    mode: SessionMode | None = None
 
 
 class ChatCreate(BaseModel):
     muse_id: str = Field(min_length=1, max_length=64)
     title: str | None = Field(default=None, max_length=TITLE_MAX)
     channel_id: str | None = Field(default=None, max_length=128)
+    mode: SessionMode | None = None
 
 
 class NewChannel(BaseModel):
@@ -202,6 +214,23 @@ class MuseLink(Plugin):
                 raise HTTPException(422, "无效的 muse_id")
             return value
 
+        def checked_mode(mode, channel_id):
+            """Reject a mode/channel_id pair that cannot mean one session.
+
+            An illegal mode value never reaches here (the Literal field
+            422s first). side_chat without a channel would silently make
+            a virtual session the caller did not ask for, and virtual
+            with a channel is a contradiction; both say what to do.
+            """
+            if mode == "side_chat" and not channel_id:
+                raise HTTPException(
+                    422, "mode=side_chat 需要已有 channel_id；"
+                         "新建 Side Chat 请用 POST /api/muse/channels")
+            if mode == "virtual" and channel_id:
+                raise HTTPException(
+                    422, "mode=virtual 不能带 channel_id（虚拟会话不绑定"
+                         "通道）；绑定已有通道请用 mode=side_chat 或省略 mode")
+
         async def create_chat(muse_id, title, register, channel_id=None):
             self.loop = asyncio.get_running_loop()
             if channel_id is not None:
@@ -220,7 +249,8 @@ class MuseLink(Plugin):
             await self.save_now()
             return {"session": sid, "pane": "muse:" + sid, "muse_id": muse_id,
                     "muse_name": self._muse_name(muse_id), "title": row["title"],
-                    "channel_id": channel_id}
+                    "channel_id": channel_id,
+                    "mode": "side_chat" if channel_id else "virtual"}
 
         @ctx.app.get("/api/muse/sessions")
         async def sessions(request: Request):
@@ -237,6 +267,7 @@ class MuseLink(Plugin):
             configured()
             title = (body.title or "").strip() if body else ""
             channel_id = body.channel_id if body else None
+            checked_mode(body.mode if body else None, channel_id)
             if body is not None and body.muse_id:
                 return await create_chat(checked_muse_id(body.muse_id), title,
                                          True, channel_id)
@@ -299,6 +330,7 @@ class MuseLink(Plugin):
         async def chat_create(request: Request, body: ChatCreate):
             chat_write(request)
             configured()
+            checked_mode(body.mode, body.channel_id)
             return await create_chat(checked_muse_id(body.muse_id),
                                      (body.title or "").strip(), True,
                                      body.channel_id)
@@ -346,6 +378,7 @@ class MuseLink(Plugin):
             await self.save_now()
             return {"channel_id": result["channel_id"],
                     "session": row["id"], "pane": "muse:" + row["id"],
+                    "mode": "side_chat",
                     "muse_id": muse_id,
                     "title": result.get("title") or title or row["title"]}
 

@@ -561,7 +561,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(!response||opts.signal?.aborted)response=await fetch(url,opts);
     }catch(error){if(!opts.signal?.aborted)netSample(performance.now()-started,false);throw error;}
     netSample(performance.now()-started,response.ok||response.status===304);
-    const r=response;if(r.status===401){location='/login';throw Object.assign(new Error('登录已失效'),{status:401});}if(!r.ok){let d={};try{d=await r.json()}catch{}throw Object.assign(new Error(d.detail||`HTTP ${r.status}`),{status:r.status});}return r.json();}
+    const r=response;if(r.status===401){location='/login';throw Object.assign(new Error('登录已失效'),{status:401});}if(!r.ok){let d={};try{d=await r.json()}catch{}const detail=Array.isArray(d.detail)?d.detail.map(item=>item?.msg||JSON.stringify(item)).join('；'):d.detail;throw Object.assign(new Error(detail||`HTTP ${r.status}`),{status:r.status});}return r.json();}
   async function refreshHost(hostId,button){
     if(!hostId)return;
     if(button)button.classList.add('busy');
@@ -797,6 +797,19 @@ import {marked} from '/assets/marked.esm.js?v=1';
       await loadPanes();
     }catch(error){toast(`改名失败：${error.message}`,4200);}
   }
+  // 新建 Muse 对话先选模式：虚拟会话（默认）走 POST sessions，Side Chat
+  // 从 daemon 预创建池领取真实对话（POST channels，池空时服务端长等待）。
+  function chooseMuseMode(museName){
+    return fileDialog({title:'新建 Muse 对话',
+      message:`在 ${museName} 新建对话，选择模式`,
+      confirmLabel:'创建',choice:'virtual',
+      choices:[
+        {value:'virtual',label:'虚拟会话',
+         description:'Muse app 不可见，由主聊处理（默认）'},
+        {value:'side_chat',label:'Side Chat',
+         description:'绑定真实对话，隔离唤醒'}]});
+  }
+  let museNewBusy=false;
   // Harness workspaces/chats are changed through the harness's own registry.
   async function harnessManage(button){
     const data=button.dataset;
@@ -806,19 +819,47 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(button.disabled)return;
     try{
       if('museNew' in data){
-        button.disabled=true;
+        if(museNewBusy){toast('正在创建 Side Chat（池空时排队等待补池）…',4200);return;}
         const museId=data.museId||'', museName=data.museName||'Muse';
-        // Attribute the new chat to this Muse; a server that does not
-        // know muse_id yet (validation error naming it) gets one plain
-        // retry instead of a dead button.
-        const made=await (museId
-          ? call('/api/muse/sessions','POST',{muse_id:museId},'X-Tmuxweb-Muse')
-              .catch(error=>{
-                if(/extra|unsupported|unexpected|unrecognized|unknown field|not supported/i.test(error.message))
-                  return call('/api/muse/sessions','POST',{},'X-Tmuxweb-Muse');
-                throw error;
-              })
-          : call('/api/muse/sessions','POST',{},'X-Tmuxweb-Muse'));
+        button.disabled=true;
+        const answer=await chooseMuseMode(museName);
+        if(!answer.ok)return;
+        museNewBusy=true;
+        let made;
+        try{
+          if(answer.choice==='side_chat'){
+            // The claim long-waits server-side while the pool refills
+            // (up to 600s); keep the waiting toast up until it settles.
+            toast('正在创建 Side Chat（池空时排队等待补池）…',600000);
+            made=await call('/api/muse/channels','POST',
+              museId?{muse_id:museId,title:''}:{title:''},'X-Tmuxweb-Muse');
+            toast('Side Chat 已创建');
+          }else{
+            // Attribute the new chat to this Muse; a server that does not
+            // know muse_id/mode yet (validation error naming it) gets one
+            // plain retry instead of a dead button.
+            made=await (museId
+              ? call('/api/muse/sessions','POST',{muse_id:museId,mode:'virtual'},'X-Tmuxweb-Muse')
+                  .catch(error=>{
+                    if(/extra|unsupported|unexpected|unrecognized|unknown field|not supported/i.test(error.message))
+                      return call('/api/muse/sessions','POST',{},'X-Tmuxweb-Muse');
+                    throw error;
+                  })
+              : call('/api/muse/sessions','POST',{mode:'virtual'},'X-Tmuxweb-Muse')
+                  .catch(error=>{
+                    if(/extra|unsupported|unexpected|unrecognized|unknown field|not supported/i.test(error.message))
+                      return call('/api/muse/sessions','POST',{},'X-Tmuxweb-Muse');
+                    throw error;
+                  }));
+          }
+        }catch(error){
+          if(answer.choice==='side_chat'&&error.status===503)
+            toast('Muse 离线，无法创建 Side Chat',4200);
+          else if(answer.choice==='side_chat')
+            toast(`创建 Side Chat 失败：${error.message}`,4200);
+          else toast(`Muse 操作失败：${error.message}`,4200);
+          return;
+        }finally{museNewBusy=false;}
         const sid=made.pane?.startsWith('muse:') ? made.pane.slice(5)
           : [made.session,made.id,made.item?.id].find(v=>typeof v==='string'&&v)?.replace(/^muse:/,'');
         if(sid){
@@ -826,7 +867,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
           await loadPanes();
           if(!state.panes.some(pane=>pane.id===state.wantedPane)){
             // a blank chat may not be listed yet; open it anyway
-            const fresh={id:state.wantedPane,title:'新对话',provider:'muse',workspace:museName,
+            const fresh={id:state.wantedPane,title:made.title||'新对话',provider:'muse',workspace:museName,
               session:'muse',command:'muse',target:museName,path:'',
               host_id:data.museNew||'muse',host_name:museName,
               muse_id:made.muse_id||made.item?.muse_id||museId,
@@ -1581,10 +1622,32 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const box=$('file-dialog'),input=$('fd-input'),recRow=$('fd-check'),recBox=$('fd-recursive'),ok=$('fd-ok');
       $('fd-title').textContent=options.title||'';
       const names=(options.names||[]).filter(Boolean);
-      $('fd-msg').innerHTML=names.length
+      const choices=options.choices||[];
+      let choice=choices.some(item=>item.value===options.choice)
+        ? options.choice : choices[0]?.value;
+      $('fd-msg').innerHTML=(names.length
         ? `<strong>${names.map(esc).join('、')}</strong>${options.warning?`<span class="fd-warn">${esc(options.warning)}</span>`:''}`
-        : esc(options.message||'');
-      $('fd-msg').hidden=!options.message && !names.length;
+        : esc(options.message||''))
+        + choices.map(item=>`<button type="button" data-fd-choice="${esc(item.value)}" aria-pressed="${item.value===choice}"
+            style="display:block;width:100%;text-align:left;margin-top:8px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);cursor:pointer;font:inherit">
+            <strong>${esc(item.label)}</strong>
+            <span style="display:block;margin-top:2px;color:var(--muted);font-size:11.5px">${esc(item.description||'')}</span>
+          </button>`).join('');
+      const paintChoices=()=>{
+        for(const node of box.querySelectorAll('[data-fd-choice]')){
+          const on=node.dataset.fdChoice===choice;
+          node.setAttribute('aria-pressed',on?'true':'false');
+          node.style.borderColor=on?'var(--accent)':'var(--line)';
+          node.style.background=on?'var(--card-hover)':'var(--card)';
+          node.style.boxShadow=on?'inset 0 0 0 1px var(--accent)':'none';
+        }
+      };
+      for(const node of box.querySelectorAll('[data-fd-choice]')){
+        node.onclick=()=>{choice=node.dataset.fdChoice;paintChoices();};
+        node.ondblclick=()=>finish(true);
+      }
+      paintChoices();
+      $('fd-msg').hidden=!options.message && !names.length && !choices.length;
       input.hidden=!options.input;
       if(options.input)input.value=options.value||'';
       recRow.hidden=!options.recursive;
@@ -1596,14 +1659,17 @@ import {marked} from '/assets/marked.esm.js?v=1';
         box.hidden=true;box.classList.remove('on');
         box.onclick=null;box.onkeydown=null;ok.onclick=null;
         box.querySelector('[data-fd="cancel"]').onclick=null;
-        resolve(accepted?{ok:true,value:input.value.trim(),recursive:recBox.checked}:{ok:false});
+        resolve(accepted?{ok:true,value:input.value.trim(),recursive:recBox.checked,choice}:{ok:false});
       };
       box.querySelector('[data-fd="cancel"]').onclick=()=>finish(false);
       ok.onclick=()=>finish(true);
       box.onclick=event=>{if(event.target===box && options.dismissOnBackdrop!==false)finish(false);};
       box.onkeydown=event=>{
         if(event.key==='Escape'){event.preventDefault();finish(false);}
-        else if(event.key==='Enter'){event.preventDefault();finish(true);}
+        // Enter on a choice button selects it (native click); Enter
+        // anywhere else confirms with the current (default) choice.
+        else if(event.key==='Enter'&&!event.target.closest?.('[data-fd-choice]')){
+          event.preventDefault();finish(true);}
       };
       setTimeout(()=>{
         if(options.input){
@@ -6196,7 +6262,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     },
     closeMenu:()=>openModelMenu(false), toast
   });
-  $('model-toggle').onclick=()=>{const open=$('model-menu').hidden;openModelMenu(open);if(open)loadPaneModels(state.selected);};$('model-filter').oninput=event=>filterModels(event.target.value);document.addEventListener('click',event=>{if($('model-menu').hidden)return;const wrap=$('model-pick-wrap');if(!wrap.contains(event.target))openModelMenu(false);});document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('model-menu').hidden)openModelMenu(false);});$('route-switch').onclick=cycleRoute;paintRoute(currentRoute());window.addEventListener('tmux-route-change',()=>paintRoute(currentRoute()));$('pane-close').onclick=()=>openPaneCloseDialog();$('pane-close-cancel').onclick=()=>$('pane-close-dialog').close();$('pane-close-confirm').onclick=()=>closeSelectedPane();$('refresh').onclick=()=>{if(state.selected&&state.mode==='chat')refreshTranscript(state.selected,{force:true,refresh:true});loadPanes(true);};$('menu').onclick=openSidebar;$('sidebar-close').onclick=closeSidebar;$('drawer-backdrop').onclick=closeSidebar;$('chat-mode').onclick=()=>setMode('chat');$('terminal-mode-button').onclick=()=>setMode('terminal');$('fullscreen').onclick=toggleFullscreen;$('share-button').onclick=()=>{$('share-result').textContent='';$('share-slug').value=`share-${Date.now().toString(36)}`;$('share-allow-input').checked=true;$('share-allow-model').checked=false;$('share-allow-model').disabled=!selectedCaps().model_switch;$('share-allow-terminal').disabled=!selectedCaps().terminal;$('share-allow-terminal').checked=false;$('share-dialog').showModal();};$('share-cancel').onclick=()=>$('share-dialog').close();$('share-form').onsubmit=createShare;document.addEventListener('fullscreenchange',syncFullscreen);document.addEventListener('visibilitychange',()=>{
+  $('model-toggle').onclick=()=>{if(harnessPane(state.selected)&&!selectedCaps().model_switch)return;const open=$('model-menu').hidden;openModelMenu(open);if(open)loadPaneModels(state.selected);};$('model-filter').oninput=event=>filterModels(event.target.value);document.addEventListener('click',event=>{if($('model-menu').hidden)return;const wrap=$('model-pick-wrap');if(!wrap.contains(event.target))openModelMenu(false);});document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('model-menu').hidden)openModelMenu(false);});$('route-switch').onclick=cycleRoute;paintRoute(currentRoute());window.addEventListener('tmux-route-change',()=>paintRoute(currentRoute()));$('pane-close').onclick=()=>openPaneCloseDialog();$('pane-close-cancel').onclick=()=>$('pane-close-dialog').close();$('pane-close-confirm').onclick=()=>closeSelectedPane();$('refresh').onclick=()=>{if(state.selected&&state.mode==='chat')refreshTranscript(state.selected,{force:true,refresh:true});loadPanes(true);};$('menu').onclick=openSidebar;$('sidebar-close').onclick=closeSidebar;$('drawer-backdrop').onclick=closeSidebar;$('chat-mode').onclick=()=>setMode('chat');$('terminal-mode-button').onclick=()=>setMode('terminal');$('fullscreen').onclick=toggleFullscreen;$('share-button').onclick=()=>{$('share-result').textContent='';$('share-slug').value=`share-${Date.now().toString(36)}`;$('share-allow-input').checked=true;$('share-allow-model').checked=false;$('share-allow-model').disabled=!selectedCaps().model_switch;$('share-allow-terminal').disabled=!selectedCaps().terminal;$('share-allow-terminal').checked=false;$('share-dialog').showModal();};$('share-cancel').onclick=()=>$('share-dialog').close();$('share-form').onsubmit=createShare;document.addEventListener('fullscreenchange',syncFullscreen);document.addEventListener('visibilitychange',()=>{
     clearTimeout(state.hiddenTimer);
     if(state.mode!=='terminal' || !state.selected)return;
     if(document.hidden){

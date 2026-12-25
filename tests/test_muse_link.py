@@ -1034,6 +1034,135 @@ class MuseChannelTests(TestCase):
                 wait_for(lambda: (read_state(data_dir) or {}).get("queue") == [],
                          description="main done settles")
 
+    def test_virtual_session_needs_no_channel_or_side_chat(self):
+        # The original muse-link mode, a first-class citizen beside
+        # side-chat channels: chat.create without channel_id makes a
+        # virtual session (invisible in the Muse app, context in the
+        # daemon's sessions/<sid>.md, handled by the default/main
+        # channel). Creation is server-only -- no channel.create frame
+        # is sent, no side chat is involved -- and its prompt carries
+        # no channel_id, so the daemon routes it to the main inbox,
+        # never a channel inbox.
+        with muse_app() as (client, _):
+            context, socket, _ = hello(client, muse_id="juyan",
+                                       channels=CHANNELS[:1])
+            with context:
+                made = client.post("/api/muse/chats", headers=CHAT,
+                                   json={"muse_id": "juyan",
+                                         "title": "虚拟会话"})
+                self.assertEqual(made.status_code, 201)
+                self.assertIsNone(made.json()["channel_id"])
+                sid = made.json()["session"]
+                # The next frame the daemon sees is the prompt itself:
+                # creation sent nothing (no channel.create relay).
+                prompt_id = str(uuid4())
+                client.post("/api/muse/chats/%s/send" % sid, headers=CHAT,
+                            json={"id": prompt_id, "text": "虚拟问题"})
+                frame = socket.receive_json()
+                self.assertEqual((frame["type"], frame["session"]),
+                                 ("prompt", sid))
+                self.assertNotIn("channel_id", frame)
+                socket.send_json({"type": "done", "session": sid,
+                                  "id": prompt_id, "text": "虚拟答"})
+                ping_pong(socket)
+                history = client.get(
+                    "/api/muse/chats/%s/history" % sid).json()
+                self.assertIsNone(history["channel_id"])
+                self.assertEqual(
+                    [(m["role"], m["text"]) for m in history["messages"]],
+                    [("user", "虚拟问题"), ("assistant", "虚拟答")])
+
+    def test_create_mode_parameter_matrix(self):
+        # mode is optional and defaults to virtual; a channel_id makes
+        # the session side_chat (mode omitted or explicit). The two
+        # contradictory pairs and an illegal mode are 422, never a
+        # silently different session than the caller asked for.
+        with muse_app() as (client, _):
+            context, socket, _ = hello(client, muse_id="juyan",
+                                       channels=CHANNELS[:1])
+            with context:
+                for path, payload in (
+                        ("/api/muse/sessions",
+                         {"muse_id": "juyan", "mode": "virtual"}),
+                        ("/api/muse/sessions", {"mode": "virtual"}),
+                        ("/api/muse/chats",
+                         {"muse_id": "juyan", "mode": "virtual"}),
+                        ("/api/muse/sessions", {})):
+                    made = client.post(path, headers=CHAT, json=payload)
+                    self.assertEqual(made.status_code, 201,
+                                     (path, payload, made.text))
+                    self.assertEqual(
+                        (made.json()["mode"], made.json()["channel_id"]),
+                        ("virtual", None), (path, payload))
+                for path, payload in (
+                        ("/api/muse/sessions",
+                         {"muse_id": "juyan", "mode": "side_chat",
+                          "channel_id": "side-1"}),
+                        ("/api/muse/sessions",
+                         {"mode": "side_chat", "channel_id": "side-1"}),
+                        ("/api/muse/chats",
+                         {"muse_id": "juyan", "mode": "side_chat",
+                          "channel_id": "side-1"}),
+                        ("/api/muse/chats",
+                         {"muse_id": "juyan", "channel_id": "side-1"})):
+                    made = client.post(path, headers=CHAT, json=payload)
+                    self.assertEqual(made.status_code, 201,
+                                     (path, payload, made.text))
+                    self.assertEqual(
+                        (made.json()["mode"], made.json()["channel_id"]),
+                        ("side_chat", "side-1"), (path, payload))
+                # side_chat without a channel: creating a new one is
+                # POST /api/muse/channels, and the 422 says so.
+                for path, payload in (
+                        ("/api/muse/sessions", {"mode": "side_chat"}),
+                        ("/api/muse/sessions",
+                         {"muse_id": "juyan", "mode": "side_chat"}),
+                        ("/api/muse/chats",
+                         {"muse_id": "juyan", "mode": "side_chat"})):
+                    refused = client.post(path, headers=CHAT, json=payload)
+                    self.assertEqual(refused.status_code, 422,
+                                     (path, payload, refused.text))
+                    self.assertIn("POST /api/muse/channels",
+                                  refused.json()["detail"])
+                for path, payload in (
+                        ("/api/muse/sessions",
+                         {"mode": "virtual", "channel_id": "side-1"}),
+                        ("/api/muse/chats",
+                         {"muse_id": "juyan", "mode": "virtual",
+                          "channel_id": "side-1"}),
+                        ("/api/muse/sessions", {"mode": "banana"}),
+                        ("/api/muse/chats",
+                         {"muse_id": "juyan", "mode": "banana"})):
+                    refused = client.post(path, headers=CHAT, json=payload)
+                    self.assertEqual(refused.status_code, 422,
+                                     (path, payload, refused.text))
+
+    def test_web_mode_picker_and_model_chip_static(self):
+        # Both Web entries ask virtual-vs-Side-Chat first (virtual
+        # preselected), claim a side chat through the channels
+        # endpoint, and never offer a model picker for a Muse chat
+        # (model_switch off hides the wrap; the toggle is guarded).
+        root = Path(__file__).resolve().parent.parent
+        console = (root / "web/assets/console-app.js").read_text(
+            encoding="utf-8")
+        shell = (root / "web/assets/shell.js").read_text(encoding="utf-8")
+        base_css = (root / "web/assets/console-base.css").read_text(
+            encoding="utf-8")
+        for source in (console, shell):
+            for text in ("虚拟会话", "Muse app 不可见，由主聊处理（默认）",
+                         "Side Chat", "绑定真实对话，隔离唤醒",
+                         "/api/muse/channels",
+                         "正在创建 Side Chat（池空时排队等待补池）…",
+                         "Muse 离线，无法创建 Side Chat",
+                         "mode:'virtual'"):
+                self.assertIn(text, source)
+        self.assertIn("choice:'virtual'", console)
+        self.assertIn("let selected = 'virtual'", shell)
+        self.assertIn(
+            "#main[data-native-chat]:not([data-cap-model-switch]) "
+            "#model-pick-wrap", base_css)
+        self.assertIn("!selectedCaps().model_switch", console)
+
     def test_message_frame_appends_dedupes_and_validates(self):
         with muse_app() as (client, _):
             context, socket, _ = hello(client, muse_id="juyan",

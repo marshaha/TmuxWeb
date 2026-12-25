@@ -1135,6 +1135,12 @@ struct PaneListView: View {
     @State private var dshArchiveChat: DSHSession?
     @State private var dshStopArchiveChat: DSHSession?
     @State private var openedDSH: DSHSession?
+    /// Muse new-chat mode choice (virtual vs Side Chat): the host
+    /// awaiting the pick, and the hosts whose Side Chat claim is
+    /// in flight (pool queue can take minutes; their + stays
+    /// disabled so the claim is not duplicated).
+    @State private var museNewChatHost: Host?
+    @State private var creatingMuseChannelHostIds: Set<String> = []
     @State private var importedChats: [ImportedChat] = []
     @State private var showImportShare = false
     @State private var removingImport: ImportedChat?
@@ -1379,6 +1385,13 @@ struct PaneListView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭提示")
+            }
+        }
+        if !creatingMuseChannelHostIds.isEmpty {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("正在创建 Side Chat（池空时排队等待补池）…")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         if let error {
@@ -1990,6 +2003,28 @@ struct PaneListView: View {
                 Button("取消", role: .cancel) { dshStopArchiveChat = nil }
             } message: {
                 Text("这个对话有正在进行的任务。归档会先停止它。")
+            }
+            .confirmationDialog("新建 Muse 对话",
+                                isPresented: Binding(
+                                    get: { museNewChatHost != nil },
+                                    set: { if !$0 { museNewChatHost = nil } }),
+                                titleVisibility: .visible) {
+                Button("虚拟会话") {
+                    if let host = museNewChatHost {
+                        museNewChatHost = nil
+                        museCreateVirtualChat(host: host)
+                    }
+                }
+                Button("Side Chat") {
+                    if let host = museNewChatHost {
+                        museNewChatHost = nil
+                        museCreateSideChat(host: host)
+                    }
+                }
+                Button("取消", role: .cancel) { museNewChatHost = nil }
+            } message: {
+                Text("虚拟会话：Muse app 不可见，由主聊处理（默认）\n"
+                     + "Side Chat：绑定真实对话，隔离唤醒")
             }
     }
 
@@ -2624,11 +2659,18 @@ struct PaneListView: View {
                                     path: "$HOME/workspace")
                             }
                         } label: {
-                            Image(systemName: "plus").font(.caption)
-                                .frame(width: 28, height: 28)
-                                .contentShape(Rectangle())
+                            Group {
+                                if creatingMuseChannelHostIds.contains(host.id) {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "plus").font(.caption)
+                                }
+                            }
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .disabled(creatingMuseChannelHostIds.contains(host.id))
                         .accessibilityLabel(host.isMuseHost
                                             ? "在 \(host.displayName) 新建对话"
                                             : "在 \(host.displayName) 新建会话")
@@ -3260,24 +3302,66 @@ struct PaneListView: View {
         }
     }
 
+    /// Muse host +: pick the mode first (virtual is the
+    /// default, listed first); cancel creates nothing.
     private func museNewChat(host: Host) {
+        guard !creatingMuseChannelHostIds.contains(host.id) else { return }
+        museNewChatHost = host
+    }
+
+    private func openFreshMuseChat(host: Host, sid: String) {
+        var fresh = DSHSession(id: "muse:" + sid,
+                               title: "新对话",
+                               managed: true)
+        fresh.provider = "muse"
+        fresh.workspace = host.displayName
+        fresh.museId = host.museId
+        fresh.museName = host.name
+        openedDSH = fresh
+    }
+
+    private func museCreateVirtualChat(host: Host) {
         Task {
             do {
                 let sid = try await client.museCreateSession(
                     museId: host.museId)
                 await load(refresh: true)
                 if let sid, !sid.isEmpty {
-                    var fresh = DSHSession(id: "muse:" + sid,
-                                           title: "新对话",
-                                           managed: true)
-                    fresh.provider = "muse"
-                    fresh.workspace = host.displayName
-                    fresh.museId = host.museId
-                    fresh.museName = host.name
-                    openedDSH = fresh
+                    openFreshMuseChat(host: host, sid: sid)
                 }
             } catch {
                 self.error = "Muse 操作失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Side Chat claim: the pool may be empty and queue for
+    /// minutes, so the + stays disabled with a progress row
+    /// until the chat opens or the claim fails (503 = Muse
+    /// offline, anything else surfaces its detail).
+    private func museCreateSideChat(host: Host) {
+        guard !creatingMuseChannelHostIds.contains(host.id) else { return }
+        creatingMuseChannelHostIds.insert(host.id)
+        error = nil
+        Task {
+            defer { creatingMuseChannelHostIds.remove(host.id) }
+            do {
+                let sid = try await client.museCreateChannel(
+                    museId: host.museId)
+                await load(refresh: true)
+                if let sid, !sid.isEmpty {
+                    openFreshMuseChat(host: host, sid: sid)
+                } else {
+                    self.error = "创建 Side Chat 失败：服务器未返回会话"
+                }
+            } catch let error as APIError {
+                if case .http(503, _) = error {
+                    self.error = "Muse 离线，无法创建 Side Chat"
+                } else {
+                    self.error = "创建 Side Chat 失败：\(error.localizedDescription)"
+                }
+            } catch {
+                self.error = "创建 Side Chat 失败：\(error.localizedDescription)"
             }
         }
     }
