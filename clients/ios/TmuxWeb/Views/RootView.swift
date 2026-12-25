@@ -1125,7 +1125,7 @@ struct PaneListView: View {
     @State private var pendingBotChat: PendingBotChat?
     @State private var botChatFailure: BotChatFailure?
     @State private var creatingBotChats: Set<String> = []
-    /// DSH sidebar management (web dshManage): one prompt /
+    /// Harness sidebar management (web harnessManage): one prompt /
     /// confirmation at a time, mirroring the web dialogs.
     @State private var dshNewWorkspacePath: String?
     @State private var dshRenameWorkspace: DSHWorkspace?
@@ -1925,11 +1925,12 @@ struct PaneListView: View {
                         if !title.isEmpty {
                             Task {
                                 do {
-                                    try await client.dshRenameSession(
+                                    try await client.chatRenameSession(
+                                        provider: chat.chatProvider,
                                         sid: chat.sid, title: title)
                                     await load(refresh: true)
                                 } catch {
-                                    self.error = "dsh 操作失败：\(error.localizedDescription)"
+                                    self.error = "\(chat.chatProvider.displayName) 操作失败：\(error.localizedDescription)"
                                 }
                             }
                         }
@@ -1960,7 +1961,7 @@ struct PaneListView: View {
                 Text("「\(dshRemoveWorkspace?.label ?? "")」只从列表移除：文件夹、文件和对话记录都会保留。"
                      + (count > 0 ? "其中 \(count) 个对话会回到「未指定工作区」。" : ""))
             }
-            .confirmationDialog("归档 dsh 对话",
+            .confirmationDialog("归档对话",
                                 isPresented: Binding(
                                     get: { dshArchiveChat != nil },
                                     set: { if !$0 { dshArchiveChat = nil } }),
@@ -1973,7 +1974,7 @@ struct PaneListView: View {
                 }
                 Button("取消", role: .cancel) { dshArchiveChat = nil }
             } message: {
-                Text("「\(dshArchiveChat?.displayTitle ?? "")」从列表隐藏，记录保留，可在 dsh 里恢复。")
+                Text("「\(dshArchiveChat?.displayTitle ?? "")」从列表隐藏，记录保留，可在 \(dshArchiveChat?.chatProvider.displayName ?? "dsh") 里恢复。")
             }
             .confirmationDialog("对话还在运行",
                                 isPresented: Binding(
@@ -2553,13 +2554,18 @@ struct PaneListView: View {
         ForEach(Array(hosts.prefix(shownHosts))) { host in
             let panes = filteredPanes(in: host)
             let dsh = filteredDSHSessions(host)
+            let muse = filteredMuseSessions(host)
             let hasDSH = !dsh.isEmpty
                 || (!isSearching && !(host.dshWorkspaces ?? []).isEmpty)
-            if !isSearching || !panes.isEmpty || hasDSH {
+            if !isSearching || !panes.isEmpty || hasDSH || !muse.isEmpty {
                 Section {
                     if isExpanded("host:\(host.id)", default: false) {
-                        // Web: dsh chats render before the tmux
-                        // sessions inside the host.
+                        // Muse sessions sit flat under their own
+                        // host row; dsh chats render before the
+                        // tmux sessions inside the host (web).
+                        ForEach(muse) { session in
+                            museChatRow(host: host, session: session)
+                        }
                         if hasDSH {
                             dshGroup(host: host, sessions: dsh)
                         }
@@ -2576,6 +2582,8 @@ struct PaneListView: View {
                     HStack(spacing: 6) {
                         Image(systemName: host.kind == "fed"
                               ? "point.3.connected.trianglepath.dotted"
+                              : host.kind == "chat"
+                              ? "bubble.left.and.bubble.right"
                               : "server.rack")
                             .font(.caption2).foregroundStyle(.secondary)
                             .frame(width: 22, height: 22)
@@ -2588,7 +2596,11 @@ struct PaneListView: View {
                             .accessibilityLabel(host.isOnline
                                                 ? "连接可达" : "连接不可达")
                         collapseHeader(key: "host:\(host.id)", title: host.displayName,
-                                       count: (host.panes ?? []).count,
+                                       count: (host.panes ?? []).count
+                                           + ((host.kind == "chat"
+                                               || host.isMuseHost)
+                                              ? (host.chatSessions ?? []).count
+                                              : 0),
                                        countText: host.listingState == "unavailable"
                                            ? "待获取" : nil,
                                        panes: panes,
@@ -2600,20 +2612,26 @@ struct PaneListView: View {
                         }
                         Spacer()
                         Button {
-                            // Server-row +: new session on this
-                            // host, defaulting to its
-                            // $HOME/workspace (server expands
-                            // $HOME on that host; editable).
-                            newSessionSeed = NewSessionSeed(
-                                hostId: host.id,
-                                path: "$HOME/workspace")
+                            if host.isMuseHost {
+                                museNewChat(host: host)
+                            } else {
+                                // Server-row +: new session on
+                                // this host, defaulting to its
+                                // $HOME/workspace (server expands
+                                // $HOME on that host; editable).
+                                newSessionSeed = NewSessionSeed(
+                                    hostId: host.id,
+                                    path: "$HOME/workspace")
+                            }
                         } label: {
                             Image(systemName: "plus").font(.caption)
                                 .frame(width: 28, height: 28)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("在 \(host.displayName) 新建会话")
+                        .accessibilityLabel(host.isMuseHost
+                                            ? "在 \(host.displayName) 新建对话"
+                                            : "在 \(host.displayName) 新建会话")
                         Button {
                             Task { await refreshHost(host) }
                         } label: {
@@ -3026,15 +3044,30 @@ struct PaneListView: View {
         }
     }
 
-    /// Search filter for dsh chats (web filters them as panes);
-    /// empty workspace groups only list outside search.
+    /// Search filter for harness chats (web filters them as
+    /// panes); empty workspace groups only list outside search.
     private func filteredDSHSessions(_ host: Host) -> [DSHSession] {
-        let sessions = host.chatSessions ?? []
+        filteredChatSessions(host, provider: .dsh)
+    }
+
+    private func filteredMuseSessions(_ host: Host) -> [DSHSession] {
+        filteredChatSessions(host, provider: .muse)
+    }
+
+    private func filteredChatSessions(_ host: Host,
+                                      provider: ChatProvider)
+        -> [DSHSession] {
+        let sessions = (host.chatSessions ?? []).filter {
+            $0.chatProvider == provider
+        }
         let terms = PaneContentSearch.terms(from: search)
         if terms.isEmpty { return sessions }
         return sessions.filter { session in
-            let hay = [session.displayTitle, session.workspace ?? "",
+            let hay = [session.displayTitle, session.baseTitle,
+                       session.workspace ?? "",
                        session.provider ?? "",
+                       session.museId ?? "", session.museName ?? "",
+                       host.id, host.displayName,
                        session.number.map { "#\($0)" } ?? ""]
                 .joined(separator: " ").lowercased()
             return PaneContentSearch.matches(hay, terms: terms)
@@ -3130,12 +3163,18 @@ struct PaneListView: View {
         }
     }
 
-    private func dshChatLabel(_ session: DSHSession) -> some View {
+    private func dshChatLabel(_ session: DSHSession,
+                              online: Bool? = nil) -> some View {
         HStack(spacing: 6) {
             Circle()
-                .fill(session.active == true ? Color.blue
-                      : Color.gray.opacity(0.5))
+                .fill(online.map {
+                    $0 ? Color.green : Color.gray.opacity(0.5)
+                } ?? (session.active == true ? Color.blue
+                      : Color.gray.opacity(0.5)))
                 .frame(width: 8, height: 8)
+                .accessibilityLabel(online.map {
+                    "\(session.museName ?? "Muse") \($0 ? "在线" : "离线")"
+                } ?? "")
             if let n = session.number {
                 Text("#\(n)").font(.caption.monospaced())
                     .foregroundStyle(.secondary)
@@ -3169,7 +3208,7 @@ struct PaneListView: View {
         .contextMenu {
             if session.managed == true {
                 Button {
-                    dshRenameText = session.displayTitle
+                    dshRenameText = session.baseTitle
                     dshRenameChat = session
                 } label: {
                     Label("改对话名", systemImage: "pencil")
@@ -3179,6 +3218,66 @@ struct PaneListView: View {
                 } label: {
                     Label("归档对话", systemImage: "archivebox")
                 }
+            }
+        }
+    }
+
+    /// Muse row: online dot, #N, title; rename/archive in the
+    /// long-press menu (same state as dsh, dispatched by
+    /// provider in the alerts).
+    @ViewBuilder
+    private func museChatRow(host: Host,
+                             session: DSHSession) -> some View {
+        HStack(spacing: 6) {
+            Group {
+                if isEmbedded {
+                    Button { openedDSH = session } label: {
+                        dshChatLabel(session, online: host.isOnline)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    NavigationLink {
+                        DSHChatView(api: client, session: session)
+                    } label: {
+                        dshChatLabel(session, online: host.isOnline)
+                    }
+                }
+            }
+        }
+        .padding(.leading, 18)
+        .contextMenu {
+            Button {
+                dshRenameText = session.baseTitle
+                dshRenameChat = session
+            } label: {
+                Label("改对话名", systemImage: "pencil")
+            }
+            Button(role: .destructive) {
+                dshArchiveChat = session
+            } label: {
+                Label("归档对话", systemImage: "archivebox")
+            }
+        }
+    }
+
+    private func museNewChat(host: Host) {
+        Task {
+            do {
+                let sid = try await client.museCreateSession(
+                    museId: host.museId)
+                await load(refresh: true)
+                if let sid, !sid.isEmpty {
+                    var fresh = DSHSession(id: "muse:" + sid,
+                                           title: "新对话",
+                                           managed: true)
+                    fresh.provider = "muse"
+                    fresh.workspace = host.displayName
+                    fresh.museId = host.museId
+                    fresh.museName = host.name
+                    openedDSH = fresh
+                }
+            } catch {
+                self.error = "Muse 操作失败：\(error.localizedDescription)"
             }
         }
     }
@@ -3204,14 +3303,18 @@ struct PaneListView: View {
     private func dshArchive(_ session: DSHSession, stop: Bool) {
         Task {
             do {
-                try await client.dshArchiveSession(sid: session.sid, stop: stop)
+                try await client.chatArchiveSession(
+                    provider: session.chatProvider,
+                    sid: session.sid, stop: stop)
                 await load(refresh: true)
             } catch {
-                // 423: still running — web asks before stopping.
-                if case let APIError.http(code, _) = error, code == 423, !stop {
+                // 423: still running — web asks before stopping
+                // (dsh only; Muse archive has no stop contract).
+                if session.chatProvider == .dsh,
+                   case let APIError.http(code, _) = error, code == 423, !stop {
                     dshStopArchiveChat = session
                 } else {
-                    self.error = "dsh 操作失败：\(error.localizedDescription)"
+                    self.error = "\(session.chatProvider.displayName) 操作失败：\(error.localizedDescription)"
                 }
             }
         }
@@ -3898,12 +4001,21 @@ struct PaneListView: View {
     private func jumpToNumber() {
         let digits = jumpText.trimmingCharacters(in: .whitespaces)
         jumpText = ""
-        guard let n = Int(digits),
-              let pane = allPanes.first(where: { $0.number == n }) else {
+        guard let n = Int(digits) else {
             error = "没有编号 \(digits) 的窗格"
             return
         }
-        openPane(pane)
+        if let pane = allPanes.first(where: { $0.number == n }) {
+            openPane(pane)
+            return
+        }
+        // Harness chats carry #N too (dsh / Muse).
+        if let chat = hosts.flatMap({ $0.chatSessions ?? [] })
+            .first(where: { $0.number == n }) {
+            openedDSH = chat
+            return
+        }
+        error = "没有编号 \(digits) 的窗格"
     }
 
     private func saveSessionRename() {
@@ -4016,7 +4128,9 @@ struct PaneListView: View {
             keys.append("host:\(host.id)")
             keys.append("dsh-groups:\(host.id)")
             for group in dshGroups(host: host,
-                                   sessions: host.chatSessions ?? []) {
+                                   sessions: (host.chatSessions ?? []).filter {
+                                       $0.chatProvider == .dsh
+                                   }) {
                 keys.append(group.key)
             }
             let panes = host.panes ?? []

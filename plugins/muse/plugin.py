@@ -1,0 +1,1067 @@
+"""Muse 直连: harness chats whose agents dial in.
+
+Each Muse daemon (clients/muse-link) holds one outbound WebSocket to
+``/api/muse/link`` and registers itself in its hello frame (``muse_id``,
+``name``, ``capabilities``); several Muses can be connected at once, and a
+reconnect with the same ``muse_id`` replaces the old connection. This plugin
+is the server end of those links. It owns the registry of known Muses, the
+chat directory the sidebar shows (one ``chat_hosts`` row per Muse, sessions
+addressed ``muse:<session>`` with globally unique session ids, the same shape
+the dsh plugin contributes), the message store behind the Chat view, and the
+relay surface (peers / ask / Courier) so other agents can address a Muse
+chat by its #N like any pane.
+
+Nothing is configured until a link token exists (plugin config ``token`` for
+a shared token, ``tokens`` for per-Muse tokens, or the ``MUSE_LINK_TOKEN``
+environment variable for a shared one): without one the link endpoint
+refuses, the sidebar is not decorated and the sessions endpoint is empty, so
+an install that never uses Muse sees no trace of it. With a shared token an
+unregistered ``muse_id`` registers itself on first hello; with per-Muse
+tokens the hello's ``muse_id`` must match the token it presented.
+
+Wire protocol (JSON frames). Daemon -> server: hello / delta / done / error /
+state / ack / ping. Server -> daemon: prompt / pong / hello_ok. Prompts are
+persisted in a queue before they are dispatched to the session's Muse, so a
+prompt sent while that Muse is offline is delivered, in order, on its next
+hello; an entry leaves the queue only on done/error. Delivery is
+at-least-once (an unacknowledged prompt is re-sent after a reconnect), so
+the daemon dedupes by prompt id.
+"""
+
+import asyncio
+from contextlib import suppress
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from fastapi import HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field, UUID4
+
+from plugin_api import Plugin
+
+SID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+MUSE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+MAX_MESSAGES = 500
+TITLE_MAX = 120
+TEXT_MAX = 100_000
+REPLY_MAX = 1_000_000
+DEFAULT_MUSE = "default"
+MAIN_SESSION = "main"
+MAIN_TITLE = "巨妍"
+OFFLINE_LABEL = "离线"
+QUEUED_LABEL = "已排队，等待 Muse 上线"
+
+
+class Prompt(BaseModel):
+    id: UUID4
+    text: str = Field(min_length=1, max_length=TEXT_MAX)
+
+
+class NewSession(BaseModel):
+    title: str | None = Field(default=None, max_length=TITLE_MAX)
+    muse_id: str | None = Field(default=None, max_length=64)
+
+
+class ChatCreate(BaseModel):
+    muse_id: str = Field(min_length=1, max_length=64)
+    title: str | None = Field(default=None, max_length=TITLE_MAX)
+
+
+class NewTitle(BaseModel):
+    title: str = Field(min_length=1, max_length=TITLE_MAX)
+
+
+class Courier:
+    """What the relay needs from a pane, for a chat that has no terminal: deliver one message."""
+
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def send(self, sid, text, submit=True, pane=None):
+        if not submit:
+            raise ValueError("Muse 对话没有输入框草稿，只能直接发送")
+        # Offline is not an error here: the prompt is queued durably and the
+        # session's Muse picks it up on its next hello.
+        self.plugin.from_worker(
+            self.plugin.submit(sid, text, source="relay"), 60)
+        return True
+
+
+class MuseLink(Plugin):
+    def setup(self, ctx):
+        self.ctx = ctx
+        self.log = ctx.log
+        self.loop = None
+        self.courier = Courier(self)
+        self.numbers = ctx.services.home_store.ensure_numbers if ctx.services.home_store else None
+        self.enabled = lambda: ctx.manager.is_enabled(ctx.name)
+        # Tests (and an operator who wants the store elsewhere) may point the
+        # JSON store at another directory through the plugin config; the
+        # default is the documented per-plugin data dir.
+        configured_dir = ctx.config.get("data_dir")
+        self.data_dir = Path(configured_dir) if configured_dir else ctx.data_dir
+        self.state_file = self.data_dir / "state.json"
+        self.muses = {}          # muse_id -> registry row (persisted)
+        self.connections = {}    # muse_id -> live WebSocket
+        self.sessions = {}
+        self.messages = {}
+        self.queue = []          # persisted prompt entries, in dispatch order
+        self.pending = {}        # prompt id -> queue entry (same dicts, plus runtime fields)
+        self.next_seq = {}
+        self.listeners = {}      # sid -> set of bounded asyncio.Queue (SSE readers)
+        self.event_listeners = set()  # bounded queues for /api/muse/events
+        self.labels = {}         # sid -> last state label from the daemon
+        self.daemon_running = set()
+        self.running_sids = set()
+        self.send_lock = asyncio.Lock()
+        self.write_lock = threading.Lock()
+        self.save_task = None
+        self.save_dirty = False
+        self.numbers_cache = {}
+        self._load()
+
+        def owner(request):
+            ctx.require_auth(request)
+            if not self.enabled():
+                raise HTTPException(404, "插件已关闭")
+
+        def configured():
+            if not self.configured():
+                raise HTTPException(503, "Muse 直连未配置")
+
+        def chat_write(request):
+            owner(request)
+            origin = request.headers.get("origin")
+            if (request.headers.get("sec-fetch-site") == "cross-site" or
+                    (origin and urlsplit(origin).netloc != request.headers.get("host")) or
+                    request.headers.get("x-tmuxweb-muse") != "chat"):
+                raise HTTPException(403, "请从当前 Chat 提交")
+
+        def session_or_404(sid):
+            row = self.sessions.get(sid) if SID.fullmatch(sid or "") else None
+            if row is None or row.get("archived"):
+                raise HTTPException(404, "Muse 会话不存在")
+            return row
+
+        def checked_muse_id(value):
+            if not value or not MUSE_ID.fullmatch(value):
+                raise HTTPException(422, "无效的 muse_id")
+            return value
+
+        async def create_chat(muse_id, title, register):
+            self.loop = asyncio.get_running_loop()
+            if register:
+                self._ensure_muse(muse_id)
+            sid = uuid4().hex[:12]
+            while sid in self.sessions:
+                sid = uuid4().hex[:12]
+            row = self._create_session(sid, title or "新对话", muse_id)
+            await self.save_now()
+            return {"session": sid, "pane": "muse:" + sid, "muse_id": muse_id,
+                    "muse_name": self._muse_name(muse_id), "title": row["title"]}
+
+        @ctx.app.get("/api/muse/sessions")
+        async def sessions(request: Request):
+            owner(request)
+            self.loop = asyncio.get_running_loop()
+            if not self.configured():
+                return {"items": [], "muses": [], "online": False}
+            return {"items": [self._item(row) for row in self._visible()],
+                    "muses": self._registry_rows(), "online": self.online}
+
+        @ctx.app.post("/api/muse/sessions", status_code=201)
+        async def add_session(request: Request, body: NewSession | None = None):
+            chat_write(request)
+            configured()
+            title = (body.title or "").strip() if body else ""
+            if body is not None and body.muse_id:
+                return await create_chat(checked_muse_id(body.muse_id), title, True)
+            muse_id, register = self._default_muse()
+            return await create_chat(muse_id, title, register)
+
+        @ctx.app.patch("/api/muse/sessions/{sid}")
+        async def rename_session(request: Request, sid: str, body: NewTitle):
+            chat_write(request)
+            configured()
+            row = session_or_404(sid)
+            if not body.title.strip():
+                raise HTTPException(422, "无效的名称")
+            row["title"] = body.title.strip()
+            await self.save_now()
+            return {"session": sid, "title": row["title"],
+                    "muse_id": row["muse_id"],
+                    "muse_name": self._muse_name(row["muse_id"])}
+
+        @ctx.app.delete("/api/muse/sessions/{sid}")
+        async def archive_session(request: Request, sid: str):
+            chat_write(request)
+            configured()
+            row = session_or_404(sid)
+            row["archived"] = True
+            await self.save_now()
+            return {"session": sid, "archived": True, "muse_id": row["muse_id"]}
+
+        @ctx.app.post("/api/muse/sessions/{sid}/messages")
+        async def send(request: Request, sid: str, prompt: Prompt):
+            chat_write(request)
+            configured()
+            session_or_404(sid)
+            if not prompt.text.strip():
+                raise HTTPException(422, "无效的消息")
+            self.loop = asyncio.get_running_loop()
+            return await self.submit(sid, prompt.text, source="chat",
+                                     prompt_id=str(prompt.id))
+
+        @ctx.app.get("/api/muse/sessions/{sid}/events")
+        async def events(request: Request, sid: str):
+            owner(request)
+            configured()
+            session_or_404(sid)
+            if sum(len(qs) for qs in self.listeners.values()) >= 64:
+                raise HTTPException(503, "实时连接已满")
+            self.loop = asyncio.get_running_loop()
+            return StreamingResponse(self.stream(sid), media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-store",
+                                              "X-Accel-Buffering": "no"})
+
+        # -- the chat.* protocol surface (see plugins/muse/README.md) ------
+        @ctx.app.post("/api/muse/chats", status_code=201)
+        async def chat_create(request: Request, body: ChatCreate):
+            chat_write(request)
+            configured()
+            return await create_chat(checked_muse_id(body.muse_id),
+                                     (body.title or "").strip(), True)
+
+        @ctx.app.get("/api/muse/chats")
+        async def chat_list(request: Request, muse_id: str = ""):
+            owner(request)
+            self.loop = asyncio.get_running_loop()
+            if not self.configured():
+                return {"items": [], "muses": [], "online": False}
+            if muse_id:
+                checked_muse_id(muse_id)
+            rows = [r for r in self._visible()
+                    if not muse_id or r["muse_id"] == muse_id]
+            muses = [m for m in self._registry_rows()
+                     if not muse_id or m["id"] == muse_id]
+            return {"items": [self._item(row) for row in rows],
+                    "muses": muses, "online": self.online}
+
+        @ctx.app.get("/api/muse/chats/{sid}/history")
+        async def chat_history(request: Request, sid: str,
+                               before: int | None = None,
+                               limit: int = Query(default=100, ge=1, le=MAX_MESSAGES)):
+            owner(request)
+            configured()
+            row = session_or_404(sid)
+            rows = self._snapshot_frame(sid)["messages"]
+            if before is not None:
+                rows = [m for m in rows if m["seq"] < before]
+            page = rows[-limit:]
+            return {"session": sid, "muse_id": row["muse_id"],
+                    "muse_name": self._muse_name(row["muse_id"]),
+                    "messages": page, "has_more": len(rows) > len(page),
+                    "next_before": page[0]["seq"] if page and len(rows) > len(page) else None}
+
+        @ctx.app.post("/api/muse/chats/{sid}/send")
+        async def chat_send(request: Request, sid: str, prompt: Prompt):
+            chat_write(request)
+            configured()
+            session_or_404(sid)
+            if not prompt.text.strip():
+                raise HTTPException(422, "无效的消息")
+            self.loop = asyncio.get_running_loop()
+            return await self.submit(sid, prompt.text, source="chat",
+                                     prompt_id=str(prompt.id))
+
+        @ctx.app.get("/api/muse/events")
+        async def status_events(request: Request):
+            owner(request)
+            configured()
+            if len(self.event_listeners) >= 64:
+                raise HTTPException(503, "实时连接已满")
+            self.loop = asyncio.get_running_loop()
+            return StreamingResponse(self.stream_events(),
+                                     media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-store",
+                                              "X-Accel-Buffering": "no"})
+
+        @ctx.app.websocket("/api/muse/link")
+        async def link(websocket: WebSocket):
+            await self._link(websocket)
+
+    # -- configuration -----------------------------------------------------
+    @property
+    def online(self):
+        return bool(self.connections)
+
+    def _shared_token(self):
+        configured = self.ctx.config.get("token")
+        if isinstance(configured, str) and configured.strip():
+            return configured.strip()
+        return (os.environ.get("MUSE_LINK_TOKEN") or "").strip()
+
+    def _muse_tokens(self):
+        raw = self.ctx.config.get("tokens")
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): v.strip() for k, v in raw.items()
+                if MUSE_ID.fullmatch(str(k)) and isinstance(v, str) and v.strip()}
+
+    def configured(self):
+        return bool(self._shared_token() or self._muse_tokens())
+
+    def _token_known(self, provided):
+        """True if the presented token is the shared one or some Muse's own.
+
+        Checked before accept so a plainly wrong token is refused at the
+        handshake; which Muse it belongs to is verified against the hello.
+        """
+        if not provided:
+            return False
+        shared = self._shared_token()
+        if shared and hmac.compare_digest(provided, shared):
+            return True
+        return any(hmac.compare_digest(provided, token)
+                   for token in self._muse_tokens().values())
+
+    def _token_authorized(self, muse_id, provided):
+        shared = self._shared_token()
+        if shared and hmac.compare_digest(provided, shared):
+            return True
+        own = self._muse_tokens().get(muse_id)
+        return bool(own) and hmac.compare_digest(provided, own)
+
+    # -- registry ------------------------------------------------------------
+    def _muse_name(self, muse_id):
+        row = self.muses.get(muse_id)
+        if row and row.get("name"):
+            return row["name"]
+        return MAIN_TITLE if muse_id == DEFAULT_MUSE else muse_id
+
+    def _ensure_muse(self, muse_id, name=None, capabilities=None):
+        row = self.muses.get(muse_id)
+        if row is None:
+            row = {"id": muse_id, "name": name or self._muse_name(muse_id),
+                   "online": False, "last_seen": 0, "capabilities": {}}
+            self.muses[muse_id] = row
+        if name:
+            row["name"] = str(name)[:TITLE_MAX]
+        if isinstance(capabilities, (dict, list)):
+            row["capabilities"] = capabilities
+        row["online"] = muse_id in self.connections
+        return row
+
+    def _registry_rows(self):
+        ids = set(self.muses) | {r["muse_id"] for r in self.sessions.values()}
+        rows = []
+        for muse_id in ids:
+            row = self.muses.get(muse_id) or {}
+            rows.append({"id": muse_id, "name": self._muse_name(muse_id),
+                         "online": muse_id in self.connections,
+                         "last_seen": row.get("last_seen") or 0,
+                         "capabilities": row.get("capabilities") or {}})
+        return sorted(rows, key=lambda r: (r["id"] != DEFAULT_MUSE, r["name"], r["id"]))
+
+    def _default_muse(self):
+        """Where a session created without a muse_id lands.
+
+        The owner of the main session if there is one, else the only
+        registered Muse, else an unregistered default that the first daemon
+        to hello adopts (the single-Muse behaviour from before the registry).
+        """
+        main = self.sessions.get(MAIN_SESSION)
+        if main is not None and not main.get("archived"):
+            return main["muse_id"], main["muse_id"] in self.muses
+        if len(self.muses) == 1:
+            return next(iter(self.muses)), True
+        if self.muses:
+            online = [m for m in self.muses if m in self.connections]
+            return sorted(online or self.muses)[0], True
+        return DEFAULT_MUSE, False
+
+    def _adopt_default_sessions(self, muse_id):
+        """First explicit Muse inherits sessions queued for the implicit default."""
+        if muse_id == DEFAULT_MUSE or DEFAULT_MUSE in self.muses:
+            return False
+        orphans = [r for r in self.sessions.values() if r["muse_id"] == DEFAULT_MUSE]
+        if not orphans:
+            return False
+        for row in orphans:
+            row["muse_id"] = muse_id
+        for entry in self.queue:
+            if entry["muse_id"] == DEFAULT_MUSE:
+                entry["muse_id"] = muse_id
+        return any(r["id"] == MAIN_SESSION for r in orphans)
+
+    @staticmethod
+    def _default_sid(muse_id):
+        if muse_id in (DEFAULT_MUSE, MAIN_SESSION):
+            return MAIN_SESSION
+        candidate = muse_id + "-main"
+        if len(candidate) <= 128:
+            return candidate
+        digest = hashlib.sha1(muse_id.encode()).hexdigest()[:12]
+        return muse_id[:100] + "-" + digest
+
+    # -- store -------------------------------------------------------------
+    def _load(self):
+        try:
+            raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            self.log.warning("muse: unreadable state file, starting empty", exc_info=True)
+            with suppress(OSError):
+                os.replace(self.state_file,
+                           self.state_file.with_suffix(".json.bad"))
+            return
+        if not isinstance(raw, dict):
+            return
+        for muse_id, row in (raw.get("muses") or {}).items():
+            if MUSE_ID.fullmatch(str(muse_id)) and isinstance(row, dict):
+                self.muses[muse_id] = {
+                    "id": muse_id,
+                    "name": str(row.get("name") or muse_id)[:TITLE_MAX],
+                    # No daemon is connected at boot; hello re-registers it.
+                    "online": False,
+                    "last_seen": float(row.get("last_seen") or 0),
+                    "capabilities": row.get("capabilities")
+                    if isinstance(row.get("capabilities"), (dict, list)) else {},
+                }
+        for sid, row in (raw.get("sessions") or {}).items():
+            if SID.fullmatch(str(sid)) and isinstance(row, dict):
+                muse_id = row.get("muse_id")
+                self.sessions[sid] = {
+                    "id": sid,
+                    "muse_id": muse_id if isinstance(muse_id, str)
+                               and MUSE_ID.fullmatch(muse_id) else DEFAULT_MUSE,
+                    "title": str(row.get("title") or sid)[:TITLE_MAX],
+                    "created": float(row.get("created") or 0),
+                    "archived": bool(row.get("archived")),
+                    "running": False,
+                }
+        for sid, rows in (raw.get("messages") or {}).items():
+            if sid in self.sessions and isinstance(rows, list):
+                self.messages[sid] = [m for m in rows if isinstance(m, dict)][-MAX_MESSAGES:]
+        for sid in self.sessions:
+            self.messages.setdefault(sid, [])
+            seqs = [m.get("seq") for m in self.messages[sid] if isinstance(m.get("seq"), int)]
+            stored = (raw.get("next_seq") or {}).get(sid)
+            self.next_seq[sid] = max(stored if isinstance(stored, int) else 1,
+                                     max(seqs or [0]) + 1)
+        for entry in raw.get("queue") or []:
+            if not isinstance(entry, dict):
+                continue
+            sid, pid = entry.get("session"), entry.get("id")
+            if sid not in self.sessions or not isinstance(pid, str) or pid in self.pending:
+                continue
+            restored = {
+                "id": pid, "session": sid,
+                "muse_id": self.sessions[sid]["muse_id"],
+                "text": str(entry.get("text") or ""),
+                "source": entry.get("source") or "chat",
+                "caller": entry.get("caller") or "",
+                # Sent-but-unfinished before a restart is re-dispatched on the
+                # next hello; the daemon dedupes by prompt id.
+                "status": "queued", "at": float(entry.get("at") or time.time()),
+                "seq": entry.get("seq") if isinstance(entry.get("seq"), int)
+                       else self._alloc_seq(sid),
+                "dispatched": False, "accumulated": "", "future": None,
+            }
+            self.queue.append(restored)
+            self.pending[pid] = restored
+
+    def _snapshot_json(self):
+        for sid, row in self.sessions.items():
+            row["running"] = sid in self.running_sids
+        for muse_id, row in self.muses.items():
+            row["online"] = muse_id in self.connections
+        return json.dumps({
+            "version": 2,
+            "muses": self.muses,
+            "sessions": self.sessions,
+            "messages": self.messages,
+            "queue": [{k: e[k] for k in
+                       ("id", "session", "muse_id", "text", "source", "caller",
+                        "status", "at", "seq")}
+                      for e in self.queue],
+            "next_seq": self.next_seq,
+        }, ensure_ascii=False)
+
+    def _write(self, text):
+        with self.write_lock:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            temporary = self.state_file.with_suffix(".json.tmp")
+            with open(temporary, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            temporary.chmod(0o600)
+            os.replace(temporary, self.state_file)
+
+    async def save_now(self):
+        await asyncio.to_thread(self._write, self._snapshot_json())
+
+    def schedule_save(self):
+        """Coalesce bursts (state/ack/done) into one write; deltas never save."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self.save_task is not None and not self.save_task.done():
+            self.save_dirty = True
+            return
+
+        async def debounced():
+            await asyncio.sleep(0.15)
+            while True:
+                self.save_dirty = False
+                try:
+                    await self.save_now()
+                except OSError:
+                    self.log.warning("muse: could not persist state", exc_info=True)
+                if not self.save_dirty:
+                    return
+                await asyncio.sleep(0.15)
+
+        self.save_task = asyncio.create_task(debounced())
+
+    # -- sessions ----------------------------------------------------------
+    def _create_session(self, sid, title, muse_id):
+        row = {"id": sid, "muse_id": muse_id, "title": title[:TITLE_MAX],
+               "created": time.time(), "archived": False, "running": False}
+        self.sessions[sid] = row
+        self.messages.setdefault(sid, [])
+        self.next_seq.setdefault(sid, 1)
+        self.publish_event({"type": "session.created", "session": sid,
+                            "muse_id": muse_id,
+                            "muse_name": self._muse_name(muse_id),
+                            "title": row["title"]})
+        return row
+
+    def _visible(self):
+        rows = [r for r in self.sessions.values() if not r.get("archived")]
+        return sorted(rows, key=lambda r: (self._muse_name(r["muse_id"]),
+                                           r["id"] != MAIN_SESSION, r["created"]))
+
+    def _blank(self, sid):
+        return not self.messages.get(sid) and not any(
+            e["session"] == sid for e in self.pending.values())
+
+    def _item(self, row):
+        return {"id": row["id"], "title": row["title"],
+                "muse_id": row["muse_id"],
+                "muse_name": self._muse_name(row["muse_id"]),
+                "running": row["id"] in self.running_sids,
+                "blank": self._blank(row["id"]),
+                "online": row["muse_id"] in self.connections}
+
+    def _alloc_seq(self, sid):
+        seq = self.next_seq.get(sid, 1)
+        self.next_seq[sid] = seq + 1
+        return seq
+
+    def _append_message(self, sid, message):
+        rows = self.messages.setdefault(sid, [])
+        rows.append(message)
+        rows.sort(key=lambda m: m["seq"])
+        del rows[:-MAX_MESSAGES]
+
+    def _refresh_running(self, sid):
+        running = sid in self.daemon_running or any(
+            e["session"] == sid and e["dispatched"] for e in self.pending.values())
+        if running:
+            self.running_sids.add(sid)
+        else:
+            self.running_sids.discard(sid)
+        return running
+
+    def _state_frame(self, sid, label=None):
+        muse_id = self.sessions[sid]["muse_id"]
+        if muse_id not in self.connections:
+            return {"type": "state", "running": False,
+                    "label": label if label is not None else OFFLINE_LABEL}
+        return {"type": "state", "running": sid in self.running_sids,
+                "label": label if label is not None else self.labels.get(sid, "")}
+
+    def publish_state(self, sid, label=None):
+        frame = self._state_frame(sid, label)
+        self.publish(sid, frame)
+        row = self.sessions[sid]
+        self.publish_event({"type": "session.state", "session": sid,
+                            "muse_id": row["muse_id"],
+                            "muse_name": self._muse_name(row["muse_id"]),
+                            "running": frame["running"],
+                            "state": "running" if frame["running"] else "idle",
+                            "label": frame["label"]})
+
+    def _snapshot_frame(self, sid):
+        rows = [dict(m) for m in self.messages.get(sid, [])]
+        # A turn still streaming is part of the snapshot (its seq was
+        # pre-allocated at submit), so a late reader sees the partial reply
+        # and the deltas that follow continue it.
+        for entry in self.pending.values():
+            if entry["session"] == sid and entry["accumulated"]:
+                rows.append({"seq": entry["seq"], "role": "assistant",
+                             "text": entry["accumulated"], "at": entry["at"],
+                             "id": entry["id"]})
+        rows.sort(key=lambda m: m["seq"])
+        return {"type": "snapshot", "messages": rows[-MAX_MESSAGES:]}
+
+    # -- SSE fan-out ---------------------------------------------------------
+    def publish(self, sid, frame):
+        for queue in list(self.listeners.get(sid, ())):
+            if not queue.full():
+                queue.put_nowait(frame)
+            elif frame["type"] == "delta":
+                continue  # a slow reader drops deltas; done carries the full text
+            else:
+                while not queue.empty():
+                    queue.get_nowait()
+                queue.put_nowait(self._snapshot_frame(sid))
+                # The snapshot already contains a settled message; the frame
+                # and state follow as room allows (real queues hold 64).
+                for extra in (frame, self._state_frame(sid)):
+                    if not queue.full():
+                        queue.put_nowait(extra)
+
+    def publish_event(self, frame):
+        frame.setdefault("at", time.time())
+        for queue in list(self.event_listeners):
+            if not queue.full():
+                queue.put_nowait(frame)
+            elif frame["type"] == "message.delta":
+                continue
+            else:
+                while not queue.empty():
+                    queue.get_nowait()
+                queue.put_nowait(self._events_snapshot())
+                if not queue.full():
+                    queue.put_nowait(frame)
+
+    def _events_snapshot(self):
+        return {"type": "snapshot", "muses": self._registry_rows(),
+                "sessions": [self._item(r) for r in self._visible()],
+                "at": time.time()}
+
+    async def stream(self, sid):
+        queue = asyncio.Queue(maxsize=64)
+        self.listeners.setdefault(sid, set()).add(queue)
+        snapshot = self._snapshot_frame(sid)
+        settled = {m["seq"] for m in self.messages.get(sid, [])}
+        try:
+            yield "retry: 5000\n\n"
+            yield "data: " + json.dumps(snapshot, ensure_ascii=False,
+                                         separators=(",", ":")) + "\n\n"
+            yield "data: " + json.dumps(self._state_frame(sid), ensure_ascii=False,
+                                         separators=(",", ":")) + "\n\n"
+            async for item in self._queued(queue):
+                if item is None:
+                    yield ": keepalive\n\n"
+                    continue
+                if (item["type"] == "message"
+                        and item["message"]["seq"] in settled):
+                    continue  # already in the snapshot this reader started from
+                yield "data: " + json.dumps(item, ensure_ascii=False,
+                                             separators=(",", ":")) + "\n\n"
+        finally:
+            readers = self.listeners.get(sid)
+            if readers is not None:
+                readers.discard(queue)
+                if not readers:
+                    self.listeners.pop(sid, None)
+
+    async def stream_events(self):
+        queue = asyncio.Queue(maxsize=64)
+        self.event_listeners.add(queue)
+        try:
+            yield "retry: 5000\n\n"
+            yield "data: " + json.dumps(self._events_snapshot(),
+                                         ensure_ascii=False,
+                                         separators=(",", ":")) + "\n\n"
+            async for item in self._queued(queue):
+                if item is None:
+                    yield ": keepalive\n\n"
+                    continue
+                yield "data: " + json.dumps(item, ensure_ascii=False,
+                                             separators=(",", ":")) + "\n\n"
+        finally:
+            self.event_listeners.discard(queue)
+
+    async def _queued(self, queue):
+        idle = 0
+        while True:
+            try:
+                item = await asyncio.wait_for(queue.get(), 1)
+                idle = 0
+            except asyncio.TimeoutError:
+                if not self.enabled():
+                    return
+                idle += 1
+                if idle >= 15:
+                    idle = 0
+                    yield None  # keepalive marker, handled by callers below
+                continue
+            if not self.enabled():
+                return
+            yield item
+
+    # -- prompts -------------------------------------------------------------
+    async def submit(self, sid, text, source="chat", caller="",
+                     prompt_id=None, waiter=None):
+        """Persist the user message + queue entry, then dispatch if online.
+
+        Never blocks on the daemon: the reply arrives as delta/done frames.
+        """
+        self.loop = asyncio.get_running_loop()
+        pid = prompt_id or str(uuid4())
+        existing = self.pending.get(pid)
+        if existing is not None:
+            return {"queued": not existing["dispatched"], "id": pid}
+        if any(m.get("id") == pid and m.get("role") == "user"
+               for m in self.messages.get(sid, [])):
+            return {"queued": False, "id": pid}  # a client retry of a settled send
+        row = self.sessions[sid]
+        now = time.time()
+        user = {"seq": self._alloc_seq(sid), "role": "user", "text": text,
+                "at": now, "id": pid}
+        self._append_message(sid, user)
+        entry = {"id": pid, "session": sid, "muse_id": row["muse_id"],
+                 "text": text, "source": source, "caller": caller,
+                 "status": "queued", "at": now,
+                 "seq": self._alloc_seq(sid), "dispatched": False,
+                 "accumulated": "", "future": waiter}
+        self.queue.append(entry)
+        self.pending[pid] = entry
+        await self.save_now()  # the user message is durable before anyone sees it
+        self.publish(sid, {"type": "message", "message": user})
+        dispatched = await self._dispatch(entry)
+        self.publish_state(sid, None if dispatched or row["muse_id"] in self.connections
+                           else QUEUED_LABEL)
+        return {"queued": not dispatched, "id": pid}
+
+    async def _dispatch(self, entry):
+        muse_id = entry["muse_id"]
+        websocket = self.connections.get(muse_id)
+        if websocket is None:
+            return False
+        frame = {"type": "prompt", "session": entry["session"], "id": entry["id"],
+                 "text": entry["text"], "source": entry["source"],
+                 "caller": entry["caller"]}
+        try:
+            async with self.send_lock:
+                await websocket.send_json(frame)
+        except Exception:
+            self._connection_lost(muse_id, websocket)
+            return False
+        entry["dispatched"] = True
+        if self.labels.get(entry["session"]) == QUEUED_LABEL:
+            self.labels[entry["session"]] = ""
+        self._refresh_running(entry["session"])
+        return True
+
+    async def ask(self, sid, text, timeout):
+        """Send one message and return the chat's reply once its turn ends.
+
+        The session's Muse may be offline: the prompt queues and the wait
+        covers it coming back within ``timeout``.
+        """
+        row = self.sessions.get(sid)
+        if row is None or row.get("archived"):
+            raise HTTPException(404, "没有这个 Muse 对话（可能已归档）")
+        if sid in self.running_sids:
+            raise HTTPException(409, "这个 Muse 对话正在运行，稍后再问")
+        waiter = asyncio.get_running_loop().create_future()
+        # A reply that lands after the timeout must not log as unretrieved.
+        waiter.add_done_callback(
+            lambda done: None if done.cancelled() else done.exception())
+        await self.submit(sid, text, source="relay", waiter=waiter)
+        try:
+            return await asyncio.wait_for(asyncio.shield(waiter), timeout)
+        except asyncio.TimeoutError as exc:
+            raise TimeoutError("Muse 对话没有在限定时间内答完") from exc
+
+    def from_worker(self, coroutine, timeout):
+        """Run one of this plugin's coroutines from a worker thread and wait for it."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            if self.loop is not None:
+                return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result(timeout)
+        coroutine.close()
+        raise HTTPException(503, "Muse 还没有就绪，请稍后重试")
+
+    def relay_target(self, ref):
+        """(transport, session, pane, host) for a relay addressed to ``muse:<session>``. Runs on a worker."""
+        sid = ref[5:]
+        if not self.enabled() or not self.configured() or not SID.fullmatch(sid):
+            raise HTTPException(404, "没有这个 Muse 对话")
+        row = self.sessions.get(sid)
+        if row is None or row.get("archived"):
+            raise HTTPException(404, "没有这个 Muse 对话（可能已归档）")
+        name = self._muse_name(row["muse_id"])
+        pane = dict(id=ref, provider="muse", command="muse", title=row["title"],
+                    active=sid in self.running_sids,
+                    muse_id=row["muse_id"], muse_name=name)
+        return self.courier, sid, pane, name
+
+    async def _numbers(self, refs):
+        """home_store numbers, cached: hosts decoration must not do IO per read."""
+        missing = [ref for ref in refs if ref not in self.numbers_cache]
+        if missing and self.numbers is not None:
+            found = await asyncio.to_thread(self.numbers, missing)
+            self.numbers_cache.update(found)
+        return {ref: self.numbers_cache[ref] for ref in refs
+                if ref in self.numbers_cache}
+
+    async def peers(self):
+        """The chats as relay peers, from the directory already in memory."""
+        if not self.enabled() or not self.configured():
+            return []
+        rows = self._visible()
+        numbers = await self._numbers(["muse:" + r["id"] for r in rows])
+        peers = []
+        for row in rows:
+            number = numbers.get("muse:" + row["id"])
+            if not number:
+                continue
+            name = self._muse_name(row["muse_id"])
+            title = row["title"] if row["title"] == name else "%s · %s" % (name, row["title"])
+            peers.append(dict(
+                id="muse:" + row["id"], number=number, handle="#%s" % number,
+                host_name=name, target=name, provider="muse",
+                muse_id=row["muse_id"], muse_name=name,
+                status=("offline" if row["muse_id"] not in self.connections else
+                        "working" if row["id"] in self.running_sids else "idle"),
+                path="", title=title))
+        return peers
+
+    async def with_chat_sessions(self, snapshot):
+        """Decorate the owner-facing directory only: one chat_hosts row per
+        Muse, appended after any row dsh already added. Pure memory after
+        the first number lookup."""
+        if not self.enabled() or not self.configured():
+            return snapshot
+        rows = self._visible()
+        numbers = await self._numbers(["muse:" + r["id"] for r in rows])
+        registry = self._registry_rows()
+        if not registry:
+            registry = [{"id": DEFAULT_MUSE, "name": "Muse", "online": False,
+                         "last_seen": 0, "capabilities": {}}]
+        hosts = [h for h in (snapshot.get("chat_hosts") or [])
+                 if h.get("id") != "muse" and not str(h.get("id", "")).startswith("muse:")]
+        for muse in registry:
+            muse_id, name = muse["id"], muse["name"]
+            sessions = [dict(id="muse:" + r["id"], session="muse", title=r["title"],
+                             command="muse",
+                             **({"number": numbers["muse:" + r["id"]]}
+                                if numbers.get("muse:" + r["id"]) else {}),
+                             provider="muse", target=name, path="",
+                             workspace=name, workspace_id="muse:" + muse_id,
+                             muse_id=muse_id, muse_name=name,
+                             active=r["id"] in self.running_sids, managed=True,
+                             capabilities={"terminal": False})
+                        for r in rows if r["muse_id"] == muse_id]
+            hosts.append(dict(id="muse:" + muse_id, name=name, kind="chat",
+                              status="online" if muse["online"] else "offline",
+                              panes=[], chat_sessions=sessions))
+        return dict(snapshot, chat_hosts=hosts)
+
+    # -- the daemon links ------------------------------------------------------
+    async def _link(self, websocket):
+        if not self.enabled():
+            await websocket.close(code=4404)
+            return
+        if not self.configured():
+            # WebSocket has no HTTP status once upgraded; 4503 is this
+            # codebase's "not configured / unavailable" close (cf. fed socket).
+            await websocket.close(code=4503)
+            return
+        provided = websocket.headers.get("x-muse-link-token", "")
+        if not self._token_known(provided):
+            await websocket.close(code=4401)
+            return
+        await websocket.accept()
+        self.loop = asyncio.get_running_loop()
+        try:
+            hello = await asyncio.wait_for(websocket.receive_json(), 10)
+        except Exception:
+            with suppress(Exception):
+                await websocket.close(code=4400)
+            return
+        if not isinstance(hello, dict) or hello.get("type") != "hello":
+            with suppress(Exception):
+                await websocket.close(code=4400)
+            return
+        muse_id = hello.get("muse_id") or DEFAULT_MUSE
+        if not isinstance(muse_id, str) or not MUSE_ID.fullmatch(muse_id):
+            with suppress(Exception):
+                await websocket.close(code=4400)
+            return
+        if not self._token_authorized(muse_id, provided):
+            with suppress(Exception):
+                await websocket.close(code=4401)
+            return
+        name = str(hello.get("name") or hello.get("agent") or "")[:TITLE_MAX]
+        adopted_main = self._adopt_default_sessions(muse_id)
+        registry = self._ensure_muse(muse_id, name or None,
+                                     hello.get("capabilities"))
+        registry["last_seen"] = time.time()
+        default_sid = self._default_sid(muse_id)
+        if not adopted_main and default_sid not in self.sessions:
+            title = registry["name"] if muse_id != DEFAULT_MUSE else MAIN_TITLE
+            self._create_session(default_sid, title, muse_id)
+        previous = self.connections.get(muse_id)
+        self.connections[muse_id] = websocket
+        registry["online"] = True
+        if previous is not None and previous is not websocket:
+            with suppress(Exception):
+                await previous.close(code=4409)
+        try:
+            queued = [e for e in self.queue if e["muse_id"] == muse_id]
+            async with self.send_lock:
+                await websocket.send_json({"type": "hello_ok", "queued": len(queued)})
+            self.publish_event({"type": "muse.online", "muse_id": muse_id,
+                                "name": registry["name"],
+                                "capabilities": registry["capabilities"]})
+            self.schedule_save()
+            for entry in queued:
+                if entry["id"] in self.pending and not await self._dispatch(entry):
+                    break
+            for row in self._visible():
+                if row["muse_id"] == muse_id:
+                    self.publish_state(row["id"])
+            while True:
+                frame = await websocket.receive_json()
+                if isinstance(frame, dict):
+                    await self._frame(muse_id, websocket, frame)
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            self.log.warning("muse: link for %s ended with error", muse_id,
+                             exc_info=True)
+        finally:
+            self._connection_lost(muse_id, websocket)
+
+    def _connection_lost(self, muse_id, websocket):
+        if self.connections.get(muse_id) is not websocket:
+            return  # a newer link for this Muse already replaced this one
+        del self.connections[muse_id]
+        registry = self.muses.get(muse_id)
+        if registry is not None:
+            registry["online"] = False
+            registry["last_seen"] = time.time()
+        rows = [r for r in self.sessions.values() if r["muse_id"] == muse_id]
+        for row in rows:
+            self.daemon_running.discard(row["id"])
+            self.running_sids.discard(row["id"])
+        for entry in self.queue:
+            if entry["muse_id"] == muse_id:
+                entry["dispatched"] = False
+                entry["status"] = "queued"
+        self.publish_event({"type": "muse.offline", "muse_id": muse_id,
+                            "name": self._muse_name(muse_id),
+                            "last_seen": registry["last_seen"] if registry else time.time()})
+        for row in rows:
+            if not row.get("archived"):
+                self.publish_state(row["id"])
+        self.schedule_save()
+
+    async def _frame(self, muse_id, websocket, frame):
+        kind = frame.get("type")
+        registry = self.muses.get(muse_id)
+        if registry is not None:
+            registry["last_seen"] = time.time()
+        if kind == "ping":
+            with suppress(Exception):
+                async with self.send_lock:
+                    await websocket.send_json({"type": "pong"})
+            return
+        if kind == "ack":
+            entry = self.pending.get(frame.get("id"))
+            if entry is not None and entry["muse_id"] == muse_id \
+                    and entry["status"] != "sent":
+                entry["status"] = "sent"
+                self.schedule_save()
+            return
+        sid = frame.get("session")
+        row = self.sessions.get(sid) if isinstance(sid, str) else None
+        if row is None or row["muse_id"] != muse_id:
+            return  # a Muse only speaks for its own sessions
+        if kind == "state":
+            if frame.get("running"):
+                self.daemon_running.add(sid)
+            else:
+                self.daemon_running.discard(sid)
+            label = frame.get("label")
+            self.labels[sid] = str(label)[:200] if label else ""
+            self._refresh_running(sid)
+            self.publish_state(sid)
+            self.schedule_save()
+        elif kind == "delta":
+            entry = self.pending.get(frame.get("id"))
+            text = frame.get("text")
+            if entry is None or entry["session"] != sid or not isinstance(text, str):
+                return
+            room = REPLY_MAX - len(entry["accumulated"])
+            if room > 0:
+                entry["accumulated"] += text[:room]
+            self.publish(sid, {"type": "delta", "id": entry["id"], "text": text})
+            self.publish_event({"type": "message.delta", "session": sid,
+                                "muse_id": muse_id,
+                                "muse_name": self._muse_name(muse_id),
+                                "id": entry["id"], "text": text[:500],
+                                "text_length": len(text)})
+        elif kind in ("done", "error"):
+            entry = self.pending.pop(frame.get("id"), None)
+            if entry is None or entry["session"] != sid:
+                if entry is not None:
+                    self.pending[entry["id"]] = entry
+                return
+            self.queue = [e for e in self.queue if e is not entry]
+            if kind == "done":
+                text = frame.get("text")
+                final = text if isinstance(text, str) else entry["accumulated"]
+                message = {"seq": entry["seq"], "role": "assistant",
+                           "text": final[:REPLY_MAX], "at": time.time(),
+                           "id": entry["id"]}
+            else:
+                error = str(frame.get("error") or "Muse 出错")[:2000]
+                message = {"seq": entry["seq"], "role": "assistant",
+                           "text": entry["accumulated"], "at": time.time(),
+                           "id": entry["id"], "error": error}
+            self._append_message(sid, message)
+            if not any(e["session"] == sid and e["dispatched"]
+                       for e in self.pending.values()):
+                # done/error ends the turn even if the daemon's state frame
+                # saying so never arrives.
+                self.daemon_running.discard(sid)
+            self._refresh_running(sid)
+            if not any(e["session"] == sid for e in self.pending.values()):
+                self.labels[sid] = ""
+            self.publish(sid, {"type": "message", "message": message})
+            self.publish_event({"type": "message.done", "session": sid,
+                                "muse_id": muse_id,
+                                "muse_name": self._muse_name(muse_id),
+                                "id": entry["id"], "seq": message["seq"],
+                                "text": message["text"][:500],
+                                "text_length": len(message["text"]),
+                                **({"error": message["error"]}
+                                   if "error" in message else {})})
+            self.publish_state(sid)
+            waiter = entry.get("future")
+            if waiter is not None and not waiter.done():
+                if kind == "done":
+                    waiter.set_result(message["text"])
+                else:
+                    waiter.set_exception(HTTPException(502, message["error"]))
+            self.schedule_save()

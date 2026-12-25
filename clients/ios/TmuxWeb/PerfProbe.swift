@@ -264,6 +264,7 @@ private final class Engine: NSObject {
         case "pollNew": return "pollNew"
         case "pollSame": return "pollSame"
         case "dshSnap": return "dshSnap"
+        case "museSnap": return "museSnap"
         case "loadEarlier": return "loadEarlier"
         default: return "mark"
         }

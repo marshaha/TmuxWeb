@@ -53,6 +53,7 @@ window.TmuxSidebar = {
     tree.querySelector(`[data-range-host="${CSS.escape(rangeHost)}"][data-session-range="${sessionRange}"]`)?.focus({preventScroll:true});
   },
   dshGroups(hostId, chats, workspaces) {
+    chats = (chats || []).filter(chat => !String(chat.id).startsWith('muse:'));
     const key = 'dsh-groups:' + hostId;
     const groups = new Map(), labels = new Map();
     // The harness's own workspaces come first, in its order, and stay listed while empty.
@@ -82,6 +83,7 @@ window.TmuxSidebar = {
   // tools, when given, supplies the buttons of a page that can change the list:
   // tools.root(host) for the dsh row and tools.group(group, host) for a workspace row.
   dshTree(host, chats, budget, pages, expanded, branch, leaf, tools) {
+    chats = (chats || []).filter(chat => !String(chat.id).startsWith('muse:'));
     const workspaces = host.dsh_workspaces;
     if (!chats.length && !workspaces?.length) return '';
     const {key,groups} = this.dshGroups(host.id, chats, workspaces);

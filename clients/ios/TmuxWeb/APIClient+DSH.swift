@@ -1,11 +1,29 @@
 import Foundation
 
-// Batch G: dsh structured chats (plugins/dsh/plugin.py).
+// Batch G: dsh structured chats (plugins/dsh/plugin.py), plus
+// Muse harness chats on the same provider-parameterized path.
 // Sessions ride along on GET /api/hosts as chat_sessions on the
-// owner host row (or chat_hosts[0] when no host matches), plus
-// dsh_workspaces / dsh_new / dsh_pending. Live rows stream over
-// SSE: snapshot{messages}, message{message}, state{running,label},
-// offline. Writes require header X-Tmuxweb-Dsh: chat.
+// owner host row (dsh) or their own chat_hosts row (Muse: one row
+// per Muse, {id:"muse:<muse_id>",name,kind:"chat",status,
+// chat_sessions}; legacy single Muse is id "muse"). Muse session
+// rows carry muse_id / muse_name.
+// Live rows stream over SSE: snapshot{messages},
+// message{message}, delta{id,text} (Muse), state{running,label},
+// offline. Writes require header X-Tmuxweb-Dsh / X-Tmuxweb-Muse: chat.
+
+/// Structured-chat provider. dsh-only surfaces (workspaces,
+/// uploads, models, commands, deliveries) stay dsh-gated at
+/// their call sites; everything shared goes through here.
+enum ChatProvider: String, Hashable {
+    case dsh, muse
+    var displayName: String { self == .muse ? "Muse" : "dsh" }
+    var header: String {
+        self == .muse ? "X-Tmuxweb-Muse" : "X-Tmuxweb-Dsh"
+    }
+    func sessionPath(_ sid: String) -> String {
+        "/api/\(rawValue)/sessions/\(sid)"
+    }
+}
 
 struct DSHSession: Decodable, Identifiable, Hashable {
     var id: String            // "dsh:{sid}"
@@ -16,6 +34,9 @@ struct DSHSession: Decodable, Identifiable, Hashable {
     var active: Bool?
     var managed: Bool?
     var number: Int?
+    /// Owning Muse (multi-Muse); nil for dsh / legacy rows.
+    var museId: String?
+    var museName: String?
 
     init(id: String, title: String? = nil, workspaceId: String? = nil,
          managed: Bool? = nil) {
@@ -25,15 +46,37 @@ struct DSHSession: Decodable, Identifiable, Hashable {
         self.managed = managed
     }
 
-    var sid: String { id.hasPrefix("dsh:") ? String(id.dropFirst(4)) : id }
-    var displayTitle: String {
+    var chatProvider: ChatProvider {
+        if provider == "muse" || id.hasPrefix("muse:") { return .muse }
+        return .dsh
+    }
+    var sid: String {
+        for prefix in ["dsh:", "muse:"] where id.hasPrefix(prefix) {
+            return String(id.dropFirst(prefix.count))
+        }
+        return id
+    }
+    /// The chat's own name, without owner attribution; rename
+    /// fields seed from this so the suffix is never written back.
+    var baseTitle: String {
         if let title, !title.isEmpty { return title }
-        return "dsh 对话"
+        return chatProvider == .muse ? "Muse 对话" : "dsh 对话"
+    }
+    /// Title as shown: a Muse session carries its Muse's name
+    /// wherever it surfaces outside that Muse's sidebar group.
+    var displayTitle: String {
+        let base = baseTitle
+        guard chatProvider == .muse, let museName,
+              !museName.isEmpty, museName != "Muse",
+              !base.contains(museName) else { return base }
+        return "\(base) · \(museName)"
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, provider, workspace, active, managed, number
         case workspaceId = "workspace_id"
+        case museId = "muse_id"
+        case museName = "muse_name"
     }
 
     init(from decoder: Decoder) throws {
@@ -46,6 +89,8 @@ struct DSHSession: Decodable, Identifiable, Hashable {
         active = c.flexibleBool(forKey: .active)
         managed = c.flexibleBool(forKey: .managed)
         number = c.flexibleInt(forKey: .number)
+        museId = c.flexibleString(forKey: .museId)
+        museName = c.flexibleString(forKey: .museName)
     }
 }
 
@@ -76,16 +121,33 @@ struct DSHDirectory: Decodable {
     var pending: Bool = false
 
     private struct HostRow: Decodable {
+        var id: String?
+        var name: String?
         var chatSessions: [DSHSession]?
         var workspaces: [DSHWorkspace]?
         enum CodingKeys: String, CodingKey {
+            case id, name
             case chatSessions = "chat_sessions"
             case workspaces = "dsh_workspaces"
         }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = c.flexibleString(forKey: .id)
+            name = c.flexibleString(forKey: .name)
             chatSessions = try? c.decode([DSHSession].self, forKey: .chatSessions)
             workspaces = try? c.decode([DSHWorkspace].self, forKey: .workspaces)
+            // Fill Muse attribution from the owning row when the
+            // session row itself does not carry it yet.
+            if let id, id == "muse" || id.hasPrefix("muse:") {
+                chatSessions = chatSessions?.map { session in
+                    var session = session
+                    if session.museId == nil, id.hasPrefix("muse:") {
+                        session.museId = String(id.dropFirst(5))
+                    }
+                    if session.museName == nil { session.museName = name }
+                    return session
+                }
+            }
         }
     }
 
@@ -118,26 +180,54 @@ struct DSHFile: Decodable, Hashable {
 
 struct DSHRow: Decodable, Identifiable, Hashable {
     var seq: Int
+    /// Server message id when the provider keys rows by id
+    /// (Muse delta{id}); dsh rows key by seq instead.
+    var messageId: String?
     var role: String?
     var text: String?
     var files: [DSHFile]?
     var failed: Bool?
-    var id: Int { seq }
+    /// Streaming placeholder fed by delta frames; the final
+    /// message row supersedes it.
+    var streaming: Bool = false
+    /// Rows key by seq: a Muse user row and its reply share the
+    /// prompt id, so messageId alone would collide in the list.
+    var id: String { seq > 0 ? "seq-\(seq)" : (messageId ?? "seq-0") }
 
-    enum CodingKeys: String, CodingKey { case seq, role, text, files, failed, time }
+    init(seq: Int = 0, messageId: String? = nil, role: String? = nil,
+         text: String? = nil, streaming: Bool = false) {
+        self.seq = seq
+        self.messageId = messageId
+        self.role = role
+        self.text = text
+        self.streaming = streaming
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case seq, id, role, text, content, files, failed, time, at, error
+    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         seq = c.flexibleInt(forKey: .seq) ?? 0
+        messageId = c.flexibleString(forKey: .id)
         role = c.flexibleString(forKey: .role)
         text = c.flexibleString(forKey: .text)
+            ?? c.flexibleString(forKey: .content)
+        if let error = c.flexibleString(forKey: .error), !error.isEmpty {
+            text = (text?.isEmpty == false ? text! + "\n\n" : "")
+                + "⚠ " + error
+            failed = true
+        } else {
+            failed = c.flexibleBool(forKey: .failed)
+        }
         files = try? c.decode([DSHFile].self, forKey: .files)
-        failed = c.flexibleBool(forKey: .failed)
     }
 }
 
 enum DSHEvent {
     case snapshot([DSHRow])
     case message(DSHRow)
+    case delta(id: String, text: String)
     case state(running: Bool, label: String)
     case offline
 }
@@ -146,14 +236,20 @@ private struct DSHFrame: Decodable {
     var type: String?
     var messages: [DSHRow]?
     var message: DSHRow?
+    var id: String?
+    var text: String?
     var running: Bool?
     var label: String?
-    enum CodingKeys: String, CodingKey { case type, messages, message, running, label }
+    enum CodingKeys: String, CodingKey {
+        case type, messages, message, id, text, running, label
+    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         type = c.flexibleString(forKey: .type)
         messages = try? c.decode([DSHRow].self, forKey: .messages)
         message = try? c.decode(DSHRow.self, forKey: .message)
+        id = c.flexibleString(forKey: .id)
+        text = c.flexibleString(forKey: .text)
         running = c.flexibleBool(forKey: .running)
         label = c.flexibleString(forKey: .label)
     }
@@ -217,10 +313,24 @@ extension APIClient {
 
     private func dshWrite(_ path: String, method: String,
                           jsonBody: [String: Any]? = nil) async throws {
-        try await dshMapped {
-            var req = try twRequest(path, method: method, jsonBody: jsonBody)
-            req.setValue("chat", forHTTPHeaderField: "X-Tmuxweb-Dsh")
-            try await twSendVoid(req)
+        try await chatWrite(provider: .dsh, path: path, method: method,
+                            jsonBody: jsonBody)
+    }
+
+    /// Shared write path: provider header, dsh plugin-404 mapping
+    /// only for dsh (Muse is not a plugin surface).
+    func chatWrite(provider: ChatProvider, path: String, method: String,
+                   jsonBody: [String: Any]? = nil) async throws {
+        let send = {
+            var req = try self.twRequest(path, method: method,
+                                         jsonBody: jsonBody)
+            req.setValue("chat", forHTTPHeaderField: provider.header)
+            try await self.twSendVoid(req)
+        }
+        if provider == .dsh {
+            try await dshMapped(send)
+        } else {
+            try await send()
         }
     }
 
@@ -347,25 +457,167 @@ extension APIClient {
         throw APIError.http(502, "附件传输未确认，请重试")
     }
 
+    /// POST .../messages {id:uuid,text}. The uuid is the
+    /// idempotency key. Returns the server's queued flag (Muse
+    /// queues offline prompts server-side and delivers on hello).
+    @discardableResult
+    func chatSend(provider: ChatProvider, sid: String, text: String,
+                  id: String = UUID().uuidString,
+                  receipts: [String] = []) async throws -> Bool {
+        struct Sent: Decodable {
+            var queued: Bool?
+            enum CodingKeys: String, CodingKey { case queued }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                queued = c.flexibleBool(forKey: .queued)
+            }
+        }
+        var body: [String: Any] = ["id": id, "text": text]
+        if provider == .dsh { body["receipts"] = receipts }
+        let send = {
+            var req = try self.twRequest(
+                provider.sessionPath(sid) + "/messages",
+                method: "POST", jsonBody: body)
+            req.setValue("chat", forHTTPHeaderField: provider.header)
+            let sent: Sent = try await self.twSend(req)
+            return sent.queued ?? false
+        }
+        if provider == .dsh {
+            return try await dshMapped(send)
+        }
+        return try await send()
+    }
+
     func dshSend(sid: String, text: String,
                  receipts: [String] = []) async throws {
-        try await dshWrite("/api/dsh/sessions/\(sid)/messages", method: "POST",
-                           jsonBody: ["id": UUID().uuidString, "text": text,
-                                      "receipts": receipts])
+        try await chatSend(provider: .dsh, sid: sid, text: text,
+                           receipts: receipts)
+    }
+
+    func chatRenameSession(provider: ChatProvider, sid: String,
+                           title: String) async throws {
+        try await chatWrite(provider: provider,
+                            path: provider.sessionPath(sid),
+                            method: "PATCH", jsonBody: ["title": title])
     }
 
     func dshRenameSession(sid: String, title: String) async throws {
-        try await dshWrite("/api/dsh/sessions/\(sid)", method: "PATCH",
-                           jsonBody: ["title": title])
+        try await chatRenameSession(provider: .dsh, sid: sid, title: title)
+    }
+
+    func chatArchiveSession(provider: ChatProvider, sid: String,
+                            stop: Bool = false) async throws {
+        let send = {
+            var req = try self.twRequest(
+                provider.sessionPath(sid), method: "DELETE",
+                query: stop ? [URLQueryItem(name: "stop", value: "true")] : [])
+            req.setValue("chat", forHTTPHeaderField: provider.header)
+            try await self.twSendVoid(req)
+        }
+        if provider == .dsh {
+            try await dshMapped(send)
+        } else {
+            try await send()
+        }
     }
 
     func dshArchiveSession(sid: String, stop: Bool = false) async throws {
-        try await dshMapped {
-            var req = try twRequest("/api/dsh/sessions/\(sid)", method: "DELETE",
-                                    query: stop ? [URLQueryItem(name: "stop", value: "true")] : [])
-            req.setValue("chat", forHTTPHeaderField: "X-Tmuxweb-Dsh")
-            try await twSendVoid(req)
+        try await chatArchiveSession(provider: .dsh, sid: sid, stop: stop)
+    }
+
+    // MARK: - Muse
+
+    /// GET /api/muse/sessions -> {items, online}. Items carry
+    /// id "muse:{sid}", provider "muse".
+    func museSessions() async throws -> (items: [DSHSession], online: Bool) {
+        struct Response: Decodable {
+            var items: [DSHSession]?
+            var online: Bool?
+            enum CodingKeys: String, CodingKey { case items, online }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                items = try? c.decode([DSHSession].self, forKey: .items)
+                online = c.flexibleBool(forKey: .online)
+            }
         }
+        let response: Response = try await twSend(
+            try twRequest("/api/muse/sessions"))
+        // Items may carry the bare sid; normalize to muse:{sid}.
+        let items = (response.items ?? []).map { item -> DSHSession in
+            var item = item
+            if !item.id.hasPrefix("muse:") { item.id = "muse:" + item.id }
+            if item.provider == nil { item.provider = "muse" }
+            return item
+        }
+        return (items, response.online ?? false)
+    }
+
+    /// POST /api/muse/sessions {title?, muse_id?}; returns the new
+    /// sid so callers can open the chat immediately like web does.
+    /// museId attributes the chat to that Muse; a server that does
+    /// not know muse_id yet (validation error naming it) gets one
+    /// plain retry instead of a dead button. Response shape is
+    /// read tolerantly ({session|pane|id|item}).
+    func museCreateSession(title: String? = nil,
+                           museId: String? = nil) async throws -> String? {
+        struct Made: Decodable {
+            var session: String?
+            var pane: String?
+            var id: String?
+            var itemId: String?
+            enum CodingKeys: String, CodingKey { case session, pane, id, item }
+            private struct Item: Decodable {
+                var id: String?
+                enum CodingKeys: String, CodingKey { case id }
+                init(from decoder: Decoder) throws {
+                    let c = try decoder.container(keyedBy: CodingKeys.self)
+                    id = c.flexibleString(forKey: .id)
+                }
+            }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                session = c.flexibleString(forKey: .session)
+                pane = c.flexibleString(forKey: .pane)
+                id = c.flexibleString(forKey: .id)
+                itemId = (try? c.decode(Item.self, forKey: .item))?.id
+            }
+        }
+        func attempt(withMuseId: Bool) async throws -> Made {
+            var body: [String: Any] = [:]
+            if let title, !title.isEmpty { body["title"] = title }
+            if withMuseId, let museId, !museId.isEmpty {
+                body["muse_id"] = museId
+            }
+            var req = try twRequest("/api/muse/sessions", method: "POST",
+                                    jsonBody: body)
+            req.setValue("chat", forHTTPHeaderField: ChatProvider.muse.header)
+            return try await twSend(req)
+        }
+        let made: Made
+        if let museId, !museId.isEmpty {
+            do {
+                made = try await attempt(withMuseId: true)
+            } catch let error as APIError {
+                let detail: String
+                if case .http(let code, let text) = error,
+                   code == 400 || code == 422 {
+                    detail = text.lowercased()
+                } else { throw error }
+                let unsupported = ["extra", "unsupported", "unexpected",
+                                   "unrecognized", "unknown field",
+                                   "not supported"]
+                    .contains { detail.contains($0) }
+                guard unsupported else { throw error }
+                made = try await attempt(withMuseId: false)
+            }
+        } else {
+            made = try await attempt(withMuseId: false)
+        }
+        for raw in [made.pane, made.session, made.id, made.itemId] {
+            guard let raw, !raw.isEmpty else { continue }
+            return raw.hasPrefix("muse:") ? String(raw.dropFirst(5)) : raw
+        }
+        return nil
     }
 
     /// Returns the new session id (server: {session, pane:"dsh:<sid>"}),
@@ -408,17 +660,25 @@ extension APIClient {
         try await dshWrite("/api/dsh/workspaces/\(id)", method: "DELETE")
     }
 
+    func dshEvents(sid: String) -> AsyncThrowingStream<DSHEvent, Error> {
+        chatEvents(provider: .dsh, sid: sid)
+    }
+
     /// SSE event stream. Ends on offline frame or task cancellation;
     /// caller reconnects (server suggests retry: 5000).
-    func dshEvents(sid: String) -> AsyncThrowingStream<DSHEvent, Error> {
+    func chatEvents(provider: ChatProvider,
+                    sid: String) -> AsyncThrowingStream<DSHEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    let req = try twRequest("/api/dsh/sessions/\(sid)/events")
+                    let req = try twRequest(
+                        provider.sessionPath(sid) + "/events")
                     let (bytes, response) = try await DSHStreamSession.shared.bytes(for: req)
                     if let http = response as? HTTPURLResponse,
                        !(200..<300).contains(http.statusCode) {
-                        throw APIError.http(http.statusCode, "dsh 事件流连接失败")
+                        throw APIError.http(
+                            http.statusCode,
+                            "\(provider.displayName) 事件流连接失败")
                     }
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
@@ -432,6 +692,10 @@ extension APIClient {
                             continuation.yield(.snapshot(frame.messages ?? []))
                         case "message":
                             if let row = frame.message { continuation.yield(.message(row)) }
+                        case "delta":
+                            if let id = frame.id, let text = frame.text {
+                                continuation.yield(.delta(id: id, text: text))
+                            }
                         case "state":
                             continuation.yield(.state(running: frame.running ?? false,
                                                       label: frame.label ?? ""))

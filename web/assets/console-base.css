@@ -689,6 +689,8 @@ color:var(--muted);font-size:11px;cursor:pointer;line-height:1}
   #agents-button,#share-button,#workspace-show-files,#live-tail,#native-form,#cursor-chat-card,
   #empty-screen,.cf-bar > :not(#attach,#model-pick-wrap)) {display:none!important}
 .app:has(#main[data-native-chat]) #files-toggle {display:none}
+/* Muse has no attachment/model contract: hide both affordances. */
+#main[data-muse-chat] :is(#attach,#model-pick-wrap) {display:none!important}
 
 #chat-corner-menu {display:none}
 @media (max-width:760px) {

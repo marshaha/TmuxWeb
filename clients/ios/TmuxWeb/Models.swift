@@ -49,7 +49,8 @@ struct Host: Decodable, Identifiable, Hashable {
     var stale: Bool?
     var error: String?
     var panes: [Pane]?
-    /// dsh structured chats ride on the owner host row.
+    /// Structured harness chats (dsh on its owner host row,
+    /// Muse on its own chat host row).
     var chatSessions: [DSHSession]?
     /// dsh workspaces in the harness's own order; empty ones stay
     /// listed in the sidebar tree (web dshGroups).
@@ -57,9 +58,17 @@ struct Host: Decodable, Identifiable, Hashable {
 
     var displayName: String { name ?? id }
     var isOnline: Bool { status == nil || status == "online" }
+    /// A Muse host row is id "muse" (legacy single) or
+    /// "muse:<muse_id>" (multi-Muse); each row is its own
+    /// sidebar group with its own online dot.
+    var isMuseHost: Bool { id == "muse" || id.hasPrefix("muse:") }
+    var museId: String? {
+        id.hasPrefix("muse:") ? String(id.dropFirst(5)) : nil
+    }
     /// Sidebar badge separating connectivity from listing state:
     /// nil when online with a fresh list (the quiet common case).
     var statusBadge: String? {
+        if isMuseHost { return isOnline ? nil : "离线" }
         switch (isOnline, listingState) {
         case (true, "cached"): return "列表缓存"
         case (true, "unavailable"): return "列表不可用"
@@ -87,12 +96,33 @@ struct Host: Decodable, Identifiable, Hashable {
         error = c.flexibleString(forKey: .error)
         panes = try? c.decode([Pane].self, forKey: .panes)
         chatSessions = try? c.decode([DSHSession].self, forKey: .chatSessions)
+        // Fill Muse attribution from the owning row when the
+        // session row itself does not carry it yet.
+        if isMuseHost {
+            chatSessions = chatSessions?.map { session in
+                var session = session
+                if session.museId == nil { session.museId = museId }
+                if session.museName == nil { session.museName = name }
+                return session
+            }
+        }
         dshWorkspaces = try? c.decode([DSHWorkspace].self, forKey: .dshWorkspaces)
     }
 }
 
 struct HostsResponse: Decodable {
+    /// hosts + chat_hosts merged: chat-only rows (each Muse,
+    /// a dsh gateway with no owner host) are sidebar hosts too.
     var hosts: [Host]
+
+    enum CodingKeys: String, CodingKey {
+        case hosts, chatHosts = "chat_hosts"
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hosts = ((try? c.decode([Host].self, forKey: .hosts)) ?? [])
+            + ((try? c.decode([Host].self, forKey: .chatHosts)) ?? [])
+    }
 }
 
 struct Pane: Decodable, Identifiable, Hashable {
