@@ -319,7 +319,23 @@ struct ChatView: View {
     /// window allocated-but-blank (white keyboard area,
     /// cursor blinking, safe area reserved).
     @State private var resumeAfterCover = false
+    /// Cover state, single truth (0.143, settings-over-
+    /// sidebar log): depth of external surfaces currently
+    /// covering this Chat (sidebar, page cover, plus
+    /// sheet). resignComposerForCover is the only writer
+    /// that raises it, restoreComposerAfterCover the only
+    /// one that lowers it; while > 0 no path may focus
+    /// the composer — entry onAppear used to bypass the
+    /// cover state and raise the IME over the settings
+    /// page. Depth, not a Bool: sidebar -> settings is
+    /// two covers, and closing settings must not uncover
+    /// the still-open sidebar.
+    @State private var coverDepth = 0
     @State private var entryFocusGeneration = 0
+    /// Entry auto-focus is scheduled but has not landed
+    /// yet; a cover/background landing in that window
+    /// inherits the intent instead of dropping it.
+    @State private var entryFocusPending = false
     @State private var lastViewportHeight: CGFloat = 0
     @State private var unseenCount = 0
     @State private var lastSeenCount = 0
@@ -383,6 +399,11 @@ struct ChatView: View {
     /// later active transition, and refocusComposer's
     /// toggle could fire between focus=true and willShow.
     @State private var restoreGeneration = 0
+    /// A restore closure is in flight. resumeComposerOn-
+    /// Foreground itself is consumed only when the restore
+    /// truly fires (0.143): consuming at schedule time
+    /// lost it whenever the fire landed in the background.
+    @State private var restoreScheduled = false
     @State private var savedComposerCursor: Int?
     @State private var pasteboardHasImage = false
 
@@ -438,14 +459,59 @@ struct ChatView: View {
                    + "offset=\(clamped) draftLen=\(draft.count)")
     }
 
-    private func refocusComposer() {
+    @discardableResult
+    private func refocusComposer() -> Bool {
         // Idempotent single write. Already focused = the
         // keyboard is up or raising; touching FocusState
         // again (the old false->true toggle) interrupts the
         // raise animation and blanks the IME window.
-        guard scenePhase == .active, !composerFocused else { return }
-        if resumeComposerOnForeground { return }
+        guard !composerFocused else { return true }
+        if coverDepth > 0 {
+            // Covered (sidebar / page cover / sheet): never
+            // raise the IME over the covering surface.
+            // Remember the intent so the final uncover
+            // restores it (entry auto-focus under a cover
+            // included).
+            resumeAfterCover = true
+            AppLog.log("keyboard", "covered-block pane=\(pane.id) "
+                       + "depth=\(coverDepth)")
+            return false
+        }
+        // applicationState is authoritative, not the
+        // SwiftUI scenePhase closure value: on the
+        // 0.142 log the closure still read .active after
+        // the app had backgrounded, and the restore
+        // focused in the background — the IME window then
+        // came back allocated-but-blank on return.
+        guard UIApplication.shared.applicationState == .active
+        else {
+            AppLog.log("keyboard", "refocus-blocked pane=\(pane.id) "
+                       + "appState="
+                       + "\(UIApplication.shared.applicationState.rawValue) "
+                       + "scenePhase=\(scenePhase)")
+            return false
+        }
+        if resumeComposerOnForeground { return false }
         composerFocused = true
+        return true
+    }
+
+    /// Cancel an in-flight foreground restore without
+    /// consuming the resume intent: bump the generation
+    /// so the scheduled closure no-ops, keep
+    /// resumeComposerOnForeground armed for the next true
+    /// active edge. Called on inactive/background edges;
+    /// the fire-time applicationState check is the second
+    /// line for edges the scenePhase closure delivers
+    /// late (0.142 log: restore fired after background).
+    private func cancelPendingRestore(reason: String) {
+        guard restoreScheduled else { return }
+        restoreScheduled = false
+        restoreGeneration += 1
+        AppLog.log("keyboard", "restore-cancelled pane=\(pane.id) "
+                   + "gen=\(restoreGeneration) reason=\(reason) "
+                   + "appState="
+                   + "\(UIApplication.shared.applicationState.rawValue)")
     }
 
     /// External surfaces (sidebar, page cover, sheets) ask
@@ -454,17 +520,37 @@ struct ChatView: View {
     /// sync, and return restores only if it was editing.
     private func resignComposerForCover() {
         entryFocusGeneration += 1
-        resumeAfterCover = composerFocused
+        coverDepth += 1
+        // A second resign in a cover chain (sidebar ->
+        // settings) lands after the first already
+        // resigned, so composerFocused is false; it must
+        // not overwrite resume=true with false or the
+        // keyboard never comes back on uncover.
+        resumeAfterCover = resumeAfterCover || composerFocused
+            || entryFocusPending
+        entryFocusPending = false
         if composerFocused { composerFocused = false }
         AppLog.log("keyboard", "cover-resign pane=\(pane.id) "
-                   + "resume=\(resumeAfterCover)")
+                   + "resume=\(resumeAfterCover) "
+                   + "depth=\(coverDepth)")
     }
 
     private func restoreComposerAfterCover() {
+        if coverDepth > 0 { coverDepth -= 1 }
+        if coverDepth > 0 {
+            // Inner cover closed, outer still up (settings
+            // over sidebar): stay covered, keep the resume
+            // intent for the final uncover.
+            AppLog.log("keyboard", "covered-block pane=\(pane.id) "
+                       + "depth=\(coverDepth) restore-deferred")
+            return
+        }
         guard resumeAfterCover else { return }
-        resumeAfterCover = false
         AppLog.log("keyboard", "cover-restore pane=\(pane.id)")
-        refocusComposer()
+        // Consume the intent only when focus truly lands;
+        // blocked (inactive app / foreground restore
+        // pending) keeps it for the next active edge.
+        if refocusComposer() { resumeAfterCover = false }
     }
 
     /// Sentinel within this many points of the viewport
@@ -1203,9 +1289,11 @@ struct ChatView: View {
             // window. Generation guard cancels on cover
             // resign / scene change.
             entryFocusGeneration += 1
+            entryFocusPending = true
             let generation = entryFocusGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                 guard generation == entryFocusGeneration else { return }
+                entryFocusPending = false
                 refocusComposer()
             }
         }
@@ -1228,6 +1316,7 @@ struct ChatView: View {
                 // false only because we resigned on the way
                 // out) must not overwrite resume=true with
                 // false and lose the restore.
+                cancelPendingRestore(reason: "inactive")
                 if resumeComposerOnForeground {
                     AppLog.log("keyboard", "background-resign-skipped-pending "
                                + "pane=\(pane.id)")
@@ -1251,18 +1340,26 @@ struct ChatView: View {
             } else if phase == .background {
                 // Real suspension: resign through FocusState
                 // so the IME window is not held across it.
+                // A restore scheduled on a flap active edge
+                // must not fire back here in the background.
+                cancelPendingRestore(reason: "background")
                 entryFocusGeneration += 1
+                if entryFocusPending {
+                    entryFocusPending = false
+                    resumeComposerOnForeground = true
+                }
                 if composerFocused { composerFocused = false }
             } else if phase == .active {
-                if resumeComposerOnForeground {
+                if resumeComposerOnForeground, !restoreScheduled {
                     // Was editing when leaving: raise the
                     // IME exactly once and put the cursor
-                    // back. Consume the flag and bump the
-                    // generation before scheduling so flap
-                    // transitions cannot schedule a second
-                    // restore; the in-flight window blocks
-                    // refocus toggles until willShow lands.
-                    resumeComposerOnForeground = false
+                    // back. The resume flag is consumed
+                    // only when the restore truly fires;
+                    // restoreScheduled + generation keep
+                    // flap active edges from scheduling a
+                    // second restore, and the pending flag
+                    // blocks refocus until willShow lands.
+                    restoreScheduled = true
                     restoreGeneration += 1
                     let generation = restoreGeneration
                     AppLog.log("keyboard", "restore-scheduled "
@@ -1271,14 +1368,45 @@ struct ChatView: View {
                         deadline: .now() + 0.35) {
                         guard generation == restoreGeneration
                         else { return }
-                        guard scenePhase == .active else {
-                            // Left again before firing: re-arm
-                            // for the next foregrounding.
-                            resumeComposerOnForeground = true
-                            AppLog.log("keyboard", "restore-deferred "
-                                       + "pane=\(pane.id) gen=\(generation)")
+                        restoreScheduled = false
+                        // applicationState, not the scenePhase
+                        // closure: the closure read .active
+                        // after backgrounding on the 0.142
+                        // log and the restore focused in the
+                        // background, blanking the IME on
+                        // return. Not truly active: cancel,
+                        // keep resume armed, next true
+                        // active edge reschedules.
+                        guard UIApplication.shared
+                            .applicationState == .active else {
+                            restoreGeneration += 1
+                            AppLog.log(
+                                "keyboard",
+                                "restore-cancelled pane=\(pane.id) "
+                                + "gen=\(generation) "
+                                + "reason=fire-not-active "
+                                + "appState="
+                                + "\(UIApplication.shared.applicationState.rawValue) "
+                                + "scenePhase=\(scenePhase)")
                             return
                         }
+                        if coverDepth > 0 {
+                            // Covered before firing (sidebar
+                            // opened in the restore window):
+                            // hand the intent to the cover
+                            // restore instead of raising the
+                            // IME over the covering surface.
+                            resumeComposerOnForeground = false
+                            resumeAfterCover = true
+                            AppLog.log(
+                                "keyboard",
+                                "covered-block pane=\(pane.id) "
+                                + "depth=\(coverDepth) "
+                                + "restore-transferred")
+                            return
+                        }
+                        resumeComposerOnForeground = false
+                        resumeAfterCover = false
                         AppLog.log("keyboard", "restore-fired "
                                    + "pane=\(pane.id) gen=\(generation) "
                                    + "focused=\(composerFocused)")
@@ -1288,12 +1416,23 @@ struct ChatView: View {
                                 deadline: .now() + delay) {
                                 guard generation
                                     == restoreGeneration,
-                                      scenePhase == .active
+                                      UIApplication.shared
+                                        .applicationState == .active
                                 else { return }
                                 restoreComposerCursor()
                             }
                         }
                     }
+                } else if resumeComposerOnForeground {
+                    AppLog.log("keyboard",
+                               "restore-already-scheduled "
+                               + "pane=\(pane.id)")
+                } else if resumeAfterCover, coverDepth == 0 {
+                    // Cover closed while the app was not
+                    // active, so its restore was blocked
+                    // without consuming the intent; this
+                    // true active edge is its trigger.
+                    restoreComposerAfterCover()
                 } else {
                     // Was not editing when leaving (or this
                     // is a flap active edge after the single
@@ -1962,13 +2101,13 @@ struct ChatView: View {
                 }
                 Button {
                     draft = "/"
-                    composerFocused = true
+                    refocusComposer()
                 } label: {
                     Label("/ 命令", systemImage: "slash.circle")
                 }
                 Button {
                     draft = "@"
-                    composerFocused = true
+                    refocusComposer()
                 } label: {
                     Label("@ 委派", systemImage: "arrowshape.turn.up.right")
                 }
@@ -3300,7 +3439,7 @@ struct ChatView: View {
             Text("这是一个新会话。在下方提问，或告诉我你想完成什么。")
                 .font(.subheadline).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("开始提问") { composerFocused = true }
+            Button("开始提问") { refocusComposer() }
                 .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity)

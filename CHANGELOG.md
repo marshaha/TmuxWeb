@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.143.0
+
+- 输入法白屏剩余根因正面修复（真机日志 20261225-215835 决策链）：① 前台 restore 触发时 scenePhase 闭包读数滞后——app 已 background 仍聚焦、键盘在后台升起，回来安全区预留但 IME 窗口未渲染。修：restore/refocus 一律以 UIApplication.applicationState==.active 为准，inactive/background 边取消 pending restore（bump generation）并 rearm，resume 标志只在真触发时消费，fire 时非 active 记 restore-cancelled 并保留意图等下次真 active。② cover 状态无单一真相——sidebar resign 后 settings 二次 resign 把 resumeAfterCover true 覆盖成 false，且 Chat entry onAppear 直达聚焦绕过 cover、键盘升到设置页上。修：coverDepth 单一真相（resign 增、restore 减，sidebar->settings 嵌套关闭内层不揭外层），covered 时 entry/refocus 不聚焦并记 covered-block、意图留待最终 uncover，二次 resign 不覆盖 resume=true；restore 窗口内被 cover 时意图转交 cover restore。DSH composer 同步同一所有权（entry/focusTick/send/cover/foreground restore 全走守卫 refocus）。无自恢复 toggle、无新增轮询，性能零增量。
+
 ## 0.142.0
 
 - 输入法白屏正面修复（删 0.141 自检恢复补锅）：根因是焦点所有权分裂——侧边栏/全屏页全局 resignFirstResponder 绕过 FocusState，refocus 再 false→true toggle 打断键盘升起动画，IME 窗口占位未渲染（光标在、安全区预留、键盘区整片白）；画布滑动中 onAppear 立即聚焦、sheet 关闭无交还后点按走 toggle、.inactive 瞬态全拆全建同理。修：FocusState 唯一真相，外部表面经通知请 owner resign/恢复，refocus 幂等永不 toggle，入口聚焦等画布滑动完成，sheet 关闭 onDismiss 恢复，scene 只在 .background resign；DSH composer 同步所有权（此前无后台 resign）。画布手势取消（无 onEnded）用 GestureState 吸附回 settled，不再半开停在键盘安全区上。诊断日志上传修复 sanitize 截断（此前只剩最旧 600 字）。旋转时清 transient drag offset（画布/page cover 同一 settled 状态源），防日志页与 Chat 重叠几何错位。
