@@ -360,6 +360,11 @@ struct DSHListView: View {
 struct DSHChatView: View {
     let api: APIClient
     let session: DSHSession
+    /// On the spliced sidebar canvas (same slot as pane
+    /// Chat): no back chevron — sliding right is the way
+    /// back, exactly like a hermes pane. Pushed/presented
+    /// forms keep the chevron + dismiss.
+    var canvasEmbedded = false
     private var provider: ChatProvider { session.chatProvider }
     private var isMuse: Bool { provider == .muse }
     private var caps: ChatCapabilities { session.chatCapabilities }
@@ -761,7 +766,7 @@ struct DSHChatView: View {
                        renameText = title ?? session.baseTitle
                        showRename = true
                    } : nil,
-                   onBack: { dismiss() }) {
+                   onBack: canvasEmbedded ? nil : { dismiss() }) {
             EmptyView()
         } trailing: {
             if caps.modelLabel, !caps.modelSwitch,

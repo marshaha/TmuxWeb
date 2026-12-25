@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.137.0
+
+- iOS muse/dsh 会话与普通 pane（如 hermes）同一拼接画布：侧边栏点击不再弹出 sheet/fullScreenCover，原地换入主画布并左右滑出，左边缘滑回侧边栏、点/拖露出切片、横屏分栏、冷启动恢复上次会话、打开侧边栏展开定位当前行、选中高亮互斥，全部与 pane Chat 一致；除无终端面外一模一样（顶栏无返回键，滑动即返回）。新建 muse/dsh 对话与 # 编号跳转同走画布入口。性能：无新增轮询/呈现层，冷启动无上次会话不拉 hosts。
+
 ## 0.136.0
 
 - Web Muse/dsh Chat 与普通 pane Chat 统一续：交接入口不再被 CSS 藏死（caps.handoff_source 门控，muse 可作交接/翻译目标）；队列条 caps.queue 驱动接 muse queue 端点（排队/运行状态、取消）；Stop caps.interrupt 驱动（muse 取消 running 回合，dsh 不露死按钮）；模型只读 chip caps.model_label（Muse Spark 显示、不可点）；乐观气泡+失败重发 harness 与 pane 同管线；compact 布局 native 不再例外、更多 sheet 跳过隐藏项；侧边栏 muse/dsh 行补收藏星与 busy/idle；新建空白会话合成行带完整 caps 模板；dsh files cap 纠正为 false（无端点不声明）；全部 data-cap-* 属性统一导出、目录刷新同步 caps。性能：队列轮询仅 caps.queue 会话 4s、隐藏跳过，compact 菜单打开才测可见性。

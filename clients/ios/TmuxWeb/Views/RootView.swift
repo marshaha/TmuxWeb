@@ -148,6 +148,12 @@ struct MainTabView: View {
     @Environment(AppModel.self) private var model
     let client: APIClient
     @State private var currentPane: Pane?
+    /// Structured chat (muse / dsh) on the same spliced
+    /// canvas as pane Chat: sidebar tap swaps it in place
+    /// and slides the canvas, never a sheet/cover popup.
+    /// Mutually exclusive with currentPane; the only
+    /// difference from a hermes pane is no terminal surface.
+    @State private var currentChat: DSHSession?
     @State private var sidebarOpen = false
     @AppStorage("sidebarSegmentVisible") private var segmentVisible = false
     /// Landscape sidebar width (pt), Settings slider with
@@ -168,6 +174,9 @@ struct MainTabView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var sizeClass
     @AppStorage("lastPaneId") private var lastPaneId = ""
+    /// Which surface cold start restores: "pane" | "chat".
+    @AppStorage("lastSurfaceKind") private var lastSurfaceKind = "pane"
+    @AppStorage("lastOpenedChatId") private var lastOpenedChatId = ""
     /// Landscape workspace tab strip (Web-style horizontal
     /// tabs above Chat); ids mirror the sidebar chips row.
     @State private var tabIds: [String] =
@@ -419,8 +428,10 @@ struct MainTabView: View {
     private func sidebarColumn(panelW: CGFloat) -> some View {
         VStack(spacing: 0) {
             SessionSwitcherView(client: client, current: currentPane,
+                                currentChat: currentChat,
                                 panes: [], sidebarVisible: sidebarOpen,
-                                onClose: { setSidebar(false) }) { pane in
+                                onClose: { setSidebar(false) },
+                                onSelectChat: { selectChat($0) }) { pane in
                 select(pane)
             }
             Divider()
@@ -546,6 +557,15 @@ struct MainTabView: View {
                         client: client, pane: pane,
                         onPaneChange: { select($0, close: false) })
                         .id(pane.id)
+                } else if let chat = currentChat {
+                    // Same canvas slot as pane Chat: edge
+                    // slide back to the sidebar, tap/drag
+                    // the exposed slice, landscape split —
+                    // all inherited from the shell, no
+                    // presentation of its own.
+                    DSHChatView(api: client, session: chat,
+                                canvasEmbedded: true)
+                        .id(chat.id)
                 } else {
                 // No conversation yet: the sidebar is showing;
                 // behind it a quiet placeholder (Muse empty).
@@ -851,7 +871,9 @@ struct MainTabView: View {
 
     private func select(_ pane: Pane, close: Bool = true) {
         currentPane = pane
+        currentChat = nil
         lastPaneId = pane.id
+        lastSurfaceKind = "pane"
         // Landscape split view: picking a conversation
         // keeps the sidebar beside Chat (Web PC); only
         // portrait slides back to the conversation.
@@ -863,17 +885,47 @@ struct MainTabView: View {
         if close && !landscape { setSidebar(false) }
     }
 
-    /// Cold start: straight to the last conversation; with no
-    /// last pane (or it vanished) show the sidebar.
+    /// Structured-chat twin of select(): same canvas swap
+    /// and slide-back, landscape keeps the sidebar beside
+    /// Chat. No terminal is the only difference.
+    private func selectChat(_ session: DSHSession) {
+        currentChat = session
+        currentPane = nil
+        lastOpenedChatId = session.id
+        lastSurfaceKind = "chat"
+        let landscape = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?.windows.first
+            .map { $0.bounds.width > $0.bounds.height }
+            ?? false
+        if !landscape { setSidebar(false) }
+    }
+
+    /// Cold start: straight to the last conversation (pane
+    /// or structured chat, whichever was open last); with
+    /// none (or it vanished) show the sidebar.
     private func restoreLastPane() async {
         guard !restored else { return }
         restored = true
+        guard lastPaneId.isEmpty == false
+            || (lastSurfaceKind == "chat"
+                && !lastOpenedChatId.isEmpty) else {
+            sidebarOpen = true
+            return
+        }
+        let hosts = try? await client.hosts(refresh: false)
+        if lastSurfaceKind == "chat", !lastOpenedChatId.isEmpty,
+           let chat = hosts?.flatMap({ $0.chatSessions ?? [] })
+               .first(where: { $0.id == lastOpenedChatId }) {
+            currentChat = chat
+            sidebarOpen = false
+            return
+        }
         guard !lastPaneId.isEmpty else {
             sidebarOpen = true
             return
         }
-        if let hosts = try? await client.hosts(refresh: false),
-           let pane = hosts.flatMap({ $0.panes ?? [] })
+        if let pane = hosts?.flatMap({ $0.panes ?? [] })
                .first(where: { $0.id == lastPaneId }) {
             currentPane = pane
             sidebarOpen = false
@@ -1025,6 +1077,10 @@ struct PaneListView: View {
     /// drawer; highlighted with a checkmark in the tree and as
     /// the active workspace tab.
     var embeddedCurrent: Pane? = nil
+    /// Drawer only: structured chat currently on the canvas;
+    /// its row carries the selection wash and reveal-on-open
+    /// expands/locates it exactly like the current pane.
+    var embeddedCurrentChat: DSHSession? = nil
     /// Drawer visibility from the shell canvas: opening the
     /// sidebar from Chat reveals the current pane (web
     /// inheritance — expand its session/window and locate it).
@@ -1032,6 +1088,10 @@ struct PaneListView: View {
     /// Drawer only: pane tap handler. Non-nil selects embedded
     /// mode.
     var onSelectEmbedded: ((Pane) -> Void)? = nil
+    /// Drawer only: structured-chat tap handler. The shell
+    /// swaps it onto the spliced canvas and slides back —
+    /// same as a pane, never a sheet/cover popup.
+    var onSelectChatEmbedded: ((DSHSession) -> Void)? = nil
     /// Drawer only: the 关闭 toolbar button.
     var onCloseEmbedded: (() -> Void)? = nil
     /// Cold start: paint the cached hosts list (6h TTL) immediately;
@@ -1295,6 +1355,20 @@ struct PaneListView: View {
         openPane(allPanes.first(where: { $0.id == paneId }) ?? Pane(id: paneId))
     }
 
+    /// Open a structured chat: embedded (sidebar canvas)
+    /// swaps in place via the shell; the standalone list
+    /// page keeps its navigation push. Every entry —
+    /// row tap, new chat, # jump — goes through here so
+    /// no path can resurrect the popup presentation.
+    private func openChat(_ session: DSHSession) {
+        lastOpenedChatId = session.id
+        if let onSelectChatEmbedded {
+            onSelectChatEmbedded(session)
+        } else {
+            openedDSH = session
+        }
+    }
+
     private func openPane(_ pane: Pane) {
         markSeen(pane.id)
         recordTab(pane.id)
@@ -1466,6 +1540,9 @@ struct PaneListView: View {
             if visible { revealCurrent(proxy: proxy) }
         }
         .onChange(of: embeddedCurrent?.id) { _, _ in
+            if sidebarVisible { revealCurrent(proxy: proxy) }
+        }
+        .onChange(of: embeddedCurrentChat?.id) { _, _ in
             if sidebarVisible { revealCurrent(proxy: proxy) }
         }
         }
@@ -1715,22 +1792,6 @@ struct PaneListView: View {
     /// presented from the drawer instead (no stack to push on).
     private func embeddedPresentations<V: View>(_ view: V) -> some View {
         view
-            .fullScreenCover(item: $openedDSH) { session in
-                NavigationStack {
-                    DSHChatView(api: client, session: session)
-                        .onAppear { lastOpenedChatId = session.id }
-                        .toolbar {
-                            twCompactItem(placement: .topBarLeading) {
-                                Button { openedDSH = nil } label: {
-                                    CompactBarIcon(
-                                        systemName: "xmark",
-                                        secondary: true, width: 32)
-                                }
-                                .accessibilityLabel("关闭")
-                            }
-                        }
-                }
-            }
             .sheet(isPresented: $showBotsManage) {
                 NavigationStack {
                     BotsView(api: client, hosts: hosts,
@@ -2203,7 +2264,13 @@ struct PaneListView: View {
             client: client,
             current: allPanes.first(where: { $0.id == tabs.last }),
             panes: allPanes,
-            onClose: { showSidebar = false }) { pane in
+            onClose: { showSidebar = false },
+            onSelectChat: { session in
+                // List-page drawer (no canvas): close and
+                // push via navigationDestination, no cover.
+                showSidebar = false
+                openedDSH = session
+            }) { pane in
             showSidebar = false
             openPane(pane)
         }
@@ -3250,7 +3317,7 @@ struct PaneListView: View {
                          online: Bool? = nil) -> some View {
         Group {
             if isEmbedded {
-                Button { openedDSH = session } label: {
+                Button { openChat(session) } label: {
                     chatRowLabel(session, online: online)
                 }
                 .buttonStyle(.plain)
@@ -3269,9 +3336,12 @@ struct PaneListView: View {
                                   bottom: 6, trailing: 16))
         .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
         .listRowBackground(
-            session.id == lastOpenedChatId
+            session.id == (isEmbedded
+                           ? embeddedCurrentChat?.id
+                           : lastOpenedChatId)
                 ? Color.accentColor.opacity(0.12)
                 : Color.twSecondaryGroupedBackground)
+        .id("chat-row-" + session.id)
         .contextMenu {
             // dsh unmanaged rows are read-only in the tree
             // even though the provider carries rename/archive.
@@ -3322,7 +3392,7 @@ struct PaneListView: View {
         fresh.workspace = host.displayName
         fresh.museId = host.museId
         fresh.museName = host.name
-        openedDSH = fresh
+        openChat(fresh)
     }
 
     private func museCreateVirtualChat(host: Host) {
@@ -3379,9 +3449,9 @@ struct PaneListView: View {
                 await load(refresh: true)
                 // Web opens the fresh chat right away.
                 if let sid, !sid.isEmpty {
-                    openedDSH = DSHSession(id: "dsh:" + sid, title: "新对话",
-                                           workspaceId: workspaceId,
-                                           managed: true)
+                    openChat(DSHSession(id: "dsh:" + sid, title: "新对话",
+                                        workspaceId: workspaceId,
+                                        managed: true))
                 }
             } catch {
                 self.error = "dsh 操作失败：\(error.localizedDescription)"
@@ -3725,7 +3795,30 @@ struct PaneListView: View {
     /// bot group in those modes) and scrolls it into view,
     /// instead of landing wherever the tree was left.
     private func revealCurrent(proxy: ScrollViewProxy) {
-        guard isEmbedded, let current = embeddedCurrent else { return }
+        guard isEmbedded else { return }
+        if embeddedCurrent == nil, let chat = embeddedCurrentChat {
+            // Structured chat: expand its host and locate
+            // the row, same inheritance as a pane.
+            if let host = hosts.first(where: {
+                ($0.chatSessions ?? []).contains { $0.id == chat.id }
+            }) {
+                expanded.remove("host:\(host.id)=0")
+                expanded.insert("host:\(host.id)=1")
+                treeLimits["hosts"] = 10000
+                UserDefaults.standard.set(Array(expanded),
+                                          forKey: "sidebarExpanded")
+            }
+            for delay in [0.4, 0.9] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    withAnimation(.easeInOut(duration: 0.3)) {
+                        proxy.scrollTo("chat-row-" + chat.id,
+                                       anchor: .center)
+                    }
+                }
+            }
+            return
+        }
+        guard let current = embeddedCurrent else { return }
         expandPath(to: current)
         // Let the expansion render + the canvas slide settle,
         // then locate; a second pass covers row-budget paging
@@ -4101,7 +4194,7 @@ struct PaneListView: View {
         // Harness chats carry #N too (dsh / Muse).
         if let chat = hosts.flatMap({ $0.chatSessions ?? [] })
             .first(where: { $0.number == n }) {
-            openedDSH = chat
+            openChat(chat)
             return
         }
         error = "没有编号 \(digits) 的窗格"
@@ -4967,18 +5060,22 @@ struct PaneDetailView: View {
 struct SessionSwitcherView: View {
     let client: APIClient
     let current: Pane?
+    var currentChat: DSHSession? = nil
     /// Kept for call-site compatibility; the embedded tree loads
     /// its own hosts (OfflineCache paints first, poll refreshes),
     /// so the caller's pane snapshot is no longer rendered.
     let panes: [Pane]
     var sidebarVisible = false
     var onClose: (() -> Void)?
+    var onSelectChat: ((DSHSession) -> Void)? = nil
     let onSelect: (Pane) -> Void
 
     var body: some View {
         PaneListView(client: client, embeddedCurrent: current,
+                     embeddedCurrentChat: currentChat,
                      sidebarVisible: sidebarVisible,
                      onSelectEmbedded: onSelect,
+                     onSelectChatEmbedded: onSelectChat,
                      onCloseEmbedded: onClose)
     }
 }
