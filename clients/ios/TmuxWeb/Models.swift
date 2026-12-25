@@ -919,9 +919,6 @@ struct QueueItem: Decodable, Identifiable, Equatable {
     var mode: String?
     var state: String?
     var attempts: Int?
-    /// 0.124: failed past the delivery boundary = 发送未确认,
-    /// distinct from a plain send failure.
-    var uncertain: Bool?
     var created: Double?
     var updated: Double?
     var error: String?
@@ -944,7 +941,6 @@ struct QueueItem: Decodable, Identifiable, Equatable {
         mode = c.flexibleString(forKey: .mode)
         state = c.flexibleString(forKey: .state)
         attempts = c.flexibleInt(forKey: .attempts)
-        uncertain = c.flexibleBool(forKey: .uncertain)
         created = c.flexibleDouble(forKey: .created)
         updated = c.flexibleDouble(forKey: .updated)
         error = c.flexibleString(forKey: .error)
