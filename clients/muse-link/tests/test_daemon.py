@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -152,6 +153,8 @@ class RegistrationTest(unittest.TestCase):
         self.assertTrue(caps["interrupt"])
         self.assertFalse(caps["attachments"])
         self.assertNotIn("model", frame)
+        # No channels registered: hello still carries an empty list.
+        self.assertEqual(frame["channels"], [])
 
     def test_from_env_defaults_generate_and_persist(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -423,6 +426,443 @@ class CancelTest(unittest.TestCase):
             sent.clear()
             bridge.handle_cancel({"id": "nope"}, sent.append)
             self.assertEqual(sent, [])
+
+
+class ChannelTest(unittest.TestCase):
+    """Side-chat channels: registry, routing, control plane, send/."""
+
+    CHAT_ID = "chat-secret-local-only"
+
+    def write_registry(self, home, channels):
+        path = Path(home) / "channels.json"
+        path.write_text(json.dumps({"version": 1, "channels": channels}),
+                        encoding="utf-8")
+        self.bump_mtime(path)
+        return path
+
+    @staticmethod
+    def bump_mtime(path):
+        # Guarantee a signature change even for same-size rewrites
+        # inside one filesystem timestamp tick.
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns,
+                           stat.st_mtime_ns + 1_000_000_000))
+
+    def channel_entry(self, **overrides):
+        entry = {"kind": "side_chat", "chat_id": self.CHAT_ID,
+                 "title": "旁聊一", "hook_id": "hook-1"}
+        entry.update(overrides)
+        return entry
+
+    def make_bridge(self, home, channels=None):
+        if channels is not None:
+            self.write_registry(home, channels)
+        return daemon.FileBridge(Path(home))
+
+    def test_channel_prompt_routes_to_channel_inbox(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp, {"chan-1": self.channel_entry()})
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "sess-c", "text": "旁聊问题",
+                 "channel_id": "chan-1"}, sent.append)
+            inbox_file = (Path(tmp) / "channels" / "chan-1" / "inbox"
+                          / "job-1.json")
+            self.assertTrue(inbox_file.exists())
+            self.assertFalse((Path(tmp) / "inbox" / "job-1.json").exists())
+            record = json.loads(inbox_file.read_text(encoding="utf-8"))
+            self.assertEqual(record["channel_id"], "chan-1")
+            self.assertEqual([f["type"] for f in sent], ["ack", "state"])
+            for frame in sent:
+                self.assertEqual(frame["channel_id"], "chan-1")
+            self.assertNotIn(self.CHAT_ID, json.dumps(sent))
+
+            # Delta/done from the channel outbox carry channel_id too,
+            # and cleanup stays inside the channel directories.
+            outbox = Path(tmp) / "channels" / "chan-1" / "outbox"
+            (outbox / "job-1.delta").write_text("流式", encoding="utf-8")
+            sent.clear()
+            bridge.poll(sent.append)
+            self.assertEqual(sent[0]["type"], "delta")
+            self.assertEqual(sent[0]["channel_id"], "chan-1")
+            (outbox / "job-1.done").write_text("流式全文", encoding="utf-8")
+            sent.clear()
+            bridge.poll(sent.append)
+            self.assertEqual([f["type"] for f in sent], ["done", "state"])
+            for frame in sent:
+                self.assertEqual(frame["channel_id"], "chan-1")
+            self.assertFalse(inbox_file.exists())
+            self.assertEqual(bridge.jobs, {})
+
+    def test_channel_cancel_frames_carry_channel_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp, {"chan-1": self.channel_entry()})
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "s", "text": "x",
+                 "channel_id": "chan-1"}, sent.append)
+            sent.clear()
+            bridge.handle_cancel({"id": "job-1"}, sent.append)
+            self.assertEqual([f["type"] for f in sent], ["error", "state"])
+            for frame in sent:
+                self.assertEqual(frame["channel_id"], "chan-1")
+            self.assertFalse((Path(tmp) / "channels" / "chan-1" / "inbox"
+                              / "job-1.json").exists())
+
+    def test_unknown_channel_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp, {"chan-1": self.channel_entry()})
+            for bad in ("nope", "../escape", "", ["unhashable"]):
+                sent = []
+                bridge.handle_prompt(
+                    {"id": "job-x", "session": "sess", "text": "hi",
+                     "channel_id": bad}, sent.append)
+                self.assertEqual(sent, [{
+                    "type": "error", "session": "sess", "id": "job-x",
+                    "channel_id": bad, "error": "未知通道"}])
+            # Nothing landed anywhere, no job was created, and the
+            # traversal attempt created no directory outside channels/.
+            self.assertEqual(bridge.jobs, {})
+            self.assertEqual(list((Path(tmp) / "inbox").glob("*.json")), [])
+            self.assertEqual(
+                list((Path(tmp) / "channels" / "chan-1" / "inbox")
+                     .glob("*.json")), [])
+            self.assertFalse((Path(tmp) / "escape").exists())
+
+    def test_main_chat_path_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp, {"chan-1": self.channel_entry()})
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "main", "text": "主聊问题"},
+                sent.append)
+            record = json.loads((Path(tmp) / "inbox" / "job-1.json")
+                                .read_text(encoding="utf-8"))
+            self.assertNotIn("channel_id", record)
+            for frame in sent:
+                self.assertNotIn("channel_id", frame)
+            (Path(tmp) / "outbox" / "job-1.done").write_text(
+                "答", encoding="utf-8")
+            sent.clear()
+            bridge.poll(sent.append)
+            self.assertEqual([f["type"] for f in sent], ["done", "state"])
+            for frame in sent:
+                self.assertNotIn("channel_id", frame)
+
+    def test_hello_channels_excludes_chat_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp, {"chan-1": self.channel_entry()})
+            config = daemon.Config(url="ws://127.0.0.1/", token="t",
+                                   home=Path(tmp), agent="muse",
+                                   muse_id="muse-a", name="巨妍")
+            frame = config.hello_frame(bridge.public_channels())
+            self.assertEqual(frame["channels"], [{
+                "channel_id": "chan-1", "kind": "side_chat",
+                "title": "旁聊一"}])
+            dumped = json.dumps(frame, ensure_ascii=False)
+            self.assertNotIn("chat_id", dumped)
+            self.assertNotIn(self.CHAT_ID, dumped)
+            self.assertNotIn("hook_id", dumped)
+
+    def test_registry_hot_reload_sends_channels_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))  # no registry file
+            sent = []
+            bridge.poll(sent.append)
+            self.assertEqual(sent, [])
+
+            self.write_registry(tmp, {"chan-1": self.channel_entry()})
+            bridge.poll(sent.append)
+            self.assertEqual(sent, [{
+                "type": "channels",
+                "channels": [{"channel_id": "chan-1", "kind": "side_chat",
+                              "title": "旁聊一"}]}])
+            self.assertNotIn(self.CHAT_ID, json.dumps(sent))
+            # Channel directories were created on load.
+            for sub in ("inbox", "outbox", "sessions"):
+                self.assertTrue((Path(tmp) / "channels" / "chan-1" / sub)
+                                .is_dir())
+            sent.clear()
+            bridge.poll(sent.append)  # unchanged: no repeat frame
+            self.assertEqual(sent, [])
+
+            # Corrupt registry: old one is kept, warning logged, no frame,
+            # and routing to the known channel still works.
+            registry = Path(tmp) / "channels.json"
+            registry.write_text("{not json", encoding="utf-8")
+            self.bump_mtime(registry)
+            with self.assertLogs("muse-link", level="WARNING"):
+                bridge.poll(sent.append)
+            self.assertEqual(sent, [])
+            self.assertIn("chan-1", bridge.channels)
+
+            # Removing the file unregisters everything via a frame.
+            registry.unlink()
+            bridge.poll(sent.append)
+            self.assertEqual(sent, [{"type": "channels", "channels": []}])
+            self.assertEqual(bridge.channels, {})
+
+    def test_registry_invalid_entries_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertLogs("muse-link", level="WARNING"):
+                bridge = self.make_bridge(tmp, {
+                    "../bad": self.channel_entry(),
+                    "bad id!": self.channel_entry(),
+                    "not-a-dict": "side_chat",
+                    "ok_1": self.channel_entry(),
+                })
+            self.assertEqual(sorted(bridge.channels), ["ok_1"])
+
+    def test_control_create_idempotent_via_created_by_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp, {
+                "chan-1": self.channel_entry(created_by_request="req-1")})
+            sent = []
+            bridge.handle_channel_create(
+                {"request_id": "req-1", "title": "旁聊一"}, sent.append)
+            self.assertEqual(sent, [{
+                "type": "channel.created", "request_id": "req-1",
+                "channel_id": "chan-1", "title": "旁聊一"}])
+            # No control request was written for the duplicate.
+            self.assertEqual(
+                list((Path(tmp) / "control" / "inbox").glob("*.json")), [])
+
+    def test_control_create_done_and_error_forwarded_and_cleaned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            bridge.handle_channel_create(
+                {"request_id": "req-2", "title": "新旁聊"}, sent.append)
+            self.assertEqual(sent, [])  # pending until control plane acts
+            request_file = Path(tmp) / "control" / "inbox" / "req-2.json"
+            record = json.loads(request_file.read_text(encoding="utf-8"))
+            self.assertEqual(record["request_id"], "req-2")
+            self.assertEqual(record["title"], "新旁聊")
+            self.assertIn("received_at", record)
+
+            # A retry with a different title must not overwrite the
+            # pending request.
+            bridge.handle_channel_create(
+                {"request_id": "req-2", "title": "改名了"}, sent.append)
+            record = json.loads(request_file.read_text(encoding="utf-8"))
+            self.assertEqual(record["title"], "新旁聊")
+
+            done_file = Path(tmp) / "control" / "outbox" / "req-2.done"
+            done_file.write_text(json.dumps(
+                {"channel_id": "chan-2", "title": "新旁聊"}),
+                encoding="utf-8")
+            bridge.poll(sent.append)
+            self.assertEqual(sent, [{
+                "type": "channel.created", "request_id": "req-2",
+                "channel_id": "chan-2", "title": "新旁聊"}])
+            self.assertFalse(request_file.exists())
+            self.assertFalse(done_file.exists())
+
+            # Error result: JSON and plain-text forms both forward.
+            bridge.handle_channel_create(
+                {"request_id": "req-3", "title": "x"}, sent.append)
+            (Path(tmp) / "control" / "outbox" / "req-3.error").write_text(
+                json.dumps({"error": "建不了"}), encoding="utf-8")
+            sent.clear()
+            bridge.poll(sent.append)
+            self.assertEqual(sent, [{
+                "type": "channel.error", "request_id": "req-3",
+                "error": "建不了"}])
+            self.assertFalse(
+                (Path(tmp) / "control" / "inbox" / "req-3.json").exists())
+
+            bridge.handle_channel_create(
+                {"request_id": "req-4", "title": "x"}, sent.append)
+            (Path(tmp) / "control" / "outbox" / "req-4.error").write_text(
+                "plain failure\n", encoding="utf-8")
+            sent.clear()
+            bridge.poll(sent.append)
+            self.assertEqual(sent[0]["error"], "plain failure")
+
+    def test_control_send_failure_keeps_files_for_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            bridge.handle_channel_create(
+                {"request_id": "req-5", "title": "x"}, [].append)
+            done_file = Path(tmp) / "control" / "outbox" / "req-5.done"
+            done_file.write_text(json.dumps(
+                {"channel_id": "chan-5", "title": "x"}), encoding="utf-8")
+
+            def failing_send(_frame):
+                raise ConnectionError("dropped")
+
+            with self.assertRaises(ConnectionError):
+                bridge.poll(failing_send)
+            self.assertTrue(done_file.exists())
+            self.assertTrue(
+                (Path(tmp) / "control" / "inbox" / "req-5.json").exists())
+            sent = []
+            bridge.poll(sent.append)
+            self.assertEqual(sent[0]["type"], "channel.created")
+            self.assertFalse(done_file.exists())
+
+    def test_channel_create_without_request_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            bridge.handle_channel_create({"title": "x"}, sent.append)
+            self.assertEqual(sent, [{
+                "type": "channel.error", "request_id": "",
+                "error": "缺少 request_id"}])
+
+    def test_send_message_forwarded_and_deleted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp, {"chan-1": self.channel_entry()})
+            send_dir = (Path(tmp) / "channels" / "chan-1" / "outbox"
+                        / "send")
+            (send_dir / "msg-1.json").write_text(
+                json.dumps({"text": "主动消息"}), encoding="utf-8")
+            (send_dir / "msg-2.json").write_text(json.dumps(
+                {"session": "sess-c", "id": "custom-id", "text": "第二条"}),
+                encoding="utf-8")
+            sent = []
+            bridge.poll(sent.append)
+            self.assertEqual(sent, [
+                {"type": "message", "channel_id": "chan-1",
+                 "session": None, "id": "msg-1", "text": "主动消息"},
+                {"type": "message", "channel_id": "chan-1",
+                 "session": "sess-c", "id": "custom-id", "text": "第二条"},
+            ])
+            self.assertEqual(list(send_dir.glob("*.json")), [])
+
+    def test_send_bad_files_moved_to_bad(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp, {"chan-1": self.channel_entry()})
+            send_dir = (Path(tmp) / "channels" / "chan-1" / "outbox"
+                        / "send")
+            (send_dir / "broken.json").write_text("{oops", encoding="utf-8")
+            (send_dir / "empty.json").write_text(
+                json.dumps({"text": "  "}), encoding="utf-8")
+            sent = []
+            with self.assertLogs("muse-link", level="WARNING"):
+                bridge.poll(sent.append)
+            self.assertEqual(sent, [])
+            self.assertTrue((send_dir / "broken.json.bad").exists())
+            self.assertTrue((send_dir / "empty.json.bad").exists())
+            # Next poll does not spin on them again.
+            bridge.poll(sent.append)
+            self.assertEqual(sent, [])
+
+    def test_scan_existing_recovers_channel_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write_registry(tmp, {"chan-1": self.channel_entry()})
+            chan_inbox = Path(tmp) / "channels" / "chan-1" / "inbox"
+            chan_inbox.mkdir(parents=True)
+            # Record claims a different channel; the directory wins.
+            (chan_inbox / "job-c.json").write_text(json.dumps({
+                "id": "job-c", "session": "sess-c", "text": "未完成",
+                "channel_id": "lying"}), encoding="utf-8")
+            main_inbox = Path(tmp) / "inbox"
+            main_inbox.mkdir(parents=True, exist_ok=True)
+            (main_inbox / "job-m.json").write_text(json.dumps({
+                "id": "job-m", "session": "main", "text": "主聊未完成",
+                "channel_id": "chan-1"}), encoding="utf-8")
+
+            bridge = daemon.FileBridge(Path(tmp))
+            bridge.scan_existing()
+            self.assertEqual(bridge.jobs["job-c"].channel_id, "chan-1")
+            self.assertIsNone(bridge.jobs["job-m"].channel_id)
+
+            sent = []
+            bridge.resend_states(sent.append)
+            by_session = {f["session"]: f for f in sent}
+            self.assertEqual(by_session["sess-c"]["channel_id"], "chan-1")
+            self.assertNotIn("channel_id", by_session["main"])
+
+            outbox = Path(tmp) / "channels" / "chan-1" / "outbox"
+            (outbox / "job-c.done").write_text("补完", encoding="utf-8")
+            sent.clear()
+            bridge.poll(sent.append)
+            self.assertEqual(sent[0]["type"], "done")
+            self.assertEqual(sent[0]["channel_id"], "chan-1")
+            self.assertFalse((chan_inbox / "job-c.json").exists())
+
+    def test_daemon_dispatches_channel_create(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = daemon.Config(url="ws://127.0.0.1/", token="t",
+                                   home=Path(tmp), agent="muse",
+                                   muse_id="muse-a", name="巨妍")
+            instance = daemon.Daemon(config)
+            sent = []
+
+            class FakeConn:
+                send_json = staticmethod(sent.append)
+
+            instance._handle_frame(json.dumps(
+                {"type": "channel.create", "request_id": "req-9",
+                 "title": "旁聊九"}), FakeConn())
+            self.assertTrue(
+                (Path(tmp) / "control" / "inbox" / "req-9.json").exists())
+
+
+@unittest.skipUnless(shutil.which("jq"), "hook.sh fallback needs jq")
+class HookTest(unittest.TestCase):
+    HOOK_SH = HERE.parent / "hook.sh"
+
+    def run_hook(self, home, extra_env):
+        env = dict(os.environ)
+        env.update({
+            "MUSE_LINK_HOME": str(home),
+            # Force the standalone fallback and never revive a daemon.
+            "HATCH_HOOK_RUNTIME": "/nonexistent/hatch_hook_runtime.sh",
+            "MUSE_LINK_RUN_SH": "/nonexistent/run.sh",
+        })
+        env.pop("MUSE_LINK_INBOX_DIR", None)
+        env.pop("MUSE_LINK_CHANNEL_ID", None)
+        env.update(extra_env)
+        proc = subprocess.run(["bash", str(self.HOOK_SH)], env=env,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for line in proc.stdout.splitlines():
+            if line.startswith("HATCH_HOOK_RESULT:"):
+                return json.loads(line[len("HATCH_HOOK_RESULT:"):])
+        self.fail(f"no HATCH_HOOK_RESULT in hook output: {proc.stdout!r} "
+                  f"stderr: {proc.stderr!r}")
+
+    def test_hook_watches_channel_inbox_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "muse-link"
+            (home / "inbox").mkdir(parents=True)
+            (home / ".stop").write_text("", encoding="utf-8")
+            chan_inbox = home / "channels" / "chan-1" / "inbox"
+            chan_inbox.mkdir(parents=True)
+            (chan_inbox / "job-1.json").write_text("{}", encoding="utf-8")
+            # A main-chat prompt must not wake the channel hook.
+            (home / "inbox" / "job-main.json").write_text(
+                "{}", encoding="utf-8")
+            env = {"MUSE_LINK_INBOX_DIR": str(chan_inbox),
+                   "MUSE_LINK_CHANNEL_ID": "chan-1",
+                   "HATCH_HOOK_STATE_DIR": str(Path(tmp) / "state"),
+                   "HATCH_HOOK_ID": "muse-link-chan-1"}
+            result = self.run_hook(home, env)
+            self.assertEqual(result["decision"], "wake")
+            self.assertEqual(result["payload"]["ids"], ["job-1"])
+            self.assertEqual(result["payload"]["inbox"], str(chan_inbox))
+            self.assertEqual(result["payload"]["channel_id"], "chan-1")
+            self.assertEqual(result["payload"]["files"],
+                             [str(chan_inbox / "job-1.json")])
+            # Second poll: already woken, stays silent.
+            result = self.run_hook(home, env)
+            self.assertEqual(result["decision"], "silent")
+
+    def test_hook_default_inbox_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "muse-link"
+            (home / "inbox").mkdir(parents=True)
+            (home / ".stop").write_text("", encoding="utf-8")
+            (home / "inbox" / "job-1.json").write_text("{}", encoding="utf-8")
+            result = self.run_hook(home, {
+                "HATCH_HOOK_STATE_DIR": str(Path(tmp) / "state"),
+                "HATCH_HOOK_ID": "muse-link"})
+            self.assertEqual(result["decision"], "wake")
+            self.assertEqual(result["payload"]["inbox"],
+                             str(home / "inbox"))
+            self.assertNotIn("channel_id", result["payload"])
 
 
 if __name__ == "__main__":

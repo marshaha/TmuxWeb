@@ -41,12 +41,14 @@ daemon 连接 `WS /api/muse/link`，请求头 `X-Muse-Link-Token: <token>`，
 
 ## 链路协议
 
-- daemon → server：`hello{muse_id,name,capabilities,version}`、
+- daemon → server：`hello{muse_id,name,capabilities,version,channels?}`、
   `delta{session,id,text}`、`done{session,id,text}`、
-  `error{session,id,error}`、`state{session,running,label}`、`ack{id}`、`ping`。
-  daemon 只能为自己名下的会话发帧，跨 Muse 的帧会被忽略。
+  `error{session,id,error}`、`state{session,running,label}`、`ack{id}`、`ping`，
+  以及通道帧（见下节）。daemon 只能为自己名下的会话发帧，跨 Muse 的帧会被忽略。
 - server → daemon：`hello_ok{queued}`（queued 为该 Muse 的待下发数）、
-  `prompt{session,id,text,source,caller}`、`pong`。`source` 为 `chat`
+  `prompt{session,id,text,source,caller,channel_id?}`、
+  `cancel{session,id,channel_id?}`、`channel.create{request_id,title}`、`pong`。
+  `source` 为 `chat`
   （Chat 界面）、`relay`（relay ask/message）或 `delegate`（预留）。
 - prompt 先落盘入队再按会话所属 Muse 路由下发；该 Muse 离线时排队，
   其 hello 后按序下发，`ack` 后标记 sent，`done`/`error` 后出队。
@@ -54,6 +56,48 @@ daemon 连接 `WS /api/muse/link`，请求头 `X-Muse-Link-Token: <token>`，
   prompt `id` 去重。
 - 拒绝连接的关闭码：4401 token 错误或与 muse_id 不匹配、4404 插件关闭、
   4503 未配置 token、4409 被同 muse_id 的更新连接顶替。
+
+## 通道（side chat）
+
+daemon 可在 hello 里声明它持有的通道（服务端只见不透明的 `channel_id`，
+不见 daemon 侧的 chat_id），也可随时用 `channels` 帧热更新注册表：
+
+```json
+{"type":"hello","muse_id":"juyan","name":"巨妍",
+ "channels":[{"channel_id":"side-1","kind":"side_chat","title":"支线一"}]}
+{"type":"channels","channels":[{"channel_id":"side-2","kind":"side_chat","title":"支线二"}]}
+```
+
+- 通道表持久化在该 Muse 的 registry 行 `channels` 字段；会话行带
+  `channel_id`（`null` = 主聊/普通会话），旧 state 无此字段按 `null` 加载。
+  注册只增不删：通道从后续 hello/`channels` 帧消失时，通道表与绑定会话都
+  保留（历史可读、prompt 仍排队下发，daemon 若已无此通道以 error 帧结算）。
+- 每个通道确保一个默认绑定会话：无未归档的绑定会话时自动创建（标题为
+  通道 title，空则「直连」），已有则不重复建。`chat.list` 的 item、
+  `chat.history`、侧边栏 chat_sessions 行都带 `channel_id`；registry 行
+  带 `channels:[{channel_id,kind,title}]`。
+- 绑定会话的 `prompt`/`cancel` 帧带 `channel_id`（每次下发时从会话行取，
+  离线排队、重启后重发都带）。反向严格校验：绑定会话的
+  `state`/`delta`/`done`/`error` 必须带匹配的 `channel_id`，普通会话的
+  帧不得带 `channel_id`，不符整帧忽略（旧 daemon 不会收到通道 prompt，
+  故缺失即串帧）。`ack` 不变。
+- side chat 主动发言：`{"type":"message","channel_id":"side-1","id":"…",
+  "text":"…","session":"<可选>"}`。通道须属于该 Muse；`session` 缺省落到
+  通道默认绑定会话，指定时须属于该 Muse 且绑定该通道，否则忽略。
+  追加为 assistant 消息并走 `message`/`message.done` 事件，按 `id` 在
+  会话内去重，空 text 忽略。
+- 新建通道：`POST /api/muse/channels {title, muse_id?}`（写校验同 chat.*；
+  `muse_id` 省略落到默认 Muse）。该 Muse 不在线 → `503 Muse 不在线，
+  无法创建通道`；在线则下发 `channel.create{request_id,title}` 并等
+  daemon 回 `channel.created{request_id,channel_id,title}`（成功后确保
+  绑定会话存在，返回 `201 {channel_id,session,pane,muse_id,title}`）或
+  `channel.error{request_id,error}`（→ `502` 带 error）。等待超时
+  （默认 120s，插件配置 `channel_create_timeout` 秒可调）→ `504`，
+  迟到的 `channel.created` 仍会注册通道；等待期间连接断开 → `503`。
+- `chat.create` 与 `POST /api/muse/sessions` 可选带 `channel_id` 创建
+  同通道的更多会话；通道不属于目标 Muse（或 id 非法）→ `422`。
+  `POST /api/muse/sessions` 只给 `channel_id` 时落到其唯一所属 Muse。
+- 旧 daemon（hello 无 `channels`）行为完全不变。
 
 ## chat.* 协议面（HTTP）
 
@@ -63,7 +107,8 @@ daemon 连接 `WS /api/muse/link`，请求头 `X-Muse-Link-Token: <token>`，
 
 | 操作 | HTTP | 请求 | 响应 |
 |---|---|---|---|
-| `chat.create` | `POST /api/muse/chats` | `{muse_id, title?}` | `201 {session, pane, muse_id, muse_name, title}` |
+| `chat.create` | `POST /api/muse/chats` | `{muse_id, title?, channel_id?}` | `201 {session, pane, muse_id, muse_name, title, channel_id}` |
+| 新建通道 | `POST /api/muse/channels` | `{title, muse_id?}` | `201 {channel_id, session, pane, muse_id, title}`；离线 503 / daemon 拒绝 502 / 超时 504 |
 | `chat.list` | `GET /api/muse/chats?muse_id=` | `muse_id` 可选过滤 | `{items:[{id,title,muse_id,muse_name,running,blank,online}], muses:[{id,name,online,last_seen,capabilities}], online}` |
 | `chat.history` | `GET /api/muse/chats/{sid}/history?before=&limit=` | `before` 为 seq 上界（不含），`limit` 默认 100、上限 500 | `{session, muse_id, muse_name, messages:[{seq,role,text,at,id}], has_more, next_before}` |
 | `chat.send` | `POST /api/muse/chats/{sid}/send` | `{id: uuid, text}` | `{queued: bool, id}`，不阻塞；离线入队 |
@@ -78,11 +123,12 @@ daemon 之后 hello 会补上 name/capabilities 并接管其排队 prompt。
 
 - `muse.online{muse_id, name, capabilities}`
 - `muse.offline{muse_id, name, last_seen}`
-- `session.created{session, muse_id, muse_name, title}`
-- `session.state{session, muse_id, muse_name, running, state:"running"|"idle", label}`
-- `message.delta{session, muse_id, muse_name, id, text, text_length}`
+- `muse.channels{muse_id, channels:[{channel_id,kind,title}]}`（`channels` 帧热更新时）
+- `session.created{session, muse_id, muse_name, title, channel_id}`
+- `session.state{session, channel_id, muse_id, muse_name, running, state:"running"|"idle", label}`
+- `message.delta{session, channel_id, muse_id, muse_name, id, text, text_length}`
   （text 为增量摘要，上限 500 字；全文走会话流）
-- `message.done{session, muse_id, muse_name, id, seq, text, text_length, error?}`
+- `message.done{session, channel_id, muse_id, muse_name, id, seq, text, text_length, error?}`
   （text 为回复摘要，上限 500 字；error 帧时带 `error`）
 
 慢读者丢 `message.delta`、保 snapshot；keepalive 注释行每 15 秒一帧。

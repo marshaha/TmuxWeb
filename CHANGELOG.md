@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.131.0
+
+- Muse side chat 通道：同一 muse-link daemon 多路复用主聊默认通道与本地 channels.json 注册的 side chat 通道（channel_id 不透明，chat_id 只存 Muse 本地、绝不发服务端）。hello/channels 帧注册通道，服务端为每通道自动建绑定会话（侧边栏可见），prompt/cancel 带 channel_id 路由到该通道专属 inbox/outbox 与 hook（delivery 到对应 side chat），未知通道 fail-closed 回 error 不落主聊；state/delta/done/error 严格校验通道绑定，跨通道帧忽略。POST /api/muse/channels 经 control 面在 Muse 侧新建 side chat+通道+hook 并返回绑定会话（离线 503、超时 504、request_id 幂等）；chat.create 可带 channel_id 建绑定会话；side chat 可经 outbox/send 主动发消息进绑定会话历史（按 id 去重）。旧 daemon 无 channels 时行为不变。
+
 ## 0.130.0
 
 - Muse Chat 统一实现：服务端合并下发同构 capabilities（terminal/transcript/translate/share/handoff_source/handoff_target/model_label/model_switch/attachments/files/queue/interrupt/prompt_card/rename/archive），pane 与 dsh 行补同名字段，旧 daemon 缺字段 fail-closed 隐藏；客户端只认 cap 不认 id 前缀。Web 放行译 chip/share/fav/compact 菜单（CSS 整片隐藏改 cap 属性），状态 elapsed；队列 GET/DELETE 取消（daemon cancel 帧）、交接源读 muse history/目标 direct submit、分享适配（快照=muse messages、输入=submit、allow_terminal/model 强制 false）、needs-you done/error 进 inbox、@委派目标按 cap 放行；model 只读 chip（hello 带 provider/model/effort）。附件/文件/作答卡/工具步骤/steer/终端/Git/Diff 无 cap 不显示。

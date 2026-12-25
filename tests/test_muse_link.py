@@ -20,7 +20,8 @@ CHAT = {"x-tmuxweb-muse": "chat"}
 
 
 @contextmanager
-def muse_app(token=TOKEN, env_token=None, data_dir=None, login=True, tokens=None):
+def muse_app(token=TOKEN, env_token=None, data_dir=None, login=True, tokens=None,
+             config_extra=None):
     """An app whose muse store is isolated in a temp dir.
 
     ``token`` goes through the plugin config; ``env_token`` through
@@ -35,6 +36,8 @@ def muse_app(token=TOKEN, env_token=None, data_dir=None, login=True, tokens=None
         config["token"] = token
     if tokens is not None:
         config["tokens"] = tokens
+    if config_extra:
+        config.update(config_extra)
     saved = os.environ.get("MUSE_LINK_TOKEN")
     try:
         if env_token is None:
@@ -65,7 +68,8 @@ def muse_app(token=TOKEN, env_token=None, data_dir=None, login=True, tokens=None
             temporary.cleanup()
 
 
-def hello(client, token=TOKEN, muse_id=None, name=None, capabilities=None):
+def hello(client, token=TOKEN, muse_id=None, name=None, capabilities=None,
+          channels=None):
     """Connect a fake daemon and say hello; returns (context, socket, hello_ok)."""
     stack = ExitStack()
     socket = stack.enter_context(client.websocket_connect(
@@ -77,6 +81,8 @@ def hello(client, token=TOKEN, muse_id=None, name=None, capabilities=None):
         frame["name"] = name
     if capabilities is not None:
         frame["capabilities"] = capabilities
+    if channels is not None:
+        frame["channels"] = channels
     socket.send_json(frame)
     return stack, socket, socket.receive_json()
 
@@ -873,3 +879,391 @@ class MuseUnifiedChatTests(TestCase):
                 self.assertEqual(frame["type"], "prompt")
                 self.assertEqual(frame["session"], dst)
                 self.assertEqual(frame["source"], "handoff")
+
+
+CHANNELS = [{"channel_id": "side-1", "kind": "side_chat", "title": "支线一"},
+            {"channel_id": "side-2", "kind": "side_chat", "title": "支线二"}]
+
+
+def bound_item(client, channel_id):
+    items = client.get("/api/muse/sessions").json()["items"]
+    return next((i for i in items if i.get("channel_id") == channel_id), None)
+
+
+def ping_pong(socket):
+    """Frames are handled in order: a pong proves earlier frames settled."""
+    socket.send_json({"type": "ping"})
+    assert socket.receive_json() == {"type": "pong"}
+
+
+class MuseChannelTests(TestCase):
+    """Side-chat channels: registration, binding, strict frames, create."""
+
+    def test_hello_channels_create_bound_sessions_once(self):
+        with muse_app() as (client, data_dir):
+            channels = CHANNELS + [{"channel_id": "bad id!", "kind": "x",
+                                    "title": "非法"},
+                                   {"kind": "side_chat", "title": "无 id"},
+                                   "not-a-dict"]
+            context, socket, _ = hello(client, muse_id="juyan", name="巨妍",
+                                       channels=channels)
+            with context:
+                listing = client.get("/api/muse/sessions").json()
+                by_channel = {i["channel_id"]: i for i in listing["items"]}
+                self.assertEqual(sorted(by_channel, key=lambda c: c or ""),
+                                 [None, "side-1", "side-2"])
+                self.assertEqual(by_channel[None]["id"], "juyan-main")
+                self.assertEqual(
+                    (by_channel["side-1"]["title"],
+                     by_channel["side-1"]["muse_id"]),
+                    ("支线一", "juyan"))
+                (muse,) = listing["muses"]
+                self.assertEqual(
+                    [(c["channel_id"], c["kind"], c["title"])
+                     for c in muse["channels"]],
+                    [("side-1", "side_chat", "支线一"),
+                     ("side-2", "side_chat", "支线二")])
+                first_sid = by_channel["side-1"]["id"]
+                # A channels frame re-declaring side-1 and dropping side-2
+                # neither duplicates the bound session nor deletes side-2's
+                # (registration is add-only; history stays).
+                socket.send_json({"type": "channels", "channels": [
+                    {"channel_id": "side-1", "kind": "side_chat",
+                     "title": "支线一改名"},
+                    {"channel_id": "side-3", "kind": "side_chat",
+                     "title": ""}]})
+                ping_pong(socket)
+                listing = client.get("/api/muse/sessions").json()
+                bound = [i for i in listing["items"] if i["channel_id"]]
+                self.assertEqual(sorted(i["channel_id"] for i in bound),
+                                 ["side-1", "side-2", "side-3"])
+                self.assertEqual(bound_item(client, "side-1")["id"], first_sid)
+                # An untitled channel's default session is titled 直连.
+                self.assertEqual(bound_item(client, "side-3")["title"], "直连")
+                state = wait_for(
+                    lambda: read_state(data_dir)
+                    if (read_state(data_dir) or {}).get("sessions", {})
+                    .get(first_sid, {}).get("channel_id") == "side-1"
+                    else None,
+                    description="channel binding persisted")
+                self.assertIn("side-2",
+                              state["muses"]["juyan"]["channels"])
+
+    def test_bound_prompt_and_cancel_carry_channel_id(self):
+        with muse_app() as (client, _):
+            context, socket, _ = hello(client, muse_id="juyan",
+                                       channels=CHANNELS[:1])
+            with context:
+                sid = bound_item(client, "side-1")["id"]
+                prompt_id = str(uuid4())
+                sent = client.post("/api/muse/chats/%s/send" % sid,
+                                   headers=CHAT,
+                                   json={"id": prompt_id, "text": "支线问题"})
+                self.assertEqual(sent.json(),
+                                 {"queued": False, "id": prompt_id})
+                frame = socket.receive_json()
+                self.assertEqual(
+                    (frame["type"], frame["session"], frame["channel_id"]),
+                    ("prompt", sid, "side-1"))
+                cancelled = client.request(
+                    "DELETE", "/api/muse/sessions/%s/queue/%s" % (sid, prompt_id),
+                    headers=CHAT)
+                self.assertEqual(cancelled.status_code, 200)
+                frame = socket.receive_json()
+                self.assertEqual(
+                    (frame["type"], frame["id"], frame["channel_id"]),
+                    ("cancel", prompt_id, "side-1"))
+
+    def test_cross_channel_frames_ignored_matching_settles(self):
+        with muse_app() as (client, data_dir):
+            context, socket, _ = hello(client, muse_id="juyan",
+                                       channels=CHANNELS)
+            with context:
+                sid = bound_item(client, "side-1")["id"]
+                prompt_id = str(uuid4())
+                client.post("/api/muse/chats/%s/send" % sid, headers=CHAT,
+                            json={"id": prompt_id, "text": "问题"})
+                self.assertEqual(socket.receive_json()["channel_id"], "side-1")
+                # Wrong channel, then no channel at all: both ignored, the
+                # turn stays queued/running.
+                socket.send_json({"type": "done", "session": sid,
+                                  "channel_id": "side-2", "id": prompt_id,
+                                  "text": "串话了"})
+                socket.send_json({"type": "done", "session": sid,
+                                  "id": prompt_id, "text": "没带通道"})
+                socket.send_json({"type": "state", "session": sid,
+                                  "channel_id": "side-2", "running": False})
+                ping_pong(socket)
+                history = client.get(
+                    "/api/muse/chats/%s/history" % sid).json()
+                self.assertEqual(history["channel_id"], "side-1")
+                self.assertEqual([(m["role"], m["text"])
+                                  for m in history["messages"]],
+                                 [("user", "问题")])
+                self.assertEqual(len(read_state(data_dir)["queue"]), 1)
+                socket.send_json({"type": "delta", "session": sid,
+                                  "channel_id": "side-1", "id": prompt_id,
+                                  "text": "答"})
+                socket.send_json({"type": "done", "session": sid,
+                                  "channel_id": "side-1", "id": prompt_id,
+                                  "text": "答对了"})
+                wait_for(lambda: (read_state(data_dir) or {}).get("queue") == [],
+                         description="matching done settles")
+                history = client.get(
+                    "/api/muse/chats/%s/history" % sid).json()
+                self.assertEqual(history["messages"][-1]["text"], "答对了")
+                # The mirror rule: an ordinary session's frame carrying a
+                # channel_id is ignored too.
+                main_id = str(uuid4())
+                client.post("/api/muse/sessions/juyan-main/messages",
+                            headers=CHAT,
+                            json={"id": main_id, "text": "主聊问题"})
+                frame = socket.receive_json()
+                self.assertNotIn("channel_id", frame)
+                socket.send_json({"type": "done", "session": "juyan-main",
+                                  "channel_id": "side-1", "id": main_id,
+                                  "text": "串到主聊"})
+                ping_pong(socket)
+                history = client.get(
+                    "/api/muse/chats/juyan-main/history").json()
+                self.assertEqual(history["channel_id"], None)
+                self.assertEqual([m["role"] for m in history["messages"]],
+                                 ["user"])
+                socket.send_json({"type": "done", "session": "juyan-main",
+                                  "id": main_id, "text": "主聊答"})
+                wait_for(lambda: (read_state(data_dir) or {}).get("queue") == [],
+                         description="main done settles")
+
+    def test_message_frame_appends_dedupes_and_validates(self):
+        with muse_app() as (client, _):
+            context, socket, _ = hello(client, muse_id="juyan",
+                                       channels=CHANNELS)
+            with context:
+                sid = bound_item(client, "side-1")["id"]
+                # No session: lands in the channel's default bound session.
+                socket.send_json({"type": "message", "channel_id": "side-1",
+                                  "id": "m-1", "text": "支线主动说"})
+                # Same id again: deduped. Unknown channel, empty text and
+                # a session bound to another channel: all ignored.
+                socket.send_json({"type": "message", "channel_id": "side-1",
+                                  "id": "m-1", "text": "重复"})
+                socket.send_json({"type": "message", "channel_id": "nope",
+                                  "id": "m-2", "text": "未知通道"})
+                socket.send_json({"type": "message", "channel_id": "side-1",
+                                  "id": "m-3", "text": "  "})
+                other = bound_item(client, "side-2")["id"]
+                socket.send_json({"type": "message", "channel_id": "side-1",
+                                  "session": other, "id": "m-4",
+                                  "text": "串会话"})
+                socket.send_json({"type": "message", "channel_id": "side-1",
+                                  "session": sid, "id": "m-5",
+                                  "text": "指定会话"})
+                ping_pong(socket)
+                history = client.get(
+                    "/api/muse/chats/%s/history" % sid).json()
+                self.assertEqual(
+                    [(m["role"], m["text"], m["id"])
+                     for m in history["messages"]],
+                    [("assistant", "支线主动说", "m-1"),
+                     ("assistant", "指定会话", "m-5")])
+                self.assertEqual(
+                    [m["seq"] for m in history["messages"]],
+                    sorted(m["seq"] for m in history["messages"]))
+                other_history = client.get(
+                    "/api/muse/chats/%s/history" % other).json()
+                self.assertEqual(other_history["messages"], [])
+
+    def test_create_channel_offline_503(self):
+        with muse_app() as (client, _):
+            refused = client.post("/api/muse/channels",
+                                  json={"title": "新支线"})
+            self.assertEqual(refused.status_code, 403)  # chat_write first
+            offline = client.post("/api/muse/channels", headers=CHAT,
+                                  json={"title": "新支线"})
+            self.assertEqual(offline.status_code, 503)
+            self.assertIn("Muse 不在线，无法创建通道",
+                          offline.json()["detail"])
+            named = client.post("/api/muse/channels", headers=CHAT,
+                                json={"title": "新支线", "muse_id": "ghost"})
+            self.assertEqual(named.status_code, 503)
+
+    def test_create_channel_online_success_and_error(self):
+        with muse_app() as (client, _):
+            context, socket, _ = hello(client, muse_id="juyan", name="巨妍")
+            with context:
+                result = {}
+
+                def create():
+                    result["resp"] = client.post(
+                        "/api/muse/channels", headers=CHAT,
+                        json={"title": "新支线", "muse_id": "juyan"})
+
+                thread = threading.Thread(target=create, daemon=True)
+                thread.start()
+                frame = socket.receive_json()
+                self.assertEqual((frame["type"], frame["title"]),
+                                 ("channel.create", "新支线"))
+                socket.send_json({"type": "channel.created",
+                                  "request_id": frame["request_id"],
+                                  "channel_id": "side-new",
+                                  "title": "新支线"})
+                thread.join(10)
+                resp = result["resp"]
+                self.assertEqual(resp.status_code, 201, resp.text)
+                body = resp.json()
+                self.assertEqual(
+                    (body["channel_id"], body["muse_id"], body["title"]),
+                    ("side-new", "juyan", "新支线"))
+                self.assertEqual(body["pane"], "muse:" + body["session"])
+                item = bound_item(client, "side-new")
+                self.assertEqual(item["id"], body["session"])
+                # The bound session is immediately usable.
+                prompt_id = str(uuid4())
+                client.post("/api/muse/chats/%s/send" % body["session"],
+                            headers=CHAT,
+                            json={"id": prompt_id, "text": "支线第一句"})
+                frame = socket.receive_json()
+                self.assertEqual(frame["channel_id"], "side-new")
+                socket.send_json({"type": "done",
+                                  "session": body["session"],
+                                  "channel_id": "side-new", "id": prompt_id,
+                                  "text": "收到"})
+                # channel.error settles the wait as 502 with its error.
+                result.clear()
+                thread = threading.Thread(target=create, daemon=True)
+                thread.start()
+                frame = socket.receive_json()
+                socket.send_json({"type": "channel.error",
+                                  "request_id": frame["request_id"],
+                                  "error": "daemon 拒绝创建"})
+                thread.join(10)
+                resp = result["resp"]
+                self.assertEqual(resp.status_code, 502, resp.text)
+                self.assertIn("daemon 拒绝创建", resp.json()["detail"])
+
+    def test_create_channel_timeout_and_disconnect(self):
+        with muse_app(config_extra={"channel_create_timeout": 0.2}) as (client, _):
+            context, socket, _ = hello(client, muse_id="juyan")
+            with context:
+                resp = client.post("/api/muse/channels", headers=CHAT,
+                                   json={"title": "会超时"})
+                self.assertEqual(resp.status_code, 504, resp.text)
+                frame = socket.receive_json()
+                self.assertEqual(frame["type"], "channel.create")
+                # A late channel.created still registers the channel.
+                socket.send_json({"type": "channel.created",
+                                  "request_id": frame["request_id"],
+                                  "channel_id": "side-late",
+                                  "title": "会超时"})
+                ping_pong(socket)
+                self.assertIsNotNone(bound_item(client, "side-late"))
+        with muse_app() as (client, _):
+            context, socket, _ = hello(client, muse_id="juyan")
+            result = {}
+
+            def create():
+                result["resp"] = client.post(
+                    "/api/muse/channels", headers=CHAT,
+                    json={"title": "断线结算"})
+
+            thread = threading.Thread(target=create, daemon=True)
+            thread.start()
+            frame = socket.receive_json()
+            self.assertEqual(frame["type"], "channel.create")
+            context.close()  # daemon drops mid-wait: 503, never a hang
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(result["resp"].status_code, 503)
+
+    def test_chat_create_with_channel_id_and_illegal_422(self):
+        with muse_app() as (client, _):
+            context, socket, _ = hello(client, muse_id="juyan",
+                                       channels=CHANNELS[:1])
+            with context:
+                made = client.post("/api/muse/chats", headers=CHAT, json={
+                    "muse_id": "juyan", "title": "同通道第二会话",
+                    "channel_id": "side-1"})
+                self.assertEqual(made.status_code, 201, made.text)
+                self.assertEqual(made.json()["channel_id"], "side-1")
+                sid = made.json()["session"]
+                self.assertNotEqual(bound_item(client, "side-1")["id"], sid)
+                prompt_id = str(uuid4())
+                client.post("/api/muse/chats/%s/send" % sid, headers=CHAT,
+                            json={"id": prompt_id, "text": "第二会话的问题"})
+                self.assertEqual(socket.receive_json()["channel_id"], "side-1")
+                socket.send_json({"type": "done", "session": sid,
+                                  "channel_id": "side-1", "id": prompt_id,
+                                  "text": "答"})
+                # POST sessions with only a channel_id finds its owner.
+                made = client.post("/api/muse/sessions", headers=CHAT,
+                                   json={"channel_id": "side-1"})
+                self.assertEqual(made.status_code, 201, made.text)
+                self.assertEqual(
+                    (made.json()["muse_id"], made.json()["channel_id"],
+                     made.json()["title"]),
+                    ("juyan", "side-1", "支线一"))
+                for payload, path in (
+                        ({"muse_id": "juyan", "channel_id": "nope"},
+                         "/api/muse/chats"),
+                        ({"muse_id": "other", "channel_id": "side-1"},
+                         "/api/muse/chats"),
+                        ({"muse_id": "juyan", "channel_id": "bad id!"},
+                         "/api/muse/chats"),
+                        ({"channel_id": "nope"}, "/api/muse/sessions")):
+                    refused = client.post(path, headers=CHAT, json=payload)
+                    self.assertEqual(refused.status_code, 422,
+                                     (path, payload, refused.text))
+
+    def test_channel_binding_survives_restart_and_queued_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with muse_app(data_dir=tmp) as (client, _):
+                context, socket, _ = hello(client, muse_id="juyan",
+                                           channels=CHANNELS[:1])
+                with context:
+                    sid = bound_item(client, "side-1")["id"]
+            with muse_app(data_dir=tmp) as (client, data_dir):
+                item = bound_item(client, "side-1")
+                self.assertEqual((item["id"], item["online"]), (sid, False))
+                prompt_id = str(uuid4())
+                sent = client.post("/api/muse/chats/%s/send" % sid,
+                                   headers=CHAT,
+                                   json={"id": prompt_id, "text": "离线支线"})
+                self.assertTrue(sent.json()["queued"])
+                context, socket, ok = hello(client, muse_id="juyan",
+                                            channels=CHANNELS[:1])
+                with context:
+                    self.assertEqual(ok["queued"], 1)
+                    frame = socket.receive_json()
+                    self.assertEqual(
+                        (frame["session"], frame["channel_id"]),
+                        (sid, "side-1"))
+                    # Re-hello did not duplicate the bound session.
+                    bound = [i for i in
+                             client.get("/api/muse/sessions").json()["items"]
+                             if i["channel_id"] == "side-1"]
+                    self.assertEqual([i["id"] for i in bound], [sid])
+                    socket.send_json({"type": "done", "session": sid,
+                                      "channel_id": "side-1",
+                                      "id": prompt_id, "text": "上线答"})
+                    wait_for(
+                        lambda: (read_state(data_dir) or {}).get("queue") == [],
+                        description="queued channel prompt settles")
+
+    def test_pre_channel_state_loads_with_null_channel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "state.json").write_text(json.dumps({
+                "version": 2,
+                "muses": {"juyan": {"id": "juyan", "name": "巨妍",
+                                    "online": True, "last_seen": 1,
+                                    "capabilities": {}}},
+                "sessions": {"juyan-main": {
+                    "id": "juyan-main", "muse_id": "juyan", "title": "巨妍",
+                    "created": 1, "archived": False, "running": False}},
+                "messages": {"juyan-main": []}, "queue": [],
+                "next_seq": {"juyan-main": 1}}), encoding="utf-8")
+            with muse_app(data_dir=tmp) as (client, _):
+                listing = client.get("/api/muse/sessions").json()
+                (item,) = listing["items"]
+                self.assertEqual((item["id"], item["channel_id"]),
+                                 ("juyan-main", None))
+                self.assertEqual(listing["muses"][0]["channels"], [])

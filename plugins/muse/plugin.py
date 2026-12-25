@@ -20,7 +20,12 @@ unregistered ``muse_id`` registers itself on first hello; with per-Muse
 tokens the hello's ``muse_id`` must match the token it presented.
 
 Wire protocol (JSON frames). Daemon -> server: hello / delta / done / error /
-state / ack / ping. Server -> daemon: prompt / pong / hello_ok. Prompts are
+state / ack / ping, plus side-chat channel frames (channels /
+channel.created / channel.error / message) from daemons that declare
+``channels`` in hello. Server -> daemon: prompt / cancel / channel.create /
+pong / hello_ok. A session bound to a channel (``channel_id`` on its row)
+routes its prompt/cancel frames with that channel_id, and only frames
+carrying the matching channel_id may settle it. Prompts are
 persisted in a queue before they are dispatched to the session's Muse, so a
 prompt sent while that Muse is offline is delivered, in order, on its next
 hello; an entry leaves the queue only on done/error. Delivery is
@@ -101,11 +106,18 @@ class Prompt(BaseModel):
 class NewSession(BaseModel):
     title: str | None = Field(default=None, max_length=TITLE_MAX)
     muse_id: str | None = Field(default=None, max_length=64)
+    channel_id: str | None = Field(default=None, max_length=128)
 
 
 class ChatCreate(BaseModel):
     muse_id: str = Field(min_length=1, max_length=64)
     title: str | None = Field(default=None, max_length=TITLE_MAX)
+    channel_id: str | None = Field(default=None, max_length=128)
+
+
+class NewChannel(BaseModel):
+    title: str = Field(default="", max_length=TITLE_MAX)
+    muse_id: str | None = Field(default=None, max_length=64)
 
 
 class NewTitle(BaseModel):
@@ -151,6 +163,7 @@ class MuseLink(Plugin):
         self.next_seq = {}
         self.listeners = {}      # sid -> set of bounded asyncio.Queue (SSE readers)
         self.event_listeners = set()  # bounded queues for /api/muse/events
+        self.channel_waiters = {}  # request_id -> pending channel.create
         self.labels = {}         # sid -> last state label from the daemon
         self.daemon_running = set()
         self.running_sids = set()
@@ -189,17 +202,25 @@ class MuseLink(Plugin):
                 raise HTTPException(422, "无效的 muse_id")
             return value
 
-        async def create_chat(muse_id, title, register):
+        async def create_chat(muse_id, title, register, channel_id=None):
             self.loop = asyncio.get_running_loop()
+            if channel_id is not None:
+                if not SID.fullmatch(channel_id) or \
+                        not self._channel_known(muse_id, channel_id):
+                    raise HTTPException(422, "通道不存在或不属于该 Muse")
+                if not title:
+                    title = self._channel_title(muse_id, channel_id)
             if register:
                 self._ensure_muse(muse_id)
             sid = uuid4().hex[:12]
             while sid in self.sessions:
                 sid = uuid4().hex[:12]
-            row = self._create_session(sid, title or "新对话", muse_id)
+            row = self._create_session(sid, title or "新对话", muse_id,
+                                       channel_id=channel_id)
             await self.save_now()
             return {"session": sid, "pane": "muse:" + sid, "muse_id": muse_id,
-                    "muse_name": self._muse_name(muse_id), "title": row["title"]}
+                    "muse_name": self._muse_name(muse_id), "title": row["title"],
+                    "channel_id": channel_id}
 
         @ctx.app.get("/api/muse/sessions")
         async def sessions(request: Request):
@@ -215,10 +236,18 @@ class MuseLink(Plugin):
             chat_write(request)
             configured()
             title = (body.title or "").strip() if body else ""
+            channel_id = body.channel_id if body else None
             if body is not None and body.muse_id:
-                return await create_chat(checked_muse_id(body.muse_id), title, True)
+                return await create_chat(checked_muse_id(body.muse_id), title,
+                                         True, channel_id)
+            if channel_id:
+                # A channel named without its Muse lands on the Muse that
+                # owns it, when exactly one does.
+                owner_id = self._channel_owner(channel_id)
+                if owner_id is not None:
+                    return await create_chat(owner_id, title, True, channel_id)
             muse_id, register = self._default_muse()
-            return await create_chat(muse_id, title, register)
+            return await create_chat(muse_id, title, register, channel_id)
 
         @ctx.app.patch("/api/muse/sessions/{sid}")
         async def rename_session(request: Request, sid: str, body: NewTitle):
@@ -271,7 +300,54 @@ class MuseLink(Plugin):
             chat_write(request)
             configured()
             return await create_chat(checked_muse_id(body.muse_id),
-                                     (body.title or "").strip(), True)
+                                     (body.title or "").strip(), True,
+                                     body.channel_id)
+
+        @ctx.app.post("/api/muse/channels", status_code=201)
+        async def channel_create(request: Request, body: NewChannel):
+            chat_write(request)
+            configured()
+            self.loop = asyncio.get_running_loop()
+            title = (body.title or "").strip()
+            if body.muse_id:
+                muse_id = checked_muse_id(body.muse_id)
+            else:
+                muse_id, _register = self._default_muse()
+            websocket = self.connections.get(muse_id)
+            if websocket is None:
+                raise HTTPException(503, "Muse 不在线，无法创建通道")
+            request_id = str(uuid4())
+            future = asyncio.get_running_loop().create_future()
+            # A disconnect settles the future even if the send below
+            # fails first; swallow that copy so it is not unretrieved.
+            future.add_done_callback(
+                lambda done: None if done.cancelled() else done.exception())
+            self.channel_waiters[request_id] = {
+                "muse_id": muse_id, "websocket": websocket,
+                "future": future, "title": title}
+            try:
+                try:
+                    async with self.send_lock:
+                        await websocket.send_json(
+                            {"type": "channel.create",
+                             "request_id": request_id, "title": title})
+                except Exception:
+                    self._connection_lost(muse_id, websocket)
+                    raise HTTPException(503, "Muse 不在线，无法创建通道")
+                try:
+                    result = await asyncio.wait_for(
+                        asyncio.shield(future), self._channel_create_timeout())
+                except asyncio.TimeoutError:
+                    raise HTTPException(504, "创建通道超时")
+            finally:
+                self.channel_waiters.pop(request_id, None)
+            row = self._ensure_channel_session(
+                muse_id, result["channel_id"], result.get("title") or title)
+            await self.save_now()
+            return {"channel_id": result["channel_id"],
+                    "session": row["id"], "pane": "muse:" + row["id"],
+                    "muse_id": muse_id,
+                    "title": result.get("title") or title or row["title"]}
 
         @ctx.app.get("/api/muse/chats")
         async def chat_list(request: Request, muse_id: str = ""):
@@ -301,6 +377,7 @@ class MuseLink(Plugin):
             page = rows[-limit:]
             return {"session": sid, "muse_id": row["muse_id"],
                     "muse_name": self._muse_name(row["muse_id"]),
+                    "channel_id": row.get("channel_id"),
                     "messages": page, "has_more": len(rows) > len(page),
                     "next_before": page[0]["seq"] if page and len(rows) > len(page) else None}
 
@@ -367,6 +444,13 @@ class MuseLink(Plugin):
     def configured(self):
         return bool(self._shared_token() or self._muse_tokens())
 
+    def _channel_create_timeout(self):
+        try:
+            value = float(self.ctx.config.get("channel_create_timeout"))
+        except (TypeError, ValueError):
+            return 120.0
+        return value if value > 0 else 120.0
+
     def _token_known(self, provided):
         """True if the presented token is the shared one or some Muse's own.
 
@@ -400,8 +484,11 @@ class MuseLink(Plugin):
         row = self.muses.get(muse_id)
         if row is None:
             row = {"id": muse_id, "name": name or self._muse_name(muse_id),
-                   "online": False, "last_seen": 0, "capabilities": {}}
+                   "online": False, "last_seen": 0, "capabilities": {},
+                   "channels": {}}
             self.muses[muse_id] = row
+        if not isinstance(row.get("channels"), dict):
+            row["channels"] = {}
         if name:
             row["name"] = str(name)[:TITLE_MAX]
         if isinstance(capabilities, (dict, list)):
@@ -434,6 +521,8 @@ class MuseLink(Plugin):
                          "last_seen": row.get("last_seen") or 0,
                          "capabilities": self._caps_for(muse_id),
                          "routing": row.get("capabilities") or {},
+                         "channels": [dict(c) for c in
+                                      (row.get("channels") or {}).values()],
                          "model": self._model_for(muse_id)})
         return sorted(rows, key=lambda r: (r["id"] != DEFAULT_MUSE, r["name"], r["id"]))
 
@@ -478,7 +567,121 @@ class MuseLink(Plugin):
         digest = hashlib.sha1(muse_id.encode()).hexdigest()[:12]
         return muse_id[:100] + "-" + digest
 
+    # -- side-chat channels --------------------------------------------------
+    # A channel is a daemon-side conversation (e.g. a Muse side chat)
+    # the server knows only by an opaque channel_id. The registry of a
+    # Muse's channels persists on its muses row; sessions bind to one via
+    # their channel_id (None = the main / an ordinary conversation).
+    # Registration is add-only: a channel missing from a later hello /
+    # channels frame keeps its table entry and bound sessions (history
+    # stays readable, prompts still queue and dispatch; a daemon that no
+    # longer has the channel fail-closes with an error frame).
+    @staticmethod
+    def _channel_row(channel_id, kind, title):
+        return {"channel_id": channel_id,
+                "kind": str(kind or "")[:64],
+                "title": str(title or "").strip()[:TITLE_MAX]}
+
+    def _channel_table(self, muse_id):
+        row = self.muses.get(muse_id)
+        if row is None:
+            return {}
+        if not isinstance(row.get("channels"), dict):
+            row["channels"] = {}
+        return row["channels"]
+
+    def _channel_known(self, muse_id, channel_id):
+        if channel_id in self._channel_table(muse_id):
+            return True
+        return any(r["muse_id"] == muse_id
+                   and r.get("channel_id") == channel_id
+                   for r in self.sessions.values())
+
+    def _channel_owner(self, channel_id):
+        owners = {muse_id for muse_id in self.muses
+                  if channel_id in self._channel_table(muse_id)}
+        owners |= {r["muse_id"] for r in self.sessions.values()
+                   if r.get("channel_id") == channel_id}
+        return owners.pop() if len(owners) == 1 else None
+
+    def _channel_title(self, muse_id, channel_id):
+        row = self._channel_table(muse_id).get(channel_id) or {}
+        return row.get("title") or "直连"
+
+    def _bound_sessions(self, muse_id, channel_id):
+        rows = [r for r in self.sessions.values()
+                if r["muse_id"] == muse_id
+                and r.get("channel_id") == channel_id
+                and not r.get("archived")]
+        return sorted(rows, key=lambda r: (r["created"], r["id"]))
+
+    def _ensure_channel_session(self, muse_id, channel_id, title=None):
+        """The channel's default bound session, created once if missing."""
+        existing = self._bound_sessions(muse_id, channel_id)
+        if existing:
+            return existing[0]
+        sid = uuid4().hex[:12]
+        while sid in self.sessions:
+            sid = uuid4().hex[:12]
+        title = (str(title or "").strip()
+                 or self._channel_title(muse_id, channel_id))
+        return self._create_session(sid, title, muse_id,
+                                    channel_id=channel_id)
+
+    def _register_channels(self, muse_id, channels):
+        """Record a hello / channels frame's channels; ensure bound sessions."""
+        if not isinstance(channels, list):
+            return []
+        self._ensure_muse(muse_id)
+        table = self._channel_table(muse_id)
+        registered = []
+        for item in channels:
+            if not isinstance(item, dict):
+                continue
+            channel_id = item.get("channel_id")
+            if not isinstance(channel_id, str) \
+                    or not SID.fullmatch(channel_id):
+                continue
+            row = self._channel_row(channel_id, item.get("kind"),
+                                    item.get("title"))
+            table[channel_id] = row
+            registered.append(row)
+            self._ensure_channel_session(muse_id, channel_id, row["title"])
+        if registered:
+            self.schedule_save()
+        return registered
+
+    def _fail_channel_waiters(self, muse_id, websocket=None):
+        """Settle pending channel.create waits whose link just died (503)."""
+        for request_id, waiter in list(self.channel_waiters.items()):
+            if waiter["muse_id"] != muse_id:
+                continue
+            if websocket is not None and waiter["websocket"] is not websocket:
+                continue
+            self.channel_waiters.pop(request_id, None)
+            future = waiter["future"]
+            if not future.done():
+                future.set_exception(
+                    HTTPException(503, "Muse 不在线，无法创建通道"))
+
     # -- store -------------------------------------------------------------
+    @classmethod
+    def _load_channels(cls, raw):
+        """Persisted channel table (dict), tolerating a list shape too."""
+        items = []
+        if isinstance(raw, dict):
+            items = [{"channel_id": cid, **(row if isinstance(row, dict) else {})}
+                     for cid, row in raw.items()]
+        elif isinstance(raw, list):
+            items = [row for row in raw if isinstance(row, dict)]
+        table = {}
+        for item in items:
+            channel_id = item.get("channel_id")
+            if isinstance(channel_id, str) and SID.fullmatch(channel_id):
+                table[channel_id] = cls._channel_row(
+                    channel_id, item.get("kind"), item.get("title"))
+        return table
+
     def _load(self):
         try:
             raw = json.loads(self.state_file.read_text(encoding="utf-8"))
@@ -506,6 +709,7 @@ class MuseLink(Plugin):
                     if isinstance(row.get("chat_capabilities"), dict) else {},
                     "model": row.get("model")
                     if isinstance(row.get("model"), dict) else {},
+                    "channels": self._load_channels(row.get("channels")),
                 }
         for sid, row in (raw.get("sessions") or {}).items():
             if SID.fullmatch(str(sid)) and isinstance(row, dict):
@@ -518,6 +722,10 @@ class MuseLink(Plugin):
                     "created": float(row.get("created") or 0),
                     "archived": bool(row.get("archived")),
                     "running": False,
+                    # Absent in pre-channel state: an ordinary session.
+                    "channel_id": row.get("channel_id")
+                    if isinstance(row.get("channel_id"), str)
+                    and SID.fullmatch(row["channel_id"]) else None,
                 }
         for sid, rows in (raw.get("messages") or {}).items():
             if sid in self.sessions and isinstance(rows, list):
@@ -606,16 +814,18 @@ class MuseLink(Plugin):
         self.save_task = asyncio.create_task(debounced())
 
     # -- sessions ----------------------------------------------------------
-    def _create_session(self, sid, title, muse_id):
+    def _create_session(self, sid, title, muse_id, channel_id=None):
         row = {"id": sid, "muse_id": muse_id, "title": title[:TITLE_MAX],
-               "created": time.time(), "archived": False, "running": False}
+               "created": time.time(), "archived": False, "running": False,
+               "channel_id": channel_id}
         self.sessions[sid] = row
         self.messages.setdefault(sid, [])
         self.next_seq.setdefault(sid, 1)
         self.publish_event({"type": "session.created", "session": sid,
                             "muse_id": muse_id,
                             "muse_name": self._muse_name(muse_id),
-                            "title": row["title"]})
+                            "title": row["title"],
+                            "channel_id": channel_id})
         return row
 
     def _visible(self):
@@ -629,6 +839,7 @@ class MuseLink(Plugin):
 
     def _item(self, row):
         return {"id": row["id"], "title": row["title"],
+                "channel_id": row.get("channel_id"),
                 "muse_id": row["muse_id"],
                 "muse_name": self._muse_name(row["muse_id"]),
                 "running": row["id"] in self.running_sids,
@@ -672,6 +883,7 @@ class MuseLink(Plugin):
         self.publish(sid, frame)
         row = self.sessions[sid]
         self.publish_event({"type": "session.state", "session": sid,
+                            "channel_id": row.get("channel_id"),
                             "muse_id": row["muse_id"],
                             "muse_name": self._muse_name(row["muse_id"]),
                             "running": frame["running"],
@@ -831,6 +1043,11 @@ class MuseLink(Plugin):
         frame = {"type": "prompt", "session": entry["session"], "id": entry["id"],
                  "text": entry["text"], "source": entry["source"],
                  "caller": entry["caller"]}
+        # The binding lives on the session row (persisted), so a queued
+        # prompt re-dispatched after a restart still carries it.
+        channel_id = (self.sessions.get(entry["session"]) or {}).get("channel_id")
+        if channel_id:
+            frame["channel_id"] = channel_id
         try:
             async with self.send_lock:
                 await websocket.send_json(frame)
@@ -844,7 +1061,9 @@ class MuseLink(Plugin):
         return True
 
     def _queue_items(self, sid):
+        channel_id = (self.sessions.get(sid) or {}).get("channel_id")
         return [{"id": e["id"], "text": e["text"][:500],
+                 "channel_id": channel_id,
                  "status": "running" if e["dispatched"] else "queued",
                  "source": e["source"], "at": e["at"]}
                 for e in self.queue if e["session"] == sid]
@@ -862,10 +1081,13 @@ class MuseLink(Plugin):
             raise HTTPException(404, "没有这个排队消息")
         websocket = self.connections.get(entry["muse_id"])
         if entry["dispatched"] and websocket is not None:
+            frame = {"type": "cancel", "session": sid, "id": pid}
+            channel_id = (self.sessions.get(sid) or {}).get("channel_id")
+            if channel_id:
+                frame["channel_id"] = channel_id
             try:
                 async with self.send_lock:
-                    await websocket.send_json(
-                        {"type": "cancel", "session": sid, "id": pid})
+                    await websocket.send_json(frame)
             except Exception:
                 self._connection_lost(entry["muse_id"], websocket)
         # Settle now; the daemon's confirming error frame (if any)
@@ -884,6 +1106,8 @@ class MuseLink(Plugin):
             self.labels[sid] = ""
         self.publish(sid, {"type": "message", "message": message})
         self.publish_event({"type": "message.done", "session": sid,
+                            "channel_id": (self.sessions.get(sid) or {})
+                            .get("channel_id"),
                             "muse_id": entry["muse_id"],
                             "muse_name": self._muse_name(entry["muse_id"]),
                             "id": pid, "seq": message["seq"],
@@ -934,6 +1158,7 @@ class MuseLink(Plugin):
             return None
         return {"id": "muse:" + sid, "provider": "muse", "command": "muse",
                 "title": row["title"], "session_id": sid,
+                "channel_id": row.get("channel_id"),
                 "muse_id": row["muse_id"],
                 "muse_name": self._muse_name(row["muse_id"]),
                 "active": sid in self.running_sids,
@@ -965,6 +1190,7 @@ class MuseLink(Plugin):
         name = self._muse_name(row["muse_id"])
         pane = dict(id=ref, provider="muse", command="muse", title=row["title"],
                     active=sid in self.running_sids,
+                    channel_id=row.get("channel_id"),
                     muse_id=row["muse_id"], muse_name=name)
         return self.courier, sid, pane, name
 
@@ -993,6 +1219,7 @@ class MuseLink(Plugin):
             peers.append(dict(
                 id="muse:" + row["id"], number=number, handle="#%s" % number,
                 host_name=name, target=name, provider="muse",
+                channel_id=row.get("channel_id"),
                 muse_id=row["muse_id"], muse_name=name,
                 status=("offline" if row["muse_id"] not in self.connections else
                         "working" if row["id"] in self.running_sids else "idle"),
@@ -1021,6 +1248,7 @@ class MuseLink(Plugin):
                                 if numbers.get("muse:" + r["id"]) else {}),
                              provider="muse", target=name, path="",
                              workspace=name, workspace_id="muse:" + muse_id,
+                             channel_id=r.get("channel_id"),
                              muse_id=muse_id, muse_name=name,
                              active=r["id"] in self.running_sids, managed=True,
                              capabilities=self._caps_for(muse_id),
@@ -1077,10 +1305,22 @@ class MuseLink(Plugin):
         if not adopted_main and default_sid not in self.sessions:
             title = registry["name"] if muse_id != DEFAULT_MUSE else MAIN_TITLE
             self._create_session(default_sid, title, muse_id)
+        # Side-chat channels (absent from an old daemon's hello: no-op).
+        # Bound sessions exist before the queued prompts dispatch below,
+        # and the binding is durable before hello_ok, not just debounced.
+        if self._register_channels(muse_id, hello.get("channels")):
+            try:
+                await self.save_now()
+            except OSError:
+                self.log.warning("muse: could not persist channels",
+                                 exc_info=True)
         previous = self.connections.get(muse_id)
         self.connections[muse_id] = websocket
         registry["online"] = True
         if previous is not None and previous is not websocket:
+            # A channel.create sent on the replaced link will never be
+            # answered by the new one; settle its waiter now (503).
+            self._fail_channel_waiters(muse_id, previous)
             with suppress(Exception):
                 await previous.close(code=4409)
         try:
@@ -1113,6 +1353,7 @@ class MuseLink(Plugin):
         if self.connections.get(muse_id) is not websocket:
             return  # a newer link for this Muse already replaced this one
         del self.connections[muse_id]
+        self._fail_channel_waiters(muse_id, websocket)
         registry = self.muses.get(muse_id)
         if registry is not None:
             registry["online"] = False
@@ -1150,10 +1391,39 @@ class MuseLink(Plugin):
                 entry["status"] = "sent"
                 self.schedule_save()
             return
+        if kind == "channels":
+            registered = self._register_channels(muse_id,
+                                                 frame.get("channels"))
+            self.publish_event({"type": "muse.channels",
+                                "muse_id": muse_id,
+                                "channels": [dict(c) for c in registered]})
+            if registered:
+                try:
+                    await self.save_now()
+                except OSError:
+                    self.log.warning("muse: could not persist channels",
+                                     exc_info=True)
+            return
+        if kind == "channel.created":
+            self._channel_created(muse_id, frame)
+            return
+        if kind == "channel.error":
+            self._channel_error(muse_id, frame)
+            return
+        if kind == "message":
+            self._channel_message(muse_id, frame)
+            return
         sid = frame.get("session")
         row = self.sessions.get(sid) if isinstance(sid, str) else None
         if row is None or row["muse_id"] != muse_id:
             return  # a Muse only speaks for its own sessions
+        # Channel binding is strict both ways: a bound session's
+        # state/delta/done/error must carry its channel_id (an old
+        # daemon never receives a channel prompt, so a missing one is
+        # a crossed frame, not a legacy one), and an ordinary
+        # session's frames must not carry one at all.
+        if frame.get("channel_id") != row.get("channel_id"):
+            return
         if kind == "state":
             if frame.get("running"):
                 self.daemon_running.add(sid)
@@ -1174,6 +1444,7 @@ class MuseLink(Plugin):
                 entry["accumulated"] += text[:room]
             self.publish(sid, {"type": "delta", "id": entry["id"], "text": text})
             self.publish_event({"type": "message.delta", "session": sid,
+                                "channel_id": row.get("channel_id"),
                                 "muse_id": muse_id,
                                 "muse_name": self._muse_name(muse_id),
                                 "id": entry["id"], "text": text[:500],
@@ -1207,6 +1478,7 @@ class MuseLink(Plugin):
                 self.labels[sid] = ""
             self.publish(sid, {"type": "message", "message": message})
             self.publish_event({"type": "message.done", "session": sid,
+                                "channel_id": row.get("channel_id"),
                                 "muse_id": muse_id,
                                 "muse_name": self._muse_name(muse_id),
                                 "id": entry["id"], "seq": message["seq"],
@@ -1240,3 +1512,85 @@ class MuseLink(Plugin):
                 else:
                     waiter.set_exception(HTTPException(502, message["error"]))
             self.schedule_save()
+
+
+    def _channel_created(self, muse_id, frame):
+        channel_id = frame.get("channel_id")
+        if not isinstance(channel_id, str) or not SID.fullmatch(channel_id):
+            return
+        waiter = self.channel_waiters.get(frame.get("request_id"))
+        title = str(frame.get("title") or "").strip()[:TITLE_MAX]
+        if not title and waiter is not None and waiter["muse_id"] == muse_id:
+            title = waiter["title"]
+        # Register even with no waiter (the wait timed out, or the daemon
+        # created it unasked): the channel exists either way.
+        self._register_channels(muse_id, [{
+            "channel_id": channel_id,
+            "kind": frame.get("kind") or "side_chat",
+            "title": title}])
+        row = self._ensure_channel_session(muse_id, channel_id, title)
+        self.schedule_save()
+        if waiter is None or waiter["muse_id"] != muse_id:
+            return  # never settle another Muse's create wait
+        self.channel_waiters.pop(frame.get("request_id"), None)
+        future = waiter["future"]
+        if not future.done():
+            future.set_result({"channel_id": channel_id,
+                               "session": row["id"],
+                               "title": title or row["title"]})
+
+    def _channel_error(self, muse_id, frame):
+        waiter = self.channel_waiters.get(frame.get("request_id"))
+        if waiter is None or waiter["muse_id"] != muse_id:
+            return
+        self.channel_waiters.pop(frame.get("request_id"), None)
+        future = waiter["future"]
+        if not future.done():
+            error = str(frame.get("error") or "创建通道失败")[:2000]
+            future.set_exception(HTTPException(502, error))
+
+    def _channel_message(self, muse_id, frame):
+        """A side chat speaking first: append an assistant message.
+
+        The channel must be this Muse's (registered, or already bound to
+        a session); an explicit session must be this Muse's and bound to
+        that channel. Deduped by message id within the session.
+        """
+        channel_id = frame.get("channel_id")
+        text = frame.get("text")
+        message_id = frame.get("id")
+        if not isinstance(channel_id, str) or not SID.fullmatch(channel_id):
+            return
+        if not isinstance(text, str) or not text.strip():
+            return
+        if not isinstance(message_id, str) or not message_id:
+            return
+        message_id = message_id[:256]
+        if not self._channel_known(muse_id, channel_id):
+            return
+        sid = frame.get("session")
+        if sid is not None:
+            row = self.sessions.get(sid) if isinstance(sid, str) else None
+            if row is None or row["muse_id"] != muse_id \
+                    or row.get("channel_id") != channel_id \
+                    or row.get("archived"):
+                return
+        else:
+            row = self._ensure_channel_session(muse_id, channel_id)
+            sid = row["id"]
+        if any(m.get("id") == message_id
+               for m in self.messages.get(sid, [])):
+            return
+        message = {"seq": self._alloc_seq(sid), "role": "assistant",
+                   "text": text[:REPLY_MAX], "at": time.time(),
+                   "id": message_id}
+        self._append_message(sid, message)
+        self.publish(sid, {"type": "message", "message": message})
+        self.publish_event({"type": "message.done", "session": sid,
+                            "muse_id": muse_id,
+                            "muse_name": self._muse_name(muse_id),
+                            "channel_id": channel_id,
+                            "id": message_id, "seq": message["seq"],
+                            "text": message["text"][:500],
+                            "text_length": len(message["text"])})
+        self.schedule_save()
