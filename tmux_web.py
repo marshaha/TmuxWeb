@@ -1442,7 +1442,7 @@ class TmuxBackend:
             raise TmuxError("Codex 未确认提交，请检查原生队列，未自动重发")
         if submit and (pane.get("provider") == "agy" or chat_ipc.available(pane.get("pane_pid"), "agy")):
             result = chat_ipc.query(pane["pane_pid"], pane_id, {"prompt":text}, "agy")
-            if result.get("status") == "submitted":
+            if result.get("status") in ("submitted", "queued", "duplicate"):
                 return True
             raise TmuxError(result.get("detail") or ("Antigravity 正在处理当前回合" if result.get("status") == "busy"
                                                     else "Antigravity 未确认接收，未自动重发"))
@@ -1453,7 +1453,7 @@ class TmuxBackend:
             raise TmuxError("Claude Code 正在处理当前回合" if result.get("status") == "busy" else "Claude Code 尚未确认接收")
         if submit and kimi_acp.available(pane.get("pane_pid")):
             result = kimi_acp.query(pane["pane_pid"], pane_id, {"prompt":text})
-            if result.get("status") == "submitted":
+            if result.get("status") in ("submitted", "queued", "duplicate"):
                 return True
             if result.get("status") != "absent":
                 raise TmuxError(result.get("detail") or "Kimi ACP 尚未确认接收，请核对当前回合")
@@ -2482,6 +2482,24 @@ def pane_metadata(pane: dict) -> dict:
         "prompt_card": bool(provider),
         "rename": True,
         "archive": False,
+        # Multifaced ACP (0.139): one owner broadcasts seq events to
+        # web/iOS/terminal; terminal can view+input+answer. Claude
+        # structured is terminal view-only, Codex shared steers via
+        # its queue, plain TUI is terminal-owned (Chat mirrors).
+        "multiface": (
+            {"faces": ["web", "ios", "terminal"], "terminal": "control",
+             "queue": "fifo", "steer": False, "approval": "once", "events": "seq"}
+            if pane.get("host_id") in (None, "localhost") and (
+                chat_ipc.available(pane.get("pane_pid"), "kimi")
+                or chat_ipc.available(pane.get("pane_pid"), "agy"))
+            else {"faces": ["web", "ios", "terminal"], "terminal": "view",
+                  "queue": "fifo", "steer": False, "approval": "once", "events": "transcript"}
+            if pane.get("host_id") in (None, "localhost") and chat_ipc.available(pane.get("pane_pid"), "claude")
+            else {"faces": ["web", "ios", "terminal"], "terminal": "control",
+                  "queue": "codex_queue", "steer": "turn", "approval": "once", "events": "transcript"}
+            if shared else
+            {"faces": ["web", "ios", "terminal"], "terminal": "control",
+             "queue": False, "steer": False, "approval": "terminal", "events": "transcript"}),
     }
     return pane
 

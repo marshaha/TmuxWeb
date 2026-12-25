@@ -186,6 +186,24 @@ struct Pane: Decodable, Identifiable, Hashable {
         var promptCard: Bool?
         var rename: Bool?
         var archive: Bool?
+        /// Multifaced ACP (0.139): same session on web/iOS/terminal.
+        var multiface: Multifaced?
+        struct Multifaced: Decodable, Hashable {
+            var faces: [String]?
+            var terminal: String?
+            var steer: Bool?
+            var approval: String?
+            var events: String?
+            enum CodingKeys: String, CodingKey { case faces, terminal, steer, approval, events }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                faces = try? c.decode([String].self, forKey: .faces)
+                terminal = c.flexibleString(forKey: .terminal)
+                steer = c.flexibleBool(forKey: .steer) ?? (c.flexibleString(forKey: .steer) != nil)
+                approval = c.flexibleString(forKey: .approval)
+                events = c.flexibleString(forKey: .events)
+            }
+        }
 
         enum CodingKeys: String, CodingKey {
             case transcript, terminal, relay, share, delivery, steer
@@ -198,6 +216,7 @@ struct Pane: Decodable, Identifiable, Hashable {
             case modelLabel = "model_label"
             case modelSwitch = "model_switch"
             case promptCard = "prompt_card"
+            case multiface
         }
 
         init(from decoder: Decoder) throws {
@@ -222,6 +241,7 @@ struct Pane: Decodable, Identifiable, Hashable {
             promptCard = c.flexibleBool(forKey: .promptCard)
             rename = c.flexibleBool(forKey: .rename)
             archive = c.flexibleBool(forKey: .archive)
+            multiface = try? c.decode(Multifaced.self, forKey: .multiface)
         }
     }
 

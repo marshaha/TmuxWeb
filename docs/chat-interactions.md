@@ -131,3 +131,7 @@ Chat 的请求选择器和「等你回答」使用同一份实时队列。选择
 使用本机回环模型和独立 HOME，可以用 `python3 tests/codex_cli_smoke.py /absolute/path/to/codex` 验证两个实际的 App Server 审批请求。测试观察器提供 pane 绑定，Codex 产生待审批命令和两文件补丁，并接收拒绝决定。
 
 开发回归可在隔离副本运行 `python3 tests/claude_cli_smoke.py /absolute/path/to/claude`。它使用独立 tmux socket、临时 HOME 和本机回环模型服务，验证真实 Claude Code 进程收到多选回答。
+
+### ACP 多面共看共控（0.139.0）
+
+Kimi/agy 结构化会话由 pane 内单一 owner 持有 ACP 连接，手机、Web、终端是同一会话的三个面，不另起第二个 ACP 客户端，也不用切换时关 CLI 续接。任一面发送的 prompt 都会在终端镜像回显并标注来源，工具步骤、待审批与回合结束三面可见。忙时发送进入 owner 的 FIFO 队列（上限 8）按序执行，带 `client_id` 的重复发送去重。审批只能解一次、先答生效：Chat/手机点选，或终端输入 `/a <序号>` 回答单选与审批；多选、多题在 Chat 作答。owner 事件带 `seq` 编号保留最近 500 条，客户端可用 `{"events": since}` 断线补齐；`{"cancel": true}` 停止当前回合并清队列。`capabilities.multiface` 声明每 harness 的多面能力：Kimi/agy 为 terminal=control、events=seq、steer 不支持（排队代替）；Claude 结构化 terminal=view（终端只看，输入走 Chat）；Codex shared 支持 steer 进当前回合；普通 TUI 终端主控、Chat 镜像。

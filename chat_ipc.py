@@ -86,7 +86,8 @@ def deliver_handoff(owner, action, submit):
     if not text.strip():
         return {"status":"invalid"}
     result = submit(text)
-    if result.get("status") == "submitted":
+    if result.get("status") in ("submitted","queued"):
+        result = dict(result, status="submitted")
         seen[receipt] = None
         if len(seen) > 128:
             del seen[next(iter(seen))]

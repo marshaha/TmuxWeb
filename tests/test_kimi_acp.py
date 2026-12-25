@@ -83,13 +83,39 @@ class KimiForms(unittest.TestCase):
                     form=until(lambda:kimi_acp.query(pid,pane).get("form"))
                     self.assertIn("echo fixture",form["questions"][0]["description"])
                     self.assertEqual(kimi_acp.query(pid,"%999")["status"],"closed")
-                    self.assertEqual(kimi_acp.query(pid,pane,{"prompt":"another turn"})["status"],"busy")
+                    queued=kimi_acp.query(pid,pane,{"prompt":"another turn","source":"ios","client_id":"c1"})
+                    self.assertEqual(queued["status"],"queued")
+                    self.assertEqual(kimi_acp.query(pid,pane,{"prompt":"another turn","client_id":"c1"})["status"],"duplicate")
+                    events=kimi_acp.query(pid,pane,{"events":0})
+                    self.assertTrue(any(e["kind"]=="user_prompt" and e["source"]=="ios" for e in events["events"]))
+                    self.assertTrue(events["caps"]["multiface"])
                     action={"revision":form["revision"],"answers":{"permission":{"indices":[1]}}}
                     for _ in range(2):
                         self.assertEqual(kimi_acp.query(pid,pane,action)["status"],"resolved")
                     # The peer creates the file, then writes it: wait for the content, not for the name.
-                    until(lambda:(root/"count").exists() and (root/"count").read_text())
-                    self.assertEqual((root/"count").read_text(),"1")
-                    self.assertEqual(json.loads((root/"prompt.json").read_text())["prompt"][0]["text"],text)
+                    # queued second turn runs after first resolves; answer it too
+                    def second_form():
+                        f=kimi_acp.query(pid,pane).get("form")
+                        return f if f and f["revision"]!=form["revision"] else None
+                    form2=until(second_form)
+                    action2={"revision":form2["revision"],"answers":{"permission":{"indices":[1]}}}
+                    self.assertEqual(kimi_acp.query(pid,pane,action2)["status"],"resolved")
+                    until(lambda:(root/"count").exists() and (root/"count").read_text()=="11")
+                    self.assertEqual((root/"count").read_text(),"11")
+                    self.assertEqual(json.loads((root/"prompt.json").read_text())["prompt"][0]["text"],"another turn")
                 finally:
                     subprocess.run(cmd+["kill-server"],capture_output=True)
+
+
+class MultifacedOwner(unittest.TestCase):
+    def test_queue_dedupe_seq_and_terminal_answer_once(self):
+        owner = kimi_acp.Owner(); owner.session = "session_fixture"
+        self.assertEqual(owner.enqueue("web", "a", "id1")["status"], "queued")
+        self.assertEqual(owner.enqueue("ios", "a", "id1")["status"], "duplicate")
+        self.assertEqual(owner.enqueue("terminal", "b")["position"], 2)
+        ev = owner.events_since(1)
+        self.assertEqual([e["seq"] for e in ev["events"]], [2])
+        owner.register(9, "elicitation/create", QUESTIONS)
+        # multi-question form: terminal single-index answer is invalid, Chat still can
+        self.assertEqual(owner.answer_terminal(1, lambda m: None)["status"], "invalid")
+        self.assertTrue(owner.pending)
