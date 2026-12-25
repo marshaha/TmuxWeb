@@ -393,6 +393,10 @@ begin。上传落盘文件权限 0600（覆盖已有文件时权限随之变为 
   `MUSE_LINK_CHANNEL_ID=<cid>`（payload 带 `channel_id` 与 inbox 路径）；
   `MUSE_LINK_HOME` 仍是 daemon home（自愈逻辑不变）。每个 hook 必须
   有自己的 hook id/state，否则已唤醒 id 集会互相修剪导致重复唤醒。
+  hook prompt 按 `channel-hook-prompt.md` 模板生成：worker 最终汇报
+  只能是 `[TmuxWeb 问答同步 job=<id>]` 同步块（用户原文+完整回复），
+  delivery 原样贴进对应 side chat，TmuxWeb 每轮问答在 Muse app
+  可见；job 标记防重复，同步块不写 inbox/outbox/send 防回环。
 
 ## 配置（环境变量）
 
