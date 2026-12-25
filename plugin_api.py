@@ -92,6 +92,9 @@ class PluginServices:
     version: str = ""
     relay_message: Callable[..., Any] | None = None
     translation_worker: Callable[..., Any] | None = None
+    # needs_you(pane_id, title, kind, summary): record a finished turn
+    # in the needs-you inbox history (unread, not open). Optional.
+    needs_you: Callable[..., Any] | None = None
 
 
 @dataclass

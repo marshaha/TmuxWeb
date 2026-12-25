@@ -131,7 +131,8 @@ daemon 侧回程不变：`ack` → `state running=true` → `delta`（增量）
 | `MUSE_LINK_AGENT` | `muse` | hello 里的 agent 名 |
 | `MUSE_LINK_ID` | 读/生成 `~/.muse-link-id` | 本 Muse 的注册 id（见「多 Muse 注册」） |
 | `MUSE_LINK_NAME` | `巨妍` | hello 里的展示名，仅展示、不作路由键 |
-| `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` | — | CONNECT 隧道代理 |
+| `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` | — | CONNECT 隧道代理；run.sh 在缺失时 source 平台 egress profile 兜底（代理 URL 可能含凭据，只从环境/profile 运行时取，绝不进仓库/日志） |
+| `MUSE_LINK_PROVIDER`/`MUSE_LINK_MODEL`/`MUSE_LINK_EFFORT` | — | 只读 model 标签（hello.model），Chat 模型 chip 展示；未设不显示 |
 
 ## 运行
 
@@ -145,10 +146,22 @@ daemon 侧回程不变：`ack` → `state running=true` → `delta`（增量）
 
 - 单实例：daemon 持 `daemon.lock` flock，重复启动直接退出报错。
 - 日志：`$MUSE_LINK_HOME/daemon.log`，滚动 1MB×3；不含 token、不含 prompt 全文。
+- **自启/自愈（0.130.0）**：supervisor+daemon 没有 init，VM 重启后靠
+  5s inbox hook 自恢复——`hook.sh` 每轮开头检查 supervisor pidfile，
+  死了就幂等 `run.sh start`（后台拉起，不占 hook 预算）；活着只做
+  一次 pidfile 读 + `kill -0`。显式 `./run.sh stop` 写下的 `.stop`
+  标记会被尊重，hook 不会把故意停掉的 daemon 复活。
+- **token 单一来源**：只保留一处——`~/.muse-link-token`（0600）为
+  权威副本，daemon 运行时读它；不要再在 shell rc / 环境变量 /
+  其他文件里各存一份（双处冗余会在轮换时一处更新一处过期，表现为
+  hello 4401）。`MUSE_LINK_TOKEN` 环境变量仅用于同机多 Muse 注入。
+  轮换：服务端换新 token → 覆写 `~/.muse-link-token` →
+  `./run.sh restart`，`muse_id` 不变，历史与排队 prompt 延续。
 
 ## Hook 接入（唤醒 Muse）
 
-`hook.sh` 是 Muse hook detector 模板：`inbox/` 出现未唤醒过的新文件时
+`hook.sh` 是 Muse hook detector 模板（兼 daemon 自愈，见「运行」）：
+`inbox/` 出现未唤醒过的新文件时
 `wake`（payload 含 `ids` 与文件路径），否则 `silent`；已唤醒 id 集存在
 hook state 里防重复唤醒，job 完成文件被清理后 id 自动从集合剔除（同 id
 复用可再次唤醒）。注册为 hook 时脚本路径指向本文件即可，轮询间隔按

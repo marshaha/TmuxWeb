@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.130.0
+
+- Muse Chat 统一实现：服务端合并下发同构 capabilities（terminal/transcript/translate/share/handoff_source/handoff_target/model_label/model_switch/attachments/files/queue/interrupt/prompt_card/rename/archive），pane 与 dsh 行补同名字段，旧 daemon 缺字段 fail-closed 隐藏；客户端只认 cap 不认 id 前缀。Web 放行译 chip/share/fav/compact 菜单（CSS 整片隐藏改 cap 属性），状态 elapsed；队列 GET/DELETE 取消（daemon cancel 帧）、交接源读 muse history/目标 direct submit、分享适配（快照=muse messages、输入=submit、allow_terminal/model 强制 false）、needs-you done/error 进 inbox、@委派目标按 cap 放行；model 只读 chip（hello 带 provider/model/effort）。附件/文件/作答卡/工具步骤/steer/终端/Git/Diff 无 cap 不显示。
+- iOS 同一 Chat 按 cap 显隐：草稿持久化（draft-muse:<sid>，300ms 防抖）、搜索/大纲（打开才索引）、气泡复制/引用/编辑、状态胶囊（单一 SSE activity + elapsed）、标题改名/归档、+菜单（附件/翻译/快捷语/队列）、翻译全套（TranslationStore，chatKey muse:<sid>）、乐观气泡/重发、队列取消、model 只读 chip。delta 100ms 节流、Equatable 行不变。
+- muse-link daemon 自启：5s inbox hook 开头幂等拉起 supervisor（VM 重启后自恢复，显式 stop 不复活），run.sh 兜底代理环境（凭据只从环境/egress profile 取，不进仓库）。
+
 ## 0.129.0
 
 - 新增 Muse 直连（plugins/muse，多 Muse 注册）：daemon 出站 WebSocket 接入 /api/muse/link，hello 带 muse_id/name/capabilities 注册（共享 token 自动注册或每 Muse 独立 token），registry 持久化，侧边栏每个 Muse 一行 Chat（muse:<session>，默认会话「巨妍」），支持流式 delta、按 Muse 路由的离线队列与重连按序下发；chat.create/list/history/send HTTP 面与 /api/muse/events 状态事件 SSE；relay peers/ask/message 可按 #N 或 muse:<session> 寻址并路由到所属 Muse。未配置 token 时不装饰侧边栏、link 端点拒绝连接。

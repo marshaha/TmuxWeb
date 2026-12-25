@@ -685,12 +685,19 @@ color:var(--muted);font-size:11px;cursor:pointer;line-height:1}
   .msg-actions .msg-copy {transition:background-color 120ms ease,color 120ms ease}
 }
 
-#main[data-native-chat] :is(#terminal-mode-button,#route-switch,#grid-add,#fav-toggle,#pane-close,
-  #agents-button,#share-button,#workspace-show-files,#live-tail,#native-form,#cursor-chat-card,
-  #empty-screen,.cf-bar > :not(#attach,#model-pick-wrap)) {display:none!important}
+/* Unified Chat (0.130.0): only terminal-bound surfaces hide for a
+   native chat; share/favourite/translate/compact-menu stay and gate
+   on capabilities (disabled state), never on the chat kind. */
+#main[data-native-chat] :is(#terminal-mode-button,#route-switch,#grid-add,#pane-close,
+  #agents-button,#workspace-show-files,#live-tail,#native-form,#cursor-chat-card,
+  #empty-screen) {display:none!important}
 .app:has(#main[data-native-chat]) #files-toggle {display:none}
-/* Muse has no attachment/model contract: hide both affordances. */
-#main[data-muse-chat] :is(#attach,#model-pick-wrap) {display:none!important}
+/* Attachment / model-switch affordances follow the cap, not the kind:
+   a daemon that does not report them renders no dead button. */
+#main:not([data-cap-attachments]) #attach {display:none!important}
+#main[data-native-chat]:not([data-cap-model-switch]) #model-pick-wrap {display:none!important}
+/* Prompt-card controls need a terminal prompt to inspect. */
+#main[data-native-chat] .cf-bar > :is(#inspect-interaction,.placement-control) {display:none!important}
 
 #chat-corner-menu {display:none}
 @media (max-width:760px) {

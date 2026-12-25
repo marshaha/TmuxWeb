@@ -73,6 +73,32 @@ BACKOFF_MIN = 1.0
 BACKOFF_MAX = 30.0
 DEFAULT_NAME = "巨妍"
 CAPABILITIES = ("chat", "relay")
+# Unified Chat capabilities (0.130.0): the same isomorphic dict every
+# chat surface reports (pane / dsh / muse), so clients gate UI on cap
+# fields only, never on id prefixes. This daemon declares what the
+# file bridge can actually honour: transcript/translate/share/handoff
+# are server-side adaptations over the message store, queue+interrupt
+# ride the cancel frame, rename/archive are server session ops.
+# attachments/files/model_switch stay False until the bridge can carry
+# them -- a cap the daemon does not report renders no button at all
+# (fail-closed), never a dead one.
+CHAT_CAPABILITIES = {
+    "terminal": False,
+    "transcript": True,
+    "translate": True,
+    "share": True,
+    "handoff_source": True,
+    "handoff_target": True,
+    "model_label": True,
+    "model_switch": False,
+    "attachments": False,
+    "files": False,
+    "queue": True,
+    "interrupt": True,
+    "prompt_card": False,
+    "rename": True,
+    "archive": True,
+}
 
 OP_CONTINUATION = 0x0
 OP_TEXT = 0x1
@@ -501,6 +527,26 @@ class FileBridge:
         send({"type": "state", "session": job.session,
               "running": True, "label": job.label})
 
+    def handle_cancel(self, frame: dict, send) -> None:
+        """Server asked to drop a queued/running prompt (cap interrupt).
+
+        Removes the job and its bridge files so the agent hook never
+        wakes for it (or stops mattering if it already did), then
+        finalises with error+state so the server queue entry settles
+        exactly like a failed turn. Unknown ids are a no-op: the turn
+        may have finished between the click and this frame."""
+        job_id = str(frame.get("id") or "")
+        job = self.jobs.pop(job_id, None)
+        if job is None:
+            log.info("cancel for unknown id=%s ignored", job_id)
+            return
+        self._cleanup(job)
+        log.info("cancelled id=%s session=%s", job_id, job.session)
+        send({"type": "error", "session": job.session, "id": job_id,
+              "error": "已取消"})
+        send({"type": "state", "session": job.session,
+              "running": False, "label": job.label})
+
     def scan_existing(self) -> None:
         """Rebuild pending jobs from inbox files left by a previous run."""
         for path in sorted(self.inbox.glob("*.json")):
@@ -668,19 +714,34 @@ class Config:
     muse_id: str = ""
     name: str = DEFAULT_NAME
     capabilities: tuple = CAPABILITIES
+    # Read-only model identity for the Chat model chip; empty strings
+    # mean "not reported" and the chip stays hidden (cap model_label
+    # alone never invents a label).
+    provider: str = ""
+    model: str = ""
+    effort: str = ""
 
     def hello_frame(self) -> dict:
         """Registration frame: identity (muse_id/name) + capabilities, so
         the server can tell multiple connected Muses apart and route
-        chat/relay work only to Muses that declared support for it."""
-        return {
+        chat/relay work only to Muses that declared support for it.
+        ``capabilities`` keeps the legacy routing list; ``chat_capabilities``
+        is the unified Chat dict clients gate UI on."""
+        frame = {
             "type": "hello",
             "agent": self.agent,
             "version": 1,
             "muse_id": self.muse_id,
             "name": self.name,
             "capabilities": list(self.capabilities),
+            "chat_capabilities": dict(CHAT_CAPABILITIES),
         }
+        model = {k: v for k, v in (("provider", self.provider),
+                                   ("model", self.model),
+                                   ("effort", self.effort)) if v}
+        if model:
+            frame["model"] = model
+        return frame
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -706,6 +767,9 @@ class Config:
                                     Path.home() / ".muse-link-id"),
             name=(os.environ.get("MUSE_LINK_NAME", "").strip()
                   or DEFAULT_NAME),
+            provider=os.environ.get("MUSE_LINK_PROVIDER", "").strip()[:80],
+            model=os.environ.get("MUSE_LINK_MODEL", "").strip()[:120],
+            effort=os.environ.get("MUSE_LINK_EFFORT", "").strip()[:40],
         )
 
 
@@ -810,6 +874,9 @@ class Daemon:
             return False
         if kind == "prompt":
             self.bridge.handle_prompt(frame, conn.send_json)
+            return False
+        if kind == "cancel":
+            self.bridge.handle_cancel(frame, conn.send_json)
             return False
         log.info("unknown frame type ignored: %r", kind)
         return False

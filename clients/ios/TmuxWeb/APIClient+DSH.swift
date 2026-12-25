@@ -25,6 +25,102 @@ enum ChatProvider: String, Hashable {
     }
 }
 
+/// Unified Chat capabilities (0.130.0): the same isomorphic dict the
+/// server sends for pane / dsh / muse rows. Computed once per session
+/// (Equatable value), never per row or per keystroke; UI gates on
+/// these fields only, never on id prefixes. Missing fields fail
+/// closed -- an old daemon that reports nothing hides the surface.
+struct ChatCapabilities: Decodable, Hashable {
+    var terminal = false
+    var transcript = false
+    var translate = false
+    var share = false
+    var handoffSource = false
+    var handoffTarget = false
+    var modelLabel = false
+    var modelSwitch = false
+    var attachments = false
+    var files = false
+    var queue = false
+    var interrupt = false
+    var promptCard = false
+    var rename = false
+    var archive = false
+
+    enum CodingKeys: String, CodingKey {
+        case terminal, transcript, translate, share, attachments, files
+        case queue, interrupt, rename, archive
+        case handoffSource = "handoff_source"
+        case handoffTarget = "handoff_target"
+        case modelLabel = "model_label"
+        case modelSwitch = "model_switch"
+        case promptCard = "prompt_card"
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        terminal = c.flexibleBool(forKey: .terminal) ?? false
+        transcript = c.flexibleBool(forKey: .transcript) ?? false
+        translate = c.flexibleBool(forKey: .translate) ?? false
+        share = c.flexibleBool(forKey: .share) ?? false
+        handoffSource = c.flexibleBool(forKey: .handoffSource) ?? false
+        handoffTarget = c.flexibleBool(forKey: .handoffTarget) ?? false
+        modelLabel = c.flexibleBool(forKey: .modelLabel) ?? false
+        modelSwitch = c.flexibleBool(forKey: .modelSwitch) ?? false
+        attachments = c.flexibleBool(forKey: .attachments) ?? false
+        files = c.flexibleBool(forKey: .files) ?? false
+        queue = c.flexibleBool(forKey: .queue) ?? false
+        interrupt = c.flexibleBool(forKey: .interrupt) ?? false
+        promptCard = c.flexibleBool(forKey: .promptCard) ?? false
+        rename = c.flexibleBool(forKey: .rename) ?? false
+        archive = c.flexibleBool(forKey: .archive) ?? false
+    }
+
+    /// Fallback when the server row carries no caps at all (old
+    /// server): only the surfaces that provider is known to carry.
+    static func fallback(provider: ChatProvider) -> ChatCapabilities {
+        var caps = ChatCapabilities()
+        caps.transcript = true
+        caps.translate = true
+        caps.rename = true
+        caps.archive = true
+        switch provider {
+        case .dsh:
+            caps.modelLabel = true
+            caps.modelSwitch = true
+            caps.attachments = true
+            caps.files = true
+        case .muse:
+            caps.share = true
+            caps.handoffSource = true
+            caps.handoffTarget = true
+            caps.queue = true
+        }
+        return caps
+    }
+}
+
+/// Read-only model identity for the Chat model chip.
+struct ChatModelLabel: Decodable, Hashable {
+    var provider: String?
+    var model: String?
+    var effort: String?
+    var text: String? {
+        let parts = [provider, model, effort]
+            .compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+    enum CodingKeys: String, CodingKey { case provider, model, effort }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = c.flexibleString(forKey: .provider)
+        model = c.flexibleString(forKey: .model)
+        effort = c.flexibleString(forKey: .effort)
+    }
+}
+
 struct DSHSession: Decodable, Identifiable, Hashable {
     var id: String            // "dsh:{sid}"
     var title: String?
@@ -37,6 +133,8 @@ struct DSHSession: Decodable, Identifiable, Hashable {
     /// Owning Muse (multi-Muse); nil for dsh / legacy rows.
     var museId: String?
     var museName: String?
+    var capabilities: ChatCapabilities?
+    var model: ChatModelLabel?
 
     init(id: String, title: String? = nil, workspaceId: String? = nil,
          managed: Bool? = nil) {
@@ -77,6 +175,7 @@ struct DSHSession: Decodable, Identifiable, Hashable {
         case workspaceId = "workspace_id"
         case museId = "muse_id"
         case museName = "muse_name"
+        case capabilities, model
     }
 
     init(from decoder: Decoder) throws {
@@ -91,6 +190,29 @@ struct DSHSession: Decodable, Identifiable, Hashable {
         number = c.flexibleInt(forKey: .number)
         museId = c.flexibleString(forKey: .museId)
         museName = c.flexibleString(forKey: .museName)
+        capabilities = try? c.decode(ChatCapabilities.self,
+                                     forKey: .capabilities)
+        model = try? c.decode(ChatModelLabel.self, forKey: .model)
+    }
+
+    /// The one caps value the Chat UI gates on.
+    var chatCapabilities: ChatCapabilities {
+        capabilities ?? .fallback(provider: chatProvider)
+    }
+}
+
+struct MuseQueueItem: Decodable, Identifiable, Hashable {
+    var id: String
+    var text: String?
+    var status: String?
+    var source: String?
+    enum CodingKeys: String, CodingKey { case id, text, status, source }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.flexibleString(forKey: .id) ?? ""
+        text = c.flexibleString(forKey: .text)
+        status = c.flexibleString(forKey: .status)
+        source = c.flexibleString(forKey: .source)
     }
 }
 
@@ -523,6 +645,29 @@ extension APIClient {
 
     func dshArchiveSession(sid: String, stop: Bool = false) async throws {
         try await chatArchiveSession(provider: .dsh, sid: sid, stop: stop)
+    }
+
+    /// GET /api/muse/sessions/{sid}/queue (cap queue): pending prompts.
+    func museQueue(sid: String) async throws -> [MuseQueueItem] {
+        struct Response: Decodable {
+            var items: [MuseQueueItem]?
+            enum CodingKeys: String, CodingKey { case items }
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                items = try? c.decode([MuseQueueItem].self, forKey: .items)
+            }
+        }
+        let response: Response = try await twSend(try twRequest(
+            "/api/muse/sessions/\(sid)/queue"))
+        return response.items ?? []
+    }
+
+    /// DELETE .../queue/{pid}: cancel one queued/running prompt.
+    func museCancelQueue(sid: String, pid: String) async throws {
+        var req = try twRequest(
+            "/api/muse/sessions/\(sid)/queue/\(pid)", method: "DELETE")
+        req.setValue("chat", forHTTPHeaderField: "X-Tmuxweb-Muse")
+        try await twSendVoid(req)
     }
 
     // MARK: - Muse

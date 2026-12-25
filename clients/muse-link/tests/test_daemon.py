@@ -144,11 +144,14 @@ class RegistrationTest(unittest.TestCase):
         config = daemon.Config(url="ws://127.0.0.1/", token="t",
                                home=Path("/tmp"), agent="muse",
                                muse_id="muse-a", name="巨妍")
-        self.assertEqual(config.hello_frame(), {
-            "type": "hello", "agent": "muse", "version": 1,
-            "muse_id": "muse-a", "name": "巨妍",
-            "capabilities": ["chat", "relay"],
-        })
+        frame = config.hello_frame()
+        self.assertEqual(frame["type"], "hello")
+        self.assertEqual(frame["capabilities"], ["chat", "relay"])
+        caps = frame["chat_capabilities"]
+        self.assertFalse(caps["terminal"])
+        self.assertTrue(caps["interrupt"])
+        self.assertFalse(caps["attachments"])
+        self.assertNotIn("model", frame)
 
     def test_from_env_defaults_generate_and_persist(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -400,6 +403,26 @@ class FileBridgeIntegrationTest(unittest.TestCase):
             self.assertNotIn("test-token-not-real", out)
             log_text = (home / "daemon.log").read_text(encoding="utf-8")
             self.assertNotIn("test-token-not-real", log_text)
+
+
+class CancelTest(unittest.TestCase):
+    def test_cancel_drops_job_files_and_finalises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            bridge.handle_prompt(
+                {"id": "job-1", "session": "main", "text": "问题"},
+                sent.append)
+            self.assertTrue((Path(tmp) / "inbox" / "job-1.json").exists())
+            sent.clear()
+            bridge.handle_cancel({"id": "job-1"}, sent.append)
+            self.assertFalse((Path(tmp) / "inbox" / "job-1.json").exists())
+            self.assertEqual([f["type"] for f in sent], ["error", "state"])
+            self.assertEqual(sent[0]["error"], "已取消")
+            # Unknown id is a no-op.
+            sent.clear()
+            bridge.handle_cancel({"id": "nope"}, sent.append)
+            self.assertEqual(sent, [])
 
 
 if __name__ == "__main__":

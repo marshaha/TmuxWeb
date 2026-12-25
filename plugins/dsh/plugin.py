@@ -498,7 +498,21 @@ class Dsh(Plugin):
                          **({"number": numbers["dsh:" + r["id"]]} if numbers.get("dsh:" + r["id"]) else {}),
                          provider="dsh", target=self.host_label or owner["name"], path="",
                          workspace=r.get("workspace") or "未指定工作区", workspace_id=r.get("workspace_id") or "",
-                         active=r["running"], managed=bool(r.get("managed")), capabilities={"terminal": False})
+                         active=r["running"], managed=bool(r.get("managed")),
+                         # Unified Chat capabilities (0.130.0), same
+                         # fields as pane/muse rows: dsh carries
+                         # attachments/files/model switching, no
+                         # terminal, no share/handoff adaptation yet.
+                         capabilities={"terminal": False, "transcript": True,
+                                       "translate": True, "share": False,
+                                       "handoff_source": False,
+                                       "handoff_target": False,
+                                       "model_label": True,
+                                       "model_switch": True,
+                                       "attachments": True, "files": True,
+                                       "queue": False, "interrupt": False,
+                                       "prompt_card": False,
+                                       "rename": True, "archive": True})
                     for r in self.items if not r.get("blank")]
         # Keep previously saved direct links usable, including a blank chat's first send.
         drafts = ["dsh:" + r["id"] for r in self.items if r.get("blank")]
