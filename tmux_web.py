@@ -96,6 +96,18 @@ from remote_hosts import (AUTH_TYPES, FIELD_SEPARATOR, cursor_frame_args, screen
 
 LOGGER = logging.getLogger("tmux_web")
 
+
+def sanitized_error_detail(exc: BaseException) -> str:
+    """Readable 500 detail without leaking paths, credentials, or payloads."""
+    text = " ".join(str(exc).split())
+    text = re.sub(r"(?i)\b(token|password|passwd|secret|authorization|cookie)\b\s*[:=]\s*\S+",
+                  r"\1=[redacted]", text)
+    text = re.sub(r"/(?:home|Users|root|tmp|var|etc)/[^\s:'\"]+", "[path]", text)
+    text = re.sub(r"\b[A-Za-z0-9_\-]{32,}\b", "[redacted]", text)
+    if len(text) > 240:
+        text = text[:237] + "..."
+    return f"服务器内部错误（{type(exc).__name__}）" + (f"：{text}" if text else "")
+
 PANE_RE = re.compile(r"^%[0-9]+$")
 
 # 用户给这段对话起的名字（tmux pane option）。pane_title 会被里面的程序改写，
@@ -13847,6 +13859,11 @@ def create_app(
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, exc: HTTPException):
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+
+    @app.exception_handler(Exception)
+    async def unhandled_error(request: Request, exc: Exception):
+        LOGGER.exception("unhandled error %s %s", request.method, request.url.path)
+        return JSONResponse({"detail": sanitized_error_detail(exc)}, status_code=500)
 
     # ---------------------------------------------------------------- plugins
     # A feature can live in plugins/<name>/ and be left out entirely: the relay is the first one. The
