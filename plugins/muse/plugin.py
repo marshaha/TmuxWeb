@@ -2212,13 +2212,20 @@ class MuseLink(Plugin):
             for row in self._visible():
                 if row["muse_id"] == muse_id:
                     self.publish_state(row["id"])
-            watchdog = asyncio.create_task(
-                self._heartbeat_watchdog(muse_id, websocket))
+            watchdog = asyncio.get_running_loop().call_later(
+                self._heartbeat_timeout(),
+                lambda: asyncio.ensure_future(
+                    self._heartbeat_watchdog(muse_id, websocket)))
             try:
                 while True:
                     frame = await websocket.receive_json()
                     if isinstance(frame, dict):
                         await self._frame(muse_id, websocket, frame)
+                        watchdog.cancel()
+                        watchdog = asyncio.get_running_loop().call_later(
+                            self._heartbeat_timeout(),
+                            lambda: asyncio.ensure_future(
+                                self._heartbeat_watchdog(muse_id, websocket)))
             finally:
                 watchdog.cancel()
         except WebSocketDisconnect:
@@ -2230,31 +2237,25 @@ class MuseLink(Plugin):
             self._connection_lost(muse_id, websocket)
 
     async def _heartbeat_watchdog(self, muse_id, websocket):
-        """Half-open judgement for one link.
+        """Half-open judgement for one link, fired by a loop timer.
 
         No frame (ping included) inside the heartbeat window means
         the daemon is gone even though TCP never said so: close 4408
         and mark offline through the same path a clean disconnect
-        takes. A watchdog task (cancelled when the link ends) rather
-        than wait_for around receive, so teardown never waits out the
-        heartbeat window.
+        takes. A timer handle (cancelled/rearmed per frame and on
+        disconnect) rather than a task, so teardown never waits out
+        the heartbeat window.
         """
-        while True:
-            row = self.muses.get(muse_id) or {}
-            last_seen = float(row.get("last_seen") or time.time())
-            remaining = last_seen + self._heartbeat_timeout() - time.time()
-            if remaining > 0:
-                await asyncio.sleep(remaining)
-                continue
-            if self.connections.get(muse_id) is not websocket:
-                return
-            self.log.warning(
-                "muse: heartbeat timeout for %s, marking offline", muse_id)
-            self._connection_lost(muse_id, websocket,
-                                  reason="heartbeat_timeout")
-            with suppress(Exception):
-                await websocket.close(code=4408)
+        if self.connections.get(muse_id) is not websocket:
             return
+        if self._is_online(muse_id):
+            return  # a frame landed after the timer was armed
+        self.log.warning(
+            "muse: heartbeat timeout for %s, marking offline", muse_id)
+        self._connection_lost(muse_id, websocket,
+                              reason="heartbeat_timeout")
+        with suppress(Exception):
+            await websocket.close(code=4408)
 
     def _connection_lost(self, muse_id, websocket, reason="disconnect"):
         if self.connections.get(muse_id) is not websocket:
