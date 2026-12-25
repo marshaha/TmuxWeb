@@ -689,13 +689,16 @@ color:var(--muted);font-size:11px;cursor:pointer;line-height:1}
    native chat; share/favourite/translate/compact-menu stay and gate
    on capabilities (disabled state), never on the chat kind. */
 #main[data-native-chat] :is(#terminal-mode-button,#route-switch,#grid-add,#pane-close,
-  #agents-button,#workspace-show-files,#live-tail,#native-form,#cursor-chat-card,
+  #agents-button,#live-tail,#native-form,#cursor-chat-card,
   #empty-screen) {display:none!important}
-.app:has(#main[data-native-chat]) #files-toggle {display:none}
+.app:has(#main[data-native-chat]:not([data-cap-files])) #files-toggle {display:none}
+#main[data-native-chat]:not([data-cap-files]) #workspace-show-files {display:none!important}
+#main:not([data-cap-handoff-source]) #handoff-open {display:none!important}
 /* Attachment / model-switch affordances follow the cap, not the kind:
    a daemon that does not report them renders no dead button. */
 #main:not([data-cap-attachments]) #attach {display:none!important}
-#main[data-native-chat]:not([data-cap-model-switch]) #model-pick-wrap {display:none!important}
+#main:not([data-cap-model-label]) #model-pick-wrap {display:none!important}
+#main:not([data-cap-model-switch]) .model-caret {display:none}
 /* Prompt-card controls need a terminal prompt to inspect. */
 #main[data-native-chat] .cf-bar > :is(#inspect-interaction,.placement-control) {display:none!important}
 
@@ -783,22 +786,22 @@ color:var(--muted);font-size:11px;cursor:pointer;line-height:1}
 #layout-actions button:disabled{opacity:.5;cursor:default}
 #layout-actions .layout-action-list > button{display:block;width:100%;border-top:1px solid var(--line)}
 #layout-actions #layout-actions-title + button{color:var(--accent);font-weight:650}
-[data-console-layout="compact"][data-layout-tools] .main:not([data-native-chat]) .topbar > .topbar-lead{
+[data-console-layout="compact"][data-layout-tools] .main .topbar > .topbar-lead{
   flex:1 1 0;max-width:none;
 }
-[data-console-layout="compact"][data-layout-tools] .main:not([data-native-chat]) .topbar .top-actions{
+[data-console-layout="compact"][data-layout-tools] .main .topbar .top-actions{
   flex:0 0 auto;width:auto;overflow:visible;padding:0;gap:4px;background:transparent;box-shadow:none;
 }
-[data-console-layout="compact"][data-layout-tools] .main:not([data-native-chat]) .topbar .top-actions > :not(.mode-switch,#layout-more){
+[data-console-layout="compact"][data-layout-tools] .main .topbar .top-actions > :not(.mode-switch,#layout-more){
   display:none;
 }
-[data-console-layout="compact"][data-layout-tools] .main:not([data-native-chat]) #layout-more{
+[data-console-layout="compact"][data-layout-tools] .main #layout-more{
   display:grid;place-items:center;padding:0;width:44px;height:44px;color:var(--ink);
 }
-[data-console-layout="compact"][data-layout-tools] .main:not([data-native-chat]) .mode-btn{
+[data-console-layout="compact"][data-layout-tools] .main .mode-btn{
   width:44px;height:44px;
 }
-[data-console-layout="compact"][data-layout-tools] .main:not([data-native-chat]) #menu{
+[data-console-layout="compact"][data-layout-tools] .main #menu{
   width:44px;height:44px;margin-inline-end:5px;
 }
 [data-console-layout="workbench"] .topbar :is(#chat-search-button,#fullscreen):not([hidden]){

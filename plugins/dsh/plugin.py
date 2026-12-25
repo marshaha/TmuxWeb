@@ -501,7 +501,7 @@ class Dsh(Plugin):
                          active=r["running"], managed=bool(r.get("managed")),
                          # Unified Chat capabilities (0.130.0), same
                          # fields as pane/muse rows: dsh carries
-                         # attachments/files/model switching, no
+                         # attachments/model switching, no files endpoint, no
                          # terminal, no share/handoff adaptation yet.
                          capabilities={"terminal": False, "transcript": True,
                                        "translate": True, "share": False,
@@ -509,7 +509,7 @@ class Dsh(Plugin):
                                        "handoff_target": False,
                                        "model_label": True,
                                        "model_switch": True,
-                                       "attachments": True, "files": True,
+                                       "attachments": True, "files": False,
                                        "queue": False, "interrupt": False,
                                        "prompt_card": False,
                                        "rename": True, "archive": True})

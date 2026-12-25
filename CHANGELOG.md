@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.136.0
+
+- Web Muse/dsh Chat 与普通 pane Chat 统一续：交接入口不再被 CSS 藏死（caps.handoff_source 门控，muse 可作交接/翻译目标）；队列条 caps.queue 驱动接 muse queue 端点（排队/运行状态、取消）；Stop caps.interrupt 驱动（muse 取消 running 回合，dsh 不露死按钮）；模型只读 chip caps.model_label（Muse Spark 显示、不可点）；乐观气泡+失败重发 harness 与 pane 同管线；compact 布局 native 不再例外、更多 sheet 跳过隐藏项；侧边栏 muse/dsh 行补收藏星与 busy/idle；新建空白会话合成行带完整 caps 模板；dsh files cap 纠正为 false（无端点不声明）；全部 data-cap-* 属性统一导出、目录刷新同步 caps。性能：队列轮询仅 caps.queue 会话 4s、隐藏跳过，compact 菜单打开才测可见性。
+
 ## 0.135.0
 
 - Muse/dsh Chat 交互 UI 与普通 pane Chat 统一复用共享组件（ChatSharedUI：ComposerShell 状态胶囊、MessageFooter、TopBar、PlusSheet、SidebarRow），终端不显示，其余 caps 驱动同形态；补分享/交接/Stop 入口。

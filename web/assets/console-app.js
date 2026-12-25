@@ -41,6 +41,18 @@ import {marked} from '/assets/marked.esm.js?v=1';
   const CAP_KEYS=['terminal','transcript','translate','share','handoff_source','handoff_target','model_label','model_switch','attachments','files','queue','interrupt','prompt_card','rename','archive'];
   function capsOf(pane){const raw=pane?.capabilities||{};const caps={};for(const k of CAP_KEYS)caps[k]=raw[k]===true;return caps;}
   function selectedCaps(){return state.selectedCaps||capsOf(null);}
+  // Synthetic blank-chat rows carry the provider's full caps template
+  // (mirrors the server rows) so the first screen gates identically
+  // before the directory refresh swaps in the real row.
+  const CAP_TEMPLATES={
+    muse:{terminal:false,transcript:true,translate:true,share:true,
+      handoff_source:true,handoff_target:true,model_label:true,
+      model_switch:false,attachments:true,files:true,queue:true,
+      interrupt:true,prompt_card:false,rename:true,archive:true},
+    dsh:{terminal:false,transcript:true,translate:true,share:false,
+      handoff_source:false,handoff_target:false,model_label:true,
+      model_switch:true,attachments:true,files:false,queue:false,
+      interrupt:false,prompt_card:false,rename:true,archive:true}};
   let harnessStream = null, harnessReady = false, harnessOffline = false, directoryRetry;
   // what the open harness chat is doing, as its own event stream reports it
   let harnessState = {running:false, since:null, label:''};
@@ -204,6 +216,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         else setSendState(harnessLabel(id)+' 已接收','ok');
       }
       harnessAttempts.delete(id);
+      if(state.selected===id&&selectedCaps().queue)loadQueue();
       return true;
     }catch(error){
       if(state.selected===id){
@@ -497,7 +510,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         list.replaceChildren();
         for(const [id,label] of items){
           const original=$(id);
-          if(!original||original.hidden)continue;
+          if(!original||original.hidden||getComputedStyle(original).display==='none')continue;
           const row=document.createElement('button');row.type='button';
           row.textContent=id==='route-switch'&&original.textContent.trim()
             ? label+' · '+original.textContent.trim()
@@ -505,7 +518,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
           row.disabled=original.disabled;
           if(original.hasAttribute('aria-pressed'))row.setAttribute('aria-pressed',original.getAttribute('aria-pressed'));
           row.addEventListener('click',()=>{
-            if(!canUse()||original.hidden||original.disabled)return;
+            if(!canUse()||original.hidden||original.disabled||getComputedStyle(original).display==='none')return;
             sheet.close();
             original.click(); // Preserve the current user gesture, including fullscreen.
           });
@@ -594,7 +607,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
           // a chat with no message yet: listed only while it is the one being opened
           const made=host.dsh_new?.find(row=>row.id===id);
           panes.push({id,host_id:host.id,host_name:host.name,title:'新对话',session:'dsh',command:'dsh',provider:'dsh',
-            ...(made?{workspace_id:made.workspace_id,managed:true}:{}),capabilities:{terminal:false}});
+            ...(made?{workspace_id:made.workspace_id,managed:true}:{}),capabilities:{...CAP_TEMPLATES.dsh}});
         }
       }
       return panes;
@@ -721,6 +734,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const live=state.panes.find(p=>p.id===state.selected);
     if(!live){return;}
     paintPaneHeader(live);
+    state.selectedCaps=capsOf(live);
+    for(const key of CAP_KEYS)
+      $('main').toggleAttribute('data-cap-'+key.replaceAll('_','-'),state.selectedCaps[key]);
+    if(!state.selectedCaps.model_switch&&state.selectedCaps.model_label){
+      const m=live.model,label=[m?.provider,m?.model,m?.effort].filter(Boolean).join(' · ')||live.provider||'模型';
+      if($('model-current').textContent!==label)resetPaneModels(state.selected);
+      else $('model-pick-wrap').hidden=false;
+    }
     $('handoff-open').disabled=!capsOf(live).handoff_source||!!window.TmuxShare;
     $('share-button').disabled=!live.capabilities?.share;
     const num=$('selected-number');
@@ -884,7 +905,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
               host_id:data.museNew||'muse',host_name:museName,
               muse_id:made.muse_id||made.item?.muse_id||museId,
               muse_name:made.muse_name||made.item?.muse_name||museName,
-              managed:true,capabilities:{terminal:false}};
+              managed:true,capabilities:{...CAP_TEMPLATES.muse}};
             state.panes.push(fresh);
             state.hosts.find(h=>h.id===fresh.host_id)?.panes?.push(fresh);
           }
@@ -2155,7 +2176,12 @@ import {marked} from '/assets/marked.esm.js?v=1';
   // 后端是 /api/panes/{pane}/queue（message_queue.py）：持久化，重启不丢；
   // 模式 mode='queue' 等空闲再发，'steer' 先按中断键再发。
   const queueState={items:[],native:null,timer:null,request:0,pane:null};
-  function queueUrl(suffix){return `/api/panes/${encodeURIComponent(state.selected)}/queue${suffix||''}`;}
+  function queueUrl(suffix){const id=state.selected;
+    return (harnessPane(id)?harnessEndpoint(id):`/api/panes/${encodeURIComponent(id)}`)
+      +'/queue'+(suffix||'');}
+  function queueHeaders(){return harnessPane(state.selected)
+    ?{'Content-Type':'application/json',[harnessHeader(state.selected)]:'chat'}
+    :{'Content-Type':'application/json'};}
   function renderQueueStrip(){
     const strip=$('queue-strip');if(!strip)return;
     const items=queueState.items||[];
@@ -2173,8 +2199,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
       +`<span class="qs-text">${esc(String(item.text||'').replace(/\s+/g,' ').slice(0,80))}</span>`
       +(item.state==='pending'
         ? `<button type="button" class="qs-btn" data-queue-steer="${esc(item.id)}" title="${item.mode==='steer'?steerNow+'（已是这个模式）':'改成'+steerNow}">${item.mode==='steer'?'⚡':'⇢⚡'}</button>`
-        : `<span class="qs-state">${item.uncertain?'发送未确认':item.state==='failed'?'发送失败':'发送中'}</span>`)
-      +(item.state==='sending'?'':`<button type="button" class="qs-btn" data-queue-cancel="${esc(item.id)}" title="${item.state==='failed'?'移除记录':'取消这条'}">×</button>`)+`</span>`).join('')
+        : `<span class="qs-state">${item.uncertain?'发送未确认':item.state==='failed'?'发送失败':item.state==='queued'?'排队中':item.state==='running'?'运行中':'发送中'}</span>`)
+      +((item.state==='sending'&&!harnessPane(state.selected))?'':`<button type="button" class="qs-btn" data-queue-cancel="${esc(item.id)}" title="${item.state==='failed'?'移除记录':'取消这条'}">×</button>`)+`</span>`).join('')
       +(jobs.length?`<span class="qs-item native" title="${esc(jobs.map(job=>job.command).join('\n'))}">`
         +`<span class="qs-state">后台 ${jobs.length}${native.more_jobs?'+':''}</span><span class="qs-text">${esc(jobs[0].command)}</span></span>`:'')
       +(native?(native.items||[]).map((text,index)=>
@@ -2188,13 +2214,17 @@ import {marked} from '/assets/marked.esm.js?v=1';
   }
   async function loadQueue(){
     const pane=state.selected,request=++queueState.request;
-    if(queueState.pane!==pane||!pane||harnessPane(pane)){
+    const on=!!pane&&capsOf(state.panes.find(x=>x.id===pane)).queue;
+    if(queueState.pane!==pane||!on){
       queueState.pane=pane;queueState.items=[];queueState.native=null;renderQueueStrip();
-      if(!pane||harnessPane(pane))return;
+      if(!on)return;
     }
-    const data=await api(queueUrl()).catch(()=>null);
+    const data=await api(queueUrl(),{headers:queueHeaders()}).catch(()=>null);
     if(!data||request!==queueState.request||state.selected!==pane)return;
-    queueState.items=data.items||[];queueState.native=data.native||null;
+    // muse items carry status queued|running; pane items carry state.
+    queueState.items=(data.items||[]).map(item=>item.state?item
+      :{...item,state:item.status||'queued'});
+    queueState.native=data.native||null;
     renderQueueStrip();
   }
   function scheduleQueuePoll(ms){
@@ -2216,7 +2246,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     catch(error){toast(error.message||'改不了这条的发送方式',3600);}
   }
   async function cancelQueueItem(itemId){
-    try{await api(queueUrl(`/${encodeURIComponent(itemId)}`),{method:'DELETE'});await loadQueue();}
+    try{await api(queueUrl(`/${encodeURIComponent(itemId)}`),{method:'DELETE',headers:queueHeaders()});await loadQueue();}
     catch(error){toast(error.message||'取消失败',3600);}
   }
   // 测试钩子：队列的读取/渲染都在闭包里，外面点不到
@@ -2696,7 +2726,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   const museChats=hostOpen?(host.panes||[]).filter(p=>musePane(p.id)):[];
   // a chat with no message yet is listed only while it is open, under the workspace it joined
   const freshChat=hostOpen&&host.dsh_new?.find(row=>row.id===state.selected);
-  if(freshChat)chats.unshift({id:freshChat.id,title:'新对话',workspace_id:freshChat.workspace_id,managed:true});
+  if(freshChat)chats.unshift({id:freshChat.id,title:'新对话',workspace_id:freshChat.workspace_id,managed:true,capabilities:{...CAP_TEMPLATES.dsh}});
   const expanded=key=>searching||state.treeOpen.has(key);
   const dshTool=(attr,value,label,icon,extra='')=>`<button class="tree-tool tree-rename dsh-tool" type="button" data-dsh-${attr}="${esc(value)}"${extra} title="${label}" aria-label="${label}"><svg class="ico" aria-hidden="true"><use href="#i-${icon}"/></svg></button>`;
   const museTool=(attr,value,label,icon,extra='')=>`<button class="tree-tool tree-rename muse-tool" type="button" data-muse-${attr}="${esc(value)}"${extra} title="${label}" aria-label="${label}"><svg class="ico" aria-hidden="true"><use href="#i-${icon}"/></svg></button>`;
@@ -2705,12 +2735,12 @@ import {marked} from '/assets/marked.esm.js?v=1';
   const museOnline=host.status!=='offline';
   const museRows=museChats.length?treePage('muse:'+host.id,museChats,p=>{
     const museName=p.muse_name||host.name||'Muse';
-    const row=`<button type="button" class="pane dsh-row muse-row ${p.id===state.selected?'selected':''}" data-pane="${esc(p.id)}" ${p.id===state.selected?'aria-current="page"':''}><span class="dot ${museOnline?'active':'offline'}" title="${esc(museName)} ${museOnline?'在线':'离线'}"></span>${p.number?`<span class="pane-num">${esc(paneLabel(p))}</span>`:''}<span class="dsh-name">${esc(paneDisplayName(p)||'Muse 对话')}</span></button>`;
+    const row=`<button type="button" class="pane dsh-row muse-row ${p.id===state.selected?'selected':''}" data-pane="${esc(p.id)}" ${p.id===state.selected?'aria-current="page"':''}><span class="dot ${museOnline?'active':'offline'}" title="${esc(museName)} ${museOnline?'在线':'离线'}"></span>${p.number?`<span class="pane-num">${esc(paneLabel(p))}</span>`:''}<span class="dsh-name">${esc(paneDisplayName(p)||'Muse 对话')}</span><span class="pane-star ${state.favorites.has(p.id)?'on':''}" data-star="${esc(p.id)}" role="button" tabindex="-1" title="${state.favorites.has(p.id)?'取消收藏':'收藏到主页'}"><svg class="ico"><use href="#i-${state.favorites.has(p.id)?'star-fill':'star'}"/></svg></span><span class="pane-state ${p.active?'busy':'idle'}"></span></button>`;
     return `<div class="dsh-chat">${row}${museTool('rename-chat',p.id,'改对话名','pencil',` data-muse-title="${esc(p.title||'')}"`)}${museTool('archive-chat',p.id,'归档对话','trash',` data-muse-title="${esc(p.title||'')}"`)}</div>`;
   },hostBudget):'';
   const chatRows=hostOpen?window.TmuxSidebar.dshTree?.(host,chats,hostBudget,treePages,expanded,
     (key,label,count,children,dshRoot,tail)=>treeDetails(key,label,expanded(key)?children():'','session',count,'',tail||'',searching,'',dshRoot),
-    p=>{const row=`<button type="button" class="pane dsh-row ${p.id===state.selected?'selected':''}" data-pane="${esc(p.id)}" ${p.id===state.selected?'aria-current="page"':''}>${p.number?`<span class="pane-num">${esc(paneLabel(p))}</span>`:''}<span class="dsh-name">${esc(p.title)}</span></button>`;
+    p=>{const row=`<button type="button" class="pane dsh-row ${p.id===state.selected?'selected':''}" data-pane="${esc(p.id)}" ${p.id===state.selected?'aria-current="page"':''}>${p.number?`<span class="pane-num">${esc(paneLabel(p))}</span>`:''}<span class="dsh-name">${esc(p.title)}</span><span class="pane-star ${state.favorites.has(p.id)?'on':''}" data-star="${esc(p.id)}" role="button" tabindex="-1" title="${state.favorites.has(p.id)?'取消收藏':'收藏到主页'}"><svg class="ico"><use href="#i-${state.favorites.has(p.id)?'star-fill':'star'}"/></svg></span><span class="pane-state ${p.active?'busy':'idle'}"></span></button>`;
       return p.managed?`<div class="dsh-chat">${row}${dshTool('rename-chat',p.id,'改对话名','pencil',` data-dsh-title="${esc(p.title)}"`)}${dshTool('archive-chat',p.id,'归档对话','trash',` data-dsh-title="${esc(p.title)}"`)}</div>`:row;},
     {root:()=>`<button class="host-add dsh-tool" type="button" data-dsh-new-workspace="${esc(host.id)}" title="添加 dsh 工作区" aria-label="添加 dsh 工作区"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`,
      group:group=>dshTool('rename-workspace',group.id,'改工作区名','pencil',` data-dsh-title="${esc(group.label)}"`)
@@ -3037,9 +3067,15 @@ import {marked} from '/assets/marked.esm.js?v=1';
     modelState={groups:[],current:'',currentProvider:'',pickerOnly:false,open:new Set()};
     openModelMenu(false);
     const pane=state.panes.find(item=>item.id===id);
-    const name=pane?.provider||pane?.command||'';
-    $('model-pick-wrap').hidden=!/^(codex|claude|hermes|kimi|agy|dsh)(?:$|[- ])/i.test(name);
-    $('model-current').textContent='选择模型';
+    const caps=capsOf(pane);
+    $('model-pick-wrap').hidden=!caps.model_label;
+    const toggle=$('model-toggle');
+    toggle.disabled=!caps.model_switch;
+    toggle.title=caps.model_switch?'切换这个 agent 使用的模型':'当前模型（只读）';
+    const model=pane?.model;
+    $('model-current').textContent=caps.model_switch?'选择模型'
+      :[model?.provider,model?.model,model?.effort].filter(Boolean).join(' · ')
+        ||pane?.provider||'模型';
   }
   const modelReads=new Map();
   function modelCacheKey(id){
@@ -3668,24 +3704,37 @@ import {marked} from '/assets/marked.esm.js?v=1';
       chip.firstElementChild.textContent = recipient.label;
       chip.setAttribute('aria-label',recipient.label+'，取消委派');
     }
-    if(harnessPane(state.selected))button.disabled=(!harnessReady&&!musePane(state.selected))
+    const stop=working&&!text&&!recipient&&selectedCaps().interrupt;
+    if(harnessPane(state.selected))button.disabled=!stop&&((!harnessReady&&!musePane(state.selected))
       ||(!text&&!composerFiles?.count())
-      ||!!composerFiles?.blocked()||!!harnessAttempts.get(state.selected)?.busy;
-    const stop=working&&!text&&!recipient;
+      ||!!composerFiles?.blocked()||!!harnessAttempts.get(state.selected)?.busy);
     const mode=recipient?'delegate':stop?'stop':'send';
     if(button.dataset.mode!==mode){
       button.dataset.mode=mode;
       button.innerHTML=stop?'<svg class="ico"><use href="#i-stop"/></svg>':'<svg class="ico"><use href="#i-arrow-up"/></svg>';
-      button.title=stop?'停止当前推理（Esc）':recipient?'发送委派任务':'发送';
+      button.title=stop?(harnessPane(state.selected)?'停止当前回合':'停止当前推理（Esc）'):recipient?'发送委派任务':'发送';
       button.setAttribute('aria-label',stop?'停止':recipient?'发送委派任务':'发送');
       button.classList.toggle('stop',stop);}
   }
   async function stopAgent(){
-    const pane=state.selected;if(!pane||harnessPane(pane))return;
+    const pane=state.selected;if(!pane||!selectedCaps().interrupt)return;
     const button=$('send');button.disabled=true;setSendState('正在停止…');
     try{
-      const result=await api(`/api/panes/${encodeURIComponent(pane)}/interrupt`,{method:'POST'});
-      setSendState(result&&result.key==='C-q'?'已发送 Ctrl+Q':'已发送 Esc','ok');
+      if(harnessPane(pane)){
+        // Same Stop surface, caps-routed: cancel the running prompt
+        // through the queue endpoint (daemon drops its bridge files).
+        await loadQueue();
+        const running=(queueState.items||[]).find(i=>i.state==='running')
+          ||(queueState.items||[])[0];
+        if(!running)throw Error('没有正在运行的回合');
+        await api(queueUrl(`/${encodeURIComponent(running.id)}`),
+          {method:'DELETE',headers:queueHeaders()});
+        await loadQueue();
+        setSendState('已停止','ok');
+      }else{
+        const result=await api(`/api/panes/${encodeURIComponent(pane)}/interrupt`,{method:'POST'});
+        setSendState(result&&result.key==='C-q'?'已发送 Ctrl+Q':'已发送 Esc','ok');
+      }
     }catch(error){showError(error.message);setSendState('停止失败','bad');}
     finally{setTimeout(()=>{button.disabled=!state.selected;if(button.disabled===false)setSendState('');syncSendButton();},700);}
   }
@@ -3979,9 +4028,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
     $('main').toggleAttribute('data-native-chat',harnessPane(id));
     $('main').toggleAttribute('data-muse-chat',musePane(id));
     state.selectedCaps=capsOf(state.panes.find(x=>x.id===id));
-    $('main').toggleAttribute('data-cap-attachments',state.selectedCaps.attachments);
-    $('main').toggleAttribute('data-cap-model-switch',state.selectedCaps.model_switch);
-    $('main').toggleAttribute('data-cap-translate',state.selectedCaps.translate);
+    for(const key of CAP_KEYS)
+      $('main').toggleAttribute('data-cap-'+key.replaceAll('_','-'),state.selectedCaps[key]);
     syncFilesEntry();
     $('attach').title=state.selectedCaps.attachments?(harnessPane(id)?'添加附件到当前 '+harnessLabel(id)+' 对话':'添加附件（存到 pane 目录下的 upload_files）'):'此对话不支持附件';
     applyViewMode(defaultPaneMode(id,mode));
@@ -4006,6 +4054,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       $('transcript').classList.add('active');$('message-shell').hidden=true;
       syncEarlierBar();syncProgress();showError('');setSendState('');
       followHarness(id);
+      if(selectedCaps().queue){loadQueue();scheduleQueuePoll(4000);}
       if(isMobile())closeSidebar();
       return;
     }
@@ -5755,6 +5804,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
     setOptimisticStatus(localId,'sending');
     setSendState('重发中…');
     try{
+      if(harnessPane(pending.pane)){
+        // attempt id is reused inside sendHarness, so a retry of an
+        // unconfirmed send cannot duplicate server-side.
+        const ok=await sendHarness(pending.pane,pending.text,pending.text);
+        setOptimisticStatus(localId,ok?'sent':'failed');
+        setSendState(ok?'已发送 ✓':'发送失败',ok?'ok':'bad');
+        return;
+      }
       const d=await api(`/api/panes/${encodeURIComponent(pending.pane)}/input`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:pending.text,submit:pending.submit!==false})});
       const st=sendResultState(d);
       setOptimisticStatus(localId,st.kind==='bad'?'unsubmitted':st.kind==='retrying'?'retrying':'sent');
@@ -5971,7 +6028,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
       pane,state.transcriptSession,state.transcriptMessages,text,typed):null;
     if(harnessPane(pane)){
       const record=remember(content);
-      if(!await sendHarness(pane,content,typed))window.TmuxTranslation?.forget(record);
+      // Same optimistic bubble as pane Chat: clear now, reconcile
+      // when the SSE user row lands, failed bubble offers resend.
+      const localId=addOptimisticMessage(content,record?.original);
+      input.value='';input.style.height='auto';syncSendButton();
+      const ok=await sendHarness(pane,content,typed);
+      setOptimisticStatus(localId,ok?'sent':'failed');
+      if(!ok)window.TmuxTranslation?.forget(record);
+      else if(!isMobile())input.focus();
       return;
     }
     const text=prompt?(content.trim()?`${prompt}\n\n${content}`:prompt):content;
@@ -6439,11 +6503,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
   mountComposerFiles();
   wireChatNameRename();
   $('fav-toggle').onclick=()=>{if(state.selected)toggleFavorite(state.selected);};
-  // One target list for every session picker. Translation also accepts dsh chats
-  // (the relay can ask them); handover compression needs a real pane.
+  // One target list for every session picker, caps-driven: a chat is
+  // eligible when it declares handoff_target (pane/muse); translation
+  // additionally accepts dsh chats (the relay can ask them).
   function agentTargets(includeDsh){
     const hosts=new Map(state.hosts.map(h=>[h.id,h]));
-    return state.panes.filter(p=>!musePane(p.id)&&(includeDsh||!dshPane(p.id))&&(p.provider||p.bot_chat||AGENT_COMMAND.test(p.command||'')))
+    return state.panes.filter(p=>(capsOf(p).handoff_target||(includeDsh&&dshPane(p.id)))
+      &&(p.provider||p.bot_chat||AGENT_COMMAND.test(p.command||'')))
       .map(p=>{
         const host=hosts.get(p.host_id),hostId=p.host_id||'localhost';
         const bot=p.bot_chat?hostId+'/'+p.bot_chat.split('/')[0]:'';
