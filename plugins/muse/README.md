@@ -44,10 +44,12 @@ daemon 连接 `WS /api/muse/link`，请求头 `X-Muse-Link-Token: <token>`，
 - daemon → server：`hello{muse_id,name,capabilities,version,channels?}`、
   `delta{session,id,text}`、`done{session,id,text}`、
   `error{session,id,error}`、`state{session,running,label}`、`ack{id}`、`ping`，
-  以及通道帧（见下节）。daemon 只能为自己名下的会话发帧，跨 Muse 的帧会被忽略。
+  通道帧与文件帧（`file.result`/`file.chunk`，见下两节）。
+  daemon 只能为自己名下的会话发帧，跨 Muse 的帧会被忽略。
 - server → daemon：`hello_ok{queued}`（queued 为该 Muse 的待下发数）、
   `prompt{session,id,text,source,caller,channel_id?}`、
-  `cancel{session,id,channel_id?}`、`channel.create{request_id,title}`、`pong`。
+  `cancel{session,id,channel_id?}`、`channel.create{request_id,title}`、
+  `file.op`/`file.chunk`（会话文件，见下节）、`pong`。
   `source` 为 `chat`
   （Chat 界面）、`relay`（relay ask/message）或 `delegate`（预留）。
 - prompt 先落盘入队再按会话所属 Muse 路由下发；该 Muse 离线时排队，
@@ -129,6 +131,97 @@ daemon 可在 hello 里声明它持有的通道（服务端只见不透明的 `c
   同通道的更多会话；通道不属于目标 Muse（或 id 非法）→ `422`。
   `POST /api/muse/sessions` 只给 `channel_id` 时落到其唯一所属 Muse。
 - 旧 daemon（hello 无 `channels`）行为完全不变。
+
+## 会话文件（files）
+
+文件在 Muse 本机，服务端只做代理：浏览器调
+`/api/muse/sessions/{sid}/files*`，服务端把操作以 `file.op` 帧发给该
+会话所属 Muse 的 daemon，按 `request_id` 的 Future 等 `file.result`。
+daemon 须在 hello 的 `chat_capabilities` 里声明 `files:true` 才服务；
+未声明（旧 daemon）在线时 API 返回 `501 该 Muse 未声明文件管理`，
+该 Muse 离线时 `503 Muse 不在线，无法访问文件`（离线优先于未声明：
+无连接时无从知道当前 daemon 的声明）。声明按当次连接记录，重连的
+hello 不带 `files` 即视为未声明，不继承上一次连接的声明。会话不存在
+或已归档 → `404`。读操作需 owner 登录，写操作另需
+`X-Tmuxweb-Muse: chat` 同源头（同 chat.*）。
+
+路径一律相对会话根目录的 POSIX 相对路径（`""` 为根）。服务端先做基本
+校验：绝对路径、`..` 段、控制字符 → `422`，不发帧；daemon 再把路径
+jail 在会话根内（软链逃逸等由 daemon 拒绝，回 `forbidden`）。
+
+### 帧契约
+
+server → daemon：
+
+```json
+{"type":"file.op","request_id":"<uuid>","session":"<sid>",
+ "channel_id":"<仅绑定会话带，虚拟会话省略此键>",
+ "op":"list|stat|rename|delete|mkdir|download|upload_begin|upload_commit|upload_abort",
+ "path":"<相对路径>","name":"<rename/mkdir 用>","recursive":false,
+ "hidden":false,"size":123,"sha256":"<upload_commit 用>"}
+{"type":"file.chunk","request_id":"<uuid>","offset":0,"data":"<base64>"}
+```
+
+- 各 op 的字段：`list{path,hidden}`、`stat{path}`、`download{path}`、
+  `rename{path,name}`（name 为新 basename）、`delete{path,recursive}`
+  （一帧一个路径，多路径删除由服务端逐个发帧聚合）、
+  `mkdir{path,name}`（path 为父目录、name 为新目录名，服务端把 API 的
+  相对路径拆成这两段）、`upload_begin{path,size}`（path 为目标全相对
+  路径）、`upload_commit{path,sha256}`、`upload_abort{path}`。
+- 上传是一个事务：`upload_begin` → 若干 `file.chunk`（原始字节
+  ≤256KiB/块，offset 顺序递增）→ `upload_commit`，三段共用同一
+  `request_id`；daemon 只回**一个** `file.result`（commit 后，或
+  begin/commit 出错时立即回，之后同 id 的 chunk/commit 忽略）。
+  服务端推送超时会发同 id 的 `upload_abort`（不等待其 result）。
+- 下载：daemon 先发若干 `file.chunk`（同上 ≤256KiB/块、offset 顺序），
+  再回 `file.result{ok:true,data:{size,sha256,name,mime}}`；服务端
+  组装后校验 size 与 sha256，不符 → `502`。
+
+daemon → server：
+
+```json
+{"type":"file.result","request_id":"<uuid>","ok":true,"data":{...}}
+{"type":"file.result","request_id":"<uuid>","ok":false,
+ "error":{"code":"not_found|forbidden|conflict|too_large|invalid|io",
+          "message":"..."}}
+```
+
+- `data` 形状：list `{path,parent（相对或 null）,entries:[{name,path,
+  type:"dir"|"file"|"link",size,mtime,mode}],truncated}`；
+  stat `{name,path,type,size,mtime,mode,exists}`；
+  rename `{path,name}`；delete `{deleted:[...],failed:[{path,error}]}`；
+  mkdir `{path}`；download 见上；upload_commit `{path,name,size}`。
+- 上限：单文件 32MiB（download/upload 双向），list 2000 条
+  （服务端再截断一次并置 `truncated:true`）。
+- 校验：只接受当前连接的该 Muse 对其 pending `request_id` 的
+  `file.*` 帧；未知/迟到/跨 Muse/被顶替旧连接的帧一律忽略。等待期间
+  断线或被同 muse_id 新连接顶替 → 该请求以 `503` 结算。超时：
+  list/stat/rename/delete/mkdir 30s、download/upload 120s → `504`
+  （插件配置 `file_op_timeout` / `file_transfer_timeout` 秒可调）。
+
+### HTTP API 与错误映射
+
+| 操作 | HTTP | 请求 | 响应 |
+|---|---|---|---|
+| list | `GET /api/muse/sessions/{sid}/files?path=&hidden=0` | `hidden=1` 显示隐藏文件 | list data + `session` |
+| stat | `GET .../files/stat?path=` | | stat data |
+| download | `GET .../files/download?path=` | | 附件下载（`filename*=UTF-8''` RFC5987、nosniff、CSP sandbox） |
+| raw | `GET .../files/raw?path=` | | inline 预览（daemon mime 或按名猜，nosniff + CSP sandbox 同附件） |
+| upload | `PUT .../files/upload?name=&dir=&offset=&total=` | 分片 body，块 ≤4MiB | 中间回 `{offset}`，跳块 `409 {offset}` + `X-Upload-Offset`，完成回 `{path,name,size}` |
+| rename | `POST .../files/rename` | `{path,name}` | `{path,name}` |
+| delete | `POST .../files/delete` | `{paths:[...],recursive}` | `{deleted:[...],failed:[{path,error}]}`，逐路径失败收集不整批失败 |
+| mkdir | `POST .../files/mkdir` | `{path}` 相对路径 | `{path}` |
+
+upload 分片语义仿附件 uploads：服务端缓冲（未完成 900s 过期），收齐后
+才经帧推给 daemon；daemon 离线/未声明在**完成时**才以 `503`/`501`
+明确报错，缓冲保留，重试最后一片（`offset=total` 空 body）即可重新
+推送；成功后缓冲即忘，同名再传是真重传。`total` 超 32MiB 或单块超
+4MiB → `413`。
+
+daemon `error.code` → HTTP：`not_found→404`、`forbidden→403`（越界）、
+`conflict→409`、`too_large→413`、`invalid→422`、`io→502`（未知 code
+同 io）。delete 的逐路径错误不走此映射，而是进 `failed` 列表（但离线/
+未声明在发帧前先行检查，仍回 `503`/`501`）。
 
 ## chat.* 协议面（HTTP）
 

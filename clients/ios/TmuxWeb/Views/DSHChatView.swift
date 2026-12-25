@@ -405,6 +405,7 @@ struct DSHChatView: View {
     @State private var renameText = ""
     @State private var showArchive = false
     @State private var showQueue = false
+    @State private var showFiles = false
     @State private var showTranslateOptions = false
     @State private var failedSends: [String: String] = [:]
     /// Receipts of a failed send, kept so resend replays the
@@ -566,6 +567,14 @@ struct DSHChatView: View {
                             Label("排队消息", systemImage: "tray.full")
                         }
                     }
+                    // Muse 会话文件：caps.files 为真才渲染（旧
+                    // daemon 不显示）；dsh 不走这条（其 fallback
+                    // caps.files 为真也不能误开）。
+                    if provider == .muse, caps.files {
+                        Button { showFiles = true } label: {
+                            Label("会话文件", systemImage: "folder")
+                        }
+                    }
                     if caps.translate {
                         Button { showTranslateOptions = true } label: {
                             Label("发送翻译", systemImage: "character.bubble")
@@ -637,6 +646,17 @@ struct DSHChatView: View {
         .sheet(isPresented: $showQueue) {
             NavigationStack {
                 MuseQueueView(api: api, sid: session.sid)
+            }
+        }
+        // Lazy sheet: the file list loads only when opened.
+        .sheet(isPresented: $showFiles) {
+            NavigationStack {
+                FilesView(client: api, museSessionId: session.sid)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("关闭") { showFiles = false }
+                        }
+                    }
             }
         }
         .sheet(isPresented: $showTranslateOptions) {

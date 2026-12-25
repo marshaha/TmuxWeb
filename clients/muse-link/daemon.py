@@ -19,6 +19,8 @@ Wire contract (JSON text frames, discriminated by "type"):
     channel.error   {request_id, error}
     message {channel_id, session, id, text[, attachments:[meta]]}
             (agent-initiated, via send/)
+    file.result {request_id, ok, data[, error:{code, message}]}
+    file.chunk  {request_id, offset, data:base64}   (download data)
     ping  {}
   server -> daemon:
     hello_ok {queued}
@@ -26,9 +28,25 @@ Wire contract (JSON text frames, discriminated by "type"):
               [, attachments:[{id, name, mime, size, sha256}]]}
     cancel   {id}
     channel.create {request_id, title}
+    file.op {request_id, session, op, path[, channel_id][, name]
+             [, recursive][, hidden][, size][, sha256]}
+    file.chunk {request_id, offset, data:base64}    (upload data)
     pong     {}
 
-Attachments (cap attachments=True, files stays False): at most 8 per
+Session files (cap files=True): file.op list/stat/rename/delete/
+mkdir/download/upload_begin/upload_commit/upload_abort against a
+per-session file root -- channels/<cid>/files for a frame carrying
+channel_id (unknown/pooled channel fails closed, error code
+forbidden), sessions/<safe_stem(session)>/files under the daemon
+home otherwise; the root is created 0700 on first use. Paths are
+relative and jailed to the root (absolute paths, `..` segments and
+symlinks resolving outside the root are rejected). Download sends
+256 KiB file.chunk frames then file.result{data:{size, sha256,
+name, mime}}; upload is upload_begin -> file.chunk frames ->
+upload_commit{sha256} (atomic rename into place, overwriting a
+same-name file). Single files are capped at 32 MiB both ways.
+
+Attachments (cap attachments=True): at most 8 per
 message, each at most 32 MiB, moved over plain HTTP beside the WS
 connection (same proxy path, X-Muse-Link-Token header). Inbound, the
 daemon GETs {http_base}/api/muse/link/attachments/{session}/{id} for
@@ -85,6 +103,11 @@ File bridge under MUSE_LINK_HOME (default ~/workspace/muse-link):
                      outbox/send/<msg>.json {session?, id?, text,
                      attachments?} is an agent-initiated message
                      forwarded as `message`
+  channels/<cid>/files/   session file root for channel sessions
+  sessions/<sid>/files/   session file root for virtual/main-chat
+                     sessions (<sid> = safe_stem(session id)); the
+                     agent drops deliverables here for the user to
+                     browse/download in TmuxWeb
   control/queue/<request>.json   channel.create requests waiting for a
                      pooled channel (daemon-owned, survives restarts)
   control/inbox/replenish-<epoch>.json   async pool-refill request for
@@ -126,8 +149,10 @@ import os
 import queue
 import random
 import re
+import shutil
 import signal
 import socket
+import stat as statmod
 import ssl
 import struct
 import sys
@@ -162,6 +187,15 @@ MAX_ATTACHMENTS = 8
 MAX_ATTACHMENT_SIZE = 32 * 1024 * 1024
 ATTACHMENT_TIMEOUT_SECS = 60.0
 ATTACHMENT_ATTEMPTS = 2  # initial try + 1 retry
+# Session-file limits (file.op): single file at most 32 MiB either
+# way (mirrors attachments), download chunks 256 KiB of raw bytes
+# (~341 KiB base64 per frame, far under MAX_FRAME_PAYLOAD), one list
+# returns at most 2000 entries. An upload that sees no chunk for
+# FILE_UPLOAD_TTL_SECS is aborted by the poll loop (temp removed).
+MAX_FILE_SIZE = 32 * 1024 * 1024
+FILE_CHUNK_SIZE = 256 * 1024
+FILE_LIST_LIMIT = 2000
+FILE_UPLOAD_TTL_SECS = 30 * 60.0
 CAPABILITIES = ("chat", "relay")
 # Unified Chat capabilities (0.130.0): the same isomorphic dict every
 # chat surface reports (pane / dsh / muse), so clients gate UI on cap
@@ -170,10 +204,11 @@ CAPABILITIES = ("chat", "relay")
 # are server-side adaptations over the message store, queue+interrupt
 # ride the cancel frame, rename/archive are server session ops.
 # attachments is True: the bridge carries files both ways over HTTP
-# beside the WS connection (see the module docstring). files and
-# model_switch stay False until the bridge can carry them -- a cap the
-# daemon does not report renders no button at all (fail-closed), never
-# a dead one.
+# beside the WS connection (see the module docstring). files is
+# True: file.op serves the per-session file root over the WS
+# connection itself. model_switch stays False until the bridge can
+# carry it -- a cap the daemon does not report renders no button at
+# all (fail-closed), never a dead one.
 CHAT_CAPABILITIES = {
     "terminal": False,
     "transcript": True,
@@ -184,7 +219,7 @@ CHAT_CAPABILITIES = {
     "model_label": True,
     "model_switch": False,
     "attachments": True,
-    "files": False,
+    "files": True,
     "queue": True,
     "interrupt": True,
     "prompt_card": False,
@@ -764,6 +799,36 @@ class Channel:
         return self.state == "pooled"
 
 
+class FileOpError(Exception):
+    """One file.op failure: `code` is the wire error code
+    (not_found|forbidden|conflict|too_large|invalid|io)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+@dataclass
+class FileUpload:
+    """One in-flight upload transaction, keyed by request_id from
+    upload_begin to upload_commit/abort. Bytes land in a hidden temp
+    file in the target directory; commit fsyncs and atomically
+    renames it over the target (same-name overwrite allowed), any
+    failure removes the temp and leaves the target untouched."""
+    request_id: str
+    root: Path
+    rel_path: str
+    target: Path
+    temp: Path
+    size: int
+    handle: object = None  # binary file object for temp
+    received: int = 0      # next expected chunk offset
+    digest: object = field(default_factory=hashlib.sha256)
+    declared_sha256: str | None = None
+    last_activity: float = 0.0  # time.monotonic() of begin/last chunk
+
+
 @dataclass
 class Job:
     job_id: str
@@ -827,6 +892,8 @@ class FileBridge:
         # chat the moment the daemon boots.
         self._pool_below_since: float | None = None
         self.jobs: dict[str, Job] = {}
+        # In-flight file uploads by request_id (file.op upload_*).
+        self.file_uploads: dict[str, FileUpload] = {}
         self.channels: dict[str, Channel] = {}
         # (mtime_ns, size) of channels.json as last loaded; None = absent.
         # The sentinel forces the initial load below.
@@ -1411,6 +1478,728 @@ class FileBridge:
                          id=job_id, error="已取消"))
         send(self._state_frame(job, running=False))
 
+    # -- session files (file.op / file.chunk) ------------------------------
+    # Per-session file root, jailed: channels/<cid>/files for frames
+    # carrying channel_id, sessions/<safe_stem(session)>/files (under
+    # the daemon home) otherwise. Every op answers exactly one
+    # file.result {request_id, ok, data[, error:{code, message}]};
+    # download precedes its result with file.chunk frames, upload
+    # consumes file.chunk frames between upload_begin and
+    # upload_commit (a successful chunk is not acked -- the result
+    # frames belong to the begin/commit/abort ops, and to a chunk
+    # that fails, which also aborts the upload). Transfers run
+    # synchronously in the main loop, like attachment HTTP.
+    _FILE_OPS = frozenset({
+        "list", "stat", "rename", "delete", "mkdir", "download",
+        "upload_begin", "upload_commit", "upload_abort",
+    })
+
+    def handle_file_op(self, frame: dict, send) -> None:
+        request_id = frame.get("request_id")
+        if isinstance(request_id, bool) \
+                or not isinstance(request_id, (str, int)) \
+                or request_id == "":
+            send({"type": "file.result", "request_id": "",
+                  "ok": False, "data": {},
+                  "error": {"code": "invalid",
+                            "message": "缺少 request_id"}})
+            return
+        try:
+            op = frame.get("op")
+            if op not in self._FILE_OPS:
+                raise FileOpError("invalid", f"未知文件操作：{op!r}")
+            if op in ("upload_commit", "upload_abort"):
+                data = self._file_upload_finish(
+                    frame, send, commit=op == "upload_commit")
+            else:
+                rel = self._validate_file_path(frame.get("path"))
+                root = self._files_root(frame, send)
+                if op == "list":
+                    data = self._file_list(
+                        root, rel, bool(frame.get("hidden")))
+                elif op == "stat":
+                    data = self._file_stat(root, rel)
+                elif op == "rename":
+                    data = self._file_rename(root, rel, frame.get("name"))
+                elif op == "delete":
+                    data = self._file_delete(
+                        root, rel, bool(frame.get("recursive")))
+                elif op == "mkdir":
+                    data = self._file_mkdir(
+                        root, rel, frame.get("name"))
+                elif op == "download":
+                    data = self._file_download(
+                        root, rel, request_id, send)
+                else:  # upload_begin: silent on success; the single
+                    # file.result for an upload arrives at commit/abort
+                    # or on error, so the server waiter never settles
+                    # on a begin ack.
+                    self._file_upload_begin(
+                        root, rel, frame, str(request_id))
+                    return
+        except FileOpError as exc:
+            send({"type": "file.result", "request_id": request_id,
+                  "ok": False, "data": {},
+                  "error": {"code": exc.code, "message": exc.message}})
+            return
+        except OSError as exc:
+            log.warning("file.op %s failed: %s", frame.get("op"), exc)
+            send({"type": "file.result", "request_id": request_id,
+                  "ok": False, "data": {},
+                  "error": {"code": "io", "message": str(exc)}})
+            return
+        send({"type": "file.result", "request_id": request_id,
+              "ok": True, "data": data})
+
+    def handle_file_chunk(self, frame: dict, send) -> None:
+        """One upload data chunk. Success is silent (see above); any
+        protocol error aborts the upload, removes its temp file and
+        answers file.result ok=false for the transaction."""
+        request_id = frame.get("request_id")
+        echo = request_id if isinstance(request_id, (str, int)) \
+            and not isinstance(request_id, bool) else ""
+        upload = self.file_uploads.get(str(request_id)) \
+            if echo != "" else None
+        try:
+            if upload is None:
+                raise FileOpError("invalid", "没有进行中的上传")
+            offset = frame.get("offset")
+            if isinstance(offset, bool) or not isinstance(offset, int):
+                raise FileOpError("invalid", "chunk offset 不合法")
+            raw = frame.get("data")
+            if not isinstance(raw, str):
+                raise FileOpError("invalid", "chunk data 不合法")
+            try:
+                chunk = base64.b64decode(raw, validate=True)
+            except ValueError:
+                raise FileOpError("invalid", "chunk data 不是合法 base64")
+            if offset != upload.received:
+                raise FileOpError(
+                    "invalid",
+                    f"chunk offset 乱序：期望 {upload.received}，"
+                    f"收到 {offset}")
+            if upload.received + len(chunk) > upload.size:
+                raise FileOpError("invalid", "chunk 超出声明的文件大小")
+            try:
+                upload.handle.write(chunk)
+            except OSError as exc:
+                raise FileOpError("io", f"写入上传临时文件失败：{exc}")
+            upload.digest.update(chunk)
+            upload.received += len(chunk)
+            upload.last_activity = time.monotonic()
+        except FileOpError as exc:
+            if upload is not None:
+                self._discard_upload(upload)
+            send({"type": "file.result", "request_id": echo,
+                  "ok": False, "data": {},
+                  "error": {"code": exc.code, "message": exc.message}})
+
+    def abort_file_uploads(self) -> None:
+        """Drop every in-flight upload (connection lost): temp files
+        removed, targets untouched. The server re-begins on retry."""
+        for upload in list(self.file_uploads.values()):
+            self._discard_upload(upload)
+
+    def _expire_file_uploads(self) -> None:
+        now = time.monotonic()
+        for upload in list(self.file_uploads.values()):
+            if now - upload.last_activity > FILE_UPLOAD_TTL_SECS:
+                log.warning("file upload %s expired (%d/%d bytes); "
+                            "aborting", upload.request_id,
+                            upload.received, upload.size)
+                self._discard_upload(upload)
+
+    def _discard_upload(self, upload: FileUpload) -> None:
+        self.file_uploads.pop(upload.request_id, None)
+        if upload.handle is not None:
+            try:
+                upload.handle.close()
+            except OSError:
+                pass
+            upload.handle = None
+        try:
+            upload.temp.unlink()
+        except OSError:
+            pass
+
+    def _files_root(self, frame: dict, send) -> Path:
+        """Resolve (creating 0700 when absent) the session file root.
+        A frame carrying channel_id uses the channel root and fails
+        closed (forbidden) for an unknown or pooled channel -- never
+        falls back to a virtual root; without channel_id the root is
+        keyed by the sanitised session id."""
+        channel_id = frame.get("channel_id")
+        if channel_id is not None:
+            if isinstance(channel_id, str) and (
+                    channel_id not in self.channels
+                    or self.channels[channel_id].pooled):
+                # Registered/claimed on disk a moment ago? One reload
+                # chance before failing closed, like handle_prompt.
+                self.reload_channels(send)
+            channel = self.channels.get(channel_id) \
+                if isinstance(channel_id, str) else None
+            if channel is None or channel.pooled:
+                raise FileOpError("forbidden", "未知通道")
+            return self._ensure_files_root(
+                ("channels", channel_id, "files"))
+        session = frame.get("session")
+        if not isinstance(session, str) or not session:
+            raise FileOpError("invalid", "缺少 session")
+        return self._ensure_files_root(
+            ("sessions", safe_stem(session), "files"))
+
+    def _ensure_files_root(self, parts: tuple) -> Path:
+        """Create home/<parts> component by component (0700 for the
+        components we create). A symlinked component is forbidden:
+        the root must be the real directory it claims to be, or the
+        jail below would anchor outside the daemon home."""
+        current = Path(os.path.realpath(self.home))
+        for part in parts:
+            current = current / part
+            try:
+                info = os.lstat(current)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(current, 0o700)
+                    os.chmod(current, 0o700)
+                    continue
+                except FileExistsError:
+                    info = os.lstat(current)  # raced creation; check it
+                except OSError as exc:
+                    raise FileOpError(
+                        "io", f"创建文件根目录失败：{exc}")
+            except OSError as exc:
+                raise FileOpError("io", f"访问文件根目录失败：{exc}")
+            if statmod.S_ISLNK(info.st_mode):
+                raise FileOpError(
+                    "forbidden", "文件根路径含符号链接，拒绝使用")
+            if not statmod.S_ISDIR(info.st_mode):
+                raise FileOpError("io", "文件根路径不是目录")
+        return current
+
+    @staticmethod
+    def _validate_file_path(raw) -> str:
+        """Relative path syntax: "" is the root; absolute paths and
+        `..` segments are forbidden (traversal), empty/`.` segments
+        and control characters are invalid. Returns the path
+        unchanged (the checks leave nothing to normalise)."""
+        if raw is None:
+            return ""
+        if not isinstance(raw, str):
+            raise FileOpError("invalid", "path 必须是字符串")
+        if raw == "":
+            return ""
+        if raw.startswith("/"):
+            raise FileOpError("forbidden", "不允许绝对路径")
+        for part in raw.split("/"):
+            if part == "":
+                raise FileOpError("invalid", "path 含空段")
+            if part == "..":
+                raise FileOpError("forbidden", "不允许 .. 路径穿越")
+            if part == ".":
+                raise FileOpError("invalid", "path 含 . 段")
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in part):
+                raise FileOpError("invalid", "path 含控制字符")
+        return raw
+
+    @staticmethod
+    def _validate_file_name(raw) -> str:
+        """Rename target: a single path component, same directory."""
+        if not isinstance(raw, str) or raw in ("", ".", "..") \
+                or "/" in raw \
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+            raise FileOpError("invalid", "文件名不合法")
+        return raw
+
+    @staticmethod
+    def _within_root(root: Path, resolved: Path) -> bool:
+        return resolved == root or root in resolved.parents
+
+    def _jail_file_path(self, root: Path, rel: str,
+                        allow_final_escape: bool = False) -> Path:
+        """Lexical root/rel after checking every existing component:
+        a symlink (intermediate or final) resolving outside the root
+        is forbidden. Internal symlinks are followed by the ops.
+        allow_final_escape lets delete inspect an escaping final
+        link itself so it can report it in failed[] (still refused).
+        Nonexistent tails need no check: nothing below a missing
+        component can exist to escape through."""
+        parts = rel.split("/") if rel else []
+        current = root
+        for index, part in enumerate(parts):
+            current = current / part
+            try:
+                info = os.lstat(current)
+            except (FileNotFoundError, NotADirectoryError):
+                break
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise FileOpError("invalid", "符号链接成环")
+                raise FileOpError("io", str(exc))
+            if statmod.S_ISLNK(info.st_mode):
+                if allow_final_escape and index == len(parts) - 1:
+                    break
+                resolved = Path(os.path.realpath(current))
+                if not self._within_root(root, resolved):
+                    raise FileOpError(
+                        "forbidden", "符号链接指向文件根之外")
+        return root.joinpath(*parts) if parts else root
+
+    @staticmethod
+    def _file_entry(rel: str, name: str, info) -> dict:
+        mode = info.st_mode
+        if statmod.S_ISDIR(mode):
+            kind, size = "dir", 0
+        elif statmod.S_ISLNK(mode):
+            kind, size = "link", int(info.st_size)
+        else:
+            # Regular files, and anything else (fifo/socket/device)
+            # under the only remaining enum value; download still
+            # refuses non-regular files.
+            kind, size = "file", int(info.st_size)
+        return {
+            "name": name,
+            "path": rel,
+            "type": kind,
+            "size": size,
+            "mtime": float(info.st_mtime),
+            "mode": oct(statmod.S_IMODE(mode))[2:].rjust(4, "0"),
+        }
+
+    def _file_list(self, root: Path, rel: str, hidden: bool) -> dict:
+        target = self._jail_file_path(root, rel)
+        try:
+            info = os.stat(target)
+        except (FileNotFoundError, NotADirectoryError):
+            raise FileOpError("not_found", "目录不存在")
+        except OSError as exc:
+            raise FileOpError("io", str(exc))
+        if not statmod.S_ISDIR(info.st_mode):
+            raise FileOpError("invalid", "不是目录")
+        try:
+            names = os.listdir(target)
+        except OSError as exc:
+            raise FileOpError("io", str(exc))
+        rows = []
+        for name in names:
+            if not hidden and name.startswith("."):
+                continue
+            child_rel = f"{rel}/{name}" if rel else name
+            try:
+                child_info = os.lstat(target / name)
+            except OSError:
+                continue  # vanished mid-listing
+            entry = self._file_entry(child_rel, name, child_info)
+            dir_like = statmod.S_ISDIR(child_info.st_mode)
+            if not dir_like and statmod.S_ISLNK(child_info.st_mode):
+                # A link to an in-root directory sorts with the
+                # directories (its type still reports "link"); an
+                # escaping link is shown but never probed further.
+                resolved = Path(os.path.realpath(target / name))
+                dir_like = self._within_root(root, resolved) \
+                    and resolved.is_dir()
+            rows.append((dir_like, entry))
+        rows.sort(key=lambda row: (not row[0],
+                                   row[1]["name"].lower(),
+                                   row[1]["name"]))
+        truncated = len(rows) > FILE_LIST_LIMIT
+        entries = [entry for _, entry in rows[:FILE_LIST_LIMIT]]
+        if not rel:
+            parent = None
+        elif "/" in rel:
+            parent = rel.rsplit("/", 1)[0]
+        else:
+            parent = ""
+        return {"path": rel, "parent": parent, "entries": entries,
+                "truncated": truncated}
+
+    def _file_stat(self, root: Path, rel: str) -> dict:
+        target = self._jail_file_path(root, rel)
+        name = rel.rsplit("/", 1)[-1] if rel else ""
+        try:
+            info = os.lstat(target)
+        except (FileNotFoundError, NotADirectoryError):
+            # Absence is an answer, not an error.
+            return {"name": name, "path": rel, "type": None, "size": 0,
+                    "mtime": 0.0, "mode": "0000", "exists": False}
+        except OSError as exc:
+            raise FileOpError("io", str(exc))
+        entry = self._file_entry(rel, name, info)
+        entry["exists"] = True
+        return entry
+
+    def _file_rename(self, root: Path, rel: str, raw_name) -> dict:
+        if not rel:
+            raise FileOpError("forbidden", "根目录不可改名")
+        name = self._validate_file_name(raw_name)
+        target = self._jail_file_path(root, rel)
+        try:
+            os.lstat(target)
+        except (FileNotFoundError, NotADirectoryError):
+            raise FileOpError("not_found", "路径不存在")
+        except OSError as exc:
+            raise FileOpError("io", str(exc))
+        parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        new_rel = f"{parent}/{name}" if parent else name
+        if new_rel == rel:
+            return {"path": rel, "name": name}  # renaming to itself
+        dest = target.with_name(name)
+        try:
+            os.lstat(dest)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise FileOpError("io", str(exc))
+        else:
+            raise FileOpError("conflict", "同名文件已存在")
+        try:
+            os.rename(target, dest)
+        except FileExistsError:
+            raise FileOpError("conflict", "同名文件已存在")
+        except FileNotFoundError:
+            raise FileOpError("not_found", "路径不存在")
+        except OSError as exc:
+            raise FileOpError("io", str(exc))
+        return {"path": new_rel, "name": name}
+
+    @staticmethod
+    def _delete_failed(rel: str, code: str, message: str) -> dict:
+        # failed[] items are {path, error:<message>, code}: the
+        # server aggregates them verbatim into its HTTP response,
+        # where error is a display string; code rides along for
+        # clients that want the machine-readable reason.
+        return {"deleted": [], "failed": [
+            {"path": rel, "error": message, "code": code}]}
+
+    def _file_delete(self, root: Path, rel: str,
+                     recursive: bool) -> dict:
+        """Single path (the server sends one op per path and
+        aggregates). Filesystem-level failures are reported in
+        data.failed[] with ok=true; malformed/traversing paths, the
+        root itself and unknown channels stay top-level errors.
+        Deleting an escaping symlink -- even just the link -- is
+        refused (conservative), as is recursively deleting a tree
+        that contains one: nothing is removed in that case."""
+        if not rel:
+            raise FileOpError("forbidden", "根目录不可删除")
+        target = self._jail_file_path(root, rel, allow_final_escape=True)
+        try:
+            info = os.lstat(target)
+        except (FileNotFoundError, NotADirectoryError):
+            return self._delete_failed(rel, "not_found", "路径不存在")
+        except OSError as exc:
+            return self._delete_failed(rel, "io", str(exc))
+        if statmod.S_ISLNK(info.st_mode):
+            resolved = Path(os.path.realpath(target))
+            if not self._within_root(root, resolved):
+                return self._delete_failed(
+                    rel, "forbidden", "符号链接指向文件根之外，拒绝删除")
+            # Internal link: unlink the link itself, never its target.
+            try:
+                target.unlink()
+            except OSError as exc:
+                return self._delete_failed(rel, "io", str(exc))
+            return {"deleted": [rel], "failed": []}
+        if statmod.S_ISDIR(info.st_mode):
+            if not recursive:
+                try:
+                    target.rmdir()
+                except OSError as exc:
+                    if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                        return self._delete_failed(
+                            rel, "conflict", "目录非空，需要递归删除")
+                    return self._delete_failed(rel, "io", str(exc))
+                return {"deleted": [rel], "failed": []}
+            # Pre-scan before removing anything: an escaping symlink
+            # anywhere in the tree refuses the whole delete.
+            walk_errors: list[OSError] = []
+            for dirpath, dirnames, filenames in os.walk(
+                    target, onerror=walk_errors.append):
+                for entry_name in dirnames + filenames:
+                    entry_path = Path(dirpath) / entry_name
+                    if entry_path.is_symlink() and not self._within_root(
+                            root, Path(os.path.realpath(entry_path))):
+                        return self._delete_failed(
+                            rel, "forbidden",
+                            "目录内含指向文件根之外的符号链接，拒绝删除")
+            if walk_errors:
+                return self._delete_failed(
+                    rel, "io", str(walk_errors[0]))
+            try:
+                shutil.rmtree(target)
+            except OSError as exc:
+                return self._delete_failed(rel, "io", str(exc))
+            return {"deleted": [rel], "failed": []}
+        try:
+            target.unlink()
+        except OSError as exc:
+            return self._delete_failed(rel, "io", str(exc))
+        return {"deleted": [rel], "failed": []}
+
+    def _ensure_file_dir(self, root: Path, rel: str) -> Path:
+        """Create rel (and missing parents) under root, 0700 for
+        created components. Existing directories and in-root links
+        to directories are walked through; anything else in the way
+        is a conflict. Callers jail-check rel first."""
+        current = root
+        for part in rel.split("/") if rel else []:
+            current = current / part
+            try:
+                info = os.lstat(current)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(current, 0o700)
+                    os.chmod(current, 0o700)
+                    continue
+                except FileExistsError:
+                    raise FileOpError("conflict", "路径已存在")
+                except NotADirectoryError:
+                    raise FileOpError("conflict", "父路径不是目录")
+                except OSError as exc:
+                    raise FileOpError("io", str(exc))
+            except NotADirectoryError:
+                raise FileOpError("conflict", "父路径不是目录")
+            except OSError as exc:
+                raise FileOpError("io", str(exc))
+            if statmod.S_ISDIR(info.st_mode):
+                continue
+            if statmod.S_ISLNK(info.st_mode) \
+                    and self._within_root(
+                        root, Path(os.path.realpath(current))) \
+                    and current.is_dir():
+                continue
+            raise FileOpError("conflict", "路径已存在且不是目录")
+        return current
+
+    def _file_mkdir(self, root: Path, rel: str,
+                    raw_name=None) -> dict:
+        # Wire form is mkdir{path:<parent>, name:<new dir>} (the
+        # server splits its API path into the two); a frame without
+        # name carries the full target path instead. Either way
+        # missing parents are created level by level.
+        if raw_name is not None:
+            name = self._validate_file_name(raw_name)
+            rel = f"{rel}/{name}" if rel else name
+        if not rel:
+            raise FileOpError("conflict", "目录已存在")
+        target = self._jail_file_path(root, rel)
+        try:
+            os.lstat(target)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as exc:
+            raise FileOpError("io", str(exc))
+        else:
+            raise FileOpError("conflict", "路径已存在")
+        self._ensure_file_dir(root, rel)
+        return {"path": rel, "name": rel.rsplit("/", 1)[-1]}
+
+    def _file_download(self, root: Path, rel: str, request_id,
+                       send) -> dict:
+        """Stream the file as 256 KiB file.chunk frames (synchronous
+        in the main loop), then return the result data. Oversized
+        files answer too_large before any chunk is sent."""
+        if not rel:
+            raise FileOpError("invalid", "不能下载目录")
+        target = self._jail_file_path(root, rel)
+        try:
+            info = os.stat(target)  # internal links followed
+        except (FileNotFoundError, NotADirectoryError):
+            raise FileOpError("not_found", "文件不存在")
+        except OSError as exc:
+            raise FileOpError("io", str(exc))
+        if statmod.S_ISDIR(info.st_mode):
+            raise FileOpError("invalid", "不能下载目录")
+        if not statmod.S_ISREG(info.st_mode):
+            raise FileOpError("invalid", "不是普通文件")
+        if info.st_size > MAX_FILE_SIZE:
+            raise FileOpError(
+                "too_large",
+                f"文件超过 {MAX_FILE_SIZE // (1024 * 1024)}MiB 上限")
+        resolved = Path(os.path.realpath(target))
+        if not self._within_root(root, resolved):
+            raise FileOpError("forbidden", "符号链接指向文件根之外")
+        try:
+            fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW
+                         | os.O_NONBLOCK)
+        except FileNotFoundError:
+            raise FileOpError("not_found", "文件不存在")
+        except OSError as exc:
+            raise FileOpError("io", str(exc))
+        digest = hashlib.sha256()
+        offset = 0
+        with os.fdopen(fd, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if not statmod.S_ISREG(opened.st_mode):
+                raise FileOpError("invalid", "不是普通文件")
+            if opened.st_size > MAX_FILE_SIZE:
+                raise FileOpError(
+                    "too_large",
+                    f"文件超过 {MAX_FILE_SIZE // (1024 * 1024)}MiB 上限")
+            # Read at most the size seen at open: a file growing
+            # under us yields a consistent prefix + matching sha.
+            remaining = opened.st_size
+            while remaining > 0:
+                chunk = handle.read(min(FILE_CHUNK_SIZE, remaining))
+                if not chunk:
+                    break  # shrank under us; report what was sent
+                digest.update(chunk)
+                send({"type": "file.chunk", "request_id": request_id,
+                      "offset": offset,
+                      "data": base64.b64encode(chunk).decode("ascii")})
+                offset += len(chunk)
+                remaining -= len(chunk)
+        name = rel.rsplit("/", 1)[-1]
+        mime = mimetypes.guess_type(name)[0] \
+            or "application/octet-stream"
+        return {"size": offset, "sha256": digest.hexdigest(),
+                "name": name, "mime": mime}
+
+    @staticmethod
+    def _validate_sha256(raw) -> str | None:
+        if raw is None:
+            return None
+        if not isinstance(raw, str) \
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", raw):
+            raise FileOpError("invalid", "sha256 不合法")
+        return raw.lower()
+
+    def _file_upload_begin(self, root: Path, rel: str, frame: dict,
+                           request_id: str) -> dict:
+        """Open an upload transaction for target rel. The parent
+        directory is created when missing (0700, like mkdir);
+        overwriting a same-name file is allowed at commit, an
+        existing directory is a conflict. A second begin under the
+        same request_id replaces (aborts) the previous upload."""
+        if not rel:
+            raise FileOpError("invalid", "上传目标不能为空")
+        size = frame.get("size")
+        if isinstance(size, bool) or not isinstance(size, int) \
+                or size < 0:
+            raise FileOpError("invalid", "size 不合法")
+        if size > MAX_FILE_SIZE:
+            raise FileOpError(
+                "too_large",
+                f"文件超过 {MAX_FILE_SIZE // (1024 * 1024)}MiB 上限")
+        declared = self._validate_sha256(frame.get("sha256"))
+        target = self._jail_file_path(root, rel)
+        try:
+            info = os.lstat(target)
+        except (FileNotFoundError, NotADirectoryError):
+            info = None
+        except OSError as exc:
+            raise FileOpError("io", str(exc))
+        if info is not None and statmod.S_ISDIR(info.st_mode):
+            raise FileOpError("conflict", "上传目标是已存在的目录")
+        parent_rel = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        if parent_rel:
+            self._ensure_file_dir(root, parent_rel)
+            parent = root.joinpath(*parent_rel.split("/"))
+        else:
+            parent = root
+        resolved_parent = Path(os.path.realpath(parent))
+        if not self._within_root(root, resolved_parent):
+            raise FileOpError("forbidden", "符号链接指向文件根之外")
+        # Temp lives in the (resolved) target directory so the
+        # commit rename is atomic on one filesystem; hidden name so
+        # a plain list never shows a half-uploaded file.
+        handle = None
+        temp = None
+        for _ in range(8):
+            candidate = resolved_parent / \
+                f".muse-upload-{uuid.uuid4().hex}.tmp"
+            try:
+                fd = os.open(candidate, os.O_WRONLY | os.O_CREAT
+                             | os.O_EXCL, 0o600)
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise FileOpError("io", f"创建上传临时文件失败：{exc}")
+            temp = candidate
+            handle = os.fdopen(fd, "wb")
+            break
+        if handle is None:
+            raise FileOpError("io", "创建上传临时文件失败")
+        previous = self.file_uploads.get(request_id)
+        if previous is not None:
+            self._discard_upload(previous)
+        self.file_uploads[request_id] = FileUpload(
+            request_id=request_id, root=root, rel_path=rel,
+            target=target, temp=temp, size=size, handle=handle,
+            declared_sha256=declared, last_activity=time.monotonic())
+        return {"path": rel, "size": size}
+
+    def _file_upload_finish(self, frame: dict, send,
+                            commit: bool) -> dict:
+        """upload_commit / upload_abort. The transaction was
+        authorised at upload_begin, so path/session are not
+        re-checked; a frame carrying channel_id must still name a
+        known active channel (unknown/pooled: forbidden) matching
+        the upload's root. Abort is idempotent; commit verifies
+        received size + sha256, then atomically renames the temp
+        over the target. Any commit failure aborts the upload and
+        leaves a pre-existing target untouched."""
+        request_id = str(frame.get("request_id"))
+        upload = self.file_uploads.get(request_id)
+        if frame.get("channel_id") is not None:
+            root = self._files_root(frame, send)
+            if upload is not None and root != upload.root:
+                self._discard_upload(upload)
+                raise FileOpError(
+                    "invalid", "channel_id 与 upload_begin 不一致")
+        if upload is None:
+            if commit:
+                raise FileOpError("invalid", "没有进行中的上传")
+            raw_path = frame.get("path")
+            return {"path": raw_path if isinstance(raw_path, str)
+                    else ""}
+        if not commit:
+            rel = upload.rel_path
+            self._discard_upload(upload)
+            return {"path": rel}
+        try:
+            expected = self._validate_sha256(frame.get("sha256"))
+            if expected is not None \
+                    and upload.declared_sha256 is not None \
+                    and expected != upload.declared_sha256:
+                raise FileOpError(
+                    "invalid", "sha256 与 upload_begin 声明不一致")
+            expected = expected or upload.declared_sha256
+            if expected is None:
+                raise FileOpError("invalid", "upload_commit 缺少 sha256")
+            if upload.received != upload.size:
+                raise FileOpError(
+                    "invalid",
+                    f"上传不完整：收到 {upload.received}/"
+                    f"{upload.size} 字节")
+            digest = upload.digest.hexdigest()
+            if digest != expected:
+                raise FileOpError("invalid", "sha256 校验不符")
+            # The target may have been swapped since begin (local
+            # agent): re-jail before the rename lands anywhere.
+            target = self._jail_file_path(upload.root, upload.rel_path)
+            try:
+                info = os.lstat(target)
+            except (FileNotFoundError, NotADirectoryError):
+                info = None
+            if info is not None and statmod.S_ISDIR(info.st_mode):
+                raise FileOpError("conflict", "上传目标是已存在的目录")
+            try:
+                upload.handle.flush()
+                os.fsync(upload.handle.fileno())
+                upload.handle.close()
+                upload.handle = None
+                os.replace(upload.temp, target)
+            except OSError as exc:
+                raise FileOpError("io", f"上传落盘失败：{exc}")
+        except BaseException:
+            self._discard_upload(upload)
+            raise
+        self.file_uploads.pop(request_id, None)
+        return {"path": upload.rel_path,
+                "name": upload.rel_path.rsplit("/", 1)[-1],
+                "size": upload.size, "sha256": digest}
+
     def handle_channel_create(self, frame: dict, send) -> None:
         """channel.create, completed by the daemon alone from the
         pre-created pool -- no agent round-trip, nothing written to
@@ -1745,6 +2534,7 @@ class FileBridge:
         # (pool ran dry mid-queue); delayed trigger otherwise.
         self._maybe_replenish(
             emergency=bool(list(self.control_queue.glob("*.json"))))
+        self._expire_file_uploads()
         self.poll_send(send)
         self.poll_outbox(send)
 
@@ -2288,6 +3078,10 @@ class Daemon:
                     raise ConnectionClosed(
                         f"no inbound frame for {LIVENESS_TIMEOUT:.0f}s")
         finally:
+            # Uploads belong to this connection: a dropped session
+            # aborts them (temp removed) rather than leaking handles
+            # into the next one.
+            self.bridge.abort_file_uploads()
             conn.close()
             self._conn = None
         return hello_ok
@@ -2316,6 +3110,12 @@ class Daemon:
             return False
         if kind == "channel.create":
             self.bridge.handle_channel_create(frame, conn.send_json)
+            return False
+        if kind == "file.op":
+            self.bridge.handle_file_op(frame, conn.send_json)
+            return False
+        if kind == "file.chunk":
+            self.bridge.handle_file_chunk(frame, conn.send_json)
             return False
         log.info("unknown frame type ignored: %r", kind)
         return False

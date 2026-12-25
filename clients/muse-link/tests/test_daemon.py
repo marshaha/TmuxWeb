@@ -153,9 +153,9 @@ class RegistrationTest(unittest.TestCase):
         self.assertFalse(caps["terminal"])
         self.assertTrue(caps["interrupt"])
         # Attachments ride HTTP beside the WS connection; the files
-        # browser cap stays off.
+        # browser rides file.op frames on the connection itself.
         self.assertTrue(caps["attachments"])
-        self.assertFalse(caps["files"])
+        self.assertTrue(caps["files"])
         # Read-only model label: shown by default, never switchable.
         self.assertTrue(caps["model_label"])
         self.assertFalse(caps["model_switch"])
@@ -2020,6 +2020,617 @@ class AttachmentTest(ChannelHelpers, unittest.TestCase):
         self.assertEqual(seen, [(
             "http://attachments.example.test/api/muse/link/"
             "attachments/sess-1/att-9", "tok-2")])
+
+
+class FileOpTest(ChannelHelpers, unittest.TestCase):
+    """Session files: file.op/file.chunk against the jailed
+    per-session root (virtual sessions/<sid>/files, channel
+    channels/<cid>/files)."""
+
+    def run_op(self, bridge, sent, **frame):
+        frame.setdefault("request_id", "req-1")
+        frame.setdefault("session", "sess-1")
+        sent.clear()
+        bridge.handle_file_op(frame, sent.append)
+        results = [f for f in sent if f["type"] == "file.result"]
+        chunks = [f for f in sent if f["type"] == "file.chunk"]
+        if frame.get("op") == "upload_begin" and not results:
+            return None, chunks  # begin success is silent
+        self.assertEqual(len(results), 1, sent)
+        self.assertEqual(results[0]["request_id"], frame["request_id"])
+        return results[0], chunks
+
+    def assert_ok(self, result):
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("error", result)
+        return result["data"]
+
+    def assert_err(self, result, code):
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"]["code"], code, result)
+        self.assertTrue(result["error"]["message"])
+
+    def upload(self, bridge, sent, path, data, chunk_size=7, **extra):
+        result, _ = self.run_op(
+            bridge, sent, op="upload_begin", path=path,
+            size=len(data), **extra)
+        self.assertIsNone(result)  # begin is silent; commit answers
+        offset = 0
+        while offset < len(data):
+            piece = data[offset:offset + chunk_size]
+            sent.clear()
+            bridge.handle_file_chunk(
+                {"request_id": "req-1", "offset": offset,
+                 "data": base64.b64encode(piece).decode()}, sent.append)
+            self.assertEqual(sent, [])  # chunk success is silent
+            offset += len(piece)
+        result, _ = self.run_op(
+            bridge, sent, op="upload_commit", path=path,
+            sha256=hashlib.sha256(data).hexdigest(), **extra)
+        return self.assert_ok(result)
+
+    @staticmethod
+    def virtual_root(home, session="sess-1"):
+        return Path(home) / "sessions" / daemon.safe_stem(session) \
+            / "files"
+
+    def test_list_stat_mkdir_rename_delete_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            # Root is created on first use, 0700, empty listing.
+            result, _ = self.run_op(bridge, sent, op="list", path="")
+            data = self.assert_ok(result)
+            self.assertEqual(data, {"path": "", "parent": None,
+                                    "entries": [], "truncated": False})
+            root = self.virtual_root(tmp)
+            self.assertEqual(oct(root.stat().st_mode & 0o777), "0o700")
+            # mkdir creates parents; re-mkdir conflicts. Both wire
+            # forms work: full path, and path=<parent> + name (the
+            # form the server sends).
+            result, _ = self.run_op(bridge, sent, op="mkdir",
+                                    path="docs/sub")
+            self.assertEqual(self.assert_ok(result),
+                             {"path": "docs/sub", "name": "sub"})
+            result, _ = self.run_op(bridge, sent, op="mkdir", path="",
+                                    name="top")
+            self.assertEqual(self.assert_ok(result),
+                             {"path": "top", "name": "top"})
+            result, _ = self.run_op(bridge, sent, op="mkdir",
+                                    path="top", name="sub2")
+            self.assertEqual(self.assert_ok(result)["path"],
+                             "top/sub2")
+            result, _ = self.run_op(bridge, sent, op="mkdir",
+                                    path="top", name="../evil")
+            self.assert_err(result, "invalid")
+            result, _ = self.run_op(bridge, sent, op="mkdir",
+                                    path="docs/sub")
+            self.assert_err(result, "conflict")
+            result, _ = self.run_op(bridge, sent, op="mkdir", path="")
+            self.assert_err(result, "conflict")
+            (root / "docs" / "b.txt").write_bytes(b"bb")
+            (root / "docs" / "a.txt").write_bytes(b"a")
+            (root / "docs" / ".hidden").write_bytes(b"h")
+            # Dirs first, then name order; dotfiles hidden by default.
+            result, _ = self.run_op(bridge, sent, op="list", path="docs")
+            data = self.assert_ok(result)
+            self.assertEqual(data["path"], "docs")
+            self.assertEqual(data["parent"], "")
+            self.assertEqual([e["name"] for e in data["entries"]],
+                             ["sub", "a.txt", "b.txt"])
+            self.assertEqual(data["entries"][0]["type"], "dir")
+            self.assertEqual(data["entries"][0]["path"], "docs/sub")
+            self.assertEqual(data["entries"][1]["size"], 1)
+            self.assertRegex(data["entries"][1]["mode"], r"^0[0-7]{3}$")
+            self.assertGreater(data["entries"][1]["mtime"], 0)
+            result, _ = self.run_op(bridge, sent, op="list", path="docs",
+                                    hidden=True)
+            self.assertIn(".hidden", [e["name"] for e in
+                                      self.assert_ok(result)["entries"]])
+            result, _ = self.run_op(bridge, sent, op="list",
+                                    path="docs/sub")
+            self.assertEqual(self.assert_ok(result)["parent"], "docs")
+            # stat: existing, root, and absent (ok + exists=false).
+            result, _ = self.run_op(bridge, sent, op="stat",
+                                    path="docs/a.txt")
+            data = self.assert_ok(result)
+            self.assertTrue(data["exists"])
+            self.assertEqual((data["name"], data["type"], data["size"]),
+                             ("a.txt", "file", 1))
+            result, _ = self.run_op(bridge, sent, op="stat", path="")
+            data = self.assert_ok(result)
+            self.assertEqual((data["type"], data["exists"]), ("dir", True))
+            result, _ = self.run_op(bridge, sent, op="stat",
+                                    path="docs/nope.txt")
+            data = self.assert_ok(result)
+            self.assertFalse(data["exists"])
+            self.assertIsNone(data["type"])
+            result, _ = self.run_op(bridge, sent, op="list",
+                                    path="docs/nope")
+            self.assert_err(result, "not_found")
+            result, _ = self.run_op(bridge, sent, op="list",
+                                    path="docs/a.txt")
+            self.assert_err(result, "invalid")
+            # rename: same-dir, no overwrite, self-rename is a no-op.
+            result, _ = self.run_op(bridge, sent, op="rename",
+                                    path="docs/a.txt", name="b.txt")
+            self.assert_err(result, "conflict")
+            result, _ = self.run_op(bridge, sent, op="rename",
+                                    path="docs/a.txt", name="a.txt")
+            self.assert_ok(result)
+            result, _ = self.run_op(bridge, sent, op="rename",
+                                    path="docs/a.txt", name="c.txt")
+            self.assertEqual(self.assert_ok(result),
+                             {"path": "docs/c.txt", "name": "c.txt"})
+            self.assertTrue((root / "docs" / "c.txt").exists())
+            result, _ = self.run_op(bridge, sent, op="rename",
+                                    path="docs/nope.txt", name="x.txt")
+            self.assert_err(result, "not_found")
+            result, _ = self.run_op(bridge, sent, op="rename", path="",
+                                    name="x")
+            self.assert_err(result, "forbidden")  # root is immovable
+            # delete: non-empty dir needs recursive; failures land in
+            # data.failed[] with ok=true (server aggregates per op).
+            result, _ = self.run_op(bridge, sent, op="delete",
+                                    path="docs")
+            data = self.assert_ok(result)
+            self.assertEqual(data["deleted"], [])
+            self.assertEqual(data["failed"][0]["path"], "docs")
+            self.assertEqual(data["failed"][0]["code"],
+                             "conflict")
+            result, _ = self.run_op(bridge, sent, op="delete",
+                                    path="docs/nope.txt")
+            data = self.assert_ok(result)
+            self.assertEqual(data["failed"][0]["code"],
+                             "not_found")
+            result, _ = self.run_op(bridge, sent, op="delete",
+                                    path="docs/c.txt")
+            self.assertEqual(self.assert_ok(result),
+                             {"deleted": ["docs/c.txt"], "failed": []})
+            result, _ = self.run_op(bridge, sent, op="delete",
+                                    path="docs", recursive=True)
+            self.assertEqual(self.assert_ok(result)["deleted"], ["docs"])
+            self.assertFalse((root / "docs").exists())
+            result, _ = self.run_op(bridge, sent, op="delete", path="")
+            self.assert_err(result, "forbidden")  # root is undeletable
+
+    def test_list_truncated_at_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            self.run_op(bridge, sent, op="list", path="")
+            root = self.virtual_root(tmp)
+            for index in range(5):
+                (root / f"f{index}.txt").write_bytes(b"x")
+            with unittest.mock.patch.object(daemon, "FILE_LIST_LIMIT", 3):
+                result, _ = self.run_op(bridge, sent, op="list", path="")
+            data = self.assert_ok(result)
+            self.assertTrue(data["truncated"])
+            self.assertEqual(len(data["entries"]), 3)
+
+    def test_download_chunks_sha_and_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            self.run_op(bridge, sent, op="list", path="")
+            root = self.virtual_root(tmp)
+            payload = bytes(range(256)) * 3000  # 768000 > 2 chunks
+            (root / "big.bin").write_bytes(payload)
+            result, chunks = self.run_op(bridge, sent, op="download",
+                                         path="big.bin")
+            data = self.assert_ok(result)
+            self.assertEqual([c["offset"] for c in chunks],
+                             [0, daemon.FILE_CHUNK_SIZE,
+                              2 * daemon.FILE_CHUNK_SIZE])
+            joined = b"".join(base64.b64decode(c["data"])
+                               for c in chunks)
+            self.assertEqual(joined, payload)
+            self.assertEqual(data["size"], len(payload))
+            self.assertEqual(data["sha256"],
+                             hashlib.sha256(payload).hexdigest())
+            self.assertEqual(data["name"], "big.bin")
+            self.assertEqual(data["mime"], "application/octet-stream")
+            # Empty file: no chunks, sha of empty.
+            (root / "empty.txt").write_bytes(b"")
+            result, chunks = self.run_op(bridge, sent, op="download",
+                                         path="empty.txt")
+            data = self.assert_ok(result)
+            self.assertEqual(chunks, [])
+            self.assertEqual(data["size"], 0)
+            self.assertEqual(data["sha256"],
+                             hashlib.sha256(b"").hexdigest())
+            self.assertEqual(data["mime"], "text/plain")
+            result, chunks = self.run_op(bridge, sent, op="download",
+                                         path="nope.bin")
+            self.assert_err(result, "not_found")
+            self.assertEqual(chunks, [])
+
+    def test_download_and_upload_too_large(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            self.run_op(bridge, sent, op="list", path="")
+            root = self.virtual_root(tmp)
+            with open(root / "huge.bin", "wb") as handle:
+                handle.truncate(daemon.MAX_FILE_SIZE + 1)  # sparse
+            result, chunks = self.run_op(bridge, sent, op="download",
+                                         path="huge.bin")
+            self.assert_err(result, "too_large")
+            self.assertEqual(chunks, [])  # no chunk precedes the error
+            result, _ = self.run_op(
+                bridge, sent, op="upload_begin", path="huge2.bin",
+                size=daemon.MAX_FILE_SIZE + 1)
+            self.assert_err(result, "too_large")
+            self.assertEqual(bridge.file_uploads, {})
+
+    def test_upload_roundtrip_overwrite_and_parent_autocreate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            payload = b"upload me " * 100
+            # Parent dirs do not exist yet: auto-created.
+            data = self.upload(bridge, sent, "new/deep/a.txt", payload)
+            self.assertEqual(data, {
+                "path": "new/deep/a.txt", "name": "a.txt",
+                "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest()})
+            root = self.virtual_root(tmp)
+            self.assertEqual((root / "new" / "deep" / "a.txt")
+                             .read_bytes(), payload)
+            # Overwriting a same-name file is allowed.
+            payload2 = b"second version"
+            self.upload(bridge, sent, "new/deep/a.txt", payload2)
+            self.assertEqual((root / "new" / "deep" / "a.txt")
+                             .read_bytes(), payload2)
+            # No temp files left behind.
+            self.assertEqual(
+                list(root.rglob(".muse-upload-*.tmp")), [])
+            # Upload onto an existing directory conflicts.
+            result, _ = self.run_op(bridge, sent, op="upload_begin",
+                                    path="new/deep", size=1)
+            self.assert_err(result, "conflict")
+
+    def test_upload_sha_mismatch_preserves_existing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            self.upload(bridge, sent, "a.txt", b"original")
+            result, _ = self.run_op(bridge, sent, op="upload_begin",
+                                    path="a.txt", size=3)
+            self.assertIsNone(result)
+            bridge.handle_file_chunk(
+                {"request_id": "req-1", "offset": 0,
+                 "data": base64.b64encode(b"new").decode()}, sent.append)
+            result, _ = self.run_op(
+                bridge, sent, op="upload_commit", path="a.txt",
+                sha256=hashlib.sha256(b"other").hexdigest())
+            self.assert_err(result, "invalid")
+            root = self.virtual_root(tmp)
+            self.assertEqual((root / "a.txt").read_bytes(), b"original")
+            self.assertEqual(list(root.rglob(".muse-upload-*.tmp")), [])
+            self.assertEqual(bridge.file_uploads, {})
+
+    def test_upload_out_of_order_and_oversize_chunk_abort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            result, _ = self.run_op(bridge, sent, op="upload_begin",
+                                    path="a.txt", size=10)
+            self.assertIsNone(result)
+            sent.clear()
+            bridge.handle_file_chunk(
+                {"request_id": "req-1", "offset": 5,
+                 "data": base64.b64encode(b"12345").decode()},
+                sent.append)
+            self.assertEqual(len(sent), 1)
+            self.assert_err(sent[0], "invalid")
+            self.assertEqual(bridge.file_uploads, {})  # aborted
+            root = self.virtual_root(tmp)
+            self.assertEqual(list(root.rglob(".muse-upload-*.tmp")), [])
+            self.assertFalse((root / "a.txt").exists())
+            # Commit after the abort: no transaction anymore.
+            result, _ = self.run_op(
+                bridge, sent, op="upload_commit", path="a.txt",
+                sha256=hashlib.sha256(b"0123456789").hexdigest())
+            self.assert_err(result, "invalid")
+            # A chunk running past the declared size also aborts.
+            result, _ = self.run_op(bridge, sent, op="upload_begin",
+                                    path="b.txt", size=2)
+            self.assertIsNone(result)
+            sent.clear()
+            bridge.handle_file_chunk(
+                {"request_id": "req-1", "offset": 0,
+                 "data": base64.b64encode(b"toolong").decode()},
+                sent.append)
+            self.assert_err(sent[0], "invalid")
+            self.assertEqual(bridge.file_uploads, {})
+
+    def test_upload_abort_and_unknown_transactions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            result, _ = self.run_op(bridge, sent, op="upload_begin",
+                                    path="a.txt", size=4)
+            self.assertIsNone(result)
+            bridge.handle_file_chunk(
+                {"request_id": "req-1", "offset": 0,
+                 "data": base64.b64encode(b"ab").decode()}, sent.append)
+            result, _ = self.run_op(bridge, sent, op="upload_abort",
+                                    path="a.txt")
+            self.assertEqual(self.assert_ok(result), {"path": "a.txt"})
+            root = self.virtual_root(tmp)
+            self.assertFalse((root / "a.txt").exists())
+            self.assertEqual(list(root.rglob(".muse-upload-*.tmp")), [])
+            # Abort is idempotent; commit/chunk without begin are not.
+            result, _ = self.run_op(bridge, sent, op="upload_abort",
+                                    path="a.txt")
+            self.assert_ok(result)
+            result, _ = self.run_op(
+                bridge, sent, op="upload_commit", path="a.txt",
+                sha256=hashlib.sha256(b"abcd").hexdigest())
+            self.assert_err(result, "invalid")
+            sent.clear()
+            bridge.handle_file_chunk(
+                {"request_id": "req-x", "offset": 0,
+                 "data": base64.b64encode(b"ab").decode()}, sent.append)
+            self.assert_err(sent[0], "invalid")
+            # Incomplete upload cannot commit.
+            result, _ = self.run_op(bridge, sent, op="upload_begin",
+                                    path="c.txt", size=4)
+            self.assertIsNone(result)
+            result, _ = self.run_op(
+                bridge, sent, op="upload_commit", path="c.txt",
+                sha256=hashlib.sha256(b"abcd").hexdigest())
+            self.assert_err(result, "invalid")
+            self.assertEqual(bridge.file_uploads, {})
+
+    def test_upload_expiry_via_poll(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            result, _ = self.run_op(bridge, sent, op="upload_begin",
+                                    path="a.txt", size=4)
+            self.assertIsNone(result)
+            upload = bridge.file_uploads["req-1"]
+            temp = upload.temp
+            upload.last_activity -= daemon.FILE_UPLOAD_TTL_SECS + 1
+            bridge.poll(sent.append)
+            self.assertEqual(bridge.file_uploads, {})
+            self.assertFalse(temp.exists())
+
+    def test_path_traversal_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            for path, code in (("../etc", "forbidden"),
+                               ("a/../../etc", "forbidden"),
+                               ("/etc/passwd", "forbidden"),
+                               ("a//b", "invalid"),
+                               ("a/./b", "invalid"),
+                               ("a/", "invalid"),
+                               ("a\x01b", "invalid")):
+                for op in ("list", "stat", "delete", "mkdir",
+                           "download"):
+                    result, _ = self.run_op(bridge, sent, op=op,
+                                            path=path)
+                    self.assert_err(result, code)
+                result, _ = self.run_op(bridge, sent,
+                                        op="upload_begin", path=path,
+                                        size=1)
+                self.assert_err(result, code)
+            # Rename target name cannot escape its directory either.
+            self.upload(bridge, sent, "a.txt", b"x")
+            for name in ("../evil", "sub/evil", "", "..", "."):
+                result, _ = self.run_op(bridge, sent, op="rename",
+                                        path="a.txt", name=name)
+                self.assert_err(result, "invalid")
+            # Nothing was created outside the root.
+            self.assertFalse((Path(tmp) / "etc").exists())
+            self.assertEqual(bridge.file_uploads, {})
+
+    def test_symlink_escape_rejected_internal_link_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            self.run_op(bridge, sent, op="list", path="")
+            root = self.virtual_root(tmp)
+            outside = Path(tmp) / "outside.txt"
+            outside.write_bytes(b"secret")
+            (root / "escape.txt").symlink_to(outside)
+            (root / "real.txt").write_bytes(b"real")
+            (root / "inside.txt").symlink_to(root / "real.txt")
+            outside_dir = Path(tmp) / "outside-dir"
+            outside_dir.mkdir()
+            (outside_dir / "x.txt").write_bytes(b"x")
+            (root / "escape-dir").symlink_to(outside_dir)
+            # Escaping links are visible in list as type link...
+            result, _ = self.run_op(bridge, sent, op="list", path="")
+            entries = {e["name"]: e
+                       for e in self.assert_ok(result)["entries"]}
+            self.assertEqual(entries["escape.txt"]["type"], "link")
+            self.assertEqual(entries["inside.txt"]["type"], "link")
+            # ...but every op through them is forbidden.
+            for op, extra in (("stat", {}), ("download", {}),
+                              ("list", {}),
+                              ("rename", {"name": "y.txt"})):
+                result, chunks = self.run_op(
+                    bridge, sent, op=op, path="escape.txt", **extra)
+                self.assert_err(result, "forbidden")
+                self.assertEqual(chunks, [])
+            result, _ = self.run_op(bridge, sent, op="list",
+                                    path="escape-dir")
+            self.assert_err(result, "forbidden")
+            result, _ = self.run_op(bridge, sent, op="stat",
+                                    path="escape-dir/x.txt")
+            self.assert_err(result, "forbidden")
+            # Deleting the escaping link itself is refused too
+            # (conservative), reported in failed[].
+            result, _ = self.run_op(bridge, sent, op="delete",
+                                    path="escape.txt")
+            data = self.assert_ok(result)
+            self.assertEqual(data["deleted"], [])
+            self.assertEqual(data["failed"][0]["code"],
+                             "forbidden")
+            self.assertTrue((root / "escape.txt").is_symlink())
+            # Recursive delete of a tree containing one: refused
+            # wholesale, outside content untouched.
+            (root / "tree").mkdir()
+            (root / "tree" / "keep.txt").write_bytes(b"k")
+            (root / "tree" / "bad").symlink_to(outside)
+            result, _ = self.run_op(bridge, sent, op="delete",
+                                    path="tree", recursive=True)
+            data = self.assert_ok(result)
+            self.assertEqual(data["failed"][0]["code"],
+                             "forbidden")
+            self.assertTrue((root / "tree" / "keep.txt").exists())
+            self.assertEqual(outside.read_bytes(), b"secret")
+            # Recursive delete with only internal links removes the
+            # links, never their targets.
+            (root / "keepdir").mkdir()
+            (root / "keepdir" / "f.txt").write_bytes(b"keep")
+            (root / "tree2").mkdir()
+            (root / "tree2" / "linkdir").symlink_to(root / "keepdir")
+            result, _ = self.run_op(bridge, sent, op="delete",
+                                    path="tree2", recursive=True)
+            self.assertEqual(self.assert_ok(result)["deleted"], ["tree2"])
+            self.assertEqual((root / "keepdir" / "f.txt").read_bytes(),
+                             b"keep")
+            # Internal link: stat reports link, download follows,
+            # delete unlinks the link only.
+            result, _ = self.run_op(bridge, sent, op="stat",
+                                    path="inside.txt")
+            data = self.assert_ok(result)
+            self.assertEqual((data["type"], data["exists"]),
+                             ("link", True))
+            result, chunks = self.run_op(bridge, sent, op="download",
+                                         path="inside.txt")
+            self.assert_ok(result)
+            self.assertEqual(
+                b"".join(base64.b64decode(c["data"]) for c in chunks),
+                b"real")
+            result, _ = self.run_op(bridge, sent, op="delete",
+                                    path="inside.txt")
+            self.assertEqual(self.assert_ok(result)["deleted"],
+                             ["inside.txt"])
+            self.assertEqual((root / "real.txt").read_bytes(), b"real")
+            # Upload/mkdir through an escaping directory link too.
+            result, _ = self.run_op(bridge, sent, op="upload_begin",
+                                    path="escape-dir/new.txt", size=1)
+            self.assert_err(result, "forbidden")
+            result, _ = self.run_op(bridge, sent, op="mkdir",
+                                    path="escape-dir/sub")
+            self.assert_err(result, "forbidden")
+            self.assertFalse((outside_dir / "new.txt").exists())
+            self.assertFalse((outside_dir / "sub").exists())
+            # A planted symlink at the root itself is refused: the
+            # jail never anchors outside the daemon home.
+            planted = Path(tmp) / "sessions" / "sess-2"
+            planted.mkdir(parents=True)
+            (planted / "files").symlink_to(outside_dir)
+            result, _ = self.run_op(bridge, sent, op="list", path="",
+                                    session="sess-2")
+            self.assert_err(result, "forbidden")
+            # Upload over an escaping link is forbidden; over an
+            # internal link it replaces the link itself.
+            result, _ = self.run_op(bridge, sent, op="upload_begin",
+                                    path="escape.txt", size=1)
+            self.assert_err(result, "forbidden")
+            (root / "inside2.txt").symlink_to(root / "real.txt")
+            self.upload(bridge, sent, "inside2.txt", b"new")
+            self.assertFalse((root / "inside2.txt").is_symlink())
+            self.assertEqual((root / "inside2.txt").read_bytes(), b"new")
+            self.assertEqual((root / "real.txt").read_bytes(), b"real")
+
+    def test_channel_and_virtual_roots_isolated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self.make_bridge(tmp, {
+                "chan-1": self.channel_entry(),
+                "pool-1": self.pooled_entry(),
+            })
+            sent = []
+            self.upload(bridge, sent, "docs/c.txt", b"channel",
+                        channel_id="chan-1")
+            # Same session id, no channel: a different, empty root.
+            result, _ = self.run_op(bridge, sent, op="list", path="")
+            self.assertEqual(self.assert_ok(result)["entries"], [])
+            result, _ = self.run_op(bridge, sent, op="list", path="",
+                                    channel_id="chan-1")
+            self.assertEqual([e["name"] for e in
+                              self.assert_ok(result)["entries"]],
+                             ["docs"])
+            channel_root = Path(tmp) / "channels" / "chan-1" / "files"
+            self.assertEqual((channel_root / "docs" / "c.txt")
+                             .read_bytes(), b"channel")
+            self.assertEqual(
+                oct(channel_root.stat().st_mode & 0o777), "0o700")
+            self.assertFalse((self.virtual_root(tmp) / "docs").exists())
+            # Unknown / pooled / empty channel: fail closed, and no
+            # directory is created for the unknown one.
+            for channel_id in ("nope", "pool-1", ""):
+                result, _ = self.run_op(bridge, sent, op="list", path="",
+                                        channel_id=channel_id)
+                self.assert_err(result, "forbidden")
+            self.assertFalse((Path(tmp) / "channels" / "nope").exists())
+
+    def test_virtual_session_id_sanitised(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            result, _ = self.run_op(bridge, sent, op="list", path="",
+                                    session="a/b:c d")
+            self.assert_ok(result)
+            self.assertTrue((Path(tmp) / "sessions" / "a_b_c_d"
+                             / "files").is_dir())
+            result, _ = self.run_op(bridge, sent, op="list", path="",
+                                    session="../../etc")
+            self.assert_ok(result)
+            root = Path(tmp) / "sessions" / "_.._etc" / "files"
+            self.assertTrue(root.is_dir())
+            self.assertFalse((Path(tmp) / "etc").exists())
+            # No session and no channel: invalid, no root guessed.
+            sent.clear()
+            bridge.handle_file_op(
+                {"type": "file.op", "request_id": "r", "op": "list",
+                 "path": ""}, sent.append)
+            self.assert_err(sent[0], "invalid")
+
+    def test_unknown_op_and_missing_request_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = daemon.FileBridge(Path(tmp))
+            sent = []
+            result, _ = self.run_op(bridge, sent, op="chmod", path="")
+            self.assert_err(result, "invalid")
+            sent.clear()
+            bridge.handle_file_op(
+                {"type": "file.op", "session": "sess-1", "op": "list",
+                 "path": ""}, sent.append)
+            self.assertEqual(sent[0]["request_id"], "")
+            self.assert_err(sent[0], "invalid")
+
+    def test_daemon_dispatches_file_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = daemon.Config(url="ws://127.0.0.1/", token="t",
+                                   home=Path(tmp), agent="muse")
+            instance = daemon.Daemon(config)
+
+            class FakeConn:
+                def __init__(self):
+                    self.sent = []
+
+                def send_json(self, obj):
+                    self.sent.append(obj)
+
+            conn = FakeConn()
+            instance._handle_frame(json.dumps(
+                {"type": "file.op", "request_id": "r1",
+                 "session": "sess-1", "op": "list", "path": ""}), conn)
+            self.assertEqual(conn.sent[0]["type"], "file.result")
+            self.assertTrue(conn.sent[0]["ok"])
+            instance._handle_frame(json.dumps(
+                {"type": "file.chunk", "request_id": "r1", "offset": 0,
+                 "data": base64.b64encode(b"x").decode()}), conn)
+            self.assertEqual(conn.sent[1]["type"], "file.result")
+            self.assertFalse(conn.sent[1]["ok"])
 
 
 if __name__ == "__main__":

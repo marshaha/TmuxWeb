@@ -41,9 +41,18 @@ daemon sees the frame it knows) and the daemon pulls each blob from
 agent returns files the other way: ``PUT`` to that same link path, then
 a done frame listing the attachments, which the server validates against
 the store before mounting them on the assistant message.
+
+Session files (plugins/muse/files.py) never touch the server disk: the
+browser's ``/api/muse/sessions/{sid}/files*`` calls are proxied to the
+session's daemon as ``file.op`` frames (list/stat/rename/delete/mkdir/
+download/upload_*), correlated by ``request_id`` futures, with file
+bytes riding ``file.chunk`` frames of at most 256 KiB. Only daemons
+whose hello declares ``chat_capabilities.files`` serve them; an old
+daemon answers 501 and an offline Muse 503, never a hang.
 """
 
 import asyncio
+from base64 import b64encode
 from contextlib import suppress
 import hashlib
 import hmac
@@ -59,7 +68,7 @@ from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 from fastapi import HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, UUID4
 
 from plugin_api import Plugin
@@ -67,6 +76,11 @@ from plugins.muse.attachments import (
     ATTACHMENT_MAX_BYTES, ATTACHMENT_MAX_PER_MESSAGE, AttachmentStore,
     AttachmentUploads, clean_attachment_metas, parse_aid, public_meta,
     valid_name, validate_upload)
+from plugins.muse.files import (
+    FILE_FRAME_CHUNK_BYTES, FILE_MAX_BYTES, OFFLINE_DETAIL,
+    UNSUPPORTED_DETAIL, FileUploads, clean_list_data, clean_name,
+    clean_rel_path, clean_stat_data, decode_frame_chunk,
+    file_error_exception, join_rel, mime_for, split_rel)
 
 SID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 MUSE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -155,6 +169,23 @@ class NewTitle(BaseModel):
     title: str = Field(min_length=1, max_length=TITLE_MAX)
 
 
+# Session-file write bodies. The path/name fields are only length-capped
+# here; clean_rel_path / clean_name do the real validation (422) so the
+# same rules cover query-string paths too.
+class FileRename(BaseModel):
+    path: str = Field(max_length=4096)
+    name: str = Field(max_length=1024)
+
+
+class FileDelete(BaseModel):
+    paths: list[str] = Field(max_length=512)
+    recursive: bool = False
+
+
+class FileMkdir(BaseModel):
+    path: str = Field(max_length=4096)
+
+
 class Courier:
     """What the relay needs from a pane, for a chat that has no terminal: deliver one message."""
 
@@ -195,6 +226,13 @@ class MuseLink(Plugin):
         self.listeners = {}      # sid -> set of bounded asyncio.Queue (SSE readers)
         self.event_listeners = set()  # bounded queues for /api/muse/events
         self.channel_waiters = {}  # request_id -> pending channel.create
+        self.file_waiters = {}     # request_id -> pending file.op
+        # muse_id -> files declared by the *current* connection's hello.
+        # Kept apart from the persisted registry caps: a downgraded or
+        # old daemon reconnecting must not inherit a previous hello's
+        # files=True and then swallow file.op frames until timeout.
+        self.file_caps = {}
+        self.file_uploads = FileUploads()
         self.labels = {}         # sid -> last state label from the daemon
         self.daemon_running = set()
         self.running_sids = set()
@@ -360,6 +398,137 @@ class MuseLink(Plugin):
             configured()
             session_or_404(sid)
             return self._attachment_response(sid, aid)
+
+        # -- session files (proxied to the daemon; see files.py) ----------
+        @ctx.app.get("/api/muse/sessions/{sid}/files")
+        async def files_list(request: Request, sid: str,
+                             path: str = "", hidden: bool = False):
+            owner(request)
+            configured()
+            row = session_or_404(sid)
+            path = clean_rel_path(path)
+            data = await self._file_op(
+                row, "list", {"path": path, "hidden": hidden})
+            return {**clean_list_data(data, path), "session": sid}
+
+        @ctx.app.get("/api/muse/sessions/{sid}/files/stat")
+        async def files_stat(request: Request, sid: str, path: str = ""):
+            owner(request)
+            configured()
+            row = session_or_404(sid)
+            path = clean_rel_path(path)
+            data = await self._file_op(row, "stat", {"path": path})
+            return clean_stat_data(data, path)
+
+        @ctx.app.get("/api/muse/sessions/{sid}/files/download")
+        async def files_download(request: Request, sid: str, path: str):
+            owner(request)
+            configured()
+            row = session_or_404(sid)
+            path = clean_rel_path(path, allow_empty=False)
+            data, payload = await self._file_download(row, path)
+            return self._file_response(data, payload, path, "attachment")
+
+        @ctx.app.get("/api/muse/sessions/{sid}/files/raw")
+        async def files_raw(request: Request, sid: str, path: str):
+            owner(request)
+            configured()
+            row = session_or_404(sid)
+            path = clean_rel_path(path, allow_empty=False)
+            data, payload = await self._file_download(row, path)
+            return self._file_response(data, payload, path, "inline")
+
+        @ctx.app.put("/api/muse/sessions/{sid}/files/upload")
+        async def files_upload(request: Request, sid: str, name: str,
+                               offset: int, total: int, dir: str = ""):
+            chat_write(request)
+            configured()
+            session_or_404(sid)
+            name = clean_name(name)
+            directory = clean_rel_path(dir)
+
+            async def finish(file):
+                return await self._file_upload_finish(
+                    sid, directory, name, total, file)
+
+            # Buffering is server-side only; the daemon is contacted
+            # when the last chunk lands, so an offline Muse fails the
+            # completion (503), not the chunks already accepted.
+            return await self.file_uploads.chunk(
+                (sid, directory, name), name, total, offset, request,
+                finish)
+
+        @ctx.app.post("/api/muse/sessions/{sid}/files/rename")
+        async def files_rename(request: Request, sid: str,
+                               body: FileRename):
+            chat_write(request)
+            configured()
+            row = session_or_404(sid)
+            path = clean_rel_path(body.path, allow_empty=False)
+            name = clean_name(body.name)
+            data = await self._file_op(
+                row, "rename", {"path": path, "name": name})
+            return {"path": data.get("path")
+                    if isinstance(data.get("path"), str)
+                    else join_rel(split_rel(path)[0], name),
+                    "name": data.get("name")
+                    if isinstance(data.get("name"), str) else name}
+
+        @ctx.app.post("/api/muse/sessions/{sid}/files/delete")
+        async def files_delete(request: Request, sid: str,
+                               body: FileDelete):
+            chat_write(request)
+            configured()
+            row = session_or_404(sid)
+            paths = []
+            for raw in body.paths:
+                path = clean_rel_path(raw, allow_empty=False)
+                if path not in paths:
+                    paths.append(path)
+            if not paths:
+                raise HTTPException(422, "缺少要删除的路径")
+            # One file.op per path (the frame contract's path is
+            # singular); per-path failures collect into ``failed``
+            # instead of failing the whole batch. Offline/unsupported
+            # is checked up front so it still answers 503/501 rather
+            # than a 200 full of failures.
+            self._file_target(row)
+            deleted, failed = [], []
+            for path in paths:
+                try:
+                    data = await self._file_op(
+                        row, "delete",
+                        {"path": path, "recursive": body.recursive})
+                except HTTPException as exc:
+                    failed.append({"path": path,
+                                   "error": str(exc.detail)})
+                    continue
+                done = data.get("deleted")
+                deleted.extend(
+                    [p for p in done if isinstance(p, str)]
+                    if isinstance(done, list) and done else [path])
+                bad = data.get("failed")
+                if isinstance(bad, list):
+                    for item in bad:
+                        if isinstance(item, dict) \
+                                and isinstance(item.get("path"), str):
+                            failed.append({
+                                "path": item["path"],
+                                "error": str(item.get("error") or "")})
+            return {"deleted": deleted, "failed": failed}
+
+        @ctx.app.post("/api/muse/sessions/{sid}/files/mkdir")
+        async def files_mkdir(request: Request, sid: str,
+                              body: FileMkdir):
+            chat_write(request)
+            configured()
+            row = session_or_404(sid)
+            path = clean_rel_path(body.path, allow_empty=False)
+            parent, name = split_rel(path)
+            data = await self._file_op(
+                row, "mkdir", {"path": parent, "name": name})
+            return {"path": data.get("path")
+                    if isinstance(data.get("path"), str) else path}
 
         @ctx.app.post("/api/muse/sessions/{sid}/messages")
         async def send(request: Request, sid: str, prompt: Prompt):
@@ -715,6 +884,257 @@ class MuseLink(Plugin):
         if not text.strip():
             return notice
         return text[:REPLY_MAX - len(notice) - 2] + "\n\n" + notice
+
+    # -- session files -------------------------------------------------------
+    def _file_timeout(self, transfer):
+        """Seconds to wait for a file.result; plugin config may tune both."""
+        key = "file_transfer_timeout" if transfer else "file_op_timeout"
+        default = 120.0 if transfer else 30.0
+        try:
+            value = float(self.ctx.config.get(key))
+        except (TypeError, ValueError):
+            return default
+        return value if value > 0 else default
+
+    def _file_target(self, row):
+        """The live websocket a file op may use, or raise 503/501.
+
+        Offline wins over unsupported: with no connection the current
+        daemon's caps are unknowable, and "not online" is the
+        actionable answer either way.
+        """
+        websocket = self.connections.get(row["muse_id"])
+        if websocket is None:
+            raise HTTPException(503, OFFLINE_DETAIL)
+        if not self.file_caps.get(row["muse_id"]):
+            raise HTTPException(501, UNSUPPORTED_DETAIL)
+        return websocket
+
+    def _file_waiter(self, row, websocket, download=False):
+        """Register a pending file.op; returns (request_id, waiter)."""
+        request_id = str(uuid4())
+        waiter = {"muse_id": row["muse_id"], "websocket": websocket,
+                  "future": self._file_future(),
+                  "buffer": bytearray() if download else None}
+        self.file_waiters[request_id] = waiter
+        return request_id, waiter
+
+    @staticmethod
+    def _file_future():
+        future = asyncio.get_running_loop().create_future()
+        # A disconnect/timeout may settle a future nobody awaits any
+        # more; swallow that copy so it is not logged unretrieved.
+        future.add_done_callback(
+            lambda done: None if done.cancelled() else done.exception())
+        return future
+
+    def _file_frame(self, row, request_id, op, fields):
+        frame = {"type": "file.op", "request_id": request_id,
+                 "session": row["id"], "op": op}
+        # Bound sessions carry their channel_id, virtual ones omit the
+        # key entirely, exactly like prompt/cancel frames.
+        if row.get("channel_id"):
+            frame["channel_id"] = row["channel_id"]
+        frame.update(fields)
+        return frame
+
+    async def _file_send(self, row, websocket, frame):
+        try:
+            async with self.send_lock:
+                await websocket.send_json(frame)
+        except Exception:
+            self._connection_lost(row["muse_id"], websocket)
+            raise HTTPException(503, OFFLINE_DETAIL)
+
+    async def _file_op(self, row, op, fields, download=False):
+        """One file.op round trip; returns data (and bytes if download)."""
+        websocket = self._file_target(row)
+        request_id, waiter = self._file_waiter(row, websocket, download)
+        try:
+            await self._file_send(
+                row, websocket, self._file_frame(row, request_id, op,
+                                                 fields))
+            try:
+                data = await asyncio.wait_for(
+                    asyncio.shield(waiter["future"]),
+                    self._file_timeout(download))
+            except asyncio.TimeoutError:
+                raise HTTPException(504, "Muse 文件操作超时")
+        finally:
+            # A result arriving after this (timeout, disconnect) finds
+            # no waiter and is ignored as an unknown request_id.
+            self.file_waiters.pop(request_id, None)
+        if download:
+            return data, bytes(waiter["buffer"])
+        return data
+
+    async def _file_download(self, row, path):
+        """Download one file, verifying the daemon's size/sha256 claim."""
+        data, payload = await self._file_op(
+            row, "download", {"path": path}, download=True)
+        size, sha = data.get("size"), data.get("sha256")
+        if isinstance(size, int) and not isinstance(size, bool) \
+                and size > FILE_MAX_BYTES:
+            raise HTTPException(413, "文件大小超出范围")
+        if size != len(payload) or not isinstance(sha, str) \
+                or sha.lower() != hashlib.sha256(payload).hexdigest():
+            raise HTTPException(502, "Muse 文件校验失败")
+        return data, payload
+
+    def _file_response(self, data, payload, path, disposition):
+        try:
+            name = clean_name(data.get("name"))
+        except HTTPException:
+            name = split_rel(path)[1]
+        headers = {
+            "Content-Disposition": "%s; filename*=UTF-8''%s" % (
+                disposition, quote(name, safe="")),
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            # Inline previews (SVG/HTML) must not script in this origin.
+            "Content-Security-Policy": "sandbox",
+        }
+        return Response(payload, media_type=mime_for(name,
+                                                     data.get("mime")),
+                        headers=headers)
+
+    async def _file_upload_finish(self, sid, directory, name, total, file):
+        """Push a fully buffered browser upload to the daemon."""
+        row = self.sessions.get(sid)
+        if row is None or row.get("archived"):
+            raise HTTPException(404, "Muse 会话不存在")
+        # Offline/unsupported is reported here, at completion, with the
+        # buffered file kept for a retry of the final chunk.
+        self._file_target(row)
+
+        def read_all():
+            file.seek(0)
+            return file.read()
+
+        payload = await asyncio.to_thread(read_all)
+        if len(payload) != total:
+            raise HTTPException(422, "文件数据不完整")
+        path = join_rel(directory, name)
+        data = await self._file_push(
+            row, path, payload, hashlib.sha256(payload).hexdigest())
+        size = data.get("size")
+        if isinstance(size, int) and not isinstance(size, bool) \
+                and size != total:
+            raise HTTPException(502, "Muse 文件校验失败")
+        return {"path": data.get("path")
+                if isinstance(data.get("path"), str) else path,
+                "name": data.get("name")
+                if isinstance(data.get("name"), str) else name,
+                "size": total}
+
+    async def _file_push(self, row, path, payload, sha256):
+        """upload_begin -> file.chunk* -> upload_commit, one request_id.
+
+        The daemon answers with a single file.result (after commit, or
+        as soon as begin/commit fails). An ok result arriving before
+        commit is sent can only be a begin acknowledgement from a
+        daemon that acks each phase, so the waiter re-arms for the
+        final result instead of mistaking the ack for completion.
+        """
+        websocket = self._file_target(row)
+        request_id, waiter = self._file_waiter(row, websocket)
+        try:
+            return await asyncio.wait_for(
+                self._file_push_frames(row, websocket, request_id, waiter,
+                                       path, payload, sha256),
+                self._file_timeout(transfer=True))
+        except asyncio.TimeoutError:
+            await self._file_abort(row, websocket, request_id, path)
+            raise HTTPException(504, "Muse 文件操作超时")
+        finally:
+            self.file_waiters.pop(request_id, None)
+
+    async def _file_push_frames(self, row, websocket, request_id, waiter,
+                                path, payload, sha256):
+        def early_settle():
+            """Raise/re-arm if the daemon already answered mid-push."""
+            future = waiter["future"]
+            if not future.done():
+                return
+            if future.cancelled():
+                raise HTTPException(503, OFFLINE_DETAIL)
+            if future.exception() is not None:
+                raise future.exception()
+            waiter["future"] = self._file_future()  # begin ack; re-arm
+
+        await self._file_send(row, websocket, self._file_frame(
+            row, request_id, "upload_begin",
+            {"path": path, "size": len(payload)}))
+        for offset in range(0, len(payload), FILE_FRAME_CHUNK_BYTES):
+            early_settle()
+            chunk = payload[offset:offset + FILE_FRAME_CHUNK_BYTES]
+            await self._file_send(row, websocket, {
+                "type": "file.chunk", "request_id": request_id,
+                "offset": offset,
+                "data": b64encode(chunk).decode("ascii")})
+        early_settle()
+        await self._file_send(row, websocket, self._file_frame(
+            row, request_id, "upload_commit",
+            {"path": path, "sha256": sha256}))
+        return await asyncio.shield(waiter["future"])
+
+    async def _file_abort(self, row, websocket, request_id, path):
+        """Best-effort upload_abort on the same request_id after a timeout."""
+        if self.connections.get(row["muse_id"]) is not websocket:
+            return
+        with suppress(Exception):
+            async with self.send_lock:
+                await websocket.send_json(self._file_frame(
+                    row, request_id, "upload_abort", {"path": path}))
+
+    def _fail_file_waiters(self, muse_id, websocket=None):
+        """Settle pending file ops whose link just died (503)."""
+        for request_id, waiter in list(self.file_waiters.items()):
+            if waiter["muse_id"] != muse_id:
+                continue
+            if websocket is not None and waiter["websocket"] is not websocket:
+                continue
+            self.file_waiters.pop(request_id, None)
+            if not waiter["future"].done():
+                waiter["future"].set_exception(
+                    HTTPException(503, OFFLINE_DETAIL))
+
+    def _file_daemon_frame(self, muse_id, websocket, frame):
+        """A daemon file.chunk / file.result, strictly waiter-matched.
+
+        Only the current connection of the Muse that owns a pending
+        request_id may feed or settle it; unknown, late, crossed or
+        replaced-link frames are ignored.
+        """
+        request_id = frame.get("request_id")
+        waiter = self.file_waiters.get(request_id) \
+            if isinstance(request_id, str) else None
+        if waiter is None or waiter["muse_id"] != muse_id \
+                or waiter["websocket"] is not websocket \
+                or self.connections.get(muse_id) is not websocket:
+            return
+        future = waiter["future"]
+        if frame.get("type") == "file.chunk":
+            if waiter["buffer"] is None or future.done():
+                return  # chunks only belong to a pending download
+            try:
+                raw = decode_frame_chunk(frame, len(waiter["buffer"]),
+                                         len(waiter["buffer"]))
+            except HTTPException as exc:
+                self.file_waiters.pop(request_id, None)
+                if not future.done():
+                    future.set_exception(exc)
+                return
+            waiter["buffer"].extend(raw)
+            return
+        # file.result
+        if future.done():
+            return  # duplicate/late settle for an answered request
+        if frame.get("ok") is True:
+            data = frame.get("data")
+            future.set_result(data if isinstance(data, dict) else {})
+        else:
+            future.set_exception(file_error_exception(frame.get("error")))
 
     # -- registry ------------------------------------------------------------
     def _muse_name(self, muse_id):
@@ -1577,11 +1997,16 @@ class MuseLink(Plugin):
                                  exc_info=True)
         previous = self.connections.get(muse_id)
         self.connections[muse_id] = websocket
+        declared = hello.get("chat_capabilities")
+        self.file_caps[muse_id] = bool(
+            isinstance(declared, dict) and declared.get("files"))
         registry["online"] = True
         if previous is not None and previous is not websocket:
             # A channel.create sent on the replaced link will never be
             # answered by the new one; settle its waiter now (503).
+            # Pending file ops on the old link settle the same way.
             self._fail_channel_waiters(muse_id, previous)
+            self._fail_file_waiters(muse_id, previous)
             with suppress(Exception):
                 await previous.close(code=4409)
         try:
@@ -1614,7 +2039,9 @@ class MuseLink(Plugin):
         if self.connections.get(muse_id) is not websocket:
             return  # a newer link for this Muse already replaced this one
         del self.connections[muse_id]
+        self.file_caps.pop(muse_id, None)
         self._fail_channel_waiters(muse_id, websocket)
+        self._fail_file_waiters(muse_id, websocket)
         registry = self.muses.get(muse_id)
         if registry is not None:
             registry["online"] = False
@@ -1673,6 +2100,11 @@ class MuseLink(Plugin):
             return
         if kind == "message":
             self._channel_message(muse_id, frame)
+            return
+        if kind in ("file.result", "file.chunk"):
+            # Correlated by request_id alone (the frames carry no
+            # session); the waiter check inside is the strict part.
+            self._file_daemon_frame(muse_id, websocket, frame)
             return
         sid = frame.get("session")
         row = self.sessions.get(sid) if isinstance(sid, str) else None

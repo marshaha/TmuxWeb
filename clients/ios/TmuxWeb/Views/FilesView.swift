@@ -3,13 +3,30 @@ import UniformTypeIdentifiers
 import WebKit
 import PDFKit
 
-/// File browser for one pane: navigate from the pane's cwd, preview
-/// text/images, download/share, rename, delete, upload.
+/// File browser for one pane (absolute paths from the pane's cwd)
+/// or one Muse session (relative paths from the session root,
+/// root "", parent nil there; caps.files gates the entry, and
+/// there is no zip / direct transfer): navigate, preview
+/// text/images, download/share, rename, delete, upload, mkdir.
 struct FilesView: View {
     let client: APIClient
-    let pane: Pane
-    /// Start directory (path-link dispatch); nil = pane cwd.
+    let source: FileBrowserSource
+    /// Start directory (path-link dispatch); nil = pane cwd /
+    /// Muse session root.
     var initialPath: String? = nil
+
+    init(client: APIClient, pane: Pane, initialPath: String? = nil) {
+        self.client = client
+        self.source = .pane(pane)
+        self.initialPath = initialPath
+    }
+
+    init(client: APIClient, museSessionId sid: String,
+         initialPath: String? = nil) {
+        self.client = client
+        self.source = .museSession(sid: sid)
+        self.initialPath = initialPath
+    }
 
     @State private var listing: FileListing?
     @State private var showHidden = false
@@ -26,6 +43,8 @@ struct FilesView: View {
     @State private var selecting = false
     @State private var selected: Set<String> = []
     @State private var batchDeleteConfirm = false
+    @State private var mkdirPresented = false
+    @State private var mkdirText = ""
     @State private var uploadStatus: String?
     /// Direct-origin transfer switch (APIClient.transferEnabled
     /// reads the same key); default on, falls back silently.
@@ -40,7 +59,8 @@ struct FilesView: View {
         List {
             Section {
                 HStack(spacing: 8) {
-                    TextField("路径", text: $pathText)
+                    TextField(source.isMuse ? "相对路径（空 = 根目录）" : "路径",
+                              text: $pathText)
                         .font(.caption.monospaced())
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
@@ -48,7 +68,8 @@ struct FilesView: View {
                         .onSubmit { Task { await load(path: pathText) } }
                     Button("跳转") { Task { await load(path: pathText) } }
                         .font(.caption)
-                        .disabled(pathText.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(!source.isMuse
+                            && pathText.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
             if selecting, let listing {
@@ -89,16 +110,18 @@ struct FilesView: View {
                 QuoteView(label: "加载目录…")
             }
         }
-        .navigationTitle(listing.map { ($0.path as NSString).lastPathComponent } ?? "文件")
+        .navigationTitle(browserTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if selecting {
-                    Button {
-                        Task { await zipSelected() }
-                    } label: { Image(systemName: "archivebox") }
-                    .accessibilityLabel("打包 zip")
-                    .disabled(selected.isEmpty || busy)
+                    if !source.isMuse {
+                        Button {
+                            Task { await zipSelected() }
+                        } label: { Image(systemName: "archivebox") }
+                        .accessibilityLabel("打包 zip")
+                        .disabled(selected.isEmpty || busy)
+                    }
                     Button(role: .destructive) {
                         batchDeleteConfirm = true
                     } label: { Image(systemName: "trash") }
@@ -128,15 +151,26 @@ struct FilesView: View {
                         Label("上传文件到当前目录", systemImage: "square.and.arrow.up")
                     }
                     .disabled(listing == nil || busy)
+                    if source.isMuse {
+                        Button {
+                            mkdirText = ""
+                            mkdirPresented = true
+                        } label: {
+                            Label("新建文件夹", systemImage: "folder.badge.plus")
+                        }
+                        .disabled(listing == nil || busy)
+                    }
                     Button {
                         Task { await load(path: listing?.path) }
                     } label: {
                         Label("刷新", systemImage: "arrow.clockwise")
                     }
-                    Divider()
-                    Toggle("直连传输", isOn: $transferEnabled)
-                    Text("下载/打包/上传优先走局域网或 Tailscale 直连源站，失败自动回落。")
-                        .font(.caption)
+                    if !source.isMuse {
+                        Divider()
+                        Toggle("直连传输", isOn: $transferEnabled)
+                        Text("下载/打包/上传优先走局域网或 Tailscale 直连源站，失败自动回落。")
+                            .font(.caption)
+                    }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -168,7 +202,7 @@ struct FilesView: View {
         .task { await load(path: initialPath) }
         .refreshable { await load(path: listing?.path) }
         .navigationDestination(item: $previewEntry) { entry in
-            FilePreviewView(client: client, pane: pane, entry: entry, embedded: true)
+            FilePreviewView(client: client, source: source, entry: entry, embedded: true)
         }
         .sheet(item: $shareItem) { item in
             VStack(spacing: 16) {
@@ -187,10 +221,27 @@ struct FilesView: View {
                 let newName = renameText.trimmingCharacters(in: .whitespaces)
                 renameEntry = nil
                 guard !newName.isEmpty, newName != entry.name else { return }
-                Task { await perform { try await client.renameFile(pane: pane, path: entry.path, name: newName) } }
+                Task { await perform { try await client.renameFile(source: source, path: entry.path, name: newName) } }
             }
         } message: { entry in
             Text(entry.name)
+        }
+        .alert("新建文件夹", isPresented: $mkdirPresented) {
+            TextField("文件夹名", text: $mkdirText)
+            Button("取消", role: .cancel) {}
+            Button("创建") {
+                let name = mkdirText.trimmingCharacters(in: .whitespaces)
+                guard case .museSession(let sid) = source,
+                      !name.isEmpty, !name.contains("/") else {
+                    if !name.isEmpty { error = "文件夹名不能含 /" }
+                    return
+                }
+                let dir = listing?.path ?? ""
+                let path = dir.isEmpty ? name : dir + "/" + name
+                Task { await perform { try await client.museMkdir(sid: sid, path: path) } }
+            }
+        } message: {
+            Text("当前目录：\(currentDirLabel)")
         }
         .confirmationDialog("删除 \(deleteEntry?.name ?? "")？",
                             isPresented: deletePresented, titleVisibility: .visible,
@@ -198,16 +249,16 @@ struct FilesView: View {
             if entry.isDirectory {
                 Button("递归删除整个目录", role: .destructive) {
                     deleteEntry = nil
-                    Task { await perform { try await client.deleteFiles(pane: pane, paths: [entry.path], recursive: true) } }
+                    Task { await perform { try await client.deleteFiles(source: source, paths: [entry.path], recursive: true) } }
                 }
                 Button("删除（仅空目录）", role: .destructive) {
                     deleteEntry = nil
-                    Task { await perform { try await client.deleteFiles(pane: pane, paths: [entry.path], recursive: false) } }
+                    Task { await perform { try await client.deleteFiles(source: source, paths: [entry.path], recursive: false) } }
                 }
             } else {
                 Button("删除", role: .destructive) {
                     deleteEntry = nil
-                    Task { await perform { try await client.deleteFiles(pane: pane, paths: [entry.path], recursive: false) } }
+                    Task { await perform { try await client.deleteFiles(source: source, paths: [entry.path], recursive: false) } }
                 }
             }
             Button("取消", role: .cancel) { deleteEntry = nil }
@@ -218,7 +269,7 @@ struct FilesView: View {
                 let paths = Array(selected)
                 Task {
                     await perform {
-                        try await client.deleteFiles(pane: pane, paths: paths, recursive: true)
+                        try await client.deleteFiles(source: source, paths: paths, recursive: true)
                     }
                     selected = []
                     selecting = false
@@ -230,12 +281,23 @@ struct FilesView: View {
                       allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls):
-                guard !urls.isEmpty, let dir = listing?.path else { return }
-                Task { await uploadMany(urls, directory: dir) }
+                guard !urls.isEmpty, let listing else { return }
+                Task { await uploadMany(urls, directory: listing.path) }
             case .failure(let err):
                 error = err.localizedDescription
             }
         }
+    }
+
+    private var currentDirLabel: String {
+        guard let path = listing?.path, !path.isEmpty else { return "根目录" }
+        return path
+    }
+
+    private var browserTitle: String {
+        guard let listing else { return source.isMuse ? "会话文件" : "文件" }
+        if listing.path.isEmpty { return "会话文件" }
+        return (listing.path as NSString).lastPathComponent
     }
 
     private var renamePresented: Binding<Bool> {
@@ -326,8 +388,11 @@ struct FilesView: View {
     private func load(path: String?) async {
         loading = true
         defer { loading = false }
+        // Muse paths are relative; tolerate a typed leading slash.
+        let target = source.isMuse
+            ? path.map { String($0.drop(while: { $0 == "/" })) } : path
         do {
-            listing = try await client.listFiles(pane: pane, path: path, hidden: showHidden)
+            listing = try await client.listFiles(source: source, path: target, hidden: showHidden)
             pathText = listing?.path ?? pathText
             error = nil
         } catch {
@@ -341,15 +406,18 @@ struct FilesView: View {
         defer { busy = false }
         do {
             try await action()
-            error = nil
-            await load(path: listing?.path)
+            await load(path: listing?.path)  // load owns `error`
         } catch {
-            self.error = error.localizedDescription
+            // Partial failures (muse batch delete) still changed
+            // the directory: reload, then keep the error visible.
+            let message = error.localizedDescription
+            await load(path: listing?.path)
+            self.error = message
         }
     }
 
     private func zipSelected() async {
-        guard let base = listing?.path else { return }
+        guard case .pane(let pane) = source, let base = listing?.path else { return }
         busy = true
         defer { busy = false }
         do {
@@ -371,12 +439,12 @@ struct FilesView: View {
         for (index, url) in urls.enumerated() {
             uploadStatus = "上传 \(index + 1)/\(urls.count) \(url.lastPathComponent)"
             do {
-                _ = try await client.uploadFileTransferFirst(pane: pane, fileURL: url, directory: directory)
+                _ = try await client.uploadFile(source: source, fileURL: url, directory: directory)
             } catch {
-                failures.append(url.lastPathComponent)
+                failures.append("\(url.lastPathComponent)：\(error.localizedDescription)")
             }
         }
-        error = failures.isEmpty ? nil : "上传失败：\(failures.joined(separator: ", "))"
+        error = failures.isEmpty ? nil : "上传失败：\(failures.joined(separator: "；"))"
         await load(path: listing?.path)
     }
 
@@ -384,7 +452,7 @@ struct FilesView: View {
         busy = true
         defer { busy = false }
         do {
-            let url = try await client.downloadFileTransferFirst(pane: pane, entry: entry)
+            let url = try await client.downloadFile(source: source, entry: entry)
             error = nil
             shareItem = ShareItem(url: url)
         } catch {
@@ -399,10 +467,26 @@ struct FilesView: View {
 /// download/share.
 struct FilePreviewView: View {
     let client: APIClient
-    let pane: Pane
+    let source: FileBrowserSource
     let entry: FileEntry
     /// Pushed inside FilesView's NavigationStack (no own stack/close).
     var embedded = false
+
+    init(client: APIClient, pane: Pane, entry: FileEntry,
+         embedded: Bool = false) {
+        self.client = client
+        self.source = .pane(pane)
+        self.entry = entry
+        self.embedded = embedded
+    }
+
+    init(client: APIClient, source: FileBrowserSource, entry: FileEntry,
+         embedded: Bool = false) {
+        self.client = client
+        self.source = source
+        self.entry = entry
+        self.embedded = embedded
+    }
 
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
@@ -441,7 +525,9 @@ struct FilePreviewView: View {
             }
         }
         .task {
-            candidates = await client.routeCandidates()
+            if !source.isMuse {
+                candidates = await client.routeCandidates()
+            }
             await loadPreview()
         }
     }
@@ -507,6 +593,7 @@ struct FilePreviewView: View {
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if !source.isMuse {
                     Menu {
                         Button {
                             pickRoute("auto")
@@ -532,6 +619,7 @@ struct FilePreviewView: View {
                             .font(.caption)
                     }
                     .accessibilityLabel("下载路线，当前\(usedRoute?.label ?? "自动")")
+                    }
                     if isMarkdown || isHTML {
                         Button(showSource ? "渲染" : "源码") {
                             showSource.toggle()
@@ -558,14 +646,15 @@ struct FilePreviewView: View {
     /// directory, fetch bytes authenticated.
     private func resolveMarkdownImage(_ path: String) async -> UIImage? {
         let resolved: String
-        if path.hasPrefix("/") {
+        if path.hasPrefix("/") && !source.isMuse {
             resolved = path
         } else {
             let dir = (entry.path as NSString).deletingLastPathComponent
-            resolved = dir + "/" + path
+            let rel = String(path.drop(while: { $0 == "/" }))
+            resolved = dir.isEmpty ? rel : dir + "/" + rel
         }
         if let hit = ImageDecode.cached(key: resolved) { return hit }
-        guard let data = try? await client.rawFileData(pane: pane, path: resolved),
+        guard let data = try? await client.rawFileData(source: source, path: resolved),
               let img = ImageDecode.downsampled(data) else {
             return nil
         }
@@ -582,13 +671,39 @@ struct FilePreviewView: View {
         Task { await loadPreview() }
     }
 
+    /// Raw preview bytes: pane keeps direct-route preference,
+    /// Muse reads .../files/raw on the main route.
+    private func previewRawData() async throws -> Data {
+        switch source {
+        case .pane(let pane):
+            let (data, route) = try await client.rawFileDataRouted(
+                pane: pane, path: entry.path, forceMain: forceMain)
+            usedRoute = route
+            return data
+        case .museSession(let sid):
+            usedRoute = .main
+            return try await client.museRawFileData(sid: sid, path: entry.path)
+        }
+    }
+
+    private func previewDownloadURL() async throws -> URL {
+        switch source {
+        case .pane(let pane):
+            let (url, route) = try await client.downloadFileRouted(
+                pane: pane, entry: entry, forceMain: forceMain)
+            usedRoute = route
+            return url
+        case .museSession(let sid):
+            usedRoute = .main
+            return try await client.museDownloadFile(sid: sid, entry: entry)
+        }
+    }
+
     private func loadPreview() async {
         defer { loading = false }
         do {
             if entry.fileExtension == "pdf" {
-                let (data, route) = try await client.rawFileDataRouted(
-                    pane: pane, path: entry.path, forceMain: forceMain)
-                usedRoute = route
+                let data = try await previewRawData()
                 if let doc = PDFDocument(data: data) {
                     pdfDocument = doc
                 } else {
@@ -599,16 +714,11 @@ struct FilePreviewView: View {
             if isVideo {
                 // Download then play locally; remote auth headers do
                 // not reach AVPlayer reliably.
-                let (url, route) = try await client.downloadFileRouted(
-                    pane: pane, entry: entry, forceMain: forceMain)
-                videoURL = url
-                usedRoute = route
+                videoURL = try await previewDownloadURL()
                 return
             }
             if entry.isImage {
-                let (data, route) = try await client.rawFileDataRouted(
-                    pane: pane, path: entry.path, forceMain: forceMain)
-                usedRoute = route
+                let data = try await previewRawData()
                 if let img = ImageDecode.downsampled(data, maxPixel: 4096) {
                     image = img
                     return
@@ -617,7 +727,8 @@ struct FilePreviewView: View {
             if entry.isTextLike || isHTML || entry.isImage {
                 let data: Data
                 let cut: Bool
-                if !forceMain, (entry.size ?? 0) <= 2 * 1024 * 1024,
+                if case .pane(let pane) = source, !forceMain,
+                   (entry.size ?? 0) <= 2 * 1024 * 1024,
                    let routed = try? await client.rawFileDataRouted(
                        pane: pane, path: entry.path) {
                     data = Data(routed.0.prefix(Self.textLimit))
@@ -625,7 +736,7 @@ struct FilePreviewView: View {
                     usedRoute = routed.1
                 } else {
                     (data, cut) = try await client.rawFilePrefix(
-                        pane: pane, path: entry.path, limit: Self.textLimit)
+                        source: source, path: entry.path, limit: Self.textLimit)
                     usedRoute = .main
                 }
                 truncated = cut
@@ -634,10 +745,7 @@ struct FilePreviewView: View {
                 if isHTML { html = decoded }
                 return
             }
-            let (url, route) = try await client.downloadFileRouted(
-                pane: pane, entry: entry, forceMain: forceMain)
-            shareURL = url
-            usedRoute = route
+            shareURL = try await previewDownloadURL()
         } catch {
             self.error = error.localizedDescription
         }
@@ -645,10 +753,7 @@ struct FilePreviewView: View {
 
     private func downloadForShare() async {
         do {
-            let (url, route) = try await client.downloadFileRouted(
-                pane: pane, entry: entry, forceMain: forceMain)
-            shareURL = url
-            usedRoute = route
+            shareURL = try await previewDownloadURL()
         } catch {
             self.error = error.localizedDescription
         }
