@@ -131,9 +131,13 @@ def chat_capabilities(declared):
 # Four-level delegation scopes (protocol v0, now server fields). A daemon
 # declares them in hello.scopes (dict or list); the owner may override any
 # of them per Muse (PUT /api/muse/muses/{id}/scopes, persisted, audited)
-# and the override wins over the declaration. A legacy daemon that
-# declares nothing keeps today's behaviour (all on) so production links
-# do not break on upgrade; declaring a scope false is what turns it off.
+# and the override wins over the declaration. Default-deny for new
+# registrations: a Muse with no registry row (or an undeclared
+# placeholder row) that declares nothing is refused at hello with
+# scope_required. Only a row persisted before scopes existed is
+# legacy_default_open (all on, audited legacy_default_open on every
+# undeclared hello) so production links do not break on upgrade;
+# declaring scopes, or an owner override, tightens it.
 #   chat         owner Chat prompts reach this Muse's sessions
 #   delegate     other agents may relay ask/message into its sessions
 #   delegate_out this Muse may initiate delegation to other agents
@@ -156,6 +160,18 @@ def clean_scopes(declared):
         named = {str(item) for item in declared}
         return {key: key in named for key in SCOPE_KEYS}
     return None
+
+
+def scopes_invalid(declared):
+    """True when hello.scopes is present but not a valid declaration."""
+    if declared is None:
+        return False
+    if isinstance(declared, dict):
+        return not declared or any(key not in SCOPE_KEYS for key in declared)
+    if isinstance(declared, (list, tuple)):
+        return any(not isinstance(item, str) or item not in SCOPE_KEYS
+                   for item in declared)
+    return True
 
 
 class Prompt(BaseModel):
@@ -840,10 +856,27 @@ class MuseLink(Plugin):
         last_seen = float(row.get("last_seen") or 0)
         return time.time() - last_seen <= self._heartbeat_timeout()
 
+    def _scopes_source(self, muse_id):
+        row = self.muses.get(muse_id)
+        if row is None:
+            return "undeclared"
+        return row.get("scopes_source") or (
+            "declared" if clean_scopes(row.get("scopes"))
+            else "legacy_default_open")
+
     def _scopes_for(self, muse_id):
-        """Effective scopes: legacy defaults <- hello <- owner override."""
+        """Effective scopes: base by source <- hello <- owner override.
+
+        legacy_default_open and declared start from all-on (a partial
+        declaration only turns named scopes off); undeclared starts
+        all-off (default-deny) until the daemon declares or the owner
+        explicitly overrides.
+        """
         row = self.muses.get(muse_id) or {}
-        scopes = dict(LEGACY_SCOPES)
+        if self._scopes_source(muse_id) == "undeclared":
+            scopes = {key: False for key in SCOPE_KEYS}
+        else:
+            scopes = dict(LEGACY_SCOPES)
         scopes.update(clean_scopes(row.get("scopes")) or {})
         scopes.update(clean_scopes(row.get("scope_overrides")) or {})
         return scopes
@@ -1287,7 +1320,7 @@ class MuseLink(Plugin):
         if row is None:
             row = {"id": muse_id, "name": name or self._muse_name(muse_id),
                    "online": False, "last_seen": 0, "capabilities": {},
-                   "channels": {}}
+                   "channels": {}, "scopes_source": "undeclared"}
             self.muses[muse_id] = row
         if not isinstance(row.get("channels"), dict):
             row["channels"] = {}
@@ -1304,6 +1337,7 @@ class MuseLink(Plugin):
         declared_scopes = clean_scopes(scopes)
         if declared_scopes is not None:
             row["scopes"] = declared_scopes
+            row["scopes_source"] = "declared"
         row["online"] = self._is_online(muse_id)
         return row
 
@@ -1329,6 +1363,7 @@ class MuseLink(Plugin):
                          "channels": [dict(c) for c in
                                       (row.get("channels") or {}).values()],
                          "scopes": self._scopes_for(muse_id),
+                         "scopes_source": self._scopes_source(muse_id),
                          "model": self._model_for(muse_id)})
         return sorted(rows, key=lambda r: (r["id"] != DEFAULT_MUSE, r["name"], r["id"]))
 
@@ -1527,7 +1562,18 @@ class MuseLink(Plugin):
                     "scopes": clean_scopes(row.get("scopes")) or {},
                     "scope_overrides":
                         clean_scopes(row.get("scope_overrides")) or {},
+                    "scopes_source": row.get("scopes_source")
+                    if row.get("scopes_source") in (
+                        "declared", "legacy_default_open", "undeclared")
+                    else ("declared" if clean_scopes(row.get("scopes"))
+                          else "legacy_default_open"),
                 }
+                if self.muses[muse_id]["scopes_source"] \
+                        == "legacy_default_open":
+                    self.log.warning(
+                        "muse: legacy_default_open muse_id=%s scopes=all "
+                        "(declare hello.scopes or PUT scope overrides "
+                        "to tighten)", muse_id)
         if isinstance(raw.get("audit"), list):
             self.audit = [entry for entry in raw["audit"]
                           if isinstance(entry, dict)][-AUDIT_MAX:]
@@ -2160,6 +2206,34 @@ class MuseLink(Plugin):
                 await websocket.close(code=4401)
             return
         name = str(hello.get("name") or hello.get("agent") or "")[:TITLE_MAX]
+        if scopes_invalid(hello.get("scopes")):
+            with suppress(Exception):
+                await websocket.send_json(
+                    {"type": "error", "code": "scope_invalid",
+                     "detail": "hello.scopes must name scopes drawn from "
+                               + "/".join(SCOPE_KEYS)})
+                await websocket.close(code=4403)
+            return
+        if clean_scopes(hello.get("scopes")) is None:
+            source = self._scopes_source(muse_id)
+            if source == "undeclared":
+                # Default-deny: new registrations must declare scopes.
+                with suppress(Exception):
+                    await websocket.send_json(
+                        {"type": "error", "code": "scope_required",
+                         "detail": "hello.scopes is required for a new "
+                                   "Muse registration (declare any of "
+                                   + "/".join(SCOPE_KEYS) + ")"})
+                    await websocket.close(code=4403)
+                return
+            if source == "legacy_default_open":
+                self.log.warning(
+                    "muse: legacy_default_open muse_id=%s scopes=all "
+                    "(declare hello.scopes or PUT scope overrides "
+                    "to tighten)", muse_id)
+                self._audit("legacy_default_open", muse_id=muse_id,
+                            detail={"scopes": self._scopes_for(muse_id)},
+                            actor="daemon")
         adopted_main = self._adopt_default_sessions(muse_id)
         registry = self._ensure_muse(muse_id, name or None,
                                      hello.get("capabilities"),
@@ -2200,7 +2274,8 @@ class MuseLink(Plugin):
                 await websocket.send_json({
                     "type": "hello_ok", "queued": len(queued),
                     "heartbeat_timeout_s": self._heartbeat_timeout(),
-                    "scopes": self._scopes_for(muse_id)})
+                    "scopes": self._scopes_for(muse_id),
+                    "scopes_source": self._scopes_source(muse_id)})
             self.publish_event({"type": "muse.online", "muse_id": muse_id,
                                 "name": registry["name"],
                                 "scopes": self._scopes_for(muse_id),

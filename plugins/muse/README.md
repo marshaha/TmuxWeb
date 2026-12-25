@@ -257,7 +257,7 @@ daemon 之后 hello 会补上 name/capabilities 并接管其排队 prompt。
 
 慢读者丢 `message.delta`、保 snapshot；keepalive 注释行每 15 秒一帧。
 
-## 心跳、scope 与审计（0.145.0）
+## 心跳、scope 与审计（0.145.0，默认策略 0.146.0）
 
 - 心跳：daemon 每 20s `ping`；服务端 75s（插件配置
   `heartbeat_timeout_s`，5–3600）无任何帧判半开连接过期，关闭码
@@ -268,8 +268,13 @@ daemon 之后 hello 会补上 name/capabilities 并接管其排队 prompt。
 - 四级 scope：`chat`（主人 Chat prompt）/ `delegate`（他人 relay
   委派进来）/ `delegate_out`（该 Muse 主动委派别人）/ `files`
   （会话文件 + 附件链路）。daemon 在 `hello.scopes` 声明（dict 或
-  list，`MUSE_LINK_SCOPES` 逗号列表调 daemon 侧）；未声明的旧
-  daemon 默认全开。服务端强制：关掉的 scope 对应入口回
+  list，`MUSE_LINK_SCOPES` 逗号列表调 daemon 侧）。默认拒绝：
+  新注册未声明回 `error{code:"scope_required"}` + 关闭码 4403、
+  不入 registry；声明含未知 scope/类型错误回 `scope_invalid`。
+  只有 scope 字段出现前已持久化的 legacy 行保留全开
+  （`scopes_source:"legacy_default_open"`，registry/hello_ok 暴露，
+  未声明 hello 记审计 `legacy_default_open` + 警告日志）；已声明行
+  可不重声明重连。服务端强制：关掉的 scope 对应入口回
   `403 scope_denied: …`。主人覆盖开关：
   `PUT /api/muse/muses/{muse_id}/scopes {delegate_out:false}`（部分
   更新，持久化 `scope_overrides`，优先于 hello 声明，registry 行
