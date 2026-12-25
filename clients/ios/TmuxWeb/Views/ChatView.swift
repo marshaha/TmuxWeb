@@ -322,7 +322,6 @@ struct ChatView: View {
     @State private var openQuestions: [OpenQuestion] = []
     @State private var catalog: ModelCatalog?
     @State private var showModels = false
-    @State private var nowTick = Date()
 
     // Mini terminal preview (Web #live-tail): always present
     // in Chat, collapsed by default, polls only while expanded.
@@ -1336,18 +1335,10 @@ struct ChatView: View {
         .task { await pollTail() }
         .task { await streamShellCapture() }
         .task { await loadCatalog() }
-        // Elapsed-seconds label only exists while waiting; a
-        // permanent 1s tick re-ran the whole Chat body (all
-        // message rows) every second, fighting the keyboard.
-        // Pasteboard state is only read by the + menu, so it is
+        // Elapsed-seconds ticks inside ComposerShell's capsule
+        // (TimelineView), never this body. Pasteboard state is
+        // only read by the + menu, so it is
         // sampled when that menu opens instead of polled.
-        .task(id: agentWorking) {
-            guard agentWorking else { return }
-            while !Task.isCancelled {
-                nowTick = Date()
-                try? await Task.sleep(for: .seconds(1))
-            }
-        }
         .onChange(of: showPlusMenu) { _, open in
             if open {
                 pasteboardHasImage = UIPasteboard.general.hasImages
@@ -1882,72 +1873,56 @@ struct ChatView: View {
     /// be reached (dragging up bounced back). A List sheet
     /// scrolls freely and every row is tappable.
     private var plusMenuSheet: some View {
-        NavigationStack {
-            List {
-                Section {
-                    RecentPhotosStrip { img in
-                        showPlusMenu = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                            editItem = EditImageItem(image: img)
-                        }
-                    }
-                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-                }
-                Section {
-                    plusRow("相机", "camera") { showCamera = true }
-                    plusRow("添加照片", "photo") { showPhotoPicker = true }
-                    plusRow("添加视频", "video") { showVideoPicker = true }
-                    plusRow("添加文件", "doc") { showFileImporter = true }
-                    if pasteboardHasImage {
-                        plusRow("粘贴图片", "doc.on.clipboard") {
-                            pasteImage()
-                        }
-                    }
-                    plusRow("模型管理 · \(chipText)", "cpu") {
-                        showModels = true
-                    }
-                    if translateStore.isEnabled && isTranslatablePane {
-                        // Immersive has no model/译 chip row; this
-                        // is where direct mode gets switched on.
-                        plusRow("聊天翻译设置", "character.bubble") {
-                            Task {
-                                do {
-                                    try await translateStore.refresh()
-                                    showTranslateOptions = true
-                                } catch {
-                                    self.error = error.localizedDescription
-                                }
-                            }
-                        }
-                    }
-                    plusRow(showComposerTools ? "收起工具行" : "快捷语 / 命令",
-                            "slider.horizontal.3") {
-                        showComposerTools.toggle()
-                    }
-                }
-            }
-            .navigationTitle("附件与模型")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { showPlusMenu = false }
-                }
-            }
+        var rows: [ChatPlusRow] = [
+            ChatPlusRow(title: "相机", icon: "camera") {
+                showCamera = true
+            },
+            ChatPlusRow(title: "添加照片", icon: "photo") {
+                showPhotoPicker = true
+            },
+            ChatPlusRow(title: "添加视频", icon: "video") {
+                showVideoPicker = true
+            },
+            ChatPlusRow(title: "添加文件", icon: "doc") {
+                showFileImporter = true
+            },
+        ]
+        if pasteboardHasImage {
+            rows.append(ChatPlusRow(
+                title: "粘贴图片", icon: "doc.on.clipboard") {
+                pasteImage()
+            })
         }
-    }
-
-    private func plusRow(_ title: String, _ icon: String,
-                         action: @escaping () -> Void) -> some View {
-        Button {
-            showPlusMenu = false
-            // Let the sheet finish dismissing before the action
-            // presents its own sheet/picker, or iOS drops it.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                action()
-            }
-        } label: {
-            Label(title, systemImage: icon)
+        rows.append(ChatPlusRow(
+            title: "模型管理 · \(chipText)", icon: "cpu") {
+            showModels = true
+        })
+        if translateStore.isEnabled && isTranslatablePane {
+            // Immersive has no model/译 chip row; this is
+            // where direct mode gets switched on.
+            rows.append(ChatPlusRow(
+                title: "聊天翻译设置", icon: "character.bubble") {
+                Task {
+                    do {
+                        try await translateStore.refresh()
+                        showTranslateOptions = true
+                    } catch {
+                        self.error = error.localizedDescription
+                    }
+                }
+            })
         }
+        rows.append(ChatPlusRow(
+            title: showComposerTools ? "收起工具行" : "快捷语 / 命令",
+            icon: "slider.horizontal.3") {
+            showComposerTools.toggle()
+        })
+        return ChatPlusSheet(
+            title: "附件与模型", showRecentPhotos: true,
+            onPickImage: { img in
+                editItem = EditImageItem(image: img)
+            },
+            sections: [ChatPlusSection(rows: rows)])
     }
 
     /// Expanded tool row behind the composer's + button: model,
@@ -1989,93 +1964,83 @@ struct ChatView: View {
     }
 
     /// Immersive composer: one row — + (attachments/tools),
-    /// input, send/stop.
+    /// input, send/stop, inside the shared ComposerShell whose
+    /// top edge carries the activity capsule.
     private var composer: some View {
-        HStack(alignment: .bottom, spacing: 4) {
-            Button { showPlusMenu = true } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 32, height: 32)
-            }
-            .accessibilityLabel("附件与工具")
-            TextField(shellPasswordLocked
-                      ? "密码请在终端输入"
-                      : delegateTarget == nil
-                      ? "发消息到 #\(pane.number.map(String.init) ?? pane.id)…（@ 委派，/ 命令）"
-                      : "委派任务内容…",
-                      text: $draft, axis: .vertical)
-                .lineLimit(1...5)
-                .textFieldStyle(.plain)
-                .font(.system(size: 15.5))
-                .padding(.vertical, 6)
-                .focused($composerFocused)
-                .disabled(shellPasswordLocked)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-                .onKeyPress(keys: [.return], phases: .down) { press in
-                    if press.modifiers.contains(.command) {
-                        send()
+        ComposerShell(
+            status: ComposerStatus(
+                label: statusFrameText,
+                kind: agentWorking ? .busy
+                    : activity == .needsAnswer ? .needsAnswer
+                    : .idle,
+                since: agentWorking ? waitingSince : nil),
+            onTap: { refocusComposer() }) {
+            HStack(alignment: .bottom, spacing: 4) {
+                Button { showPlusMenu = true } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
+                }
+                .accessibilityLabel("附件与工具")
+                TextField(shellPasswordLocked
+                          ? "密码请在终端输入"
+                          : delegateTarget == nil
+                          ? "发消息到 #\(pane.number.map(String.init) ?? pane.id)…（@ 委派，/ 命令）"
+                          : "委派任务内容…",
+                          text: $draft, axis: .vertical)
+                    .lineLimit(1...5)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 15.5))
+                    .padding(.vertical, 6)
+                    .focused($composerFocused)
+                    .disabled(shellPasswordLocked)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .onKeyPress(keys: [.return], phases: .down) { press in
+                        if press.modifiers.contains(.command) {
+                            send()
+                            return .handled
+                        }
+                        return .ignored
+                    }
+                    .onKeyPress(.escape) {
+                        Task { try? await client.interrupt(pane: pane) }
                         return .handled
                     }
-                    return .ignored
-                }
-                .onKeyPress(.escape) {
-                    Task { try? await client.interrupt(pane: pane) }
-                    return .handled
-                }
-            if agentWorking && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && attachments.isEmpty {
-                // Busy + empty composer: the send slot becomes Stop.
-                Button {
-                    Task { try? await client.interrupt(pane: pane) }
-                } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
-                        .background(Color.red, in: Circle())
-                }
-                .accessibilityLabel("停止当前回合")
-            } else {
-                Button {
-                    send()
-                } label: {
-                    if sending {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 15, weight: .bold))
+                if agentWorking && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && attachments.isEmpty {
+                    // Busy + empty composer: the send slot becomes Stop.
+                    Button {
+                        Task { try? await client.interrupt(pane: pane) }
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 12, weight: .bold))
                             .foregroundStyle(.white)
                             .frame(width: 32, height: 32)
-                            .background(canSend ? Color.accentColor : Color.secondary.opacity(0.35),
-                                        in: Circle())
+                            .background(Color.red, in: Circle())
                     }
+                    .accessibilityLabel("停止当前回合")
+                } else {
+                    Button {
+                        send()
+                    } label: {
+                        if sending {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 32, height: 32)
+                                .background(canSend ? Color.accentColor : Color.secondary.opacity(0.35),
+                                            in: Circle())
+                        }
+                    }
+                    .disabled(!canSend)
+                    .accessibilityLabel("发送")
                 }
-                .disabled(!canSend)
-                .accessibilityLabel("发送")
             }
         }
-        .padding(.leading, 6)
-        .padding(.trailing, 6)
-        .padding(.vertical, 6)
-        .contentShape(RoundedRectangle(cornerRadius: 24))
-        .onTapGesture { refocusComposer() }
-        .background(Color.twSecondaryBackground.opacity(0.96), in: RoundedRectangle(cornerRadius: 24))
-        .overlay {
-            RoundedRectangle(cornerRadius: 24)
-                .strokeBorder(Color.twSeparator, lineWidth: 0.5)
-        }
-        // Status lives in the composer frame itself (no
-        // separate strip below): the label is embedded in
-        // the top edge, breaking the line; part of the top
-        // line is green when idle, orange while thinking
-        // with … roaming along it.
-        .overlay { composerStatusFrame }
-        .shadow(color: .black.opacity(0.08), radius: 10, y: 2)
-        .padding(.horizontal, 12)
-        .padding(.top, 4)
-        .padding(.bottom, 6)
         .reportChipRowFrame()
     }
 
@@ -2396,74 +2361,7 @@ struct ChatView: View {
 
     // MARK: - Progress / model chip / tail / paging
 
-    /// Status embedded in the composer frame's top edge:
-    /// label centered on the line (line breaks around it),
-    /// top-line segments green when idle / orange while
-    /// thinking, with … dots roaming the top line. No
-    /// separate strip below the composer.
-    private var composerStatusFrame: some View {
-        GeometryReader { geo in
-            let color: Color = agentWorking ? .orange : .green
-            ZStack(alignment: .top) {
-                // Coloured segments of the top line, either
-                // side of the embedded label.
-                HStack(spacing: 0) {
-                    Rectangle().fill(color)
-                        .frame(width: 52, height: 1.6)
-                    Spacer()
-                    Rectangle().fill(color)
-                        .frame(width: 52, height: 1.6)
-                }
-                .padding(.horizontal, 30)
-                .offset(y: -0.8)
-                if agentWorking {
-                    // … roaming along the top line.
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
-                        let t = ctx.date.timeIntervalSinceReferenceDate
-                        let span = max(geo.size.width - 90, 60)
-                        let phase = CGFloat(t.truncatingRemainder(dividingBy: 2.6) / 2.6)
-                        HStack(spacing: 3) {
-                            ForEach(0..<3, id: \.self) { i in
-                                Circle().fill(Color.orange)
-                                    .frame(width: 3.2, height: 3.2)
-                                    .opacity(0.45 + 0.55 * abs(sin(t * 3 + Double(i) * 0.7)))
-                            }
-                        }
-                        .position(x: 45 + phase * span, y: 0)
-                    }
-                }
-                // Embedded label: rounded translucent capsule
-                // (no white square) sitting on the top line.
-                HStack(spacing: 5) {
-                    Circle().fill(color)
-                        .frame(width: 5.5, height: 5.5)
-                    Text(statusFrameText)
-                        .lineLimit(1).truncationMode(.tail)
-                    if agentWorking, let waitingSince {
-                        Text(elapsedText(since: waitingSince))
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(agentWorking ? Color.orange : Color.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2)
-                .background(Color.twSecondaryBackground.opacity(0.92), in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(color.opacity(0.35),
-                                           lineWidth: 0.5)
-                }
-                .frame(maxWidth: geo.size.width * 0.72)
-                .offset(y: -7)
-            }
-            .frame(width: geo.size.width, height: geo.size.height,
-                   alignment: .top)
-        }
-        .allowsHitTesting(false)
-        .accessibilityLabel(agentWorking ? progressText : statusFrameText)
-    }
-
+    /// Capsule label for ComposerShell's top edge.
     private var statusFrameText: String {
         if agentWorking { return progressText }
         if activity == .needsAnswer { return "等待作答" }
@@ -2478,11 +2376,6 @@ struct ChatView: View {
             .compactMap { $0 }.filter { !$0.isEmpty }
             .joined(separator: " · ")
         return who.isEmpty ? "thinking…" : "thinking… \(who)"
-    }
-
-    private func elapsedText(since: Date) -> String {
-        let secs = max(0, Int(nowTick.timeIntervalSince(since)))
-        return secs >= 60 ? "\(secs / 60)m\(secs % 60)s" : "\(secs)s"
     }
 
     private var modelChip: some View {
@@ -3501,9 +3394,9 @@ struct MessageRow: View, Equatable {
     var onTranslate: (() -> Void)?
     /// 「复制全部」success feedback, reverts after 1.4s (web
     /// copyFeedback timer).
+    // Compared in == so a theme change re-renders the footer
+    // icon (ChatTimestampLabel reads the same storage itself).
     @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
-    @State private var copiedAll = false
-    @State private var copyResetTask: Task<Void, Never>?
 
     var body: some View {
         if let wire = RelayWire.parse(message) {
@@ -3746,158 +3639,37 @@ struct MessageRow: View, Equatable {
         }
     }
 
-    // MARK: - Message actions (web .msg-actions)
+    // MARK: - Message actions (shared ChatMessageFooter)
 
-    private var hasCopyableText: Bool {
-        !(message.text ?? "").isEmpty
-    }
-
-    private var hasFooter: Bool {
-        hasCopyableText
-            || (isUser && onEdit != nil)
-            || Self.parseTimestamp(message.timestamp) != nil
-    }
-
-    /// Footer under the bubble, mirroring web .msg-actions:
-    /// timestamp at the left, then 编辑 (user only, web
-    /// msgResendButton) and 复制全部 at the bottom-right
-    /// corner. `expand` stretches the row so the buttons
-    /// reach the trailing edge (assistant/tool); the user
-    /// footer stays bubble-width, trailing-aligned.
-    @ViewBuilder
+    /// Footer under the bubble (web .msg-actions): shared with
+    /// structured Chat; whole-message actions live here, never
+    /// in a bubble context menu that would steal selection.
     private func messageActions(expand: Bool) -> some View {
-        if hasFooter {
-            HStack(spacing: 6) {
-                timestampLabel
-                if expand { Spacer(minLength: 6) }
-                if isUser, onEdit != nil {
-                    messageActionButton(
-                        title: "编辑", systemImage: "pencil",
-                        tint: .secondary,
-                        accessibility: "编辑后再次发送") {
-                        onEdit?(message.text ?? "")
-                    }
-                }
-                if showTranslateButton, message.role == "assistant", hasCopyableText {
-                    messageActionButton(
-                        title: translationBusy ? "翻译中…" : translation == nil ? "翻译" : translationHidden ? "显示译文" : translationView == "only" ? "查看原文" : "收起译文",
-                        systemImage: "character.bubble",
-                        tint: .secondary,
-                        accessibility: "翻译回复") { onTranslate?() }
-                }
-                if hasCopyableText {
-                    messageActionButton(
-                        title: copiedAll ? "已复制" : "复制全部",
-                        systemImage: copiedAll
-                            ? "checkmark" : "doc.on.doc",
-                        tint: copiedAll ? .green : .secondary,
-                        accessibility: "复制整条消息") {
-                        copyWholeMessage()
-                    }
-                }
-            }
-            // Long-pressing the footer (outside its buttons)
-            // still opens the message menu.
-            .background {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .contextMenu { messageMenuItems }
-            }
-        }
+        ChatMessageFooter(
+            timestamp: ChatTimestamp.parse(message.timestamp),
+            expand: expand,
+            isUser: isUser,
+            text: message.text ?? "",
+            onEdit: onEdit.map { edit in
+                { edit(message.text ?? "") }
+            },
+            onQuote: onQuote.map { quote in
+                { quote(message.text ?? "") }
+            },
+            translateTitle: showTranslateButton
+                && message.role == "assistant"
+                ? translationBusy ? "翻译中…"
+                : translation == nil ? "翻译"
+                : translationHidden ? "显示译文"
+                : translationView == "only" ? "查看原文"
+                : "收起译文"
+                : nil,
+            onTranslate: onTranslate)
     }
 
-    /// Web .msg-copy: transparent, muted 11pt label with a
-    /// 14pt glyph, 3x7 padding, min-height 28; green once
-    /// copied.
-    private func messageActionButton(
-        title: String, systemImage: String, tint: Color,
-        accessibility: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 11))
-                Text(title)
-                    .font(.system(size: 11))
-            }
-            .foregroundStyle(tint)
-            .padding(.horizontal, 7)
-            .frame(minHeight: 28)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(accessibility)
-    }
-
-    /// Copy the whole original message text (Markdown
-    /// source, code/table fences included — web data-msg-copy
-    /// copies message.text, not the rendered body), then
-    /// show 已复制 for 1.4s like web copyFeedback.
-    private func copyWholeMessage() {
-        UIPasteboard.general.string = message.text ?? ""
-        withAnimation(.easeInOut(duration: 0.15)) {
-            copiedAll = true
-        }
-        copyResetTask?.cancel()
-        copyResetTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_400_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.15)) {
-                copiedAll = false
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var messageMenuItems: some View {
-        Button {
-            copyWholeMessage()
-        } label: {
-            Label("复制全部", systemImage: "doc.on.doc")
-        }
-        if message.role == "user" {
-            Button {
-                onEdit?(message.text ?? "")
-            } label: {
-                Label("编辑重发", systemImage: "pencil")
-            }
-        }
-    }
-
-    @ViewBuilder
     private var timestampLabel: some View {
-        if let date = Self.parseTimestamp(message.timestamp) {
-            HStack(spacing: 4) {
-                ThemeFooterIcon(
-                    theme: AppTheme(rawValue: themeRaw) ?? .warm)
-                Text(date, format: .dateTime.hour().minute())
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.tertiary)
-            }
-        }
-    }
-
-    private static var timestampCache: [String: Date] = [:]
-    private static let timestampLock = NSLock()
-
-    private static func parseTimestamp(_ raw: String?) -> Date? {
-        guard let raw, !raw.isEmpty else { return nil }
-        if let epoch = Double(raw) {
-            return Date(timeIntervalSince1970: epoch > 1e12 ? epoch / 1000 : epoch)
-        }
-        timestampLock.lock()
-        let hit = timestampCache[raw]
-        timestampLock.unlock()
-        if let hit { return hit }
-        var parsed = SharedFormat.parseISO(raw)
-        if let parsed {
-            timestampLock.lock()
-            if timestampCache.count > 1000 { timestampCache.removeAll() }
-            timestampCache[raw] = parsed
-            timestampLock.unlock()
-        }
-        return parsed
+        ChatTimestampLabel(
+            date: ChatTimestamp.parse(message.timestamp))
     }
 
     private var roleLabel: String {

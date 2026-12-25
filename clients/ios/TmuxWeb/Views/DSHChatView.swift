@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 import UniformTypeIdentifiers
 
 /// Structured harness chats: dsh list (grouped by workspace)
@@ -168,10 +169,6 @@ struct DSHListView: View {
         .task { await load() }
     }
 
-    private func dotColor(_ session: DSHSession) -> Color {
-        session.active == true ? Color.blue : Color.gray.opacity(0.5)
-    }
-
     @ViewBuilder
     private func groupSection(_ group: Group) -> some View {
     Section {
@@ -180,16 +177,15 @@ struct DSHListView: View {
             NavigationLink {
                 DSHChatView(api: api, session: session)
             } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(dotColor(session))
-                        .frame(width: 8, height: 8)
-                    if let n = session.number {
-                        Text("#\(n)").font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    Text(session.displayTitle).lineLimit(1)
-                }
+                ChatSidebarRow(
+                    kind: session.active == true ? .busy : .idle,
+                    statusLabel: session.active == true
+                        ? "运行中" : "空闲",
+                    title: session.displayTitle,
+                    meta: [session.number.map { "#\($0)" },
+                           session.active == true ? "运行中" : nil]
+                        .compactMap { $0 }
+                        .joined(separator: " · "))
             }
             .contextMenu {
                 if session.managed == true {
@@ -358,6 +354,9 @@ struct DSHListView: View {
 /// row -- never on provider/id-prefix checks scattered per feature.
 /// Terminal-bound surfaces (terminal/Git/Diff/files panel without a
 /// cwd, prompt cards, steer) have no cap here and never render.
+/// Chrome is the shared ChatSharedUI set pane Chat renders
+/// (ChatTopBar / ComposerShell / ChatMessageFooter /
+/// ChatPlusSheet), so the two Chats cannot drift apart again.
 struct DSHChatView: View {
     let api: APIClient
     let session: DSHSession
@@ -366,6 +365,10 @@ struct DSHChatView: View {
     private var caps: ChatCapabilities { session.chatCapabilities }
     private var draftKey: String { "draft-\(provider.rawValue):\(session.sid)" }
     private var translateChatKey: String { "\(provider.rawValue):\(session.sid)" }
+    /// Compact width = immersive, exactly like pane Chat: no
+    /// native nav bar, shared ChatTopBar instead.
+    private var immersive: Bool { sizeClass == .compact }
+    private var displayTitle: String { title ?? session.displayTitle }
     @State private var rows: [DSHRow] = []
     /// Delta text waiting for the next 100ms flush, keyed by
     /// prompt id; merging off-view keeps token bursts from
@@ -418,6 +421,21 @@ struct DSHChatView: View {
     @State private var translateStore: TranslationStore
     @State private var replyTranslations: [String: String] = [:]
     @State private var translatingReplies: Set<String> = []
+    // Caps-driven entries with no iOS surface before the
+    // unification (share / handoff / interrupt) + the shared
+    // + sheet's image pipeline, same as pane Chat.
+    @State private var showShares = false
+    @State private var showHandoff = false
+    @State private var handoffPanes: [Pane] = []
+    @State private var interrupting = false
+    @State private var showPlusMenu = false
+    @State private var showCamera = false
+    @State private var showPhotoPicker = false
+    @State private var showVideoPicker = false
+    @State private var photoItems: [PhotosPickerItem] = []
+    @State private var videoItems: [PhotosPickerItem] = []
+    @State private var editItem: EditImageItem?
+    @State private var pasteboardHasImage = false
 
     init(api: APIClient, session: DSHSession) {
         self.api = api
@@ -426,6 +444,8 @@ struct DSHChatView: View {
             wrappedValue: TranslationStore(api: api))
     }
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dismiss) private var dismiss
 
     private struct PreviewTarget: Identifiable {
         var seq: Int
@@ -436,24 +456,23 @@ struct DSHChatView: View {
     var body: some View {
         PerfProbe.body(provider.rawValue)
         return VStack(spacing: 0) {
+            if immersive { immersiveTopBar }
             ScrollViewReader { proxy in
                 ScrollView {
                     ChatRowsView(
                         api: api, provider: provider, sid: session.sid,
                         rows: rows, failedSends: failedSends,
                         replyTranslations: replyTranslations,
-                        running: running, stateLabel: stateLabel,
-                        runningSince: runningSince, offline: offline,
-                        queuedNotice: queuedNotice, error: error,
-                        isMuse: isMuse, canTranslate: caps.translate,
+                        translatingReplies: translatingReplies,
+                        error: error,
+                        canTranslate: caps.translate,
                         onFileTap: { row, file in
                             previewFile = PreviewTarget(seq: row.seq,
                                                         file: file)
                         },
                         onResend: { resend(pid: $0) },
-                        onCopy: { UIPasteboard.general.string = $0 },
                         onQuote: { quote($0) },
-                        onEdit: { draft = $0 },
+                        onEdit: { editDraft($0) },
                         onTranslate: { toggleTranslation($0) })
                         .equatable()
                     .padding(.horizontal, 18)
@@ -463,7 +482,7 @@ struct DSHChatView: View {
                     }
                 }
                 .defaultScrollAnchor(.bottom)
-                // Entering a DSH chat also lands on the
+                // Entering a structured chat also lands on the
                 // latest message (same as pane Chat).
                 .onAppear {
                     for delay in [0.0, 0.15, 0.45] {
@@ -498,9 +517,6 @@ struct DSHChatView: View {
                     }
                 }
             }
-            // Same floating glass capsule as the pane Chat
-            // composer; the plain rounded-border field read as
-            // a different, older app (ui12-chat screenshot).
             if pluginDown {
                 Text("\(provider.displayName) 插件未启用，消息无法发送。启用后回到本页即可恢复。")
                     .font(.caption).foregroundStyle(.orange)
@@ -536,79 +552,45 @@ struct DSHChatView: View {
             ChatComposerView(
                 model: composer, caps: caps, draftKey: draftKey,
                 providerName: provider.rawValue,
+                status: composerStatus,
                 hasAttachments: !attachments.isEmpty,
                 sending: sending, uploading: uploading,
                 pluginDown: pluginDown,
-                onAttach: { showImporter = true },
-                onTranslateOptions: { showTranslateOptions = true },
-                onQueue: { showQueue = true },
+                running: running, interrupting: interrupting,
+                onPlus: { showPlusMenu = true },
+                onInterrupt: { interrupt() },
                 onSend: { send() })
         }
-        .navigationTitle(title ?? session.displayTitle)
+        .background(Color.twSystemBackground)
+        .navigationTitle(session.number.map {
+            "#\($0) \(displayTitle)"
+        } ?? displayTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(immersive)
+        .toolbar(immersive ? .hidden : .visible, for: .navigationBar)
+        .toolbar(immersive ? .hidden : .visible, for: .tabBar)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                if caps.modelLabel, !caps.modelSwitch,
-                   let label = session.model?.text {
-                    Text(label).font(.caption2)
-                        .foregroundStyle(.secondary).lineLimit(1)
-                        .accessibilityLabel("模型 \(label)")
+            if !immersive {
+                twCompactItem(placement: .topBarTrailing) {
+                    HStack(spacing: 2) {
+                        if caps.modelLabel, !caps.modelSwitch,
+                           let label = session.model?.text {
+                            Text(label).font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .accessibilityLabel("模型 \(label)")
+                        }
+                        if caps.handoffSource { handoffButton }
+                        if caps.share { shareButton }
+                        Button { showSearch = true } label: {
+                            CompactBarIcon(
+                                systemName: "magnifyingglass",
+                                width: 32)
+                        }
+                        .accessibilityLabel("搜索对话")
+                        toolsMenu
+                    }
                 }
-                Button { showSearch = true } label: {
-                    Image(systemName: "magnifyingglass")
-                }
-                .accessibilityLabel("搜索对话")
-                Menu {
-                    Button { showOutline = true } label: {
-                        Label("对话大纲", systemImage: "list.bullet")
-                    }
-                    if caps.queue {
-                        Button { showQueue = true } label: {
-                            Label("排队消息", systemImage: "tray.full")
-                        }
-                    }
-                    // Muse 会话文件：caps.files 为真才渲染（旧
-                    // daemon 不显示）；dsh 不走这条（其 fallback
-                    // caps.files 为真也不能误开）。
-                    if provider == .muse, caps.files {
-                        Button { showFiles = true } label: {
-                            Label("会话文件", systemImage: "folder")
-                        }
-                    }
-                    if caps.translate {
-                        Button { showTranslateOptions = true } label: {
-                            Label("发送翻译", systemImage: "character.bubble")
-                        }
-                    }
-                    if provider == .dsh {
-                        Button { showCommands = true } label: {
-                            Label("命令与技能", systemImage: "slash.circle")
-                        }
-                    }
-                    if caps.modelSwitch {
-                        Button { showModels = true } label: {
-                            Label("切换模型", systemImage: "cpu")
-                        }
-                    }
-                    if caps.rename {
-                        Button {
-                            renameText = title ?? session.baseTitle
-                            showRename = true
-                        } label: {
-                            Label("改名", systemImage: "pencil")
-                        }
-                    }
-                    if caps.archive {
-                        Button(role: .destructive) {
-                            showArchive = true
-                        } label: {
-                            Label("归档", systemImage: "archivebox")
-                        }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-                .accessibilityLabel("对话操作")
             }
         }
         .sheet(isPresented: $showModels) {
@@ -621,6 +603,7 @@ struct DSHChatView: View {
                 DSHCommandsView(api: api, sid: session.sid) { command in
                     draft = command.hasPrefix("/") ? command + " " : "/" + command + " "
                     showCommands = false
+                    composer.requestFocus()
                 }
             }
         }
@@ -664,6 +647,57 @@ struct DSHChatView: View {
                                      chatKey: translateChatKey,
                                      onNotice: { error = $0 })
         }
+        // Share/handoff ride the same server adaptations pane
+        // Chat uses (muse:<sid> source/target, caps-gated).
+        .sheet(isPresented: $showShares) {
+            NavigationStack {
+                SharesView(api: api, paneId: session.id)
+                    .navigationTitle("分享链接")
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("关闭") { showShares = false }
+                        }
+                    }
+            }
+            .presentationDetents([.large])
+        }
+        .sheet(isPresented: $showHandoff) {
+            NavigationStack {
+                HandoffView(api: api, sourcePane: sourcePane,
+                            panes: handoffPanes)
+                    .navigationTitle("交接会话")
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("关闭") { showHandoff = false }
+                        }
+                    }
+            }
+            .presentationDetents([.large])
+        }
+        .sheet(isPresented: $showPlusMenu) {
+            plusMenuSheet
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .photosPicker(isPresented: $showPhotoPicker,
+                      selection: $photoItems, matching: .images)
+        .photosPicker(isPresented: $showVideoPicker,
+                      selection: $videoItems, matching: .videos)
+        .sheet(isPresented: $showCamera) {
+            CameraPicker(onImage: { img in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    editItem = EditImageItem(image: img)
+                }
+            }, onVideo: { url in
+                Task { await upload([url]) }
+            })
+            .ignoresSafeArea()
+        }
+        .sheet(item: $editItem) { item in
+            ImageEditorView(source: item.image) { edited in
+                addEditedImage(edited)
+            }
+        }
         .alert("改对话名", isPresented: $showRename) {
             TextField("新名称（最长 120 字）", text: $renameText)
             Button("取消", role: .cancel) {}
@@ -682,6 +716,21 @@ struct DSHChatView: View {
                 Task { await upload(urls) }
             }
         }
+        .onChange(of: photoItems) {
+            let items = photoItems
+            photoItems = []
+            Task { await addPhotos(items) }
+        }
+        .onChange(of: videoItems) {
+            let items = videoItems
+            videoItems = []
+            Task { await addVideos(items) }
+        }
+        .onChange(of: showPlusMenu) { _, open in
+            if open {
+                pasteboardHasImage = UIPasteboard.general.hasImages
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             // Plugin re-enabled while backgrounded: restart stream.
             if phase == .active && pluginDown { streamToken += 1 }
@@ -690,10 +739,361 @@ struct DSHChatView: View {
             if caps.translate {
                 Task { try? await translateStore.checkEnabled() }
             }
+            if caps.handoffSource {
+                Task { await loadHandoffPanes() }
+            }
         }
         .onChange(of: running, initial: true) { PerfProbe.context(mode: provider.rawValue, activity: running ? "busy" : "idle") }
         .onDisappear { PerfProbe.context(mode: "other", activity: "-") }
         .task(id: streamToken) { await streamLoop() }
+    }
+
+    // MARK: - Top bar (shared ChatTopBar, caps-driven)
+
+    /// Same immersive row as pane Chat minus the Chat|终端
+    /// pill: a structured chat has no terminal to switch to.
+    /// The chevron replaces the hidden nav bar's back/close
+    /// (push pops, cover dismisses -- dismiss does both).
+    private var immersiveTopBar: some View {
+        ChatTopBar(number: session.number,
+                   title: displayTitle,
+                   onRename: caps.rename ? {
+                       renameText = title ?? session.baseTitle
+                       showRename = true
+                   } : nil,
+                   onBack: { dismiss() }) {
+            EmptyView()
+        } trailing: {
+            if caps.modelLabel, !caps.modelSwitch,
+               let label = session.model?.text {
+                Text(label).font(.caption2)
+                    .foregroundStyle(.secondary).lineLimit(1)
+                    .frame(maxWidth: 96, alignment: .trailing)
+                    .accessibilityLabel("模型 \(label)")
+            }
+            if caps.handoffSource { handoffButton }
+            if caps.share { shareButton }
+            Button { showSearch = true } label: {
+                CompactBarIcon(systemName: "magnifyingglass",
+                               width: 24, height: 30, glyph: 15)
+            }
+            .accessibilityLabel("搜索对话")
+            toolsMenu
+        }
+    }
+
+    private var handoffButton: some View {
+        ChatHandoffButton { showHandoff = true }
+    }
+
+    private var shareButton: some View {
+        Button { showShares = true } label: {
+            CompactBarIcon(systemName: "link",
+                           width: 24, height: 30, glyph: 15)
+        }
+        .accessibilityLabel("分享")
+    }
+
+    /// … menu: every entry gates on its cap, in both bars.
+    private var toolsMenu: some View {
+        Menu {
+            Button { showSearch = true } label: {
+                Label("在对话中搜索", systemImage: "magnifyingglass")
+            }
+            Button { showOutline = true } label: {
+                Label("用户轮次大纲", systemImage: "list.bullet.indent")
+            }
+            Divider()
+            if caps.queue {
+                Button { showQueue = true } label: {
+                    Label("排队消息", systemImage: "tray.full")
+                }
+            }
+            // Muse 会话文件：caps.files 为真才渲染（旧
+            // daemon 不显示）；dsh 不走这条（其 fallback
+            // caps.files 为真也不能误开）。
+            if provider == .muse, caps.files {
+                Button { showFiles = true } label: {
+                    Label("会话文件", systemImage: "folder")
+                }
+            }
+            if caps.share {
+                Button { showShares = true } label: {
+                    Label("分享", systemImage: "link")
+                }
+            }
+            if caps.handoffSource {
+                Button { showHandoff = true } label: {
+                    Label("🤝🏻 交接到其他会话",
+                          systemImage: "arrowshape.turn.up.right")
+                }
+            }
+            if caps.translate {
+                Button { showTranslateOptions = true } label: {
+                    Label("发送翻译", systemImage: "character.bubble")
+                }
+            }
+            if provider == .dsh {
+                Button { showCommands = true } label: {
+                    Label("命令与技能", systemImage: "slash.circle")
+                }
+            }
+            if caps.modelSwitch {
+                Button { showModels = true } label: {
+                    Label("切换模型", systemImage: "cpu")
+                }
+            } else if caps.modelLabel,
+                      let label = session.model?.text {
+                Button {} label: {
+                    Label(label, systemImage: "cpu")
+                }
+                .disabled(true)
+            }
+            if caps.rename {
+                Button {
+                    renameText = title ?? session.baseTitle
+                    showRename = true
+                } label: {
+                    Label("改名", systemImage: "pencil")
+                }
+            }
+            if caps.archive {
+                Button(role: .destructive) {
+                    showArchive = true
+                } label: {
+                    Label("归档", systemImage: "archivebox")
+                }
+            }
+        } label: {
+            CompactBarIcon(systemName: "ellipsis", width: 24,
+                           height: 30, glyph: 15)
+        }
+        .accessibilityLabel("对话操作")
+    }
+
+    /// Handoff source in pane shape: the server resolves
+    /// muse:<sid> against the message store (caps.handoff_*).
+    private var sourcePane: Pane {
+        var pane = Pane(id: session.id)
+        pane.number = session.number
+        pane.title = session.baseTitle
+        pane.provider = provider.rawValue
+        pane.session = provider.rawValue
+        pane.hostName = session.museName
+        return pane
+    }
+
+    /// Handoff targets/compressors: agent panes plus Muse
+    /// chats that accept handoffs (caps.handoff_target), in
+    /// the same Pane shape HandoffView already filters.
+    private func loadHandoffPanes() async {
+        guard let hosts = try? await api.hosts(refresh: false)
+        else { return }
+        var panes = hosts.flatMap { $0.panes ?? [] }
+        for chat in hosts.flatMap({ $0.chatSessions ?? [] })
+        where chat.chatProvider == .muse
+            && chat.chatCapabilities.handoffTarget {
+            var pane = Pane(id: chat.id)
+            pane.number = chat.number
+            pane.title = chat.baseTitle
+            pane.provider = "muse"
+            pane.session = "muse"
+            pane.hostName = chat.museName
+            panes.append(pane)
+        }
+        handoffPanes = panes
+    }
+
+    /// Stop (cap interrupt): cancel the running prompt only.
+    private func interrupt() {
+        guard caps.interrupt, !interrupting else { return }
+        interrupting = true
+        Task {
+            do {
+                try await api.museInterrupt(sid: session.sid)
+            } catch {
+                self.error = "中断失败：\(error.localizedDescription)"
+            }
+            interrupting = false
+        }
+    }
+
+    /// Composer capsule judgement: the SSE state frame is the
+    /// single activity source, mapped onto the shared kinds.
+    private var composerStatus: ComposerStatus {
+        if offline {
+            return ComposerStatus(
+                label: isMuse ? "离线 · 消息将排队"
+                    : "连接已断开，重连中…",
+                kind: .offline)
+        }
+        if running {
+            var label = stateLabel.isEmpty ? "运行中…" : stateLabel
+            if let model = session.model?.text {
+                label += " · " + model
+            }
+            return ComposerStatus(label: label, kind: .busy,
+                                  since: runningSince)
+        }
+        if queuedNotice {
+            return ComposerStatus(label: "已排队，等待上线",
+                                  kind: .offline)
+        }
+        return ComposerStatus(label: "idle", kind: .idle)
+    }
+
+    // MARK: - Composer + sheet (shared ChatPlusSheet)
+
+    private var plusMenuSheet: some View {
+        var sections: [ChatPlusSection] = []
+        if caps.attachments {
+            var rows: [ChatPlusRow] = [
+                ChatPlusRow(title: "相机", icon: "camera") {
+                    showCamera = true
+                },
+                ChatPlusRow(title: "添加照片", icon: "photo") {
+                    showPhotoPicker = true
+                },
+                ChatPlusRow(title: "添加视频", icon: "video") {
+                    showVideoPicker = true
+                },
+                ChatPlusRow(title: "添加文件", icon: "doc") {
+                    showImporter = true
+                },
+            ]
+            if pasteboardHasImage {
+                rows.append(ChatPlusRow(
+                    title: "粘贴图片", icon: "doc.on.clipboard") {
+                    pasteImage()
+                })
+            }
+            sections.append(ChatPlusSection(rows: rows))
+        }
+        var tools: [ChatPlusRow] = []
+        if caps.modelSwitch {
+            tools.append(ChatPlusRow(
+                title: "切换模型", icon: "cpu") {
+                showModels = true
+            })
+        } else if caps.modelLabel,
+                  let label = session.model?.text {
+            tools.append(ChatPlusRow(
+                title: "模型 · \(label)", icon: "cpu",
+                enabled: false) {})
+        }
+        if caps.translate {
+            tools.append(ChatPlusRow(
+                title: "聊天翻译设置", icon: "character.bubble") {
+                showTranslateOptions = true
+            })
+        }
+        if provider == .dsh {
+            tools.append(ChatPlusRow(
+                title: "命令与技能", icon: "slash.circle") {
+                showCommands = true
+            })
+        }
+        if provider == .muse, caps.files {
+            tools.append(ChatPlusRow(
+                title: "会话文件", icon: "folder") {
+                showFiles = true
+            })
+        }
+        if caps.queue {
+            tools.append(ChatPlusRow(
+                title: "排队消息", icon: "tray.full") {
+                showQueue = true
+            })
+        }
+        if caps.interrupt, running {
+            tools.append(ChatPlusRow(
+                title: "中断当前回合", icon: "stop.circle",
+                destructive: true) {
+                interrupt()
+            })
+        }
+        if !tools.isEmpty {
+            sections.append(ChatPlusSection(rows: tools))
+        }
+        sections.append(ChatPlusSection(
+            header: "快捷语",
+            rows: ["继续", "请详细说明", "请给出结论",
+                   "换个角度再想想"].map { phrase in
+                ChatPlusRow(title: phrase, icon: "text.bubble") {
+                    draft = draft.isEmpty ? phrase : draft + phrase
+                    composer.requestFocus()
+                }
+            }))
+        return ChatPlusSheet(
+            title: "附件与工具",
+            showRecentPhotos: caps.attachments,
+            onPickImage: { img in
+                editItem = EditImageItem(image: img)
+            },
+            sections: sections)
+    }
+
+    /// Image pipeline identical to pane Chat: first picked
+    /// photo goes through the editor, extras attach directly.
+    private func addPhotos(_ items: [PhotosPickerItem]) async {
+        if let first = items.first,
+           let data = try? await first.loadTransferable(type: Data.self),
+           let img = ImageDecode.downsampled(data) {
+            editItem = EditImageItem(image: img)
+            for item in items.dropFirst() {
+                await addPhotoDirect(item)
+            }
+            return
+        }
+        for item in items { await addPhotoDirect(item) }
+    }
+
+    private func addPhotoDirect(_ item: PhotosPickerItem) async {
+        guard let data = try? await item.loadTransferable(type: Data.self)
+        else { return }
+        let ext = item.supportedContentTypes.first?
+            .preferredFilenameExtension ?? "jpg"
+        await uploadOne(name: "pasted-\(Self.photoStamp()).\(ext)",
+                        data: data)
+    }
+
+    private func addVideos(_ items: [PhotosPickerItem]) async {
+        for item in items {
+            guard let data = try? await item.loadTransferable(type: Data.self)
+            else { continue }
+            let ext = item.supportedContentTypes.first?
+                .preferredFilenameExtension ?? "mov"
+            await uploadOne(
+                name: "video-\(Self.photoStamp()).\(ext)", data: data)
+        }
+    }
+
+    private func addEditedImage(_ image: UIImage) {
+        guard let data = image.jpegData(compressionQuality: 0.9)
+        else { return }
+        Task {
+            await uploadOne(
+                name: "edited-\(Self.photoStamp()).jpg", data: data)
+        }
+    }
+
+    private func pasteImage() {
+        guard let image = UIPasteboard.general.image,
+              let data = image.jpegData(compressionQuality: 0.9)
+        else { return }
+        Task {
+            await uploadOne(
+                name: "pasted-\(Self.photoStamp()).jpg", data: data)
+        }
+    }
+
+    private static func photoStamp() -> String {
+        SharedFormat.photoStamp.string(from: Date())
+    }
+
+    private func editDraft(_ text: String) {
+        draft = text
+        composer.requestFocus()
     }
 
     private var canSend: Bool {
@@ -706,6 +1106,7 @@ struct DSHChatView: View {
             .map { "> " + $0 }.joined(separator: "\n")
         draft = draft.isEmpty ? quoted + "\n\n"
             : draft + "\n" + quoted + "\n\n"
+        composer.requestFocus()
     }
 
     private func toggleTranslation(_ row: DSHRow) {
@@ -755,37 +1156,49 @@ struct DSHChatView: View {
     }
 
     private func upload(_ urls: [URL]) async {
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let data = try Data(contentsOf: url)
+                await uploadOne(name: url.lastPathComponent,
+                                data: data)
+            } catch {
+                self.error = "附件读取失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// One attachment through the shared upload path (files,
+    /// photos, camera, paste all land here).
+    private func uploadOne(name: String, data: Data) async {
         // Fail-closed: no caps.attachments, no upload -- the
         // composer entry is already hidden in that case.
         guard caps.attachments else {
             error = "此对话不支持附件"
             return
         }
-        uploading = true
-        error = nil
-        defer { uploading = false }
         // Muse contract: <=8 receipts per message, <=32MiB per
         // file. dsh keeps its wider 32-attachment composer cap.
         let limit = isMuse ? 8 : 32
-        if urls.count > limit - attachments.count {
+        guard attachments.count < limit else {
             error = "每条消息最多 \(limit) 个附件，多余的已忽略"
+            return
         }
-        for url in urls.prefix(max(0, limit - attachments.count)) {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let data = try Data(contentsOf: url)
-                if isMuse, data.count > 32 * 1024 * 1024 {
-                    error = "\(url.lastPathComponent) 超过 32 MiB，未上传"
-                    continue
-                }
-                let receipt = try await api.chatUpload(
-                    provider: provider, sid: session.sid,
-                    name: url.lastPathComponent, data: data)
-                attachments.append((url.lastPathComponent, receipt))
-            } catch {
-                self.error = "附件上传失败：\(error.localizedDescription)"
-            }
+        if isMuse, data.count > 32 * 1024 * 1024 {
+            error = "\(name) 超过 32 MiB，未上传"
+            return
+        }
+        uploading = true
+        error = nil
+        defer { uploading = false }
+        do {
+            let receipt = try await api.chatUpload(
+                provider: provider, sid: session.sid,
+                name: name, data: data)
+            attachments.append((name, receipt))
+        } catch {
+            self.error = "附件上传失败：\(error.localizedDescription)"
         }
     }
 
@@ -964,62 +1377,90 @@ struct DSHChatView: View {
     }
 }
 
-// Equatable on `row` alone is safe: it is the only stored
-// input, the view reads no @State/@Environment itself
-// (descendant modifiers keep their own environment
-// invalidation), and row strings are COW-shared with the
-// rows array so == is a buffer check, not a text scan.
-// Draft keystrokes then skip re-rendering every row
-// (Markdown parse included), like Chat's MessageRow.
+// Equatable on the render inputs is safe: callbacks are
+// excluded (they capture only the row text / parent actions
+// whose own inputs are compared here), the view reads no
+// @State/@Environment itself (descendant modifiers keep their
+// own environment invalidation), and row strings are
+// COW-shared with the rows array so == is a buffer check, not
+// a text scan. Draft keystrokes then skip re-rendering every
+// row (Markdown parse included), like Chat's MessageRow.
 private struct DSHRowView: View, Equatable {
     static func == (lhs: DSHRowView, rhs: DSHRowView) -> Bool {
         lhs.provider == rhs.provider && lhs.sid == rhs.sid
             && lhs.row == rhs.row
+            && lhs.translation == rhs.translation
+            && lhs.translating == rhs.translating
+            && lhs.canTranslate == rhs.canTranslate
     }
 
     let api: APIClient
     let provider: ChatProvider
     let sid: String
     let row: DSHRow
+    var translation: String? = nil
+    var translating = false
+    var canTranslate = false
     var onFileTap: (DSHFile) -> Void = { _ in }
+    var onQuote: (String) -> Void = { _ in }
+    var onEdit: (String) -> Void = { _ in }
+    var onTranslate: () -> Void = {}
+
+    private var text: String { row.text ?? "" }
+    private var timestamp: Date? {
+        ChatTimestamp.parse(row.timestampRaw)
+    }
 
     var body: some View {
         switch row.role {
         case "user":
-            HStack {
+            // Same glass bubble + footer as pane Chat's
+            // MessageRow; Markdown body (selectable, quote
+            // menu) instead of plain Text.
+            HStack(alignment: .bottom, spacing: 0) {
                 Spacer(minLength: 56)
-                VStack(alignment: .leading, spacing: 6) {
-                    if let text = row.text, !text.isEmpty {
-                        Text(text).font(.system(size: 15.5))
+                VStack(alignment: .trailing, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !text.isEmpty {
+                            MarkdownView(text: text,
+                                         onQuote: onQuote)
+                        }
+                        attachmentChips
                     }
-                    attachmentChips
+                    .foregroundStyle(Color.twLabel)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .glassUserBubble(failed: row.failed == true)
+                    footer(expand: false, isUser: true)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                // Solid fill, no material/gradient/shadow:
-                // dozens of rows must stay cheap to scroll
-                // and to re-render while streaming.
-                .background(Color.accentColor.opacity(0.16),
-                            in: RoundedRectangle(cornerRadius: 18,
-                                                 style: .continuous))
             }
         case "assistant":
-            // Full Markdown like pane Chat; plain Text left
-            // ## / ** / [text](path) raw on screen
-            // (2026-12-21 ui12-chat screenshot).
-            VStack(alignment: .leading, spacing: 4) {
-                if let text = row.text, !text.isEmpty {
-                    MarkdownView(text: text)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .bottom, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !text.isEmpty {
+                            MarkdownView(text: text,
+                                         onQuote: onQuote)
+                        }
+                        if let translation {
+                            Divider()
+                            MarkdownView(text: translation,
+                                         onQuote: onQuote)
+                        }
+                        attachmentChips
+                        fileChips
+                    }
+                    .foregroundStyle(Color.twLabel)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .assistantBubble(failed: row.failed == true)
+                    Spacer(minLength: 28)
                 }
-                attachmentChips
-                fileChips
+                footer(expand: true, isUser: false)
+                    .padding(.trailing, 28)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.twSecondaryBackground,
-                        in: RoundedRectangle(cornerRadius: 18,
-                                             style: .continuous))
         case "delivery":
             VStack(alignment: .leading, spacing: 4) {
                 Label("交付文件", systemImage: "paperclip")
@@ -1038,9 +1479,28 @@ private struct DSHRowView: View, Equatable {
                 Text(row.text ?? "")
                     .font(.caption)
                     .foregroundStyle(row.failed == true ? Color.red : Color.secondary)
+                ChatTimestampLabel(date: timestamp)
             }
             .frame(maxWidth: .infinity, alignment: .center)
         }
+    }
+
+    /// Shared footer: time / 编辑 / 翻译 / 复制全部, and the
+    /// only context menu on the row (never on the bubble, so
+    /// partial selection keeps its long press).
+    private func footer(expand: Bool, isUser: Bool) -> some View {
+        ChatMessageFooter(
+            timestamp: timestamp,
+            expand: expand,
+            isUser: isUser,
+            text: text,
+            onEdit: isUser ? { onEdit(text) } : nil,
+            onQuote: { onQuote(text) },
+            translateTitle: canTranslate && !isUser
+                ? translating ? "翻译中…"
+                : translation == nil ? "翻译" : "隐藏译文"
+                : nil,
+            onTranslate: onTranslate)
     }
 
     /// History attachments (user + assistant): image thumbnail
@@ -1469,35 +1929,67 @@ private struct DSHDeliveryView: View {
     }
 }
 
-/// In-chat search: the index is built when the sheet opens, never
-/// per keystroke in the composer and never while scrolling.
+/// `.searchFocused` is iOS 18+; on iOS 17 the search field
+/// simply does not autofocus (tap to focus still works).
+private struct SearchFocusModifier: ViewModifier {
+    var focused: FocusState<Bool>.Binding
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.searchFocused(focused)
+        } else {
+            content
+        }
+    }
+}
+
+/// In-chat search: the index is built when the sheet opens,
+/// never per keystroke in the composer and never while
+/// scrolling. Hits render highlighted snippets (the sidebar's
+/// HighlightedSnippet) with role + time; an empty query lists
+/// recent user turns, so search and outline share one entry.
 private struct ChatSearchSheet: View {
     let rows: [DSHRow]
     var onPick: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
-    @State private var index: [(id: String, role: String, text: String)] = []
+    @State private var index: [Entry] = []
+    @FocusState private var searchFocused: Bool
+
+    private struct Entry {
+        var id: String
+        var role: String
+        var text: String
+        var timestamp: Date?
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                ForEach(results, id: \.id) { hit in
-                    Button { onPick(hit.id) } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(hit.role == "user" ? "我" : "助手")
-                                .font(.caption).foregroundStyle(.secondary)
-                            Text(hit.text).lineLimit(3)
-                                .foregroundStyle(.primary)
+                if query.trimmingCharacters(
+                    in: .whitespaces).isEmpty {
+                    Section("最近的用户轮次") {
+                        ForEach(recentTurns, id: \.id) { entry in
+                            rowButton(entry, terms: [])
+                        }
+                        if recentTurns.isEmpty {
+                            Text("还没有消息")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    Section("\(results.count) 条匹配") {
+                        ForEach(results, id: \.id) { entry in
+                            rowButton(entry, terms: terms)
+                        }
+                        if results.isEmpty {
+                            Text("没有匹配的消息")
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
-                if results.isEmpty {
-                    Text(query.isEmpty ? "输入关键词搜索本对话"
-                         : "没有匹配的消息")
-                        .foregroundStyle(.secondary)
-                }
             }
             .searchable(text: $query, prompt: "搜索消息")
+            .modifier(SearchFocusModifier(focused: $searchFocused))
             .navigationTitle("搜索对话")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1508,20 +2000,86 @@ private struct ChatSearchSheet: View {
             .onAppear {
                 index = rows.compactMap { row in
                     guard let text = row.text, !text.isEmpty,
-                          row.role == "user" || row.role == "assistant"
+                          row.role == "user"
+                            || row.role == "assistant"
                     else { return nil }
-                    return (row.id, row.role ?? "", text)
+                    return Entry(
+                        id: row.id, role: row.role ?? "",
+                        text: text,
+                        timestamp: ChatTimestamp.parse(
+                            row.timestampRaw))
+                }
+                searchFocused = true
+            }
+        }
+    }
+
+    private func rowButton(_ entry: Entry,
+                           terms: [String]) -> some View {
+        Button { onPick(entry.id) } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(entry.role == "user" ? "我" : "助手")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(entry.role == "user"
+                                         ? Color.accentColor
+                                         : Color.secondary)
+                    if let timestamp = entry.timestamp {
+                        Text(timestamp,
+                             format: .dateTime.month().day()
+                                .hour().minute())
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                if terms.isEmpty {
+                    Text(entry.text).lineLimit(3)
+                        .foregroundStyle(.primary)
+                } else {
+                    HighlightedSnippet(
+                        snippet: snippet(entry.text),
+                        terms: terms)
                 }
             }
         }
     }
 
-    private var results: [(id: String, role: String, text: String)] {
-        let needle = query.trimmingCharacters(in: .whitespaces)
-        guard !needle.isEmpty else { return [] }
+    /// Window around the first hit so the mark is visible
+    /// even in a long reply (snippet is capped, not the row).
+    private func snippet(_ text: String) -> String {
+        guard text.count > 240,
+              let range = text.range(
+                of: terms.first ?? "",
+                options: .caseInsensitive) else { return text }
+        let start = text.index(
+            range.lowerBound,
+            offsetBy: -80,
+            limitedBy: text.startIndex) ?? text.startIndex
+        let end = text.index(
+            range.upperBound,
+            offsetBy: 160,
+            limitedBy: text.endIndex) ?? text.endIndex
+        return (start > text.startIndex ? "…" : "")
+            + text[start..<end]
+            + (end < text.endIndex ? "…" : "")
+    }
+
+    private var terms: [String] {
+        PaneContentSearch.terms(from: query)
+    }
+
+    private var results: [Entry] {
+        let terms = terms
+        guard !terms.isEmpty else { return [] }
         return index.filter {
-            $0.text.localizedCaseInsensitiveContains(needle)
+            PaneContentSearch.matches($0.text,
+                                      terms: terms)
         }
+    }
+
+    private var recentTurns: [Entry] {
+        Array(index.filter { $0.role == "user" }.suffix(20)
+            .reversed())
     }
 }
 
@@ -1648,101 +2206,118 @@ private struct MuseQueueView: View {
 /// per keystroke only "composer" should advance.
 final class ChatComposerModel: ObservableObject {
     @Published var draft = ""
+    /// Parent actions that seed the draft （引用/编辑/快捷语/命令）
+    /// bump this; the composer child owns the FocusState.
+    @Published var focusTick = 0
+    func requestFocus() { focusTick += 1 }
 }
 
+/// Composer row inside the shared ComposerShell: + opens the
+/// shared plus sheet (caps-gated rows built by the parent),
+/// field auto-focuses on entry and after send (pane Chat
+/// behaviour), and the send slot becomes Stop while a turn
+/// runs with an empty draft (cap interrupt only).
 private struct ChatComposerView: View {
     @ObservedObject var model: ChatComposerModel
     let caps: ChatCapabilities
     let draftKey: String
     let providerName: String
+    let status: ComposerStatus
     let hasAttachments: Bool
     let sending: Bool
     let uploading: Bool
     let pluginDown: Bool
-    var onAttach: () -> Void
-    var onTranslateOptions: () -> Void
-    var onQueue: () -> Void
+    let running: Bool
+    let interrupting: Bool
+    var onPlus: () -> Void
+    var onInterrupt: () -> Void
     var onSend: () -> Void
     @State private var saveTask: Task<Void, Never>?
     @State private var restored = false
+    @FocusState private var focused: Bool
 
     private var canSend: Bool {
         !model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
             .isEmpty || hasAttachments
     }
 
+    private var showStop: Bool {
+        running && caps.interrupt && !canSend
+    }
+
     var body: some View {
         PerfProbe.body("composer")
-        return HStack(alignment: .bottom, spacing: 8) {
-            // Unified + menu: only cap-backed entries render.
-            Menu {
-                if caps.attachments {
-                    Button { onAttach() } label: {
-                        Label("添加附件", systemImage: "paperclip")
-                    }
+        return ComposerShell(status: status,
+                             onTap: { focused = true }) {
+            HStack(alignment: .bottom, spacing: 4) {
+                Button { onPlus() } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, height: 32)
                 }
-                if caps.translate {
-                    Button { onTranslateOptions() } label: {
-                        Label("发送翻译", systemImage: "character.bubble")
+                .disabled(uploading || pluginDown)
+                .accessibilityLabel("附件与工具")
+                TextField("发送消息", text: $model.draft,
+                          axis: .vertical)
+                    .lineLimit(1...5)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 15.5))
+                    .padding(.vertical, 6)
+                    .focused($focused)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .onKeyPress(keys: [.return], phases: .down) {
+                        press in
+                        if press.modifiers.contains(.command) {
+                            onSend()
+                            return .handled
+                        }
+                        return .ignored
                     }
-                }
-                Menu {
-                    ForEach(["继续", "请详细说明", "请给出结论",
-                             "换个角度再想想"], id: \.self) { phrase in
-                        Button(phrase) {
-                            model.draft = model.draft.isEmpty
-                                ? phrase : model.draft + phrase
+                if showStop {
+                    // Busy + empty composer: Stop, like pane Chat.
+                    Button { onInterrupt() } label: {
+                        if interrupting {
+                            ProgressView().controlSize(.small)
+                                .frame(width: 32, height: 32)
+                        } else {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 12,
+                                              weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 32, height: 32)
+                                .background(Color.red, in: Circle())
                         }
                     }
-                } label: {
-                    Label("快捷语", systemImage: "text.bubble")
-                }
-                if caps.queue {
-                    Button { onQueue() } label: {
-                        Label("排队消息", systemImage: "tray.full")
+                    .disabled(interrupting)
+                    .accessibilityLabel("停止当前回合")
+                } else {
+                    Button {
+                        onSend()
+                        focused = true
+                    } label: {
+                        if sending {
+                            ProgressView().controlSize(.small)
+                                .frame(width: 32, height: 32)
+                        } else {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 15,
+                                              weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 32, height: 32)
+                                .background(
+                                    canSend ? Color.accentColor
+                                        : Color.secondary
+                                            .opacity(0.35),
+                                    in: Circle())
+                        }
                     }
+                    .disabled(sending || uploading || !canSend)
+                    .accessibilityLabel("发送")
                 }
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 30, height: 30)
             }
-            .disabled(uploading || pluginDown)
-            .accessibilityLabel("更多操作")
-            TextField("发送消息", text: $model.draft, axis: .vertical)
-                .lineLimit(1...5)
-                .textFieldStyle(.plain)
-                .padding(.vertical, 5)
-            Button {
-                onSend()
-            } label: {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 30, height: 30)
-                    .background(
-                        canSend ? Color.accentColor
-                            : Color.secondary.opacity(0.4),
-                        in: Circle())
-            }
-            .disabled(sending || uploading || !canSend)
-            .accessibilityLabel("发送")
         }
-        .padding(.leading, 16)
-        .padding(.trailing, 6)
-        .padding(.vertical, 6)
-        .background(Color.twSecondaryBackground.opacity(0.96),
-                    in: RoundedRectangle(cornerRadius: 24,
-                                         style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(Color.secondary.opacity(0.15),
-                              lineWidth: 0.5)
-        }
-        .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
-        .padding(.horizontal, 12)
-        .padding(.top, 4)
-        .padding(.bottom, 8)
         .onAppear {
             if !restored {
                 restored = true
@@ -1750,6 +2325,17 @@ private struct ChatComposerView: View {
                     model.draft = UserDefaults.standard.string(
                         forKey: draftKey) ?? ""
                 }
+            }
+            // Composer auto-activates on entry (pane Chat).
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.35) {
+                focused = true
+            }
+        }
+        .onChange(of: model.focusTick) {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.35) {
+                focused = true
             }
         }
         .onChange(of: model.draft) {
@@ -1775,7 +2361,8 @@ private struct ChatComposerView: View {
 /// Row list as an Equatable child: parent body re-evaluations that
 /// change none of these inputs (toolbar state, sheets, composer)
 /// skip the whole list -- no per-row view construction, context
-/// menus, or Markdown. Callbacks are excluded from ==.
+/// menus, or Markdown. Callbacks are excluded from ==. Activity
+/// status lives in the composer capsule now, not a row here.
 private struct ChatRowsView: View, Equatable {
     static func == (lhs: ChatRowsView, rhs: ChatRowsView) -> Bool {
         lhs.provider == rhs.provider
@@ -1783,13 +2370,8 @@ private struct ChatRowsView: View, Equatable {
             && lhs.rows == rhs.rows
             && lhs.failedSends == rhs.failedSends
             && lhs.replyTranslations == rhs.replyTranslations
-            && lhs.running == rhs.running
-            && lhs.stateLabel == rhs.stateLabel
-            && lhs.runningSince == rhs.runningSince
-            && lhs.offline == rhs.offline
-            && lhs.queuedNotice == rhs.queuedNotice
+            && lhs.translatingReplies == rhs.translatingReplies
             && lhs.error == rhs.error
-            && lhs.isMuse == rhs.isMuse
             && lhs.canTranslate == rhs.canTranslate
     }
 
@@ -1799,17 +2381,11 @@ private struct ChatRowsView: View, Equatable {
     let rows: [DSHRow]
     let failedSends: [String: String]
     let replyTranslations: [String: String]
-    let running: Bool
-    let stateLabel: String
-    let runningSince: Date?
-    let offline: Bool
-    let queuedNotice: Bool
+    let translatingReplies: Set<String>
     let error: String?
-    let isMuse: Bool
     let canTranslate: Bool
     var onFileTap: (DSHRow, DSHFile) -> Void
     var onResend: (String) -> Void
-    var onCopy: (String) -> Void
     var onQuote: (String) -> Void
     var onEdit: (String) -> Void
     var onTranslate: (DSHRow) -> Void
@@ -1819,93 +2395,37 @@ private struct ChatRowsView: View, Equatable {
         return LazyVStack(alignment: .leading, spacing: 16) {
             ForEach(rows) { row in
                 VStack(alignment: .leading, spacing: 4) {
-                    DSHRowView(api: api, provider: provider,
-                               sid: sid, row: row) { file in
-                        onFileTap(row, file)
-                    }.equatable()
+                    DSHRowView(
+                        api: api, provider: provider,
+                        sid: sid, row: row,
+                        translation: replyTranslations[row.id],
+                        translating: translatingReplies
+                            .contains(row.id),
+                        canTranslate: canTranslate,
+                        onFileTap: { file in
+                            onFileTap(row, file)
+                        },
+                        onQuote: onQuote,
+                        onEdit: onEdit,
+                        onTranslate: { onTranslate(row) })
+                        .equatable()
                     if let pid = row.messageId,
                        failedSends[pid] != nil {
                         Button("发送失败，点击重发") {
                             onResend(pid)
                         }
                         .font(.caption).foregroundStyle(.red)
-                    }
-                    if let translated = replyTranslations[row.id] {
-                        Text(translated)
-                            .font(.system(size: 14))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 14)
+                        .frame(maxWidth: .infinity,
+                               alignment: .trailing)
                     }
                 }
                 .id(row.id)
-                .contextMenu { rowMenu(row) }
-            }
-            if running {
-                statusCapsule
-            }
-            if offline {
-                Text(isMuse
-                     ? "Muse 离线，消息将排队，恢复后自动发送"
-                     : "连接已断开，正在重连…")
-                    .font(.caption).foregroundStyle(.orange)
-            }
-            if queuedNotice && !offline {
-                Text("已排队，Muse 上线后自动发送")
-                    .font(.caption).foregroundStyle(.orange)
+                // No whole-row contextMenu: it stole the long
+                // press from partial text selection. Actions
+                // live in the shared message footer.
             }
             if let error {
                 Text(error).font(.caption).foregroundStyle(.red)
-            }
-        }
-    }
-
-    /// Single activity source: the SSE state frame. Elapsed ticks
-    /// only while running (TimelineView pauses otherwise).
-    private var statusCapsule: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text(stateLabel.isEmpty ? "运行中…" : stateLabel)
-                    .font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(1)
-                if let runningSince {
-                    Text(elapsedText(since: runningSince,
-                                     now: context.date))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 10).padding(.vertical, 5)
-            .background(.quaternary.opacity(0.6), in: Capsule())
-        }
-    }
-
-    private func elapsedText(since: Date, now: Date) -> String {
-        let seconds = max(0, Int(now.timeIntervalSince(since)))
-        return seconds < 60 ? "\(seconds)s"
-            : "\(seconds / 60)m\(seconds % 60)s"
-    }
-
-    @ViewBuilder
-    private func rowMenu(_ row: DSHRow) -> some View {
-        if let text = row.text, !text.isEmpty {
-            Button { onCopy(text) } label: {
-                Label("复制", systemImage: "doc.on.doc")
-            }
-            Button { onQuote(text) } label: {
-                Label("引用", systemImage: "quote.bubble")
-            }
-            if row.role == "user" {
-                Button { onEdit(text) } label: {
-                    Label("编辑重发", systemImage: "pencil")
-                }
-            }
-            if canTranslate, row.role == "assistant" {
-                Button { onTranslate(row) } label: {
-                    Label(replyTranslations[row.id] == nil
-                          ? "翻译" : "隐藏译文",
-                          systemImage: "character.bubble")
-                }
             }
         }
     }

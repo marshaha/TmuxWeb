@@ -1135,6 +1135,10 @@ struct PaneListView: View {
     @State private var dshArchiveChat: DSHSession?
     @State private var dshStopArchiveChat: DSHSession?
     @State private var openedDSH: DSHSession?
+    /// Last opened structured chat; its sidebar row carries
+    /// the same accent wash as the current pane row. (Chat ids
+    /// stay out of workspace tabs: the strip is pane-shaped.)
+    @AppStorage("lastOpenedChatId") private var lastOpenedChatId = ""
     /// Muse new-chat mode choice (virtual vs Side Chat): the host
     /// awaiting the pick, and the hosts whose Side Chat claim is
     /// in flight (pool queue can take minutes; their + stays
@@ -1714,6 +1718,7 @@ struct PaneListView: View {
             .fullScreenCover(item: $openedDSH) { session in
                 NavigationStack {
                     DSHChatView(api: client, session: session)
+                        .onAppear { lastOpenedChatId = session.id }
                         .toolbar {
                             twCompactItem(placement: .topBarLeading) {
                                 Button { openedDSH = nil } label: {
@@ -1778,6 +1783,7 @@ struct PaneListView: View {
         }
         .navigationDestination(item: $openedDSH) { session in
             DSHChatView(api: client, session: session)
+                .onAppear { lastOpenedChatId = session.id }
         }
         .toolbar { listToolbar }
     }
@@ -3205,56 +3211,81 @@ struct PaneListView: View {
         }
     }
 
-    private func dshChatLabel(_ session: DSHSession,
-                              online: Bool? = nil) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(online.map {
-                    $0 ? Color.green : Color.gray.opacity(0.5)
-                } ?? (session.active == true ? Color.blue
-                      : Color.gray.opacity(0.5)))
-                .frame(width: 8, height: 8)
-                .accessibilityLabel(online.map {
-                    "\(session.museName ?? "Muse") \($0 ? "在线" : "离线")"
-                } ?? "")
-            if let n = session.number {
-                Text("#\(n)").font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+    /// Structured-chat sidebar row: the same ChatSidebarRow
+    /// shape as PaneRow (status dot, title, #N · meta line),
+    /// same insets and selection wash. Status judgement is
+    /// shared: running = busy, Muse offline = offline, else
+    /// idle. Rename/archive ride the long-press menu, gated
+    /// on caps (dsh managed rows only; Muse always).
+    private func chatRowLabel(_ session: DSHSession,
+                              online: Bool?) -> some View {
+        let kind: ChatActivityKind =
+            online == false ? .offline
+            : session.active == true ? .busy : .idle
+        var parts: [String] = []
+        if let n = session.number { parts.append("#\(n)") }
+        if session.chatProvider == .muse {
+            if let name = session.museName, !name.isEmpty,
+               !session.displayTitle.contains(name) {
+                parts.append(name)
             }
-            Text(session.displayTitle).lineLimit(1)
-            Spacer()
+            if online == false { parts.append("离线") }
+        } else if let ws = session.workspace, !ws.isEmpty {
+            parts.append(ws)
         }
-        .contentShape(Rectangle())
+        if session.active == true { parts.append("运行中") }
+        if let model = session.model?.text {
+            parts.append(model)
+        }
+        return ChatSidebarRow(
+            kind: kind,
+            statusLabel: kind == .busy ? "运行中"
+                : kind == .offline ? "离线" : "空闲",
+            title: session.displayTitle,
+            meta: parts.joined(separator: " · "))
     }
 
     @ViewBuilder
-    private func dshChatRow(_ session: DSHSession) -> some View {
-        HStack(spacing: 6) {
-            Group {
-                if isEmbedded {
-                    Button { openedDSH = session } label: {
-                        dshChatLabel(session)
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    NavigationLink {
-                        DSHChatView(api: client, session: session)
-                    } label: {
-                        dshChatLabel(session)
-                    }
+    private func chatRow(_ session: DSHSession,
+                         online: Bool? = nil) -> some View {
+        Group {
+            if isEmbedded {
+                Button { openedDSH = session } label: {
+                    chatRowLabel(session, online: online)
+                }
+                .buttonStyle(.plain)
+            } else {
+                NavigationLink {
+                    DSHChatView(api: client, session: session)
+                        .onAppear {
+                            lastOpenedChatId = session.id
+                        }
+                } label: {
+                    chatRowLabel(session, online: online)
                 }
             }
-            // Rename/archive: long-press menu below.
         }
-        .padding(.leading, 18)
+        .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                  bottom: 6, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
+        .listRowBackground(
+            session.id == lastOpenedChatId
+                ? Color.accentColor.opacity(0.12)
+                : Color.twSecondaryGroupedBackground)
         .contextMenu {
-            if session.managed == true {
+            // dsh unmanaged rows are read-only in the tree
+            // even though the provider carries rename/archive.
+            let manageable = session.chatProvider == .muse
+                || session.managed == true
+            if manageable, session.chatCapabilities.rename {
                 Button {
                     dshRenameText = session.baseTitle
                     dshRenameChat = session
                 } label: {
                     Label("改对话名", systemImage: "pencil")
                 }
+            }
+            if manageable, session.chatCapabilities.archive {
                 Button(role: .destructive) {
                     dshArchiveChat = session
                 } label: {
@@ -3264,42 +3295,16 @@ struct PaneListView: View {
         }
     }
 
-    /// Muse row: online dot, #N, title; rename/archive in the
-    /// long-press menu (same state as dsh, dispatched by
-    /// provider in the alerts).
+    @ViewBuilder
+    private func dshChatRow(_ session: DSHSession) -> some View {
+        chatRow(session)
+    }
+
+    /// Muse row: online state feeds the shared status dot.
     @ViewBuilder
     private func museChatRow(host: Host,
                              session: DSHSession) -> some View {
-        HStack(spacing: 6) {
-            Group {
-                if isEmbedded {
-                    Button { openedDSH = session } label: {
-                        dshChatLabel(session, online: host.isOnline)
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    NavigationLink {
-                        DSHChatView(api: client, session: session)
-                    } label: {
-                        dshChatLabel(session, online: host.isOnline)
-                    }
-                }
-            }
-        }
-        .padding(.leading, 18)
-        .contextMenu {
-            Button {
-                dshRenameText = session.baseTitle
-                dshRenameChat = session
-            } label: {
-                Label("改对话名", systemImage: "pencil")
-            }
-            Button(role: .destructive) {
-                dshArchiveChat = session
-            } label: {
-                Label("归档对话", systemImage: "archivebox")
-            }
-        }
+        chatRow(session, online: host.isOnline)
     }
 
     /// Muse host +: pick the mode first (virtual is the
@@ -4488,26 +4493,25 @@ struct PaneRow: View {
     var compact = false
 
     var body: some View {
-        HStack(spacing: 10) {
-            Circle().fill(statusColor).frame(width: 7, height: 7)
-                .accessibilityLabel(statusLabel)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(titleOverride ?? pane.displayTitle)
-                    .font(.system(size: 15, weight: .medium))
-                    .lineLimit(1)
-                if !metaLine.isEmpty {
-                    Text(metaLine)
-                        .font(.caption2).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle)
-                }
-            }
-            Spacer(minLength: 8)
+        ChatSidebarRow(kind: activityKind,
+                       statusLabel: statusLabel,
+                       title: titleOverride ?? pane.displayTitle,
+                       meta: metaLine) {
             if status?.needsInput == true {
                 Text("等你").font(.caption2.weight(.medium))
                     .foregroundStyle(.orange)
             }
         }
-        .padding(.vertical, 1)
+    }
+
+    /// PaneActivity mapped onto the shared row judgement.
+    private var activityKind: ChatActivityKind {
+        switch status?.activity {
+        case .needsAnswer: return .needsAnswer
+        case .busy: return .busy
+        case .idle: return .idle
+        default: return .offline
+        }
     }
 
     /// One secondary meta line: "#126 · 0: python3 · ~/path".
@@ -4527,15 +4531,6 @@ struct PaneRow: View {
             return name.isEmpty ? window : "\(window): \(name)"
         }
         return pane.command ?? pane.provider ?? ""
-    }
-
-    private var statusColor: Color {
-        switch status?.activity {
-        case .needsAnswer: return .orange
-        case .busy: return Color(red: 0.85, green: 0.60, blue: 0.24)
-        case .idle: return .green.opacity(0.7)
-        default: return .gray.opacity(0.45)
-        }
     }
 
     private var statusLabel: String {
@@ -4805,107 +4800,33 @@ struct PaneDetailView: View {
     }
 
     /// Slim floating top row for immersive (compact) width:
-    /// title + Chat|终端 pill + file/Git/… in one 30pt row,
-    /// shifted 9pt up into the safe area so it sits right
-    /// under the Dynamic Island (island bottom ≈ safe-11;
-    /// notch devices only shift 2pt). No full-width
-    /// background, material, divider or shadow — the only
-    /// filled shape is the ~86pt mode capsule, so the
-    /// conversation shows through everywhere else.
+    /// shared ChatTopBar (#N + title + Chat|终端 pill +
+    /// handoff + …), same chrome structured Chat renders
+    /// without the pill (no terminal there).
     private var immersiveTopBar: some View {
-        HStack(spacing: 4) {
-            // Own number first, never truncated (cross-window
-            // addressing); the name truncates after it.
-            if let number = currentPane.number {
-                Text("#\(number)")
-                    .font(.footnote.weight(.bold))
-                    .foregroundStyle(Color.accentColor)
-                    .fixedSize()
-                    .layoutPriority(1)
-            }
-            Text(detailTitle)
-                .font(.footnote.weight(.semibold))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: 200, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    titleRenameText = currentPane.customName
-                        ?? detailTitle
-                    showTitleRename = true
-                }
-                .accessibilityHint("双击改对话名")
+        ChatTopBar(number: currentPane.number,
+                   title: detailTitle,
+                   onRename: {
+                       titleRenameText = currentPane.customName
+                           ?? detailTitle
+                       showTitleRename = true
+                   }) {
             modeSwitch
-            Spacer(minLength: 0)
+        } trailing: {
             // 0.119: 🤝🏻 handoff sits in the top bar (web:
             // right of share, which lives in … here); the
             // same entry stays in … for compact 更多操作.
             handoffButton
-            // Share/files/Git etc. live in … right of
-            // Chat|终端; composer + is attachments/model only.
             toolsMenu
         }
-        .padding(.horizontal, 12)
-        .frame(height: 21)
-        .background {
-            // Scrolling text fades out under the island
-            // instead of colliding with the row/status:
-            // a gradient, not a solid full-width band.
-            LinearGradient(
-                stops: [
-                    .init(color: Color.twSystemBackground,
-                          location: 0),
-                    // Row is 21pt tall; this 74pt gradient
-                    // offset -26 spans rowTop-52.5…rowTop+21.5,
-                    // i.e. its fade ends AT the row's bottom
-                    // edge (= the Chat viewport's top edge),
-                    // never inside the content. The previous
-                    // 84pt/-21 band ended ~10pt below the row,
-                    // so at rest scrolled to the bottom the
-                    // first visible line sat in the fade and
-                    // was sliced in half under the title
-                    // (ui38-chat-enter; 0.106.3 had already
-                    // shortened a 104pt band that faded 20pt
-                    // into the content — do not re-extend).
-                    // A line crossing the viewport top now
-                    // hard-clips there, like any scroll view,
-                    // and the title (lifted 5pt) never
-                    // overlaps the content area.
-                    .init(color: Color.twSystemBackground
-                              .opacity(0.96), location: 0.92),
-                    .init(color: Color.twSystemBackground
-                              .opacity(0), location: 1),
-                ],
-                startPoint: .top, endPoint: .bottom)
-                .frame(height: 74)
-                .offset(y: -26)
-                .allowsHitTesting(false)
-        }
-        .offset(y: topBarLift)
-    }
-
-    /// How far the floating row rises into the top safe area.
-    private var topBarLift: CGFloat {
-        let top = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .first { $0.isKeyWindow }?.safeAreaInsets.top ?? 0
-        return top >= 54 ? -5 : 2
     }
 
     /// 0.119 top-bar handoff entry; disabled for non-agent
     /// panes exactly like web's #handoff-open.
     private var handoffButton: some View {
-        Button { showHandoff = true } label: {
-            Text("🤝🏻")
-                .font(.system(size: 15))
-                .frame(width: 24, height: 30)
-                .contentShape(Rectangle())
+        ChatHandoffButton(enabled: currentPane.isHandoffAgent) {
+            showHandoff = true
         }
-        .buttonStyle(.plain)
-        .disabled(!currentPane.isHandoffAgent)
-        .opacity(currentPane.isHandoffAgent ? 1 : 0.35)
-        .accessibilityLabel("交接到其他会话")
     }
 
     private var toolsMenu: some View {

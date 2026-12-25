@@ -347,6 +347,10 @@ struct DSHRow: Decodable, Identifiable, Hashable {
     var files: [DSHFile]?
     var attachments: [ChatAttachment]?
     var failed: Bool?
+    /// Server timestamp raw (epoch string for Muse `at`, ISO
+    /// or epoch for dsh `time`); parsed once per render by
+    /// ChatTimestamp's cache for the message footer.
+    var timestampRaw: String?
     /// Streaming placeholder fed by delta frames; the final
     /// message row supersedes it.
     var streaming: Bool = false
@@ -381,6 +385,8 @@ struct DSHRow: Decodable, Identifiable, Hashable {
         } else {
             failed = c.flexibleBool(forKey: .failed)
         }
+        timestampRaw = c.flexibleString(forKey: .at)
+            ?? c.flexibleString(forKey: .time)
         files = try? c.decode([DSHFile].self, forKey: .files)
         attachments = try? c.decode([ChatAttachment].self,
                                      forKey: .attachments)
@@ -758,6 +764,16 @@ extension APIClient {
         let response: Response = try await twSend(try twRequest(
             "/api/muse/sessions/\(sid)/queue"))
         return response.items ?? []
+    }
+
+    /// Interrupt (cap interrupt): cancel the running prompt(s)
+    /// only -- queued prompts stay queued, mirroring pane
+    /// Chat's Stop which interrupts the current turn.
+    func museInterrupt(sid: String) async throws {
+        let items = try await museQueue(sid: sid)
+        for item in items where item.status == "running" {
+            try await museCancelQueue(sid: sid, pid: item.id)
+        }
     }
 
     /// DELETE .../queue/{pid}: cancel one queued/running prompt.
