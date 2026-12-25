@@ -2244,47 +2244,46 @@ private struct ChatComposerView: View {
     @State private var restored = false
     @FocusState private var focused: Bool
     @Environment(\.scenePhase) private var scenePhase
-    @State private var resumeAfterCover = false
-    @State private var resumeOnForeground = false
+    @State private var focusState = FocusCoverState()
     // Same focus ownership as pane Chat (0.143): cover
     // depth is the single cover truth, applicationState
     // (not the scenePhase closure) decides whether a
     // focus/restore may land, and resume flags are
     // consumed only when focus truly fires.
-    @State private var coverDepth = 0
-    @State private var restoreGeneration = 0
-    @State private var restoreScheduled = false
 
     @discardableResult
     private func refocusComposer() -> Bool {
-        guard !focused else { return true }
-        if coverDepth > 0 {
-            resumeAfterCover = true
+        let decision = focusState.refocusDecision(
+            focused: focused,
+            app: AppActivity(applicationStateRaw:
+                UIApplication.shared.applicationState.rawValue))
+        switch decision {
+        case .alreadyFocused:
+            return true
+        case .blockedCovered:
             AppLog.log("keyboard", "covered-block dsh "
                        + "provider=\(providerName) "
-                       + "depth=\(coverDepth)")
+                       + "depth=\(focusState.coverDepth)")
             return false
-        }
-        guard UIApplication.shared.applicationState == .active
-        else {
+        case .blockedNotActive:
             AppLog.log("keyboard", "refocus-blocked dsh "
                        + "provider=\(providerName) appState="
                        + "\(UIApplication.shared.applicationState.rawValue) "
                        + "scenePhase=\(scenePhase)")
             return false
+        case .blockedRestorePending:
+            return false
+        case .focus:
+            focused = true
+            return true
         }
-        if resumeOnForeground { return false }
-        focused = true
-        return true
     }
 
     private func cancelPendingRestore(reason: String) {
-        guard restoreScheduled else { return }
-        restoreScheduled = false
-        restoreGeneration += 1
+        guard focusState.cancelPendingRestore() else { return }
         AppLog.log("keyboard", "restore-cancelled dsh "
                    + "provider=\(providerName) "
-                   + "gen=\(restoreGeneration) reason=\(reason) "
+                   + "gen=\(focusState.restoreGeneration) reason=\(reason) "
                    + "appState="
                    + "\(UIApplication.shared.applicationState.rawValue)")
     }
@@ -2390,57 +2389,58 @@ private struct ChatComposerView: View {
         }
         .onReceive(NotificationCenter.default.publisher(
             for: .resignComposer)) { _ in
-            coverDepth += 1
-            // Second resign in a cover chain (sidebar ->
-            // settings) must not overwrite resume=true.
-            resumeAfterCover = resumeAfterCover || focused
+            focusState.coverResign(focused: focused)
             if focused { focused = false }
             AppLog.log("keyboard", "cover-resign dsh "
                        + "provider=\(providerName) "
-                       + "resume=\(resumeAfterCover) "
-                       + "depth=\(coverDepth)")
+                       + "resume=\(focusState.resumeAfterCover) "
+                       + "depth=\(focusState.coverDepth)")
         }
         .onReceive(NotificationCenter.default.publisher(
             for: .refocusComposer)) { _ in
-            if coverDepth > 0 { coverDepth -= 1 }
-            if coverDepth > 0 {
+            switch focusState.coverRestore() {
+            case .deferredStillCovered:
                 AppLog.log("keyboard", "covered-block dsh "
                            + "provider=\(providerName) "
-                           + "depth=\(coverDepth) restore-deferred")
+                           + "depth=\(focusState.coverDepth) restore-deferred")
+            case .nothingToRestore:
                 return
+            case .restoreNow:
+                AppLog.log("keyboard", "cover-restore dsh "
+                           + "provider=\(providerName)")
+                if refocusComposer() {
+                    focusState.consumeCoverResume()
+                }
             }
-            guard resumeAfterCover else { return }
-            AppLog.log("keyboard", "cover-restore dsh "
-                       + "provider=\(providerName)")
-            if refocusComposer() { resumeAfterCover = false }
         }
         .onChange(of: scenePhase) { oldPhase, phase in
             if oldPhase == .active, phase == .inactive {
                 cancelPendingRestore(reason: "inactive")
                 // Flap guard: pending/rearmed resume must
                 // not be overwritten with focused=false.
-                if !resumeOnForeground {
-                    resumeOnForeground = focused
+                if !focusState.resumeOnForeground {
+                    focusState.resumeOnForeground = focused
                 }
             } else if phase == .background {
                 cancelPendingRestore(reason: "background")
                 if focused { focused = false }
-            } else if phase == .active, resumeOnForeground,
-                      !restoreScheduled {
-                restoreScheduled = true
-                restoreGeneration += 1
-                let generation = restoreGeneration
+            } else if phase == .active, focusState.resumeOnForeground,
+                      !focusState.restoreScheduled {
+                guard let generation =
+                    focusState.scheduleRestore() else { return }
                 AppLog.log("keyboard", "restore-scheduled dsh "
                            + "provider=\(providerName) "
                            + "gen=\(generation)")
                 DispatchQueue.main.asyncAfter(
                     deadline: .now() + 0.35) {
-                    guard generation == restoreGeneration
-                    else { return }
-                    restoreScheduled = false
-                    guard UIApplication.shared
-                        .applicationState == .active else {
-                        restoreGeneration += 1
+                    switch focusState.restoreFireDecision(
+                        generation: generation,
+                        app: AppActivity(applicationStateRaw:
+                            UIApplication.shared
+                                .applicationState.rawValue)) {
+                    case .staleGeneration:
+                        return
+                    case .cancelledNotActive:
                         AppLog.log(
                             "keyboard",
                             "restore-cancelled dsh "
@@ -2449,34 +2449,28 @@ private struct ChatComposerView: View {
                             + "reason=fire-not-active appState="
                             + "\(UIApplication.shared.applicationState.rawValue) "
                             + "scenePhase=\(scenePhase)")
-                        return
-                    }
-                    if coverDepth > 0 {
-                        resumeOnForeground = false
-                        resumeAfterCover = true
+                    case .transferredToCover:
                         AppLog.log(
                             "keyboard",
                             "covered-block dsh "
                             + "provider=\(providerName) "
-                            + "depth=\(coverDepth) "
+                            + "depth=\(focusState.coverDepth) "
                             + "restore-transferred")
-                        return
+                    case .focus:
+                        AppLog.log("keyboard", "restore-fired dsh "
+                                   + "provider=\(providerName) "
+                                   + "gen=\(generation) "
+                                   + "focused=\(focused)")
+                        focused = true
                     }
-                    resumeOnForeground = false
-                    resumeAfterCover = false
-                    AppLog.log("keyboard", "restore-fired dsh "
-                               + "provider=\(providerName) "
-                               + "gen=\(generation) "
-                               + "focused=\(focused)")
-                    focused = true
                 }
-            } else if phase == .active, resumeAfterCover,
-                      coverDepth == 0 {
+            } else if phase == .active, focusState.resumeAfterCover,
+                      focusState.coverDepth == 0 {
                 // Cover closed while not active: its
                 // restore was blocked without consuming
                 // the intent; this active edge triggers it.
                 if refocusComposer() {
-                    resumeAfterCover = false
+                    focusState.consumeCoverResume()
                 }
             }
         }

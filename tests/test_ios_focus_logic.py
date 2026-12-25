@@ -1,0 +1,59 @@
+"""Regression gate for the iOS focus/cover/scene state
+machine (keyboard white-screen bugs 0.142/0.143).
+
+The logic lives in clients/ios/TmuxWeb/FocusLogic.swift
+(pure, no UIKit/SwiftUI) with standalone cases in
+clients/ios/Tests/main.swift. Where a Swift toolchain
+exists (macOS CI, #614) the cases execute; elsewhere this
+test still fails if the logic file, its cases, or the
+view wiring disappear, so the coverage cannot silently
+rot away on Linux-only regression runs.
+"""
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LOGIC = ROOT / "clients/ios/TmuxWeb/FocusLogic.swift"
+CASES = ROOT / "clients/ios/Tests/main.swift"
+
+
+class FocusLogicTest(unittest.TestCase):
+    def test_logic_is_pure_and_wired(self):
+        self.assertTrue(LOGIC.exists(), "FocusLogic.swift missing")
+        src = LOGIC.read_text()
+        self.assertNotIn("import UIKit", src)
+        self.assertNotIn("import SwiftUI", src)
+        for name in ("FocusCoverState", "LogLogic", "CanvasLogic"):
+            self.assertIn(name, src)
+        chat = (ROOT / "clients/ios/TmuxWeb/Views/ChatView.swift").read_text()
+        dsh = (ROOT / "clients/ios/TmuxWeb/Views/DSHChatView.swift").read_text()
+        root = (ROOT / "clients/ios/TmuxWeb/Views/RootView.swift").read_text()
+        applog = (ROOT / "clients/ios/TmuxWeb/AppLog.swift").read_text()
+        self.assertIn("FocusCoverState", chat)
+        self.assertIn("FocusCoverState", dsh)
+        self.assertIn("CanvasLogic", root)
+        self.assertIn("LogLogic", applog)
+
+    def test_cases_cover_shipped_bugs(self):
+        self.assertTrue(CASES.exists(), "Tests/main.swift missing")
+        cases = CASES.read_text()
+        for marker in ("flap:", "cover:", "entry:", "refocus:",
+                       "restore:", "log:", "canvas:"):
+            self.assertIn(marker, cases)
+
+    def test_swift_cases_pass(self):
+        swift = shutil.which("swift")
+        if not swift:
+            self.skipTest("no swift toolchain on this host; "
+                          "macOS CI / #614 executes the cases")
+        proc = subprocess.run(
+            [swift, str(LOGIC), str(CASES)],
+            capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("ALL PASS", proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,201 @@
+import Foundation
+
+/// Pure focus/cover/scene decision logic, extracted from
+/// ChatView/DSHChatView after the 0.142/0.143 keyboard
+/// white-screen rounds: every shipped bug here was a state
+/// transition, yet none was testable inside SwiftUI views.
+/// No UIKit/SwiftUI imports — views own FocusState and
+/// applicationState reads, this owns the transitions.
+/// Cases: clients/ios/Tests/main.swift.
+
+enum AppActivity {
+    case active, inactive, background
+
+    /// UIApplication.State raw values: active 0,
+    /// inactive 1, background 2.
+    init(applicationStateRaw raw: Int) {
+        self = raw == 0 ? .active
+            : raw == 1 ? .inactive : .background
+    }
+}
+
+enum RefocusDecision: Equatable {
+    case focus
+    case alreadyFocused
+    case blockedCovered
+    case blockedNotActive
+    case blockedRestorePending
+}
+
+enum CoverRestoreDecision: Equatable {
+    case restoreNow
+    case deferredStillCovered
+    case nothingToRestore
+}
+
+enum RestoreFireDecision: Equatable {
+    case focus
+    case staleGeneration
+    case cancelledNotActive
+    case transferredToCover
+}
+
+struct FocusCoverState {
+    /// External surfaces covering the Chat (sidebar, page
+    /// cover, sheet). Depth, not Bool: sidebar -> settings
+    /// is two covers; closing settings must not uncover
+    /// the still-open sidebar.
+    var coverDepth = 0
+    var resumeAfterCover = false
+    var resumeOnForeground = false
+    var restoreScheduled = false
+    var restoreGeneration = 0
+    var entryFocusPending = false
+
+    /// Refocus is idempotent: already focused never toggles
+    /// (toggling during the IME raise animation blanked
+    /// the keyboard window). Covered / non-active /
+    /// restore-pending all block, remembering intent where
+    /// a later edge can honour it.
+    mutating func refocusDecision(focused: Bool,
+                                  app: AppActivity)
+        -> RefocusDecision {
+        if focused { return .alreadyFocused }
+        if coverDepth > 0 {
+            resumeAfterCover = true
+            return .blockedCovered
+        }
+        if app != .active { return .blockedNotActive }
+        if resumeOnForeground { return .blockedRestorePending }
+        return .focus
+    }
+
+    /// A second resign in a cover chain lands after the
+    /// first already resigned (focused == false); it must
+    /// not overwrite resume=true with false.
+    mutating func coverResign(focused: Bool) {
+        coverDepth += 1
+        resumeAfterCover = resumeAfterCover || focused
+            || entryFocusPending
+        entryFocusPending = false
+    }
+
+    mutating func coverRestore() -> CoverRestoreDecision {
+        if coverDepth > 0 { coverDepth -= 1 }
+        if coverDepth > 0 { return .deferredStillCovered }
+        return resumeAfterCover ? .restoreNow
+            : .nothingToRestore
+    }
+
+    /// Consume only when focus truly lands; a blocked
+    /// restore keeps the intent for the next active edge.
+    mutating func consumeCoverResume() {
+        resumeAfterCover = false
+    }
+
+    /// Exactly one scheduled restore per backgrounding.
+    mutating func scheduleRestore() -> Int? {
+        guard !restoreScheduled else { return nil }
+        restoreScheduled = true
+        restoreGeneration += 1
+        return restoreGeneration
+    }
+
+    /// Cancel without consuming the resume intent: the
+    /// next true active edge reschedules. This is the
+    /// inactive->active->background flap from the 0.142
+    /// log, where the restore fired in the background and
+    /// the IME came back allocated-but-blank.
+    @discardableResult
+    mutating func cancelPendingRestore() -> Bool {
+        guard restoreScheduled else { return false }
+        restoreScheduled = false
+        restoreGeneration += 1
+        return true
+    }
+
+    mutating func restoreFireDecision(generation: Int,
+                                      app: AppActivity)
+        -> RestoreFireDecision {
+        guard generation == restoreGeneration else {
+            return .staleGeneration
+        }
+        restoreScheduled = false
+        guard app == .active else {
+            restoreGeneration += 1
+            return .cancelledNotActive
+        }
+        if coverDepth > 0 {
+            resumeOnForeground = false
+            resumeAfterCover = true
+            return .transferredToCover
+        }
+        resumeOnForeground = false
+        resumeAfterCover = false
+        return .focus
+    }
+}
+
+/// Diagnostic-log sanitize/tail, pure. sanitize caps one
+/// line at 600 chars; applying it to the whole log once
+/// truncated uploads to the oldest 600 chars and destroyed
+/// the decision chain (20261225-211220-c8b95a).
+enum LogLogic {
+    static func sanitizeLine(_ text: String) -> String {
+        var out = text
+        let patterns = [
+            "(?i)bearer\\s+[A-Za-z0-9._~+/=-]+",
+            "(?i)(token|password|secret|api[_-]?key|authorization)"
+                + "\\s*[:=]\\s*\\S+",
+            "[A-Za-z0-9_-]{32,}\\.[A-Za-z0-9_-]{16,}\\.[A-Za-z0-9_-]{16,}",
+        ]
+        for pattern in patterns {
+            out = out.replacingOccurrences(
+                of: pattern, with: "<redacted>",
+                options: .regularExpression)
+        }
+        return String(out.prefix(600))
+    }
+
+    /// Newest lines within the byte budget, order kept.
+    static func reportTail(lines: [String],
+                           maxBytes: Int) -> [String] {
+        var tail: [String] = []
+        var bytes = 0
+        for line in lines.reversed() {
+            bytes += line.utf8.count + 1
+            if bytes > maxBytes { break }
+            tail.append(line)
+        }
+        return tail.reversed()
+    }
+}
+
+/// Canvas transient-offset rules: settled state
+/// (sidebarOpen/page) is the single source; drag offsets
+/// never survive gesture cancellation or rotation.
+enum CanvasLogic {
+    static func snapAfterGestureCancel(dragX: Double) -> Double {
+        _ = dragX
+        return 0
+    }
+
+    static func rotationReset(dragX: Double, pageDragX: Double)
+        -> (dragX: Double, pageDragX: Double) {
+        _ = (dragX, pageDragX)
+        return (0, 0)
+    }
+
+    /// Bounded rubber-band: past either end the canvas
+    /// yields at most 28pt, never a growing white edge.
+    static func canvasOffset(base: Double, dragX: Double,
+                             panelW: Double) -> Double {
+        let raw = base + dragX
+        func rubber(_ over: Double) -> Double {
+            28 * over / (over + 56)
+        }
+        if raw < 0 { return -rubber(-raw) }
+        if raw > panelW { return panelW + rubber(raw - panelW) }
+        return raw
+    }
+}

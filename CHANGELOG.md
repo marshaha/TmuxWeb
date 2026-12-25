@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.144.0
+
+- 测试补强（用户指出用例不足）：焦点/cover/scene 状态机抽成纯逻辑 `FocusLogic.swift`（无 UIKit/SwiftUI），Chat/DSH 两 composer、AppLog sanitize/tail、画布 rubber-band/手势取消吸附/旋转清 transient 全部走同一决策函数。回归用例 `clients/ios/Tests/main.swift` 覆盖已发货白屏根因：inactive→active→background flap restore 取消且意图 rearm、cover 嵌套二次 resign 不覆盖 resume、covered entry 不聚焦、refocus 非 active 拦截且已聚焦幂等、restore 被 cover 转交、日志逐行 sanitize 保留最新不截断、画布取消吸附与旋转清 offset。macOS CI（ios.yml）与 #614 执行 Swift 用例，robo/Linux 回归以 `tests/test_ios_focus_logic.py` 守逻辑纯度与接线不回退。行为不变，无新增轮询/渲染。
+
 ## 0.143.0
 
 - 输入法白屏剩余根因正面修复（真机日志 20261225-215835 决策链）：① 前台 restore 触发时 scenePhase 闭包读数滞后——app 已 background 仍聚焦、键盘在后台升起，回来安全区预留但 IME 窗口未渲染。修：restore/refocus 一律以 UIApplication.applicationState==.active 为准，inactive/background 边取消 pending restore（bump generation）并 rearm，resume 标志只在真触发时消费，fire 时非 active 记 restore-cancelled 并保留意图等下次真 active。② cover 状态无单一真相——sidebar resign 后 settings 二次 resign 把 resumeAfterCover true 覆盖成 false，且 Chat entry onAppear 直达聚焦绕过 cover、键盘升到设置页上。修：coverDepth 单一真相（resign 增、restore 减，sidebar->settings 嵌套关闭内层不揭外层），covered 时 entry/refocus 不聚焦并记 covered-block、意图留待最终 uncover，二次 resign 不覆盖 resume=true；restore 窗口内被 cover 时意图转交 cover restore。DSH composer 同步同一所有权（entry/focusTick/send/cover/foreground restore 全走守卫 refocus）。无自恢复 toggle、无新增轮询，性能零增量。

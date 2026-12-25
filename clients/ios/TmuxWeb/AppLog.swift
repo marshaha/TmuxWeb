@@ -47,19 +47,7 @@ enum AppLog {
     /// Strip anything credential-shaped before it can reach
     /// disk or the server.
     static func sanitize(_ text: String) -> String {
-        var out = text
-        let patterns = [
-            "(?i)bearer\\s+[A-Za-z0-9._~+/=-]+",
-            "(?i)(token|password|secret|api[_-]?key|authorization)"
-                + "\\s*[:=]\\s*\\S+",
-            "[A-Za-z0-9_-]{32,}\\.[A-Za-z0-9_-]{16,}\\.[A-Za-z0-9_-]{16,}",
-        ]
-        for pattern in patterns {
-            out = out.replacingOccurrences(
-                of: pattern, with: "<redacted>",
-                options: .regularExpression)
-        }
-        return String(out.prefix(600))
+        LogLogic.sanitizeLine(text)
     }
 
     /// Barrier: all queued writes land on disk before an
@@ -105,14 +93,8 @@ enum AppLog {
         flush()
         let lines = readAll().split(separator: "\n")
             .map { sanitize(String($0)) }
-        var tail: [String] = []
-        var bytes = 0
-        for line in lines.reversed() {
-            bytes += line.utf8.count + 1
-            if bytes > 256 * 1024 { break }
-            tail.append(line)
-        }
-        return header + "\n" + tail.reversed()
-            .joined(separator: "\n")
+        let tail = LogLogic.reportTail(lines: lines,
+                                       maxBytes: 256 * 1024)
+        return header + "\n" + tail.joined(separator: "\n")
     }
 }
