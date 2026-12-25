@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.147.0
+
+- muse-harness gateway 模式整合（用户提供解析方案 muse-side-chat.js，入库 clients/muse-link/harness/）：Playwright persistent profile 登录后 evaluate 注入，页面 gateway chat.stream + 新 session_id UUID 创建 side chat 原生 user 轮次、sendSideChat 续发、sessions.list 列举，替代 DOM 点击（--mode dom 保留兜底）。回复捕获探 history 类 gateway 方法（probe 枚举方法名、waitForReply 轮询），DOM 文本 diff 兜底；serve 接口不变（POST /send 兼容 chat_title，新增 session_id）。护栏不变：DISABLED 停用、凭据不读不存、试验 chat 先行、生产通道不动。JS 10 测试 + Python 单测。
+
 ## 0.146.0
 
 - Muse scope 默认策略收紧：新注册 Muse 必须在 `hello.scopes` 声明四级 scope（`chat/delegate/delegate_out/files`），未声明回 `error{code:"scope_required"}` 并以 4403 关闭、不入 registry；声明含未知 scope/类型错误回 `scope_invalid`。已注册 legacy（scope 字段出现前持久化的行）保留全开，`scopes_source:"legacy_default_open"` 暴露于 registry/hello_ok，未声明 hello 记审计 `legacy_default_open` + 警告日志；主人 `PUT /api/muse/muses/{id}/scopes` overrides 可收紧 legacy/declared。undeclared 占位行生效 scope 全关（发送/文件/委派回 `403 scope_denied`），daemon 声明后转 `declared`。daemon 已同步声明（`MUSE_LINK_SCOPES` 可调）。
