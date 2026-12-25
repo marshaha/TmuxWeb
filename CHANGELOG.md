@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.133.0
+
+- Muse 会话附件双向（虚拟会话与 Side Chat 通道均支持）：Web/iOS composer「+」上传图片/文件（单文件 ≤32MiB、每消息 ≤8 个、分片上传），服务端存档并在历史中预览/下载；prompt 帧带附件元数据，daemon 用 link token 拉取、验 sha256 后落到对应通道 attachments 目录，inbox JSON 列本地路径供 agent 读图/读文件，校验失败 fail-closed 明确 error。离线排队附件随 prompt 持久化、上线投递。
+- agent 回复可回传文件（outbox done JSON 信封 attachments 路径清单），daemon 上传服务端存档，历史渲染图片预览/文件下载 chip；主动 send 同样支持。跨 session 附件隔离、文件名消毒防穿越、done 附件 sha 不符拒绝并在文本提示。
+- daemon 声明 attachments=True（files 仍 False，文件管理下一版）；旧 daemon caps 不变、UI 不渲染附件入口。
+
 ## 0.132.0
 
 - Muse 通道预创建池：channel.create 由 daemon 原子领取预建 pooled side chat 通道秒回，零 agent 中转、不唤醒任何现有对话；池目标 3，低于水位异步补池（控制 agent 只做补池与改名维护），池空请求排队等待补池自动完成。pooled 通道不广告、服务端不建会话。

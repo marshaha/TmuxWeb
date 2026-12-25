@@ -106,7 +106,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
         + (row.error ? (row.text ? '\n\n' : '') + '⚠ ' + row.error : '');
       return [key,{id:harnessOf(id)+'-'+key,messageId:row.id,role:row.role,
         timestamp:row.at ?? row.time ?? row.timestamp,
-        text,files:row.files,seq:row.seq,failed:!!row.failed||!!row.error}];
+        text,files:row.files,seq:row.seq,failed:!!row.failed||!!row.error,
+        attachments:Array.isArray(row.attachments)?row.attachments:undefined}];
     };
     source.onmessage=event=>{
       if(harnessStream!==source || state.selected!==id)return;
@@ -181,6 +182,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     let attempt=harnessAttempts.get(id);
     const files=composerFiles?.snapshot() || [];
     if(files.length && !capsOf(state.panes.find(x=>x.id===id)).attachments){setSendState('此对话不支持附件','bad');return;}
+    if(musePane(id) && files.length>8){setSendState('每条消息最多 8 个附件，请移除多余附件','bad');return;}
     if((!harnessReady && !musePane(id)) || attempt?.busy || files.some(f=>!f.receipt || f.pane!==id) || (!text.trim() && !files.length))return;
     const receipts=files.map(f=>f.receipt);
     const signature=JSON.stringify(receipts);
@@ -220,10 +222,20 @@ import {marked} from '/assets/marked.esm.js?v=1';
     composerFiles=window.TmuxFiles.mount({
       strip:$('uploads'),button:$('attach'),picker:$('upload-input'),drop:document.querySelector('.composer'),
       pane:()=>state.selected||'',path:()=>panePathOf(state.selected||''),
-      nativeUpload:pane=>dshPane(pane)?item=>{
+      // harness 原生附件（dsh / Muse 同一分片协议）：PUT
+      // /api/<provider>/sessions/<sid>/uploads/<token>?name&offset&total，
+      // 完成回 {receipt}，发送时 receipts 透传（postHarnessRaw）。
+      // Muse 单文件上限 32MiB，超限在上传前拦下（push 的 catch 会
+      // 把这条标成失败并提示）；入口显隐由 caps.attachments 门控。
+      // Muse fail-closed：caps.attachments 为假（旧 daemon）时
+      // 粘贴/拖拽也不发起上传；dsh 保持原有行为。
+      nativeUpload:pane=>harnessPane(pane)
+        && !(musePane(pane) && !capsOf(state.panes.find(x=>x.id===pane)).attachments)?item=>{
+        if(musePane(pane) && (item.file?.size ?? item.size)>32*1024*1024)
+          throw Error('单个附件不能超过 32 MiB');
         item.token ||= randomId();
-        return {headers:{'X-Tmuxweb-Dsh':'chat'},chunkUrl:(offset,total)=>
-          dshEndpoint(pane)+'/uploads/'+item.token+'?'+new URLSearchParams({name:item.name,offset,total})};
+        return {headers:{[harnessHeader(pane)]:'chat'},chunkUrl:(offset,total)=>
+          harnessEndpoint(pane)+'/uploads/'+item.token+'?'+new URLSearchParams({name:item.name,offset,total})};
       }:null,
       onError:message=>showError(message),
       onBusy:busy=>{if(harnessPane(state.selected)){syncSendButton();return;}const send=$('send');if(send)send.disabled=!state.selected||busy;},
@@ -3812,7 +3824,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     $('main').toggleAttribute('data-cap-attachments',state.selectedCaps.attachments);
     $('main').toggleAttribute('data-cap-model-switch',state.selectedCaps.model_switch);
     $('main').toggleAttribute('data-cap-translate',state.selectedCaps.translate);
-    $('attach').title=state.selectedCaps.attachments?(dshPane(id)?'添加附件到当前 dsh 对话':'添加附件（存到 pane 目录下的 upload_files）'):'此对话不支持附件';
+    $('attach').title=state.selectedCaps.attachments?(harnessPane(id)?'添加附件到当前 '+harnessLabel(id)+' 对话':'添加附件（存到 pane 目录下的 upload_files）'):'此对话不支持附件';
     applyViewMode(defaultPaneMode(id,mode));
     if(remember){state.wantedPane=null;state.wantedMode=null;rememberPane(id);}
     $('main').toggleAttribute('data-chat-empty',!id);trackWorkspaceTab(fromTab!=='pointer');showOutbound([],[],0);state.stateAt=0;state.transcriptSession=null;state.hibernated=false;refreshPaneStates();state.transcriptProvider='';syncNativeForm();if(window.TmuxPrompt)TmuxPrompt.refresh();state.transcriptMtime=null;state.transcriptSession=null;state.transcriptSig=null;state.transcriptMessages=[];state.transcriptLimit=TRANSCRIPT_PAGE;state.hasMore=false;state.loadingEarlier=false;state.waiting=false;state.waitingSince=null;$('transcript').classList.remove('active');syncProgress();if(state.filesPane&&state.filesPane!==id){state.filesPane=null;state.filesData=null;state.filesPath=null;$('file-list').innerHTML='';showPath('');state.filesPicked.clear();syncFileSelection();$('file-host').textContent='';$('file-host').hidden=true;setFileStatus('');}renderList();term.textContent='';$('transcript-messages').innerHTML='';state.renderedMessages=new Map();$('message-shell').hidden=!id;$('empty').style.display=id?'none':'grid';input.disabled=!id;send.disabled=!id;if($('inspect-interaction'))$('inspect-interaction').disabled=!id;input.value=id?(state.drafts.get(id)||''):'';$('status-dot').className='status-dot';$('status-text').textContent=id?'连接中…':'未连接';if(!id){paintChatTitle();paintChatLanding();$('selected-title').textContent='选择一个会话';document.title='Tmux Chat';$('selected-number').hidden=true;$('selected-sub').textContent='从左侧选择 tmux pane';syncFavButton();const ab=$('agents-button');if(ab)ab.disabled=true;if(window.TmuxAgents)TmuxAgents.close();
@@ -4082,6 +4094,28 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }).join('');
     return node;
   }
+  // harness 历史附件 [{id,name,mime,size,sha256}]（user / assistant
+  // 都可能带）：图片缩略图预览、文件 chip（名+大小），都指向
+  // GET /api/<provider>/sessions/<sid>/attachments/<aid>（owner 鉴权，
+  // 图片 inline）。样式复用 upload-cards 的 upload-grid/thumb/file。
+  const ATTACHMENT_IMAGE_MIMES=new Set(['image/png','image/jpeg','image/gif','image/webp','image/avif','image/bmp']);
+  function harnessAttachmentsHtml(message){
+    const list=Array.isArray(message.attachments)?message.attachments:[];
+    if(!list.length || !harnessPane(state.selected))return '';
+    const items=list.filter(att=>att && att.id!=null && att.id!=='').map(att=>{
+      const name=String(att.name||'附件');
+      const href=harnessEndpoint(state.selected)+'/attachments/'+encodeURIComponent(att.id);
+      if(ATTACHMENT_IMAGE_MIMES.has(String(att.mime||'').toLowerCase()))
+        return `<a class="upload-thumb" href="${esc(href)}" target="_blank" rel="noopener" title="${esc(name)}">`
+          +`<img src="${esc(href)}" alt="${esc(name)}" loading="lazy" decoding="async"`
+          +` onerror="this.closest('.upload-thumb').classList.add('broken')"></a>`;
+      const size=att.size!=null?formatSize(Number(att.size)||0):'';
+      return `<a class="upload-file" href="${esc(href)}" download="${esc(name)}" title="${esc(name)}">`
+        +`<svg class="ico"><use href="#i-file"/></svg><span>${esc(name)}</span>`
+        +(size?`<span style="color:var(--muted);flex:none">${esc(size)}</span>`:'')+'</a>';
+    }).join('');
+    return items?`<div class="upload-grid">${items}</div>`:'';
+  }
   function transcriptBubble(message, plain=false, receipt='', call=null, wire=null){
     if(call){
       const label=call.return_state==='received'?'发送方已接收回复':call.relay_ask && call.status==='ok'?'已回复':call.status==='timeout'?'等待超时':call.received_at?'目标会话已接收':(call.status==='error'?'发送失败':'尚未确认接收');
@@ -4122,9 +4156,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
       return `<article class="chat-message user" data-id="${esc(message.id)}"><div class="chat-user-wrap incoming-relay">${card}${copy}</div></article>`;
     }
     const text=plain?`<pre class="plain-message">${htmlEscape(String(message.text||''))}</pre>`:null;
+    const attachments=harnessAttachmentsHtml(message);
     return message.role==='user'
-      ? `<article class="chat-message user" data-id="${esc(message.id)}"><div class="chat-user-wrap"><div class="chat-bubble">${text??userBubbleHtml(message)}</div>${receipt?`<span class="message-delivery sent">${receipt}</span>`:''}${copy}</div></article>`
-      : `<article class="chat-message assistant" data-id="${esc(message.id)}"><div class="assistant-body">${text??markdown(message.text)}${copy}</div></article>`;
+      ? `<article class="chat-message user" data-id="${esc(message.id)}"><div class="chat-user-wrap"><div class="chat-bubble">${text??userBubbleHtml(message)}${attachments}</div>${receipt?`<span class="message-delivery sent">${receipt}</span>`:''}${copy}</div></article>`
+      : `<article class="chat-message assistant" data-id="${esc(message.id)}"><div class="assistant-body">${text??markdown(message.text)}${attachments}${copy}</div></article>`;
   }
   // Borrowed from Open WebUI (src/lib/components/chat/Messages/Markdown.svelte:121):
   // while streaming, marked parses at most once per animation frame — every
@@ -4252,6 +4287,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const senderCall=message.senderCall || (message===relayView?.sender?relayView.call:null);
       const wire=wireTurns.get(source);
       const revision=[message.role,message.timestamp,message.text,message.files,original,receipt,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.received_at,senderCall?.status,senderCall?.return_state,senderCall?.progress,message.relay_return?.id, message.relay_return?.body, message.relay_receipt?.id, message.relay_receipt?.task_stage, senderCall?.task_stage,
+        message.attachments?JSON.stringify(message.attachments):null,
         message.relay_receipt && relayPaneLabel(message.relay_receipt.parent),
         message.relay_receipt && relayPaneLabel(message.relay_receipt.child)];
       // Avoid building a huge Markdown tree before the DOM budget can apply.
@@ -5705,6 +5741,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(typed.length>16000){setSendState('单条翻译最多 16000 字','bad');return;}
     if(harness&&((!harnessReady&&!musePane(pane))||harnessAttempts.get(pane)?.busy||
       composerFiles?.snapshot().some(f=>!f.receipt||f.pane!==pane)))return;
+    if(musePane(pane) && (composerFiles?.count()||0)>8){setSendState('每条消息最多 8 个附件，请移除多余附件','bad');return;}
     const files=takeAttachments();
     const display=prompt?prompt+'\n\n'+typed:typed;
     const direct={key,typed,display,prompt:harness?'':prompt,
