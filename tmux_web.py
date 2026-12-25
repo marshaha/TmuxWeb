@@ -10402,6 +10402,8 @@ def create_app(
         require_auth(request)
         provider = request.scope["route"].path.rsplit("/", 1)[-1].removesuffix("-mode")
         ref = resolve_pane_ref(pane_id)
+        if not PANE_RE.fullmatch(ref):
+            raise HTTPException(409, "请在所属主机切换界面")
         # Never silently hide the switch: ineligible sessions still
         # report current mode + the concrete reason (old managed
         # process, non-local, busy, draft...) for the model sheet.

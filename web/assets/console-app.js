@@ -76,7 +76,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   async function loadInterfaceDefaults(){
     try{const data=await api('/api/prefs');
       applyInterfaceDefaults((data&&data.prefs||{}).interface_defaults);}catch{/* 用缓存的默认 */}}
-  window.addEventListener('tmuxweb:interface-defaults',event=>applyInterfaceDefaults(event.detail));
+  window.addEventListener?.('tmuxweb:interface-defaults',event=>applyInterfaceDefaults(event.detail));
   // 当前会话的界面模式显示：knownInterfaceModes 是最近一次 GET/POST 确认的模式，
   // pane 数据里的 interface_revision 变了（其他端切换的 mode_changed 广播经既有
   // hosts 轮询带回来）就刷新显示，不另起轮询。

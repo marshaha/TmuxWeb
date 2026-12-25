@@ -1,7 +1,7 @@
 """Native Hermes gateway delivery and exact Kimi ACP restoration, no external clients."""
 import sys
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import hermes_forms
 import kimi_acp
@@ -115,11 +115,13 @@ class InterfaceApiTests(unittest.TestCase):
              patch.object(self.app.tmux,"_run") as run, patch("tmux_web.gateway_delivery") as probe:
             self.assertEqual(self.client.get(url).json()["mode"],"native")
             self.assertEqual(self.client.post(url,json=dict(self.body,child=99)).status_code,409)
-            run.assert_not_called()
+            # only the gateway-default option read, no writes yet
+            self.assertTrue(all(c.args[0] == "show-options" for c in run.call_args_list))
+            run.reset_mock()
             probe.assert_not_called()
             self.assertEqual(self.client.post(url,json=self.body).status_code,200)
             self.pane["hermes_gateway"] = tmux_web.gateway_key("session_example")
-            run.assert_called_once_with("set-option","-p","-t","%4","@tmuxweb_hermes_gateway",self.pane["hermes_gateway"])
+            self.assertIn(call("set-option","-p","-t","%4","@tmuxweb_hermes_gateway",self.pane["hermes_gateway"]), run.call_args_list)
             self.assertEqual(self.client.post(url,json=dict(self.body,mode="native")).status_code,200)
             probe.assert_called_once()
             self.assertEqual(run.call_args.args[-1],"")

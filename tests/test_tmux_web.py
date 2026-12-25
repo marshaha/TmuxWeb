@@ -2311,7 +2311,7 @@ class TmuxWebTests(unittest.TestCase):
             "model_label": True, "model_switch": True,
             "attachments": True, "files": True, "queue": True,
             "interrupt": True, "prompt_card": True, "rename": True,
-            "archive": False,
+            "archive": False, "interface_revision": 0,
             "multiface": {"faces": ["web", "ios", "terminal"], "terminal": "control",
                           "queue": False, "steer": False, "approval": "terminal",
                           "events": "transcript", "attach": "tui_only"}})
