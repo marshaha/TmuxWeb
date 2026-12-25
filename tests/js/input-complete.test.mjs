@@ -28,7 +28,10 @@ function grab(name) {
   throw new Error(`unbalanced ${name}`);
 }
 
+const capsSrc = page.slice(page.indexOf('  const CAP_KEYS='),
+  page.indexOf('  let harnessStream'));
 const pureSrc = [
+  capsSrc,
   grab('matchInputCompletion'),
   grab('dshPane'),
   grab('filterPaneCompletions'),
@@ -72,9 +75,9 @@ test('match: only the word under the cursor counts', () => {
 });
 
 const PANES = [
-  { id: '%1', title: 'claude 助手', target: '%1', command: 'claude', number: 1 },
-  { id: '%2', title: 'codex 任务', target: '%2', command: 'codex', number: 2 },
-  { id: '%3', title: 'shell', target: '%3', command: 'zsh', number: 3 },
+  { id: '%1', title: 'claude 助手', target: '%1', command: 'claude', number: 1, capabilities: { handoff_target: true } },
+  { id: '%2', title: 'codex 任务', target: '%2', command: 'codex', number: 2, capabilities: { handoff_target: true } },
+  { id: '%3', title: 'shell', target: '%3', command: 'zsh', number: 3, capabilities: {} },
   { id: null, title: 'ghost', target: '?', command: 'x', number: 9 },
 ];
 
@@ -93,10 +96,10 @@ test('filterPaneCompletions: matches title, command, number and #number', () => 
 });
 
 test('addressing ranks shared projects first and limits routing to other agents', () => {
-  const rows = [...PANES, {id:'dsh:one',provider:'dsh',title:'Web Chat'}, {id:'node~%1',number:1,prefix:'robo',host_name:'远端',provider:'kimi',custom_name:'回归机'}];
+  const rows = [...PANES, {id:'dsh:one',provider:'dsh',title:'Web Chat',capabilities:{handoff_target:false}}, {id:'muse:main',provider:'muse',title:'巨妍',capabilities:{handoff_target:true}}, {id:'node~%1',number:1,prefix:'robo',host_name:'远端',provider:'kimi',custom_name:'回归机',capabilities:{handoff_target:true}}];
   const projects = new Map([['%2',['alpha','beta']],['node~%1',['beta']]]);
   const find = query => filterPaneCompletions(rows, query, '%2', projects, true).map(p=>p.id);
-  assert.deepEqual(find(''), ['node~%1','%1']);
+  assert.deepEqual(find(''), ['node~%1','%1','muse:main']);
   for (const query of ['beta','远端','回归机','robo#1']) assert.deepEqual(find(query), ['node~%1']);
 });
 
@@ -135,6 +138,7 @@ test('applyCompletion: replaces only the token, keeps the rest, moves the caret'
 // ---- wiring: acceptInputComplete with stubbed DOM/state ----
 
 const wiringSrc = [
+  capsSrc,
   'let completeMatch=null,completeItems=[],completeIndex=0,completeOpen=false,completeSuppressed=false;',
   grab('matchInputCompletion'),
   grab('dshPane'),
@@ -225,7 +229,7 @@ test('accept: the completion never calls the send path', () => {
 // ---- message actions: resend button ----
 
 const clockSource = page.slice(page.indexOf('  const clockTime='), page.indexOf('  function transcriptBubble('));
-const bubbleSrc = [grab('messageDate'), clockSource, grab('esc'), grab('msgResendButton'), grab('transcriptBubble')].join('\n');
+const bubbleSrc = [capsSrc, 'const state={selectedCaps:{translate:true}};', grab('messageDate'), clockSource, grab('esc'), grab('msgResendButton'), grab('transcriptBubble')].join('\n');
 const bubble = new Function(
   'markdown', 'userBubbleHtml',
   bubbleSrc + '\nreturn transcriptBubble;',
