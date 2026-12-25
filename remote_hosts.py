@@ -3257,7 +3257,8 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         return False
 
     def send(self, pane_id: str, text: str, submit: bool = True, pane: dict | None = None,
-             tries: int = 5, submit_delay: float | None = None) -> bool:
+             tries: int = 5, submit_delay: float | None = None,
+             source: str = "web", client_id: str | None = None) -> bool:
         """Paste text into a remote pane and, when asked, press Enter until it submits.
 
         Returns True when the text is in (and, for submit, no longer sitting in

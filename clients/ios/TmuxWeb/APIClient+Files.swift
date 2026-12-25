@@ -56,7 +56,7 @@ extension APIClient {
     }
 
     func extSend<T: Decodable>(_ req: URLRequest) async throws -> T {
-        let (data, response) = try await extSession.data(for: req)
+        let (data, response) = try await APIClient.loggedData(extSession, req)
         try extCheck(response, data: data)
         do {
             return try JSONDecoder().decode(T.self, from: data)
@@ -74,12 +74,12 @@ extension APIClient {
     }
 
     func extSendVoid(_ req: URLRequest) async throws {
-        let (data, response) = try await extSession.data(for: req)
+        let (data, response) = try await APIClient.loggedData(extSession, req)
         try extCheck(response, data: data)
     }
 
     func extSendData(_ req: URLRequest) async throws -> Data {
-        let (data, response) = try await extSession.data(for: req)
+        let (data, response) = try await APIClient.loggedData(extSession, req)
         try extCheck(response, data: data)
         return data
     }
@@ -273,7 +273,7 @@ extension APIClient {
                         URLQueryItem(name: "total", value: String(data.count)),
                         URLQueryItem(name: "token", value: token)],
                 rawBody: chunk)
-            let (respData, response) = try await extSession.data(for: req)
+            let (respData, response) = try await APIClient.loggedData(extSession, req)
             if let http = response as? HTTPURLResponse, http.statusCode == 409 {
                 // Server reports how much of the .part file it actually
                 // has; resume from there.
@@ -402,7 +402,7 @@ extension APIClient {
             query: [URLQueryItem(name: "path", value: path)],
             headers: museFilesHeaders)
         req.setValue("bytes=0-\(limit - 1)", forHTTPHeaderField: "Range")
-        let (data, response) = try await extSession.data(for: req)
+        let (data, response) = try await APIClient.loggedData(extSession, req)
         try extCheck(response, data: data)
         if let http = response as? HTTPURLResponse, http.statusCode == 206 {
             if let range = http.value(forHTTPHeaderField: "Content-Range"),
@@ -454,7 +454,7 @@ extension APIClient {
                         URLQueryItem(name: "total", value: String(data.count))],
                 rawBody: data.subdata(in: offset..<end),
                 headers: museFilesHeaders)
-            let (respData, response) = try await extSession.data(for: req)
+            let (respData, response) = try await APIClient.loggedData(extSession, req)
             if let http = response as? HTTPURLResponse, http.statusCode == 409 {
                 let object = try? JSONSerialization.jsonObject(with: respData)
                 let bodyOffset = (object as? [String: Any])?["offset"] as? Int

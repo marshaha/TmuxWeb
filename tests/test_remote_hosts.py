@@ -2027,6 +2027,14 @@ class SSHRunnerSendTests(unittest.TestCase):
             self.assertTrue(runner.send("%9", "hello world", False))
         self.assertEqual(self.presses(runner), [])
 
+    def test_accepts_source_and_client_id_like_local_transport(self):
+        # Regression: send_input passes source/client_id to every transport;
+        # SSHRunner rejected them, so remote panes 500'd while terminal worked.
+        runner = self.Runner(["❯ hello world\n", ""])
+        with patch("remote_hosts.time.sleep"):
+            self.assertTrue(runner.send("%9", "hello world", True,
+                                        source="ios", client_id="c-1"))
+
 
 class SSHRunnerFingerprintWindowTests(unittest.TestCase):
     """Same multi-line prompt window case as FingerprintWindowTests, remote side.

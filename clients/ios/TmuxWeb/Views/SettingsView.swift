@@ -646,6 +646,8 @@ struct LogFeedbackView: View {
     @State private var busy = false
     @State private var notice: String?
     @State private var error: String?
+    @State private var logID: String?
+    @State private var copied = false
 
     var body: some View {
         List {
@@ -676,7 +678,29 @@ struct LogFeedbackView: View {
                      + "不含 token 与消息全文，上传与分享前都会脱敏。"
                      + "白屏复现后先来这里一键上传，再把返回的日志编号发给开发者。")
             }
-            if let notice {
+            if let logID {
+                Section {
+                    Button {
+                        UIPasteboard.general.string = logID
+                        copied = true
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("已上传，日志编号（点按复制）")
+                                    .foregroundStyle(.green)
+                                Text(logID).font(.body.monospaced())
+                                    .foregroundStyle(.primary)
+                            }
+                            Spacer()
+                            Image(systemName: copied ? "checkmark.circle.fill" : "doc.on.doc")
+                                .foregroundStyle(copied ? .green : .secondary)
+                        }
+                    }
+                    if copied {
+                        Text("已复制").foregroundStyle(.green)
+                    }
+                }
+            } else if let notice {
                 Section { Text(notice).foregroundStyle(.green) }
             }
             if let error {
@@ -704,7 +728,9 @@ struct LogFeedbackView: View {
         defer { busy = false }
         do {
             let id = try await api.uploadClientLog(AppLog.report())
-            notice = "已上传，日志编号 \(id)"
+            logID = id
+            copied = false
+            notice = nil
             error = nil
             AppLog.log("feedback", "uploaded id=\(id)")
             preview = AppLog.readAll()

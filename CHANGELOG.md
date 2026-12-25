@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.148.0
+
+- 修远程 pane Chat 发送 500：0.140.0 ACP 多面给 send_input 加 source/client_id 后，SSHRunner.send 未同步签名，远程主机 pane 发送抛 TypeError（终端正常、本地 pane 正常）。SSHRunner 对齐本地 transport 签名。全局未处理异常返回脱敏可读详情（异常类型+消息，路径/凭据/长串打码）并记 traceback，不再「500 无详情」。iOS 日志补网络决策链（方法/路径/状态码/耗时/错误详情，脱敏；写请求与失败全记、成功 GET 仅慢请求），日志编号点按复制+已复制反馈。
+
 ## 0.147.0
 
 - muse-harness gateway 模式整合（用户提供解析方案 muse-side-chat.js，入库 clients/muse-link/harness/）：Playwright persistent profile 登录后 evaluate 注入，页面 gateway chat.stream + 新 session_id UUID 创建 side chat 原生 user 轮次、sendSideChat 续发、sessions.list 列举，替代 DOM 点击（--mode dom 保留兜底）。回复捕获探 history 类 gateway 方法（probe 枚举方法名、waitForReply 轮询），DOM 文本 diff 兜底；serve 接口不变（POST /send 兼容 chat_title，新增 session_id）。护栏不变：DISABLED 停用、凭据不读不存、试验 chat 先行、生产通道不动。JS 10 测试 + Python 单测。

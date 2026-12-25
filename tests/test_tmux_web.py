@@ -7323,3 +7323,14 @@ class GitWorkspaceTests(unittest.TestCase):
         self.assertEqual(payload["branch"], "wt/task1")
         trees = self.client.get("/api/panes/%254/git").json()["worktrees"]
         self.assertEqual(sorted(item["branch"] for item in trees), ["main", "wt/task1"])
+
+
+class SanitizedErrorDetailTests(unittest.TestCase):
+    def test_500_detail_readable_and_redacted(self):
+        exc = TypeError("SSHRunner.send() got an unexpected keyword argument 'source' "
+                        "token=supersecretvalue /home/congyong/workspace/TmuxWeb/tmux_web.py")
+        detail = tmux_web.sanitized_error_detail(exc)
+        self.assertIn("TypeError", detail)
+        self.assertIn("unexpected keyword argument 'source'", detail)
+        self.assertNotIn("supersecretvalue", detail)
+        self.assertNotIn("/home/congyong", detail)

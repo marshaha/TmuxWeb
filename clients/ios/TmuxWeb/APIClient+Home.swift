@@ -58,7 +58,7 @@ extension APIClient {
     }
 
     func twSend<T: Decodable>(_ req: URLRequest) async throws -> T {
-        let (data, response) = try await BatchCSession.shared.data(for: req)
+        let (data, response) = try await APIClient.loggedData(BatchCSession.shared, req)
         try twCheck(response, data: data)
         do {
             return try JSONDecoder().decode(T.self, from: data)
@@ -76,7 +76,7 @@ extension APIClient {
     }
 
     func twSendVoid(_ req: URLRequest) async throws {
-        let (data, response) = try await BatchCSession.shared.data(for: req)
+        let (data, response) = try await APIClient.loggedData(BatchCSession.shared, req)
         try twCheck(response, data: data)
     }
 

@@ -74,8 +74,42 @@ final class APIClient {
         return req
     }
 
+
+    /// Network decision chain for diagnostics: method/path/status/ms,
+    /// no query, headers, or body. Mutations and failures always log;
+    /// successful GETs only when slow, to avoid flooding the ring.
+    func dataLogged(_ req: URLRequest) async throws -> (Data, URLResponse) {
+        try await Self.loggedData(session, req)
+    }
+
+    static func loggedData(_ session: URLSession, _ req: URLRequest) async throws -> (Data, URLResponse) {
+        let start = Date()
+        let method = req.httpMethod ?? "GET"
+        let path = req.url?.path ?? "?"
+        do {
+            let (data, response) = try await session.data(for: req)
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if method != "GET" || status >= 400 || ms > 2000 {
+                var line = "\(method) \(path) -> \(status) \(ms)ms"
+                if status >= 400 {
+                    let object = try? JSONSerialization.jsonObject(with: data)
+                    if let detail = (object as? [String: Any])?["detail"] as? String {
+                        line += " detail=\(String(detail.prefix(160)))"
+                    }
+                }
+                AppLog.log("net", line)
+            }
+            return (data, response)
+        } catch {
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            AppLog.log("net", "\(method) \(path) -> error \(ms)ms \(error.localizedDescription.prefix(160))")
+            throw error
+        }
+    }
+
     private func send<T: Decodable>(_ req: URLRequest) async throws -> T {
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await dataLogged(req)
         try check(response, data: data)
         do {
             return try JSONDecoder().decode(T.self, from: data)
@@ -95,7 +129,7 @@ final class APIClient {
     }
 
     private func sendVoid(_ req: URLRequest) async throws {
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await dataLogged(req)
         try check(response, data: data)
     }
 
@@ -124,7 +158,7 @@ final class APIClient {
             let password = config.credential.addingPercentEncoding(
                 withAllowedCharacters: .alphanumerics) ?? config.credential
             req.httpBody = Data("password=\(password)&next=/".utf8)
-            let (data, response) = try await session.data(for: req)
+            let (data, response) = try await dataLogged(req)
             // Success is a 303 to / which URLSession follows to the
             // console page (200 HTML). Wrong password is 401.
             try check(response, data: data)
