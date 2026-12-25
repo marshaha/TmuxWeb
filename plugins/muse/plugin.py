@@ -128,6 +128,36 @@ def chat_capabilities(declared):
     return caps
 
 
+# Four-level delegation scopes (protocol v0, now server fields). A daemon
+# declares them in hello.scopes (dict or list); the owner may override any
+# of them per Muse (PUT /api/muse/muses/{id}/scopes, persisted, audited)
+# and the override wins over the declaration. A legacy daemon that
+# declares nothing keeps today's behaviour (all on) so production links
+# do not break on upgrade; declaring a scope false is what turns it off.
+#   chat         owner Chat prompts reach this Muse's sessions
+#   delegate     other agents may relay ask/message into its sessions
+#   delegate_out this Muse may initiate delegation to other agents
+#   files        session files + link attachment transfer
+SCOPE_KEYS = ("chat", "delegate", "delegate_out", "files")
+LEGACY_SCOPES = {key: True for key in SCOPE_KEYS}
+# Daemons ping every 20s; three missed pings (plus slack) is a half-open
+# link, not a slow one. Config heartbeat_timeout_s overrides (5..3600).
+HEARTBEAT_TIMEOUT_S = 75.0
+AUDIT_MAX = 500
+
+
+def clean_scopes(declared):
+    """Normalize hello/config scopes to {key: bool} or None if undeclared."""
+    if isinstance(declared, dict):
+        picked = {key: bool(declared[key]) for key in SCOPE_KEYS
+                  if key in declared}
+        return picked or None
+    if isinstance(declared, (list, tuple)):
+        named = {str(item) for item in declared}
+        return {key: key in named for key in SCOPE_KEYS}
+    return None
+
+
 class Prompt(BaseModel):
     id: UUID4
     # Empty text is allowed when the message carries attachments; the
@@ -186,6 +216,19 @@ class FileMkdir(BaseModel):
     path: str = Field(max_length=4096)
 
 
+class ScopeUpdate(BaseModel):
+    # Partial: only the named scopes change. delegate_out is the switch
+    # the acceptance matrix asked for; the other three ride along.
+    chat: bool | None = None
+    delegate: bool | None = None
+    delegate_out: bool | None = None
+    files: bool | None = None
+
+
+class ShareUpdate(BaseModel):
+    shared: bool
+
+
 class Courier:
     """What the relay needs from a pane, for a chat that has no terminal: deliver one message."""
 
@@ -233,6 +276,8 @@ class MuseLink(Plugin):
         # files=True and then swallow file.op frames until timeout.
         self.file_caps = {}
         self.file_uploads = FileUploads()
+        self.audit = []          # explicit share / scope / channel records
+        self.settled_ids = []    # recent prompt ids settled locally (cancel)
         self.labels = {}         # sid -> last state label from the daemon
         self.daemon_running = set()
         self.running_sids = set()
@@ -668,6 +713,50 @@ class MuseLink(Plugin):
             self.loop = asyncio.get_running_loop()
             return await self.cancel(sid, pid)
 
+        # -- scopes / explicit share / audit (acceptance gaps) -----------
+        @ctx.app.put("/api/muse/muses/{muse_id}/scopes")
+        async def scope_update(request: Request, muse_id: str,
+                               body: ScopeUpdate):
+            chat_write(request)
+            configured()
+            checked_muse_id(muse_id)
+            if muse_id not in self.muses:
+                raise HTTPException(404, "没有这个 Muse")
+            changes = {key: getattr(body, key) for key in SCOPE_KEYS
+                       if getattr(body, key) is not None}
+            if not changes:
+                raise HTTPException(422, "没有要改的 scope")
+            row = self.muses[muse_id]
+            overrides = dict(row.get("scope_overrides") or {})
+            overrides.update(changes)
+            row["scope_overrides"] = overrides
+            self._audit("scope.changed", muse_id=muse_id,
+                        detail={"changes": changes,
+                                "scopes": self._scopes_for(muse_id)})
+            await self.save_now()
+            return {"muse_id": muse_id, "scopes": self._scopes_for(muse_id),
+                    "scope_overrides": overrides}
+
+        @ctx.app.post("/api/muse/sessions/{sid}/share")
+        async def share_update(request: Request, sid: str,
+                               body: ShareUpdate):
+            chat_write(request)
+            configured()
+            row = session_or_404(sid)
+            row["shared"] = bool(body.shared)
+            self._audit("share.granted" if body.shared else "share.revoked",
+                        muse_id=row["muse_id"], session=sid)
+            await self.save_now()
+            return {"session": sid, "muse_id": row["muse_id"],
+                    "shared": row["shared"]}
+
+        @ctx.app.get("/api/muse/audit")
+        async def audit_list(request: Request, limit: int = Query(
+                default=100, ge=1, le=AUDIT_MAX)):
+            owner(request)
+            configured()
+            return {"items": list(reversed(self.audit[-limit:]))}
+
         @ctx.app.get("/api/muse/events")
         async def status_events(request: Request):
             owner(request)
@@ -727,7 +816,51 @@ class MuseLink(Plugin):
     # -- configuration -----------------------------------------------------
     @property
     def online(self):
-        return bool(self.connections)
+        return any(self._is_online(muse_id) for muse_id in self.connections)
+
+    def _heartbeat_timeout(self):
+        try:
+            value = float(self.ctx.config.get("heartbeat_timeout_s"))
+        except (TypeError, ValueError):
+            return HEARTBEAT_TIMEOUT_S
+        return min(3600.0, max(5.0, value))
+
+    def _is_online(self, muse_id):
+        """Connected *and* heard from within the heartbeat window.
+
+        A half-open socket (daemon host slept, NAT dropped the flow)
+        stays in connections until a send fails; last_seen is stamped
+        on every frame (ping every 20s), so staleness is the offline
+        signal every surface derives from -- one judgement, not
+        per-view copies.
+        """
+        if muse_id not in self.connections:
+            return False
+        row = self.muses.get(muse_id) or {}
+        last_seen = float(row.get("last_seen") or 0)
+        return time.time() - last_seen <= self._heartbeat_timeout()
+
+    def _scopes_for(self, muse_id):
+        """Effective scopes: legacy defaults <- hello <- owner override."""
+        row = self.muses.get(muse_id) or {}
+        scopes = dict(LEGACY_SCOPES)
+        scopes.update(clean_scopes(row.get("scopes")) or {})
+        scopes.update(clean_scopes(row.get("scope_overrides")) or {})
+        return scopes
+
+    def _scope_denied(self, muse_id, scope):
+        return HTTPException(
+            403, "scope_denied: 该 Muse 的 %s scope 已关闭" % scope)
+
+    def _audit(self, action, muse_id=None, session=None, detail=None,
+               actor="owner"):
+        entry = {"at": time.time(), "actor": actor, "action": action,
+                 "muse_id": muse_id, "session": session,
+                 "detail": detail or {}}
+        self.audit.append(entry)
+        del self.audit[:-AUDIT_MAX]
+        self.publish_event({"type": "muse.audit", **entry})
+        return entry
 
     def _shared_token(self):
         configured = self.ctx.config.get("token")
@@ -811,6 +944,8 @@ class MuseLink(Plugin):
             raise HTTPException(404, "Muse 会话不存在")
         if not self._token_authorized(row["muse_id"], provided):
             raise HTTPException(403, "Muse link token 无效")
+        if not self._scopes_for(row["muse_id"])["files"]:
+            raise self._scope_denied(row["muse_id"], "files")
         return row
 
     def _attachment_response(self, sid, aid, disposition=None):
@@ -903,6 +1038,8 @@ class MuseLink(Plugin):
         daemon's caps are unknowable, and "not online" is the
         actionable answer either way.
         """
+        if not self._scopes_for(row["muse_id"])["files"]:
+            raise self._scope_denied(row["muse_id"], "files")
         websocket = self.connections.get(row["muse_id"])
         if websocket is None:
             raise HTTPException(503, OFFLINE_DETAIL)
@@ -1112,11 +1249,11 @@ class MuseLink(Plugin):
         if waiter is None or waiter["muse_id"] != muse_id \
                 or waiter["websocket"] is not websocket \
                 or self.connections.get(muse_id) is not websocket:
-            return
+            return False
         future = waiter["future"]
         if frame.get("type") == "file.chunk":
             if waiter["buffer"] is None or future.done():
-                return  # chunks only belong to a pending download
+                return False  # chunks only belong to a pending download
             try:
                 raw = decode_frame_chunk(frame, len(waiter["buffer"]),
                                          len(waiter["buffer"]))
@@ -1124,17 +1261,18 @@ class MuseLink(Plugin):
                 self.file_waiters.pop(request_id, None)
                 if not future.done():
                     future.set_exception(exc)
-                return
+                return True
             waiter["buffer"].extend(raw)
-            return
+            return True
         # file.result
         if future.done():
-            return  # duplicate/late settle for an answered request
+            return True  # duplicate/late settle for an answered request
         if frame.get("ok") is True:
             data = frame.get("data")
             future.set_result(data if isinstance(data, dict) else {})
         else:
             future.set_exception(file_error_exception(frame.get("error")))
+        return True
 
     # -- registry ------------------------------------------------------------
     def _muse_name(self, muse_id):
@@ -1144,7 +1282,7 @@ class MuseLink(Plugin):
         return MAIN_TITLE if muse_id == DEFAULT_MUSE else muse_id
 
     def _ensure_muse(self, muse_id, name=None, capabilities=None,
-                     chat_caps=None, model=None):
+                     chat_caps=None, model=None, scopes=None):
         row = self.muses.get(muse_id)
         if row is None:
             row = {"id": muse_id, "name": name or self._muse_name(muse_id),
@@ -1163,7 +1301,10 @@ class MuseLink(Plugin):
             row["model"] = {k: str(model[k])[:120]
                             for k in ("provider", "model", "effort")
                             if model.get(k)}
-        row["online"] = muse_id in self.connections
+        declared_scopes = clean_scopes(scopes)
+        if declared_scopes is not None:
+            row["scopes"] = declared_scopes
+        row["online"] = self._is_online(muse_id)
         return row
 
     def _caps_for(self, muse_id):
@@ -1181,12 +1322,13 @@ class MuseLink(Plugin):
         for muse_id in ids:
             row = self.muses.get(muse_id) or {}
             rows.append({"id": muse_id, "name": self._muse_name(muse_id),
-                         "online": muse_id in self.connections,
+                         "online": self._is_online(muse_id),
                          "last_seen": row.get("last_seen") or 0,
                          "capabilities": self._caps_for(muse_id),
                          "routing": row.get("capabilities") or {},
                          "channels": [dict(c) for c in
                                       (row.get("channels") or {}).values()],
+                         "scopes": self._scopes_for(muse_id),
                          "model": self._model_for(muse_id)})
         return sorted(rows, key=lambda r: (r["id"] != DEFAULT_MUSE, r["name"], r["id"]))
 
@@ -1203,7 +1345,7 @@ class MuseLink(Plugin):
         if len(self.muses) == 1:
             return next(iter(self.muses)), True
         if self.muses:
-            online = [m for m in self.muses if m in self.connections]
+            online = [m for m in self.muses if self._is_online(m)]
             return sorted(online or self.muses)[0], True
         return DEFAULT_MUSE, False
 
@@ -1308,6 +1450,14 @@ class MuseLink(Plugin):
                 continue
             row = self._channel_row(channel_id, item.get("kind"),
                                     item.get("title"))
+            if channel_id not in table:
+                # First registration is the daemon explicitly sharing
+                # this side chat with TmuxWeb; audit it once.
+                self._audit("channel.shared", muse_id=muse_id,
+                            detail={"channel_id": channel_id,
+                                    "kind": row.get("kind"),
+                                    "title": row.get("title")},
+                            actor="daemon")
             table[channel_id] = row
             registered.append(row)
             self._ensure_channel_session(muse_id, channel_id, row["title"])
@@ -1374,7 +1524,13 @@ class MuseLink(Plugin):
                     "model": row.get("model")
                     if isinstance(row.get("model"), dict) else {},
                     "channels": self._load_channels(row.get("channels")),
+                    "scopes": clean_scopes(row.get("scopes")) or {},
+                    "scope_overrides":
+                        clean_scopes(row.get("scope_overrides")) or {},
                 }
+        if isinstance(raw.get("audit"), list):
+            self.audit = [entry for entry in raw["audit"]
+                          if isinstance(entry, dict)][-AUDIT_MAX:]
         for sid, row in (raw.get("sessions") or {}).items():
             if SID.fullmatch(str(sid)) and isinstance(row, dict):
                 muse_id = row.get("muse_id")
@@ -1390,6 +1546,9 @@ class MuseLink(Plugin):
                     "channel_id": row.get("channel_id")
                     if isinstance(row.get("channel_id"), str)
                     and SID.fullmatch(row["channel_id"]) else None,
+                    # Explicit share: absent in old state = shared (the
+                    # pre-audit behaviour); revoking blocks relay only.
+                    "shared": row.get("shared", True) is not False,
                 }
         for sid, rows in (raw.get("messages") or {}).items():
             if sid in self.sessions and isinstance(rows, list):
@@ -1429,7 +1588,7 @@ class MuseLink(Plugin):
         for sid, row in self.sessions.items():
             row["running"] = sid in self.running_sids
         for muse_id, row in self.muses.items():
-            row["online"] = muse_id in self.connections
+            row["online"] = self._is_online(muse_id)
         return json.dumps({
             "version": 2,
             "muses": self.muses,
@@ -1440,6 +1599,7 @@ class MuseLink(Plugin):
                         "status", "at", "seq", "attachments")}
                       for e in self.queue],
             "next_seq": self.next_seq,
+            "audit": self.audit[-AUDIT_MAX:],
         }, ensure_ascii=False)
 
     def _write(self, text):
@@ -1484,7 +1644,7 @@ class MuseLink(Plugin):
     def _create_session(self, sid, title, muse_id, channel_id=None):
         row = {"id": sid, "muse_id": muse_id, "title": title[:TITLE_MAX],
                "created": time.time(), "archived": False, "running": False,
-               "channel_id": channel_id}
+               "channel_id": channel_id, "shared": True}
         self.sessions[sid] = row
         self.messages.setdefault(sid, [])
         self.next_seq.setdefault(sid, 1)
@@ -1511,8 +1671,9 @@ class MuseLink(Plugin):
                 "muse_name": self._muse_name(row["muse_id"]),
                 "running": row["id"] in self.running_sids,
                 "blank": self._blank(row["id"]),
-                "online": row["muse_id"] in self.connections,
+                "online": self._is_online(row["muse_id"]),
                 "capabilities": self._caps_for(row["muse_id"]),
+                "shared": row.get("shared", True),
                 "model": self._model_for(row["muse_id"]),
                 "queued": sum(1 for e in self.pending.values()
                               if e["session"] == row["id"])}
@@ -1539,7 +1700,7 @@ class MuseLink(Plugin):
 
     def _state_frame(self, sid, label=None):
         muse_id = self.sessions[sid]["muse_id"]
-        if muse_id not in self.connections:
+        if not self._is_online(muse_id):
             return {"type": "state", "running": False,
                     "label": label if label is not None else OFFLINE_LABEL}
         return {"type": "state", "running": sid in self.running_sids,
@@ -1689,6 +1850,27 @@ class MuseLink(Plugin):
         if not text.strip() and not attachments:
             raise HTTPException(422, "无效的消息")
         row = self.sessions[sid]
+        scopes = self._scopes_for(row["muse_id"])
+        if source == "chat" and not scopes["chat"]:
+            raise self._scope_denied(row["muse_id"], "chat")
+        if source in ("relay", "delegate"):
+            if not scopes["delegate"]:
+                raise self._scope_denied(row["muse_id"], "delegate")
+            if row.get("shared", True) is False:
+                raise HTTPException(
+                    403, "share_revoked: 该会话已撤销显式共享，relay 不可达")
+        # A Muse initiating delegation identifies as caller muse:<sid>
+        # (or its muse_id); delegate_out is its switch, checked here so
+        # every outbound path through submit honours it.
+        caller_muse = None
+        if isinstance(caller, str) and caller.startswith("muse:"):
+            caller_row = self.sessions.get(caller[5:])
+            caller_muse = caller_row["muse_id"] if caller_row else None
+        elif isinstance(caller, str) and caller in self.muses:
+            caller_muse = caller
+        if caller_muse and caller_muse != row["muse_id"] \
+                and not self._scopes_for(caller_muse)["delegate_out"]:
+            raise self._scope_denied(caller_muse, "delegate_out")
         now = time.time()
         user = {"seq": self._alloc_seq(sid), "role": "user", "text": text,
                 "at": now, "id": pid}
@@ -1770,7 +1952,9 @@ class MuseLink(Plugin):
             except Exception:
                 self._connection_lost(entry["muse_id"], websocket)
         # Settle now; the daemon's confirming error frame (if any)
-        # finds no pending entry and is ignored.
+        # finds no pending entry and stays quiet via settled_ids.
+        self.settled_ids.append(pid)
+        del self.settled_ids[:-200]
         self.pending.pop(pid, None)
         self.queue = [e for e in self.queue if e is not entry]
         message = {"seq": entry["seq"], "role": "assistant",
@@ -1902,7 +2086,7 @@ class MuseLink(Plugin):
                 host_name=name, target=name, provider="muse",
                 channel_id=row.get("channel_id"),
                 muse_id=row["muse_id"], muse_name=name,
-                status=("offline" if row["muse_id"] not in self.connections else
+                status=("offline" if not self._is_online(row["muse_id"]) else
                         "working" if row["id"] in self.running_sids else "idle"),
                 path="", title=title))
         return peers
@@ -1980,7 +2164,8 @@ class MuseLink(Plugin):
         registry = self._ensure_muse(muse_id, name or None,
                                      hello.get("capabilities"),
                                      chat_caps=hello.get("chat_capabilities"),
-                                     model=hello.get("model"))
+                                     model=hello.get("model"),
+                                     scopes=hello.get("scopes"))
         registry["last_seen"] = time.time()
         default_sid = self._default_sid(muse_id)
         if not adopted_main and default_sid not in self.sessions:
@@ -2012,9 +2197,13 @@ class MuseLink(Plugin):
         try:
             queued = [e for e in self.queue if e["muse_id"] == muse_id]
             async with self.send_lock:
-                await websocket.send_json({"type": "hello_ok", "queued": len(queued)})
+                await websocket.send_json({
+                    "type": "hello_ok", "queued": len(queued),
+                    "heartbeat_timeout_s": self._heartbeat_timeout(),
+                    "scopes": self._scopes_for(muse_id)})
             self.publish_event({"type": "muse.online", "muse_id": muse_id,
                                 "name": registry["name"],
+                                "scopes": self._scopes_for(muse_id),
                                 "capabilities": registry["capabilities"]})
             self.schedule_save()
             for entry in queued:
@@ -2023,10 +2212,22 @@ class MuseLink(Plugin):
             for row in self._visible():
                 if row["muse_id"] == muse_id:
                     self.publish_state(row["id"])
-            while True:
-                frame = await websocket.receive_json()
-                if isinstance(frame, dict):
-                    await self._frame(muse_id, websocket, frame)
+            watchdog = asyncio.get_running_loop().call_later(
+                self._heartbeat_timeout(),
+                lambda: asyncio.ensure_future(
+                    self._heartbeat_watchdog(muse_id, websocket)))
+            try:
+                while True:
+                    frame = await websocket.receive_json()
+                    if isinstance(frame, dict):
+                        await self._frame(muse_id, websocket, frame)
+                        watchdog.cancel()
+                        watchdog = asyncio.get_running_loop().call_later(
+                            self._heartbeat_timeout(),
+                            lambda: asyncio.ensure_future(
+                                self._heartbeat_watchdog(muse_id, websocket)))
+            finally:
+                watchdog.cancel()
         except WebSocketDisconnect:
             pass
         except Exception:
@@ -2035,7 +2236,28 @@ class MuseLink(Plugin):
         finally:
             self._connection_lost(muse_id, websocket)
 
-    def _connection_lost(self, muse_id, websocket):
+    async def _heartbeat_watchdog(self, muse_id, websocket):
+        """Half-open judgement for one link, fired by a loop timer.
+
+        No frame (ping included) inside the heartbeat window means
+        the daemon is gone even though TCP never said so: close 4408
+        and mark offline through the same path a clean disconnect
+        takes. A timer handle (cancelled/rearmed per frame and on
+        disconnect) rather than a task, so teardown never waits out
+        the heartbeat window.
+        """
+        if self.connections.get(muse_id) is not websocket:
+            return
+        if self._is_online(muse_id):
+            return  # a frame landed after the timer was armed
+        self.log.warning(
+            "muse: heartbeat timeout for %s, marking offline", muse_id)
+        self._connection_lost(muse_id, websocket,
+                              reason="heartbeat_timeout")
+        with suppress(Exception):
+            await websocket.close(code=4408)
+
+    def _connection_lost(self, muse_id, websocket, reason="disconnect"):
         if self.connections.get(muse_id) is not websocket:
             return  # a newer link for this Muse already replaced this one
         del self.connections[muse_id]
@@ -2045,7 +2267,10 @@ class MuseLink(Plugin):
         registry = self.muses.get(muse_id)
         if registry is not None:
             registry["online"] = False
-            registry["last_seen"] = time.time()
+            if reason != "heartbeat_timeout":
+                # On heartbeat expiry last_seen is the evidence (when
+                # the daemon was last actually heard from); keep it.
+                registry["last_seen"] = time.time()
         rows = [r for r in self.sessions.values() if r["muse_id"] == muse_id]
         for row in rows:
             self.daemon_running.discard(row["id"])
@@ -2056,11 +2281,28 @@ class MuseLink(Plugin):
                 entry["status"] = "queued"
         self.publish_event({"type": "muse.offline", "muse_id": muse_id,
                             "name": self._muse_name(muse_id),
+                            "reason": reason,
                             "last_seen": registry["last_seen"] if registry else time.time()})
         for row in rows:
             if not row.get("archived"):
                 self.publish_state(row["id"])
         self.schedule_save()
+
+    async def _frame_error(self, websocket, code, frame, detail=""):
+        """Answer a rejected daemon frame instead of dropping it silently.
+
+        The error goes only to the offending link and carries the
+        frame's own session/id/request_id so the daemon can correlate
+        and log it; acceptance checks can assert the code.
+        """
+        reply = {"type": "error", "code": code,
+                 "error": detail or code}
+        for key in ("session", "id", "request_id", "channel_id"):
+            if isinstance(frame.get(key), str):
+                reply[key] = frame[key]
+        with suppress(Exception):
+            async with self.send_lock:
+                await websocket.send_json(reply)
 
     async def _frame(self, muse_id, websocket, frame):
         kind = frame.get("type")
@@ -2074,8 +2316,14 @@ class MuseLink(Plugin):
             return
         if kind == "ack":
             entry = self.pending.get(frame.get("id"))
-            if entry is not None and entry["muse_id"] == muse_id \
-                    and entry["status"] != "sent":
+            if entry is None:
+                if frame.get("id") not in self.settled_ids:
+                    await self._frame_error(websocket, "unknown_prompt",
+                                            frame)
+            elif entry["muse_id"] != muse_id:
+                await self._frame_error(websocket, "cross_muse_frame",
+                                        frame)
+            elif entry["status"] != "sent":
                 entry["status"] = "sent"
                 self.schedule_save()
             return
@@ -2093,29 +2341,48 @@ class MuseLink(Plugin):
                                      exc_info=True)
             return
         if kind == "channel.created":
-            self._channel_created(muse_id, frame)
+            if not self._channel_created(muse_id, frame):
+                await self._frame_error(websocket, "cross_muse_frame",
+                                        frame)
             return
         if kind == "channel.error":
-            self._channel_error(muse_id, frame)
+            if not self._channel_error(muse_id, frame):
+                await self._frame_error(websocket, "cross_muse_frame",
+                                        frame)
             return
         if kind == "message":
-            self._channel_message(muse_id, frame)
+            if not self._channel_message(muse_id, frame):
+                await self._frame_error(websocket, "cross_muse_frame",
+                                        frame)
             return
         if kind in ("file.result", "file.chunk"):
             # Correlated by request_id alone (the frames carry no
             # session); the waiter check inside is the strict part.
-            self._file_daemon_frame(muse_id, websocket, frame)
+            if not self._file_daemon_frame(muse_id, websocket, frame):
+                await self._frame_error(websocket, "cross_muse_frame",
+                                        frame)
+            return
+        if kind not in ("state", "delta", "done", "error"):
+            await self._frame_error(websocket, "unknown_frame_type",
+                                    frame)
             return
         sid = frame.get("session")
         row = self.sessions.get(sid) if isinstance(sid, str) else None
-        if row is None or row["muse_id"] != muse_id:
-            return  # a Muse only speaks for its own sessions
+        if row is None:
+            await self._frame_error(websocket, "unknown_session", frame)
+            return
+        if row["muse_id"] != muse_id:
+            # A Muse only speaks for its own sessions; say so on the
+            # wire instead of dropping the frame silently.
+            await self._frame_error(websocket, "cross_muse_frame", frame)
+            return
         # Channel binding is strict both ways: a bound session's
         # state/delta/done/error must carry its channel_id (an old
         # daemon never receives a channel prompt, so a missing one is
         # a crossed frame, not a legacy one), and an ordinary
         # session's frames must not carry one at all.
         if frame.get("channel_id") != row.get("channel_id"):
+            await self._frame_error(websocket, "channel_mismatch", frame)
             return
         if kind == "state":
             if frame.get("running"):
@@ -2130,7 +2397,10 @@ class MuseLink(Plugin):
         elif kind == "delta":
             entry = self.pending.get(frame.get("id"))
             text = frame.get("text")
-            if entry is None or entry["session"] != sid or not isinstance(text, str):
+            if entry is None or entry["session"] != sid \
+                    or not isinstance(text, str):
+                await self._frame_error(websocket, "unknown_prompt",
+                                        frame)
                 return
             room = REPLY_MAX - len(entry["accumulated"])
             if room > 0:
@@ -2147,6 +2417,11 @@ class MuseLink(Plugin):
             if entry is None or entry["session"] != sid:
                 if entry is not None:
                     self.pending[entry["id"]] = entry
+                # A duplicate settle after a local cancel is expected
+                # and stays quiet; anything else gets an error code.
+                if frame.get("id") not in self.settled_ids:
+                    await self._frame_error(websocket, "unknown_prompt",
+                                            frame)
                 return
             self.queue = [e for e in self.queue if e is not entry]
             if kind == "done":
@@ -2220,7 +2495,7 @@ class MuseLink(Plugin):
     def _channel_created(self, muse_id, frame):
         channel_id = frame.get("channel_id")
         if not isinstance(channel_id, str) or not SID.fullmatch(channel_id):
-            return
+            return False
         waiter = self.channel_waiters.get(frame.get("request_id"))
         title = str(frame.get("title") or "").strip()[:TITLE_MAX]
         if not title and waiter is not None and waiter["muse_id"] == muse_id:
@@ -2234,23 +2509,28 @@ class MuseLink(Plugin):
         row = self._ensure_channel_session(muse_id, channel_id, title)
         self.schedule_save()
         if waiter is None or waiter["muse_id"] != muse_id:
-            return  # never settle another Muse's create wait
+            # Registered above either way; never settle another
+            # Muse's create wait. No waiter at all is the timed-out
+            # case (accepted), a foreign waiter is a crossed frame.
+            return waiter is None
         self.channel_waiters.pop(frame.get("request_id"), None)
         future = waiter["future"]
         if not future.done():
             future.set_result({"channel_id": channel_id,
                                "session": row["id"],
                                "title": title or row["title"]})
+        return True
 
     def _channel_error(self, muse_id, frame):
         waiter = self.channel_waiters.get(frame.get("request_id"))
         if waiter is None or waiter["muse_id"] != muse_id:
-            return
+            return False
         self.channel_waiters.pop(frame.get("request_id"), None)
         future = waiter["future"]
         if not future.done():
             error = str(frame.get("error") or "创建通道失败")[:2000]
             future.set_exception(HTTPException(502, error))
+        return True
 
     def _channel_message(self, muse_id, frame):
         """A side chat speaking first: append an assistant message.
@@ -2263,30 +2543,30 @@ class MuseLink(Plugin):
         text = frame.get("text")
         message_id = frame.get("id")
         if not isinstance(channel_id, str) or not SID.fullmatch(channel_id):
-            return
+            return False
         # Attachment-only messages are allowed, like attachment prompts.
         if not isinstance(text, str) or (not text.strip() and not (
                 isinstance(frame.get("attachments"), list)
                 and frame["attachments"])):
-            return
+            return False
         if not isinstance(message_id, str) or not message_id:
-            return
+            return False
         message_id = message_id[:256]
         if not self._channel_known(muse_id, channel_id):
-            return
+            return False
         sid = frame.get("session")
         if sid is not None:
             row = self.sessions.get(sid) if isinstance(sid, str) else None
             if row is None or row["muse_id"] != muse_id \
                     or row.get("channel_id") != channel_id \
                     or row.get("archived"):
-                return
+                return False
         else:
             row = self._ensure_channel_session(muse_id, channel_id)
             sid = row["id"]
         if any(m.get("id") == message_id
                for m in self.messages.get(sid, [])):
-            return
+            return True  # duplicate delivery, already stored
         # Same store validation as a done frame's attachments.
         accepted, rejected = self._done_attachments(
             sid, frame.get("attachments"))
@@ -2307,3 +2587,4 @@ class MuseLink(Plugin):
                             **({"attachments": accepted}
                                if accepted else {})})
         self.schedule_save()
+        return True
