@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.154.0
+
+- Noise core vendor 进仓（用户批准，去凭据）：`clients/muse-link/headless/vendor/` 落地核心 JS（muse-side-chat/node-noise-gateway/lib noise-xx+protocol/muse-session/muse-client-metadata/muse-vm）+ TmuxWeb 适配层 `index.cjs`（账号包/会话导出两种凭据、cookie 内存刷新 token、休眠 VM 502 wake+刷新重试一次、gateway 白名单 `*.metaaivm.com`），依赖 pin 版 package.json/lock，daemon 主机 `npm ci`。worker 回复捕获对齐真实 history 形状（`event_name`/`display_text`/`payload.status=completed`，此前只认 type/text 会等到超时）。robo 端到端 trial 实证（测试账号+7890 代理）：connect 1.2s、create side chat 原生 user 轮次（history message.user 原文）+ assistant「vendorOK」、worker 发送 sent→delta→done「workerOK」3.9s、取消杀 worker 生效、坏凭据 pre_send 回退 hook。headless 仍默认关（`MUSE_HEADLESS_ENABLED=1` 启用）。
+
 ## 0.153.0
 
 - Muse headless side chat 后端（插件形态，默认关）：`plugins/muse` 账号 API（GET/POST/PATCH/DELETE/probe `/api/muse/accounts`，凭据 Fernet 加密 0600 存储、永不回显、ingress 白名单 `hatch.metaaivm.com`、全操作审计）；Web 设置 Muse 插件页账号列表/导入/删除/probe/开关，iOS 设置「Muse 账号」列表 + WKWebView 登录导出 bridge（cookie+storage 直达服务器，不落本机）。daemon Noise worker（`clients/muse-link/headless/worker.mjs`，`MUSE_HEADLESS_ENABLED=1` 才启用）：chat.history 回复捕获流式 delta，发送前失败回退 hook、发送后不回退防重复；Noise core 待 vendor（契约见 headless/vendor/README.md，未 vendor 时 pre-send 回退 hook）。可选服务器浏览器登录（默认关）：一次性登录容器（headful Chromium+Xvfb+x11vnc+websockify/noVNC，经宿主机 7890 代理），仅 owner 鉴权+tailnet，Web/iOS 内嵌 VNC 用户亲自登录，CDP 导出会话进加密账号库后销毁容器/profile（不持久化，下个账号新容器）；缺 runtime/镜像按名报告。live 实证通过（robo+7890 代理：status connected、create ack、chat.history message.user/message.assistant 捕获，全程 5.6s）；直连仍受沙箱 egress 403/robo 无 IPv6 限制。

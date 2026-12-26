@@ -1,0 +1,1 @@
+{"dependencies":{"https-proxy-agent":"7.0.6","protobufjs":"7.6.6","tough-cookie":"6.1.1","ws":"8.23.4"},"description":"Vendored Muse Noise headless core (code only) + worker adapter","engines":{"node":">=22.5"},"main":"index.cjs","name":"tmuxweb-muse-headless-core","private":true,"version":"0.1.0"}

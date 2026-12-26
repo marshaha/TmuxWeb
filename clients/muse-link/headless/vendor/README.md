@@ -1,33 +1,35 @@
-# Headless Noise core (vendor)
+# Headless Noise core (vendored)
 
-`worker.mjs` talks to Muse's Noise ingress through a vendored core
-placed in this directory as `index.cjs` (or pointed to by
-`MUSE_HEADLESS_CORE`). The core is **not in this commit**: the only
-available copy lives outside the repo and its provenance/licence
-have not been confirmed for redistribution, so vendoring it needs
-the owner's explicit go-ahead. Until then the worker answers
-`pre_send/core_missing` and the daemon falls back to the hook path
-— headless stays off by default and nothing breaks.
+Vendored 2026-12-26 with the owner's explicit go-ahead, from the
+owner-supplied `muse-side-chat-internal-2026-12-26` package.
+**Code only** — no credentials, account files, session exports or
+fixtures. Files: `muse-side-chat.js`, `node-noise-gateway.cjs`,
+`lib/noise-xx.cjs`, `lib/noise-protocol.cjs`, `muse-session.cjs`,
+`muse-client-metadata.cjs`, `muse-vm.cjs`. `index.cjs` is the
+TmuxWeb adapter implementing the worker contract below.
+Dependencies are pinned in `package.json`/`package-lock.json`;
+the daemon host installs with `npm ci` in this directory
+(`node_modules/` is gitignored). No default proxy/host/account is
+baked in — all of it arrives via the factory argument.
 
 ## Adapter contract
 
-`index.cjs` must export `createClient({credential, ingressHost,
-proxy})` returning (or resolving to) an object with:
+`index.cjs` exports `createClient({credential, ingressHost, proxy})`
+returning:
 
 | method | meaning |
 |---|---|
-| `connect()` | establish the Noise session to `ingressHost` (must be `hatch.metaaivm.com`; the worker enforces this before calling) |
-| `history(chatId)` | `chat.history`: array of `{id, role, text, complete?}` in order |
-| `sendMessage(chatId, text)` | deliver one user turn into the side chat. Throw with `error.phase = "pre_send"` (or `error.preSend = true`) **only** when the prompt provably never left this machine; any other throw is treated as post-send and the daemon will not fall back |
-| `probe()` (optional) | read-only auth/connection check → `{state, detail}` |
-| `close()` | tear the session down |
+| `connect()` | Noise session to `ingressHost` (worker pins `hatch.metaaivm.com`); sleeping-VM HTTP 502 with cookies present → wake + token refresh + one retry |
+| `history(chatId)` | `chat.history` events with stable `id`s, in order |
+| `sendMessage(chatId, text)` | one native user turn; validation errors carry `phase:"pre_send"`, anything ambiguous stays post-send (daemon must not fall back) |
+| `createSideChat(text)` | new side chat via fresh session UUID |
+| `probe()` | `vm.health` → `{state, detail}` |
+| `close()` | tear down, wipe in-memory tokens |
 
-Rules for whoever vendors the core:
-
-- Strip every credential, account file, session export and test
-  fixture that carries real material. Code only.
-- No default proxy, host or account baked in; all of it arrives via
-  the factory argument / environment.
-- Keep the dependency list explicit (`package.json` here) and pin
-  versions; the daemon host installs with `npm ci` in this dir.
-- Record upstream source + commit in this file when vendoring.
+Credential shapes: account bundle `{accountId, gatewayUrl, vmId,
+nodeId, accessToken, notaryToken?}` or session export
+`{kind:"muse-session-export", accountId, cookies,
+gateway:{gatewayUrl, vmId}, nodeId?}` (snake_case accepted,
+optionally nested under `credential.account`). Cookie bundles
+refresh short-lived gateway tokens in memory only — nothing is
+written to disk. Gateway host must be `*.metaaivm.com`.
