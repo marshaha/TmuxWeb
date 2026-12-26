@@ -19,6 +19,21 @@ the daemon host installs with `npm ci` in this directory
 (`node_modules/` is gitignored). No default proxy/host/account is
 baked in — all of it arrives via the factory argument.
 
+Headless login re-vendored 2026-12-27 from
+`muse-side-chat-internal-headless-2026-12-27` (owner-supplied, code
+only): `muse-headless-login.cjs` + its test (upstream muse-cli
+reconnect tests dropped -- the CLI is not vendored) and
+`chrome-muse-session-exporter/exporter.js`, keeping the exporter's
+relative path so the require is unchanged.  One local divergence:
+the login result also carries `nodeId` (the exporter drops it; the
+adapter below requires it and a fresh login has no account bundle
+to merge from).  `playwright-core` is pinned in
+`package.json`/`package-lock.json`; the browser binary itself is
+not vendored -- the server resolves a Playwright-cache Chromium or
+system Chrome (see `plugins/muse/headless_login.py`).  The server
+drives it through `../login-worker.mjs` (identifier/OTP on stdin,
+stage/need_otp/done/error JSON lines on stdout).
+
 ## Adapter contract
 
 `index.cjs` exports `createClient({credential, ingressHost, proxy})`

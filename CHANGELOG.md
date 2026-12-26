@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.160.0
+
+- Muse 账号纯 headless 验证码登录成为默认登录（服务端+Web+iOS）：vendor `muse-headless-login.cjs`+session exporter（仅代码、无账号/会话文件，playwright-core pin 1.66.1），`login-worker.mjs` 经 stdin 收 identifier/OTP、stdout 回 stage/need_otp/done/error JSON 行，错误文本脱敏。服务端 `plugins/muse` 新增 headless-login 会话 API（POST start 201 / GET {id}+{id}/status / POST {id}/otp / POST {id}/cancel）：同时只跑一个登录（新 start 替换旧会话即重发），经 `_headless_proxy`（默认 7890）出网，Chromium 取配置或 Playwright 缓存，成功经 gateway 白名单校验后加密入库（新建 source=headless_login，重登原地 patch）；identifier/OTP 不入日志/审计/磁盘/响应。Web 设置页与侧边栏账号对话框默认两步手机/邮箱+验证码流程（重发冷却、错码原地重试、过期/超时/错误态、页面关闭服务端取消），导入 session 与 kVNC 服务器浏览器登录降为折叠兜底，新建会话选择器加「添加账号」入口。iOS 同一验证码 sheet 共用于设置添加、侧边栏编辑重登（account_id）、侧边栏新建（首账号），WKWebView 导出与 noVNC 降兜底；轮询 sheet-local 1.5s、状态不变不触 @State、离开取消服务端会话。
+
 ## 0.159.0
 
 - Muse 账号会话附件打通（vendor+worker+服务端+Web/iOS）：附件增量 re-vendor 进 `clients/muse-link/headless/vendor/`（新增 `muse-attachments.cjs`，`muse-side-chat.js` 加 `prepareAttachments` 分发，`node-noise-gateway.cjs` 加 `fs.write`/`fs.stat`/`fs.rename`/`fs.delete` 路由；小文件 inline、大文件/HEIC 经 `fs.write`+`file_ref`，准备/校验错误标 `pre_send` 不回退防重复）。worker `send` 请求新增 `attachments:[{path,filename,mime,kind?}]`（至多 8 项形状校验，附件-only 时空白文本归一为空）。服务端账号行 caps 开 `attachments`（session files 仍无 worker 路径保持关），移除账号带附件的 422，发送时把附件 store 的 blob 路径+真实文件名/mime 交 worker，blob 已消失则可见结算报错不静默改发文字。Web 新建账号会话的合成首屏行用账号 caps 模板（附件开、files 关），目录刷新翻 caps 时附件按钮 title 同步； iOS 无 caps 行 fallback 按账号会话开 attachments/interrupt/model_label，虚拟会话仍 fail-closed 等 daemon 声明。

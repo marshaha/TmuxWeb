@@ -355,6 +355,15 @@
         presetId, presetName);
     } catch { return museAccountOptions([], presetId, presetName); }
   }
+  // muse-accounts.js (settings page + account dialogs) loads
+  // lazily on pages that do not include it statically.
+  function withMuseAccounts(fn) {
+    if (window.TmuxMuseAccounts) { fn(window.TmuxMuseAccounts); return; }
+    const script = document.createElement('script');
+    script.src = '/assets/muse-accounts.js';
+    script.onload = () => fn(window.TmuxMuseAccounts);
+    document.head.appendChild(script);
+  }
   function chooseMuseMode(museName, accounts, presetAccountId) {
     return new Promise(resolve => {
       let selected = 'virtual';
@@ -379,13 +388,15 @@
         ${choice('virtual', '虚拟会话', 'Muse app 不可见，由主聊处理（默认）')}
         ${choice('account', '账号原生', accounts.length
           ? '在所选 Muse 账号下创建原生对话，Muse app 可见'
-          : '暂无 Muse 账号，先在设置 → Muse 账号添加')}
+          : '暂无 Muse 账号，先用下方「添加 Muse 账号」登录')}
         ${accounts.length ? `<label data-muse-account-wrap
             style="display:block;margin:6px 2px 0 12px;font-size:11.5px;color:var(--muted,#777)">选择账号
             <select data-muse-account
               style="display:block;width:100%;margin-top:4px;padding:8px 10px;border:1px solid var(--line,#ddd);border-radius:9px;background:var(--card,#fff);color:var(--ink,#222);font:inherit">
             ${accounts.map(account => `<option value="${esc(account.id)}"${account.id === (presetAccountId || accounts[0].id) ? ' selected' : ''}>${esc(account.name && account.name !== account.id ? `${account.name}（${account.id}）` : account.id)}</option>`).join('')}
             </select></label>` : ''}
+        ${choice('add_account', '＋ 添加 Muse 账号',
+          '手机号/邮箱验证码登录（推荐），导入与服务器浏览器为备选')}
         ${choice('side_chat', 'Side Chat', '绑定真实对话，隔离唤醒')}
         <div style="display:flex;gap:10px;margin-top:14px">
           <button type="button" data-muse-mode-cancel
@@ -406,6 +417,8 @@
         }
         const wrap = box.querySelector('[data-muse-account-wrap]');
         if (wrap) wrap.style.display = selected === 'account' ? 'block' : 'none';
+        box.querySelector('[data-muse-mode-ok]').textContent =
+          selected === 'add_account' ? '去登录' : '创建';
       };
       const finish = value => { box.remove(); resolve(value); };
       const done = () => finish({mode: selected,
@@ -486,15 +499,8 @@
       const museEdit = event.target.closest('[data-muse-edit-account]');
       if (museEdit) {
         event.preventDefault(); event.stopPropagation();
-        const open = () => window.TmuxMuseAccounts?.editAccount(
-          museEdit.dataset.museEditAccount, () => renderTree());
-        if (window.TmuxMuseAccounts?.editAccount) open();
-        else {
-          const script = document.createElement('script');
-          script.src = '/assets/muse-accounts.js';
-          script.onload = open;
-          document.head.appendChild(script);
-        }
+        withMuseAccounts(accounts => accounts?.editAccount(
+          museEdit.dataset.museEditAccount, () => renderTree()));
         return;
       }
       const museNew = event.target.closest('[data-muse-new]');
@@ -516,9 +522,17 @@
           const picked = await chooseMuseMode(museName, accounts, presetAccountId);
           if (!picked) { museNew.disabled = false; return; }
           const mode = picked.mode, accountId = picked.accountId;
+          if (mode === 'add_account') {
+            museNew.disabled = false;
+            withMuseAccounts(accounts => accounts?.addAccount(() => {
+              toast('账号已添加，再点 + 即可创建账号原生对话', 4200);
+              loadHosts();
+            }));
+            return;
+          }
           if (mode === 'account' && !accountId) {
             museNew.disabled = false;
-            toast('暂无 Muse 账号，先在设置 → Muse 账号添加', 4200);
+            toast('暂无 Muse 账号，先用「添加 Muse 账号」登录', 4200);
             return;
           }
           museNewBusy = true;

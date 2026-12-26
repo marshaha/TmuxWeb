@@ -1,7 +1,14 @@
-/* Muse plugin settings: headless accounts + optional server browser login.
+/* Muse plugin settings + sidebar account dialogs.
+ *
+ * Default login is pure headless: phone/email + one-time code in
+ * two steps (POST /api/muse/headless-login/start, poll
+ * GET /api/muse/headless-login/{id}, POST .../otp, POST .../cancel).
+ * Importing a session export and the kVNC server-browser login are
+ * fallbacks, folded into a <details> "备选" section everywhere.
+ *
  * Credentials are write-only here: the API never returns them, the
- * import box is cleared after submit, and nothing is kept in
- * localStorage. */
+ * import box is cleared after submit, the code box is cleared after
+ * verify, and nothing is kept in localStorage. */
 (() => {
   const esc = value => String(value ?? '').replace(/[&<>"']/g,
     c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -14,11 +21,348 @@
       ...options,
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || `请求失败 ${response.status}`);
+    if (!response.ok) {
+      const error = new Error(data.detail || `请求失败 ${response.status}`);
+      error.status = response.status;
+      throw error;
+    }
     return data;
   }
 
+  /* The sidebar dialogs can open on pages without settings.js, so
+   * the account UI carries its own minimal styles (scoped, once). */
+  function ensureStyle() {
+    if (document.getElementById('tmux-muse-accounts-style')) return;
+    const style = document.createElement('style');
+    style.id = 'tmux-muse-accounts-style';
+    style.textContent = `
+      .tma-headless{border:1px solid var(--accent,#c96442);border-radius:12px;
+        padding:12px;margin:0 0 14px;background:var(--surface2,transparent)}
+      .tma-headless [hidden]{display:none!important}
+      .tma-headless .tma-otp input{letter-spacing:.35em;font-size:16px;text-align:center}
+      .tma-alt{border:1px solid var(--line,#dddcd5);border-radius:12px;
+        padding:10px 12px;margin:14px 0}
+      .tma-alt>summary{cursor:pointer;font-weight:650;font-size:13px;padding:2px 0}
+      .tma-alt h4{margin:14px 0 8px;font-size:12.5px}
+      dialog.tma-dialog{border:1px solid var(--line,#dddcd5);border-radius:14px;
+        padding:18px;background:var(--card,#fff);color:var(--ink,#242421);
+        width:min(460px,92vw);box-sizing:border-box}
+      dialog.tma-dialog::backdrop{background:rgba(0,0,0,.32)}
+      .tma-dialog h3{margin:0 0 12px;font-size:15px}
+      .tma-dialog h4{margin:14px 0 8px;font-size:12.5px}
+      .tma-dialog .ts-field{display:flex;flex-direction:column;gap:5px;
+        margin-bottom:10px;font-size:12px;color:var(--muted,#73716b)}
+      .tma-dialog .ts-field input,.tma-dialog .ts-field select,
+      .tma-dialog .ts-field textarea{box-sizing:border-box;width:100%;
+        padding:8px 10px;border:1px solid var(--line,#dddcd5);border-radius:9px;
+        background:var(--card,#fff);color:inherit;font:13px inherit;outline:none}
+      .tma-dialog .ts-field input{height:36px}
+      .tma-dialog .ts-hint{margin:0 0 10px;color:var(--muted,#73716b);
+        font-size:12px;line-height:1.6}
+      .tma-dialog .ts-state{margin:6px 0 0;min-height:16px;
+        color:var(--muted,#73716b);font-size:12px}
+      .tma-dialog .ts-state.bad{color:var(--danger,#b34b43)}
+      .tma-dialog .ts-btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+      .tma-dialog .ts-btn{height:32px;padding:0 12px;
+        border:1px solid var(--line,#dddcd5);border-radius:9px;
+        background:var(--card,#fff);color:inherit;font:12px inherit;cursor:pointer}
+      .tma-dialog .ts-btn:disabled{opacity:.5;cursor:default}
+      .tma-dialog .ts-btn.primary{border-color:var(--accent,#c96442);
+        background:var(--accent,#c96442);color:#fff}`;
+    document.head.appendChild(style);
+  }
+
+  /* Two-step headless login markup. `extra` fields (account name,
+   * re-login target) render above the identifier and are frozen
+   * while a login session is live; mark them data-hl-extra. */
+  function headlessHtml(extra = '') {
+    return `
+      <div class="tma-headless" data-hl>
+        <p class="ts-hint">推荐：手机号或邮箱 + 验证码两步登录，不用打开浏览器。
+          验证码只用于本次登录，服务器不存密码，凭据加密存服务器（0600），界面永不回显。</p>
+        ${extra}
+        <label class="ts-field">手机号或邮箱
+          <input data-hl-identifier autocomplete="username" inputmode="email"
+            placeholder="138… 或 you@example.com"></label>
+        <div class="ts-btns">
+          <button type="button" class="ts-btn primary" data-hl-send>发送验证码</button>
+          <button type="button" class="ts-btn" data-hl-cancel hidden>取消</button>
+        </div>
+        <div data-hl-step2 hidden>
+          <label class="ts-field tma-otp">验证码
+            <input data-hl-otp autocomplete="one-time-code" inputmode="numeric"
+              maxlength="10" placeholder="输入收到的验证码"></label>
+          <div class="ts-btns">
+            <button type="button" class="ts-btn primary" data-hl-verify>登录</button>
+            <button type="button" class="ts-btn" data-hl-resend>重新发送</button>
+            <button type="button" class="ts-btn" data-hl-cancel>取消</button>
+          </div>
+        </div>
+        <p class="ts-state" data-hl-status role="status"></p>
+      </div>`;
+  }
+
+  const POLL_MS = 1200;        // starting / verifying
+  const POLL_WAIT_MS = 5000;   // need_otp: only watch for expiry
+  const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
+  const RESEND_COOLDOWN_S = 30;
+
+  /* Wire one headless login box. payload(identifier) returns the
+   * start body ({name, identifier, account_id?}); onDone(account)
+   * fires once the server reports state "done". The returned
+   * destroy() cancels a live session (page/dialog going away must
+   * not leave a half-finished login on the server). */
+  function mountHeadlessLogin(scope, { payload, onDone }) {
+    const el = selector => scope.querySelector(selector);
+    const identifierBox = el('[data-hl-identifier]');
+    const sendButton = el('[data-hl-send]');
+    const step2 = el('[data-hl-step2]');
+    const otpBox = el('[data-hl-otp]');
+    const verifyButton = el('[data-hl-verify]');
+    const resendButton = el('[data-hl-resend]');
+    const statusBox = el('[data-hl-status]');
+    const cancelButtons = [...scope.querySelectorAll('[data-hl-cancel]')];
+    const extraFields = [...scope.querySelectorAll('[data-hl-extra]')];
+
+    let sessionId = null;
+    let phase = 'idle'; // idle|starting|need_otp|verifying|error
+    let timer = null;
+    let cooldownTimer = null;
+    let deadline = 0;
+    let failures = 0;
+    let generation = 0; // bumped on cancel/resend: stale polls die
+
+    const status = (text, bad = false) => {
+      statusBox.textContent = text;
+      statusBox.className = 'ts-state' + (bad ? ' bad' : '');
+    };
+
+    function stopTimers() {
+      clearTimeout(timer); timer = null;
+      clearInterval(cooldownTimer); cooldownTimer = null;
+    }
+
+    function setPhase(next) {
+      phase = next;
+      const active = ['starting', 'need_otp', 'verifying'].includes(next);
+      identifierBox.disabled = active;
+      extraFields.forEach(field => { field.disabled = active; });
+      sendButton.disabled = active;
+      sendButton.hidden = next === 'need_otp' || next === 'verifying';
+      step2.hidden = !(next === 'need_otp' || next === 'verifying');
+      otpBox.disabled = next !== 'need_otp';
+      verifyButton.disabled = next !== 'need_otp';
+      resendButton.disabled = next !== 'need_otp' || !!cooldownTimer;
+      cancelButtons.forEach(button => { button.hidden = !active; });
+    }
+
+    function startCooldown() {
+      clearInterval(cooldownTimer);
+      let left = RESEND_COOLDOWN_S;
+      const paint = () => {
+        resendButton.textContent = left > 0 ? `重新发送（${left}s）` : '重新发送';
+        resendButton.disabled = phase !== 'need_otp' || left > 0;
+      };
+      paint();
+      cooldownTimer = setInterval(() => {
+        left -= 1;
+        if (left <= 0) { clearInterval(cooldownTimer); cooldownTimer = null; }
+        paint();
+      }, 1000);
+    }
+
+    function finish(text, bad) {
+      stopTimers();
+      sessionId = null;
+      otpBox.value = '';
+      setPhase(bad ? 'error' : 'idle');
+      if (text) status(text, bad);
+    }
+
+    function schedule(ms) {
+      clearTimeout(timer);
+      const gen = generation;
+      timer = setTimeout(() => { if (gen === generation) poll(); }, ms);
+    }
+
+    function applyState(data) {
+      const detail = typeof data?.detail === 'string' ? data.detail : '';
+      switch (data?.state) {
+        case 'need_otp': {
+          const first = phase !== 'need_otp';
+          setPhase('need_otp');
+          status(detail
+            || `验证码已发送到 ${identifierBox.value.trim()}，请输入验证码`);
+          if (first) { startCooldown(); otpBox.focus(); }
+          schedule(POLL_WAIT_MS);
+          break;
+        }
+        case 'verifying':
+          setPhase('verifying');
+          status(detail || '正在验证…');
+          schedule(POLL_MS);
+          break;
+        case 'done': {
+          const account = data.account || null;
+          finish('登录成功，账号已保存');
+          onDone?.(account);
+          break;
+        }
+        case 'error':
+          finish(detail || '登录失败，请重新发送验证码', true);
+          break;
+        case 'cancelled':
+          finish(detail || '登录已取消');
+          break;
+        default: // starting, or a state we do not know yet
+          setPhase('starting');
+          status(detail || '正在发送验证码…');
+          schedule(POLL_MS);
+      }
+    }
+
+    async function poll() {
+      if (!sessionId) return;
+      const gen = generation;
+      if (Date.now() > deadline) {
+        cancelSession();
+        finish('登录超时，请重新发送验证码', true);
+        return;
+      }
+      try {
+        const data = await api(
+          `/api/muse/headless-login/${encodeURIComponent(sessionId)}`);
+        if (gen !== generation || !sessionId) return;
+        failures = 0;
+        applyState(data);
+      } catch (error) {
+        if (gen !== generation || !sessionId) return;
+        if (error.status === 404 || error.status === 410) {
+          finish('登录会话已过期，请重新发送验证码', true);
+        } else if (++failures > 8) {
+          finish(`读取登录状态失败：${error.message}`, true);
+        } else {
+          schedule(2000);
+        }
+      }
+    }
+
+    function cancelSession(keepalive = false) {
+      if (!sessionId) return;
+      const id = sessionId;
+      sessionId = null;
+      const path = `/api/muse/headless-login/${encodeURIComponent(id)}/cancel`;
+      if (keepalive) {
+        fetch(path, {
+          method: 'POST', credentials: 'same-origin', keepalive: true,
+          headers: { 'Content-Type': 'application/json',
+                     'X-Tmuxweb-Muse': 'chat' },
+          body: '{}',
+        }).catch(() => {});
+      } else {
+        api(path, { method: 'POST', body: '{}' }).catch(() => {});
+      }
+    }
+
+    async function start() {
+      const identifier = identifierBox.value.trim();
+      if (!identifier) {
+        status('先填手机号或邮箱', true);
+        identifierBox.focus();
+        return;
+      }
+      let body;
+      try {
+        body = payload(identifier);
+      } catch (error) { status(error.message, true); return; }
+      generation += 1; // a resend replaces the previous session
+      cancelSession();
+      stopTimers();
+      otpBox.value = '';
+      deadline = Date.now() + LOGIN_TIMEOUT_MS;
+      failures = 0;
+      setPhase('starting');
+      status('正在发送验证码…');
+      const gen = generation;
+      try {
+        const data = await api('/api/muse/headless-login/start', {
+          method: 'POST', body: JSON.stringify(body) });
+        if (gen !== generation) return;
+        if (!data.id) throw new Error('服务器未返回登录会话');
+        sessionId = data.id;
+        applyState(data);
+      } catch (error) {
+        if (gen !== generation) return;
+        finish(error.status === 404
+          ? '服务器尚未支持验证码登录，可用下方备选方式'
+          : error.message, true);
+      }
+    }
+
+    async function verify() {
+      const code = otpBox.value.trim();
+      if (!sessionId) return;
+      if (!code) {
+        status('先填验证码', true);
+        otpBox.focus();
+        return;
+      }
+      const gen = generation;
+      setPhase('verifying');
+      status('正在验证…');
+      try {
+        const data = await api(
+          `/api/muse/headless-login/${encodeURIComponent(sessionId)}/otp`,
+          { method: 'POST', body: JSON.stringify({ code }) });
+        if (gen !== generation || !sessionId) return;
+        otpBox.value = '';
+        if (data.state) applyState(data);
+        else schedule(POLL_MS);
+      } catch (error) {
+        if (gen !== generation || !sessionId) return;
+        otpBox.value = '';
+        if (error.status === 404 || error.status === 410) {
+          finish('登录会话已过期，请重新发送验证码', true);
+        } else {
+          // A wrong code may come back as an HTTP error instead of
+          // state need_otp; either way the user retries in place.
+          setPhase('need_otp');
+          status(error.message, true);
+          otpBox.focus();
+          schedule(POLL_WAIT_MS);
+        }
+      }
+    }
+
+    sendButton.onclick = start;
+    resendButton.onclick = start;
+    verifyButton.onclick = verify;
+    cancelButtons.forEach(button => {
+      button.onclick = () => {
+        generation += 1;
+        cancelSession();
+        finish('已取消登录');
+      };
+    });
+    identifierBox.onkeydown = event => {
+      if (event.key === 'Enter') { event.preventDefault(); start(); }
+    };
+    otpBox.onkeydown = event => {
+      if (event.key === 'Enter') { event.preventDefault(); verify(); }
+    };
+    setPhase('idle');
+
+    return {
+      destroy() {
+        generation += 1;
+        stopTimers();
+        cancelSession(true);
+      },
+    };
+  }
+
   async function settings(root) {
+    ensureStyle();
     root.innerHTML = '<p class="ts-hint">正在读取 Muse 账号…</p>';
     let state;
     try {
@@ -33,24 +377,35 @@
     }
     if (!root.isConnected) return;
     let browserSession = null;
+    let headlessLogin = null;
+    let altOpen = false; // 备选折叠区 across re-renders
 
     function render(message = '', bad = false) {
+      // Re-rendering replaces the login box; a live session cannot
+      // continue in a detached DOM, so cancel it server-side.
+      headlessLogin?.destroy();
+      headlessLogin = null;
       const s = state.settings;
       const browser = state.browser;
+      const accountOptions = state.accounts.map(row =>
+        `<option value="${esc(row.id)}">${esc(row.name)}</option>`).join('');
       root.innerHTML = `
         <p class="ts-hint">Headless 后端：daemon 用 Noise 直连 side chat，
           发送前失败回退 hook，发送后不回退（防重复发送）。默认关闭，
-          全局开关与每账号开关都打开才生效。凭据加密存服务器（0600），
-          界面永不回显。ingress 白名单 hatch.metaaivm.com。</p>
+          全局开关与每账号开关都打开才生效。ingress 白名单 hatch.metaaivm.com。</p>
         <label class="ts-field"><span>启用 headless 后端</span>
           <input type="checkbox" data-setting="headless_enabled"
             ${s.headless_enabled ? 'checked' : ''}></label>
-        <label class="ts-field"><span>启用服务器浏览器登录（headful Chrome + noVNC，
-          仅 tailnet，一次性容器，导出后销毁）</span>
-          <input type="checkbox" data-setting="browser_login_enabled"
-            ${s.browser_login_enabled ? 'checked' : ''}></label>
-        ${browser.available === false
-          ? `<p class="ts-hint">服务器缺少组件：${esc((browser.missing || []).join('、'))}</p>` : ''}
+        <h3>添加 / 重新登录账号</h3>
+        ${headlessHtml(`
+          <label class="ts-field">名字（新建时可选，留空用手机号/邮箱）
+            <input data-hl-name data-hl-extra autocomplete="off"></label>
+          <label class="ts-field">绑定 muse_id（可选，新建时生效）
+            <input data-hl-muse data-hl-extra autocomplete="off"></label>
+          <label class="ts-field">重新登录已有账号（可选，登录后替换其凭据）
+            <select data-hl-target data-hl-extra>
+              <option value="">新建账号</option>${accountOptions}
+            </select></label>`)}
         <h3>账号</h3>
         <div data-accounts>${state.accounts.length ? state.accounts.map(row => `
           <div class="ts-plugin" data-account="${esc(row.id)}">
@@ -67,33 +422,44 @@
             <button type="button" class="ts-btn" data-edit>编辑</button>
             <button type="button" class="ts-btn" data-probe>Probe</button>
             <button type="button" class="ts-btn" data-delete>删除</button>
-          </div>`).join('') : '<p class="ts-hint">还没有账号，导入会话导出 JSON 或用服务器浏览器登录。</p>'}
+          </div>`).join('') : '<p class="ts-hint">还没有账号，用上方验证码登录添加。</p>'}
         </div>
-        <h3>导入账号</h3>
-        <label class="ts-field">名字<input data-name autocomplete="off"></label>
-        <label class="ts-field">绑定 muse_id（可选）<input data-muse autocomplete="off"></label>
-        <label class="ts-field">会话导出 JSON（cookies/token，提交后即清空）
-          <textarea data-credential rows="5" autocomplete="off" spellcheck="false"></textarea></label>
-        <label class="ts-field">或选导出文件
-          <input type="file" data-file accept=".json,application/json"></label>
-        <div class="ts-btns"><button type="button" class="ts-btn primary" data-import>导入</button></div>
-        <h3>服务器浏览器登录</h3>
-        <p class="ts-hint">在一次性登录容器（经宿主机 7890 代理）里亲自登录 Muse，完成后点导出，
-          会话进加密账号库，容器与 profile 随即销毁，下个账号新容器。密码只进 Muse 登录页，服务器不存密码。
-          仅 tailnet 可用，会话 15 分钟过期。</p>
-        <label class="ts-field">重新登录已有账号（可选，导出替换其凭据）
-          <select data-relogin-target>
-            <option value="">新建账号</option>
-            ${state.accounts.map(row =>
-              `<option value="${esc(row.id)}">${esc(row.name)}</option>`).join('')}
-          </select></label>
-        <div class="ts-btns">
-          <button type="button" class="ts-btn" data-browser-start
-            ${s.browser_login_enabled && browser.available ? '' : 'disabled'}>开始登录</button>
-          <button type="button" class="ts-btn" data-browser-export disabled>完成登录，导出会话</button>
-          <button type="button" class="ts-btn" data-browser-stop disabled>停止</button>
-        </div>
-        <div data-vnc></div>
+        <details class="tma-alt" data-alt ${altOpen ? 'open' : ''}>
+          <summary>备选登录方式（导入 / 服务器浏览器）</summary>
+          <h4>导入账号</h4>
+          <label class="ts-field">名字<input data-name autocomplete="off"></label>
+          <label class="ts-field">绑定 muse_id（可选）<input data-muse autocomplete="off"></label>
+          <label class="ts-field">会话导出 JSON（cookies/token，提交后即清空）
+            <textarea data-credential rows="5" autocomplete="off" spellcheck="false"></textarea></label>
+          <label class="ts-field">或选导出文件
+            <input type="file" data-file accept=".json,application/json"></label>
+          <div class="ts-btns"><button type="button" class="ts-btn" data-import>导入</button></div>
+          <h4>服务器浏览器登录（kVNC）</h4>
+          <p class="ts-hint">在一次性登录容器（经宿主机 7890 代理）里亲自登录 Muse，完成后点导出，
+            会话进加密账号库，容器与 profile 随即销毁，下个账号新容器。密码只进 Muse 登录页，服务器不存密码。
+            仅 tailnet 可用，会话 15 分钟过期。</p>
+          <label class="ts-field"><span>启用服务器浏览器登录（headful Chrome + noVNC，
+            仅 tailnet，一次性容器，导出后销毁）</span>
+            <input type="checkbox" data-setting="browser_login_enabled"
+              ${s.browser_login_enabled ? 'checked' : ''}></label>
+          ${browser.available === false
+            ? `<p class="ts-hint">服务器缺少组件：${esc((browser.missing || []).join('、'))}</p>` : ''}
+          <label class="ts-field">名字（新建时可选）
+            <input data-browser-name autocomplete="off"></label>
+          <label class="ts-field">绑定 muse_id（可选）
+            <input data-browser-muse autocomplete="off"></label>
+          <label class="ts-field">重新登录已有账号（可选，导出替换其凭据）
+            <select data-relogin-target>
+              <option value="">新建账号</option>${accountOptions}
+            </select></label>
+          <div class="ts-btns">
+            <button type="button" class="ts-btn" data-browser-start
+              ${s.browser_login_enabled && browser.available ? '' : 'disabled'}>开始登录</button>
+            <button type="button" class="ts-btn" data-browser-export disabled>完成登录，导出会话</button>
+            <button type="button" class="ts-btn" data-browser-stop disabled>停止</button>
+          </div>
+          <div data-vnc></div>
+        </details>
         <p class="ts-state ${bad ? 'bad' : ''}" role="status">${esc(message)}</p>`;
       wire();
     }
@@ -108,6 +474,24 @@
     }
 
     function wire() {
+      const alt = root.querySelector('[data-alt]');
+      alt.ontoggle = () => { altOpen = alt.open; };
+      headlessLogin = mountHeadlessLogin(root.querySelector('[data-hl]'), {
+        payload: identifier => {
+          const target = root.querySelector('[data-hl-target]');
+          const name = root.querySelector('[data-hl-name]').value.trim()
+            || (target.value
+              ? target.options[target.selectedIndex].textContent
+              : identifier);
+          const museId = root.querySelector('[data-hl-muse]').value.trim();
+          return { name, identifier,
+                   ...(museId && !target.value ? { muse_id: museId } : {}),
+                   ...(target.value ? { account_id: target.value } : {}) };
+        },
+        onDone: account => reload('登录成功，账号已保存'
+          + (account?.name ? `：${account.name}` : ''))
+          .catch(error => render(error.message, true)),
+      });
       root.querySelectorAll('[data-setting]').forEach(box => {
         box.onchange = async () => {
           try {
@@ -177,8 +561,8 @@
           browserSession = await api('/api/muse/browser-login/start', {
             method: 'POST',
             body: JSON.stringify({
-              name: root.querySelector('[data-name]').value,
-              muse_id: root.querySelector('[data-muse]').value || null }) });
+              name: root.querySelector('[data-browser-name]').value,
+              muse_id: root.querySelector('[data-browser-muse]').value || null }) });
           const frame = document.createElement('iframe');
           frame.src = browserSession.vnc_path
             + `&token=${encodeURIComponent(browserSession.token)}`;
@@ -196,8 +580,8 @@
             method: 'POST',
             body: JSON.stringify({
               token: browserSession.token,
-              name: root.querySelector('[data-name]').value,
-              muse_id: root.querySelector('[data-muse]').value || null,
+              name: root.querySelector('[data-browser-name]').value,
+              muse_id: root.querySelector('[data-browser-muse]').value || null,
               account_id: root.querySelector('[data-relogin-target]').value || null }) });
           browserSession = null;
           await reload('会话已导出到加密账号库');
@@ -216,8 +600,11 @@
     }
 
     root.addEventListener('settings-close', () => {
-      // Leaving settings stops the server browser: a logged-in
-      // container (and its profile) must not sit unattended.
+      // Leaving settings stops live logins: neither a half-finished
+      // code login nor a logged-in browser container (and its
+      // profile) may sit unattended.
+      headlessLogin?.destroy();
+      headlessLogin = null;
       if (browserSession) {
         fetch(`/api/muse/browser-login/${browserSession.id}/stop`, {
           method: 'POST', credentials: 'same-origin', keepalive: true,
@@ -234,16 +621,19 @@
 
   /* Shared account editor: settings page and sidebar account
    * groups both open this dialog. Alias / bound muse / switches /
-   * proxy, re-login by importing a fresh export (replaces the
-   * credential in place), probe, delete with confirmation. */
+   * proxy, re-login by verification code (default) or by importing
+   * a fresh export (fallback, folded), probe, delete with
+   * confirmation. */
   async function editAccount(id, onChange) {
+    ensureStyle();
     let row;
     try {
       row = await api(`/api/muse/accounts/${encodeURIComponent(id)}`);
     } catch (error) { alert(error.message); return; }
     const dialog = document.createElement('dialog');
+    dialog.className = 'tma-dialog';
     dialog.innerHTML = `
-      <form method="dialog" style="min-width:min(420px,90vw)">
+      <form method="dialog">
         <h3>编辑 Muse 账号</h3>
         <label class="ts-field">别名
           <input data-f="name" value="${esc(row.name)}"></label>
@@ -262,13 +652,20 @@
         <p class="ts-hint">${esc(row.id)} · cookie ${row.cookie_count}
           · ${esc(row.source)} · 指纹 ${esc(row.fingerprint)}
           ${row.last_probe ? `· probe ${esc(row.last_probe.state)}` : ''}</p>
-        <label class="ts-field">重新登录：粘贴新会话导出 JSON（替换凭据，提交后清空）
-          <textarea data-f="credential" rows="4" autocomplete="off"
-            spellcheck="false"></textarea></label>
+        <h4>重新登录（验证码，推荐）</h4>
+        ${headlessHtml()}
+        <details class="tma-alt">
+          <summary>备选：导入会话 JSON 重新登录</summary>
+          <label class="ts-field">粘贴新会话导出 JSON（替换凭据，提交后清空）
+            <textarea data-f="credential" rows="4" autocomplete="off"
+              spellcheck="false"></textarea></label>
+          <div class="ts-btns">
+            <button type="button" class="ts-btn" data-relogin>导入替换凭据</button>
+          </div>
+        </details>
         <p class="ts-state" data-msg role="status"></p>
         <div class="ts-btns">
           <button type="button" class="ts-btn primary" data-save>保存</button>
-          <button type="button" class="ts-btn" data-relogin>重新登录</button>
           <button type="button" class="ts-btn" data-probe>Probe</button>
           <button type="button" class="ts-btn" data-delete>删除</button>
           <button type="button" class="ts-btn" data-close>关闭</button>
@@ -277,10 +674,21 @@
     document.body.appendChild(dialog);
     const field = name => dialog.querySelector(`[data-f="${name}"]`);
     const msg = text => { dialog.querySelector('[data-msg]').textContent = text; };
-    const done = () => { dialog.close(); dialog.remove(); onChange?.(); };
-    dialog.querySelector('[data-close]').onclick = () => {
-      dialog.close(); dialog.remove();
-    };
+    const headlessLogin = mountHeadlessLogin(dialog.querySelector('[data-hl]'), {
+      payload: identifier => ({
+        name: field('name').value.trim() || row.name,
+        identifier, account_id: id }),
+      onDone: () => { msg('已重新登录，凭据已替换'); onChange?.(); },
+    });
+    // Esc / close button / save / delete all end here: a live code
+    // login is cancelled, a finished one is already session-less.
+    dialog.addEventListener('close', () => {
+      headlessLogin.destroy();
+      dialog.remove();
+    });
+    dialog.querySelector('form').onsubmit = event => event.preventDefault();
+    const done = () => { dialog.close(); onChange?.(); };
+    dialog.querySelector('[data-close]').onclick = () => dialog.close();
     dialog.querySelector('[data-save]').onclick = async () => {
       const proxy = field('proxy').value.trim();
       try {
@@ -330,5 +738,74 @@
     dialog.showModal();
   }
 
-  window.TmuxMuseAccounts = { settings, editAccount };
+  /* Sidebar "add account" entry (new-chat picker): verification
+   * code by default, import folded as fallback. The kVNC server
+   * browser needs its settings toggle + iframe, so it stays on
+   * the settings page; the fallback note points there. */
+  function addAccount(onChange) {
+    ensureStyle();
+    const dialog = document.createElement('dialog');
+    dialog.className = 'tma-dialog';
+    dialog.innerHTML = `
+      <form method="dialog">
+        <h3>添加 Muse 账号</h3>
+        ${headlessHtml(`
+          <label class="ts-field">名字（可选，留空用手机号/邮箱）
+            <input data-hl-name data-hl-extra autocomplete="off"></label>
+          <label class="ts-field">绑定 muse_id（可选）
+            <input data-add-muse data-hl-extra autocomplete="off"></label>`)}
+        <details class="tma-alt">
+          <summary>备选：导入会话 JSON</summary>
+          <label class="ts-field">会话导出 JSON（cookies/token，提交后即清空）
+            <textarea data-add-credential rows="4" autocomplete="off"
+              spellcheck="false"></textarea></label>
+          <div class="ts-btns">
+            <button type="button" class="ts-btn" data-add-import>导入</button>
+          </div>
+          <p class="ts-hint">服务器浏览器（kVNC）登录在 设置 → Muse 账号
+            的备选区。</p>
+        </details>
+        <p class="ts-state" data-msg role="status"></p>
+        <div class="ts-btns">
+          <button type="button" class="ts-btn" data-close>关闭</button>
+        </div>
+      </form>`;
+    document.body.appendChild(dialog);
+    const msg = text => { dialog.querySelector('[data-msg]').textContent = text; };
+    const headlessLogin = mountHeadlessLogin(dialog.querySelector('[data-hl]'), {
+      payload: identifier => {
+        const museId = dialog.querySelector('[data-add-muse]').value.trim();
+        return {
+          name: dialog.querySelector('[data-hl-name]').value.trim() || identifier,
+          identifier, ...(museId ? { muse_id: museId } : {}) };
+      },
+      onDone: account => { dialog.close(); onChange?.(account); },
+    });
+    dialog.addEventListener('close', () => {
+      headlessLogin.destroy();
+      dialog.remove();
+    });
+    dialog.querySelector('form').onsubmit = event => event.preventDefault();
+    dialog.querySelector('[data-close]').onclick = () => dialog.close();
+    dialog.querySelector('[data-add-import]').onclick = async () => {
+      const box = dialog.querySelector('[data-add-credential]');
+      try {
+        const credential = JSON.parse(box.value);
+        const account = await api('/api/muse/accounts', {
+          method: 'POST',
+          body: JSON.stringify({
+            credential,
+            name: dialog.querySelector('[data-hl-name]').value,
+            muse_id: dialog.querySelector('[data-add-muse]').value || null,
+            source: 'web_import' }) });
+        box.value = '';
+        dialog.close();
+        onChange?.(account);
+      } catch (error) { box.value = ''; msg(error.message); }
+    };
+    dialog.showModal();
+    dialog.querySelector('[data-hl-identifier]').focus();
+  }
+
+  window.TmuxMuseAccounts = { settings, editAccount, addAccount };
 })();

@@ -360,6 +360,32 @@ tailnet（100.64.0.0/10 或 loopback，配置 `browser_login_allowlist`
 runtime/镜像在设置页按名报告（`browser_login.missing`），不自动
 安装/构建。密码只进 Muse 登录页，服务器不存密码。
 
+### Headless 登录（identifier + 验证码，无浏览器画面）
+
+设置页可直接用手机号/邮箱 + 一次性验证码登录：服务端 spawn
+`clients/muse-link/headless/login-worker.mjs`（vendored Playwright
+core，干净 Chromium profile，经 `_headless_proxy` 即账号发送同一
+7890 路由出网）驱动 muse.ai 登录流，客户端只被问验证码。API：
+`POST /api/muse/headless-login/start {name,identifier,account_id?,muse_id?}`
+→ 201 会话；`GET /api/muse/headless-login/{id}`（别名 `.../status`）
+轮询 `state: starting→need_otp→verifying→done|error|cancelled`
+（错码回 `need_otp` 且 `attempt`+1，最多 3 次）；`POST .../{id}/otp
+{code}`；`POST .../{id}/cancel`。成功导出会话（含 nodeId，gateway
+域名限 `*.metaaivm.com`）加密入账号库：新账号
+`source="headless_login"` 且默认开 per-account headless（全局开关
+仍管），带 `account_id` 则原地 patch 换凭据（重登录）。同时只跑一个
+登录，新 start 顶替旧的。identifier/验证码只经请求体进 worker
+stdin：不进 argv/日志/审计/落盘/响应，审计只有
+`headless_login.started/completed/failed/cancelled`（id/状态）。
+门禁同凭据导入（owner + chat 写校验，无 tailnet/设置开关）。
+Chromium 查找：配置 `headless_login_chrome_path` > env
+`MUSE_HEADLESS_CHROME_PATH`/`CHROME_PATH` > Playwright 缓存
+（`~/.cache/ms-playwright/chromium-*/…`，新版优先）> 系统 Chrome；
+找不到 start 回 501 按名报告。部署前提：vendor 目录 `npm ci`
+（playwright-core 已 pin）+ 宿主机有 Playwright Chromium 缓存或
+系统 Chrome。配置 `headless_login_worker`/`headless_login_timeout_ms`
+可覆盖 worker 命令与总超时（默认 300s，含等验证码）。
+
 ### 已知 live 阻塞
 
 live 实证已通过（2026-12-26，robo + 宿主机 7890 代理）：status
