@@ -29,6 +29,7 @@ import json
 import os
 import secrets
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -38,6 +39,28 @@ PROFILE = HOME / "profile"
 TOKEN_FILE = HOME / "token"
 DISABLED = HOME / "DISABLED"
 BASE_URL = os.environ.get("MUSE_HARNESS_URL", "https://muse.ai")
+# keepalive probe 间隔（秒），默认 300，0 关闭。登录态/gateway 闲置失效
+# 时长未实测，5min probe 兼作 wake 与失效发现，实测后调。
+PROBE_INTERVAL_S = int(os.environ.get("MUSE_HARNESS_PROBE_INTERVAL_S", "300"))
+_BROWSER_LOCK = threading.Lock()  # persistent profile 同一时刻只开一个 context
+_STATE = {"state": "unknown", "last_probe_at": None, "detail": "",
+          "probe_interval_s": PROBE_INTERVAL_S}
+
+
+def classify_probe(logged: bool, gateway: bool, is_disabled: bool) -> str:
+    """probe 结果分类。纯函数，可单测。"""
+    if is_disabled:
+        return "disabled"
+    if logged and gateway:
+        return "ok"
+    if not logged:
+        return "needs_login"
+    return "gateway_down"
+
+
+def health_state() -> dict:
+    return {"ok": _STATE["state"] == "ok", "disabled": disabled(),
+            **_STATE}
 
 
 def ensure_home() -> None:
@@ -188,6 +211,48 @@ def gateway_ready(page) -> bool:
         return bool(probe.get("hasSendRequest") and probe.get("hasNodeId"))
     except Exception:
         return False
+
+
+def probe_once() -> dict:
+    """开 context 探登录态+gateway；gateway 不就绪 reload 一次再探。
+    结果写入 _STATE 供 /health。需重登明确 needs_login，不自动登录。"""
+    if disabled():
+        _STATE.update(state="disabled", last_probe_at=time.time(),
+                      detail="DISABLED file present")
+        return health_state()
+    ensure_home()
+    with _BROWSER_LOCK:
+        pw = ctx = None
+        try:
+            pw, ctx = open_context(headed=False)
+            page = first_page(ctx)
+            page.wait_for_timeout(3000)
+            logged = find_composer(page) is not None
+            gw = gateway_ready(page)
+            if logged and not gw:  # 闲置后 gateway 掉线：reload 恢复一次
+                page.reload(wait_until="domcontentloaded", timeout=60_000)
+                page.wait_for_timeout(3000)
+                logged = find_composer(page) is not None
+                gw = gateway_ready(page)
+            state = classify_probe(logged, gw, False)
+            _STATE.update(state=state, last_probe_at=time.time(),
+                          detail="" if state == "ok" else
+                          "run: harness.py login" if state == "needs_login"
+                          else "gateway not ready after reload")
+        except Exception as e:
+            _STATE.update(state="error", last_probe_at=time.time(),
+                          detail=f"{type(e).__name__}: {str(e)[:200]}")
+        finally:
+            if ctx:
+                ctx.close()
+            if pw:
+                pw.stop()
+    return health_state()
+
+
+def _keepalive_loop(stop: threading.Event) -> None:
+    while not stop.wait(PROBE_INTERVAL_S):
+        probe_once()
 
 
 def do_gateway(op: str, text: str = "", session_id: str = "",
@@ -358,7 +423,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._json(200, {"ok": True, "disabled": disabled()})
+            self._json(200, health_state())
         else:
             self._json(404, {"ok": False, "error": "not found"})
 
@@ -375,7 +440,8 @@ class Handler(BaseHTTPRequestHandler):
         err = validate_send(payload)
         if err:
             return self._json(400, {"ok": False, "error": err})
-        result = do_gateway("send", payload["text"],
+        with _BROWSER_LOCK:
+            result = do_gateway("send", payload["text"],
                             payload.get("session_id", ""),
                             payload.get("chat_title", ""),
                             int(payload.get("timeout", 300)))
@@ -387,6 +453,11 @@ def cmd_serve(args) -> int:
     if disabled():
         print("DISABLED file present; refusing to serve")
         return 1
+    stop = threading.Event()
+    if PROBE_INTERVAL_S > 0:
+        threading.Thread(target=_keepalive_loop, args=(stop,),
+                         daemon=True).start()
+        threading.Thread(target=probe_once, daemon=True).start()
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
     print(f"harness serving on {args.bind}:{args.port} (token: {TOKEN_FILE})")
     server.serve_forever()

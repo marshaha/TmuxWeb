@@ -48,5 +48,23 @@ class TestPure(unittest.TestCase):
         harness.DISABLED.unlink()
 
 
+
+class TestKeepalive(unittest.TestCase):
+    def test_classify_probe(self):
+        self.assertEqual(harness.classify_probe(True, True, False), "ok")
+        self.assertEqual(harness.classify_probe(False, False, False),
+                         "needs_login")
+        self.assertEqual(harness.classify_probe(True, False, False),
+                         "gateway_down")
+        self.assertEqual(harness.classify_probe(True, True, True),
+                         "disabled")
+
+    def test_health_state_shape(self):
+        h = harness.health_state()
+        for k in ("ok", "disabled", "state", "last_probe_at",
+                  "probe_interval_s"):
+            self.assertIn(k, h)
+
+
 if __name__ == "__main__":
     unittest.main()
