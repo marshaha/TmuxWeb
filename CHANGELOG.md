@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.151.0
+
+- muse-harness keepalive：serve 常驻定期 probe（默认 5min，`MUSE_HARNESS_PROBE_INTERVAL_S` 可配、0 关闭）查登录态+gateway，gateway 掉线 reload 一次恢复，需重登明确 `needs_login` 状态；`/health` 返回 state/last_probe_at/detail。probe 与发送共用浏览器锁串行。登录态/gateway 闲置失效时长未实测，待 macmini 实测校准间隔。
+
 ## 0.150.0
 
 - 下半屏白屏再修（真机日志 20261226-101444-aa30b1 决策链）：① 前台 restore 在键盘 willHide 与 didHide 之间触发聚焦，SwiftUI 键盘 inset 预留但 IME 未渲染，回来下半屏整片白。修：FocusCoverState 跟踪 keyboardHiding，restore/refocus 在收起动画中延后/拦截，didHide 边落地恢复，Chat/DSH 同步。② settings cover 视图被 SwiftUI 重建（appear 两次），无配对 disappear 把 coverDepth 2->1 泄漏、键盘升到设置页上。修：cover 按 surface 身份记账（sidebar/page:<name>），重复 appear 幂等、无配对 restore 不减 depth。回归用例覆盖两条时序（Tests/main.swift 8/9 组）。

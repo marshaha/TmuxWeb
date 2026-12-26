@@ -44,7 +44,8 @@ cd <本目录>
 daemon 转发接口（tailnet 内，带 `X-Harness-Token` 头，token 读
 macmini 的 `~/.muse-harness/token`）：
 
-- `GET /health` → `{"ok": true, "disabled": false}`
+- `GET /health` → `{"ok": bool, "state": "ok|needs_login|gateway_down|disabled|error|unknown", "last_probe_at": epoch, "detail": "...", "probe_interval_s": 300}`
+- keepalive：serve 每 `MUSE_HARNESS_PROBE_INTERVAL_S`（默认 300s，0 关闭）probe 登录态+gateway，gateway 掉线 reload 一次；`needs_login` 需人工 `harness.py login`。闲置失效时长未实测。
 - `POST /send {"chat_title": "...", "text": "...", "timeout": 300}`
   （或 `{"session_id": "...", ...}`）→ `{"ok": true, "session_id": "...",
   "message_id": "...", "captured_new_text": "...",
