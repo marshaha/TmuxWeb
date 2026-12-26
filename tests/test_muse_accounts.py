@@ -244,6 +244,8 @@ class BrowserLoginTest(TestCase):
         self.assertIn("host.docker.internal:host-gateway", run_argv)
         self.assertIn(
             "HTTPS_PROXY=http://host.docker.internal:7890", run_argv)
+        self.assertIn("TZ=America/Los_Angeles", run_argv)
+        self.assertIn("LANG=en_US.UTF-8", run_argv)
         self.assertIsNone(manager.session_for(session["id"], "wrong"))
         self.assertIsNotNone(
             manager.session_for(session["id"], session["token"]))

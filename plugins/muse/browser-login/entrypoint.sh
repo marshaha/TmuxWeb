@@ -2,6 +2,8 @@
 # Disposable login container entrypoint. LOGIN_URL and the proxy
 # env (host 7890 via host.docker.internal) come from the plugin.
 set -eu
+export TZ="${TZ:-America/Los_Angeles}"
+export LANG="${LANG:-en_US.UTF-8}" LC_ALL="${LC_ALL:-en_US.UTF-8}"
 
 Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &
 sleep 1
@@ -16,6 +18,7 @@ chromium \
   --remote-debugging-address=0.0.0.0 \
   --remote-debugging-port=9222 \
   --proxy-server="${HTTPS_PROXY:-http://host.docker.internal:7890}" \
+  --lang=en-US --accept-lang=en-US,en \
   --window-size=1280,800 \
   "${LOGIN_URL:-https://muse.ai/}" &
 CHROME_PID=$!

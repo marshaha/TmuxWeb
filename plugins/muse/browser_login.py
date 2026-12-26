@@ -169,6 +169,9 @@ class BrowserLoginManager:
             # Host proxy on 7890 (egress for the login page).
             "--add-host", "host.docker.internal:host-gateway",
             "-e", "LOGIN_URL=" + login_url,
+            "-e", "TZ=America/Los_Angeles",
+            "-e", "LANG=en_US.UTF-8",
+            "-e", "LC_ALL=en_US.UTF-8",
             "-e", "HTTP_PROXY=" + proxy,
             "-e", "HTTPS_PROXY=" + proxy,
             "-e", "http_proxy=" + proxy,
