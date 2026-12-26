@@ -16,7 +16,7 @@ RUN apt-get update \
  && useradd -m -u 1000 chrome
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
+RUN chmod 755 /usr/local/bin/entrypoint.sh
 
 USER chrome
 ENV HOME=/home/chrome DISPLAY=:99 \
