@@ -23,6 +23,7 @@ returning:
 | `history(chatId)` | `chat.history` events with stable `id`s, in order |
 | `sendMessage(chatId, text)` | one native user turn; validation errors carry `phase:"pre_send"`, anything ambiguous stays post-send (daemon must not fall back) |
 | `createSideChat(text)` | new side chat via fresh session UUID |
+| `listSideChats()` | `sessions.list` filtered to non-primary threads, raw rows |
 | `probe()` | `vm.health` → `{state, detail}` |
 | `close()` | tear down, wipe in-memory tokens |
 

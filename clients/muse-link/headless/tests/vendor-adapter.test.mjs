@@ -34,7 +34,8 @@ test("snake_case account bundle builds a client without connecting", () => {
     ingressHost: "hatch.metaaivm.com",
   });
   for (const method of ["connect", "history", "sendMessage",
-                        "createSideChat", "probe", "close"]) {
+                        "createSideChat", "listSideChats", "probe",
+                        "close"]) {
     assert.equal(typeof client[method], "function", method);
   }
 });

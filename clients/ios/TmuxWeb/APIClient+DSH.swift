@@ -6,7 +6,11 @@ import Foundation
 // owner host row (dsh) or their own chat_hosts row (Muse: one row
 // per Muse, {id:"muse:<muse_id>",name,kind:"chat",status,
 // chat_sessions}; legacy single Muse is id "muse"). Muse session
-// rows carry muse_id / muse_name.
+// rows carry muse_id / muse_name. Account rows are
+// {id:"muse-account:<account_id>",name:<account name>,
+// icon:"muse",account_id,chat_sessions} and their sessions carry
+// mode:"account" / account_id / provider:"muse" -- the same
+// muse chat path as virtual sessions, grouped by account.
 // Live rows stream over SSE: snapshot{messages},
 // message{message}, delta{id,text} (Muse), state{running,label},
 // offline. Writes require header X-Tmuxweb-Dsh / X-Tmuxweb-Muse: chat.
@@ -134,6 +138,14 @@ struct DSHSession: Decodable, Identifiable, Hashable {
     /// Owning Muse (multi-Muse); nil for dsh / legacy rows.
     var museId: String?
     var museName: String?
+    /// Muse session mode: "virtual" (plugin, invisible in the
+    /// Muse app) or "account" (native side chat under a Muse
+    /// account). Nil on dsh / legacy rows.
+    var mode: String?
+    var accountId: String?
+    /// Account display name, filled from the owning account
+    /// row at decode time when the session omits it.
+    var accountName: String?
     var capabilities: ChatCapabilities?
     var model: ChatModelLabel?
 
@@ -161,14 +173,19 @@ struct DSHSession: Decodable, Identifiable, Hashable {
         if let title, !title.isEmpty { return title }
         return chatProvider == .muse ? "Muse 对话" : "dsh 对话"
     }
-    /// Title as shown: a Muse session carries its Muse's name
-    /// wherever it surfaces outside that Muse's sidebar group.
+    var isAccountSession: Bool {
+        mode == "account" || !(accountId ?? "").isEmpty
+    }
+    /// Title as shown: a Muse session carries its owner's name
+    /// (account first, else its Muse) wherever it surfaces
+    /// outside that owner's sidebar group.
     var displayTitle: String {
         let base = baseTitle
-        guard chatProvider == .muse, let museName,
-              !museName.isEmpty, museName != "Muse",
-              !base.contains(museName) else { return base }
-        return "\(base) · \(museName)"
+        let owner = accountName ?? museName
+        guard chatProvider == .muse, let owner,
+              !owner.isEmpty, owner != "Muse",
+              !base.contains(owner) else { return base }
+        return "\(base) · \(owner)"
     }
 
     enum CodingKeys: String, CodingKey {
@@ -176,6 +193,9 @@ struct DSHSession: Decodable, Identifiable, Hashable {
         case workspaceId = "workspace_id"
         case museId = "muse_id"
         case museName = "muse_name"
+        case mode
+        case accountId = "account_id"
+        case accountName = "account_name"
         case capabilities, model
     }
 
@@ -191,6 +211,9 @@ struct DSHSession: Decodable, Identifiable, Hashable {
         number = c.flexibleInt(forKey: .number)
         museId = c.flexibleString(forKey: .museId)
         museName = c.flexibleString(forKey: .museName)
+        mode = c.flexibleString(forKey: .mode)
+        accountId = c.flexibleString(forKey: .accountId)
+        accountName = c.flexibleString(forKey: .accountName)
         capabilities = try? c.decode(ChatCapabilities.self,
                                      forKey: .capabilities)
         model = try? c.decode(ChatModelLabel.self, forKey: .model)
@@ -246,10 +269,13 @@ struct DSHDirectory: Decodable {
     private struct HostRow: Decodable {
         var id: String?
         var name: String?
+        var icon: String?
+        var accountId: String?
         var chatSessions: [DSHSession]?
         var workspaces: [DSHWorkspace]?
         enum CodingKeys: String, CodingKey {
-            case id, name
+            case id, name, icon
+            case accountId = "account_id"
             case chatSessions = "chat_sessions"
             case workspaces = "dsh_workspaces"
         }
@@ -257,6 +283,8 @@ struct DSHDirectory: Decodable {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             id = c.flexibleString(forKey: .id)
             name = c.flexibleString(forKey: .name)
+            icon = c.flexibleString(forKey: .icon)
+            accountId = c.flexibleString(forKey: .accountId)
             chatSessions = try? c.decode([DSHSession].self, forKey: .chatSessions)
             workspaces = try? c.decode([DSHWorkspace].self, forKey: .workspaces)
             // Fill Muse attribution from the owning row when the
@@ -268,6 +296,27 @@ struct DSHDirectory: Decodable {
                         session.museId = String(id.dropFirst(5))
                     }
                     if session.museName == nil { session.museName = name }
+                    return session
+                }
+            } else if let id,
+                      id.hasPrefix("muse-account:")
+                        || (icon == "muse"
+                            && !(accountId ?? "").isEmpty) {
+                let ownerAccountId =
+                    (accountId?.isEmpty == false ? accountId : nil)
+                    ?? String(id.dropFirst("muse-account:".count))
+                chatSessions = chatSessions?.map { session in
+                    var session = session
+                    if session.mode == nil { session.mode = "account" }
+                    if session.accountId == nil {
+                        session.accountId = ownerAccountId
+                    }
+                    if session.accountName == nil {
+                        session.accountName = name
+                    }
+                    if session.provider == nil {
+                        session.provider = "muse"
+                    }
                     return session
                 }
             }
@@ -811,40 +860,54 @@ extension APIClient {
         return (items, response.online ?? false)
     }
 
-    /// POST /api/muse/sessions {title?, muse_id?, mode:"virtual"};
-    /// returns the new sid so callers can open the chat immediately
-    /// like web does. This is the virtual-session mode (invisible
-    /// in the Muse app, handled by the main chat); Side Chat goes
-    /// through museCreateChannel instead. museId attributes the
-    /// chat to that Muse; a server that does not know muse_id /
-    /// mode yet (validation error naming it) gets plainer retries
-    /// instead of a dead button. Response shape is read tolerantly
-    /// ({session|pane|id|item}).
-    func museCreateSession(title: String? = nil,
-                           museId: String? = nil) async throws -> String? {
-        struct Made: Decodable {
-            var session: String?
-            var pane: String?
+    /// Tolerant read of a muse-session creation response
+    /// ({session|pane|id|item}); the sid opens the chat at once.
+    private struct MuseSessionCreated: Decodable {
+        var session: String?
+        var pane: String?
+        var id: String?
+        var itemId: String?
+        enum CodingKeys: String, CodingKey {
+            case session, pane, id, item
+        }
+        private struct Item: Decodable {
             var id: String?
-            var itemId: String?
-            enum CodingKeys: String, CodingKey { case session, pane, id, item }
-            private struct Item: Decodable {
-                var id: String?
-                enum CodingKeys: String, CodingKey { case id }
-                init(from decoder: Decoder) throws {
-                    let c = try decoder.container(keyedBy: CodingKeys.self)
-                    id = c.flexibleString(forKey: .id)
-                }
-            }
+            enum CodingKeys: String, CodingKey { case id }
             init(from decoder: Decoder) throws {
                 let c = try decoder.container(keyedBy: CodingKeys.self)
-                session = c.flexibleString(forKey: .session)
-                pane = c.flexibleString(forKey: .pane)
                 id = c.flexibleString(forKey: .id)
-                itemId = (try? c.decode(Item.self, forKey: .item))?.id
             }
         }
-        func attempt(withMuseId: Bool, withMode: Bool) async throws -> Made {
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            session = c.flexibleString(forKey: .session)
+            pane = c.flexibleString(forKey: .pane)
+            id = c.flexibleString(forKey: .id)
+            itemId = (try? c.decode(Item.self, forKey: .item))?.id
+        }
+        var sid: String? {
+            for raw in [pane, session, id, itemId] {
+                guard let raw, !raw.isEmpty else { continue }
+                return raw.hasPrefix("muse:")
+                    ? String(raw.dropFirst(5)) : raw
+            }
+            return nil
+        }
+    }
+
+    /// POST /api/muse/sessions {title?, muse_id?, mode:"virtual"};
+    /// returns the new sid so callers can open the chat immediately
+    /// like web does. This is the plugin virtual-session mode
+    /// (invisible in the Muse app, handled by the main chat);
+    /// account native side chats go through
+    /// museCreateAccountSession. museId attributes the chat to
+    /// that Muse; a server that does not know muse_id / mode yet
+    /// (validation error naming it) gets plainer retries instead
+    /// of a dead button.
+    func museCreateSession(title: String? = nil,
+                           museId: String? = nil) async throws -> String? {
+        func attempt(withMuseId: Bool, withMode: Bool)
+            async throws -> MuseSessionCreated {
             var body: [String: Any] = [:]
             if let title, !title.isEmpty { body["title"] = title }
             if withMuseId, let museId, !museId.isEmpty {
@@ -873,7 +936,7 @@ extension APIClient {
                (withMuseId: false, withMode: false)]
             : [(withMuseId: false, withMode: true),
                (withMuseId: false, withMode: false)]
-        var made: Made?
+        var made: MuseSessionCreated?
         for (index, combo) in combos.enumerated() {
             do {
                 made = try await attempt(withMuseId: combo.withMuseId,
@@ -884,12 +947,26 @@ extension APIClient {
                       isUnsupported(error) else { throw error }
             }
         }
-        guard let made else { return nil }
-        for raw in [made.pane, made.session, made.id, made.itemId] {
-            guard let raw, !raw.isEmpty else { continue }
-            return raw.hasPrefix("muse:") ? String(raw.dropFirst(5)) : raw
-        }
-        return nil
+        return made?.sid
+    }
+
+    /// POST /api/muse/sessions {mode:"account", account_id,
+    /// title?}: create a native side chat under that Muse
+    /// account; returns the new sid for the shared muse chat
+    /// path. No plainer retry here -- dropping mode/account_id
+    /// would silently create a virtual session instead, so a
+    /// server that rejects the body surfaces its error.
+    func museCreateAccountSession(title: String? = nil,
+                                  accountId: String)
+        async throws -> String? {
+        var body: [String: Any] = ["mode": "account",
+                                   "account_id": accountId]
+        if let title, !title.isEmpty { body["title"] = title }
+        var req = try twRequest("/api/muse/sessions", method: "POST",
+                                jsonBody: body)
+        req.setValue("chat", forHTTPHeaderField: ChatProvider.muse.header)
+        let made: MuseSessionCreated = try await twSend(req)
+        return made.sid
     }
 
     /// POST /api/muse/channels {title?, muse_id?}: claim a pooled

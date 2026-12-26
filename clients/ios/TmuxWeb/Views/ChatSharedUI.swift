@@ -515,6 +515,34 @@ struct ChatPlusSheet: View {
 
 // MARK: - Sidebar row
 
+/// Official-style Muse sparkle (Assets MuseLogo, vector).
+/// Value-only + Equatable: callers use .equatable() so a
+/// sidebar re-render never re-rasterizes the static glyph.
+struct MuseLogoIcon: View, Equatable {
+    var size: CGFloat = 18
+    var body: some View {
+        Image("MuseLogo")
+            .resizable()
+            .scaledToFit()
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
+/// DeepSeek Harness whale (Assets DSHLogo, vector), same
+/// value-only + Equatable contract as MuseLogoIcon: the dsh
+/// node header and each dsh row lead with it.
+struct DSHLogoIcon: View, Equatable {
+    var size: CGFloat = 18
+    var body: some View {
+        Image("DSHLogo")
+            .resizable()
+            .scaledToFit()
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
 /// One sidebar row shape for panes and structured chats alike:
 /// status dot, title, one meta line (#N · target/workspace ·
 /// state), optional trailing badge. Selection wash is the
@@ -524,13 +552,41 @@ struct ChatSidebarRow<Trailing: View>: View {
     var statusLabel = ""
     let title: String
     var meta = ""
+    /// Muse rows lead with the Muse logo; the shared status
+    /// judgement still rides as a dot on its corner, so busy /
+    /// idle / offline reads exactly like every other row.
+    var museLogo = false
+    /// dsh rows lead with the DeepSeek whale, same corner-dot
+    /// status judgement as the Muse logo rows.
+    var dshLogo = false
     @ViewBuilder var trailing: () -> Trailing
 
     var body: some View {
         HStack(spacing: 10) {
-            Circle().fill(kind.dotColor)
-                .frame(width: 7, height: 7)
-                .accessibilityLabel(statusLabel)
+            if museLogo || dshLogo {
+                Group {
+                    if museLogo {
+                        MuseLogoIcon(size: 18).equatable()
+                    } else {
+                        DSHLogoIcon(size: 18).equatable()
+                    }
+                }
+                    .overlay(alignment: .bottomTrailing) {
+                        Circle().fill(kind.dotColor)
+                            .frame(width: 7, height: 7)
+                            .overlay {
+                                Circle().strokeBorder(
+                                    Color.twSecondaryGroupedBackground,
+                                    lineWidth: 1.5)
+                            }
+                            .offset(x: 2, y: 2)
+                            .accessibilityLabel(statusLabel)
+                    }
+            } else {
+                Circle().fill(kind.dotColor)
+                    .frame(width: 7, height: 7)
+                    .accessibilityLabel(statusLabel)
+            }
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
                     .font(.system(size: 15, weight: .medium))
@@ -551,8 +607,10 @@ struct ChatSidebarRow<Trailing: View>: View {
 
 extension ChatSidebarRow where Trailing == EmptyView {
     init(kind: ChatActivityKind, statusLabel: String = "",
-         title: String, meta: String = "") {
+         title: String, meta: String = "", museLogo: Bool = false,
+         dshLogo: Bool = false) {
         self.init(kind: kind, statusLabel: statusLabel,
-                  title: title, meta: meta) { EmptyView() }
+                  title: title, meta: meta,
+                  museLogo: museLogo, dshLogo: dshLogo) { EmptyView() }
     }
 }
