@@ -214,7 +214,9 @@
     update(pageRows('/hosts',hosts,(host,hostBudget) => {
       const tail = `<button class="trefresh" type="button" data-refresh-host="${esc(host.id)}"`
         + ` title="刷新这台主机" aria-label="刷新主机"><svg class="ico"><use href="#i-refresh"/></svg></button>`;
-      const museTail = `<button class="trefresh" type="button" data-muse-new="${esc(host.id)}" data-muse-id="${esc(museIdOf(host))}" data-muse-account-id="${esc(museAccountIdOf(host))}" data-muse-name="${esc(host.name || 'Muse')}" title="在 ${esc(host.name || 'Muse')} 新建对话" aria-label="在 ${esc(host.name || 'Muse')} 新建对话"><span aria-hidden="true">+</span></button>`;
+      const museEdit = isMuseAccountHost(host)
+        ? `<button class="trefresh" type="button" data-muse-edit-account="${esc(museAccountIdOf(host))}" title="编辑账号 ${esc(host.name || '')}" aria-label="编辑账号"><svg class="ico" aria-hidden="true"><use href="#i-pencil"/></svg></button>` : '';
+      const museTail = museEdit + `<button class="trefresh" type="button" data-muse-new="${esc(host.id)}" data-muse-id="${esc(museIdOf(host))}" data-muse-account-id="${esc(museAccountIdOf(host))}" data-muse-name="${esc(host.name || 'Muse')}" title="在 ${esc(host.name || 'Muse')} 新建对话" aria-label="在 ${esc(host.name || 'Muse')} 新建对话"><span aria-hidden="true">+</span></button>`;
       const museIcon = (host.icon === 'muse' || isMuseAccountHost(host))
         ? `<span class="muse-host-icon" role="img" aria-label="Muse 账号" title="Muse 账号">${MUSE_ICON_SVG}</span>` : '';
       return treeDetails(host.id, host.name || host.id, () => sessionRows(host,hostBudget), (host.panes || []).length+(host.chat_sessions||[]).length, 0, isMuseHost(host)?museTail:host.kind==='chat'?'':tail, false, museIcon);
@@ -481,6 +483,20 @@
       }
       const star = event.target.closest('[data-star]');
       if (star) { event.preventDefault(); event.stopPropagation(); toggleStar(star.dataset.star); return; }
+      const museEdit = event.target.closest('[data-muse-edit-account]');
+      if (museEdit) {
+        event.preventDefault(); event.stopPropagation();
+        const open = () => window.TmuxMuseAccounts?.editAccount(
+          museEdit.dataset.museEditAccount, () => renderTree());
+        if (window.TmuxMuseAccounts?.editAccount) open();
+        else {
+          const script = document.createElement('script');
+          script.src = '/assets/muse-accounts.js';
+          script.onload = open;
+          document.head.appendChild(script);
+        }
+        return;
+      }
       const museNew = event.target.closest('[data-muse-new]');
       if (museNew) {
         event.preventDefault(); event.stopPropagation();

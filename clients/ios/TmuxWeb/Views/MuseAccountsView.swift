@@ -19,6 +19,7 @@ struct MuseAccountsView: View {
     @State private var browserSession: BrowserLoginSession?
     @State private var busy = false
     @State private var pendingDelete: MuseAccount?
+    @State private var editing: MuseAccount?
 
     var body: some View {
         Form {
@@ -62,6 +63,7 @@ struct MuseAccountsView: View {
                         Text("\(account.id) · Muse \(account.museId ?? "未绑定") · cookie \(account.cookieCount) · \(account.source) · 指纹 \(account.fingerprint)\(account.lastProbeState.map { " · probe \($0)" } ?? "")")
                             .font(.footnote).foregroundStyle(.secondary)
                         HStack {
+                            Button("编辑") { editing = account }
                             Button("Probe") {
                                 Task { await probe(account) }
                             }
@@ -127,6 +129,11 @@ struct MuseAccountsView: View {
                 }
             }
             Button("取消", role: .cancel) { pendingDelete = nil }
+        }
+        .sheet(item: $editing) { account in
+            MuseAccountEditView(api: api, account: account) {
+                Task { await reload() }
+            }
         }
         .task { await reload() }
         .refreshable { await reload() }
@@ -394,4 +401,150 @@ struct ServerBrowserView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+
+/// Shared account editor: settings page and sidebar account group
+/// both present this sheet. Alias / bound muse / switches / proxy,
+/// re-login (WKWebView export replaces the credential in place),
+/// probe, delete with confirmation.
+struct MuseAccountEditView: View {
+    let api: APIClient
+    let account: MuseAccount
+    var onChange: () -> Void = {}
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @State private var museId: String
+    @State private var enabled: Bool
+    @State private var headlessEnabled: Bool
+    @State private var proxy: String
+    @State private var error: String?
+    @State private var notice: String?
+    @State private var busy = false
+    @State private var showingRelogin = false
+    @State private var confirmingDelete = false
+
+    init(api: APIClient, account: MuseAccount,
+         onChange: @escaping () -> Void = {}) {
+        self.api = api
+        self.account = account
+        self.onChange = onChange
+        _name = State(initialValue: account.name)
+        _museId = State(initialValue: account.museId ?? "")
+        _enabled = State(initialValue: account.enabled)
+        _headlessEnabled = State(initialValue: account.headlessEnabled)
+        _proxy = State(initialValue: account.proxy ?? "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("账号") {
+                    TextField("别名", text: $name)
+                    TextField("绑定 muse_id（可选）", text: $museId)
+                        .autocapitalization(.none)
+                        .autocorrectionDisabled()
+                    Toggle("启用账号", isOn: $enabled)
+                    Toggle("headless 后端", isOn: $headlessEnabled)
+                    Text("\(account.id) · cookie \(account.cookieCount) · \(account.source) · 指纹 \(account.fingerprint)\(account.lastProbeState.map { " · probe \($0)" } ?? "")")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section {
+                    TextField("http://127.0.0.1:7890", text: $proxy)
+                        .autocapitalization(.none)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                } header: {
+                    Text("代理（可选）")
+                } footer: {
+                    Text("留空用服务器默认代理。支持 http/https/socks5，不接受内嵌账号密码。")
+                }
+                Section {
+                    Button("重新登录（替换凭据）") {
+                        showingRelogin = true
+                    }
+                    Button("Probe") { Task { await probe() } }
+                    Button("删除账号", role: .destructive) {
+                        confirmingDelete = true
+                    }
+                }
+                if let notice {
+                    Section { Text(notice).foregroundStyle(.green) }
+                }
+                if let error {
+                    Section { Text(error).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("编辑账号")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { Task { await save() } }
+                        .disabled(busy
+                            || name.trimmingCharacters(
+                                in: .whitespaces).isEmpty)
+                }
+            }
+            .confirmationDialog(
+                "删除账号 \(account.name) 及其加密凭据？",
+                isPresented: $confirmingDelete,
+                titleVisibility: .visible
+            ) {
+                Button("删除", role: .destructive) {
+                    Task { await delete() }
+                }
+                Button("取消", role: .cancel) {}
+            }
+            .sheet(isPresented: $showingRelogin) {
+                MuseLoginExportView { credential in
+                    showingRelogin = false
+                    Task { await relogin(credential) }
+                }
+            }
+        }
+    }
+
+    private func save() async {
+        busy = true
+        defer { busy = false }
+        do {
+            try await api.patchMuseAccount(
+                id: account.id,
+                name: name.trimmingCharacters(in: .whitespaces),
+                museId: museId.isEmpty ? nil : museId,
+                enabled: enabled,
+                headlessEnabled: headlessEnabled,
+                proxy: proxy)
+            onChange()
+            dismiss()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func relogin(_ credential: [String: Any]) async {
+        do {
+            try await api.reloginMuseAccount(
+                id: account.id, credential: credential)
+            notice = "已重新登录，凭据已替换"
+            onChange()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func probe() async {
+        do {
+            notice = try await api.probeMuseAccount(id: account.id)
+            onChange()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func delete() async {
+        do {
+            try await api.deleteMuseAccount(id: account.id)
+            onChange()
+            dismiss()
+        } catch { self.error = error.localizedDescription }
+    }
 }

@@ -135,6 +135,42 @@ def validate_credential(credential):
     return credential
 
 
+PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
+
+
+def validate_proxy(value):
+    """Per-account egress proxy, or None for the server default.
+
+    Stored as plaintext metadata and echoed in the public row, so
+    userinfo credentials are rejected outright -- a proxy that needs
+    auth belongs in the server-level config, not an account row.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise AccountError(422, "代理必须是字符串")
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > 300:
+        raise AccountError(422, "代理地址过长")
+    parts = urlsplit(text)
+    if parts.scheme not in PROXY_SCHEMES or not parts.hostname:
+        raise AccountError(
+            422, "代理格式应为 http(s)://host:port 或 socks5://host:port")
+    if parts.username or parts.password:
+        raise AccountError(422, "代理不接受内嵌账号密码")
+    try:
+        port = parts.port
+    except ValueError:
+        raise AccountError(422, "代理端口无效")
+    if port is not None and not 1 <= port <= 65535:
+        raise AccountError(422, "代理端口无效")
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise AccountError(422, "代理地址不应带路径/查询")
+    return text
+
+
 def credential_fingerprint(credential):
     canonical = json.dumps(credential, ensure_ascii=False,
                            sort_keys=True).encode()
@@ -157,6 +193,7 @@ def public_account(row):
         "cookie_domains": list(row.get("cookie_domains") or []),
         "has_token": bool(row.get("has_token")),
         "ingress_host": INGRESS_HOST,
+        "proxy": row.get("proxy"),
         "last_probe": row.get("last_probe"),
     }
 
@@ -288,7 +325,8 @@ class AccountStore:
             return self.accounts.get(account_id)
 
     def create(self, credential, name="", muse_id=None, account_id=None,
-               source="import", enabled=True, headless_enabled=False):
+               source="import", enabled=True, headless_enabled=False,
+               proxy=None):
         credential = validate_credential(credential)
         if muse_id is not None and not MUSE_ID.fullmatch(muse_id):
             raise AccountError(422, "无效的 muse_id")
@@ -308,6 +346,7 @@ class AccountStore:
                 "enabled": bool(enabled),
                 "headless_enabled": bool(headless_enabled),
                 "source": str(source or "import")[:40],
+                "proxy": validate_proxy(proxy),
                 "created_at": now, "updated_at": now,
                 "last_probe": None,
                 "credential": self._encrypt(credential),
@@ -340,6 +379,13 @@ class AccountStore:
             for key in ("enabled", "headless_enabled"):
                 if isinstance(fields.get(key), bool):
                     row[key] = fields[key]
+            if isinstance(fields.get("source"), str) \
+                    and fields["source"].strip():
+                row["source"] = fields["source"].strip()[:40]
+            if "proxy" in fields:
+                # Explicit null/empty clears back to the server
+                # default proxy; a value is validated like create.
+                row["proxy"] = validate_proxy(fields["proxy"])
             row["updated_at"] = time.time()
             self._save()
             return public_account(row)

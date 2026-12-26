@@ -1270,6 +1270,9 @@ struct PaneListView: View {
     @State private var museAccounts: [MuseAccount] = []
     @State private var museAccountsLoading = false
     @State private var museAccountsError: String?
+    /// Sidebar account-group edit: fetched on tap, presented in
+    /// the shared editor sheet (never read by sidebar rows).
+    @State private var editingMuseAccount: MuseAccount?
     @State private var importedChats: [ImportedChat] = []
     @State private var showImportShare = false
     @State private var removingImport: ImportedChat?
@@ -2198,6 +2201,16 @@ struct PaneListView: View {
 
     private func presentationsC<V: View>(_ view: V) -> some View {
         view
+            .sheet(item: $editingMuseAccount) { account in
+                MuseAccountEditView(api: client, account: account) {
+                    Task {
+                        if let fresh = try? await client.hosts(
+                            refresh: true) {
+                            hosts = fresh
+                        }
+                    }
+                }
+            }
             .sheet(isPresented: $showImportShare) {
                 ImportChatFormView(api: client) {
                     if let imported = try? await client.importedChats() {
@@ -2859,6 +2872,24 @@ struct PaneListView: View {
                         .accessibilityLabel(host.isMuseChatHost
                                             ? "在 \(host.displayName) 新建对话"
                                             : "在 \(host.displayName) 新建会话")
+                        if host.isMuseAccountHost,
+                           let accountId = host.museAccountId {
+                            Button {
+                                Task {
+                                    editingMuseAccount =
+                                        try? await client.museAccounts()
+                                        .first { $0.id == accountId }
+                                }
+                            } label: {
+                                Image(systemName: "pencil")
+                                    .font(.caption)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(
+                                "编辑账号 \(host.displayName)")
+                        }
                         Button {
                             Task { await refreshHost(host) }
                         } label: {

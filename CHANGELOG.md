@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.158.0
+
+- Muse 账号可修改，设置页与侧边栏双入口（Web+iOS 同步）：账号编辑面统一为别名/绑定 muse_id/启用开关/headless 开关/每账号代理/重新登录/Probe/删除确认。服务端账号行新增 `proxy`（http/https/socks5 校验、拒绝内嵌账号密码，留空清除回服务器默认），probe/sync/history/send 的 worker 调用优先用账号代理；重新登录替换凭据原地进行（PATCH credential、服务器浏览器导出带 `account_id`），不产生第二账号行。Web 设置账号行加「编辑」打开共用编辑对话框，侧边栏账号组头加铅笔按钮打开同一对话框（shell 与 console 双侧边栏）；iOS 设置账号行与侧边栏账号组头同理共用 `MuseAccountEditView` sheet，重新登录走 WKWebView 导出替换。
+
 ## 0.157.0
 
 - Muse 账号侧边栏（服务端+Web+iOS 整合）：每个 headless 账号的 side chat 列表同步为侧边栏账号分组（`muse-account:<id>` chat-host 行，icon muse），会话为 `mode=account` 行（account_id/remote_chat_id）；手动 `POST /api/muse/accounts/{id}/sync` + 侧边栏读取驱动的 60s 节流后台 sync，远端 history 打开/sync 时增量导入、按远端消息 id 去重。新建可选账号原生 side chat（`POST /api/muse/sessions {mode:account, account_id}`，预分配远端 uuid 首发即创建），发送在服务端 spawn worker、delta/done 走共享 publish/pending 路径结算，取消杀 worker；worker 新增 list/history 请求（ingress 白名单、凭据只走 stdin，不入响应/审计/state/日志）。Web 与 iOS 侧边栏均按账号分组渲染（Muse logo 向量资产、状态点保留），新建对话框提供虚拟会话/账号原生两种模式与账号选择，账号归属解码时填充不拖渲染。

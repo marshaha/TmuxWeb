@@ -290,6 +290,7 @@ class AccountCreate(BaseModel):
     source: str = Field(default="import", max_length=40)
     enabled: bool = True
     headless_enabled: bool = False
+    proxy: str | None = Field(default=None, max_length=300)
 
 
 class AccountPatch(BaseModel):
@@ -298,7 +299,9 @@ class AccountPatch(BaseModel):
     enabled: bool | None = None
     headless_enabled: bool | None = None
     credential: dict | None = None
+    proxy: str | None = Field(default=None, max_length=300)
     clear_muse_id: bool = False
+    clear_proxy: bool = False
 
 
 class HeadlessSettings(BaseModel):
@@ -315,6 +318,9 @@ class BrowserLoginExport(BaseModel):
     token: str = Field(max_length=200)
     name: str = Field(default="", max_length=TITLE_MAX)
     muse_id: str | None = Field(default=None, max_length=64)
+    # Re-login: export replaces this account's credential in place
+    # instead of creating a second account row.
+    account_id: str | None = Field(default=None, max_length=64)
 
 
 class Courier:
@@ -1050,7 +1056,8 @@ class MuseLink(Plugin):
                     body.credential, name=body.name,
                     muse_id=body.muse_id, account_id=body.id,
                     source=body.source, enabled=body.enabled,
-                    headless_enabled=body.headless_enabled)
+                    headless_enabled=body.headless_enabled,
+                    proxy=body.proxy)
             except AccountError as exc:
                 raise HTTPException(exc.status, exc.detail)
             self._audit("account.created", muse_id=row["muse_id"],
@@ -1076,6 +1083,9 @@ class MuseLink(Plugin):
             fields.pop("clear_muse_id", None)
             if body.clear_muse_id:
                 fields["muse_id"] = None
+            fields.pop("clear_proxy", None)
+            if body.clear_proxy:
+                fields["proxy"] = None
             try:
                 row = self.accounts.patch(account_id, fields)
             except AccountError as exc:
@@ -1174,9 +1184,14 @@ class MuseLink(Plugin):
             try:
                 credential = self.browser_login.export_credential(
                     session_id, body.token)
-                row = self.accounts.create(
-                    credential, name=body.name, muse_id=body.muse_id,
-                    source="server_browser")
+                if body.account_id:
+                    account_or_404(body.account_id)
+                    row = self.accounts.patch(body.account_id, {
+                        "credential": credential, "source": "server_browser"})
+                else:
+                    row = self.accounts.create(
+                        credential, name=body.name, muse_id=body.muse_id,
+                        source="server_browser")
             except BrowserLoginError as exc:
                 raise HTTPException(exc.status, exc.detail)
             except AccountError as exc:
@@ -1405,9 +1420,15 @@ class MuseLink(Plugin):
                 outcome.get("auth_verified",
                             outcome.get("state") == "connected"))
             return merged
-        return {**result, **await self._worker_probe(credential)}
+        return {**result, **await self._worker_probe(credential, account_id)}
 
-    def _headless_proxy(self):
+    def _headless_proxy(self, account_id=None):
+        # Per-account proxy wins over the server default; clearing
+        # it on the account row falls back here.
+        if account_id:
+            row = self.accounts.row(account_id) or {}
+            if row.get("proxy"):
+                return str(row["proxy"])
         return str(self.ctx.config.get("headless_proxy")
                    or os.environ.get("HTTPS_PROXY")
                    or os.environ.get("https_proxy")
@@ -1426,14 +1447,14 @@ class MuseLink(Plugin):
             return [node, str(worker)]
         return None
 
-    async def _worker_probe(self, credential):
+    async def _worker_probe(self, credential, account_id=None):
         """Spawn worker.mjs {type:"probe"}; credential on stdin only."""
         cmd = self._headless_worker_cmd()
         if not cmd:
             return {"state": "worker_missing",
                     "detail": "headless worker 不可用（node 或 "
                               "clients/muse-link/headless/worker.mjs 缺失）"}
-        proxy = self._headless_proxy()
+        proxy = self._headless_proxy(account_id)
         request = {"type": "probe", "credential": credential,
                    "ingress_host": INGRESS_HOST, "proxy": proxy}
         timeout = float(self.ctx.config.get("headless_probe_timeout")
@@ -1742,7 +1763,7 @@ class MuseLink(Plugin):
                 events = await self._worker_call({
                     "type": "list", "credential": credential,
                     "ingress_host": INGRESS_HOST,
-                    "proxy": self._headless_proxy()}, timeout)
+                    "proxy": self._headless_proxy(account_id)}, timeout)
                 result = next(
                     (e for e in events if e.get("type") == "list_result"),
                     None)
@@ -1928,7 +1949,8 @@ class MuseLink(Plugin):
                     "type": "history", "chat_id": row["remote_chat_id"],
                     "credential": credential,
                     "ingress_host": INGRESS_HOST,
-                    "proxy": self._headless_proxy()}, timeout)
+                    "proxy": self._headless_proxy(row["account_id"])},
+                    timeout)
                 result = next(
                     (e for e in events
                      if e.get("type") == "history_result"), None)
@@ -2149,7 +2171,7 @@ class MuseLink(Plugin):
                    "chat_id": row["remote_chat_id"],
                    "text": entry["text"], "credential": credential,
                    "ingress_host": INGRESS_HOST,
-                   "proxy": self._headless_proxy(),
+                   "proxy": self._headless_proxy(row["account_id"]),
                    "timeout_ms": int(timeout * 1000)}
         if not row.get("remote_created"):
             request["create"] = True

@@ -14,6 +14,7 @@ struct MuseAccount: Decodable, Identifiable, Hashable {
     var source: String
     var fingerprint: String
     var cookieCount: Int
+    var proxy: String?
     var lastProbeState: String?
 
     enum CodingKeys: String, CodingKey {
@@ -22,6 +23,7 @@ struct MuseAccount: Decodable, Identifiable, Hashable {
         case enabled
         case headlessEnabled = "headless_enabled"
         case cookieCount = "cookie_count"
+        case proxy
         case lastProbe = "last_probe"
     }
     private struct Probe: Decodable { var state: String? }
@@ -35,6 +37,7 @@ struct MuseAccount: Decodable, Identifiable, Hashable {
         source = c.flexibleString(forKey: .source) ?? "import"
         fingerprint = c.flexibleString(forKey: .fingerprint) ?? ""
         cookieCount = (try? c.decode(Int.self, forKey: .cookieCount)) ?? 0
+        proxy = c.flexibleString(forKey: .proxy)
         lastProbeState = (try? c.decode(Probe.self, forKey: .lastProbe))?.state
     }
 }
@@ -122,6 +125,41 @@ extension APIClient {
             headers: museWriteHeaders))
     }
 
+    /// Full account edit (settings + sidebar share this): alias,
+    /// bound muse, both switches, per-account proxy (empty clears
+    /// to the server default).
+    func patchMuseAccount(id: String, name: String, museId: String?,
+                          enabled: Bool, headlessEnabled: Bool,
+                          proxy: String) async throws {
+        var body: [String: Any] = [
+            "name": name, "enabled": enabled,
+            "headless_enabled": headlessEnabled]
+        if let museId, !museId.isEmpty {
+            body["muse_id"] = museId
+        } else {
+            body["clear_muse_id"] = true
+        }
+        let trimmed = proxy.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            body["clear_proxy"] = true
+        } else {
+            body["proxy"] = trimmed
+        }
+        try await extSendVoid(extRequest(
+            "/api/muse/accounts/\(id)", method: "PATCH",
+            jsonBody: body, headers: museWriteHeaders))
+    }
+
+    /// Re-login: replace the credential bundle in place.
+    func reloginMuseAccount(id: String,
+                            credential: [String: Any]) async throws {
+        try await extSendVoid(extRequest(
+            "/api/muse/accounts/\(id)", method: "PATCH",
+            jsonBody: ["credential": credential,
+                       "source": "ios_wkwebview_relogin"],
+            headers: museWriteHeaders))
+    }
+
     func deleteMuseAccount(id: String) async throws {
         try await extSendVoid(extRequest(
             "/api/muse/accounts/\(id)", method: "DELETE",
@@ -147,9 +185,12 @@ extension APIClient {
     }
 
     func exportBrowserLogin(session: BrowserLoginSession, name: String,
-                            museId: String?) async throws -> MuseAccount {
+                            museId: String?,
+                            accountId: String? = nil) async throws
+        -> MuseAccount {
         var body: [String: Any] = ["token": session.token, "name": name]
         if let museId, !museId.isEmpty { body["muse_id"] = museId }
+        if let accountId { body["account_id"] = accountId }
         return try await extSend(extRequest(
             "/api/muse/browser-login/\(session.id)/export",
             method: "POST", jsonBody: body, headers: museWriteHeaders))
