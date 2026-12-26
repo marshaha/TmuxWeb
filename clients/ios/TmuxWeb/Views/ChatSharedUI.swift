@@ -529,6 +529,20 @@ struct MuseLogoIcon: View, Equatable {
     }
 }
 
+/// DeepSeek Harness whale (Assets DSHLogo, vector), same
+/// value-only + Equatable contract as MuseLogoIcon: the dsh
+/// node header and each dsh row lead with it.
+struct DSHLogoIcon: View, Equatable {
+    var size: CGFloat = 18
+    var body: some View {
+        Image("DSHLogo")
+            .resizable()
+            .scaledToFit()
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
 /// One sidebar row shape for panes and structured chats alike:
 /// status dot, title, one meta line (#N · target/workspace ·
 /// state), optional trailing badge. Selection wash is the
@@ -542,13 +556,21 @@ struct ChatSidebarRow<Trailing: View>: View {
     /// judgement still rides as a dot on its corner, so busy /
     /// idle / offline reads exactly like every other row.
     var museLogo = false
+    /// dsh rows lead with the DeepSeek whale, same corner-dot
+    /// status judgement as the Muse logo rows.
+    var dshLogo = false
     @ViewBuilder var trailing: () -> Trailing
 
     var body: some View {
         HStack(spacing: 10) {
-            if museLogo {
-                MuseLogoIcon(size: 18)
-                    .equatable()
+            if museLogo || dshLogo {
+                Group {
+                    if museLogo {
+                        MuseLogoIcon(size: 18).equatable()
+                    } else {
+                        DSHLogoIcon(size: 18).equatable()
+                    }
+                }
                     .overlay(alignment: .bottomTrailing) {
                         Circle().fill(kind.dotColor)
                             .frame(width: 7, height: 7)
@@ -585,9 +607,10 @@ struct ChatSidebarRow<Trailing: View>: View {
 
 extension ChatSidebarRow where Trailing == EmptyView {
     init(kind: ChatActivityKind, statusLabel: String = "",
-         title: String, meta: String = "", museLogo: Bool = false) {
+         title: String, meta: String = "", museLogo: Bool = false,
+         dshLogo: Bool = false) {
         self.init(kind: kind, statusLabel: statusLabel,
                   title: title, meta: meta,
-                  museLogo: museLogo) { EmptyView() }
+                  museLogo: museLogo, dshLogo: dshLogo) { EmptyView() }
     }
 }

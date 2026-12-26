@@ -2793,6 +2793,9 @@ struct PaneListView: View {
                             if host.isMuseChatHost
                                 || host.icon == "muse" {
                                 MuseLogoIcon(size: 16).equatable()
+                            } else if host.id == "dsh-gateway"
+                                        || host.icon == "dsh" {
+                                DSHLogoIcon(size: 16).equatable()
                             } else {
                                 Image(systemName: host.kind == "fed"
                                       ? "point.3.connected.trianglepath.dotted"
@@ -3302,20 +3305,71 @@ struct PaneListView: View {
         }
     }
 
-    /// No intermediate "dsh" row: host -> workspace -> chat
-    /// directly (the chats already live in the host tree).
-    /// 添加工作区 is in each workspace row's long-press menu.
+    /// host -> DSH -> workspace -> chat (web dshTree's root
+    /// "dsh" branch): the DSH node lives inside its owner
+    /// host's section — no extra top-level section — but the
+    /// node level itself is kept, collapsible on the same
+    /// "dsh-groups:<host>" key expand/collapse-all already
+    /// drives, leading with the DeepSeek whale and carrying
+    /// the 添加工作区 action (web tools.root). Dropping this
+    /// row flattened workspace groups into the host's tmux
+    /// sessions with nothing marking them as dsh.
     @ViewBuilder
     private func dshGroup(host: Host, sessions: [DSHSession]) -> some View {
         let key = "dsh-groups:\(host.id)"
         let groups = dshGroups(host: host, sessions: sessions)
             .filter { !isSearching || !$0.chats.isEmpty }
-        let shown = cappedCount(key: key, total: groups.count)
-        ForEach(Array(groups.prefix(shown))) { group in
-            dshWorkspaceRow(host: host, group: group)
+        HStack(spacing: 6) {
+            Button {
+                toggle(key, default: true)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded(key, default: true)
+                          ? "chevron.down" : "chevron.right")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    DSHLogoIcon(size: 18).equatable()
+                    Text("DSH")
+                        .font(.system(size: 15, weight: .medium))
+                        .lineLimit(1)
+                    Spacer()
+                    Text("\(sessions.count)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("DSH，\(sessions.count) 个对话")
+            Button {
+                addDSHWorkspace(host: host)
+            } label: {
+                Image(systemName: "plus").font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("添加 dsh 工作区")
         }
-        moreRowsButton(key: key, total: groups.count, shown: shown,
-                       leading: 16)
+        .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                  bottom: 6, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
+        .contextMenu {
+            Button {
+                addDSHWorkspace(host: host)
+            } label: {
+                Label("添加 dsh 工作区…", systemImage: "folder.badge.plus")
+            }
+        }
+        if isExpanded(key, default: true) {
+            let shown = cappedCount(key: key, total: groups.count)
+            ForEach(Array(groups.prefix(shown))) { group in
+                dshWorkspaceRow(host: host, group: group)
+            }
+            moreRowsButton(key: key, total: groups.count, shown: shown,
+                           leading: 32)
+        }
     }
 
     private func addDSHWorkspace(host: Host) {
@@ -3354,6 +3408,11 @@ struct PaneListView: View {
             .buttonStyle(.plain)
             // Rename/remove/new chat: long-press menu below.
         }
+        // One level under the DSH node (host 16 -> DSH 16 ->
+        // workspace 32 -> chat 48).
+        .listRowInsets(EdgeInsets(top: 6, leading: 32,
+                                  bottom: 6, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
         .contextMenu {
             Button {
                 addDSHWorkspace(host: host)
@@ -3387,7 +3446,7 @@ struct PaneListView: View {
                 dshChatRow(session)
             }
             moreRowsButton(key: group.key, total: group.chats.count,
-                           shown: shown, leading: 30)
+                           shown: shown, leading: 48)
         }
     }
 
@@ -3429,12 +3488,14 @@ struct PaneListView: View {
                 : kind == .offline ? "离线" : "空闲",
             title: session.displayTitle,
             meta: parts.joined(separator: " · "),
-            museLogo: session.chatProvider == .muse)
+            museLogo: session.chatProvider == .muse,
+            dshLogo: session.chatProvider == .dsh)
     }
 
     @ViewBuilder
     private func chatRow(_ session: DSHSession,
-                         online: Bool? = nil) -> some View {
+                         online: Bool? = nil,
+                         leadingInset: CGFloat = 16) -> some View {
         Group {
             if isEmbedded {
                 Button { openChat(session) } label: {
@@ -3452,7 +3513,7 @@ struct PaneListView: View {
                 }
             }
         }
-        .listRowInsets(EdgeInsets(top: 6, leading: 16,
+        .listRowInsets(EdgeInsets(top: 6, leading: leadingInset,
                                   bottom: 6, trailing: 16))
         .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
         .listRowBackground(
@@ -3487,7 +3548,8 @@ struct PaneListView: View {
 
     @ViewBuilder
     private func dshChatRow(_ session: DSHSession) -> some View {
-        chatRow(session)
+        // Under host -> DSH -> workspace: deepest indent.
+        chatRow(session, leadingInset: 48)
     }
 
     /// Muse row: online state feeds the shared status dot.
@@ -3978,8 +4040,26 @@ struct PaneListView: View {
             if let host = hosts.first(where: {
                 ($0.chatSessions ?? []).contains { $0.id == chat.id }
             }) {
-                expanded.remove("host:\(host.id)=0")
-                expanded.insert("host:\(host.id)=1")
+                // Expand the whole path: host, then for a dsh
+                // chat the DSH node and its workspace group,
+                // so the located row is actually rendered.
+                var keys = ["host:\(host.id)"]
+                if chat.chatProvider == .dsh {
+                    keys.append("dsh-groups:\(host.id)")
+                    for group in dshGroups(
+                        host: host,
+                        sessions: (host.chatSessions ?? []).filter {
+                            $0.chatProvider == .dsh
+                        }) where group.chats.contains(
+                            where: { $0.id == chat.id }) {
+                        keys.append(group.key)
+                    }
+                }
+                for key in keys {
+                    expanded.remove(key + "=0")
+                    expanded.insert(key + "=1")
+                    treeLimits[key] = 10000
+                }
                 treeLimits["hosts"] = 10000
                 UserDefaults.standard.set(Array(expanded),
                                           forKey: "sidebarExpanded")
