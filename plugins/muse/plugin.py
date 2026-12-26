@@ -60,6 +60,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 from tempfile import TemporaryFile
 import threading
 import time
@@ -1215,14 +1216,18 @@ class MuseLink(Plugin):
 
     # -- headless accounts: probe + browser-login proxy -------------------
     async def _probe_account(self, account_id):
-        """Read-only probe: credential shape/expiry + ingress reachability.
+        """Probe via the headless Noise worker, same path as a real send.
 
-        This never claims the session is authenticated -- only the
-        Noise worker (on a host that can reach the ingress) can prove
-        that.  States: expired (all cookies past expiry),
-        network_blocked (ingress unreachable from this host, e.g.
-        egress 403 / no IPv6 route), reachable (TLS to the ingress
-        host works; auth still unverified), invalid.
+        The worker connects through the host proxy (config
+        ``headless_proxy``, env HTTPS_PROXY, default
+        ``http://127.0.0.1:7890``) -- the route live sends use.
+        A direct TLS check from this host misreports
+        ``network_blocked`` on hosts with no IPv6/egress route to
+        the ingress even though worker sends succeed, so it is not
+        used.  States come from the worker: connected (auth
+        verified), reauth_required, network_blocked, core_missing;
+        plus expired / invalid / worker_missing / worker_timeout
+        decided here.
         """
         row = self.accounts.row(account_id)
         result = {"at": time.time(), "ingress_host": INGRESS_HOST,
@@ -1244,18 +1249,79 @@ class MuseLink(Plugin):
             outcome = prober(account_id, credential)
             if asyncio.iscoroutine(outcome):
                 outcome = await outcome
-            return {**result, **outcome}
+            merged = {**result, **outcome}
+            merged["auth_verified"] = bool(
+                outcome.get("auth_verified",
+                            outcome.get("state") == "connected"))
+            return merged
+        return {**result, **await self._worker_probe(credential)}
+
+    def _headless_proxy(self):
+        return str(self.ctx.config.get("headless_proxy")
+                   or os.environ.get("HTTPS_PROXY")
+                   or os.environ.get("https_proxy")
+                   or "http://127.0.0.1:7890")
+
+    def _headless_worker_cmd(self):
+        configured = self.ctx.config.get("headless_worker")
+        if isinstance(configured, (list, tuple)) and configured:
+            return [str(part) for part in configured]
+        if isinstance(configured, str) and configured:
+            return configured.split()
+        node = shutil.which("node")
+        worker = (Path(__file__).resolve().parents[2]
+                  / "clients" / "muse-link" / "headless" / "worker.mjs")
+        if node and worker.is_file():
+            return [node, str(worker)]
+        return None
+
+    async def _worker_probe(self, credential):
+        """Spawn worker.mjs {type:"probe"}; credential on stdin only."""
+        cmd = self._headless_worker_cmd()
+        if not cmd:
+            return {"state": "worker_missing",
+                    "detail": "headless worker 不可用（node 或 "
+                              "clients/muse-link/headless/worker.mjs 缺失）"}
+        proxy = self._headless_proxy()
+        request = {"type": "probe", "credential": credential,
+                   "ingress_host": INGRESS_HOST, "proxy": proxy}
+        timeout = float(self.ctx.config.get("headless_probe_timeout")
+                        or 30)
         try:
-            await asyncio.wait_for(
-                asyncio.open_connection(INGRESS_HOST, 443, ssl=True),
-                timeout=5)
-        except Exception as exc:  # DNS / route / egress proxy refusal
-            return {**result, "state": "network_blocked",
-                    "detail": "本机无法直达 %s:443（%s）；trial 需在"
-                              "有代理/IPv6 的主机上跑"
-                              % (INGRESS_HOST, type(exc).__name__)}
-        return {**result, "state": "reachable",
-                "detail": "ingress TLS 可达；登录态需 worker 实测"}
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL)
+        except OSError as exc:
+            return {"state": "worker_missing",
+                    "detail": "headless worker 启动失败: %s"
+                              % type(exc).__name__}
+        try:
+            out, _ = await asyncio.wait_for(
+                proc.communicate(
+                    (json.dumps(request) + "\n").encode()),
+                timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return {"state": "worker_timeout",
+                    "detail": "worker probe 超时（%.0fs，经代理 %s）"
+                              % (timeout, proxy)}
+        for line in out.decode("utf-8", "replace").splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("type") != "probe_result":
+                continue
+            state = str(event.get("state") or "network_blocked")
+            return {"state": state,
+                    "detail": str(event.get("detail") or "")[:300],
+                    "auth_verified": state == "connected",
+                    "via": "worker", "proxy": proxy}
+        return {"state": "network_blocked",
+                "detail": "worker 无 probe 结果（rc=%s，经代理 %s）"
+                          % (proc.returncode, proxy),
+                "via": "worker", "proxy": proxy}
 
     async def _proxy_vnc_http(self, session, path):
         """noVNC static files from the local websockify, owner-gated."""

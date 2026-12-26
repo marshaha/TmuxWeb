@@ -147,6 +147,46 @@ class AccountApiTest(TestCase):
             row = client.get("/api/muse/accounts/" + fresh).json()
             self.assertEqual(row["last_probe"]["state"], "connected")
 
+    def test_probe_goes_through_worker_with_proxy(self):
+        # Default probe must spawn the headless worker with the host
+        # 7890 proxy (same route as live sends), never a direct TLS
+        # check that misreports network_blocked on robo.
+        import sys
+        import tempfile
+        from pathlib import Path
+        script = (
+            "import json,sys\n"
+            "req=json.loads(sys.stdin.readline())\n"
+            "assert req['type']=='probe'\n"
+            "assert req['proxy']=='http://127.0.0.1:7890', req['proxy']\n"
+            "assert req['ingress_host']=='hatch.metaaivm.com'\n"
+            "print(json.dumps({'type':'probe_result',"
+            "'state':'connected','detail':'Noise 连接建立'}))\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = Path(tmp) / "fake_worker.py"
+            worker.write_text(script)
+            with muse_app() as (client, _):
+                plugin = client.app.state.plugins.loaded["muse"]
+                plugin.ctx.config["headless_worker"] = [
+                    sys.executable, str(worker)]
+                plugin.ctx.config.pop("headless_proxy", None)
+                account_id = create_account(client).json()["id"]
+                probe = client.post(
+                    "/api/muse/accounts/%s/probe" % account_id,
+                    json={}, headers=CHAT)
+                self.assertEqual(probe.status_code, 200, probe.text)
+                result = probe.json()["probe"]
+                self.assertEqual(result["state"], "connected")
+                self.assertTrue(result["auth_verified"])
+                self.assertEqual(result["via"], "worker")
+                self.assertEqual(result["proxy"],
+                                 "http://127.0.0.1:7890")
+                self.assertNotIn("SECRET", probe.text)
+                row = client.get(
+                    "/api/muse/accounts/" + account_id).json()
+                self.assertEqual(row["last_probe"]["state"],
+                                 "connected")
+
     def test_link_credential_fetch_gates(self):
         with muse_app() as (client, _):
             account_id = create_account(

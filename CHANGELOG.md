@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.155.0
+
+- 插件账号 probe 改走 headless worker + 宿主机 7890 代理（与实连发送同一路径）：此前 probe 做本机直连 TLS 检查，robo 无 IPv6/egress 路由时误报 `network_blocked`，与 worker 实连成功不一致，设置页状态误报。现 spawn `clients/muse-link/headless/worker.mjs` `{type:"probe"}`（凭据只走 stdin，代理 config `headless_proxy`/env `HTTPS_PROXY`/默认 `http://127.0.0.1:7890`），`connected` 即 `auth_verified`，结果带 `via:"worker"`+代理；worker 缺失/超时分别报 `worker_missing`/`worker_timeout` 不再冒充网络阻断。
+
 ## 0.154.0
 
 - Noise core vendor 进仓（用户批准，去凭据）：`clients/muse-link/headless/vendor/` 落地核心 JS（muse-side-chat/node-noise-gateway/lib noise-xx+protocol/muse-session/muse-client-metadata/muse-vm）+ TmuxWeb 适配层 `index.cjs`（账号包/会话导出两种凭据、cookie 内存刷新 token、休眠 VM 502 wake+刷新重试一次、gateway 白名单 `*.metaaivm.com`），依赖 pin 版 package.json/lock，daemon 主机 `npm ci`。worker 回复捕获对齐真实 history 形状（`event_name`/`display_text`/`payload.status=completed`，此前只认 type/text 会等到超时）。robo 端到端 trial 实证（测试账号+7890 代理）：connect 1.2s、create side chat 原生 user 轮次（history message.user 原文）+ assistant「vendorOK」、worker 发送 sent→delta→done「workerOK」3.9s、取消杀 worker 生效、坏凭据 pre_send 回退 hook。headless 仍默认关（`MUSE_HEADLESS_ENABLED=1` 启用）。
