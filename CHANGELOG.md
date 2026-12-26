@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.149.0
+
+- 验证/可调试矩阵与变体 parity 自动化（PR #128 整合）：新增 `docs/verification-and-debugging.md` 按域矩阵（证据分单测/编译/真机/PerfProbe 不互替）；transport 签名 parity 与 caps 声明 parity 用例守本地/SSH/联邦/DSH/Muse 各变体同一接口，修出真缺口——联邦 FedTransport 缺 `delete_file`/`wake_sleeping`（补齐/可读报错）、FedClient/FedTransport 与 DSH/Muse Courier 的 send 未带 source/client_id、FedTransport.create_session/ping 签名漂移、iOS Multifaced 解码漏 queue/attach 字段、联邦唤醒失败未纳入可读异常。request_id 贯穿：每请求生成/透传 `X-Request-Id`（响应头、CORS allow/expose、服务端日志 context、500 详情与 body 带 request_id 可回引），iOS 网络决策链日志带同一 id，`.env.example` 与 CONTRACT 同步。无新增轮询/渲染。
+
 ## 0.148.0
 
 - 修远程 pane Chat 发送 500：0.140.0 ACP 多面给 send_input 加 source/client_id 后，SSHRunner.send 未同步签名，远程主机 pane 发送抛 TypeError（终端正常、本地 pane 正常）。SSHRunner 对齐本地 transport 签名。全局未处理异常返回脱敏可读详情（异常类型+消息，路径/凭据/长串打码）并记 traceback，不再「500 无详情」。iOS 日志补网络决策链（方法/路径/状态码/耗时/错误详情，脱敏；写请求与失败全记、成功 GET 仅慢请求），日志编号点按复制+已复制反馈。

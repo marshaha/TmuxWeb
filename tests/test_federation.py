@@ -593,12 +593,12 @@ class TransportWriteTests(unittest.TestCase):
         transport = federation.FedTransport(self.node())
         seen = []
         transport.client = type("Stub", (), {
-            "input": lambda self, pane, text, submit: seen.append((pane, text, submit)) or {"submitted": True},
+            "input": lambda self, pane, text, submit, source="web", client_id=None: seen.append((pane, text, submit, source, client_id)) or {"submitted": True},
             "key": lambda self, pane, key: seen.append((pane, key)) or {"status": "sent"},
         })()
         self.assertTrue(transport.send("a1b2c3d4e5f60718~%12", "hi", True))
         transport.send_key("a1b2c3d4e5f60718~%12", "Escape")
-        self.assertEqual(seen, [("%12", "hi", True), ("%12", "Escape")])
+        self.assertEqual(seen, [("%12", "hi", True, "web", None), ("%12", "Escape")])
 
     def test_federated_shortcut_uses_one_write_even_after_timeout(self):
         from unittest.mock import patch
