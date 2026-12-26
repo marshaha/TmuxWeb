@@ -1273,6 +1273,10 @@ struct PaneListView: View {
     /// Sidebar account-group edit: fetched on tap, presented in
     /// the shared editor sheet (never read by sidebar rows).
     @State private var editingMuseAccount: MuseAccount?
+    /// Sidebar first-account add: pure headless OTP login sheet,
+    /// presented from the new-chat dialog when no account exists
+    /// yet (state read only by the dialog/sheet, never rows).
+    @State private var showMuseHeadlessLogin = false
     @State private var importedChats: [ImportedChat] = []
     @State private var showImportShare = false
     @State private var removingImport: ImportedChat?
@@ -2167,6 +2171,19 @@ struct PaneListView: View {
                                    ? "账号原生 Side Chat（加载账号中…）"
                                    : "账号原生 Side Chat（暂无账号）") {}
                                 .disabled(true)
+                            if !museAccountsLoading {
+                                Button("验证码登录添加账号…") {
+                                    museNewChatHost = nil
+                                    // Present after the dialog's
+                                    // dismiss animation, or SwiftUI
+                                    // drops the sheet.
+                                    Task {
+                                        try? await Task.sleep(
+                                            for: .milliseconds(400))
+                                        showMuseHeadlessLogin = true
+                                    }
+                                }
+                            }
                         } else {
                             ForEach(museAccounts) { account in
                                 Button("账号原生 Side Chat · \(account.name)") {
@@ -2190,7 +2207,7 @@ struct PaneListView: View {
                          + "账号列表加载失败：\(museAccountsError)")
                 } else if !museAccountsLoading && museAccounts.isEmpty {
                     Text("插件虚拟会话：Muse app 不可见，由主聊处理（默认）\n"
-                         + "暂无 Muse 账号，在设置 → Muse 账号添加后"
+                         + "暂无 Muse 账号，验证码登录添加后"
                          + "可创建账号原生 Side Chat")
                 } else {
                     Text("插件虚拟会话：Muse app 不可见，由主聊处理（默认）\n"
@@ -2201,6 +2218,17 @@ struct PaneListView: View {
 
     private func presentationsC<V: View>(_ view: V) -> some View {
         view
+            .sheet(isPresented: $showMuseHeadlessLogin) {
+                MuseHeadlessLoginView(api: client) { _ in
+                    Task {
+                        await loadMuseAccounts()
+                        if let fresh = try? await client.hosts(
+                            refresh: true) {
+                            hosts = fresh
+                        }
+                    }
+                }
+            }
             .sheet(item: $editingMuseAccount) { account in
                 MuseAccountEditView(api: client, account: account) {
                     Task {

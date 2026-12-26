@@ -2,9 +2,11 @@ import SwiftUI
 import WebKit
 
 /// Muse headless accounts: list / probe / delete, per-account and
-/// global headless switches, WKWebView login-export bridge, and the
-/// optional server browser (noVNC) login. Credentials never touch
-/// local storage: the bridge hands cookies+storage straight to the
+/// global headless switches, pure headless identifier+OTP login
+/// (the default), WKWebView login-export bridge, and the
+/// optional server browser (noVNC) login as fallbacks.
+/// Credentials never touch local storage: the bridge hands
+/// cookies+storage straight to the
 /// plugin's encrypted account store.
 struct MuseAccountsView: View {
     let api: APIClient
@@ -16,6 +18,7 @@ struct MuseAccountsView: View {
     @State private var name = ""
     @State private var museId = ""
     @State private var showingLogin = false
+    @State private var showingHeadlessLogin = false
     @State private var browserSession: BrowserLoginSession?
     @State private var busy = false
     @State private var pendingDelete: MuseAccount?
@@ -43,7 +46,7 @@ struct MuseAccountsView: View {
             }
             Section("账号") {
                 if accounts.isEmpty {
-                    Text("还没有账号。用下方登录导出，或在 Web 设置里导入。")
+                    Text("还没有账号。用下方验证码登录添加，或在 Web 设置里导入。")
                         .foregroundStyle(.secondary)
                 }
                 ForEach(accounts) { account in
@@ -79,6 +82,12 @@ struct MuseAccountsView: View {
                 TextField("账号名字", text: $name)
                 TextField("绑定 muse_id（可选）", text: $museId)
                     .autocapitalization(.none).autocorrectionDisabled()
+                Button("验证码登录（推荐）") {
+                    showingHeadlessLogin = true
+                }
+                .buttonStyle(.borderedProminent)
+                Text("备选方式")
+                    .font(.footnote).foregroundStyle(.secondary)
                 Button("在本机浏览器登录并导出") { showingLogin = true }
                 Button("在服务器浏览器登录（noVNC）") {
                     Task { await startBrowserLogin() }
@@ -97,7 +106,7 @@ struct MuseAccountsView: View {
             } header: {
                 Text("添加账号")
             } footer: {
-                Text("本机登录：WKWebView 打开 Muse 登录页，你亲自登录后点导出，cookie 与 storage 经 bridge 直达服务器加密存储，不落本机。服务器登录同理，密码只进 Muse 登录页。")
+                Text("首选验证码登录：纯 headless，填邮箱/手机号收验证码即可，不开浏览器。备选的本机登录：WKWebView 打开 Muse 登录页，你亲自登录后点导出，cookie 与 storage 经 bridge 直达服务器加密存储，不落本机。服务器登录同理，密码只进 Muse 登录页。")
             }
             if let browserSession,
                let url = api.browserLoginVNCURL(session: browserSession) {
@@ -137,6 +146,12 @@ struct MuseAccountsView: View {
         }
         .task { await reload() }
         .refreshable { await reload() }
+        .sheet(isPresented: $showingHeadlessLogin) {
+            MuseHeadlessLoginView(api: api, initialName: name) {
+                account in
+                Task { await headlessLoginDone(account) }
+            }
+        }
         .sheet(isPresented: $showingLogin) {
             MuseLoginExportView { credential in
                 showingLogin = false
@@ -200,6 +215,28 @@ struct MuseAccountsView: View {
         } catch { self.error = error.localizedDescription }
     }
 
+    private func headlessLoginDone(_ account: MuseAccount?) async {
+        notice = "账号已登录（凭据加密存储，不回显）"
+        // The muse_id field above applies to every add path; the
+        // headless start call itself takes no muse_id, so bind it
+        // right after, keeping the account's other fields as-is.
+        let bound = museId.trimmingCharacters(in: .whitespaces)
+        var bindError: String?
+        if let account, !bound.isEmpty {
+            do {
+                try await api.patchMuseAccount(
+                    id: account.id, name: account.name,
+                    museId: bound, enabled: account.enabled,
+                    headlessEnabled: account.headlessEnabled,
+                    proxy: account.proxy ?? "")
+            } catch {
+                bindError = "账号已登录，但绑定 muse_id 失败：\(error.localizedDescription)"
+            }
+        }
+        await reload()
+        if let bindError { error = bindError }
+    }
+
     private func importCredential(_ credential: [String: Any]) async {
         do {
             _ = try await api.importMuseAccount(
@@ -238,6 +275,283 @@ struct MuseAccountsView: View {
         try? await api.stopBrowserLogin(session: browserSession)
         self.browserSession = nil
         notice = "服务器浏览器已停止"
+    }
+}
+
+/// Pure headless login sheet -- the default way to add or
+/// re-login an account: identifier, then the one-time code sent
+/// to it. No browser anywhere; the server runs the sign-in flow
+/// and stores the resulting session in its encrypted account
+/// store. Shared by the settings page, the sidebar account
+/// editor (re-login, `account` set) and the sidebar new-chat
+/// dialog (first account). Polling lives and dies with this
+/// sheet: 1.5s status checks only while presented, unchanged
+/// states never touch @State, and leaving cancels the server
+/// session -- the sidebar/settings lists see nothing but the
+/// final onDone reload.
+struct MuseHeadlessLoginView: View {
+    let api: APIClient
+    var account: MuseAccount?
+    var initialName: String = ""
+    var onDone: (MuseAccount?) -> Void = { _ in }
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @State private var identifier = ""
+    @State private var code = ""
+    @State private var session: HeadlessLoginSession?
+    @State private var busy = false
+    @State private var error: String?
+    @State private var pollTask: Task<Void, Never>?
+    @State private var finished = false
+
+    init(api: APIClient, account: MuseAccount? = nil,
+         initialName: String = "",
+         onDone: @escaping (MuseAccount?) -> Void = { _ in }) {
+        self.api = api
+        self.account = account
+        self.initialName = initialName
+        self.onDone = onDone
+        _name = State(initialValue: account?.name ?? initialName)
+    }
+
+    private var state: String? { session?.state }
+    private var inFlight: Bool {
+        state == "starting" || state == "need_otp"
+            || state == "verifying"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if state == "done" {
+                    Section {
+                        Label("登录成功", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        if let done = session?.account {
+                            Text("\(done.name) · cookie \(done.cookieCount) · 指纹 \(done.fingerprint)")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button("完成") { dismiss() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                } else if inFlight {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text(statusText)
+                        }
+                        Text("验证码已发送到 \(identifier.trimmingCharacters(in: .whitespaces))")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        if let detail = session?.detail, !detail.isEmpty {
+                            Text(detail)
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    if state == "need_otp" {
+                        Section {
+                            TextField("验证码", text: $code)
+                                .keyboardType(.numberPad)
+                                .textContentType(.oneTimeCode)
+                                .autocapitalization(.none)
+                                .autocorrectionDisabled()
+                            Button(busy ? "验证中…" : "提交验证码") {
+                                Task { await submitOTP() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(busy || trimmedCode.count < 4)
+                            Button("重新发送验证码") {
+                                Task { await resend() }
+                            }
+                            .disabled(busy)
+                        } footer: {
+                            Text("没收到或已过期就重新发送；多次输错会终止本次登录。")
+                        }
+                    }
+                } else {
+                    Section {
+                        TextField("账号名字", text: $name)
+                        TextField("邮箱或手机号", text: $identifier)
+                            .keyboardType(.emailAddress)
+                            .textContentType(.username)
+                            .autocapitalization(.none)
+                            .autocorrectionDisabled()
+                        Button(busy ? "发送中…" : "发送验证码") {
+                            Task { await start() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(busy || identifier
+                            .trimmingCharacters(in: .whitespaces)
+                            .isEmpty)
+                    } header: {
+                        Text(account == nil ? "验证码登录" : "验证码重新登录")
+                    } footer: {
+                        Text("纯 headless：服务器向该邮箱/手机号发送 Muse 登录验证码，你把收到的验证码填回来即可，不打开浏览器，凭据加密存服务器、不落本机。")
+                    }
+                    if state == "error" {
+                        Section {
+                            Text(session?.detail ?? "登录失败，请重试")
+                                .foregroundStyle(.red)
+                        }
+                    }
+                }
+                if let error {
+                    Section { Text(error).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle(account == nil ? "添加 Muse 账号" : "重新登录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if state != "done" {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") {
+                            Task { await cancelSession() }
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            .onDisappear {
+                // Swipe-dismiss must not leave a live server
+                // session waiting for a code nobody will type.
+                pollTask?.cancel()
+                pollTask = nil
+                if let current = session, !current.isTerminal,
+                   !finished {
+                    Task {
+                        try? await api.cancelHeadlessLogin(
+                            id: current.id)
+                    }
+                }
+            }
+        }
+    }
+
+    private var statusText: String {
+        switch state {
+        case "starting": return "正在发送验证码…"
+        case "need_otp": return "等待输入验证码"
+        case "verifying": return "正在验证…"
+        default: return ""
+        }
+    }
+
+    private var trimmedCode: String {
+        code.filter { !$0.isWhitespace }
+    }
+
+    private func start() async {
+        let trimmedIdentifier = identifier
+            .trimmingCharacters(in: .whitespaces)
+        let trimmedName = name.trimmingCharacters(in: .whitespaces)
+        busy = true
+        error = nil
+        session = nil   // drop a previous error session on retry
+        defer { busy = false }
+        do {
+            let fresh = try await api.startHeadlessLogin(
+                name: trimmedName.isEmpty
+                    ? trimmedIdentifier : trimmedName,
+                identifier: trimmedIdentifier,
+                accountId: account?.id)
+            session = fresh
+            code = ""
+            if fresh.isTerminal {
+                apply(fresh)
+            } else {
+                startPolling(id: fresh.id)
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func submitOTP() async {
+        guard let current = session else { return }
+        busy = true
+        error = nil
+        defer { busy = false }
+        do {
+            let fresh = try await api.submitHeadlessLoginOTP(
+                id: current.id, code: trimmedCode)
+            // A bare ack (no id echoed) is fine: the poll loop
+            // already running picks up verifying/done/error.
+            if fresh.id == current.id { apply(fresh) }
+            if session?.state == "need_otp" { code = "" }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func resend() async {
+        await cancelSession()
+        code = ""
+        await start()
+    }
+
+    private func cancelSession() async {
+        pollTask?.cancel()
+        pollTask = nil
+        guard let current = session, !current.isTerminal else {
+            session = nil
+            return
+        }
+        session = nil
+        try? await api.cancelHeadlessLogin(id: current.id)
+    }
+
+    /// Fold one status payload in. Stale polls (previous session
+    /// after a resend) and unchanged states are dropped so the
+    /// form -- and the code field being typed in -- is not
+    /// re-rendered every poll tick.
+    private func apply(_ fresh: HeadlessLoginSession) {
+        if let current = session, current.id != fresh.id { return }
+        if let current = session, !fresh.isTerminal,
+           current.state == fresh.state,
+           current.detail == fresh.detail {
+            return
+        }
+        if session?.state == "verifying", fresh.state == "need_otp" {
+            code = ""   // wrong code: fresh entry, detail explains
+        }
+        session = fresh
+        error = nil
+        if fresh.state == "done", !finished {
+            finished = true
+            onDone(fresh.account)
+        }
+    }
+
+    private func startPolling(id: String) {
+        pollTask?.cancel()
+        pollTask = Task {
+            var failures = 0
+            let deadline = Date().addingTimeInterval(300)
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if Task.isCancelled { return }
+                if Date() > deadline {
+                    await cancelSession()
+                    error = "等待超时，登录已取消，请重试"
+                    return
+                }
+                do {
+                    let fresh = try await api.headlessLoginStatus(
+                        id: id)
+                    failures = 0
+                    apply(fresh)
+                    if fresh.isTerminal { return }
+                } catch {
+                    failures += 1
+                    if failures >= 5 {
+                        self.error = "状态查询失败：\(error.localizedDescription)（仍在重试，可取消后重来）"
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -423,6 +737,7 @@ struct MuseAccountEditView: View {
     @State private var notice: String?
     @State private var busy = false
     @State private var showingRelogin = false
+    @State private var showingHeadlessRelogin = false
     @State private var confirmingDelete = false
 
     init(api: APIClient, account: MuseAccount,
@@ -461,7 +776,11 @@ struct MuseAccountEditView: View {
                     Text("留空用服务器默认代理。支持 http/https/socks5，不接受内嵌账号密码。")
                 }
                 Section {
-                    Button("重新登录（替换凭据）") {
+                    Button("重新登录（验证码，推荐）") {
+                        showingHeadlessRelogin = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Button("备选：本机浏览器重新登录") {
                         showingRelogin = true
                     }
                     Button("Probe") { Task { await probe() } }
@@ -498,6 +817,12 @@ struct MuseAccountEditView: View {
                     Task { await delete() }
                 }
                 Button("取消", role: .cancel) {}
+            }
+            .sheet(isPresented: $showingHeadlessRelogin) {
+                MuseHeadlessLoginView(api: api, account: account) { _ in
+                    notice = "已重新登录，凭据已替换"
+                    onChange()
+                }
             }
             .sheet(isPresented: $showingRelogin) {
                 MuseLoginExportView { credential in

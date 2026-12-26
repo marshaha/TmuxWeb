@@ -70,6 +70,31 @@ struct MuseHeadlessSettings: Decodable {
     }
 }
 
+/// Pure headless login (identifier + one-time code, no browser):
+/// the server drives the Muse sign-in flow itself and only ever
+/// asks the client for the identifier and the code the user
+/// received. States: starting -> need_otp -> verifying ->
+/// done | error (a wrong code returns to need_otp with detail).
+struct HeadlessLoginSession: Decodable {
+    var id: String
+    var state: String
+    var detail: String?
+    var account: MuseAccount?
+
+    enum CodingKeys: String, CodingKey {
+        case id, state, detail, account
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.flexibleString(forKey: .id) ?? ""
+        state = c.flexibleString(forKey: .state) ?? "starting"
+        detail = c.flexibleString(forKey: .detail)
+        account = try? c.decode(MuseAccount.self, forKey: .account)
+    }
+
+    var isTerminal: Bool { state == "done" || state == "error" }
+}
+
 struct BrowserLoginSession: Decodable {
     var id: String
     var token: String
@@ -78,6 +103,13 @@ struct BrowserLoginSession: Decodable {
         case id, token
         case vncPath = "vnc_path"
     }
+}
+
+private func museEncode(_ segment: String) -> String {
+    var allowed = CharacterSet.alphanumerics
+    allowed.insert(charactersIn: "-._~")
+    return segment.addingPercentEncoding(
+        withAllowedCharacters: allowed) ?? segment
 }
 
 extension APIClient {
@@ -173,6 +205,41 @@ extension APIClient {
             "/api/muse/accounts/\(id)/probe", method: "POST",
             jsonBody: [:], headers: museWriteHeaders))
         return "\(result.probe.state) — \(result.probe.detail ?? "")"
+    }
+
+    /// Start a headless login. `identifier` is the email/phone the
+    /// code is sent to; `accountId` re-logins that account in
+    /// place instead of creating a new one. The identifier and
+    /// code go only to our server, never persisted on device.
+    func startHeadlessLogin(name: String, identifier: String,
+                            accountId: String? = nil) async throws
+        -> HeadlessLoginSession {
+        var body: [String: Any] = ["name": name,
+                                   "identifier": identifier]
+        if let accountId { body["account_id"] = accountId }
+        return try await extSend(extRequest(
+            "/api/muse/headless-login/start", method: "POST",
+            jsonBody: body, headers: museWriteHeaders))
+    }
+
+    func headlessLoginStatus(id: String) async throws
+        -> HeadlessLoginSession {
+        try await extSend(extRequest(
+            "/api/muse/headless-login/\(museEncode(id))"))
+    }
+
+    func submitHeadlessLoginOTP(id: String, code: String) async throws
+        -> HeadlessLoginSession {
+        try await extSend(extRequest(
+            "/api/muse/headless-login/\(museEncode(id))/otp",
+            method: "POST", jsonBody: ["code": code],
+            headers: museWriteHeaders))
+    }
+
+    func cancelHeadlessLogin(id: String) async throws {
+        try await extSendVoid(extRequest(
+            "/api/muse/headless-login/\(museEncode(id))/cancel",
+            method: "POST", jsonBody: [:], headers: museWriteHeaders))
     }
 
     func startBrowserLogin(name: String, museId: String?) async throws
