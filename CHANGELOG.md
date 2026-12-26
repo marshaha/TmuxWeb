@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.152.0
+
+- 后台拉起输入法唤醒加速：前台 restore 去掉固定 350ms 等待，active 边立即聚焦（keyboardHiding/covered/not-active 守卫不变，不触发收起动画分叉白屏），光标恢复提前到 50/300ms。wake 耗时埋点：日志 `wake activeToFocusMs/focusToWillShowMs/activeToDidShowMs`（Chat/DSH），WakeTiming 纯逻辑+回归用例。
+
 ## 0.151.0
 
 - muse-harness keepalive：serve 常驻定期 probe（默认 5min，`MUSE_HARNESS_PROBE_INTERVAL_S` 可配、0 关闭）查登录态+gateway，gateway 掉线 reload 一次恢复，需重登明确 `needs_login` 状态；`/health` 返回 state/last_probe_at/detail。probe 与发送共用浏览器锁串行。登录态/gateway 闲置失效时长未实测，待 macmini 实测校准间隔。

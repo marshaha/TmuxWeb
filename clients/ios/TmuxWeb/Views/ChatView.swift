@@ -319,6 +319,7 @@ struct ChatView: View {
     /// window allocated-but-blank (white keyboard area,
     /// cursor blinking, safe area reserved).
     @State private var focusState = FocusCoverState()
+    @State private var wakeTiming = WakeTiming()
     /// Cover state, single truth (0.143, settings-over-
     /// sidebar log): depth of external surfaces currently
     /// covering this Chat (sidebar, page cover, plus
@@ -886,6 +887,7 @@ struct ChatView: View {
                         UIResponder.keyboardFrameEndUserInfoKey]
                         as? CGRect)?.height ?? -1
                     keyboardVisible = true
+                    wakeTiming.markWillShow(CFAbsoluteTimeGetCurrent())
                     AppLog.log("keyboard", "willShow pane=\(pane.id) fr=\(currentTextInput() != nil) focused=\(composerFocused) "
                                + "kbH=\(Int(h)) msgs=\(messages.count) "
                                + "pinned=\(pinnedToBottom) "
@@ -897,6 +899,11 @@ struct ChatView: View {
                         UIResponder.keyboardFrameEndUserInfoKey]
                         as? CGRect)?.height ?? -1
                     AppLog.log("keyboard", "didShow pane=\(pane.id) kbH=\(Int(h)) fr=\(currentTextInput() != nil) focused=\(composerFocused)")
+                    if let wake = wakeTiming.summary(
+                        didShowAt: CFAbsoluteTimeGetCurrent()) {
+                        AppLog.log("keyboard",
+                                   "wake pane=\(pane.id) \(wake)")
+                    }
                 }
                 .onReceive(NotificationCenter.default.publisher(
                     for: UIResponder.keyboardWillHideNotification)) { _ in
@@ -1358,10 +1365,15 @@ struct ChatView: View {
                     // blocks refocus until willShow lands.
                     guard let generation =
                         focusState.scheduleRestore() else { return }
+                    // Wake fast: focus on the active edge,
+                    // no fixed 350ms wait. Guards still
+                    // block hiding/covered/not-active; a
+                    // not-yet-active appState retries one
+                    // runloop hop via didBecomeActive.
+                    wakeTiming.markActive(CFAbsoluteTimeGetCurrent())
                     AppLog.log("keyboard", "restore-scheduled "
                                + "pane=\(pane.id) gen=\(generation)")
-                    DispatchQueue.main.asyncAfter(
-                        deadline: .now() + 0.35) {
+                    DispatchQueue.main.async {
                         switch focusState.restoreFireDecision(
                             generation: generation,
                             app: AppActivity(applicationStateRaw:
@@ -1394,8 +1406,10 @@ struct ChatView: View {
                             AppLog.log("keyboard", "restore-fired "
                                        + "pane=\(pane.id) gen=\(generation) "
                                        + "focused=\(composerFocused)")
+                            wakeTiming.markFocus(
+                                CFAbsoluteTimeGetCurrent())
                             composerFocused = true
-                            for delay in [0.25, 0.6] {
+                            for delay in [0.05, 0.3] {
                                 DispatchQueue.main.asyncAfter(
                                     deadline: .now() + delay) {
                                     guard generation
