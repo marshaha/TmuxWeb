@@ -7,13 +7,18 @@ FROM debian:bookworm-slim
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      chromium xvfb x11vnc websockify novnc socat \
+      chromium xvfb x11vnc websockify novnc \
       fonts-noto-cjk ca-certificates tzdata locales \
  && sed -i 's/^# en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen \
  && locale-gen en_US.UTF-8 \
  && ln -snf /usr/share/zoneinfo/America/Los_Angeles /etc/localtime \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -m -u 1000 chrome
+
+# socat in its own layer: CDP forward, and rebuilds stay cheap.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends socat \
+ && rm -rf /var/lib/apt/lists/*
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 755 /usr/local/bin/entrypoint.sh
