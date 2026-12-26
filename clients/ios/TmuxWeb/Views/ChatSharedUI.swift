@@ -515,7 +515,7 @@ struct ChatPlusSheet: View {
 
 // MARK: - Sidebar row
 
-/// Official-style Muse sparkle (Assets MuseLogo, vector).
+/// Official Muse squiggle-M mark (Assets MuseLogo, vector).
 /// Value-only + Equatable: callers use .equatable() so a
 /// sidebar re-render never re-rasterizes the static glyph.
 struct MuseLogoIcon: View, Equatable {

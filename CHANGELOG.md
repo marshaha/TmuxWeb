@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.161.0
+
+- Muse 图标纠正（Web+iOS）：此前 Muse 账号/会话图标误用四角星 sparkle（Gemini/agy 标记，紫蓝粉橙渐变）；换为官方 Muse 蓝色手绘 squiggle「M」（#0082FB，同 muse.ai app-squiggle favicon 样式，矢量重绘）。iOS `MuseLogo` 资产、Web shell/console 两处内联 `MUSE_ICON_SVG` 同步替换，侧边栏账号组头/会话行/新建入口全表面一致；JS 侧边栏测试标记由旧 sparkle id 改为品牌色断言。
+
 ## 0.160.0
 
 - Muse 账号纯 headless 验证码登录成为默认登录（服务端+Web+iOS）：vendor `muse-headless-login.cjs`+session exporter（仅代码、无账号/会话文件，playwright-core pin 1.66.1），`login-worker.mjs` 经 stdin 收 identifier/OTP、stdout 回 stage/need_otp/done/error JSON 行，错误文本脱敏。服务端 `plugins/muse` 新增 headless-login 会话 API（POST start 201 / GET {id}+{id}/status / POST {id}/otp / POST {id}/cancel）：同时只跑一个登录（新 start 替换旧会话即重发），经 `_headless_proxy`（默认 7890）出网，Chromium 取配置或 Playwright 缓存，成功经 gateway 白名单校验后加密入库（新建 source=headless_login，重登原地 patch）；identifier/OTP 不入日志/审计/磁盘/响应。Web 设置页与侧边栏账号对话框默认两步手机/邮箱+验证码流程（重发冷却、错码原地重试、过期/超时/错误态、页面关闭服务端取消），导入 session 与 kVNC 服务器浏览器登录降为折叠兜底，新建会话选择器加「添加账号」入口。iOS 同一验证码 sheet 共用于设置添加、侧边栏编辑重登（account_id）、侧边栏新建（首账号），WKWebView 导出与 noVNC 降兜底；轮询 sheet-local 1.5s、状态不变不触 @State、离开取消服务端会话。
