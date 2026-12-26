@@ -110,7 +110,7 @@ struct SettingsView: View {
                 NavigationLink {
                     MuseAccountsView(api: api)
                 } label: {
-                    Label("Muse 账号", systemImage: "person.crop.circle.badge.checkmark")
+                    Label { Text("Muse 账号") } icon: { MuseLogoIcon(size: 18).equatable() }
                 }
                 NavigationLink {
                     LogFeedbackView(api: api)

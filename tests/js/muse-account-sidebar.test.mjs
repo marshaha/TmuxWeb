@@ -89,7 +89,7 @@ for (const [page, source] of Object.entries(sources)) {
     for (const marker of [
       '账号原生', '选择账号', '/api/muse/accounts',
       'data-muse-account-id', 'muse-mode-badge', 'muse-host-icon',
-      'MUSE_ICON_SVG', 'muse-sparkle-web',
+      'MUSE_ICON_SVG', '#0082FB',
       // the pre-existing modes stay available
       '虚拟会话', 'Side Chat', '/api/muse/channels',
     ]) assert.ok(source.includes(marker), `${page} missing ${marker}`);

@@ -41,16 +41,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
     || String(host?.id||'').startsWith('muse:') || isMuseAccountHost(host);
   const museIdOf = host => host?.muse_id
     || (String(host?.id||'').startsWith('muse:') ? String(host.id).slice(5) : '');
-  // Official Muse sparkle mark, inlined so every page that renders
+  // Official Muse squiggle-M mark (#0082FB), inlined so every page that renders
   // the sidebar gets it without a sprite entry (same artwork as
   // the iOS MuseLogo asset).
-  const MUSE_ICON_SVG='<svg class="ico muse-icon" viewBox="0 0 100 100" aria-hidden="true">'
-    +'<defs><linearGradient id="muse-sparkle-web" x1="0" y1="0" x2="100" y2="100" gradientUnits="userSpaceOnUse">'
-    +'<stop offset="0" stop-color="#7C5CFF"/><stop offset="0.45" stop-color="#2E9BFF"/>'
-    +'<stop offset="0.75" stop-color="#FF5CA8"/><stop offset="1" stop-color="#FF9F43"/>'
-    +'</linearGradient></defs>'
-    +'<path fill="url(#muse-sparkle-web)" d="M50 2 C55 30 70 45 98 50 C70 55 55 70 50 98 C45 70 30 55 2 50 C30 45 45 30 50 2 Z"/>'
-    +'<circle cx="78" cy="20" r="7" fill="#FF5CA8"/></svg>';
+  const MUSE_ICON_SVG = '<svg class="ico muse-icon" viewBox="0 0 100 100" aria-hidden="true">'
+    + '<path fill="none" stroke="#0082FB" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" d="M20 82 C14 50 22 20 33 24 C42 27 45 48 50 62 C56 46 60 22 70 24 C82 26 84 56 80 82"/></svg>';
   // POST /api/muse/sessions body per mode: account-native chats are
   // created under a Muse account, virtual ones under a Muse.
   function museSessionBody(mode,museId,accountId){
