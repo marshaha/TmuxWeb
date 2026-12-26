@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.157.0
+
+- Muse 账号侧边栏（服务端+Web+iOS 整合）：每个 headless 账号的 side chat 列表同步为侧边栏账号分组（`muse-account:<id>` chat-host 行，icon muse），会话为 `mode=account` 行（account_id/remote_chat_id）；手动 `POST /api/muse/accounts/{id}/sync` + 侧边栏读取驱动的 60s 节流后台 sync，远端 history 打开/sync 时增量导入、按远端消息 id 去重。新建可选账号原生 side chat（`POST /api/muse/sessions {mode:account, account_id}`，预分配远端 uuid 首发即创建），发送在服务端 spawn worker、delta/done 走共享 publish/pending 路径结算，取消杀 worker；worker 新增 list/history 请求（ingress 白名单、凭据只走 stdin，不入响应/审计/state/日志）。Web 与 iOS 侧边栏均按账号分组渲染（Muse logo 向量资产、状态点保留），新建对话框提供虚拟会话/账号原生两种模式与账号选择，账号归属解码时填充不拖渲染。
+- iOS DSH 层次与图标恢复：侧边栏此前丢了中间 dsh 节点（host → workspace → chat），把 DSH workspace 组压平进 host 的 tmux 会话；现恢复 host → DSH → workspace → session（在所属 host 段内、不另起顶层段，与 Web dshTree 一致），DSH 节点可折叠（复用 `dsh-groups:<host>` 键、展开/收起全部同驱）、带加 workspace 动作，workspace/chat 行逐级缩进（32/48），reveal-current 展开 host → DSH → workspace。自绘 DeepSeek 鲸鱼向量资产（DSHLogo，品牌蓝）领 DSH 节点、每行 dsh、dsh 列表行与 dsh-gateway host 头。
+- iOS ACP 结构化选项不再丢失：新建会话 TUI/ACP 选择此前 ACP 半边可能被 localhost `structured_chat` 上报门控、创建时 override 被丢、chat-host 行（Muse 分组/dsh gateway）可被选为/默认 host、选项只标裸「结构化」；现 Kimi/agy/Claude/codex 恒显示「原生 TUI vs ACP 结构化 Chat」，选 ACP 提交 `interface_mode=structured`（+ legacy structured_chat 标志），服务端建 ACP Chat 或回可读 422 不再静默建 TUI，chat host 不进 host 选择器（默认落 localhost），对话框与设置标签统一「ACP 结构化 Chat」。
+
 ## 0.156.0
 
 - Muse 账号删除加确认（iOS）：此前 iOS「删除」按钮无确认且紧邻 headless 开关/Probe，误触即删账号及加密凭据（Web 端本有 confirm）；现弹 confirmationDialog 二次确认，与 Web 对齐。headless wake 补连接失败重试：休眠 VM 502 之外，被 wake/refresh 轮换取代的 access token 会让 Noise WS 握手直接失败（`WebSocket connection failed`），此前不触发 wake/refresh 导致 probe 误报 network_blocked；现与 502 同走 wake+cookie 刷新重试一次（pre-send 有界）。
