@@ -972,6 +972,18 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const name=data.dshTitle||data.museTitle||'';
     if(button.disabled)return;
     try{
+      if('museEditAccount' in data){
+        const open=()=>window.TmuxMuseAccounts?.editAccount(
+          data.museEditAccount,()=>loadPanes());
+        if(window.TmuxMuseAccounts?.editAccount)open();
+        else{
+          const script=document.createElement('script');
+          script.src='/assets/muse-accounts.js';
+          script.onload=open;
+          document.head.appendChild(script);
+        }
+        return;
+      }
       if('museNew' in data){
         if(museNewBusy){toast('正在创建 Side Chat（池空时排队等待补池）…',4200);return;}
         const museId=data.museId||'', museName=data.museName||'Muse';
@@ -2899,7 +2911,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       ?`<span class="host-icon muse-host-icon" role="img" aria-label="Muse 账号" title="Muse 账号">${MUSE_ICON_SVG}</span>`
       :`<span class="host-icon" role="img" aria-label="${host.kind==='fed'?'联邦子节点':host.kind==='chat'?'对话':'服务器'}" title="${host.kind==='fed'?'联邦子节点':host.kind==='chat'?'对话':'服务器'}"><svg class="ico" aria-hidden="true"><use href="#i-${host.kind==='fed'?'node':host.kind==='chat'?'chat':'server'}"/></svg></span>`)
     +`<span class="host-status" title="${esc(host.error || (host.status==='offline'?'连接不可达':'连接可达'))}"></span>`,
-    isMuseHost(host)?`<button class="host-add muse-tool" type="button" data-muse-new="${esc(host.id)}" data-muse-id="${esc(museIdOf(host))}" data-muse-account-id="${esc(museAccountIdOf(host))}" data-muse-name="${esc(host.name||'Muse')}" title="在 ${esc(host.name||'Muse')} 新建对话" aria-label="在 ${esc(host.name||'Muse')} 新建对话"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`
+    isMuseHost(host)?(isMuseAccountHost(host)?`<button class="host-add muse-tool" type="button" data-muse-edit-account="${esc(museAccountIdOf(host))}" title="编辑账号 ${esc(host.name||'')}" aria-label="编辑账号"><svg class="ico" aria-hidden="true"><use href="#i-pencil"/></svg></button>`:'')+`<button class="host-add muse-tool" type="button" data-muse-new="${esc(host.id)}" data-muse-id="${esc(museIdOf(host))}" data-muse-account-id="${esc(museAccountIdOf(host))}" data-muse-name="${esc(host.name||'Muse')}" title="在 ${esc(host.name||'Muse')} 新建对话" aria-label="在 ${esc(host.name||'Muse')} 新建对话"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`
     :host.kind==='chat'?'':`<button class="host-add" type="button" data-new-session="${esc(host.id)}" data-session-path="${esc(firstPath)}"`
     + ` title="在该主机新建 tmux 会话" aria-label="新建 tmux 会话"><svg class="ico"><use href="#i-plus"/></svg></button>`
     + `<button class="host-refresh" type="button" data-refresh-host="${esc(host.id)}"`

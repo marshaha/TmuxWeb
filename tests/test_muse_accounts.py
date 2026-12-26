@@ -369,3 +369,52 @@ class AccountStoreUnitTest(TestCase):
                 reopened.decrypt(reopened.row(row["id"]))["cookies"][0]
                 ["value"], "SECRET-COOKIE-VALUE")
             self.assertNotIn("SECRET", json.dumps(reopened.list()))
+
+
+class AccountEditTest(TestCase):
+    def test_proxy_edit_clear_and_validation(self):
+        with muse_app() as (client, _):
+            row = create_account(
+                client, proxy="http://127.0.0.1:7890").json()
+            self.assertEqual(row["proxy"], "http://127.0.0.1:7890")
+            account_id = row["id"]
+            patched = client.patch(
+                "/api/muse/accounts/" + account_id,
+                json={"name": "别名", "enabled": False,
+                      "proxy": "socks5://127.0.0.1:1080"},
+                headers=CHAT)
+            self.assertEqual(patched.status_code, 200, patched.text)
+            self.assertEqual(patched.json()["name"], "别名")
+            self.assertFalse(patched.json()["enabled"])
+            self.assertEqual(patched.json()["proxy"],
+                             "socks5://127.0.0.1:1080")
+            cleared = client.patch(
+                "/api/muse/accounts/" + account_id,
+                json={"clear_proxy": True}, headers=CHAT)
+            self.assertIsNone(cleared.json()["proxy"])
+            for bad in ("ftp://127.0.0.1:21",
+                        "http://user:pass@127.0.0.1:7890",
+                        "http://127.0.0.1:99999",
+                        "not-a-proxy"):
+                rejected = client.patch(
+                    "/api/muse/accounts/" + account_id,
+                    json={"proxy": bad}, headers=CHAT)
+                self.assertEqual(rejected.status_code, 422, bad)
+
+    def test_relogin_replaces_credential_in_place(self):
+        with muse_app() as (client, _):
+            row = create_account(client).json()
+            fresh = dict(CREDENTIAL)
+            fresh["cookies"] = [dict(CREDENTIAL["cookies"][0],
+                                     value="FRESH-SECRET")]
+            patched = client.patch(
+                "/api/muse/accounts/" + row["id"],
+                json={"credential": fresh, "source": "relogin"},
+                headers=CHAT)
+            self.assertEqual(patched.status_code, 200, patched.text)
+            self.assertNotEqual(patched.json()["fingerprint"],
+                                row["fingerprint"])
+            self.assertIsNone(patched.json()["last_probe"])
+            self.assertNotIn("FRESH-SECRET", patched.text)
+            listed = client.get("/api/muse/accounts").json()["items"]
+            self.assertEqual(len(listed), 1)
