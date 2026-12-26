@@ -173,6 +173,41 @@ struct FocusCoverState {
     }
 }
 
+/// Foreground wake timing: active edge -> focus ->
+/// willShow -> didShow, milliseconds. The restore used
+/// to wait a fixed 350ms after the active edge before
+/// focusing; wake now fires immediately (guards in
+/// restoreFireDecision still block hiding/covered/
+/// not-active) and this clock proves where time goes.
+struct WakeTiming {
+    var activeAt: Double?
+    var focusAt: Double?
+    var willShowAt: Double?
+
+    mutating func markActive(_ t: Double) {
+        activeAt = t; focusAt = nil; willShowAt = nil
+    }
+    mutating func markFocus(_ t: Double) {
+        if activeAt != nil, focusAt == nil { focusAt = t }
+    }
+    mutating func markWillShow(_ t: Double) {
+        if activeAt != nil, willShowAt == nil { willShowAt = t }
+    }
+    /// Summary at didShow; nil when not a wake raise.
+    mutating func summary(didShowAt t: Double) -> String? {
+        guard let activeAt else { return nil }
+        func ms(_ a: Double?, _ b: Double?) -> String {
+            guard let a, let b else { return "nil" }
+            return String(Int((b - a) * 1000))
+        }
+        let out = "activeToFocusMs=\(ms(activeAt, focusAt)) "
+            + "focusToWillShowMs=\(ms(focusAt, willShowAt)) "
+            + "activeToDidShowMs=\(ms(activeAt, t))"
+        self.activeAt = nil; focusAt = nil; willShowAt = nil
+        return out
+    }
+}
+
 /// Diagnostic-log sanitize/tail, pure. sanitize caps one
 /// line at 600 chars; applying it to the whole log once
 /// truncated uploads to the oldest 600 chars and destroyed

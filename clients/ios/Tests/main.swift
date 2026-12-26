@@ -169,6 +169,26 @@ check(k.coverRestore(surface: "sidebar") == .restoreNow
       "keyed: outer close restores")
 
 
+// 10. Wake timing: active->focus->willShow->didShow
+//     measured, immediate fire (no fixed delay), and
+//     non-wake didShow produces no summary.
+var w = WakeTiming()
+check(w.summary(didShowAt: 10) == nil,
+      "wake: no active mark, no summary")
+w.markActive(100.0)
+w.markFocus(100.012)
+w.markWillShow(100.180)
+let wakeSummary = w.summary(didShowAt: 100.430)
+check(wakeSummary == "activeToFocusMs=12 "
+      + "focusToWillShowMs=168 activeToDidShowMs=430",
+      "wake: summary ms chain")
+check(w.summary(didShowAt: 101) == nil,
+      "wake: summary consumed once")
+var w2 = WakeTiming()
+w2.markActive(0)
+check(w2.summary(didShowAt: 0.3)?.contains("activeToFocusMs=nil")
+      == true, "wake: missing focus reported nil")
+
 if failures > 0 {
     print("\(failures) FAILURES")
     exit(1)

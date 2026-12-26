@@ -2245,6 +2245,7 @@ private struct ChatComposerView: View {
     @FocusState private var focused: Bool
     @Environment(\.scenePhase) private var scenePhase
     @State private var focusState = FocusCoverState()
+    @State private var wakeTiming = WakeTiming()
     // Same focus ownership as pane Chat (0.143): cover
     // depth is the single cover truth, applicationState
     // (not the scenePhase closure) decides whether a
@@ -2427,6 +2428,18 @@ private struct ChatComposerView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardWillShowNotification)) { _ in
+            wakeTiming.markWillShow(CFAbsoluteTimeGetCurrent())
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardDidShowNotification)) { _ in
+            if let wake = wakeTiming.summary(
+                didShowAt: CFAbsoluteTimeGetCurrent()) {
+                AppLog.log("keyboard",
+                           "wake dsh provider=\(providerName) \(wake)")
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(
             for: UIResponder.keyboardWillHideNotification)) { _ in
             focusState.keyboardHiding = true
         }
@@ -2455,11 +2468,11 @@ private struct ChatComposerView: View {
                       !focusState.restoreScheduled {
                 guard let generation =
                     focusState.scheduleRestore() else { return }
+                wakeTiming.markActive(CFAbsoluteTimeGetCurrent())
                 AppLog.log("keyboard", "restore-scheduled dsh "
                            + "provider=\(providerName) "
                            + "gen=\(generation)")
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
+                DispatchQueue.main.async {
                     switch focusState.restoreFireDecision(
                         generation: generation,
                         app: AppActivity(applicationStateRaw:
@@ -2492,6 +2505,8 @@ private struct ChatComposerView: View {
                                    + "provider=\(providerName) "
                                    + "gen=\(generation) "
                                    + "focused=\(focused)")
+                        wakeTiming.markFocus(
+                            CFAbsoluteTimeGetCurrent())
                         focused = true
                     }
                 }
