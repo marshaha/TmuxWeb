@@ -23,6 +23,7 @@ chromium \
   "${LOGIN_URL:-https://muse.ai/}" &
 CHROME_PID=$!
 
+socat TCP-LISTEN:9223,fork,reuseaddr TCP:127.0.0.1:9222 &
 x11vnc -display :99 -rfbport 5900 -localhost -nopw -forever -shared -quiet &
 websockify --web /usr/share/novnc 6080 localhost:5900 &
 

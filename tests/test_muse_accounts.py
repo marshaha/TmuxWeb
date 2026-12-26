@@ -239,7 +239,7 @@ class BrowserLoginTest(TestCase):
         self.assertNotIn("--volume", joined)
         self.assertIn("--tmpfs", run_argv)
         self.assertIn("127.0.0.1::6080", run_argv)
-        self.assertIn("127.0.0.1::9222", run_argv)
+        self.assertIn("127.0.0.1::9223", run_argv)
         # Host proxy on 7890.
         self.assertIn("host.docker.internal:host-gateway", run_argv)
         self.assertIn(
