@@ -77,6 +77,9 @@ from tmuxweb import agent_models, search_query
 import agent_skills
 from tmuxweb import pane_restart, harness_maintenance, hibernation, sleep_owner, sleep_history, hermes_sleep, sleep_adoption
 from tmuxweb import compression
+from tmuxweb.request_id import (HEADER as REQUEST_ID_HEADER, RequestIdMiddleware,
+                                install_logging as install_request_id_logging,
+                                request_id_context, request_id_for_scope)
 from tmuxweb import interface_modes
 from tmuxweb import bot_mailbox, bot_relay
 import agent_prompts
@@ -2776,6 +2779,7 @@ def create_app(
     plugin_state: str | None = None,
     resend_manager: BackgroundResend | None = None,
 ) -> FastAPI:
+    install_request_id_logging()
     plugin_manager = PLUGIN_MANAGER
     plugin_manager.clear()
     tmux = backend or TmuxBackend()
@@ -2960,8 +2964,8 @@ def create_app(
         headers = {
             "Access-Control-Allow-Origin": origin or "*",
             "Access-Control-Allow-Methods": "GET, PUT, HEAD, OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type, X-Requested-With",
-            "Access-Control-Expose-Headers": "X-Upload-Offset, Content-Length, Content-Disposition",
+            "Access-Control-Allow-Headers": "Content-Type, X-Requested-With, X-Request-Id",
+            "Access-Control-Expose-Headers": "X-Upload-Offset, Content-Length, Content-Disposition, X-Request-Id",
             "Access-Control-Max-Age": "600",
             "Vary": "Origin",
         }
@@ -13859,13 +13863,26 @@ def create_app(
             await asyncio.shield(session.close())
 
     @app.exception_handler(HTTPException)
-    async def http_error(_request: Request, exc: HTTPException):
-        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+    async def http_error(request: Request, exc: HTTPException):
+        headers = dict(exc.headers or {})
+        headers[REQUEST_ID_HEADER] = request_id_for_scope(request.scope)
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
+                            headers=headers)
 
     @app.exception_handler(Exception)
     async def unhandled_error(request: Request, exc: Exception):
-        LOGGER.exception("unhandled error %s %s", request.method, request.url.path)
-        return JSONResponse({"detail": sanitized_error_detail(exc)}, status_code=500)
+        # ServerErrorMiddleware runs this outside RequestIdMiddleware:
+        # its contextvar is already reset and it cannot stamp the
+        # response, so read the id from the scope, rebind it for the
+        # log line, and put it in the header, the body, and the detail
+        # the user can quote back.
+        request_id = request_id_for_scope(request.scope)
+        with request_id_context(request_id):
+            LOGGER.exception("unhandled error %s %s", request.method, request.url.path)
+        detail = f"{sanitized_error_detail(exc)}（request_id={request_id}）"
+        return JSONResponse({"detail": detail, "request_id": request_id},
+                            status_code=500,
+                            headers={REQUEST_ID_HEADER: request_id})
 
     # ---------------------------------------------------------------- plugins
     # A feature can live in plugins/<name>/ and be left out entirely: the relay is the first one. The
@@ -14136,6 +14153,12 @@ def create_app(
 
     app.router.add_event_handler("startup", start_queue_worker)
     app.router.add_event_handler("shutdown", stop_queue_worker)
+
+    # Added last so it is the outermost user middleware: early returns
+    # from the host check, transfer CORS, and the plugin guard still
+    # carry X-Request-Id. Only unhandled 500s bypass it (Starlette's
+    # ServerErrorMiddleware); that handler stamps the id itself.
+    app.add_middleware(RequestIdMiddleware)
 
     return app
 
