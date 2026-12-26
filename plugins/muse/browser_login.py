@@ -56,7 +56,7 @@ SESSION_TTL_S = 15 * 60
 DEFAULT_IMAGE = "tmuxweb-muse-login:latest"
 DEFAULT_PROXY = "http://host.docker.internal:7890"
 CONTAINER_NOVNC_PORT = 6080
-CONTAINER_CDP_PORT = 9222
+CONTAINER_CDP_PORT = 9223  # socat -> Chromium CDP (loopback-only)
 
 
 def is_tailnet_client(host, allowlist=()):
