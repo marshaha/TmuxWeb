@@ -35,7 +35,7 @@ struct MuseAccount: Decodable, Identifiable, Hashable {
         source = c.flexibleString(forKey: .source) ?? "import"
         fingerprint = c.flexibleString(forKey: .fingerprint) ?? ""
         cookieCount = (try? c.decode(Int.self, forKey: .cookieCount)) ?? 0
-        lastProbeState = (try? c.decode(Probe.self, forKey: .lastProbe))??.state
+        lastProbeState = (try? c.decode(Probe.self, forKey: .lastProbe))?.state
     }
 }
 
@@ -62,8 +62,8 @@ struct MuseHeadlessSettings: Decodable {
         headlessEnabled = inner.headless_enabled ?? false
         browserLoginEnabled = inner.browser_login_enabled ?? false
         let browser = try? c.decode(Browser.self, forKey: .browserLogin)
-        browserAvailable = browser??.available ?? false
-        browserMissing = browser??.missing ?? []
+        browserAvailable = browser?.available ?? false
+        browserMissing = browser?.missing ?? []
     }
 }
 
@@ -84,7 +84,8 @@ extension APIClient {
 
     func museAccounts() async throws -> [MuseAccount] {
         struct R: Decodable { var items: [MuseAccount] }
-        return try await extSend(extRequest("/api/muse/accounts")).items
+        let result: R = try await extSend(extRequest("/api/muse/accounts"))
+        return result.items
     }
 
     func museHeadlessSettings() async throws -> MuseHeadlessSettings {
