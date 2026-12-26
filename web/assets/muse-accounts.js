@@ -366,11 +366,13 @@
     root.innerHTML = '<p class="ts-hint">正在读取 Muse 账号…</p>';
     let state;
     try {
-      const [accounts, headless] = await Promise.all([
-        api('/api/muse/accounts'), api('/api/muse/headless/settings')]);
+      const [accounts, headless, prefs] = await Promise.all([
+        api('/api/muse/accounts'), api('/api/muse/headless/settings'),
+        api('/api/prefs').catch(() => ({ prefs: {} }))]);
       state = { accounts: accounts.items || [],
                 settings: headless.settings || {},
-                browser: headless.browser_login || {} };
+                browser: headless.browser_login || {},
+                daemonHosts: (prefs.prefs || {}).muse_daemon_hosts === 'on' };
     } catch (error) {
       root.textContent = error.message;
       return;
@@ -396,6 +398,13 @@
         <label class="ts-field"><span>启用 headless 后端</span>
           <input type="checkbox" data-setting="headless_enabled"
             ${s.headless_enabled ? 'checked' : ''}></label>
+        <label class="ts-field"><span>在侧边栏显示 daemon 入口（旧）</span>
+          <input type="checkbox" data-daemon-hosts
+            ${state.daemonHosts ? 'checked' : ''}></label>
+        <p class="ts-hint">daemon 注册的 muse 分组与账号分组是同一个 Muse
+          的两个入口：有账号分组时默认隐藏 daemon 分组，避免重复；
+          没有账号时始终显示。关掉只是隐藏入口，daemon 连接、虚拟会话、
+          委派与离线队列照常工作，打开开关即可恢复。</p>
         <h3>添加 / 重新登录账号</h3>
         ${headlessHtml(`
           <label class="ts-field">名字（新建时可选，留空用手机号/邮箱）
@@ -465,11 +474,13 @@
     }
 
     async function reload(message) {
-      const [accounts, headless] = await Promise.all([
-        api('/api/muse/accounts'), api('/api/muse/headless/settings')]);
+      const [accounts, headless, prefs] = await Promise.all([
+        api('/api/muse/accounts'), api('/api/muse/headless/settings'),
+        api('/api/prefs').catch(() => ({ prefs: {} }))]);
       state = { accounts: accounts.items || [],
                 settings: headless.settings || {},
-                browser: headless.browser_login || {} };
+                browser: headless.browser_login || {},
+                daemonHosts: (prefs.prefs || {}).muse_daemon_hosts === 'on' };
       render(message);
     }
 
@@ -492,6 +503,17 @@
           + (account?.name ? `：${account.name}` : ''))
           .catch(error => render(error.message, true)),
       });
+      const daemonBox = root.querySelector('[data-daemon-hosts]');
+      if (daemonBox) daemonBox.onchange = async () => {
+        try {
+          await api('/api/prefs', {
+            method: 'PUT',
+            body: JSON.stringify({
+              muse_daemon_hosts: daemonBox.checked ? 'on' : 'off' }) });
+          await reload(daemonBox.checked
+            ? 'daemon 入口已显示' : 'daemon 入口已隐藏（能力保留）');
+        } catch (error) { render(error.message, true); }
+      };
       root.querySelectorAll('[data-setting]').forEach(box => {
         box.onchange = async () => {
           try {

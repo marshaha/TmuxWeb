@@ -3815,6 +3815,32 @@ class MuseLink(Plugin):
                 path="", title=title))
         return peers
 
+    @staticmethod
+    def daemon_hosts_visible(pref, has_account_hosts):
+        """Legacy daemon-group visibility in the sidebar.
+
+        The daemon-registered ``muse:<muse_id>`` groups predate
+        headless accounts; once an account group exists they
+        duplicate the same Muse beside ``muse-account:<id>``,
+        so they hide by default.  Nothing is removed: the
+        daemon link, virtual/side-chat sessions, relay peers
+        and the sessions API keep working, and the
+        ``muse_daemon_hosts`` pref (Settings toggle, Web+iOS)
+        brings the groups back.  With no account group they
+        always show -- they are the only Muse entry then.
+        """
+        return pref == "on" or not has_account_hosts
+
+    def _daemon_hosts_pref(self):
+        store = getattr(self.ctx.services, "home_store", None)
+        get_prefs = getattr(store, "get_prefs", None)
+        if get_prefs is None:
+            return None
+        try:
+            return get_prefs().get("muse_daemon_hosts")
+        except Exception:
+            return None
+
     async def with_chat_sessions(self, snapshot):
         """Decorate the owner-facing directory only: one chat_hosts row
         per Muse, then one per headless account (``muse-account:<id>``,
@@ -3874,7 +3900,11 @@ class MuseLink(Plugin):
                 sync_error=state.get("error"),
                 panes=[], chat_sessions=sessions))
         account_hosts.sort(key=lambda h: (h["name"], h["account_id"]))
-        if not registry and not account_hosts:
+        show_daemon = self.daemon_hosts_visible(
+            self._daemon_hosts_pref(), bool(account_hosts))
+        if not show_daemon:
+            registry = []
+        if not registry and not account_hosts and show_daemon:
             registry = [{"id": DEFAULT_MUSE, "name": "Muse",
                          "online": False, "last_seen": 0,
                          "capabilities": {}}]
@@ -3900,6 +3930,7 @@ class MuseLink(Plugin):
                         for r in rows if r["muse_id"] == muse_id
                         and not self._is_account(r)]
             hosts.append(dict(id="muse:" + muse_id, name=name, kind="chat",
+                              icon="muse", mode="daemon",
                               status="online" if muse["online"] else "offline",
                               panes=[], chat_sessions=sessions))
         hosts.extend(account_hosts)

@@ -229,6 +229,8 @@ struct BotRelayView: View {
                         }
                         .padding(.vertical, 2)
                     }
+                    .canvasGestureExcluded("botRelayChips",
+                                           scope: .page)
                     .listRowSeparator(.hidden)
                 }
                 HStack(spacing: 6) {

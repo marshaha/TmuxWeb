@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.162.0
+
+- iOS 手势仲裁修复（设置页「主机与系统」顶部 tab 横滑误触发面板滑动）：根因是全屏页 cover 的 simultaneous DragGesture 左滑任意位置都拖页、且不查横向滚动区排除，tab 条左滑同时滚 tab 又拖页（>80pt 直接关页）。现仲裁抽为纯逻辑 `CanvasLogic.pageDragOffset`（起点在排除区整段触摸归滚动区、其余左滑任意/右滑仅左边缘、|dx|>2|dy| 方向锁定），排除注册表按 canvas/page 分域（页面滚动区残帧不挡画布、反之亦然），「主机与系统」tab 条与 Bots chips 行注册 page 排除；纯逻辑用例覆盖 tab 左右滑不拖页、页外手势不变、方向锁定与关闭阈值。
+- Muse 旧 daemon 入口收口（服务端+Web+iOS，不删功能）：最早的服务器列表是 daemon 持 link token 出站连 `/api/muse/link`、hello 注册 muse_id 后服务端在侧边栏加 `muse:<muse_id>` 分组；headless 账号方案下与 `muse-account:<id>` 账号分组同为一个 Muse 的两个入口而重复。现服务端 `with_chat_sessions` 默认隐藏 daemon 分组（有账号分组时），无账号分组时始终显示（唯一入口）；设置开关「显示 daemon 入口（旧）」（Web Muse 账号设置 + iOS 设置，共用 `/api/prefs` 的 `muse_daemon_hosts`）可恢复。daemon 连接、虚拟/side-chat 会话、委派、离线队列与 sessions API 全部保留，daemon 分组行加 `mode:"daemon"`+icon 标记。
+
 ## 0.161.0
 
 - Muse 图标纠正（Web+iOS）：此前 Muse 账号/会话图标误用四角星 sparkle（Gemini/agy 标记，紫蓝粉橙渐变）；换为官方 Muse 蓝色手绘 squiggle「M」（#0082FB，同 muse.ai app-squiggle favicon 样式，矢量重绘）。iOS `MuseLogo` 资产、Web shell/console 两处内联 `MUSE_ICON_SVG` 同步替换，侧边栏账号组头/会话行/新建入口全表面一致；JS 侧边栏测试标记由旧 sparkle id 改为品牌色断言。

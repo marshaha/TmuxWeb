@@ -123,6 +123,34 @@ check(CanvasLogic.canvasOffset(base: 300, dragX: 500, panelW: 300)
       <= 328, "canvas: rubber-band bounded right")
 check(CanvasLogic.canvasOffset(base: 0, dragX: 100, panelW: 300)
       == 100, "canvas: in-range offset exact")
+// Page-cover arbitration: a touch starting on the 主机与系统
+// tab strip (excluded) scrolls tabs only — left or right,
+// however far, the page never slides or dismisses.
+check(CanvasLogic.pageDragOffset(dx: -160, dy: 4, startX: 200,
+                                 startExcluded: true) == nil,
+      "page: tab-strip left swipe never slides page")
+check(CanvasLogic.pageDragOffset(dx: 160, dy: 4, startX: 20,
+                                 startExcluded: true) == nil,
+      "page: tab-strip edge swipe never slides page")
+// Elsewhere the page gesture is unchanged.
+check(CanvasLogic.pageDragOffset(dx: -120, dy: 10, startX: 200,
+                                 startExcluded: false) == -120,
+      "page: leftward anywhere still drags")
+check(CanvasLogic.pageDragOffset(dx: 120, dy: 10, startX: 20,
+                                 startExcluded: false) == 120,
+      "page: rightward from left edge still drags")
+check(CanvasLogic.pageDragOffset(dx: 120, dy: 10, startX: 200,
+                                 startExcluded: false) == nil,
+      "page: rightward mid-page does not drag")
+check(CanvasLogic.pageDragOffset(dx: -60, dy: 80, startX: 200,
+                                 startExcluded: false) == nil,
+      "page: vertical-dominant drag keeps list scroll")
+check(CanvasLogic.pageDragOffset(dx: -60, dy: 30, startX: 200,
+                                 startExcluded: false) == nil,
+      "page: exactly 2:1 is not clearly horizontal")
+check(!CanvasLogic.pageDragShouldDismiss(offset: -80)
+      && CanvasLogic.pageDragShouldDismiss(offset: -81),
+      "page: dismiss threshold past 80")
 
 // 8. 20261226-101444: restore firing between willHide
 //    and didHide must defer, not focus mid-hide (stale
