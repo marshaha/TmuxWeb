@@ -1257,12 +1257,19 @@ struct PaneListView: View {
     /// the same accent wash as the current pane row. (Chat ids
     /// stay out of workspace tabs: the strip is pane-shaped.)
     @AppStorage("lastOpenedChatId") private var lastOpenedChatId = ""
-    /// Muse new-chat mode choice (virtual vs Side Chat): the host
-    /// awaiting the pick, and the hosts whose Side Chat claim is
-    /// in flight (pool queue can take minutes; their + stays
-    /// disabled so the claim is not duplicated).
+    /// Muse new-chat mode choice (plugin virtual vs account
+    /// native side chat): the host awaiting the pick, the hosts
+    /// whose creation is in flight (their + stays disabled so a
+    /// slow create is not duplicated), and the account list for
+    /// the pick. Accounts are fetched only when the dialog is
+    /// opened and read only by the dialog -- never by sidebar
+    /// rows, which carry their account attribution on the
+    /// session value itself (state isolation / perf).
     @State private var museNewChatHost: Host?
-    @State private var creatingMuseChannelHostIds: Set<String> = []
+    @State private var creatingMuseChatHostIds: Set<String> = []
+    @State private var museAccounts: [MuseAccount] = []
+    @State private var museAccountsLoading = false
+    @State private var museAccountsError: String?
     @State private var importedChats: [ImportedChat] = []
     @State private var showImportShare = false
     @State private var removingImport: ImportedChat?
@@ -1523,10 +1530,10 @@ struct PaneListView: View {
                 .accessibilityLabel("关闭提示")
             }
         }
-        if !creatingMuseChannelHostIds.isEmpty {
+        if !creatingMuseChatHostIds.isEmpty {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("正在创建 Side Chat（池空时排队等待补池）…")
+                Text("正在创建 Muse 对话…")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -2134,22 +2141,58 @@ struct PaneListView: View {
                                     get: { museNewChatHost != nil },
                                     set: { if !$0 { museNewChatHost = nil } }),
                                 titleVisibility: .visible) {
-                Button("虚拟会话") {
-                    if let host = museNewChatHost {
-                        museNewChatHost = nil
-                        museCreateVirtualChat(host: host)
-                    }
-                }
-                Button("Side Chat") {
-                    if let host = museNewChatHost {
-                        museNewChatHost = nil
-                        museCreateSideChat(host: host)
+                if let host = museNewChatHost {
+                    if host.isMuseAccountHost {
+                        Button("账号原生 Side Chat · \(host.displayName)") {
+                            museNewChatHost = nil
+                            museCreateAccountChat(
+                                host: host,
+                                accountId: host.museAccountId,
+                                accountName: host.name)
+                        }
+                        Button("插件虚拟会话") {
+                            museNewChatHost = nil
+                            museCreateVirtualChat(host: host)
+                        }
+                    } else {
+                        Button("插件虚拟会话") {
+                            museNewChatHost = nil
+                            museCreateVirtualChat(host: host)
+                        }
+                        if museAccounts.isEmpty {
+                            Button(museAccountsLoading
+                                   ? "账号原生 Side Chat（加载账号中…）"
+                                   : "账号原生 Side Chat（暂无账号）") {}
+                                .disabled(true)
+                        } else {
+                            ForEach(museAccounts) { account in
+                                Button("账号原生 Side Chat · \(account.name)") {
+                                    museNewChatHost = nil
+                                    museCreateAccountChat(
+                                        host: host,
+                                        accountId: account.id,
+                                        accountName: account.name)
+                                }
+                            }
+                        }
                     }
                 }
                 Button("取消", role: .cancel) { museNewChatHost = nil }
             } message: {
-                Text("虚拟会话：Muse app 不可见，由主聊处理（默认）\n"
-                     + "Side Chat：绑定真实对话，隔离唤醒")
+                if museNewChatHost?.isMuseAccountHost == true {
+                    Text("账号原生 Side Chat：在「\(museNewChatHost?.displayName ?? "")」账号下创建真实对话\n"
+                         + "插件虚拟会话：Muse app 不可见，由主聊处理")
+                } else if let museAccountsError, museAccounts.isEmpty {
+                    Text("插件虚拟会话：Muse app 不可见，由主聊处理（默认）\n"
+                         + "账号列表加载失败：\(museAccountsError)")
+                } else if !museAccountsLoading && museAccounts.isEmpty {
+                    Text("插件虚拟会话：Muse app 不可见，由主聊处理（默认）\n"
+                         + "暂无 Muse 账号，在设置 → Muse 账号添加后"
+                         + "可创建账号原生 Side Chat")
+                } else {
+                    Text("插件虚拟会话：Muse app 不可见，由主聊处理（默认）\n"
+                         + "账号原生 Side Chat：在所选账号下创建真实对话")
+                }
             }
     }
 
@@ -2746,15 +2789,23 @@ struct PaneListView: View {
                     }
                 } header: {
                     HStack(spacing: 6) {
-                        Image(systemName: host.kind == "fed"
-                              ? "point.3.connected.trianglepath.dotted"
-                              : host.kind == "chat"
-                              ? "bubble.left.and.bubble.right"
-                              : "server.rack")
-                            .font(.caption2).foregroundStyle(.secondary)
-                            .frame(width: 22, height: 22)
-                            .background(Color.twTertiaryFill,
-                                        in: RoundedRectangle(cornerRadius: 7))
+                        Group {
+                            if host.isMuseChatHost
+                                || host.icon == "muse" {
+                                MuseLogoIcon(size: 16).equatable()
+                            } else {
+                                Image(systemName: host.kind == "fed"
+                                      ? "point.3.connected.trianglepath.dotted"
+                                      : host.kind == "chat"
+                                      ? "bubble.left.and.bubble.right"
+                                      : "server.rack")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(width: 22, height: 22)
+                        .background(Color.twTertiaryFill,
+                                    in: RoundedRectangle(cornerRadius: 7))
                         Circle()
                             .fill(host.isOnline ? Color.green.opacity(0.8)
                                   : Color.red.opacity(0.8))
@@ -2764,7 +2815,7 @@ struct PaneListView: View {
                         collapseHeader(key: "host:\(host.id)", title: host.displayName,
                                        count: (host.panes ?? []).count
                                            + ((host.kind == "chat"
-                                               || host.isMuseHost)
+                                               || host.isMuseChatHost)
                                               ? (host.chatSessions ?? []).count
                                               : 0),
                                        countText: host.listingState == "unavailable"
@@ -2778,7 +2829,7 @@ struct PaneListView: View {
                         }
                         Spacer()
                         Button {
-                            if host.isMuseHost {
+                            if host.isMuseChatHost {
                                 museNewChat(host: host)
                             } else {
                                 // Server-row +: new session on
@@ -2791,7 +2842,7 @@ struct PaneListView: View {
                             }
                         } label: {
                             Group {
-                                if creatingMuseChannelHostIds.contains(host.id) {
+                                if creatingMuseChatHostIds.contains(host.id) {
                                     ProgressView().controlSize(.small)
                                 } else {
                                     Image(systemName: "plus").font(.caption)
@@ -2801,8 +2852,8 @@ struct PaneListView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .disabled(creatingMuseChannelHostIds.contains(host.id))
-                        .accessibilityLabel(host.isMuseHost
+                        .disabled(creatingMuseChatHostIds.contains(host.id))
+                        .accessibilityLabel(host.isMuseChatHost
                                             ? "在 \(host.displayName) 新建对话"
                                             : "在 \(host.displayName) 新建会话")
                         Button {
@@ -3240,6 +3291,10 @@ struct PaneListView: View {
                        session.workspace ?? "",
                        session.provider ?? "",
                        session.museId ?? "", session.museName ?? "",
+                       session.mode ?? "",
+                       session.accountId ?? "",
+                       session.accountName ?? "",
+                       session.isAccountSession ? "账号原生" : "",
                        host.id, host.displayName,
                        session.number.map { "#\($0)" } ?? ""]
                 .joined(separator: " ").lowercased()
@@ -3350,8 +3405,14 @@ struct PaneListView: View {
         var parts: [String] = []
         if let n = session.number { parts.append("#\(n)") }
         if session.chatProvider == .muse {
-            if let name = session.museName, !name.isEmpty,
-               !session.displayTitle.contains(name) {
+            if session.isAccountSession {
+                parts.append("账号原生")
+                if let name = session.accountName, !name.isEmpty,
+                   !session.displayTitle.contains(name) {
+                    parts.append(name)
+                }
+            } else if let name = session.museName, !name.isEmpty,
+                      !session.displayTitle.contains(name) {
                 parts.append(name)
             }
             if online == false { parts.append("离线") }
@@ -3367,7 +3428,8 @@ struct PaneListView: View {
             statusLabel: kind == .busy ? "运行中"
                 : kind == .offline ? "离线" : "空闲",
             title: session.displayTitle,
-            meta: parts.joined(separator: " · "))
+            meta: parts.joined(separator: " · "),
+            museLogo: session.chatProvider == .muse)
     }
 
     @ViewBuilder
@@ -3435,32 +3497,84 @@ struct PaneListView: View {
         chatRow(session, online: host.isOnline)
     }
 
-    /// Muse host +: pick the mode first (virtual is the
-    /// default, listed first); cancel creates nothing.
+    /// Muse group +: pick the mode first (plugin virtual is
+    /// the default, listed first on a plugin group; an account
+    /// group leads with its own account); cancel creates
+    /// nothing. The account list is fetched before presenting
+    /// when nothing is cached -- a confirmation dialog does
+    /// not reliably grow buttons while it is on screen -- and
+    /// refreshed in the background when a cached list lets the
+    /// dialog open at once.
     private func museNewChat(host: Host) {
-        guard !creatingMuseChannelHostIds.contains(host.id) else { return }
-        museNewChatHost = host
+        guard !creatingMuseChatHostIds.contains(host.id) else { return }
+        if host.isMuseAccountHost || !museAccounts.isEmpty {
+            museNewChatHost = host
+            if !host.isMuseAccountHost {
+                Task { await loadMuseAccounts() }
+            }
+        } else if !museAccountsLoading {
+            Task {
+                await loadMuseAccounts()
+                // Another group may have opened the dialog
+                // while the account list was in flight.
+                if museNewChatHost == nil { museNewChatHost = host }
+            }
+        }
     }
 
-    private func openFreshMuseChat(host: Host, sid: String) {
+    /// GET /api/muse/accounts for the new-chat pick only.
+    /// Equal results do not touch state, so a background
+    /// refresh never re-renders the sidebar rows.
+    private func loadMuseAccounts() async {
+        guard !museAccountsLoading else { return }
+        museAccountsLoading = true
+        defer { museAccountsLoading = false }
+        do {
+            let fetched = try await client.museAccounts()
+            if fetched != museAccounts { museAccounts = fetched }
+            if museAccountsError != nil { museAccountsError = nil }
+        } catch {
+            let message = error.localizedDescription
+            if museAccountsError != message {
+                museAccountsError = message
+            }
+        }
+    }
+
+    /// Open a just-created Muse chat through the one shared
+    /// muse chat path (openChat -> DSHChatView), whichever
+    /// mode created it; attribution rides the session value.
+    private func openFreshMuseChat(host: Host, sid: String,
+                                   accountId: String? = nil,
+                                   accountName: String? = nil) {
         var fresh = DSHSession(id: "muse:" + sid,
                                title: "新对话",
                                managed: true)
         fresh.provider = "muse"
-        fresh.workspace = host.displayName
-        fresh.museId = host.museId
-        fresh.museName = host.name
+        fresh.mode = accountId == nil ? "virtual" : "account"
+        fresh.accountId = accountId
+        fresh.accountName = accountName
+        fresh.workspace = accountName ?? host.displayName
+        fresh.museId = accountId == nil ? host.museId : nil
+        fresh.museName = (accountId == nil && host.isMuseHost)
+            ? host.name : nil
         openChat(fresh)
     }
 
     private func museCreateVirtualChat(host: Host) {
+        guard !creatingMuseChatHostIds.contains(host.id) else { return }
+        creatingMuseChatHostIds.insert(host.id)
+        error = nil
         Task {
+            defer { creatingMuseChatHostIds.remove(host.id) }
             do {
                 let sid = try await client.museCreateSession(
                     museId: host.museId)
                 await load(refresh: true)
                 if let sid, !sid.isEmpty {
                     openFreshMuseChat(host: host, sid: sid)
+                } else {
+                    self.error = "创建虚拟会话失败：服务器未返回会话"
                 }
             } catch {
                 self.error = "Muse 操作失败：\(error.localizedDescription)"
@@ -3468,33 +3582,37 @@ struct PaneListView: View {
         }
     }
 
-    /// Side Chat claim: the pool may be empty and queue for
-    /// minutes, so the + stays disabled with a progress row
-    /// until the chat opens or the claim fails (503 = Muse
-    /// offline, anything else surfaces its detail).
-    private func museCreateSideChat(host: Host) {
-        guard !creatingMuseChannelHostIds.contains(host.id) else { return }
-        creatingMuseChannelHostIds.insert(host.id)
+    /// Account native side chat: creation can take a while
+    /// (the account backend spins the real conversation up),
+    /// so the + stays disabled with a progress row until the
+    /// chat opens or creation fails with its detail.
+    private func museCreateAccountChat(host: Host,
+                                       accountId: String?,
+                                       accountName: String?) {
+        guard let accountId, !accountId.isEmpty else {
+            error = "创建账号原生 Side Chat 失败：缺少账号"
+            return
+        }
+        guard !creatingMuseChatHostIds.contains(host.id) else { return }
+        creatingMuseChatHostIds.insert(host.id)
         error = nil
         Task {
-            defer { creatingMuseChannelHostIds.remove(host.id) }
+            defer { creatingMuseChatHostIds.remove(host.id) }
             do {
-                let sid = try await client.museCreateChannel(
-                    museId: host.museId)
+                let sid = try await client.museCreateAccountSession(
+                    accountId: accountId)
                 await load(refresh: true)
                 if let sid, !sid.isEmpty {
-                    openFreshMuseChat(host: host, sid: sid)
+                    openFreshMuseChat(host: host, sid: sid,
+                                      accountId: accountId,
+                                      accountName: accountName)
                 } else {
-                    self.error = "创建 Side Chat 失败：服务器未返回会话"
-                }
-            } catch let error as APIError {
-                if case .http(503, _) = error {
-                    self.error = "Muse 离线，无法创建 Side Chat"
-                } else {
-                    self.error = "创建 Side Chat 失败：\(error.localizedDescription)"
+                    self.error =
+                        "创建账号原生 Side Chat 失败：服务器未返回会话"
                 }
             } catch {
-                self.error = "创建 Side Chat 失败：\(error.localizedDescription)"
+                self.error =
+                    "创建账号原生 Side Chat 失败：\(error.localizedDescription)"
             }
         }
     }

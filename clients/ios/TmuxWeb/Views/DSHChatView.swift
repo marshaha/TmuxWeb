@@ -186,7 +186,8 @@ struct DSHListView: View {
                     meta: [session.number.map { "#\($0)" },
                            session.active == true ? "运行中" : nil]
                         .compactMap { $0 }
-                        .joined(separator: " · "))
+                        .joined(separator: " · "),
+                    museLogo: session.chatProvider == .muse)
             }
             .contextMenu {
                 if session.managed == true {

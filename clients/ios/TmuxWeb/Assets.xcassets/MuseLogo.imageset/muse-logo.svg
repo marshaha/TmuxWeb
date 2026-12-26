@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="muse-sparkle" x1="0" y1="0" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7C5CFF"/>
+      <stop offset="0.45" stop-color="#2E9BFF"/>
+      <stop offset="0.75" stop-color="#FF5CA8"/>
+      <stop offset="1" stop-color="#FF9F43"/>
+    </linearGradient>
+  </defs>
+  <!-- Muse sparkle: a four-point star with concave sides,
+       drawn in the official sparkle style; vector asset so it
+       stays crisp at sidebar (16-22pt) and larger sizes. -->
+  <path fill="url(#muse-sparkle)" d="M50 2 C55 30 70 45 98 50 C70 55 55 70 50 98 C45 70 30 55 2 50 C30 45 45 30 50 2 Z"/>
+  <circle cx="78" cy="20" r="7" fill="#FF5CA8"/>
+</svg>
