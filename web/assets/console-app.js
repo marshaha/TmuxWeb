@@ -959,6 +959,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
         presetId,presetName);
     }catch{return museAccountOptions([],presetId,presetName);}
   }
+  // muse-accounts.js（设置页 + 账号弹窗）按需懒加载。
+  function withMuseAccounts(fn){
+    if(window.TmuxMuseAccounts){fn(window.TmuxMuseAccounts);return;}
+    const script=document.createElement('script');
+    script.src='/assets/muse-accounts.js';
+    script.onload=()=>fn(window.TmuxMuseAccounts);
+    document.head.appendChild(script);
+  }
   function chooseMuseMode(museName,accounts,presetAccountId){
     const options={title:'新建 Muse 对话',
       message:`在 ${museName} 新建对话，选择模式`,
@@ -969,12 +977,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
         {value:'account',label:'账号原生',
          description:accounts.length
            ?'在所选 Muse 账号下创建原生对话，Muse app 可见'
-           :'暂无 Muse 账号，先在设置 → Muse 账号添加',
+           :'暂无 Muse 账号，先用下方「添加 Muse 账号」登录',
          select:accounts.length?{label:'选择账号',
            value:presetAccountId||accounts[0].id,
            options:accounts.map(account=>({value:account.id,
              label:account.name&&account.name!==account.id
                ?`${account.name}（${account.id}）`:account.id}))}:null},
+        {value:'add_account',label:'＋ 添加 Muse 账号',confirmLabel:'去登录',
+         description:'手机号/邮箱验证码登录（推荐），导入与服务器浏览器为备选'},
         {value:'side_chat',label:'Side Chat',
          description:'绑定真实对话，隔离唤醒'}]};
     if(presetAccountId)options.choice='account';
@@ -990,15 +1000,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(button.disabled)return;
     try{
       if('museEditAccount' in data){
-        const open=()=>window.TmuxMuseAccounts?.editAccount(
-          data.museEditAccount,()=>loadPanes());
-        if(window.TmuxMuseAccounts?.editAccount)open();
-        else{
-          const script=document.createElement('script');
-          script.src='/assets/muse-accounts.js';
-          script.onload=open;
-          document.head.appendChild(script);
-        }
+        withMuseAccounts(accounts=>accounts?.editAccount(
+          data.museEditAccount,()=>loadPanes()));
         return;
       }
       if('museNew' in data){
@@ -1008,11 +1011,19 @@ import {marked} from '/assets/marked.esm.js?v=1';
         button.disabled=true;
         const accounts=await loadMuseAccounts(presetAccountId,museName);
         const answer=await chooseMuseMode(museName,accounts,presetAccountId);
-        if(!answer.ok)return;
+        if(!answer.ok){button.disabled=false;return;}
+        if(answer.choice==='add_account'){
+          button.disabled=false;
+          withMuseAccounts(accounts=>accounts?.addAccount(()=>{
+            toast('账号已添加，再点 + 即可创建账号原生对话',4200);
+            loadPanes();
+          }));
+          return;
+        }
         const accountId=answer.choice==='account'
           ?(answer.selectValue||presetAccountId):'';
         if(answer.choice==='account'&&!accountId){
-          toast('暂无 Muse 账号，先在设置 → Muse 账号添加',4200);return;}
+          toast('暂无 Muse 账号，先用「添加 Muse 账号」登录',4200);return;}
         const accountName=accounts.find(a=>a.id===accountId)?.name||museName;
         museNewBusy=true;
         let made;
@@ -1954,6 +1965,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
         // while that choice is the selected one
         for(const wrap of box.querySelectorAll('[data-fd-select-wrap]'))
           wrap.style.display=wrap.dataset.fdSelectWrap===choice?'block':'none';
+        ok.textContent=choices.find(item=>item.value===choice)?.confirmLabel
+          ||options.confirmLabel||'确定';
       };
       for(const select of box.querySelectorAll('[data-fd-select]'))
         select.onchange=()=>{choice=select.dataset.fdSelect;paintChoices();};
@@ -1967,7 +1980,6 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(options.input)input.value=options.value||'';
       recRow.hidden=!options.recursive;
       recBox.checked=!!options.recursive;
-      ok.textContent=options.confirmLabel||'确定';
       ok.className='dl-btn '+(options.danger?'danger':'primary');
       box.hidden=false;requestAnimationFrame(()=>box.classList.add('on'));
       const finish=accepted=>{
