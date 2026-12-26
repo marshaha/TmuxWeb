@@ -25,6 +25,7 @@ enum RefocusDecision: Equatable {
     case blockedCovered
     case blockedNotActive
     case blockedRestorePending
+    case blockedKeyboardHiding
 }
 
 enum CoverRestoreDecision: Equatable {
@@ -38,6 +39,7 @@ enum RestoreFireDecision: Equatable {
     case staleGeneration
     case cancelledNotActive
     case transferredToCover
+    case deferredKeyboardHiding
 }
 
 struct FocusCoverState {
@@ -51,6 +53,19 @@ struct FocusCoverState {
     var restoreScheduled = false
     var restoreGeneration = 0
     var entryFocusPending = false
+    /// Keyed covers (sidebar, page:settings, ...): SwiftUI
+    /// recreates cover views, so appear/disappear pairs are
+    /// not balanced by count — the 20261226-101444 log shows
+    /// settings appearing twice and an unmatched restore
+    /// dropping depth 2->1 while still covered, raising the
+    /// IME over the settings page. Identity, not counting.
+    var activeCovers: Set<String> = []
+    /// willHide seen, didHide not yet: focusing inside the
+    /// hide animation (restore-fired between willHide and
+    /// didShow in the same log) leaves SwiftUI's keyboard
+    /// inset reserved with no IME rendered — lower half
+    /// white on return. Raises wait for didHide.
+    var keyboardHiding = false
 
     /// Refocus is idempotent: already focused never toggles
     /// (toggling during the IME raise animation blanked
@@ -67,6 +82,7 @@ struct FocusCoverState {
         }
         if app != .active { return .blockedNotActive }
         if resumeOnForeground { return .blockedRestorePending }
+        if keyboardHiding { return .blockedKeyboardHiding }
         return .focus
     }
 
@@ -78,6 +94,21 @@ struct FocusCoverState {
         resumeAfterCover = resumeAfterCover || focused
             || entryFocusPending
         entryFocusPending = false
+    }
+
+    mutating func coverResign(surface: String, focused: Bool) {
+        guard !activeCovers.contains(surface) else { return }
+        activeCovers.insert(surface)
+        coverResign(focused: focused)
+    }
+
+    mutating func coverRestore(surface: String)
+        -> CoverRestoreDecision {
+        guard activeCovers.contains(surface) else {
+            return .nothingToRestore
+        }
+        activeCovers.remove(surface)
+        return coverRestore()
     }
 
     mutating func coverRestore() -> CoverRestoreDecision {
@@ -129,6 +160,12 @@ struct FocusCoverState {
             resumeOnForeground = false
             resumeAfterCover = true
             return .transferredToCover
+        }
+        if keyboardHiding {
+            // Keep resumeOnForeground armed; didHide edge
+            // reschedules. Focusing mid-hide is the stale
+            // inset / blank IME sequence.
+            return .deferredKeyboardHiding
         }
         resumeOnForeground = false
         resumeAfterCover = false

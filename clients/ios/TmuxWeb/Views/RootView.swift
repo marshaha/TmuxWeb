@@ -365,11 +365,13 @@ struct MainTabView: View {
             .onAppear {
                 AppLog.log("canvas", "page-cover appear page=\(page.rawValue)")
                 NotificationCenter.default.post(
-                    name: .resignComposer, object: nil)
+                    name: .resignComposer, object: nil,
+                    userInfo: ["surface": "page:\(page.rawValue)"])
             }
             .onDisappear {
                 NotificationCenter.default.post(
-                    name: .refocusComposer, object: nil)
+                    name: .refocusComposer, object: nil,
+                    userInfo: ["surface": "page:\(page.rawValue)"])
             }
         }
         .sheet(isPresented: Binding(
@@ -791,7 +793,8 @@ struct MainTabView: View {
         // the canvas move blanks the IME window).
         if open {
             NotificationCenter.default.post(
-                name: .resignComposer, object: nil)
+                name: .resignComposer, object: nil,
+                userInfo: ["surface": "sidebar"])
             withAnimation(.spring(response: 0.35,
                                   dampingFraction: 0.85)) {
                 sidebarOpen = true
@@ -804,7 +807,8 @@ struct MainTabView: View {
                 dragX = 0
             } completion: {
                 NotificationCenter.default.post(
-                    name: .refocusComposer, object: nil)
+                    name: .refocusComposer, object: nil,
+                    userInfo: ["surface": "sidebar"])
             }
         }
     }

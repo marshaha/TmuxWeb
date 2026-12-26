@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.150.0
+
+- 下半屏白屏再修（真机日志 20261226-101444-aa30b1 决策链）：① 前台 restore 在键盘 willHide 与 didHide 之间触发聚焦，SwiftUI 键盘 inset 预留但 IME 未渲染，回来下半屏整片白。修：FocusCoverState 跟踪 keyboardHiding，restore/refocus 在收起动画中延后/拦截，didHide 边落地恢复，Chat/DSH 同步。② settings cover 视图被 SwiftUI 重建（appear 两次），无配对 disappear 把 coverDepth 2->1 泄漏、键盘升到设置页上。修：cover 按 surface 身份记账（sidebar/page:<name>），重复 appear 幂等、无配对 restore 不减 depth。回归用例覆盖两条时序（Tests/main.swift 8/9 组）。
+
 ## 0.149.0
 
 - 验证/可调试矩阵与变体 parity 自动化（PR #128 整合）：新增 `docs/verification-and-debugging.md` 按域矩阵（证据分单测/编译/真机/PerfProbe 不互替）；transport 签名 parity 与 caps 声明 parity 用例守本地/SSH/联邦/DSH/Muse 各变体同一接口，修出真缺口——联邦 FedTransport 缺 `delete_file`/`wake_sleeping`（补齐/可读报错）、FedClient/FedTransport 与 DSH/Muse Courier 的 send 未带 source/client_id、FedTransport.create_session/ping 签名漂移、iOS Multifaced 解码漏 queue/attach 字段、联邦唤醒失败未纳入可读异常。request_id 贯穿：每请求生成/透传 `X-Request-Id`（响应头、CORS allow/expose、服务端日志 context、500 详情与 body 带 request_id 可回引），iOS 网络决策链日志带同一 id，`.env.example` 与 CONTRACT 同步。无新增轮询/渲染。
