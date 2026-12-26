@@ -160,7 +160,7 @@ class Courier:
     def __init__(self, plugin):
         self.plugin = plugin
 
-    def send(self, sid, text, submit=True, pane=None):
+    def send(self, sid, text, submit=True, pane=None, source="web", client_id=None):
         if not submit:
             raise ValueError("dsh 对话没有输入框草稿，只能直接发送")
         try:

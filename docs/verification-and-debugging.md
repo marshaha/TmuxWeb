@@ -20,7 +20,7 @@ CI 绿只证明编译；模拟器截图不证明真机；单路径绿不推全�
 | 文件 | file_browser/transfer 单测；jail/穿越 422 用例 | 路径写进 prompt、sha 校验、路线切换 局域网/Tailscale/CF | 真机文件全操作未验 |
 | 侧边栏 | sidebar_panes 单测；画布逻辑入 skill | 离线缓存标注、展开定位当前行 | 正文搜索不查 harness；历史分页缺 |
 | 设置 | settings 单测；默认界面 prefs 同步 | 诊断页 PerfProbe 开关、日志一键上传+编号复制（0.148） | archive 顶栏入口缺 |
-| 远程主机 | remote_hosts 单测；transport parity 用例（本批新增） | SSHRunner 签名对齐、500 详情、网络日志 | 远程变体曾漏验致 500（0.148 修）；联邦真机未验 |
+| 远程主机 | remote_hosts 单测；transport parity 用例（本批新增，feat/verify-debug-gaps 扩展至全签名面+caps 声明） | SSHRunner 签名对齐、500 详情、网络日志 | 远程变体曾漏验致 500（0.148 修）；联邦真机未验 |
 | 网络 | client_logs 单测；500 脱敏详情用例 | iOS 网络决策链：方法/路径/状态/耗时/错误（无 query/header/body） | 成功 GET 仅 >2s 记录；服务端请求日志无统一 request_id |
 | 性能 | PerfProbe 埋点；状态隔离/Equatable/实色气泡 | 帧直方图/hitch/input-to-vsync/body 计数，10s 汇总进日志 | 无真机帧率数字，不签验收 |
 | 白屏 | FocusLogic 35 条纯逻辑用例进 CI；日志逐行脱敏保留最新 | 键盘 frame/first responder/canvas/scene/rotation/sheet 埋点；一键上传 | 真机 0.143/0.144 后未复现确认 |
@@ -40,5 +40,5 @@ CI 绿只证明编译；模拟器截图不证明真机；单路径绿不推全�
 2. PerfProbe 真机数字（M1–M6/D1–D6 矩阵），性能不签验收的根。
 3. gateway 原生轮次实证（macmini 登录 → probe → 试验 chat）。
 4. 服务端统一 request_id 贯穿日志与 500 响应，客户端网络行带同一 id。
-5. 变体 parity 自动化：transport 签名（本批）、caps 字段、错误码表、Web/iOS 入口差集定期跑。
+5. 变体 parity 自动化：transport 全签名面（本地/SSH/联邦/Agent/Courier）+ caps 声明（pane/muse/dsh/daemon/Web 模板/iOS 解码、multiface 三分支）已自动化（test_transport_parity/test_caps_parity，修复前代码 5 红 1 错）；余错误码表、Web/iOS 入口差集定期跑。
 6. APNs/widget 签名前提；PR #50 flaky 合并。

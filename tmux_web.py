@@ -3190,7 +3190,7 @@ def create_app(
                             break
                         await asyncio.sleep(delay)
                         phase = await asyncio.to_thread(wake_observed, pane, transport)
-            except (ValueError, OSError, RuntimeError, TmuxError):
+            except (ValueError, OSError, RuntimeError, TmuxError, federation.FederationError):
                 LOGGER.warning("unable to wake pane %s", pane["id"], exc_info=True)
             finally:
                 sleep_wakes.pop(pid, None)
@@ -4816,8 +4816,10 @@ def create_app(
         pane = await asyncio.to_thread(pane_or_404, actual)
         transport, actual_id = pane_transport(actual)
         try:
-            submitted = await asyncio.to_thread(transport.send, actual_id, payload.text,
-                                                payload.submit, pane)
+            submitted = await asyncio.to_thread(
+                transport.send, actual_id, payload.text, payload.submit, pane=pane,
+                source=payload.source if payload.source in ("web", "ios") else "web",
+                client_id=payload.client_id)
         except (TmuxError, RuntimeError, OSError, ValueError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         return {"status": "sent", "pane": actual, "submitted": submitted is not False}
