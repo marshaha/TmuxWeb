@@ -75,23 +75,38 @@ final class APIClient {
     }
 
 
-    /// Network decision chain for diagnostics: method/path/status/ms,
-    /// no query, headers, or body. Mutations and failures always log;
-    /// successful GETs only when slow, to avoid flooding the ring.
+    /// Network decision chain for diagnostics: method/path/status/ms
+    /// plus the request id, no query, other headers, or body.
+    /// Mutations and failures always log; successful GETs only when
+    /// slow, to avoid flooding the ring.
     func dataLogged(_ req: URLRequest) async throws -> (Data, URLResponse) {
         try await Self.loggedData(session, req)
     }
 
     static func loggedData(_ session: URLSession, _ req: URLRequest) async throws -> (Data, URLResponse) {
+        // One id per request, echoed back as the response's
+        // X-Request-Id and printed in the server log, so a net-log
+        // line here greps straight to the server-side lines (and the
+        // 500 detail quotes the same id). Minted here, at the single
+        // choke point, so every caller is covered; a caller-supplied
+        // id is kept. On a transport error there is no response id,
+        // but the request id still correlates if the server saw it.
+        var req = req
+        let sentId = req.value(forHTTPHeaderField: "X-Request-Id")
+            ?? UUID().uuidString
+        req.setValue(sentId, forHTTPHeaderField: "X-Request-Id")
         let start = Date()
         let method = req.httpMethod ?? "GET"
         let path = req.url?.path ?? "?"
         do {
             let (data, response) = try await session.data(for: req)
             let ms = Int(Date().timeIntervalSince(start) * 1000)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let http = response as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
             if method != "GET" || status >= 400 || ms > 2000 {
-                var line = "\(method) \(path) -> \(status) \(ms)ms"
+                let rid = http?.value(forHTTPHeaderField: "X-Request-Id")
+                    ?? sentId
+                var line = "\(method) \(path) -> \(status) \(ms)ms rid=\(rid)"
                 if status >= 400 {
                     let object = try? JSONSerialization.jsonObject(with: data)
                     if let detail = (object as? [String: Any])?["detail"] as? String {
@@ -103,7 +118,7 @@ final class APIClient {
             return (data, response)
         } catch {
             let ms = Int(Date().timeIntervalSince(start) * 1000)
-            AppLog.log("net", "\(method) \(path) -> error \(ms)ms \(error.localizedDescription.prefix(160))")
+            AppLog.log("net", "\(method) \(path) -> error \(ms)ms rid=\(sentId) \(error.localizedDescription.prefix(160))")
             throw error
         }
     }
