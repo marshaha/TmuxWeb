@@ -1,0 +1,594 @@
+"""Account sidebar: side-chat sync, grouping, server-worker send.
+
+A fake headless worker (injected via the ``headless_worker`` plugin
+config, the same seam the probe tests use) stands in for
+worker.mjs: it reads a JSON state file per spawn (sessions list +
+per-chat history), logs every request shape it received (never the
+credential value), and appends its send turns to the state history
+the way the real remote would, so history-sync dedupe is exercised
+against the same texts the local store settled.
+"""
+
+import json
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest import TestCase
+from uuid import UUID, uuid4
+
+from tests.test_muse_accounts import CREDENTIAL
+from tests.test_muse_link import CHAT, SseReader, hello, muse_app, wait_for
+
+FAKE_WORKER = r'''
+import json, sys, time
+state_path, log_path = sys.argv[1], sys.argv[2]
+req = json.loads(sys.stdin.readline())
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({
+        "type": req.get("type"), "chat_id": req.get("chat_id"),
+        "text": req.get("text"), "create": bool(req.get("create")),
+        "ingress_host": req.get("ingress_host"),
+        "proxy": req.get("proxy"),
+        "credential_present": bool(req.get("credential")),
+    }, ensure_ascii=False) + "\n")
+def load():
+    try:
+        return json.loads(open(state_path, encoding="utf-8").read())
+    except Exception:
+        return {}
+def save(state):
+    with open(state_path, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, ensure_ascii=False)
+def emit(obj):
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+state = load()
+kind = req.get("type")
+if kind == "probe":
+    emit({"type": "probe_result", "state": "connected",
+          "detail": "fake"})
+elif kind == "list":
+    emit({"type": "list_result",
+          "sessions": state.get("sessions") or []})
+elif kind == "history":
+    emit({"type": "history_result", "chat_id": req.get("chat_id"),
+          "messages": (state.get("histories") or {}).get(
+              req.get("chat_id")) or []})
+elif kind == "send":
+    emit({"type": "sent"})
+    delay = float(state.get("send_delay") or 0)
+    if delay:
+        time.sleep(delay)
+    text = req.get("text") or ""
+    if "报错" in text:
+        emit({"type": "error", "phase": "post_send",
+              "code": "fake_error", "error": "远端炸了"})
+        raise SystemExit(2)
+    reply = state.get("send_reply") or ("回复:" + text)
+    emit({"type": "delta", "text": reply[:2]})
+    emit({"type": "delta", "text": reply[2:]})
+    emit({"type": "done", "text": reply})
+    histories = state.setdefault("histories", {})
+    rows = histories.setdefault(req.get("chat_id"), [])
+    rows.append({"id": "ru-" + str(req.get("id")), "role": "user",
+                 "text": text})
+    rows.append({"id": "ra-" + str(req.get("id")),
+                 "role": "assistant", "text": reply})
+    save(state)
+else:
+    emit({"type": "error", "phase": "pre_send",
+          "code": "bad_request", "error": "unknown type"})
+'''
+
+
+class AccountSidebarTest(TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.worker = root / "fake_worker.py"
+        self.worker.write_text(FAKE_WORKER)
+        self.state_path = root / "state.json"
+        self.log_path = root / "worker.log"
+        self.write_state({"sessions": [], "histories": {}})
+
+    def write_state(self, state):
+        self.state_path.write_text(
+            json.dumps(state, ensure_ascii=False), encoding="utf-8")
+
+    def read_state(self):
+        return json.loads(self.state_path.read_text(encoding="utf-8"))
+
+    def worker_log(self, kind=None):
+        if not self.log_path.exists():
+            return []
+        rows = [json.loads(line) for line in
+                self.log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()]
+        return [r for r in rows if kind is None or r["type"] == kind]
+
+    def app(self, data_dir=None, **config):
+        config.setdefault("headless_worker",
+                          [sys.executable, str(self.worker),
+                           str(self.state_path), str(self.log_path)])
+        config.setdefault("headless_proxy", "http://127.0.0.1:7890")
+        # Background sync is exercised in its own test; elsewhere the
+        # first (empty-state) sync is awaited in enable() and the
+        # throttle then keeps manual syncs deterministic.
+        config.setdefault("account_sync_interval_s", 3600)
+        config.setdefault("account_history_sync_interval_s", 0)
+        return muse_app(data_dir=data_dir, config_extra=config)
+
+    def create_account(self, client, account_id="personal",
+                       name="个人", **overrides):
+        body = {"credential": CREDENTIAL, "name": name,
+                "id": account_id, "headless_enabled": True,
+                "source": "test"}
+        body.update(overrides)
+        response = client.post("/api/muse/accounts", json=body,
+                               headers=CHAT)
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertNotIn("SECRET", response.text)
+        return response.json()
+
+    def enable(self, client, *account_ids):
+        """Turn the global switch on and await the first bg sync."""
+        response = client.patch("/api/muse/headless/settings",
+                                json={"headless_enabled": True},
+                                headers=CHAT)
+        self.assertEqual(response.status_code, 200, response.text)
+        plugin = client.app.state.plugins.loaded["muse"]
+        for account_id in account_ids:
+            wait_for(lambda: (plugin.account_sync.get(account_id)
+                              or {}).get("last_ok"),
+                     description="first background sync " + account_id)
+        return plugin
+
+    def sync(self, client, account_id="personal"):
+        response = client.post(
+            "/api/muse/accounts/%s/sync" % account_id,
+            json={}, headers=CHAT)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn("SECRET", response.text)
+        return response.json()
+
+    def hosts(self, client):
+        response = client.get("/api/hosts")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn("SECRET", response.text)
+        return {h["id"]: h
+                for h in response.json().get("chat_hosts", [])}
+
+    def history_texts(self, client, sid):
+        response = client.get("/api/muse/chats/%s/history" % sid)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def send(self, client, sid, text):
+        prompt_id = str(uuid4())
+        response = client.post(
+            "/api/muse/sessions/%s/messages" % sid,
+            json={"id": prompt_id, "text": text}, headers=CHAT)
+        self.assertEqual(response.status_code, 200, response.text)
+        return prompt_id, response.json()
+
+    def wait_reply(self, client, sid, text):
+        return wait_for(
+            lambda: [m for m in self.history_texts(client, sid)
+                     ["messages"]
+                     if m["role"] == "assistant"
+                     and m.get("text") == text] or None,
+            description="assistant reply %r" % text)
+
+    # -- sync / upsert / grouping / history import ---------------------
+    def test_sync_upserts_groups_and_imports_history(self):
+        with self.app() as (client, data_dir):
+            self.create_account(client)
+            plugin = self.enable(client, "personal")
+            self.write_state({
+                "sessions": [
+                    {"session_id": "remote-a", "title": "旧标题",
+                     "updated_at": 1000},
+                    {"session_id": "remote-b", "title": "乙对话",
+                     "updated_at": 1000},
+                    {"session_id": "remote-a", "title": "重复行",
+                     "updated_at": 1000},
+                    {"title": "无 id 行"},
+                ],
+                "histories": {"remote-a": [
+                    {"id": "u1", "role": "user", "text": "你好",
+                     "at": 900},
+                    {"id": "a1", "role": "assistant", "text": "您好",
+                     "at": 901},
+                ]},
+            })
+            result = self.sync(client)
+            self.assertEqual(
+                (result["created"], result["updated"],
+                 result["history_imported"], result["history_errors"]),
+                (2, 0, 2, 0))
+            items = {i["remote_chat_id"]: i for i in result["items"]}
+            self.assertEqual(set(items), {"remote-a", "remote-b"})
+            for item in items.values():
+                self.assertEqual(
+                    (item["mode"], item["account_id"], item["online"],
+                     item["muse_name"]),
+                    ("account", "personal", True, "个人"))
+                self.assertTrue(item["capabilities"]["interrupt"])
+                self.assertFalse(item["capabilities"]["attachments"])
+                self.assertFalse(item["capabilities"]["files"])
+                self.assertFalse(item["capabilities"]["terminal"])
+
+            hosts = self.hosts(client)
+            self.assertNotIn("muse:default", hosts)
+            host = hosts["muse-account:personal"]
+            self.assertEqual(
+                (host["name"], host["icon"], host["account_id"],
+                 host["status"], host["kind"]),
+                ("个人", "muse", "personal", "online", "chat"))
+            sessions = {s["remote_chat_id"]: s
+                        for s in host["chat_sessions"]}
+            self.assertEqual(
+                (sessions["remote-a"]["title"],
+                 sessions["remote-a"]["mode"],
+                 sessions["remote-a"]["account_id"],
+                 sessions["remote-a"]["workspace_id"]),
+                ("旧标题", "account", "personal",
+                 "muse-account:personal"))
+
+            sid_a = items["remote-a"]["id"]
+            history = self.history_texts(client, sid_a)
+            self.assertEqual(
+                [(m["role"], m["text"]) for m in history["messages"]],
+                [("user", "你好"), ("assistant", "您好")])
+            self.assertEqual(
+                (history["mode"], history["account_id"],
+                 history["remote_chat_id"]),
+                ("account", "personal", "remote-a"))
+
+            # Idempotent: same stamps -> no upsert churn, no re-import.
+            again = self.sync(client)
+            self.assertEqual(
+                (again["created"], again["updated"],
+                 again["history_imported"]), (0, 0, 0))
+            self.assertEqual(
+                len(self.history_texts(client, sid_a)["messages"]), 2)
+
+            # Remote rename + new message: title wins, history grows
+            # by exactly the new message.
+            state = self.read_state()
+            state["sessions"][0] = {"session_id": "remote-a",
+                                    "title": "新标题",
+                                    "updated_at": 2000}
+            state["histories"]["remote-a"].append(
+                {"id": "a2", "role": "assistant", "text": "补充一句",
+                 "at": 1500})
+            self.write_state(state)
+            result = self.sync(client)
+            self.assertEqual(
+                (result["created"], result["updated"],
+                 result["history_imported"]), (0, 1, 1))
+            titles = {s["remote_chat_id"]: s["title"] for s in
+                      self.hosts(client)["muse-account:personal"]
+                      ["chat_sessions"]}
+            self.assertEqual(titles["remote-a"], "新标题")
+            self.assertEqual(
+                [m["text"] for m in
+                 self.history_texts(client, sid_a)["messages"]],
+                ["你好", "您好", "补充一句"])
+
+            # Credential rode stdin only: present in the worker
+            # request, absent from every surface and the state file.
+            for row in self.worker_log():
+                self.assertTrue(row["credential_present"])
+                self.assertEqual(row["ingress_host"],
+                                 "hatch.metaaivm.com")
+                self.assertEqual(row["proxy"], "http://127.0.0.1:7890")
+            self.assertNotIn(
+                "SECRET",
+                (data_dir / "state.json").read_text(encoding="utf-8"))
+            audit = client.get("/api/muse/audit").json()["items"]
+            self.assertIn("account.synced",
+                          [e["action"] for e in audit])
+            self.assertNotIn("SECRET", json.dumps(audit))
+            self.assertEqual(
+                plugin.sessions[sid_a]["remote_updated_at"], 2000)
+
+    def test_two_accounts_group_separately_same_remote_id(self):
+        with self.app() as (client, _):
+            self.create_account(client, "personal", "个人")
+            self.create_account(client, "work", "工作")
+            self.write_state({
+                "sessions": [{"session_id": "shared-remote",
+                              "title": "同名远端", "updated_at": 1000}],
+                "histories": {}})
+            self.enable(client, "personal", "work")
+            hosts = self.hosts(client)
+            personal = hosts["muse-account:personal"]["chat_sessions"]
+            work = hosts["muse-account:work"]["chat_sessions"]
+            self.assertEqual(len(personal), 1)
+            self.assertEqual(len(work), 1)
+            self.assertNotEqual(personal[0]["id"], work[0]["id"])
+            self.assertEqual(
+                (personal[0]["account_id"], work[0]["account_id"]),
+                ("personal", "work"))
+
+    # -- create mode=account + first-send creation + settle ------------
+    def test_create_account_session_and_send_settles(self):
+        with self.app() as (client, _):
+            self.create_account(client)
+            self.enable(client, "personal")
+
+            for body, status in (
+                    ({"mode": "account"}, 422),
+                    ({"mode": "virtual", "account_id": "personal"}, 422),
+                    ({"mode": "account", "account_id": "personal",
+                      "channel_id": "chan"}, 422),
+                    ({"mode": "account", "account_id": "ghost"}, 404),
+                    ({"mode": "account", "account_id": "personal",
+                      "muse_id": "juyan"}, 422)):
+                response = client.post("/api/muse/sessions", json=body,
+                                       headers=CHAT)
+                self.assertEqual(response.status_code, status,
+                                 response.text)
+
+            made = client.post(
+                "/api/muse/sessions",
+                json={"mode": "account", "account_id": "personal",
+                      "title": "新活"}, headers=CHAT)
+            self.assertEqual(made.status_code, 201, made.text)
+            made = made.json()
+            self.assertEqual(
+                (made["mode"], made["account_id"], made["title"],
+                 made["muse_name"]),
+                ("account", "personal", "新活", "个人"))
+            UUID(made["remote_chat_id"])  # pre-allocated remote uuid
+            sid = made["session"]
+            host = self.hosts(client)["muse-account:personal"]
+            self.assertEqual(
+                [s["id"] for s in host["chat_sessions"]],
+                ["muse:" + sid])
+
+            _, sent = self.send(client, sid, "你好世界")
+            self.assertFalse(sent["queued"])
+            self.wait_reply(client, sid, "回复:你好世界")
+            queue = client.get(
+                "/api/muse/sessions/%s/queue" % sid).json()
+            self.assertEqual(queue["items"], [])
+            sends = self.worker_log("send")
+            self.assertEqual(len(sends), 1)
+            self.assertTrue(sends[0]["create"])
+            self.assertEqual(sends[0]["chat_id"],
+                             made["remote_chat_id"])
+
+            # History sync after our own send links, never duplicates.
+            history = self.history_texts(client, sid)
+            self.assertEqual(
+                [(m["role"], m["text"]) for m in history["messages"]],
+                [("user", "你好世界"),
+                 ("assistant", "回复:你好世界")])
+            plugin = client.app.state.plugins.loaded["muse"]
+            self.assertTrue(all(
+                m.get("remote_id") for m in plugin.messages[sid]))
+            self.assertTrue(plugin.sessions[sid]["remote_created"])
+
+            # Second send is a plain send into the created chat.
+            self.send(client, sid, "第二句")
+            self.wait_reply(client, sid, "回复:第二句")
+            sends = self.worker_log("send")
+            self.assertEqual(len(sends), 2)
+            self.assertFalse(sends[1]["create"])
+
+    def test_send_error_and_cancel_kills_worker(self):
+        with self.app() as (client, _):
+            self.create_account(client)
+            self.enable(client, "personal")
+            made = client.post(
+                "/api/muse/sessions",
+                json={"mode": "account", "account_id": "personal"},
+                headers=CHAT).json()
+            sid = made["session"]
+
+            self.send(client, sid, "会报错的")
+            wait_for(lambda: [m for m in
+                              self.history_texts(client, sid)
+                              ["messages"] if m.get("error")]
+                     or None, description="error settle")
+            messages = self.history_texts(client, sid)["messages"]
+            self.assertIn("fake_error", messages[-1]["error"])
+            self.assertEqual(client.get(
+                "/api/muse/sessions/%s/queue" % sid).json()["items"],
+                [])
+
+            state = self.read_state()
+            state["send_delay"] = 30
+            self.write_state(state)
+            prompt_id, _ = self.send(client, sid, "慢一点")
+            wait_for(lambda: len(self.worker_log("send")) >= 2,
+                     description="slow worker started")
+            started = time.monotonic()
+            cancelled = client.delete(
+                "/api/muse/sessions/%s/queue/%s" % (sid, prompt_id),
+                headers=CHAT)
+            self.assertEqual(cancelled.status_code, 200,
+                             cancelled.text)
+            self.assertTrue(cancelled.json()["cancelled"])
+            messages = self.history_texts(client, sid)["messages"]
+            self.assertEqual(messages[-1]["error"], "已取消")
+            self.assertEqual(client.get(
+                "/api/muse/sessions/%s/queue" % sid).json()["items"],
+                [])
+
+            # The session lock is free again right away (the worker
+            # was killed, not awaited for its 30s sleep).
+            state = self.read_state()
+            state["send_delay"] = 0
+            self.write_state(state)
+            self.send(client, sid, "取消后还能发")
+            self.wait_reply(client, sid, "回复:取消后还能发")
+            self.assertLess(time.monotonic() - started, 20)
+
+    # -- gates -----------------------------------------------------------
+    def test_headless_gates_block_sync_and_send(self):
+        with self.app() as (client, _):
+            self.create_account(client)
+            # Global switch still off.
+            response = client.post("/api/muse/accounts/personal/sync",
+                                   json={}, headers=CHAT)
+            self.assertEqual(response.status_code, 403, response.text)
+            self.assertIn("headless", response.json()["detail"])
+            self.assertEqual(client.post(
+                "/api/muse/accounts/personal/sync",
+                json={}).status_code, 403)  # no chat header
+            self.assertEqual(client.post(
+                "/api/muse/accounts/ghost/sync", json={},
+                headers=CHAT).status_code, 404)
+
+            made = client.post(
+                "/api/muse/sessions",
+                json={"mode": "account", "account_id": "personal"},
+                headers=CHAT)
+            self.assertEqual(made.status_code, 201, made.text)
+            sid = made.json()["session"]
+            host = self.hosts(client)["muse-account:personal"]
+            self.assertEqual(host["status"], "offline")
+            self.send(client, sid, "开关关着")
+            wait_for(lambda: [m for m in
+                              self.history_texts(client, sid)
+                              ["messages"] if m.get("error")]
+                     or None, description="gate error settle")
+            messages = self.history_texts(client, sid)["messages"]
+            self.assertIn("headless", messages[-1]["error"])
+            self.assertEqual(self.worker_log("send"), [])
+
+            # Per-account switch off blocks even with the global on.
+            client.patch("/api/muse/accounts/personal",
+                         json={"headless_enabled": False},
+                         headers=CHAT)
+            self.enable(client)  # global on; account stays off
+            response = client.post("/api/muse/accounts/personal/sync",
+                                   json={}, headers=CHAT)
+            self.assertEqual(response.status_code, 403, response.text)
+            self.assertIn("该账号未开启", response.json()["detail"])
+
+    # -- background throttle + open history ------------------------------
+    def test_background_sync_throttled_by_sidebar_reads(self):
+        with self.app() as (client, _):
+            self.create_account(client)
+            plugin = self.enable(client, "personal")
+            self.write_state({
+                "sessions": [{"session_id": "remote-bg",
+                              "title": "后台同步", "updated_at": 1000}],
+                "histories": {}})
+            # Throttle window still closed: reads spawn nothing.
+            before = len(self.worker_log("list"))
+            self.hosts(client)
+            time.sleep(0.3)
+            self.assertEqual(len(self.worker_log("list")), before)
+            self.assertNotIn(
+                "remote-bg",
+                [s["remote_chat_id"] for s in
+                 self.hosts(client)["muse-account:personal"]
+                 ["chat_sessions"]])
+            # Window elapsed: the next sidebar read syncs in the
+            # background and the chat appears without a manual sync.
+            plugin.account_sync["personal"]["last_attempt"] = (
+                time.time() - 7200)
+            self.hosts(client)
+            wait_for(lambda: [s for s in
+                              self.hosts(client)
+                              ["muse-account:personal"]["chat_sessions"]
+                              if s["remote_chat_id"] == "remote-bg"]
+                     or None, description="background-synced chat")
+
+    def test_open_imports_history_via_history_and_events(self):
+        with self.app() as (client, _):
+            self.create_account(client)
+            self.enable(client, "personal")
+            self.write_state({
+                "sessions": [{"session_id": "remote-open",
+                              "title": "打开导入", "updated_at": 1000}],
+                "histories": {"remote-open": []}})
+            sid = self.sync(client)["items"][0]["id"]
+            self.assertEqual(
+                self.history_texts(client, sid)["messages"], [])
+
+            state = self.read_state()
+            state["histories"]["remote-open"] = [
+                {"id": "u1", "role": "user", "text": "远端问的"},
+                {"id": "a1", "role": "assistant", "text": "远端答的"}]
+            self.write_state(state)
+            history = self.history_texts(client, sid)
+            self.assertEqual(
+                [m["text"] for m in history["messages"]],
+                ["远端问的", "远端答的"])
+            self.assertIsNone(history["history_sync_error"])
+
+            state["histories"]["remote-open"].append(
+                {"id": "a2", "role": "assistant", "text": "又一句"})
+            self.write_state(state)
+            reader = SseReader(client, sid)
+            frame = reader.wait(
+                lambda f: f["type"] == "message"
+                and f["message"]["text"] == "又一句",
+                description="history import over SSE")
+
+    # -- daemon isolation + persistence ----------------------------------
+    def test_daemon_never_sees_account_prompts(self):
+        with self.app() as (client, _):
+            self.create_account(client)
+            self.enable(client, "personal")
+            context, socket, _ = hello(client, muse_id="juyan",
+                                       name="巨妍")
+            with context:
+                made = client.post(
+                    "/api/muse/sessions",
+                    json={"mode": "account", "account_id": "personal"},
+                    headers=CHAT).json()
+                sid = made["session"]
+                self.send(client, sid, "不走 daemon")
+                self.wait_reply(client, sid, "回复:不走 daemon")
+                socket.send_json({"type": "ping"})
+                self.assertEqual(socket.receive_json(),
+                                 {"type": "pong"})
+                # A daemon frame for the account row is crossed.
+                socket.send_json({
+                    "type": "delta", "session": sid,
+                    "id": str(uuid4()), "text": "冒充"})
+                error = socket.receive_json()
+                self.assertEqual(error["code"], "cross_muse_frame")
+                hosts = self.hosts(client)
+                daemon_sessions = hosts["muse:juyan"]["chat_sessions"]
+                self.assertNotIn(
+                    "muse:" + sid,
+                    [s["id"] for s in daemon_sessions])
+                self.assertIn(
+                    "muse:" + sid,
+                    [s["id"] for s in
+                     hosts["muse-account:personal"]["chat_sessions"]])
+
+    def test_account_rows_survive_restart_without_duplicates(self):
+        data_dir = Path(self.tmp.name) / "data"
+        self.write_state({
+            "sessions": [{"session_id": "remote-keep",
+                          "title": "重启保留", "updated_at": 1000}],
+            "histories": {"remote-keep": [
+                {"id": "a1", "role": "assistant", "text": "留着"}]}})
+        with self.app(data_dir=data_dir) as (client, _):
+            self.create_account(client)
+            self.enable(client, "personal")
+            sid = self.sync(client)["items"][0]["id"]
+        with self.app(data_dir=data_dir) as (client, _):
+            items = client.get("/api/muse/sessions").json()["items"]
+            account_items = [i for i in items
+                             if i["mode"] == "account"]
+            self.assertEqual(len(account_items), 1)
+            self.assertEqual(account_items[0]["id"], sid)
+            self.assertEqual(account_items[0]["remote_chat_id"],
+                             "remote-keep")
+            host = self.hosts(client)["muse-account:personal"]
+            self.assertEqual(len(host["chat_sessions"]), 1)
+            self.assertEqual(
+                [m["text"] for m in
+                 self.history_texts(client, sid)["messages"]],
+                ["留着"])

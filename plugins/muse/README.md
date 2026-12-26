@@ -59,9 +59,9 @@ daemon 连接 `WS /api/muse/link`，请求头 `X-Muse-Link-Token: <token>`，
 - 拒绝连接的关闭码：4401 token 错误或与 muse_id 不匹配、4404 插件关闭、
   4503 未配置 token、4409 被同 muse_id 的更新连接顶替。
 
-## 两种会话模式
+## 三种会话模式
 
-两种模式并存、都是一等公民，按创建方式区分：
+三种模式并存、都是一等公民，按创建方式区分（账号模式见下文「账号侧边栏」）：
 
 - **虚拟会话（原模式，默认）**：`chat.create` / `POST /api/muse/sessions`
   不带 `channel_id`（可显式带 `mode:"virtual"`）。TmuxWeb 侧创建即
@@ -75,7 +75,7 @@ daemon 连接 `WS /api/muse/link`，请求头 `X-Muse-Link-Token: <token>`，
   （见下），不依赖任何现有会话同步中转；agent 只参与异步补池。
 
 `chat.create` / `POST /api/muse/sessions` 可带
-`mode:"virtual"|"side_chat"`（可选，缺省即虚拟；带 `channel_id`
+`mode:"virtual"|"side_chat"|"account"`（可选，缺省即虚拟；带 `channel_id`
 时缺省或 `side_chat` 都是绑定会话，响应带回 `mode`）。
 `mode:"side_chat"` 但不带 `channel_id` → `422`，提示新建 Side Chat
 用 `POST /api/muse/channels {title, muse_id?}`（池空时排队等待补池，
@@ -303,6 +303,33 @@ Noise worker 直连 side chat（`clients/muse-link/headless/`）。两级开关
 | Probe | `POST /api/muse/accounts/{id}/probe` | 只读：过期判定 + ingress 可达性（`expired/network_blocked/reachable`）；不声称登录态已验证，那需 worker 实测 |
 | 设置 | `GET/PATCH /api/muse/headless/settings` | `headless_enabled`、`browser_login_enabled`，均默认 false |
 | daemon 取凭据 | `GET /api/muse/link/accounts/{id}` | link token + `X-Muse-Id` 且账号绑定该 Muse、两级开关开；审计 `account.credential_fetched` |
+| 同步 side chat | `POST /api/muse/accounts/{id}/sync` | 两级开关开时 worker `list` 拉远端 side chat 列表，按 `remote_chat_id` upsert 本地会话行（远端标题胜出）并导入新/变更会话历史（单次上限 20 个、其余下轮续）；回 `{created,updated,history_imported,history_deferred,items}`；审计 `account.synced` |
+| 新建账号会话 | `POST /api/muse/sessions {mode:"account",account_id,title?}` | 本地行 + 预分配 remote uuid，远端 side chat 由首发创建；响应带 `mode/account_id/remote_chat_id` |
+
+### 账号侧边栏（mode=account）
+
+每个 headless 账号在侧边栏是一个独立 `chat_hosts` 组：行
+`id="muse-account:<account_id>"`、`icon="muse"`、带 `account_id`，
+其 `chat_sessions` 为该账号的 side chat（每行带
+`mode:"account"`、`account_id`、`remote_chat_id`），与 daemon Muse
+的组互不混排。账号会话行持久化 `account_id/remote_chat_id/mode`
+（state.json），账号删除后行保留成组（offline，发送结算为可见错误）。
+
+同步：手动 `POST .../sync` 立即执行；后台同步由侧边栏/会话列表读
+驱动、每账号节流 60s（配置 `account_sync_interval_s`），仅两级
+headless 开关都开时跑。打开账号会话（history 接口 / events 流）增量
+导入远端 history 进消息 store（每会话节流 60s，配置
+`account_history_sync_interval_s`），按 remote message id 去重、
+与本地已结算的同文消息合并链接，不重复。
+
+发送：账号会话不走 daemon，服务端直接 spawn headless worker
+（`type:"send"`，凭据仅经 stdin、ingress 白名单
+`hatch.metaaivm.com`、经 `headless_proxy`/7890），`delta/done/error`
+进同一 publish/pending 结算；取消杀 worker（远端可能仍完成，之后
+history 同步以远端为准）。同会话串行、全局并发上限 4（配置
+`headless_max_workers`）。重启后未发出的账号 prompt 自动续发，
+已发出未结算的不重发（结算为中断错误，靠 history 同步确认）。
+附件与会话文件无 worker 路径，caps 关闭、入口明确拒绝。
 
 存储：插件 data dir 下 `accounts.json`（Fernet 密文）+ `accounts.key`，
 均 0600，已 gitignore；凭据文件绝不入库。创建/更新/删除/probe/设置/

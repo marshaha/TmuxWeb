@@ -6,7 +6,7 @@
 //
 // createClient({credential, ingressHost, proxy}) -> {
 //   connect(), history(chatId), sendMessage(chatId, text),
-//   createSideChat(text), probe(), close() }
+//   createSideChat(text), listSideChats(), probe(), close() }
 //
 // Credential shapes accepted (all arrive at runtime, none baked in):
 //   account bundle {accountId, gatewayUrl, vmId, nodeId,
@@ -234,6 +234,13 @@ function createClient({ credential, ingressHost, proxy } = {}) {
     async createSideChat(text) {
       await connect();
       return sideChat.createSideChat(text);
+    },
+    async listSideChats() {
+      await connect();
+      // sessions.list filtered to non-primary threads by the core;
+      // raw rows ({session_id, title?, ...}) -- the worker
+      // normalizes them before they leave the process.
+      return sideChat.listSideChats();
     },
     async probe() {
       await connect();

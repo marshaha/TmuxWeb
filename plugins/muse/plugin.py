@@ -42,6 +42,18 @@ agent returns files the other way: ``PUT`` to that same link path, then
 a done frame listing the attachments, which the server validates against
 the store before mounting them on the assistant message.
 
+Account sessions (mode="account") are the server-side counterpart:
+each headless account's real Muse side chats are synced into local
+session rows (account_id + remote_chat_id) and grouped in the sidebar
+as one ``muse-account:<id>`` chat_hosts row per account.  Sending on
+such a row spawns the headless worker directly from the server (no
+daemon in the path); its delta/done lines settle the pending entry
+through the same publish/pending machinery as daemon frames, and
+remote history is imported into the message store incrementally
+(deduped by remote message id) on open and on sync.  A locally
+created account session pre-allocates its remote uuid and the side
+chat itself is created by the first send.
+
 Session files (plugins/muse/files.py) never touch the server disk: the
 browser's ``/api/muse/sessions/{sid}/files*`` calls are proxied to the
 session's daemon as ``file.op`` frames (list/stat/rename/delete/mkdir/
@@ -64,6 +76,7 @@ import shutil
 from tempfile import TemporaryFile
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Literal
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
@@ -98,6 +111,18 @@ MAIN_SESSION = "main"
 MAIN_TITLE = "巨妍"
 OFFLINE_LABEL = "离线"
 QUEUED_LABEL = "已排队，等待 Muse 上线"
+# Account sidebar sync: list sync is throttled per account (the
+# sidebar poll drives it; no extra timer), history import per
+# session likewise.  Plugin config may tune both intervals and the
+# worker timeouts (account_sync_interval_s /
+# account_history_sync_interval_s / headless_worker_timeout /
+# headless_send_timeout / headless_max_workers).
+ACCOUNT_SYNC_INTERVAL_S = 60.0
+ACCOUNT_HISTORY_SYNC_INTERVAL_S = 60.0
+ACCOUNT_WORKER_TIMEOUT_S = 60.0
+ACCOUNT_SEND_TIMEOUT_S = 600.0
+ACCOUNT_MAX_WORKERS = 4
+ACCOUNT_MODEL = {"provider": "muse", "model": "Muse Spark"}
 
 # Unified Chat capabilities (0.130.0): one isomorphic dict for every
 # chat surface (pane / dsh / muse). Clients gate UI on these fields
@@ -188,13 +213,17 @@ class Prompt(BaseModel):
         default_factory=list, max_length=ATTACHMENT_MAX_PER_MESSAGE)
 
 
-# The two session modes: "virtual" (no channel; invisible in the Muse
-# app, handled by the main chat) and "side_chat" (bound to a real side
-# chat via channel_id). ``mode`` is optional on create: omitted means
-# virtual, unless a channel_id is given, which makes it a bound
-# side_chat session. Creating a *new* side chat is not this endpoint's
-# job -- that claims one from the daemon pool via POST /api/muse/channels.
-SessionMode = Literal["virtual", "side_chat"]
+# The session modes: "virtual" (no channel; invisible in the Muse
+# app, handled by the main chat), "side_chat" (bound to a real side
+# chat via channel_id, daemon-routed) and "account" (a headless
+# account's real side chat, server-worker-routed; account_id +
+# remote_chat_id on the row). ``mode`` is optional on create: omitted
+# means virtual, unless a channel_id is given (bound side_chat) or an
+# account_id is given (account). Creating a *new* daemon side chat is
+# not this endpoint's job -- that claims one from the daemon pool via
+# POST /api/muse/channels; a new account session pre-allocates its
+# remote uuid and is created remotely by its first send.
+SessionMode = Literal["virtual", "side_chat", "account"]
 
 
 class NewSession(BaseModel):
@@ -202,6 +231,7 @@ class NewSession(BaseModel):
     muse_id: str | None = Field(default=None, max_length=64)
     channel_id: str | None = Field(default=None, max_length=128)
     mode: SessionMode | None = None
+    account_id: str | None = Field(default=None, max_length=64)
 
 
 class ChatCreate(BaseModel):
@@ -345,6 +375,15 @@ class MuseLink(Plugin):
         self.save_dirty = False
         self.numbers_cache = {}
         self.accounts = AccountStore(self.data_dir)
+        # Account sidebar runtime state (never persisted, never holds
+        # credential material): per-account list-sync throttle/task,
+        # per-session history-sync throttle/task, send serialization.
+        self.account_sync = {}
+        self.account_sync_locks = {}
+        self.history_sync = {}
+        self.history_sync_locks = {}
+        self.account_session_locks = {}
+        self.account_send_semaphore = None
         self.browser_login = BrowserLoginManager(
             image=str(ctx.config.get("browser_login_image")
                       or "tmuxweb-muse-login:latest"),
@@ -389,14 +428,31 @@ class MuseLink(Plugin):
                 raise HTTPException(422, "无效的 muse_id")
             return value
 
-        def checked_mode(mode, channel_id):
-            """Reject a mode/channel_id pair that cannot mean one session.
+        def checked_mode(mode, channel_id, account_id=None):
+            """Reject a mode/channel/account triple that cannot mean
+            one session; return the effective mode.
 
             An illegal mode value never reaches here (the Literal field
             422s first). side_chat without a channel would silently make
-            a virtual session the caller did not ask for, and virtual
-            with a channel is a contradiction; both say what to do.
+            a virtual session the caller did not ask for, virtual with a
+            channel is a contradiction, and account needs its account;
+            each says what to do instead.  An account_id with no mode
+            means account, mirroring channel_id implying side_chat.
             """
+            if mode == "account" or (mode is None and account_id):
+                if not account_id:
+                    raise HTTPException(
+                        422, "mode=account 需要 account_id（账号会话属于"
+                             "某个 headless 账号）")
+                if channel_id:
+                    raise HTTPException(
+                        422, "mode=account 不能带 channel_id（账号会话按"
+                             "remote_chat_id 路由，不绑定 daemon 通道）")
+                return "account"
+            if account_id:
+                raise HTTPException(
+                    422, "account_id 只用于 mode=account（省略 mode 时"
+                         "自动按账号会话创建）")
             if mode == "side_chat" and not channel_id:
                 raise HTTPException(
                     422, "mode=side_chat 需要已有 channel_id；"
@@ -405,6 +461,7 @@ class MuseLink(Plugin):
                 raise HTTPException(
                     422, "mode=virtual 不能带 channel_id（虚拟会话不绑定"
                          "通道）；绑定已有通道请用 mode=side_chat 或省略 mode")
+            return mode or ("side_chat" if channel_id else "virtual")
 
         async def create_chat(muse_id, title, register, channel_id=None):
             self.loop = asyncio.get_running_loop()
@@ -427,14 +484,44 @@ class MuseLink(Plugin):
                     "channel_id": channel_id,
                     "mode": "side_chat" if channel_id else "virtual"}
 
+        async def create_account_chat(account_id, title):
+            """A local account session; its remote side chat is created
+            by the first send into the pre-allocated remote uuid."""
+            self.loop = asyncio.get_running_loop()
+            account = self.accounts.row(account_id)
+            if account is None:
+                raise HTTPException(404, "Muse 账号不存在")
+            if not account.get("enabled", True):
+                raise HTTPException(403, "Muse 账号已禁用")
+            sid = uuid4().hex[:12]
+            while sid in self.sessions:
+                sid = uuid4().hex[:12]
+            name = account.get("name") or account_id
+            row = self._create_session(
+                sid, title or "新对话", self._account_muse_id(account),
+                mode="account", account_id=account_id,
+                remote_chat_id=str(uuid4()), remote_created=False,
+                account_name=name)
+            await self.save_now()
+            return {"session": sid, "pane": "muse:" + sid,
+                    "muse_id": row["muse_id"], "muse_name": name,
+                    "title": row["title"], "channel_id": None,
+                    "mode": "account", "account_id": account_id,
+                    "remote_chat_id": row["remote_chat_id"]}
+
         @ctx.app.get("/api/muse/sessions")
         async def sessions(request: Request):
             owner(request)
             self.loop = asyncio.get_running_loop()
             if not self.configured():
                 return {"items": [], "muses": [], "online": False}
+            self._maybe_background_sync()
+            self._resume_account_queue()
             return {"items": [self._item(row) for row in self._visible()],
-                    "muses": self._registry_rows(), "online": self.online}
+                    "muses": self._registry_rows(),
+                    "accounts": self._account_rows(),
+                    "online": self.online or any(
+                        row["online"] for row in self._account_rows())}
 
         @ctx.app.post("/api/muse/sessions", status_code=201)
         async def add_session(request: Request, body: NewSession | None = None):
@@ -442,7 +529,13 @@ class MuseLink(Plugin):
             configured()
             title = (body.title or "").strip() if body else ""
             channel_id = body.channel_id if body else None
-            checked_mode(body.mode if body else None, channel_id)
+            mode = checked_mode(body.mode if body else None, channel_id,
+                                body.account_id if body else None)
+            if mode == "account":
+                if body is not None and body.muse_id:
+                    raise HTTPException(
+                        422, "mode=account 不需要 muse_id（账号决定路由）")
+                return await create_account_chat(body.account_id, title)
             if body is not None and body.muse_id:
                 return await create_chat(checked_muse_id(body.muse_id), title,
                                          True, channel_id)
@@ -466,7 +559,9 @@ class MuseLink(Plugin):
             await self.save_now()
             return {"session": sid, "title": row["title"],
                     "muse_id": row["muse_id"],
-                    "muse_name": self._muse_name(row["muse_id"])}
+                    "muse_name": self._row_name(row),
+                    "mode": self._row_mode(row),
+                    "account_id": row.get("account_id")}
 
         @ctx.app.delete("/api/muse/sessions/{sid}")
         async def archive_session(request: Request, sid: str):
@@ -475,7 +570,10 @@ class MuseLink(Plugin):
             row = session_or_404(sid)
             row["archived"] = True
             await self.save_now()
-            return {"session": sid, "archived": True, "muse_id": row["muse_id"]}
+            return {"session": sid, "archived": True,
+                    "muse_id": row["muse_id"],
+                    "mode": self._row_mode(row),
+                    "account_id": row.get("account_id")}
 
         @ctx.app.put("/api/muse/sessions/{sid}/uploads/{token}")
         async def upload(request: Request, sid: str, token: UUID4,
@@ -659,6 +757,11 @@ class MuseLink(Plugin):
             if sum(len(qs) for qs in self.listeners.values()) >= 64:
                 raise HTTPException(503, "实时连接已满")
             self.loop = asyncio.get_running_loop()
+            # Opening an account chat imports remote history in the
+            # background (throttled); imported messages publish into
+            # this stream, the snapshot covers anything that landed
+            # before the reader registered.
+            self._maybe_history_sync(self.sessions[sid])
             return StreamingResponse(self.stream(sid), media_type="text/event-stream",
                                      headers={"Cache-Control": "no-store",
                                               "X-Accel-Buffering": "no"})
@@ -668,7 +771,10 @@ class MuseLink(Plugin):
         async def chat_create(request: Request, body: ChatCreate):
             chat_write(request)
             configured()
-            checked_mode(body.mode, body.channel_id)
+            if checked_mode(body.mode, body.channel_id) == "account":
+                raise HTTPException(
+                    422, "账号会话请用 POST /api/muse/sessions"
+                         " {mode:account, account_id}")
             return await create_chat(checked_muse_id(body.muse_id),
                                      (body.title or "").strip(), True,
                                      body.channel_id)
@@ -742,13 +848,25 @@ class MuseLink(Plugin):
             owner(request)
             configured()
             row = session_or_404(sid)
+            sync_error = None
+            if self._is_account(row):
+                # Opening reads remote history first (throttled);
+                # a sync failure never hides what is already stored.
+                try:
+                    await self._sync_history(row)
+                except HTTPException as exc:
+                    sync_error = str(exc.detail)
             rows = self._snapshot_frame(sid)["messages"]
             if before is not None:
                 rows = [m for m in rows if m["seq"] < before]
             page = rows[-limit:]
             return {"session": sid, "muse_id": row["muse_id"],
-                    "muse_name": self._muse_name(row["muse_id"]),
+                    "muse_name": self._row_name(row),
                     "channel_id": row.get("channel_id"),
+                    "mode": self._row_mode(row),
+                    "account_id": row.get("account_id"),
+                    "remote_chat_id": row.get("remote_chat_id"),
+                    "history_sync_error": sync_error,
                     "messages": page, "has_more": len(rows) > len(page),
                     "next_before": page[0]["seq"] if page and len(rows) > len(page) else None}
 
@@ -912,6 +1030,8 @@ class MuseLink(Plugin):
             self._audit("headless.settings", detail={
                 "before": before, "after": settings})
             await self.save_now()
+            self.loop = asyncio.get_running_loop()
+            self._maybe_background_sync()
             return {"settings": settings,
                     "browser_login": self.browser_login.status()}
 
@@ -938,6 +1058,8 @@ class MuseLink(Plugin):
                                 "source": row["source"],
                                 "fingerprint": row["fingerprint"]})
             await self.save_now()
+            self.loop = asyncio.get_running_loop()
+            self._maybe_background_sync()
             return row
 
         @ctx.app.get("/api/muse/accounts/{account_id}")
@@ -962,7 +1084,15 @@ class MuseLink(Plugin):
                         detail={"account": account_id,
                                 "fields": sorted(fields),
                                 "fingerprint": row["fingerprint"]})
+            stored = self.accounts.row(account_id)
+            for session in self.sessions.values():
+                if session.get("account_id") == account_id \
+                        and self._is_account(session):
+                    session["account_name"] = row["name"]
+                    session["muse_id"] = self._account_muse_id(stored)
             await self.save_now()
+            self.loop = asyncio.get_running_loop()
+            self._maybe_background_sync()
             return row
 
         @ctx.app.delete("/api/muse/accounts/{account_id}")
@@ -986,6 +1116,27 @@ class MuseLink(Plugin):
                                 "state": result["state"]})
             await self.save_now()
             return {"account": row, "probe": result}
+
+        @ctx.app.post("/api/muse/accounts/{account_id}/sync")
+        async def accounts_sync(request: Request, account_id: str):
+            """Sync this account's side-chat list into local session
+            rows (upsert by remote_chat_id, remote title wins) and
+            import history for new/changed chats.  Manual sync
+            bypasses the 60s background throttle."""
+            chat_write(request)
+            account_or_404(account_id)
+            self.loop = asyncio.get_running_loop()
+            result = await self._sync_account(account_id)
+            self._audit("account.synced",
+                        muse_id=(self.accounts.row(account_id)
+                                 or {}).get("muse_id"),
+                        detail={"account": account_id,
+                                "created": result["created"],
+                                "updated": result["updated"],
+                                "history_imported":
+                                    result["history_imported"]})
+            await self.save_now()
+            return result
 
         # -- optional server browser login (default off, tailnet) -------
         @ctx.app.post("/api/muse/browser-login/start", status_code=201)
@@ -1323,6 +1474,718 @@ class MuseLink(Plugin):
                           % (proc.returncode, proxy),
                 "via": "worker", "proxy": proxy}
 
+    # -- account sessions: worker, sync, history, send --------------------
+    # A session row with mode="account" belongs to a headless account,
+    # not to a daemon: account_id + remote_chat_id address the real
+    # Muse side chat, and every operation spawns the headless worker
+    # server-side with the decrypted credential on stdin only.  The
+    # credential never enters logs, audit, state or any response.
+    @staticmethod
+    def _row_mode(row):
+        mode = row.get("mode")
+        if mode in ("virtual", "side_chat", "account"):
+            return mode
+        return "side_chat" if row.get("channel_id") else "virtual"
+
+    def _is_account(self, row):
+        return bool(row) and self._row_mode(row) == "account" \
+            and bool(row.get("account_id"))
+
+    def _account_muse_id(self, account):
+        """The muse_id an account session row carries.
+
+        Rows keep a muse_id because the store/relay machinery is keyed
+        by it; a bound account uses its Muse, an unbound one a
+        synthetic id that no daemon registers (registry/hosts treat
+        account rows by account, never by this id).
+        """
+        muse_id = (account or {}).get("muse_id")
+        if muse_id and MUSE_ID.fullmatch(muse_id):
+            return muse_id
+        account_id = str((account or {}).get("id") or "account")
+        candidate = "account-" + account_id
+        if len(candidate) <= 64 and MUSE_ID.fullmatch(candidate):
+            return candidate
+        digest = hashlib.sha1(account_id.encode()).hexdigest()[:12]
+        return "account-" + digest
+
+    def _account_name(self, account_id, row=None):
+        account = self.accounts.row(account_id)
+        if account and account.get("name"):
+            return account["name"]
+        if row and row.get("account_name"):
+            return row["account_name"]
+        return account_id
+
+    def _row_name(self, row):
+        if self._is_account(row):
+            return self._account_name(row["account_id"], row)
+        return self._muse_name(row["muse_id"])
+
+    def _account_gate(self, account_id):
+        """Why this account cannot run worker ops, or None if it can."""
+        account = self.accounts.row(account_id)
+        if account is None:
+            return "Muse 账号不存在"
+        if not self.accounts.get_settings()["headless_enabled"]:
+            return "headless 后端未开启（全局开关默认关闭）"
+        if not account.get("enabled", True):
+            return "Muse 账号已禁用"
+        if not account.get("headless_enabled"):
+            return "该账号未开启 headless"
+        return None
+
+    def _account_online(self, account_id):
+        return self._account_gate(account_id) is None
+
+    def _row_online(self, row):
+        if self._is_account(row):
+            return self._account_online(row["account_id"])
+        return self._is_online(row["muse_id"])
+
+    def _caps_for_row(self, row):
+        if self._is_account(row):
+            # Server worker surface: interrupt kills the worker,
+            # queue/cancel ride the pending store; attachments and
+            # session files have no worker path and stay hidden.
+            caps = chat_capabilities(None)
+            caps["interrupt"] = True
+            caps["model_label"] = True
+            return caps
+        return self._caps_for(row["muse_id"])
+
+    def _model_for_row(self, row):
+        if self._is_account(row):
+            return dict(ACCOUNT_MODEL)
+        return self._model_for(row["muse_id"])
+
+    def _account_rows(self):
+        rows = []
+        for account in self.accounts.list():
+            state = self.account_sync.get(account["id"]) or {}
+            rows.append({
+                "id": account["id"], "name": account["name"],
+                "muse_id": account["muse_id"],
+                "enabled": account["enabled"],
+                "headless_enabled": account["headless_enabled"],
+                "online": self._account_online(account["id"]),
+                "last_sync_at": state.get("last_ok"),
+                "sync_error": state.get("error"),
+            })
+        return rows
+
+    def _config_float(self, key, default, low, high):
+        try:
+            value = float(self.ctx.config.get(key))
+        except (TypeError, ValueError):
+            return default
+        return min(high, max(low, value))
+
+    def _account_credential(self, account_id):
+        """Decrypted credential for one worker spawn, or raise.
+
+        The gate (global + per-account headless switches) is checked
+        here so no caller can reach the credential with a switch off.
+        """
+        gate = self._account_gate(account_id)
+        if gate:
+            raise HTTPException(403, gate)
+        try:
+            return validate_credential(
+                self.accounts.decrypt(self.accounts.row(account_id)))
+        except AccountError as exc:
+            raise HTTPException(exc.status, exc.detail)
+
+    async def _worker_events(self, request, timeout, entry=None,
+                             on_event=None):
+        """Spawn the headless worker once; stream its JSON lines.
+
+        ``request`` (credential included) goes to stdin only and is
+        never logged.  Returns the parsed events; raises
+        HTTPException(503) when the worker cannot start and
+        TimeoutError when it overruns (killed either way).  A cancel
+        of the surrounding task kills the worker too.
+        """
+        cmd = self._headless_worker_cmd()
+        if not cmd:
+            raise HTTPException(
+                503, "headless worker 不可用（node 或 "
+                     "clients/muse-link/headless/worker.mjs 缺失）")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                limit=16 * 1024 * 1024)
+        except OSError as exc:
+            raise HTTPException(
+                503, "headless worker 启动失败: %s" % type(exc).__name__)
+        if entry is not None:
+            entry["worker_proc"] = proc
+        events = []
+        try:
+            try:
+                proc.stdin.write((json.dumps(request) + "\n").encode())
+                await proc.stdin.drain()
+                proc.stdin.close()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                raise HTTPException(
+                    502, "headless worker 启动后立即退出")
+            deadline = asyncio.get_running_loop().time() + timeout
+            while True:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise TimeoutError("headless worker 超时")
+                try:
+                    line = await asyncio.wait_for(
+                        proc.stdout.readline(), remaining)
+                except asyncio.TimeoutError:
+                    raise TimeoutError("headless worker 超时")
+                except ValueError:
+                    raise HTTPException(
+                        502, "headless worker 输出行过长")
+                if not line:
+                    break
+                try:
+                    event = json.loads(line.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                events.append(event)
+                if on_event is not None:
+                    on_event(event)
+            await asyncio.wait_for(proc.wait(), 10)
+        finally:
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                with suppress(Exception):
+                    await proc.wait()
+            if entry is not None and entry.get("worker_proc") is proc:
+                entry["worker_proc"] = None
+        return events
+
+    @staticmethod
+    def _worker_error(events):
+        for event in events:
+            if event.get("type") == "error":
+                return event
+        return None
+
+    def _raise_worker_error(self, event):
+        code = str(event.get("code") or "")
+        detail = str(event.get("error") or "headless worker 出错")[:500]
+        if code in ("core_missing", "worker_missing"):
+            status = 503
+        elif code in ("reauth_required", "credential_incomplete",
+                      "credential_invalid"):
+            status = 403
+        elif code in ("ingress_not_allowed", "gateway_not_allowed",
+                      "bad_request"):
+            status = 422
+        else:
+            status = 502
+        raise HTTPException(status, detail)
+
+    async def _worker_call(self, request, timeout):
+        """One list/history round trip; the result event or raise."""
+        try:
+            events = await self._worker_events(request, timeout)
+        except TimeoutError:
+            raise HTTPException(
+                504, "headless worker 超时（%.0fs）" % timeout)
+        error = self._worker_error(events)
+        if error is not None:
+            self._raise_worker_error(error)
+        return events
+
+    @staticmethod
+    def _stamp_value(value):
+        """Remote timestamp (s / ms / ISO) -> epoch seconds or None."""
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            stamp = float(value)
+            if stamp > 1e12:  # milliseconds
+                stamp /= 1000.0
+            return stamp if stamp > 0 else None
+        if isinstance(value, str) and value.strip():
+            text = value.strip().replace("Z", "+00:00")
+            try:
+                parsed = datetime.fromisoformat(text)
+            except ValueError:
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.timestamp()
+        return None
+
+    def _account_session_row(self, account_id, remote_chat_id):
+        for row in self.sessions.values():
+            if self._is_account(row) \
+                    and row["account_id"] == account_id \
+                    and row.get("remote_chat_id") == remote_chat_id:
+                return row
+        return None
+
+    async def _sync_account(self, account_id):
+        """List-sync one account: upsert rows, import new history."""
+        lock = self.account_sync_locks.setdefault(
+            account_id, asyncio.Lock())
+        async with lock:
+            state = self.account_sync.setdefault(account_id, {})
+            state["last_attempt"] = time.time()
+            try:
+                credential = self._account_credential(account_id)
+                timeout = self._config_float(
+                    "headless_worker_timeout", ACCOUNT_WORKER_TIMEOUT_S,
+                    1, 3600)
+                events = await self._worker_call({
+                    "type": "list", "credential": credential,
+                    "ingress_host": INGRESS_HOST,
+                    "proxy": self._headless_proxy()}, timeout)
+                result = next(
+                    (e for e in events if e.get("type") == "list_result"),
+                    None)
+                if result is None or not isinstance(
+                        result.get("sessions"), list):
+                    raise HTTPException(
+                        502, "headless worker 无 list 结果")
+                account = self.accounts.row(account_id)
+                name = account.get("name") or account_id
+                created = updated = 0
+                changed = []  # (row, stamp before this sync)
+                seen_remote = set()
+                for item in result["sessions"]:
+                    if not isinstance(item, dict):
+                        continue
+                    remote_id = item.get("session_id") or item.get("id")
+                    if not isinstance(remote_id, str) \
+                            or not SID.fullmatch(remote_id) \
+                            or remote_id in seen_remote:
+                        continue
+                    seen_remote.add(remote_id)
+                    title = str(item.get("title") or "").strip()[:TITLE_MAX]
+                    stamp = self._stamp_value(item.get("updated_at"))
+                    row = self._account_session_row(account_id, remote_id)
+                    if row is None:
+                        sid = uuid4().hex[:12]
+                        while sid in self.sessions:
+                            sid = uuid4().hex[:12]
+                        row = self._create_session(
+                            sid, title or "未命名对话",
+                            self._account_muse_id(account),
+                            mode="account", account_id=account_id,
+                            remote_chat_id=remote_id, remote_created=True,
+                            account_name=name, remote_updated_at=stamp)
+                        created += 1
+                        changed.append((row, None))
+                        continue
+                    dirty = False
+                    if title and title != row["title"]:
+                        row["title"] = title
+                        dirty = True
+                    if not row.get("remote_created"):
+                        row["remote_created"] = True
+                        dirty = True
+                    if row.get("account_name") != name:
+                        row["account_name"] = name
+                        dirty = True
+                    muse_id = self._account_muse_id(account)
+                    if row["muse_id"] != muse_id:
+                        row["muse_id"] = muse_id
+                        dirty = True
+                    old_stamp = row.get("remote_updated_at")
+                    stamp_changed = stamp is not None and (
+                        old_stamp is None or stamp > old_stamp)
+                    if stamp_changed:
+                        row["remote_updated_at"] = stamp
+                        dirty = True
+                    if dirty:
+                        updated += 1
+                    if stamp_changed and not row.get("archived"):
+                        changed.append((row, old_stamp))
+                await self.save_now()
+                # History import is one worker spawn per chat: cap a
+                # single sync (newest first) so a first sync over a
+                # long side-chat list cannot run for minutes; deferred
+                # or failed chats keep their old stamp, so the next
+                # sync retries them (opening one imports on demand).
+                cap = int(self._config_float(
+                    "account_history_import_per_sync", 20, 1, 1000))
+                changed.sort(
+                    key=lambda pair: pair[0].get("remote_updated_at")
+                    or 0, reverse=True)
+                imported = 0
+                history_errors = 0
+                deferred = changed[cap:]
+                for row, old_stamp in deferred:
+                    row["remote_updated_at"] = old_stamp
+                for row, old_stamp in changed[:cap]:
+                    try:
+                        imported += await self._sync_history(
+                            row, force=True)
+                    except HTTPException as exc:
+                        history_errors += 1
+                        row["remote_updated_at"] = old_stamp
+                        self.log.warning(
+                            "muse: account history sync failed "
+                            "account=%s session=%s: %s",
+                            account_id, row["id"], exc.detail)
+                if deferred or history_errors:
+                    await self.save_now()
+                state["last_ok"] = time.time()
+                state["error"] = None
+                rows = [r for r in self._visible()
+                        if self._is_account(r)
+                        and r["account_id"] == account_id]
+                self.publish_event({
+                    "type": "account.synced", "account_id": account_id,
+                    "account_name": name, "created": created,
+                    "updated": updated, "history_imported": imported})
+                return {"account_id": account_id, "account_name": name,
+                        "created": created, "updated": updated,
+                        "history_imported": imported,
+                        "history_errors": history_errors,
+                        "history_deferred": len(deferred),
+                        "synced_at": state["last_ok"],
+                        "items": [self._item(r) for r in rows]}
+            except HTTPException as exc:
+                state["error"] = str(exc.detail)
+                raise
+
+    def _maybe_background_sync(self):
+        """Throttled (60s/account) background list sync, driven by
+        sidebar/session reads; only while headless is on."""
+        if not self.enabled() or not self.configured():
+            return
+        if not self.accounts.get_settings()["headless_enabled"]:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        interval = self._config_float(
+            "account_sync_interval_s", ACCOUNT_SYNC_INTERVAL_S, 0, 86400)
+        now = time.time()
+        for account in self.accounts.list():
+            if not account["enabled"] or not account["headless_enabled"]:
+                continue
+            state = self.account_sync.setdefault(account["id"], {})
+            task = state.get("task")
+            if task is not None and not task.done():
+                continue
+            if now - float(state.get("last_attempt") or 0) < interval:
+                continue
+            state["last_attempt"] = now
+            state["task"] = asyncio.create_task(
+                self._background_sync_one(account["id"]))
+
+    async def _background_sync_one(self, account_id):
+        if not self.enabled():
+            return
+        try:
+            await self._sync_account(account_id)
+        except HTTPException as exc:
+            self.log.warning("muse: account sync failed account=%s: %s",
+                             account_id, exc.detail)
+        except Exception:
+            self.log.warning("muse: account sync failed account=%s",
+                             account_id, exc_info=True)
+
+    async def _sync_history(self, row, force=False):
+        """Import remote history into the message store, incrementally.
+
+        Deduped by remote message id; a remote message matching an
+        unlinked local one (our own send, settled before its remote
+        id was known) links to it instead of duplicating.  Assistant
+        messages arriving while a send is streaming are deferred to
+        the next sync so the pending settle stays the single copy.
+        Returns how many messages were imported.
+        """
+        if not self._is_account(row) or not row.get("remote_created") \
+                or not row.get("remote_chat_id"):
+            return 0
+        sid = row["id"]
+        interval = self._config_float(
+            "account_history_sync_interval_s",
+            ACCOUNT_HISTORY_SYNC_INTERVAL_S, 0, 86400)
+        state = self.history_sync.setdefault(sid, {})
+        if not force and time.time() - float(
+                state.get("last_attempt") or 0) < interval:
+            return 0
+        lock = self.history_sync_locks.setdefault(sid, asyncio.Lock())
+        async with lock:
+            if not force and time.time() - float(
+                    state.get("last_attempt") or 0) < interval:
+                return 0
+            state["last_attempt"] = time.time()
+            try:
+                credential = self._account_credential(row["account_id"])
+                timeout = self._config_float(
+                    "headless_worker_timeout", ACCOUNT_WORKER_TIMEOUT_S,
+                    1, 3600)
+                events = await self._worker_call({
+                    "type": "history", "chat_id": row["remote_chat_id"],
+                    "credential": credential,
+                    "ingress_host": INGRESS_HOST,
+                    "proxy": self._headless_proxy()}, timeout)
+                result = next(
+                    (e for e in events
+                     if e.get("type") == "history_result"), None)
+                if result is None or not isinstance(
+                        result.get("messages"), list):
+                    raise HTTPException(
+                        502, "headless worker 无 history 结果")
+                stored = self.messages.setdefault(sid, [])
+                known = {m.get("remote_id") for m in stored
+                         if m.get("remote_id")}
+                unlinked = [m for m in stored if not m.get("remote_id")]
+                streaming = any(
+                    e["session"] == sid and e["dispatched"]
+                    for e in self.pending.values())
+                imported = 0
+                linked = False
+                for item in result["messages"]:
+                    if not isinstance(item, dict):
+                        continue
+                    role = item.get("role")
+                    text = item.get("text")
+                    if role not in ("user", "assistant") \
+                            or not isinstance(text, str) or not text:
+                        continue
+                    remote_id = str(item.get("id") or "")[:256] or None
+                    if remote_id and remote_id in known:
+                        continue
+                    match = next(
+                        (m for m in unlinked
+                         if m.get("role") == role
+                         and m.get("text") == text), None)
+                    if match is not None:
+                        unlinked.remove(match)
+                        if remote_id:
+                            match["remote_id"] = remote_id
+                            known.add(remote_id)
+                            linked = True
+                        continue
+                    if role == "assistant" and streaming:
+                        continue  # the pending settle owns this reply
+                    message = {
+                        "seq": self._alloc_seq(sid), "role": role,
+                        "text": text[:REPLY_MAX],
+                        "at": self._stamp_value(item.get("at"))
+                              or time.time(),
+                        "id": ("remote:" + remote_id) if remote_id
+                              else str(uuid4())}
+                    if remote_id:
+                        message["remote_id"] = remote_id
+                        known.add(remote_id)
+                    self._append_message(sid, message)
+                    self.publish(sid, {"type": "message",
+                                       "message": message})
+                    imported += 1
+                if imported or linked:
+                    await self.save_now()
+                if imported:
+                    self.publish_event({
+                        "type": "session.history_synced", "session": sid,
+                        "account_id": row["account_id"],
+                        "imported": imported})
+                state["error"] = None
+                return imported
+            except HTTPException as exc:
+                state["error"] = str(exc.detail)
+                raise
+
+    def _maybe_history_sync(self, row):
+        """Background history import on open (throttled, gated)."""
+        if not self._is_account(row) or not row.get("remote_created"):
+            return
+        if not self._account_online(row["account_id"]):
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        state = self.history_sync.setdefault(row["id"], {})
+        task = state.get("task")
+        if task is not None and not task.done():
+            return
+        interval = self._config_float(
+            "account_history_sync_interval_s",
+            ACCOUNT_HISTORY_SYNC_INTERVAL_S, 0, 86400)
+        if time.time() - float(state.get("last_attempt") or 0) < interval:
+            return
+        state["task"] = asyncio.create_task(
+            self._background_history_one(row))
+
+    async def _background_history_one(self, row):
+        if not self.enabled():
+            return
+        try:
+            await self._sync_history(row)
+        except HTTPException as exc:
+            self.log.warning(
+                "muse: account history sync failed session=%s: %s",
+                row["id"], exc.detail)
+        except Exception:
+            self.log.warning(
+                "muse: account history sync failed session=%s",
+                row["id"], exc_info=True)
+
+    def _dispatch_account(self, entry):
+        """Start (or keep) the worker task settling this entry."""
+        task = entry.get("worker_task")
+        if task is not None and not task.done():
+            entry["dispatched"] = True
+            return True
+        entry["dispatched"] = True
+        entry["worker_task"] = asyncio.create_task(
+            self._run_account_send(entry))
+        self._refresh_running(entry["session"])
+        return True
+
+    def _resume_account_queue(self):
+        """After a restart, account prompts that never reached the
+        worker are dispatched again; one that had been sent settles
+        as interrupted instead of double-sending (history sync then
+        shows the remote truth)."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        for entry in list(self.queue):
+            row = self.sessions.get(entry["session"])
+            if not self._is_account(row) \
+                    or entry["id"] not in self.pending:
+                continue
+            task = entry.get("worker_task")
+            if task is not None and not task.done():
+                continue
+            if entry.get("interrupted"):
+                entry["worker_task"] = asyncio.create_task(
+                    self._settle_entry(
+                        entry,
+                        error="服务重启时发送已中断，请同步历史确认远端回复"))
+            else:
+                self._dispatch_account(entry)
+
+    async def _run_account_send(self, entry):
+        sid = entry["session"]
+        try:
+            lock = self.account_session_locks.setdefault(
+                sid, asyncio.Lock())
+            async with lock:
+                if entry["id"] not in self.pending:
+                    return  # cancelled while queued behind a send
+                if self.account_send_semaphore is None:
+                    limit = int(self._config_float(
+                        "headless_max_workers", ACCOUNT_MAX_WORKERS,
+                        1, 64))
+                    self.account_send_semaphore = asyncio.Semaphore(limit)
+                async with self.account_send_semaphore:
+                    if entry["id"] not in self.pending:
+                        return
+                    await self._account_send_once(entry)
+        except asyncio.CancelledError:
+            proc = entry.get("worker_proc")
+            if proc is not None and proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+            # cancel() owns the settle; nothing else to report.
+        except Exception:
+            self.log.warning("muse: account send failed session=%s",
+                             sid, exc_info=True)
+            if entry["id"] in self.pending:
+                await self._settle_entry(
+                    entry, error="账号发送失败（服务端内部错误）")
+        finally:
+            entry["worker_task"] = None
+            if sid in self.sessions:
+                self._refresh_running(sid)
+
+    async def _account_send_once(self, entry):
+        sid = entry["session"]
+        row = self.sessions[sid]
+        if entry.get("attachments"):
+            await self._settle_entry(
+                entry, error="账号会话暂不支持附件，请改发文字")
+            return
+        try:
+            credential = self._account_credential(row["account_id"])
+        except HTTPException as exc:
+            await self._settle_entry(entry, error=str(exc.detail))
+            return
+        timeout = self._config_float(
+            "headless_send_timeout", ACCOUNT_SEND_TIMEOUT_S, 1, 86400)
+        outcome = {}
+
+        def on_event(event):
+            kind = event.get("type")
+            if kind == "sent":
+                entry["status"] = "sent"
+                if not row.get("remote_created"):
+                    row["remote_created"] = True
+                self.schedule_save()
+            elif kind == "delta" and isinstance(event.get("text"), str):
+                text = event["text"]
+                room = REPLY_MAX - len(entry["accumulated"])
+                if room > 0:
+                    entry["accumulated"] += text[:room]
+                self.publish(sid, {"type": "delta", "id": entry["id"],
+                                   "text": text})
+                self.publish_event({
+                    "type": "message.delta", "session": sid,
+                    "channel_id": None, "muse_id": row["muse_id"],
+                    "muse_name": self._row_name(row),
+                    "account_id": row["account_id"], "mode": "account",
+                    "id": entry["id"], "text": text[:500],
+                    "text_length": len(text)})
+            elif kind == "done":
+                outcome["done"] = str(event.get("text") or "")
+            elif kind == "error":
+                outcome["error"] = event
+
+        request = {"type": "send", "id": entry["id"],
+                   "chat_id": row["remote_chat_id"],
+                   "text": entry["text"], "credential": credential,
+                   "ingress_host": INGRESS_HOST,
+                   "proxy": self._headless_proxy(),
+                   "timeout_ms": int(timeout * 1000)}
+        if not row.get("remote_created"):
+            request["create"] = True
+        try:
+            await self._worker_events(request, timeout + 30,
+                                      entry=entry, on_event=on_event)
+        except TimeoutError:
+            if entry["id"] in self.pending:
+                await self._settle_entry(entry, error=(
+                    "回复超时，可打开会话同步历史确认"
+                    if entry.get("status") == "sent"
+                    else "headless worker 超时，消息未确认发送"))
+            return
+        except HTTPException as exc:
+            if entry["id"] in self.pending:
+                await self._settle_entry(entry, error=str(exc.detail))
+            return
+        if entry["id"] not in self.pending:
+            return  # cancelled while the worker ran; cancel settled it
+        if "done" in outcome:
+            row["remote_created"] = True
+            await self._settle_entry(entry, final_text=outcome["done"],
+                                     notify=True)
+        elif "error" in outcome:
+            event = outcome["error"]
+            detail = str(event.get("error")
+                         or "headless worker 出错")[:500]
+            code = str(event.get("code") or "")
+            await self._settle_entry(
+                entry,
+                error="%s（%s）" % (detail, code) if code else detail,
+                notify=True)
+        else:
+            await self._settle_entry(
+                entry, error="headless worker 无最终回复", notify=True)
+
     async def _proxy_vnc_http(self, session, path):
         """noVNC static files from the local websockify, owner-gated."""
         import httpx
@@ -1524,6 +2387,8 @@ class MuseLink(Plugin):
         daemon's caps are unknowable, and "not online" is the
         actionable answer either way.
         """
+        if self._is_account(row):
+            raise HTTPException(501, "账号会话不支持文件浏览")
         if not self._scopes_for(row["muse_id"])["files"]:
             raise self._scope_denied(row["muse_id"], "files")
         websocket = self.connections.get(row["muse_id"])
@@ -1804,7 +2669,11 @@ class MuseLink(Plugin):
         return model if isinstance(model, dict) and model else None
 
     def _registry_rows(self):
-        ids = set(self.muses) | {r["muse_id"] for r in self.sessions.values()}
+        # Account rows carry a (possibly synthetic) muse_id for the
+        # store machinery; they are not Muses and never register one.
+        ids = set(self.muses) | {r["muse_id"]
+                                 for r in self.sessions.values()
+                                 if not self._is_account(r)}
         rows = []
         for muse_id in ids:
             row = self.muses.get(muse_id) or {}
@@ -1828,7 +2697,8 @@ class MuseLink(Plugin):
         to hello adopts (the single-Muse behaviour from before the registry).
         """
         main = self.sessions.get(MAIN_SESSION)
-        if main is not None and not main.get("archived"):
+        if main is not None and not main.get("archived") \
+                and not self._is_account(main):
             return main["muse_id"], main["muse_id"] in self.muses
         if len(self.muses) == 1:
             return next(iter(self.muses)), True
@@ -1841,13 +2711,16 @@ class MuseLink(Plugin):
         """First explicit Muse inherits sessions queued for the implicit default."""
         if muse_id == DEFAULT_MUSE or DEFAULT_MUSE in self.muses:
             return False
-        orphans = [r for r in self.sessions.values() if r["muse_id"] == DEFAULT_MUSE]
+        orphans = [r for r in self.sessions.values()
+                   if r["muse_id"] == DEFAULT_MUSE
+                   and not self._is_account(r)]
         if not orphans:
             return False
         for row in orphans:
             row["muse_id"] = muse_id
         for entry in self.queue:
-            if entry["muse_id"] == DEFAULT_MUSE:
+            if entry["muse_id"] == DEFAULT_MUSE \
+                    and not entry.get("account_id"):
                 entry["muse_id"] = muse_id
         return any(r["id"] == MAIN_SESSION for r in orphans)
 
@@ -2048,6 +2921,28 @@ class MuseLink(Plugin):
                     # Explicit share: absent in old state = shared (the
                     # pre-audit behaviour); revoking blocks relay only.
                     "shared": row.get("shared", True) is not False,
+                    # Account rows (absent in older state): mode plus
+                    # the account/remote addressing.  A mode without a
+                    # valid account_id degrades to an ordinary row.
+                    "mode": row.get("mode")
+                    if row.get("mode") in ("virtual", "side_chat",
+                                           "account")
+                    and (row.get("mode") != "account"
+                         or (isinstance(row.get("account_id"), str)
+                             and MUSE_ID.fullmatch(row["account_id"])))
+                    else None,
+                    "account_id": row.get("account_id")
+                    if isinstance(row.get("account_id"), str)
+                    and MUSE_ID.fullmatch(row["account_id"]) else None,
+                    "remote_chat_id": row.get("remote_chat_id")
+                    if isinstance(row.get("remote_chat_id"), str)
+                    and SID.fullmatch(row["remote_chat_id"]) else None,
+                    "remote_created": bool(row.get("remote_created")),
+                    "account_name": str(row.get("account_name") or "")[:TITLE_MAX]
+                    or None,
+                    "remote_updated_at": row.get("remote_updated_at")
+                    if isinstance(row.get("remote_updated_at"),
+                                  (int, float)) else None,
                 }
         for sid, rows in (raw.get("messages") or {}).items():
             if sid in self.sessions and isinstance(rows, list):
@@ -2064,21 +2959,31 @@ class MuseLink(Plugin):
             sid, pid = entry.get("session"), entry.get("id")
             if sid not in self.sessions or not isinstance(pid, str) or pid in self.pending:
                 continue
+            row = self.sessions[sid]
+            account = self._is_account(row)
+            status = entry.get("status") \
+                if entry.get("status") in ("queued", "sent") else "queued"
             restored = {
                 "id": pid, "session": sid,
-                "muse_id": self.sessions[sid]["muse_id"],
+                "muse_id": row["muse_id"],
+                "account_id": row.get("account_id") if account else None,
                 "text": str(entry.get("text") or ""),
                 "source": entry.get("source") or "chat",
                 "caller": entry.get("caller") or "",
                 # Sent-but-unfinished before a restart is re-dispatched on the
-                # next hello; the daemon dedupes by prompt id.
-                "status": "queued", "at": float(entry.get("at") or time.time()),
+                # next hello; the daemon dedupes by prompt id.  An account
+                # prompt already sent has no such dedupe: it settles as
+                # interrupted on resume instead of double-sending.
+                "status": status if account else "queued",
+                "interrupted": bool(account and status == "sent"),
+                "at": float(entry.get("at") or time.time()),
                 "seq": entry.get("seq") if isinstance(entry.get("seq"), int)
                        else self._alloc_seq(sid),
                 # Absent in pre-attachment state: a text-only prompt.
                 "attachments": clean_attachment_metas(
                     entry.get("attachments")),
                 "dispatched": False, "accumulated": "", "future": None,
+                "worker_proc": None, "worker_task": None,
             }
             self.queue.append(restored)
             self.pending[pid] = restored
@@ -2093,9 +2998,10 @@ class MuseLink(Plugin):
             "muses": self.muses,
             "sessions": self.sessions,
             "messages": self.messages,
-            "queue": [{k: e[k] for k in
-                       ("id", "session", "muse_id", "text", "source", "caller",
-                        "status", "at", "seq", "attachments")}
+            "queue": [{k: e.get(k) for k in
+                       ("id", "session", "muse_id", "account_id", "text",
+                        "source", "caller", "status", "at", "seq",
+                        "attachments")}
                       for e in self.queue],
             "next_seq": self.next_seq,
             "audit": self.audit[-AUDIT_MAX:],
@@ -2140,23 +3046,34 @@ class MuseLink(Plugin):
         self.save_task = asyncio.create_task(debounced())
 
     # -- sessions ----------------------------------------------------------
-    def _create_session(self, sid, title, muse_id, channel_id=None):
+    def _create_session(self, sid, title, muse_id, channel_id=None,
+                        mode=None, account_id=None, remote_chat_id=None,
+                        remote_created=False, account_name=None,
+                        remote_updated_at=None):
         row = {"id": sid, "muse_id": muse_id, "title": title[:TITLE_MAX],
                "created": time.time(), "archived": False, "running": False,
-               "channel_id": channel_id, "shared": True}
+               "channel_id": channel_id, "shared": True,
+               "mode": mode, "account_id": account_id,
+               "remote_chat_id": remote_chat_id,
+               "remote_created": bool(remote_created),
+               "account_name": account_name,
+               "remote_updated_at": remote_updated_at}
         self.sessions[sid] = row
         self.messages.setdefault(sid, [])
         self.next_seq.setdefault(sid, 1)
         self.publish_event({"type": "session.created", "session": sid,
                             "muse_id": muse_id,
-                            "muse_name": self._muse_name(muse_id),
+                            "muse_name": self._row_name(row),
                             "title": row["title"],
-                            "channel_id": channel_id})
+                            "channel_id": channel_id,
+                            "mode": self._row_mode(row),
+                            "account_id": account_id,
+                            "remote_chat_id": remote_chat_id})
         return row
 
     def _visible(self):
         rows = [r for r in self.sessions.values() if not r.get("archived")]
-        return sorted(rows, key=lambda r: (self._muse_name(r["muse_id"]),
+        return sorted(rows, key=lambda r: (self._row_name(r),
                                            r["id"] != MAIN_SESSION, r["created"]))
 
     def _blank(self, sid):
@@ -2167,13 +3084,16 @@ class MuseLink(Plugin):
         return {"id": row["id"], "title": row["title"],
                 "channel_id": row.get("channel_id"),
                 "muse_id": row["muse_id"],
-                "muse_name": self._muse_name(row["muse_id"]),
+                "muse_name": self._row_name(row),
+                "mode": self._row_mode(row),
+                "account_id": row.get("account_id"),
+                "remote_chat_id": row.get("remote_chat_id"),
                 "running": row["id"] in self.running_sids,
                 "blank": self._blank(row["id"]),
-                "online": self._is_online(row["muse_id"]),
-                "capabilities": self._caps_for(row["muse_id"]),
+                "online": self._row_online(row),
+                "capabilities": self._caps_for_row(row),
                 "shared": row.get("shared", True),
-                "model": self._model_for(row["muse_id"]),
+                "model": self._model_for_row(row),
                 "queued": sum(1 for e in self.pending.values()
                               if e["session"] == row["id"])}
 
@@ -2198,10 +3118,12 @@ class MuseLink(Plugin):
         return running
 
     def _state_frame(self, sid, label=None):
-        muse_id = self.sessions[sid]["muse_id"]
-        if not self._is_online(muse_id):
+        row = self.sessions[sid]
+        if not self._row_online(row):
+            offline = "账号 headless 未开启" if self._is_account(row) \
+                else OFFLINE_LABEL
             return {"type": "state", "running": False,
-                    "label": label if label is not None else OFFLINE_LABEL}
+                    "label": label if label is not None else offline}
         return {"type": "state", "running": sid in self.running_sids,
                 "label": label if label is not None else self.labels.get(sid, "")}
 
@@ -2212,7 +3134,9 @@ class MuseLink(Plugin):
         self.publish_event({"type": "session.state", "session": sid,
                             "channel_id": row.get("channel_id"),
                             "muse_id": row["muse_id"],
-                            "muse_name": self._muse_name(row["muse_id"]),
+                            "muse_name": self._row_name(row),
+                            "mode": self._row_mode(row),
+                            "account_id": row.get("account_id"),
                             "running": frame["running"],
                             "state": "running" if frame["running"] else "idle",
                             "label": frame["label"]})
@@ -2329,6 +3253,91 @@ class MuseLink(Plugin):
             yield item
 
     # -- prompts -------------------------------------------------------------
+    async def _settle_entry(self, entry, final_text=None, error=None,
+                            cancelled=False, notify=False,
+                            attachments=None, save_now=True):
+        """Settle one pending entry exactly once, whoever ends it.
+
+        Daemon done/error frames, a local cancel and the account
+        worker's done/error all land here, so the message store, SSE
+        publish, event stream, waiter and needs-you record cannot
+        drift between paths.  Returns False when the entry was
+        already settled (a duplicate frame, a cancel racing done).
+        """
+        sid = entry["session"]
+        if self.pending.get(entry["id"]) is not entry:
+            return False
+        self.pending.pop(entry["id"], None)
+        self.queue = [e for e in self.queue if e is not entry]
+        row = self.sessions.get(sid) or {}
+        if error is None:
+            message = {"seq": entry["seq"], "role": "assistant",
+                       "text": final_text if isinstance(final_text, str)
+                       else entry["accumulated"],
+                       "at": time.time(), "id": entry["id"]}
+            if attachments:
+                message["attachments"] = attachments
+        else:
+            message = {"seq": entry["seq"], "role": "assistant",
+                       "text": entry["accumulated"], "at": time.time(),
+                       "id": entry["id"], "error": error}
+        self._append_message(sid, message)
+        if not any(e["session"] == sid and e["dispatched"]
+                   for e in self.pending.values()):
+            # Settling ends the turn even if no state frame follows.
+            self.daemon_running.discard(sid)
+        self._refresh_running(sid)
+        if not any(e["session"] == sid for e in self.pending.values()):
+            self.labels[sid] = ""
+        self.publish(sid, {"type": "message", "message": message})
+        self.publish_event({
+            "type": "message.done", "session": sid,
+            "channel_id": row.get("channel_id"),
+            "muse_id": entry["muse_id"],
+            "muse_name": self._row_name(row) if row
+            else self._muse_name(entry["muse_id"]),
+            "mode": self._row_mode(row) if row else "virtual",
+            "account_id": entry.get("account_id"),
+            "id": entry["id"], "seq": message["seq"],
+            "text": "" if cancelled else message["text"][:500],
+            "text_length": 0 if cancelled else len(message["text"]),
+            **({"attachments": message["attachments"]}
+               if message.get("attachments") else {}),
+            **({"error": message["error"]} if "error" in message else {}),
+            **({"cancelled": True} if cancelled else {})})
+        if sid in self.sessions:
+            self.publish_state(sid)
+        waiter = entry.get("future")
+        if waiter is not None and not waiter.done():
+            if cancelled:
+                waiter.set_exception(HTTPException(409, "已取消"))
+            elif error is None:
+                waiter.set_result(message["text"])
+            else:
+                waiter.set_exception(HTTPException(502, error))
+        if notify and entry["source"] != "relay":
+            # Needs-you: a finished Muse turn lands in the same inbox
+            # history as pane completions (done/error), via the core
+            # callback when present.
+            notify_fn = getattr(self.ctx.services, "needs_you", None)
+            if notify_fn is not None:
+                try:
+                    title = "%s · %s" % (self._row_name(row),
+                                         row.get("title") or sid)
+                    summary = message.get("error") or message["text"][:200]
+                    await asyncio.to_thread(
+                        notify_fn, "muse:" + sid, title,
+                        "muse_error" if error is not None else "muse_done",
+                        summary)
+                except Exception:
+                    self.log.warning("muse: needs-you record failed",
+                                     exc_info=True)
+        if save_now:
+            await self.save_now()
+        else:
+            self.schedule_save()
+        return True
+
     async def submit(self, sid, text, source="chat", caller="",
                      prompt_id=None, waiter=None, attachments=None):
         """Persist the user message + queue entry, then dispatch if online.
@@ -2337,6 +3346,8 @@ class MuseLink(Plugin):
         ``attachments`` are resolved metas (see _resolve_receipts); they
         ride on the user message, the persisted queue entry and the
         prompt frame, so an offline prompt keeps them across restarts.
+        An account row never touches a daemon: its entry is settled by
+        a server-side headless worker task (see _run_account_send).
         """
         self.loop = asyncio.get_running_loop()
         pid = prompt_id or str(uuid4())
@@ -2349,11 +3360,17 @@ class MuseLink(Plugin):
         if not text.strip() and not attachments:
             raise HTTPException(422, "无效的消息")
         row = self.sessions[sid]
+        account = self._is_account(row)
+        if account and attachments:
+            raise HTTPException(422, "账号会话暂不支持附件，请改发文字")
+        # Daemon scopes gate daemon rows only; an account row's gate
+        # is the headless switches, checked when the worker spawns
+        # (a closed gate settles the turn with a visible error).
         scopes = self._scopes_for(row["muse_id"])
-        if source == "chat" and not scopes["chat"]:
+        if not account and source == "chat" and not scopes["chat"]:
             raise self._scope_denied(row["muse_id"], "chat")
         if source in ("relay", "delegate"):
-            if not scopes["delegate"]:
+            if not account and not scopes["delegate"]:
                 raise self._scope_denied(row["muse_id"], "delegate")
             if row.get("shared", True) is False:
                 raise HTTPException(
@@ -2364,7 +3381,10 @@ class MuseLink(Plugin):
         caller_muse = None
         if isinstance(caller, str) and caller.startswith("muse:"):
             caller_row = self.sessions.get(caller[5:])
-            caller_muse = caller_row["muse_id"] if caller_row else None
+            # An account session delegating out is the owner speaking
+            # through their own account, not a daemon Muse.
+            if caller_row and not self._is_account(caller_row):
+                caller_muse = caller_row["muse_id"]
         elif isinstance(caller, str) and caller in self.muses:
             caller_muse = caller
         if caller_muse and caller_muse != row["muse_id"] \
@@ -2377,21 +3397,26 @@ class MuseLink(Plugin):
             user["attachments"] = attachments
         self._append_message(sid, user)
         entry = {"id": pid, "session": sid, "muse_id": row["muse_id"],
+                 "account_id": row.get("account_id") if account else None,
                  "text": text, "source": source, "caller": caller,
                  "status": "queued", "at": now,
                  "seq": self._alloc_seq(sid), "dispatched": False,
                  "attachments": attachments or [],
-                 "accumulated": "", "future": waiter}
+                 "accumulated": "", "future": waiter,
+                 "worker_proc": None, "worker_task": None}
         self.queue.append(entry)
         self.pending[pid] = entry
         await self.save_now()  # the user message is durable before anyone sees it
         self.publish(sid, {"type": "message", "message": user})
-        dispatched = await self._dispatch(entry)
-        self.publish_state(sid, None if dispatched or row["muse_id"] in self.connections
+        dispatched = self._dispatch_account(entry) if account \
+            else await self._dispatch(entry)
+        self.publish_state(sid, None if dispatched or self._row_online(row)
                            else QUEUED_LABEL)
         return {"queued": not dispatched, "id": pid}
 
     async def _dispatch(self, entry):
+        if entry.get("account_id"):
+            return False  # account entries settle via the worker task
         muse_id = entry["muse_id"]
         websocket = self.connections.get(muse_id)
         if websocket is None:
@@ -2420,9 +3445,11 @@ class MuseLink(Plugin):
         return True
 
     def _queue_items(self, sid):
-        channel_id = (self.sessions.get(sid) or {}).get("channel_id")
+        row = self.sessions.get(sid) or {}
         return [{"id": e["id"], "text": e["text"][:500],
-                 "channel_id": channel_id,
+                 "channel_id": row.get("channel_id"),
+                 "mode": self._row_mode(row) if row else "virtual",
+                 "account_id": e.get("account_id"),
                  "status": "running" if e["dispatched"] else "queued",
                  "source": e["source"], "at": e["at"],
                  "attachments": e.get("attachments") or []}
@@ -2433,14 +3460,31 @@ class MuseLink(Plugin):
 
         A not-yet-dispatched entry settles locally; a dispatched one
         also gets a cancel frame so the daemon drops its bridge files.
+        An account entry's worker is killed instead (the remote turn
+        may still finish; a later history sync shows the truth).
         Either way the turn ends as an error message (已取消) through
-        the same path a daemon error takes, so every reader settles
-        identically and no waiter hangs."""
+        the same settle path, so every reader settles identically and
+        no waiter hangs."""
         entry = self.pending.get(pid)
         if entry is None or entry["session"] != sid:
             raise HTTPException(404, "没有这个排队消息")
+        if entry.get("account_id"):
+            proc = entry.get("worker_proc")
+            if proc is not None and proc.returncode is None:
+                # Killing the worker ends its stream; the send task
+                # then observes the settled entry and exits.  The
+                # task itself is only cancelled while it is still
+                # queued (no worker yet), so a settle already in
+                # flight is never interrupted mid-save.
+                with suppress(ProcessLookupError):
+                    proc.kill()
+            else:
+                task = entry.get("worker_task")
+                if task is not None and not task.done():
+                    task.cancel()
         websocket = self.connections.get(entry["muse_id"])
-        if entry["dispatched"] and websocket is not None:
+        if not entry.get("account_id") and entry["dispatched"] \
+                and websocket is not None:
             frame = {"type": "cancel", "session": sid, "id": pid}
             channel_id = (self.sessions.get(sid) or {}).get("channel_id")
             if channel_id:
@@ -2454,32 +3498,7 @@ class MuseLink(Plugin):
         # finds no pending entry and stays quiet via settled_ids.
         self.settled_ids.append(pid)
         del self.settled_ids[:-200]
-        self.pending.pop(pid, None)
-        self.queue = [e for e in self.queue if e is not entry]
-        message = {"seq": entry["seq"], "role": "assistant",
-                   "text": entry["accumulated"], "at": time.time(),
-                   "id": pid, "error": "已取消"}
-        self._append_message(sid, message)
-        if not any(e["session"] == sid and e["dispatched"]
-                   for e in self.pending.values()):
-            self.daemon_running.discard(sid)
-        self._refresh_running(sid)
-        if not any(e["session"] == sid for e in self.pending.values()):
-            self.labels[sid] = ""
-        self.publish(sid, {"type": "message", "message": message})
-        self.publish_event({"type": "message.done", "session": sid,
-                            "channel_id": (self.sessions.get(sid) or {})
-                            .get("channel_id"),
-                            "muse_id": entry["muse_id"],
-                            "muse_name": self._muse_name(entry["muse_id"]),
-                            "id": pid, "seq": message["seq"],
-                            "text": "", "text_length": 0,
-                            "error": "已取消", "cancelled": True})
-        self.publish_state(sid)
-        waiter = entry.get("future")
-        if waiter is not None and not waiter.done():
-            waiter.set_exception(HTTPException(409, "已取消"))
-        await self.save_now()
+        await self._settle_entry(entry, error="已取消", cancelled=True)
         return {"cancelled": True, "id": pid}
 
     async def ask(self, sid, text, timeout):
@@ -2522,10 +3541,13 @@ class MuseLink(Plugin):
                 "title": row["title"], "session_id": sid,
                 "channel_id": row.get("channel_id"),
                 "muse_id": row["muse_id"],
-                "muse_name": self._muse_name(row["muse_id"]),
+                "muse_name": self._row_name(row),
+                "mode": self._row_mode(row),
+                "account_id": row.get("account_id"),
+                "remote_chat_id": row.get("remote_chat_id"),
                 "active": sid in self.running_sids,
-                "capabilities": self._caps_for(row["muse_id"]),
-                "model": self._model_for(row["muse_id"])}
+                "capabilities": self._caps_for_row(row),
+                "model": self._model_for_row(row)}
 
     def transcript(self, sid, limit=300):
         """Share/handoff snapshot: the message store in transcript shape."""
@@ -2551,10 +3573,12 @@ class MuseLink(Plugin):
         row = self.sessions.get(sid)
         if row is None or row.get("archived"):
             raise HTTPException(404, "没有这个 Muse 对话（可能已归档）")
-        name = self._muse_name(row["muse_id"])
+        name = self._row_name(row)
         pane = dict(id=ref, provider="muse", command="muse", title=row["title"],
                     active=sid in self.running_sids,
                     channel_id=row.get("channel_id"),
+                    mode=self._row_mode(row),
+                    account_id=row.get("account_id"),
                     muse_id=row["muse_id"], muse_name=name)
         return self.courier, sid, pane, name
 
@@ -2578,32 +3602,87 @@ class MuseLink(Plugin):
             number = numbers.get("muse:" + row["id"])
             if not number:
                 continue
-            name = self._muse_name(row["muse_id"])
+            name = self._row_name(row)
             title = row["title"] if row["title"] == name else "%s · %s" % (name, row["title"])
             peers.append(dict(
                 id="muse:" + row["id"], number=number, handle="#%s" % number,
                 host_name=name, target=name, provider="muse",
                 channel_id=row.get("channel_id"),
+                mode=self._row_mode(row),
+                account_id=row.get("account_id"),
                 muse_id=row["muse_id"], muse_name=name,
-                status=("offline" if not self._is_online(row["muse_id"]) else
+                status=("offline" if not self._row_online(row) else
                         "working" if row["id"] in self.running_sids else "idle"),
                 path="", title=title))
         return peers
 
     async def with_chat_sessions(self, snapshot):
-        """Decorate the owner-facing directory only: one chat_hosts row per
-        Muse, appended after any row dsh already added. Pure memory after
-        the first number lookup."""
+        """Decorate the owner-facing directory only: one chat_hosts row
+        per Muse, then one per headless account (``muse-account:<id>``,
+        icon ``muse``) holding that account's side chats, appended
+        after any row dsh already added.  Pure memory after the first
+        number lookup; the read also drives the throttled background
+        account sync and resumes any account queue left by a restart.
+        """
         if not self.enabled() or not self.configured():
             return snapshot
+        self._maybe_background_sync()
+        self._resume_account_queue()
         rows = self._visible()
         numbers = await self._numbers(["muse:" + r["id"] for r in rows])
         registry = self._registry_rows()
-        if not registry:
-            registry = [{"id": DEFAULT_MUSE, "name": "Muse", "online": False,
-                         "last_seen": 0, "capabilities": {}}]
+        account_ids = []
+        for account in self.accounts.list():
+            account_ids.append(account["id"])
+        for row in rows:
+            if self._is_account(row) \
+                    and row["account_id"] not in account_ids:
+                account_ids.append(row["account_id"])
+        account_hosts = []
+        for account_id in account_ids:
+            account = self.accounts.get(account_id)
+            sessions_rows = [r for r in rows if self._is_account(r)
+                             and r["account_id"] == account_id]
+            if not sessions_rows and not (
+                    account and account["enabled"]
+                    and account["headless_enabled"]):
+                continue
+            name = self._account_name(
+                account_id, sessions_rows[0] if sessions_rows else None)
+            state = self.account_sync.get(account_id) or {}
+            sessions = [dict(id="muse:" + r["id"], session="muse",
+                             title=r["title"], command="muse",
+                             **({"number": numbers["muse:" + r["id"]]}
+                                if numbers.get("muse:" + r["id"]) else {}),
+                             provider="muse", target=name, path="",
+                             workspace=name,
+                             workspace_id="muse-account:" + account_id,
+                             channel_id=None,
+                             muse_id=r["muse_id"], muse_name=name,
+                             mode="account", account_id=account_id,
+                             remote_chat_id=r.get("remote_chat_id"),
+                             active=r["id"] in self.running_sids,
+                             managed=True,
+                             capabilities=self._caps_for_row(r),
+                             model=self._model_for_row(r))
+                        for r in sessions_rows]
+            account_hosts.append(dict(
+                id="muse-account:" + account_id, name=name, kind="chat",
+                icon="muse", account_id=account_id, mode="account",
+                status="online" if self._account_online(account_id)
+                else "offline",
+                last_sync_at=state.get("last_ok"),
+                sync_error=state.get("error"),
+                panes=[], chat_sessions=sessions))
+        account_hosts.sort(key=lambda h: (h["name"], h["account_id"]))
+        if not registry and not account_hosts:
+            registry = [{"id": DEFAULT_MUSE, "name": "Muse",
+                         "online": False, "last_seen": 0,
+                         "capabilities": {}}]
         hosts = [h for h in (snapshot.get("chat_hosts") or [])
-                 if h.get("id") != "muse" and not str(h.get("id", "")).startswith("muse:")]
+                 if h.get("id") != "muse"
+                 and not str(h.get("id", "")).startswith("muse:")
+                 and not str(h.get("id", "")).startswith("muse-account:")]
         for muse in registry:
             muse_id, name = muse["id"], muse["name"]
             sessions = [dict(id="muse:" + r["id"], session="muse", title=r["title"],
@@ -2614,13 +3693,17 @@ class MuseLink(Plugin):
                              workspace=name, workspace_id="muse:" + muse_id,
                              channel_id=r.get("channel_id"),
                              muse_id=muse_id, muse_name=name,
+                             mode=self._row_mode(r),
+                             account_id=None,
                              active=r["id"] in self.running_sids, managed=True,
                              capabilities=self._caps_for(muse_id),
                              model=self._model_for(muse_id))
-                        for r in rows if r["muse_id"] == muse_id]
+                        for r in rows if r["muse_id"] == muse_id
+                        and not self._is_account(r)]
             hosts.append(dict(id="muse:" + muse_id, name=name, kind="chat",
                               status="online" if muse["online"] else "offline",
                               panes=[], chat_sessions=sessions))
+        hosts.extend(account_hosts)
         return dict(snapshot, chat_hosts=hosts)
 
     # -- the daemon links ------------------------------------------------------
@@ -2722,7 +3805,9 @@ class MuseLink(Plugin):
             with suppress(Exception):
                 await previous.close(code=4409)
         try:
-            queued = [e for e in self.queue if e["muse_id"] == muse_id]
+            queued = [e for e in self.queue
+                      if e["muse_id"] == muse_id
+                      and not e.get("account_id")]
             async with self.send_lock:
                 await websocket.send_json({
                     "type": "hello_ok", "queued": len(queued),
@@ -2738,7 +3823,8 @@ class MuseLink(Plugin):
                 if entry["id"] in self.pending and not await self._dispatch(entry):
                     break
             for row in self._visible():
-                if row["muse_id"] == muse_id:
+                if row["muse_id"] == muse_id \
+                        and not self._is_account(row):
                     self.publish_state(row["id"])
             watchdog = asyncio.get_running_loop().call_later(
                 self._heartbeat_timeout(),
@@ -2799,12 +3885,14 @@ class MuseLink(Plugin):
                 # On heartbeat expiry last_seen is the evidence (when
                 # the daemon was last actually heard from); keep it.
                 registry["last_seen"] = time.time()
-        rows = [r for r in self.sessions.values() if r["muse_id"] == muse_id]
+        rows = [r for r in self.sessions.values()
+                if r["muse_id"] == muse_id and not self._is_account(r)]
         for row in rows:
             self.daemon_running.discard(row["id"])
             self.running_sids.discard(row["id"])
         for entry in self.queue:
-            if entry["muse_id"] == muse_id:
+            if entry["muse_id"] == muse_id \
+                    and not entry.get("account_id"):
                 entry["dispatched"] = False
                 entry["status"] = "queued"
         self.publish_event({"type": "muse.offline", "muse_id": muse_id,
@@ -2899,9 +3987,10 @@ class MuseLink(Plugin):
         if row is None:
             await self._frame_error(websocket, "unknown_session", frame)
             return
-        if row["muse_id"] != muse_id:
-            # A Muse only speaks for its own sessions; say so on the
-            # wire instead of dropping the frame silently.
+        if row["muse_id"] != muse_id or self._is_account(row):
+            # A Muse only speaks for its own sessions (account rows
+            # settle via the server worker, never a daemon); say so on
+            # the wire instead of dropping the frame silently.
             await self._frame_error(websocket, "cross_muse_frame", frame)
             return
         # Channel binding is strict both ways: a bound session's
@@ -2937,88 +4026,38 @@ class MuseLink(Plugin):
             self.publish_event({"type": "message.delta", "session": sid,
                                 "channel_id": row.get("channel_id"),
                                 "muse_id": muse_id,
-                                "muse_name": self._muse_name(muse_id),
+                                "muse_name": self._row_name(row),
+                                "mode": self._row_mode(row),
+                                "account_id": row.get("account_id"),
                                 "id": entry["id"], "text": text[:500],
                                 "text_length": len(text)})
         elif kind in ("done", "error"):
-            entry = self.pending.pop(frame.get("id"), None)
+            entry = self.pending.get(frame.get("id"))
             if entry is None or entry["session"] != sid:
-                if entry is not None:
-                    self.pending[entry["id"]] = entry
                 # A duplicate settle after a local cancel is expected
                 # and stays quiet; anything else gets an error code.
                 if frame.get("id") not in self.settled_ids:
                     await self._frame_error(websocket, "unknown_prompt",
                                             frame)
                 return
-            self.queue = [e for e in self.queue if e is not entry]
             if kind == "done":
                 text = frame.get("text")
-                final = text if isinstance(text, str) else entry["accumulated"]
+                final = text if isinstance(text, str) \
+                    else entry["accumulated"]
                 # Agent attachments: only ids stored under this session
                 # with matching size/sha256 are mounted; anything else
                 # is dropped with a visible notice, never silently.
                 accepted, rejected = self._done_attachments(
                     sid, frame.get("attachments"))
-                message = {"seq": entry["seq"], "role": "assistant",
-                           "text": self._with_rejected_notice(
-                               final, rejected),
-                           "at": time.time(), "id": entry["id"]}
-                if accepted:
-                    message["attachments"] = accepted
+                await self._settle_entry(
+                    entry,
+                    final_text=self._with_rejected_notice(final, rejected),
+                    notify=True, attachments=accepted or None,
+                    save_now=False)
             else:
                 error = str(frame.get("error") or "Muse 出错")[:2000]
-                message = {"seq": entry["seq"], "role": "assistant",
-                           "text": entry["accumulated"], "at": time.time(),
-                           "id": entry["id"], "error": error}
-            self._append_message(sid, message)
-            if not any(e["session"] == sid and e["dispatched"]
-                       for e in self.pending.values()):
-                # done/error ends the turn even if the daemon's state frame
-                # saying so never arrives.
-                self.daemon_running.discard(sid)
-            self._refresh_running(sid)
-            if not any(e["session"] == sid for e in self.pending.values()):
-                self.labels[sid] = ""
-            self.publish(sid, {"type": "message", "message": message})
-            self.publish_event({"type": "message.done", "session": sid,
-                                "channel_id": row.get("channel_id"),
-                                "muse_id": muse_id,
-                                "muse_name": self._muse_name(muse_id),
-                                "id": entry["id"], "seq": message["seq"],
-                                "text": message["text"][:500],
-                                "text_length": len(message["text"]),
-                                **({"attachments": message["attachments"]}
-                                   if message.get("attachments") else {}),
-                                **({"error": message["error"]}
-                                   if "error" in message else {})})
-            self.publish_state(sid)
-            # Needs-you: a finished Muse turn lands in the same inbox
-            # history as pane completions (done/error), via the core
-            # callback when present. No new polling: the drawer reads
-            # the inbox it already reads.
-            notify = getattr(self.ctx.services, "needs_you", None)
-            if notify is not None and entry["source"] != "relay":
-                try:
-                    title = "%s · %s" % (self._muse_name(muse_id),
-                                         self.sessions[sid]["title"])
-                    summary = (message.get("error")
-                               or message["text"][:200])
-                    await asyncio.to_thread(
-                        notify, "muse:" + sid, title,
-                        "muse_error" if kind == "error" else "muse_done",
-                        summary)
-                except Exception:
-                    self.log.warning("muse: needs-you record failed",
-                                     exc_info=True)
-            waiter = entry.get("future")
-            if waiter is not None and not waiter.done():
-                if kind == "done":
-                    waiter.set_result(message["text"])
-                else:
-                    waiter.set_exception(HTTPException(502, message["error"]))
-            self.schedule_save()
-
+                await self._settle_entry(entry, error=error, notify=True,
+                                         save_now=False)
 
     def _channel_created(self, muse_id, frame):
         channel_id = frame.get("channel_id")

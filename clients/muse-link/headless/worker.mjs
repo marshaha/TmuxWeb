@@ -3,13 +3,27 @@
 // The daemon spawns this per prompt (default OFF; see daemon.py
 // MUSE_HEADLESS_ENABLED).  Protocol:
 //   stdin  one line: {type:"send", id, chat_id, text, credential,
-//                     ingress_host, proxy?, timeout_ms?, poll_ms?}
+//                     ingress_host, proxy?, timeout_ms?, poll_ms?,
+//                     create?}  -- create: chat_id is a fresh uuid the
+//                     server pre-allocated; chat.stream creates the
+//                     side chat on this first send (same wire shape
+//                     as createSideChat), so no history baseline.
 //          or      {type:"probe", credential, ingress_host, proxy?}
+//          or      {type:"list", credential, ingress_host, proxy?}
+//          or      {type:"history", chat_id, credential,
+//                     ingress_host, proxy?}
 //   stdout lines:    {type:"sent"}                 -- prompt accepted
 //                    {type:"delta", text}          -- reply increment
 //                    {type:"done", text}           -- final reply
 //                    {type:"probe_result", state, detail}
+//                    {type:"list_result", sessions:[{session_id,
+//                     title, created_at?, updated_at?}]}
+//                    {type:"history_result", chat_id, messages:
+//                     [{id, role, text, at?}]}
 //                    {type:"error", phase, code, error}
+// list/history never send a prompt, so their failures are always
+// phase "pre_send".  Credentials arrive on stdin only and are never
+// echoed on stdout/stderr.
 // phase is the daemon's fallback contract: "pre_send" means the
 // prompt provably never reached Muse, so the daemon may fall back
 // to the hook inbox; "post_send" means it may have been delivered,
@@ -132,7 +146,11 @@ export async function runSend(request, coreFactory, sleep = defaultSleep) {
   }
   const chatId = request.chat_id;
   let baseline = new Set();
-  try {
+  if (request.create) {
+    // First send into a pre-allocated uuid: the chat does not exist
+    // yet, so there is no history to baseline (and asking would fail
+    // the send pre-send).  Every assistant message is new.
+  } else try {
     const before = await client.history(chatId);
     baseline = new Set((before || []).map((m) => String(m.id)));
   } catch (error) {
@@ -193,6 +211,153 @@ export async function runSend(request, coreFactory, sleep = defaultSleep) {
     return 2;
   } catch (error) {
     fail("post_send", "capture_failed", error?.message || error);
+    await closeQuietly(client);
+    return 2;
+  }
+}
+
+
+async function connectClient(request, coreFactory) {
+  // Shared connect for list/history: same ingress whitelist and
+  // proxy resolution as send/probe.  Throws {code, message}; the
+  // caller turns it into a pre_send error line.
+  const ingress = request.ingress_host || INGRESS_HOST;
+  if (ingress !== INGRESS_HOST) {
+    const error = new Error(`ingress 白名单仅 ${INGRESS_HOST}`);
+    error.code = "ingress_not_allowed";
+    throw error;
+  }
+  if (!coreFactory) {
+    const error = new Error(
+      "headless Noise core 未 vendor（见 headless/vendor/README.md）");
+    error.code = "core_missing";
+    throw error;
+  }
+  let client;
+  try {
+    client = await coreFactory({
+      credential: request.credential,
+      ingressHost: ingress,
+      proxy: request.proxy || process.env.HTTPS_PROXY
+        || process.env.https_proxy || undefined,
+    });
+    if (client.connect) await client.connect();
+  } catch (error) {
+    if (!error.code) error.code = "connect_failed";
+    await closeQuietly(client);
+    throw error;
+  }
+  return client;
+}
+
+function sessionTitle(session) {
+  for (const key of ["title", "name", "display_title", "subject"]) {
+    const value = session?.[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+function sessionStamp(session, keys) {
+  for (const key of keys) {
+    const value = session?.[key];
+    if (typeof value === "number" && value > 0) return value;
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+export function normalizeSessions(sessions) {
+  const rows = [];
+  const seen = new Set();
+  for (const session of sessions || []) {
+    if (!session || typeof session !== "object") continue;
+    const id = session.session_id ?? session.id ?? session.chat_id;
+    if (typeof id !== "string" || !id.trim() || seen.has(id)) continue;
+    seen.add(id);
+    const row = { session_id: id, title: sessionTitle(session) };
+    const created = sessionStamp(session,
+      ["created_at", "createdAt", "created"]);
+    const updated = sessionStamp(session,
+      ["updated_at", "updatedAt", "last_message_at", "lastMessageAt",
+       "modified_at", "modifiedAt"]);
+    if (created !== undefined) row.created_at = created;
+    if (updated !== undefined) row.updated_at = updated;
+    rows.push(row);
+  }
+  return rows;
+}
+
+export async function runList(request, coreFactory) {
+  let client;
+  try {
+    client = await connectClient(request, coreFactory);
+    if (typeof client.listSideChats !== "function") {
+      fail("pre_send", "list_unsupported",
+           "headless core 不支持 listSideChats");
+      await closeQuietly(client);
+      return 2;
+    }
+    const sessions = await client.listSideChats();
+    emit({ type: "list_result", sessions: normalizeSessions(sessions) });
+    await closeQuietly(client);
+    return 0;
+  } catch (error) {
+    fail("pre_send", error?.code || "list_failed",
+         error?.message || error);
+    await closeQuietly(client);
+    return 2;
+  }
+}
+
+function messageRole(message) {
+  if (isAssistant(message)) return "assistant";
+  const name = message?.event_name || message?.type;
+  if (name === "message.user") return "user";
+  const role = String(message?.role || message?.author
+    || message?.payload?.role || message?.message?.role || "")
+    .toLowerCase();
+  return role === "user" || role === "human" ? "user" : null;
+}
+
+export function normalizeHistory(messages) {
+  const rows = [];
+  for (const message of messages || []) {
+    if (!message || typeof message !== "object") continue;
+    const role = messageRole(message);
+    const text = messageText(message);
+    if (!role || !text) continue;
+    const row = {
+      id: String(message.id ?? message.message_id
+                 ?? message.event_id ?? ""),
+      role, text,
+    };
+    const at = sessionStamp(message,
+      ["created_at", "createdAt", "timestamp", "at", "ts",
+       "finished_at", "finishedAt"]);
+    if (at !== undefined) row.at = at;
+    rows.push(row);
+  }
+  return rows;
+}
+
+export async function runHistory(request, coreFactory) {
+  const chatId = request.chat_id;
+  if (typeof chatId !== "string" || !chatId.trim()) {
+    fail("pre_send", "bad_request", "history 需要 chat_id");
+    return 2;
+  }
+  let client;
+  try {
+    client = await connectClient(request, coreFactory);
+    const messages = await client.history(chatId);
+    emit({ type: "history_result", chat_id: chatId,
+           messages: normalizeHistory(messages) });
+    await closeQuietly(client);
+    return 0;
+  } catch (error) {
+    fail("pre_send", error?.code || "history_failed",
+         error?.message || error);
     await closeQuietly(client);
     return 2;
   }
@@ -262,9 +427,18 @@ async function main() {
     fail("pre_send", "core_invalid", error?.message || error);
     process.exit(2);
   }
-  const code = request.type === "probe"
-    ? await runProbe(request, factory)
-    : await runSend(request, factory);
+  let code;
+  if (request.type === "probe") code = await runProbe(request, factory);
+  else if (request.type === "list") code = await runList(request, factory);
+  else if (request.type === "history") {
+    code = await runHistory(request, factory);
+  } else if (request.type === "send" || request.type === undefined) {
+    code = await runSend(request, factory);
+  } else {
+    fail("pre_send", "bad_request",
+         `未知 worker 请求类型: ${String(request.type).slice(0, 40)}`);
+    code = 2;
+  }
   process.exit(code);
 }
 
