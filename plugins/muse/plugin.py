@@ -94,6 +94,10 @@ from plugins.muse.accounts import (
     AccountError, AccountStore, INGRESS_HOST, validate_credential)
 from plugins.muse.browser_login import (
     BrowserLoginError, BrowserLoginManager, is_tailnet_client)
+from plugins.muse.headless_login import (
+    DEFAULT_TIMEOUT_MS as HEADLESS_LOGIN_TIMEOUT_MS,
+    HeadlessLoginError, HeadlessLoginManager, find_chrome_path,
+    validate_login_credential)
 from plugins.muse.files import (
     FILE_FRAME_CHUNK_BYTES, FILE_MAX_BYTES, OFFLINE_DETAIL,
     UNSUPPORTED_DETAIL, FileUploads, clean_list_data, clean_name,
@@ -323,6 +327,22 @@ class BrowserLoginExport(BaseModel):
     account_id: str | None = Field(default=None, max_length=64)
 
 
+class HeadlessLoginStart(BaseModel):
+    name: str = Field(default="", max_length=TITLE_MAX)
+    # Email or phone the one-time code is sent to.  Forwarded to the
+    # login worker on stdin only; never logged/audited/persisted.
+    identifier: str = Field(min_length=1, max_length=254)
+    muse_id: str | None = Field(default=None, max_length=64)
+    # Re-login: success replaces this account's credential in place
+    # instead of creating a new account row.
+    account_id: str | None = Field(default=None, max_length=64)
+
+
+class HeadlessLoginOtp(BaseModel):
+    code: str = Field(default="", max_length=32)
+    otp: str = Field(default="", max_length=32)
+
+
 class Courier:
     """What the relay needs from a pane, for a chat that has no terminal: deliver one message."""
 
@@ -396,6 +416,19 @@ class MuseLink(Plugin):
             runtime=ctx.config.get("browser_login_runtime") or None,
             proxy=str(ctx.config.get("browser_login_proxy")
                       or "http://host.docker.internal:7890"))
+        try:
+            login_timeout_ms = int(ctx.config.get(
+                "headless_login_timeout_ms") or HEADLESS_LOGIN_TIMEOUT_MS)
+        except (TypeError, ValueError):
+            login_timeout_ms = HEADLESS_LOGIN_TIMEOUT_MS
+        self.headless_login = HeadlessLoginManager(
+            worker_cmd=self._headless_login_worker_cmd,
+            proxy_for=self._headless_proxy,
+            chrome_path=lambda: find_chrome_path(
+                ctx.config.get("headless_login_chrome_path")),
+            on_done=self._headless_login_done,
+            on_event=self._headless_login_event,
+            timeout_ms=max(1000, login_timeout_ms))
         self.attachments = AttachmentStore(self.data_dir)
         self.uploads = AttachmentUploads()
         self._load()
@@ -1021,6 +1054,12 @@ class MuseLink(Plugin):
             owner(request)
             return {"settings": self.accounts.get_settings(),
                     "browser_login": self.browser_login.status(),
+                    "headless_login": {
+                        "available": bool(
+                            self._headless_login_worker_cmd()
+                            and find_chrome_path(self.ctx.config.get(
+                                "headless_login_chrome_path"))),
+                    },
                     "ingress_host": INGRESS_HOST,
                     "accounts": len(self.accounts.list())}
 
@@ -1235,6 +1274,68 @@ class MuseLink(Plugin):
                                    token: str = ""):
             await self._proxy_vnc_ws(websocket, session_id, token)
 
+        # -- headless login (identifier + one-time code) -----------------
+        # No browser surface and no tailnet gate: the same owner +
+        # chat-write auth as credential import, because the result
+        # lands in the same encrypted store.  Identifier/code ride
+        # the request body into the worker's stdin and nowhere else.
+        @ctx.app.post("/api/muse/headless-login/start", status_code=201)
+        async def headless_login_start(request: Request,
+                                       body: HeadlessLoginStart):
+            chat_write(request)
+            identifier = body.identifier.strip()
+            if not identifier or any(ch.isspace() for ch in identifier):
+                raise HTTPException(422, "identifier 无效")
+            if body.muse_id and not MUSE_ID.fullmatch(body.muse_id):
+                raise HTTPException(422, "无效的 muse_id")
+            if body.account_id:
+                account_or_404(body.account_id)
+                account_id, relogin = body.account_id, True
+            else:
+                # Pre-allocate the row id so the exported credential's
+                # accountId and the account row agree.
+                account_id, relogin = "acct-" + uuid4().hex[:12], False
+            try:
+                session = await self.headless_login.start(
+                    name=body.name, identifier=identifier,
+                    account_id=account_id, relogin=relogin,
+                    muse_id=body.muse_id)
+            except HeadlessLoginError as exc:
+                raise HTTPException(exc.status, exc.detail)
+            await self.save_now()
+            return session
+
+        @ctx.app.get("/api/muse/headless-login/{session_id}")
+        @ctx.app.get("/api/muse/headless-login/{session_id}/status")
+        async def headless_login_status(request: Request,
+                                        session_id: str):
+            owner(request)
+            session = self.headless_login.get(session_id)
+            if session is None:
+                raise HTTPException(404, "headless 登录会话不存在或已过期")
+            return session
+
+        @ctx.app.post("/api/muse/headless-login/{session_id}/otp")
+        async def headless_login_otp(request: Request, session_id: str,
+                                     body: HeadlessLoginOtp):
+            chat_write(request)
+            try:
+                return await self.headless_login.submit_otp(
+                    session_id, body.code or body.otp)
+            except HeadlessLoginError as exc:
+                raise HTTPException(exc.status, exc.detail)
+
+        @ctx.app.post("/api/muse/headless-login/{session_id}/cancel")
+        async def headless_login_cancel(request: Request,
+                                        session_id: str):
+            chat_write(request)
+            try:
+                session = await self.headless_login.cancel(session_id)
+            except HeadlessLoginError as exc:
+                raise HTTPException(exc.status, exc.detail)
+            await self.save_now()
+            return session
+
         # -- daemon headless credential fetch (link-token auth) ----------
         @ctx.app.get("/api/muse/link/accounts/{account_id}")
         async def link_account(request: Request, account_id: str):
@@ -1446,6 +1547,58 @@ class MuseLink(Plugin):
         if node and worker.is_file():
             return [node, str(worker)]
         return None
+
+    def _headless_login_worker_cmd(self):
+        configured = self.ctx.config.get("headless_login_worker")
+        if isinstance(configured, (list, tuple)) and configured:
+            return [str(part) for part in configured]
+        if isinstance(configured, str) and configured:
+            return configured.split()
+        node = shutil.which("node")
+        worker = (Path(__file__).resolve().parents[2]
+                  / "clients" / "muse-link" / "headless"
+                  / "login-worker.mjs")
+        if node and worker.is_file():
+            return [node, str(worker)]
+        return None
+
+    def _headless_login_done(self, session, credential):
+        """Persist a finished login; returns the public account row.
+
+        Runs in the manager's reader task.  The credential is
+        validated (gateway whitelist etc.) before it touches the
+        store; identifier/code are not part of the session and
+        cannot leak through here.
+        """
+        credential = validate_login_credential(credential)
+        if session.get("relogin"):
+            fields = {"credential": credential,
+                      "source": "headless_login"}
+            if session.get("name"):
+                fields["name"] = session["name"]
+            row = self.accounts.patch(session["account_id"], fields)
+            if row is None:
+                raise AccountError(404, "Muse 账号不存在")
+        else:
+            row = self.accounts.create(
+                credential, name=session.get("name") or "",
+                muse_id=session.get("muse_id"),
+                account_id=session["account_id"],
+                source="headless_login", headless_enabled=True)
+        self.loop = asyncio.get_running_loop()
+        self._maybe_background_sync()
+        return row
+
+    def _headless_login_event(self, action, session, detail):
+        # Audit detail is built by the manager from ids/state only;
+        # identifier and code never enter it.
+        account = self.accounts.row(session.get("account_id") or "") \
+            or {}
+        self._audit(action,
+                    muse_id=session.get("muse_id")
+                    or account.get("muse_id"),
+                    detail=detail)
+        self.schedule_save()
 
     async def _worker_probe(self, credential, account_id=None):
         """Spawn worker.mjs {type:"probe"}; credential on stdin only."""
