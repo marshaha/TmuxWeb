@@ -1,0 +1,181 @@
+import Foundation
+
+// Muse headless accounts (plugins/muse accounts API). Credentials
+// are write-only: every response shape here is the redacted public
+// account row, and the import payload is built by the login-export
+// bridge and sent straight to the server (never persisted locally).
+
+struct MuseAccount: Decodable, Identifiable, Hashable {
+    var id: String
+    var name: String
+    var museId: String?
+    var enabled: Bool
+    var headlessEnabled: Bool
+    var source: String
+    var fingerprint: String
+    var cookieCount: Int
+    var lastProbeState: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, source, fingerprint
+        case museId = "muse_id"
+        case enabled
+        case headlessEnabled = "headless_enabled"
+        case cookieCount = "cookie_count"
+        case lastProbe = "last_probe"
+    }
+    private struct Probe: Decodable { var state: String? }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.flexibleString(forKey: .id) ?? ""
+        name = c.flexibleString(forKey: .name) ?? id
+        museId = c.flexibleString(forKey: .museId)
+        enabled = c.flexibleBool(forKey: .enabled) ?? true
+        headlessEnabled = c.flexibleBool(forKey: .headlessEnabled) ?? false
+        source = c.flexibleString(forKey: .source) ?? "import"
+        fingerprint = c.flexibleString(forKey: .fingerprint) ?? ""
+        cookieCount = (try? c.decode(Int.self, forKey: .cookieCount)) ?? 0
+        lastProbeState = (try? c.decode(Probe.self, forKey: .lastProbe))??.state
+    }
+}
+
+struct MuseHeadlessSettings: Decodable {
+    var headlessEnabled: Bool
+    var browserLoginEnabled: Bool
+    var browserAvailable: Bool
+    var browserMissing: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case settings, browserLogin = "browser_login"
+    }
+    private struct Inner: Decodable {
+        var headless_enabled: Bool?
+        var browser_login_enabled: Bool?
+    }
+    private struct Browser: Decodable {
+        var available: Bool?
+        var missing: [String]?
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let inner = try c.decode(Inner.self, forKey: .settings)
+        headlessEnabled = inner.headless_enabled ?? false
+        browserLoginEnabled = inner.browser_login_enabled ?? false
+        let browser = try? c.decode(Browser.self, forKey: .browserLogin)
+        browserAvailable = browser??.available ?? false
+        browserMissing = browser??.missing ?? []
+    }
+}
+
+struct BrowserLoginSession: Decodable {
+    var id: String
+    var token: String
+    var vncPath: String
+    enum CodingKeys: String, CodingKey {
+        case id, token
+        case vncPath = "vnc_path"
+    }
+}
+
+extension APIClient {
+    private var museWriteHeaders: [String: String] {
+        ["X-Tmuxweb-Muse": "chat"]
+    }
+
+    func museAccounts() async throws -> [MuseAccount] {
+        struct R: Decodable { var items: [MuseAccount] }
+        return try await extSend(extRequest("/api/muse/accounts")).items
+    }
+
+    func museHeadlessSettings() async throws -> MuseHeadlessSettings {
+        try await extSend(extRequest("/api/muse/headless/settings"))
+    }
+
+    func patchMuseHeadlessSettings(headless: Bool? = nil,
+                                   browserLogin: Bool? = nil) async throws {
+        var body: [String: Any] = [:]
+        if let headless { body["headless_enabled"] = headless }
+        if let browserLogin { body["browser_login_enabled"] = browserLogin }
+        try await extSendVoid(extRequest(
+            "/api/muse/headless/settings", method: "PATCH",
+            jsonBody: body, headers: museWriteHeaders))
+    }
+
+    /// Import an exported session bundle. The credential dictionary
+    /// comes from the WKWebView bridge and is not stored on device.
+    func importMuseAccount(credential: [String: Any], name: String,
+                           museId: String?, source: String) async throws
+        -> MuseAccount {
+        var body: [String: Any] = ["credential": credential,
+                                   "name": name, "source": source]
+        if let museId, !museId.isEmpty { body["muse_id"] = museId }
+        return try await extSend(extRequest(
+            "/api/muse/accounts", method: "POST", jsonBody: body,
+            headers: museWriteHeaders))
+    }
+
+    func patchMuseAccount(id: String, headlessEnabled: Bool) async throws {
+        try await extSendVoid(extRequest(
+            "/api/muse/accounts/\(id)", method: "PATCH",
+            jsonBody: ["headless_enabled": headlessEnabled],
+            headers: museWriteHeaders))
+    }
+
+    func deleteMuseAccount(id: String) async throws {
+        try await extSendVoid(extRequest(
+            "/api/muse/accounts/\(id)", method: "DELETE",
+            headers: museWriteHeaders))
+    }
+
+    func probeMuseAccount(id: String) async throws -> String {
+        struct Probe: Decodable { var state: String; var detail: String? }
+        struct R: Decodable { var probe: Probe }
+        let result: R = try await extSend(extRequest(
+            "/api/muse/accounts/\(id)/probe", method: "POST",
+            jsonBody: [:], headers: museWriteHeaders))
+        return "\(result.probe.state) — \(result.probe.detail ?? "")"
+    }
+
+    func startBrowserLogin(name: String, museId: String?) async throws
+        -> BrowserLoginSession {
+        var body: [String: Any] = ["name": name]
+        if let museId, !museId.isEmpty { body["muse_id"] = museId }
+        return try await extSend(extRequest(
+            "/api/muse/browser-login/start", method: "POST",
+            jsonBody: body, headers: museWriteHeaders))
+    }
+
+    func exportBrowserLogin(session: BrowserLoginSession, name: String,
+                            museId: String?) async throws -> MuseAccount {
+        var body: [String: Any] = ["token": session.token, "name": name]
+        if let museId, !museId.isEmpty { body["muse_id"] = museId }
+        return try await extSend(extRequest(
+            "/api/muse/browser-login/\(session.id)/export",
+            method: "POST", jsonBody: body, headers: museWriteHeaders))
+    }
+
+    func stopBrowserLogin(session: BrowserLoginSession) async throws {
+        try await extSendVoid(extRequest(
+            "/api/muse/browser-login/\(session.id)/stop", method: "POST",
+            jsonBody: ["token": session.token],
+            headers: museWriteHeaders))
+    }
+
+    /// Absolute noVNC URL for the embedded server-browser view.
+    func browserLoginVNCURL(session: BrowserLoginSession) -> URL? {
+        var comps = URLComponents(url: config.baseURL,
+                                  resolvingAgainstBaseURL: false)
+        let path = session.vncPath
+        if let queryStart = path.firstIndex(of: "?") {
+            comps?.percentEncodedPath = String(path[..<queryStart])
+            comps?.percentEncodedQuery =
+                String(path[path.index(after: queryStart)...])
+                + "&token=\(session.token)"
+        } else {
+            comps?.percentEncodedPath = path
+            comps?.queryItems = [URLQueryItem(name: "token",
+                                              value: session.token)]
+        }
+        return comps?.url
+    }
+}

@@ -1039,6 +1039,7 @@
 
   function pluginSettings(name) {
     if(name==='translate')return window.TmuxTranslation?.settings;
+    if(name==='muse')return window.TmuxMuseAccounts?.settings;
   }
   function openPluginSettings(button) {
     const render=pluginSettings(button.dataset.configure);

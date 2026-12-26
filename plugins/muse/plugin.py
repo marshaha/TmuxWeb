@@ -76,6 +76,10 @@ from plugins.muse.attachments import (
     ATTACHMENT_MAX_BYTES, ATTACHMENT_MAX_PER_MESSAGE, AttachmentStore,
     AttachmentUploads, clean_attachment_metas, parse_aid, public_meta,
     valid_name, validate_upload)
+from plugins.muse.accounts import (
+    AccountError, AccountStore, INGRESS_HOST, validate_credential)
+from plugins.muse.browser_login import (
+    BrowserLoginError, BrowserLoginManager, is_tailnet_client)
 from plugins.muse.files import (
     FILE_FRAME_CHUNK_BYTES, FILE_MAX_BYTES, OFFLINE_DETAIL,
     UNSUPPORTED_DETAIL, FileUploads, clean_list_data, clean_name,
@@ -245,6 +249,43 @@ class ShareUpdate(BaseModel):
     shared: bool
 
 
+class AccountCreate(BaseModel):
+    # credential is the exported session bundle (cookies/tokens);
+    # it is encrypted at rest and never echoed back.
+    credential: dict
+    name: str = Field(default="", max_length=TITLE_MAX)
+    muse_id: str | None = Field(default=None, max_length=64)
+    id: str | None = Field(default=None, max_length=64)
+    source: str = Field(default="import", max_length=40)
+    enabled: bool = True
+    headless_enabled: bool = False
+
+
+class AccountPatch(BaseModel):
+    name: str | None = Field(default=None, max_length=TITLE_MAX)
+    muse_id: str | None = Field(default=None, max_length=64)
+    enabled: bool | None = None
+    headless_enabled: bool | None = None
+    credential: dict | None = None
+    clear_muse_id: bool = False
+
+
+class HeadlessSettings(BaseModel):
+    headless_enabled: bool | None = None
+    browser_login_enabled: bool | None = None
+
+
+class BrowserLoginStart(BaseModel):
+    name: str = Field(default="", max_length=TITLE_MAX)
+    muse_id: str | None = Field(default=None, max_length=64)
+
+
+class BrowserLoginExport(BaseModel):
+    token: str = Field(max_length=200)
+    name: str = Field(default="", max_length=TITLE_MAX)
+    muse_id: str | None = Field(default=None, max_length=64)
+
+
 class Courier:
     """What the relay needs from a pane, for a chat that has no terminal: deliver one message."""
 
@@ -302,6 +343,13 @@ class MuseLink(Plugin):
         self.save_task = None
         self.save_dirty = False
         self.numbers_cache = {}
+        self.accounts = AccountStore(self.data_dir)
+        self.browser_login = BrowserLoginManager(
+            image=str(ctx.config.get("browser_login_image")
+                      or "tmuxweb-muse-login:latest"),
+            runtime=ctx.config.get("browser_login_runtime") or None,
+            proxy=str(ctx.config.get("browser_login_proxy")
+                      or "http://host.docker.internal:7890"))
         self.attachments = AttachmentStore(self.data_dir)
         self.uploads = AttachmentUploads()
         self._load()
@@ -825,6 +873,228 @@ class MuseLink(Plugin):
                 spool.close()
             return public_meta(meta)
 
+
+        # -- headless accounts (encrypted store; see accounts.py) -------
+        def account_or_404(account_id):
+            row = self.accounts.get(account_id)
+            if row is None:
+                raise HTTPException(404, "Muse 账号不存在")
+            return row
+
+        def tailnet_only(request):
+            allowlist = self.ctx.config.get("browser_login_allowlist")
+            client = request.client.host if request.client else ""
+            if not is_tailnet_client(
+                    client, allowlist if isinstance(allowlist, list)
+                    else ()):
+                raise HTTPException(
+                    403, "服务器浏览器登录仅限 tailnet 访问"
+                         "（当前来源不在 100.64.0.0/10）")
+
+        @ctx.app.get("/api/muse/headless/settings")
+        async def headless_settings(request: Request):
+            owner(request)
+            return {"settings": self.accounts.get_settings(),
+                    "browser_login": self.browser_login.status(),
+                    "ingress_host": INGRESS_HOST,
+                    "accounts": len(self.accounts.list())}
+
+        @ctx.app.patch("/api/muse/headless/settings")
+        async def headless_settings_patch(request: Request,
+                                          body: HeadlessSettings):
+            chat_write(request)
+            before = self.accounts.get_settings()
+            settings = self.accounts.patch_settings(
+                body.model_dump(exclude_none=True))
+            if not settings["browser_login_enabled"]:
+                self.browser_login.stop()
+            self._audit("headless.settings", detail={
+                "before": before, "after": settings})
+            await self.save_now()
+            return {"settings": settings,
+                    "browser_login": self.browser_login.status()}
+
+        @ctx.app.get("/api/muse/accounts")
+        async def accounts_list(request: Request):
+            owner(request)
+            return {"items": self.accounts.list(),
+                    "settings": self.accounts.get_settings(),
+                    "ingress_host": INGRESS_HOST}
+
+        @ctx.app.post("/api/muse/accounts", status_code=201)
+        async def accounts_create(request: Request, body: AccountCreate):
+            chat_write(request)
+            try:
+                row = self.accounts.create(
+                    body.credential, name=body.name,
+                    muse_id=body.muse_id, account_id=body.id,
+                    source=body.source, enabled=body.enabled,
+                    headless_enabled=body.headless_enabled)
+            except AccountError as exc:
+                raise HTTPException(exc.status, exc.detail)
+            self._audit("account.created", muse_id=row["muse_id"],
+                        detail={"account": row["id"],
+                                "source": row["source"],
+                                "fingerprint": row["fingerprint"]})
+            await self.save_now()
+            return row
+
+        @ctx.app.get("/api/muse/accounts/{account_id}")
+        async def accounts_get(request: Request, account_id: str):
+            owner(request)
+            return account_or_404(account_id)
+
+        @ctx.app.patch("/api/muse/accounts/{account_id}")
+        async def accounts_patch(request: Request, account_id: str,
+                                 body: AccountPatch):
+            chat_write(request)
+            account_or_404(account_id)
+            fields = body.model_dump(exclude_none=True)
+            fields.pop("clear_muse_id", None)
+            if body.clear_muse_id:
+                fields["muse_id"] = None
+            try:
+                row = self.accounts.patch(account_id, fields)
+            except AccountError as exc:
+                raise HTTPException(exc.status, exc.detail)
+            self._audit("account.updated", muse_id=row["muse_id"],
+                        detail={"account": account_id,
+                                "fields": sorted(fields),
+                                "fingerprint": row["fingerprint"]})
+            await self.save_now()
+            return row
+
+        @ctx.app.delete("/api/muse/accounts/{account_id}")
+        async def accounts_delete(request: Request, account_id: str):
+            chat_write(request)
+            row = account_or_404(account_id)
+            self.accounts.delete(account_id)
+            self._audit("account.deleted", muse_id=row["muse_id"],
+                        detail={"account": account_id})
+            await self.save_now()
+            return {"deleted": True, "id": account_id}
+
+        @ctx.app.post("/api/muse/accounts/{account_id}/probe")
+        async def accounts_probe(request: Request, account_id: str):
+            chat_write(request)
+            account_or_404(account_id)
+            result = await self._probe_account(account_id)
+            row = self.accounts.record_probe(account_id, result)
+            self._audit("account.probe", muse_id=row["muse_id"],
+                        detail={"account": account_id,
+                                "state": result["state"]})
+            await self.save_now()
+            return {"account": row, "probe": result}
+
+        # -- optional server browser login (default off, tailnet) -------
+        @ctx.app.post("/api/muse/browser-login/start", status_code=201)
+        async def browser_login_start(request: Request,
+                                      body: BrowserLoginStart):
+            chat_write(request)
+            tailnet_only(request)
+            if not self.accounts.get_settings()["browser_login_enabled"]:
+                raise HTTPException(
+                    403, "服务器浏览器登录未开启（插件设置里默认关闭）")
+            try:
+                session = self.browser_login.start(
+                    account_name=body.name, muse_id=body.muse_id)
+            except BrowserLoginError as exc:
+                raise HTTPException(exc.status, exc.detail)
+            self._audit("browser_login.started",
+                        muse_id=body.muse_id,
+                        detail={"session": session["id"]})
+            await self.save_now()
+            session["vnc_path"] = (
+                "/api/muse/browser-login/%s/vnc/vnc.html"
+                "?autoconnect=1&resize=scale&path=%s"
+                % (session["id"],
+                   quote("api/muse/browser-login/%s/vnc/websockify"
+                         "?token=%s" % (session["id"], session["token"]),
+                         safe="")))
+            return session
+
+        @ctx.app.post("/api/muse/browser-login/{session_id}/export",
+                      status_code=201)
+        async def browser_login_export(request: Request, session_id: str,
+                                       body: BrowserLoginExport):
+            chat_write(request)
+            tailnet_only(request)
+            try:
+                credential = self.browser_login.export_credential(
+                    session_id, body.token)
+                row = self.accounts.create(
+                    credential, name=body.name, muse_id=body.muse_id,
+                    source="server_browser")
+            except BrowserLoginError as exc:
+                raise HTTPException(exc.status, exc.detail)
+            except AccountError as exc:
+                raise HTTPException(exc.status, exc.detail)
+            self.browser_login.stop()
+            self._audit("browser_login.exported",
+                        muse_id=row["muse_id"],
+                        detail={"session": session_id,
+                                "account": row["id"],
+                                "fingerprint": row["fingerprint"]})
+            await self.save_now()
+            return row
+
+        @ctx.app.post("/api/muse/browser-login/{session_id}/stop")
+        async def browser_login_stop(request: Request, session_id: str,
+                                     body: BrowserLoginExport):
+            chat_write(request)
+            tailnet_only(request)
+            if self.browser_login.session_for(session_id,
+                                              body.token) is None:
+                raise HTTPException(404, "浏览器登录会话不存在或已过期")
+            self.browser_login.stop()
+            self._audit("browser_login.stopped",
+                        detail={"session": session_id})
+            await self.save_now()
+            return {"stopped": True}
+
+        @ctx.app.get("/api/muse/browser-login/{session_id}/vnc/{path:path}")
+        async def browser_login_vnc(request: Request, session_id: str,
+                                    path: str, token: str = ""):
+            owner(request)
+            tailnet_only(request)
+            session = self.browser_login.session_for(session_id, token)
+            if session is None:
+                raise HTTPException(404, "浏览器登录会话不存在或已过期")
+            return await self._proxy_vnc_http(session, path)
+
+        @ctx.app.websocket(
+            "/api/muse/browser-login/{session_id}/vnc/websockify")
+        async def browser_login_ws(websocket: WebSocket, session_id: str,
+                                   token: str = ""):
+            await self._proxy_vnc_ws(websocket, session_id, token)
+
+        # -- daemon headless credential fetch (link-token auth) ----------
+        @ctx.app.get("/api/muse/link/accounts/{account_id}")
+        async def link_account(request: Request, account_id: str):
+            muse_id = request.headers.get("x-muse-id", "")
+            provided = request.headers.get("x-muse-link-token", "")
+            if not muse_id or not MUSE_ID.fullmatch(muse_id) \
+                    or not self._token_authorized(muse_id, provided):
+                raise HTTPException(403, "link token 无效或与 muse_id 不匹配")
+            if not self.accounts.get_settings()["headless_enabled"]:
+                raise HTTPException(403, "headless 后端未开启（默认关闭）")
+            row = self.accounts.row(account_id)
+            if row is None or not row.get("enabled") \
+                    or not row.get("headless_enabled") \
+                    or row.get("muse_id") != muse_id:
+                raise HTTPException(
+                    404, "账号不存在、未启用 headless 或未绑定该 Muse")
+            try:
+                credential = self.accounts.decrypt(row)
+            except AccountError as exc:
+                raise HTTPException(exc.status, exc.detail)
+            self._audit("account.credential_fetched", muse_id=muse_id,
+                        detail={"account": account_id}, actor="daemon")
+            self.schedule_save()
+            return {"id": account_id, "muse_id": muse_id,
+                    "ingress_host": INGRESS_HOST,
+                    "credential": credential}
+
         @ctx.app.websocket("/api/muse/link")
         async def link(websocket: WebSocket):
             await self._link(websocket)
@@ -941,6 +1211,123 @@ class MuseLink(Plugin):
             return True
         own = self._muse_tokens().get(muse_id)
         return bool(own) and hmac.compare_digest(provided, own)
+
+
+    # -- headless accounts: probe + browser-login proxy -------------------
+    async def _probe_account(self, account_id):
+        """Read-only probe: credential shape/expiry + ingress reachability.
+
+        This never claims the session is authenticated -- only the
+        Noise worker (on a host that can reach the ingress) can prove
+        that.  States: expired (all cookies past expiry),
+        network_blocked (ingress unreachable from this host, e.g.
+        egress 403 / no IPv6 route), reachable (TLS to the ingress
+        host works; auth still unverified), invalid.
+        """
+        row = self.accounts.row(account_id)
+        result = {"at": time.time(), "ingress_host": INGRESS_HOST,
+                  "auth_verified": False}
+        try:
+            credential = validate_credential(
+                self.accounts.decrypt(row))
+        except AccountError as exc:
+            return {**result, "state": "invalid", "detail": exc.detail}
+        expiries = [c["expires"] for c in credential.get("cookies") or []
+                    if isinstance(c, dict)
+                    and isinstance(c.get("expires"), (int, float))
+                    and c["expires"] > 0]
+        if expiries and max(expiries) < time.time():
+            return {**result, "state": "expired",
+                    "detail": "全部 cookie 已过期，请重新登录导出"}
+        prober = self.ctx.config.get("headless_probe")
+        if callable(prober):
+            outcome = prober(account_id, credential)
+            if asyncio.iscoroutine(outcome):
+                outcome = await outcome
+            return {**result, **outcome}
+        try:
+            await asyncio.wait_for(
+                asyncio.open_connection(INGRESS_HOST, 443, ssl=True),
+                timeout=5)
+        except Exception as exc:  # DNS / route / egress proxy refusal
+            return {**result, "state": "network_blocked",
+                    "detail": "本机无法直达 %s:443（%s）；trial 需在"
+                              "有代理/IPv6 的主机上跑"
+                              % (INGRESS_HOST, type(exc).__name__)}
+        return {**result, "state": "reachable",
+                "detail": "ingress TLS 可达；登录态需 worker 实测"}
+
+    async def _proxy_vnc_http(self, session, path):
+        """noVNC static files from the local websockify, owner-gated."""
+        import httpx
+        clean = path.lstrip("/")
+        if ".." in clean.split("/"):
+            raise HTTPException(422, "无效路径")
+        url = "http://127.0.0.1:%d/%s" % (session["ws_port"], clean)
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                upstream = await client.get(url)
+        except Exception as exc:
+            raise HTTPException(502, "noVNC 未就绪: %s"
+                                % type(exc).__name__)
+        return Response(
+            content=upstream.content, status_code=upstream.status_code,
+            media_type=upstream.headers.get("content-type"),
+            headers={"Cache-Control": "no-store",
+                     "X-Content-Type-Options": "nosniff"})
+
+    async def _proxy_vnc_ws(self, websocket, session_id, token):
+        """RFB-over-WebSocket proxy; owner cookie + tailnet + token."""
+        ctx = self.ctx
+        try:
+            ctx.require_auth(websocket)
+        except Exception:
+            await websocket.close(code=4401)
+            return
+        allowlist = ctx.config.get("browser_login_allowlist")
+        client = websocket.client.host if websocket.client else ""
+        if not self.enabled() or not is_tailnet_client(
+                client, allowlist if isinstance(allowlist, list) else ()):
+            await websocket.close(code=4403)
+            return
+        session = self.browser_login.session_for(session_id, token)
+        if session is None:
+            await websocket.close(code=4404)
+            return
+        import websockets
+        await websocket.accept()
+        try:
+            async with websockets.connect(
+                    "ws://127.0.0.1:%d/websockify" % session["ws_port"],
+                    subprotocols=["binary"]) as upstream:
+                async def to_upstream():
+                    while True:
+                        message = await websocket.receive()
+                        if message["type"] == "websocket.disconnect":
+                            return
+                        data = message.get("bytes")
+                        if data is None:
+                            data = (message.get("text") or "").encode()
+                        await upstream.send(data)
+
+                async def to_client():
+                    async for data in upstream:
+                        if isinstance(data, str):
+                            data = data.encode()
+                        await websocket.send_bytes(data)
+
+                done, pending = await asyncio.wait(
+                    [asyncio.create_task(to_upstream()),
+                     asyncio.create_task(to_client())],
+                    return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+        except Exception:
+            self.log.info("muse: browser-login VNC proxy ended",
+                          exc_info=True)
+        finally:
+            with suppress(Exception):
+                await websocket.close()
 
     # -- attachments ---------------------------------------------------------
     def _resolve_receipts(self, sid, receipts):

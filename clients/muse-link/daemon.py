@@ -132,6 +132,17 @@ Config (env):
                    create triggers one immediately)
   HTTPS_PROXY / HTTP_PROXY / NO_PROXY honoured for the CONNECT tunnel
                    and for attachment HTTP transfer (same proxy path)
+  MUSE_HEADLESS_ENABLED  "1" enables the headless Noise worker backend
+                   for side-chat channels (default OFF: hook path).
+                   A pre-send worker failure falls back to the hook
+                   inbox; once sent, never (no double-send).
+  MUSE_HEADLESS_ACCOUNT_ID  plugin account id to fetch the credential
+                   for (per-channel `account_id` in channels.json
+                   wins); else MUSE_HEADLESS_ACCOUNT_FILE points at
+                   a local 0600 credential JSON.
+  MUSE_HEADLESS_WORKER  worker command (default: node
+                   headless/worker.mjs beside this file)
+  MUSE_HEADLESS_TIMEOUT_SECS  reply capture timeout (default 600)
 """
 
 from __future__ import annotations
@@ -150,6 +161,7 @@ import queue
 import random
 import re
 import shutil
+import subprocess
 import signal
 import socket
 import stat as statmod
@@ -792,11 +804,14 @@ class Channel:
     # False after a pool claim until the agent renames the side chat to
     # the claimed title; legacy entries default to True.
     title_synced: bool = True
-    # chat_id / hook_id from channels.json are deliberately NOT retained:
-    # chat_id is local-only routing for the hook layer and must never
-    # reach a wire frame; not holding it makes leaking it impossible.
-    # (Claim write-back merges into the raw registry JSON instead, so
-    # those fields survive without ever entering memory.)
+    # chat_id is retained ONLY for the headless worker (it addresses
+    # the real side chat over Noise).  It is local-only routing and
+    # must never reach a wire frame: public_channels() is the sole
+    # wire shape and carries id/kind/title only.  hook_id is still
+    # not retained.  (Claim write-back merges into the raw registry
+    # JSON, so those fields survive regardless.)
+    chat_id: str | None = None
+    account_id: str | None = None
 
     @property
     def pooled(self) -> bool:
@@ -841,8 +856,109 @@ class Job:
     label: str = ""
     channel_id: str | None = None  # None = main chat (legacy path)
     delta_offset: int = 0
+    headless: bool = False        # worker-owned; outbox polling skips it
+    worker_proc: object = None    # Popen while the worker runs
     decoder: codecs.IncrementalDecoder = field(
         default_factory=lambda: codecs.getincrementaldecoder("utf-8")("replace"))
+
+
+
+class HeadlessError(Exception):
+    """Worker failure; phase decides hook fallback (pre_send only)."""
+
+    def __init__(self, phase, message, code=""):
+        super().__init__(message)
+        self.phase = phase if phase in ("pre_send", "post_send") \
+            else "post_send"
+        self.code = code
+
+
+class HeadlessRunner:
+    """Spawns headless/worker.mjs per prompt; JSON lines both ways.
+
+    The credential is fetched from the plugin account store over the
+    link-token HTTP surface (or read from a local 0600 file) and is
+    handed to the worker on stdin -- never written to disk here,
+    never logged.  ``run`` returns the final reply text and calls
+    ``on_delta`` for increments; it raises HeadlessError with
+    phase=pre_send only when the prompt provably never reached
+    Muse (core missing, connect/history failure, credential fetch
+    failure), which is the daemon's licence to fall back to the hook.
+    """
+
+    INGRESS_HOST = "hatch.metaaivm.com"
+
+    def __init__(self, worker_cmd, credential_fn, timeout=600.0,
+                 popen=subprocess.Popen):
+        self.worker_cmd = list(worker_cmd)
+        self.credential_fn = credential_fn  # account_id -> dict
+        self.timeout = float(timeout)
+        self._popen = popen
+
+    def run(self, job, channel, text, on_delta):
+        account_id = channel.account_id if channel else None
+        try:
+            credential = self.credential_fn(account_id)
+        except Exception as exc:
+            raise HeadlessError(
+                "pre_send", "headless 凭据获取失败: %s" % exc,
+                "credential_failed") from exc
+        request = {"type": "send", "id": job.job_id,
+                   "chat_id": channel.chat_id, "text": text,
+                   "credential": credential,
+                   "ingress_host": self.INGRESS_HOST,
+                   "timeout_ms": int(self.timeout * 1000)}
+        try:
+            proc = self._popen(
+                self.worker_cmd, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True)
+        except OSError as exc:
+            raise HeadlessError(
+                "pre_send", "headless worker 启动失败: %s" % exc,
+                "worker_missing") from exc
+        job.worker_proc = proc
+        sent = False
+        final = None
+        try:
+            proc.stdin.write(json.dumps(request) + "\n")
+            proc.stdin.close()
+            deadline = time.monotonic() + self.timeout + 30
+            for line in proc.stdout:
+                if time.monotonic() > deadline:
+                    proc.kill()
+                    raise HeadlessError(
+                        "post_send" if sent else "pre_send",
+                        "headless worker 超时", "worker_timeout")
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                kind = event.get("type")
+                if kind == "sent":
+                    sent = True
+                elif kind == "delta" and isinstance(
+                        event.get("text"), str):
+                    sent = True
+                    on_delta(event["text"])
+                elif kind == "done":
+                    final = event.get("text") or ""
+                elif kind == "error":
+                    raise HeadlessError(
+                        event.get("phase"),
+                        str(event.get("error") or "headless worker 出错"),
+                        str(event.get("code") or ""))
+            proc.wait(timeout=10)
+        finally:
+            job.worker_proc = None
+            if proc.poll() is None:
+                proc.kill()
+        if final is None:
+            raise HeadlessError(
+                "post_send" if sent else "pre_send",
+                "headless worker 无最终回复（rc=%s）" % proc.returncode,
+                "no_reply")
+        return final
 
 
 class FileBridge:
@@ -859,7 +975,8 @@ class FileBridge:
                  http_base: str | None = None,
                  token: str = "",
                  download_fn=None,
-                 upload_fn=None) -> None:
+                 upload_fn=None,
+                 headless_runner=None) -> None:
         self.home = home
         # Attachment transfer: http_base/token drive the real HTTP
         # GET/PUT; download_fn(session, id) -> bytes and
@@ -872,6 +989,8 @@ class FileBridge:
         self._attachment_token = token or ""
         self._download_fn = download_fn
         self._upload_fn = upload_fn
+        # Headless Noise backend (default None = off, hook path).
+        self.headless_runner = headless_runner
         self.inbox = home / "inbox"
         self.outbox = home / "outbox"
         self.channels_dir = home / "channels"
@@ -1046,6 +1165,12 @@ class FileBridge:
                 state=state,
                 title_synced=title_synced
                 if isinstance(title_synced, bool) else True,
+                chat_id=str(entry["chat_id"])[:256]
+                if isinstance(entry.get("chat_id"), str)
+                and entry["chat_id"] else None,
+                account_id=str(entry["account_id"])[:64]
+                if isinstance(entry.get("account_id"), str)
+                and entry["account_id"] else None,
             )
         return channels
 
@@ -1448,6 +1573,18 @@ class FileBridge:
             lines = [f"user uploaded file “{a['path']}”"
                      for a in attachment_records]
             text = "\n".join(lines + ([text] if text.strip() else []))
+        channel = self.channels.get(channel_id) if channel_id else None
+        if self.headless_runner is not None and channel is not None \
+                and channel.chat_id and not attachment_records:
+            job.headless = True
+            self.jobs[job_id] = job
+            send(self._frame("ack", job.channel_id, id=job_id))
+            send(self._state_frame(job, running=True))
+            thread = threading.Thread(
+                target=self._run_headless,
+                args=(job, channel, text, frame, send), daemon=True)
+            thread.start()
+            return
         record = {
             "id": job_id,
             "session": session,
@@ -1472,6 +1609,50 @@ class FileBridge:
         send(self._frame("ack", job.channel_id, id=job_id))
         send(self._state_frame(job, running=True))
 
+
+    def _run_headless(self, job, channel, text, frame, send) -> None:
+        """Worker thread: delta/done frames, or hook fallback pre-send."""
+        def on_delta(chunk):
+            if self.jobs.get(job.job_id) is job:
+                send(self._frame("delta", job.channel_id,
+                                 session=job.session, id=job.job_id,
+                                 text=chunk))
+        try:
+            final = self.headless_runner.run(job, channel, text, on_delta)
+        except HeadlessError as exc:
+            if self.jobs.get(job.job_id) is not job:
+                return  # cancelled meanwhile; cancel already settled it
+            if exc.phase == "pre_send":
+                # Provably never sent: fall back to the hook inbox,
+                # exactly the record the hook path would have written.
+                log.warning("headless pre-send failure id=%s code=%s; "
+                            "falling back to hook", job.job_id, exc.code)
+                job.headless = False
+                record = {"id": job.job_id, "session": job.session,
+                          "text": text, "source": frame.get("source"),
+                          "caller": frame.get("caller"),
+                          "received_at": time.time(),
+                          "channel_id": job.channel_id}
+                self._atomic_write(
+                    self._inbox_dir(job.channel_id) / f"{job.stem}.json",
+                    json.dumps(record, ensure_ascii=False, indent=2))
+                return
+            log.warning("headless post-send failure id=%s code=%s; "
+                        "NOT falling back (would double-send)",
+                        job.job_id, exc.code)
+            send(self._frame("error", job.channel_id,
+                             session=job.session, id=job.job_id,
+                             error=str(exc)))
+            send(self._state_frame(job, running=False))
+            self.jobs.pop(job.job_id, None)
+            return
+        if self.jobs.get(job.job_id) is not job:
+            return
+        send(self._frame("done", job.channel_id, session=job.session,
+                         id=job.job_id, text=final))
+        send(self._state_frame(job, running=False))
+        self.jobs.pop(job.job_id, None)
+
     def handle_cancel(self, frame: dict, send) -> None:
         """Server asked to drop a queued/running prompt (cap interrupt).
 
@@ -1485,6 +1666,11 @@ class FileBridge:
         if job is None:
             log.info("cancel for unknown id=%s ignored", job_id)
             return
+        if job.worker_proc is not None:
+            try:
+                job.worker_proc.kill()
+            except Exception:
+                pass
         self._cleanup(job)
         log.info("cancelled id=%s session=%s channel=%s",
                  job_id, job.session, job.channel_id or "(main)")
@@ -2698,6 +2884,8 @@ class FileBridge:
 
     def poll_outbox(self, send) -> None:
         for job in list(self.jobs.values()):
+            if job.headless:
+                continue  # worker thread owns its frames
             self._poll_job(job, send)
 
     def _poll_job(self, job: Job, send) -> None:
@@ -2942,6 +3130,11 @@ class Config:
     model: str = "Muse Spark"
     effort: str = ""
     scopes: tuple = SCOPE_KEYS
+    headless_enabled: bool = False
+    headless_account_id: str = ""
+    headless_account_file: str = ""
+    headless_worker: tuple = ()
+    headless_timeout: float = 600.0
 
     def hello_frame(self, channels: list[dict] | None = None) -> dict:
         """Registration frame: identity (muse_id/name) + capabilities, so
@@ -3011,6 +3204,16 @@ class Config:
                 os.environ.get("MUSE_LINK_POOL_TARGET")),
             replenish_delay=_env_replenish_delay(
                 os.environ.get("MUSE_LINK_REPLENISH_DELAY_SECS")),
+            headless_enabled=os.environ.get(
+                "MUSE_HEADLESS_ENABLED", "").strip() in ("1", "true"),
+            headless_account_id=os.environ.get(
+                "MUSE_HEADLESS_ACCOUNT_ID", "").strip(),
+            headless_account_file=os.environ.get(
+                "MUSE_HEADLESS_ACCOUNT_FILE", "").strip(),
+            headless_worker=tuple(os.environ.get(
+                "MUSE_HEADLESS_WORKER", "").split()),
+            headless_timeout=float(os.environ.get(
+                "MUSE_HEADLESS_TIMEOUT_SECS") or 600),
         )
 
 
@@ -3021,9 +3224,49 @@ class Daemon:
             config.home, pool_target=config.pool_target,
             replenish_delay=config.replenish_delay,
             http_base=http_base_from_ws_url(config.url),
-            token=config.token)
+            token=config.token,
+            headless_runner=self._headless_runner(config))
         self.stop_event = threading.Event()
         self._conn: WSConnection | None = None
+
+
+    @staticmethod
+    def _headless_runner(config):
+        """None unless MUSE_HEADLESS_ENABLED=1 (default off)."""
+        if not config.headless_enabled:
+            return None
+        worker = list(config.headless_worker) or [
+            shutil.which("node") or "node",
+            str(Path(__file__).resolve().parent
+                / "headless" / "worker.mjs")]
+        http_base = http_base_from_ws_url(config.url)
+
+        def credential_fn(account_id):
+            account_id = account_id or config.headless_account_id
+            if config.headless_account_file:
+                path = Path(config.headless_account_file).expanduser()
+                mode = path.stat().st_mode & 0o777
+                if mode & 0o077:
+                    log.warning("headless account file %s is %o, "
+                                "expected 0600", path, mode)
+                return json.loads(path.read_text(encoding="utf-8"))
+            if not account_id:
+                raise ValueError(
+                    "未配置 MUSE_HEADLESS_ACCOUNT_ID / 账号文件")
+            url = "%s/api/muse/link/accounts/%s" % (
+                http_base, urllib.parse.quote(account_id, safe=""))
+            request = urllib.request.Request(url, headers={
+                "X-Muse-Link-Token": config.token,
+                "X-Muse-Id": config.muse_id})
+            opener = _proxy_opener(url)
+            with opener.open(request, timeout=15) as response:
+                payload = json.loads(response.read().decode())
+            return payload["credential"]
+
+        log.info("headless Noise backend enabled (worker=%s)",
+                 " ".join(worker))
+        return HeadlessRunner(worker, credential_fn,
+                              timeout=config.headless_timeout)
 
     def request_stop(self, *_args) -> None:
         log.info("stop requested")

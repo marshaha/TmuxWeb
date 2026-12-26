@@ -285,3 +285,60 @@ daemon 之后 hello 会补上 name/capabilities 并接管其排队 prompt。
   共享授予/撤销、通道首次注册（`channel.shared`）、scope 变更
   记入审计（持久化保留最近 500 条，`GET /api/muse/audit`，
   事件流 `muse.audit` 同步推送）。
+
+## Headless 账号与 Noise 后端（0.153.0，默认关）
+
+账号 = 一份从已登录浏览器导出的会话凭据（cookies/token），供 daemon 的
+Noise worker 直连 side chat（`clients/muse-link/headless/`）。两级开关
+都默认关：全局 `headless_enabled`（`PATCH /api/muse/headless/settings`）
+与每账号 `headless_enabled`，都打开 daemon 才拿得到凭据。
+
+| 操作 | HTTP | 说明 |
+|---|---|---|
+| 列表 | `GET /api/muse/accounts` | 脱敏行（指纹/cookie 数/域名/probe），永不回显凭据 |
+| 导入 | `POST /api/muse/accounts {credential,name?,muse_id?,id?,source?,headless_enabled?}` | 写校验同 chat.*；ingress 字段白名单仅 `hatch.metaaivm.com`，cookie 域名限 metaaivm/muse.ai/meta.ai 等 |
+| 详情 | `GET /api/muse/accounts/{id}` | 脱敏行 |
+| 修改 | `PATCH /api/muse/accounts/{id}` | name/muse_id/enabled/headless_enabled/credential（整体轮换） |
+| 删除 | `DELETE /api/muse/accounts/{id}` | 连同加密凭据删除 |
+| Probe | `POST /api/muse/accounts/{id}/probe` | 只读：过期判定 + ingress 可达性（`expired/network_blocked/reachable`）；不声称登录态已验证，那需 worker 实测 |
+| 设置 | `GET/PATCH /api/muse/headless/settings` | `headless_enabled`、`browser_login_enabled`，均默认 false |
+| daemon 取凭据 | `GET /api/muse/link/accounts/{id}` | link token + `X-Muse-Id` 且账号绑定该 Muse、两级开关开；审计 `account.credential_fetched` |
+
+存储：插件 data dir 下 `accounts.json`（Fernet 密文）+ `accounts.key`，
+均 0600，已 gitignore；凭据文件绝不入库。创建/更新/删除/probe/设置/
+取凭据/浏览器登录全记审计（`GET /api/muse/audit`，不含凭据材料）。
+
+Web：设置 → 插件 → Muse 齿轮页（列表/导入/删除/probe/开关/浏览器登录）。
+iOS：设置 →「Muse 账号」（列表/probe/删除/开关 + WKWebView 登录导出
+bridge：用户亲自登录，cookie 含 httpOnly 与 storage 经 bridge 直达
+服务器加密存储，不落本机）。
+
+### 可选服务器浏览器登录（默认关）
+
+`browser_login_enabled` 打开后，owner 可在 Web/iOS 设置里启动一个
+**一次性登录容器**（headful Chromium + Xvfb + x11vnc +
+websockify/noVNC，镜像 `plugins/muse/browser-login/`），经宿主机
+7890 代理（`host.docker.internal:7890`，配置
+`browser_login_proxy` 可改）出网，内嵌画面里亲自登录 Muse。点导出后
+经 CDP 把 cookie+storage 导入加密账号库，**容器随即销毁**
+（`docker rm -f` + `--rm`、无 volume、profile 在 tmpfs、只读 rootfs），
+profile 不持久化；下个账号启动全新容器。停止/超时（15 分钟）/离开
+设置页同样销毁。门禁三层：开关默认关、owner 登录、来源 IP 必须在
+tailnet（100.64.0.0/10 或 loopback，配置 `browser_login_allowlist`
+可加可信反代网段；不信任转发头）；noVNC/CDP 端口只发布宿主机
+127.0.0.1 并由插件反代。资源：仅会话期间占一个限额容器，闲置零占用。
+部署需 robo 有 docker/podman 并预先构建镜像
+`docker build -t tmuxweb-muse-login plugins/muse/browser-login`
+（配置 `browser_login_image`/`browser_login_runtime` 可改）；缺
+runtime/镜像在设置页按名报告（`browser_login.missing`），不自动
+安装/构建。密码只进 Muse 登录页，服务器不存密码。
+
+### 已知 live 阻塞
+
+live 实证已通过（2026-12-26，robo + 宿主机 7890 代理）：status
+connected、create side chat ack、chat.history 事件
+`message.user` 原文 + `message.assistant` 回复，全程 5.6s；回复捕获
+走 chat.history 轮询已验证。沙箱直连仍 egress 403、robo 无 IPv6，
+必须经 7890 代理。Noise core 尚未 vendor（见
+`clients/muse-link/headless/vendor/README.md`），未 vendor 时 worker
+pre-send 失败、daemon 回退 hook，不丢消息。
