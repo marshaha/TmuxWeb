@@ -490,14 +490,16 @@ class MuseLinkTests(TestCase):
                                            json={"title": "主会话"})
                     self.assertEqual(renamed.json(),
                                      {"session": "main", "title": "主会话",
-                                      "muse_id": "default", "muse_name": "巨妍"})
+                                      "muse_id": "default", "muse_name": "巨妍",
+                                      "mode": "virtual", "account_id": None})
                     made = client.post("/api/muse/sessions", headers=CHAT, json={})
                     sid = made.json()["session"]
                     archived = client.delete("/api/muse/sessions/" + sid,
                                              headers=CHAT)
                     self.assertEqual(archived.json(),
                                      {"session": sid, "archived": True,
-                                      "muse_id": "default"})
+                                      "muse_id": "default",
+                                      "mode": "virtual", "account_id": None})
                     items = client.get("/api/muse/sessions").json()["items"]
                     self.assertEqual([(i["id"], i["title"]) for i in items],
                                      [("main", "主会话")])

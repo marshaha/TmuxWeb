@@ -26,10 +26,49 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function harnessPane(id){return dshPane(id) || musePane(id);}
   const harnessLabel = id => harnessOf(id)==='muse' ? 'Muse' : 'dsh';
   // A Muse host row is id "muse" (legacy single) or "muse:<muse_id>"
-  // (multi-Muse); each such row is its own sidebar group.
-  const isMuseHost = host => host?.id==='muse' || String(host?.id||'').startsWith('muse:');
+  // (multi-Muse); each such row is its own sidebar group. An account
+  // row is id "muse-account:<account_id>" with icon "muse" and an
+  // account_id; its sessions carry mode "account" and open in the
+  // same Muse chat as virtual ones.
+  function isMuseAccountHost(host){
+    return String(host?.id||'').startsWith('muse-account:')
+      || (host?.icon==='muse' && !!host?.account_id);}
+  function museAccountIdOf(host){
+    return host?.account_id
+      || (String(host?.id||'').startsWith('muse-account:')
+        ? String(host.id).slice('muse-account:'.length) : '');}
+  const isMuseHost = host => host?.id==='muse'
+    || String(host?.id||'').startsWith('muse:') || isMuseAccountHost(host);
   const museIdOf = host => host?.muse_id
     || (String(host?.id||'').startsWith('muse:') ? String(host.id).slice(5) : '');
+  // Official Muse sparkle mark, inlined so every page that renders
+  // the sidebar gets it without a sprite entry (same artwork as
+  // the iOS MuseLogo asset).
+  const MUSE_ICON_SVG='<svg class="ico muse-icon" viewBox="0 0 100 100" aria-hidden="true">'
+    +'<defs><linearGradient id="muse-sparkle-web" x1="0" y1="0" x2="100" y2="100" gradientUnits="userSpaceOnUse">'
+    +'<stop offset="0" stop-color="#7C5CFF"/><stop offset="0.45" stop-color="#2E9BFF"/>'
+    +'<stop offset="0.75" stop-color="#FF5CA8"/><stop offset="1" stop-color="#FF9F43"/>'
+    +'</linearGradient></defs>'
+    +'<path fill="url(#muse-sparkle-web)" d="M50 2 C55 30 70 45 98 50 C70 55 55 70 50 98 C45 70 30 55 2 50 C30 45 45 30 50 2 Z"/>'
+    +'<circle cx="78" cy="20" r="7" fill="#FF5CA8"/></svg>';
+  // POST /api/muse/sessions body per mode: account-native chats are
+  // created under a Muse account, virtual ones under a Muse.
+  function museSessionBody(mode,museId,accountId){
+    if(mode==='account')return {mode:'account',account_id:accountId};
+    return museId?{muse_id:museId,mode:'virtual'}:{mode:'virtual'};}
+  // Normalise GET /api/muse/accounts items for the picker; the
+  // account whose group button was clicked stays selectable even if
+  // the list read failed or lags the directory.
+  function museAccountOptions(items,presetId,presetName){
+    const seen=new Set(),out=[];
+    for(const item of items||[]){
+      const id=typeof item==='string'?item:item?.id;
+      if(!id||seen.has(id))continue;
+      seen.add(id);
+      out.push({id,name:(typeof item==='object'&&item?.name)||id});}
+    if(presetId&&!seen.has(presetId))
+      out.unshift({id:presetId,name:presetName||presetId});
+    return out;}
   const harnessHeader = id => harnessOf(id)==='muse' ? 'X-Tmuxweb-Muse' : 'X-Tmuxweb-Dsh';
   const harnessEndpoint = id => '/api/' + harnessOf(id) + '/sessions/'
     + encodeURIComponent(id.slice(id.indexOf(':')+1));
@@ -118,6 +157,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
             return {session:p.provider,command:p.provider,
               target:p.workspace||p.provider,path:'',...p,
               ...(muse?{muse_id:p.muse_id||museIdOf(host),muse_name:museName,
+                account_id:p.account_id||museAccountIdOf(host)||undefined,
+                mode:p.mode||(isMuseAccountHost(host)?'account':undefined),
                 host_id:host.id,host_name:museName,
                 target:museName}:{})};
           })]} : host);
@@ -888,17 +929,39 @@ import {marked} from '/assets/marked.esm.js?v=1';
       await loadPanes();
     }catch(error){toast(`改名失败：${error.message}`,4200);}
   }
-  // 新建 Muse 对话先选模式：虚拟会话（默认）走 POST sessions，Side Chat
-  // 从 daemon 预创建池领取真实对话（POST channels，池空时服务端长等待）。
-  function chooseMuseMode(museName){
-    return fileDialog({title:'新建 Muse 对话',
+  // 新建 Muse 对话先选模式：虚拟会话（默认）与账号原生都走
+  // POST /api/muse/sessions（账号原生带 account_id，在所选账号下
+  // 建原生对话），Side Chat 从 daemon 预创建池领取真实对话
+  // （POST channels，池空时服务端长等待）。从账号分组点 + 时
+  // 预选账号原生与该账号。
+  async function loadMuseAccounts(presetId,presetName){
+    try{
+      const data=await api('/api/muse/accounts',
+        {headers:{'X-Tmuxweb-Muse':'chat'}});
+      return museAccountOptions(data.items||data.accounts||[],
+        presetId,presetName);
+    }catch{return museAccountOptions([],presetId,presetName);}
+  }
+  function chooseMuseMode(museName,accounts,presetAccountId){
+    const options={title:'新建 Muse 对话',
       message:`在 ${museName} 新建对话，选择模式`,
       confirmLabel:'创建',choice:'virtual',
       choices:[
         {value:'virtual',label:'虚拟会话',
          description:'Muse app 不可见，由主聊处理（默认）'},
+        {value:'account',label:'账号原生',
+         description:accounts.length
+           ?'在所选 Muse 账号下创建原生对话，Muse app 可见'
+           :'暂无 Muse 账号，先在设置 → Muse 账号添加',
+         select:accounts.length?{label:'选择账号',
+           value:presetAccountId||accounts[0].id,
+           options:accounts.map(account=>({value:account.id,
+             label:account.name&&account.name!==account.id
+               ?`${account.name}（${account.id}）`:account.id}))}:null},
         {value:'side_chat',label:'Side Chat',
-         description:'绑定真实对话，隔离唤醒'}]});
+         description:'绑定真实对话，隔离唤醒'}]};
+    if(presetAccountId)options.choice='account';
+    return fileDialog(options);
   }
   let museNewBusy=false;
   // Harness workspaces/chats are changed through the harness's own registry.
@@ -912,9 +975,16 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if('museNew' in data){
         if(museNewBusy){toast('正在创建 Side Chat（池空时排队等待补池）…',4200);return;}
         const museId=data.museId||'', museName=data.museName||'Muse';
+        const presetAccountId=data.museAccountId||'';
         button.disabled=true;
-        const answer=await chooseMuseMode(museName);
+        const accounts=await loadMuseAccounts(presetAccountId,museName);
+        const answer=await chooseMuseMode(museName,accounts,presetAccountId);
         if(!answer.ok)return;
+        const accountId=answer.choice==='account'
+          ?(answer.selectValue||presetAccountId):'';
+        if(answer.choice==='account'&&!accountId){
+          toast('暂无 Muse 账号，先在设置 → Muse 账号添加',4200);return;}
+        const accountName=accounts.find(a=>a.id===accountId)?.name||museName;
         museNewBusy=true;
         let made;
         try{
@@ -925,29 +995,29 @@ import {marked} from '/assets/marked.esm.js?v=1';
             made=await call('/api/muse/channels','POST',
               museId?{muse_id:museId,title:''}:{title:''},'X-Tmuxweb-Muse');
             toast('Side Chat 已创建');
+          }else if(answer.choice==='account'){
+            made=await call('/api/muse/sessions','POST',
+              museSessionBody('account',museId,accountId),'X-Tmuxweb-Muse');
+            toast('账号原生对话已创建');
           }else{
             // Attribute the new chat to this Muse; a server that does not
             // know muse_id/mode yet (validation error naming it) gets one
             // plain retry instead of a dead button.
-            made=await (museId
-              ? call('/api/muse/sessions','POST',{muse_id:museId,mode:'virtual'},'X-Tmuxweb-Muse')
-                  .catch(error=>{
-                    if(/extra|unsupported|unexpected|unrecognized|unknown field|not supported/i.test(error.message))
-                      return call('/api/muse/sessions','POST',{},'X-Tmuxweb-Muse');
-                    throw error;
-                  })
-              : call('/api/muse/sessions','POST',{mode:'virtual'},'X-Tmuxweb-Muse')
-                  .catch(error=>{
-                    if(/extra|unsupported|unexpected|unrecognized|unknown field|not supported/i.test(error.message))
-                      return call('/api/muse/sessions','POST',{},'X-Tmuxweb-Muse');
-                    throw error;
-                  }));
+            made=await call('/api/muse/sessions','POST',
+              museSessionBody('virtual',museId,''),'X-Tmuxweb-Muse')
+              .catch(error=>{
+                if(/extra|unsupported|unexpected|unrecognized|unknown field|not supported/i.test(error.message))
+                  return call('/api/muse/sessions','POST',{},'X-Tmuxweb-Muse');
+                throw error;
+              });
           }
         }catch(error){
           if(answer.choice==='side_chat'&&error.status===503)
             toast('Muse 离线，无法创建 Side Chat',4200);
           else if(answer.choice==='side_chat')
             toast(`创建 Side Chat 失败：${error.message}`,4200);
+          else if(answer.choice==='account')
+            toast(`创建账号原生对话失败：${error.message}`,4200);
           else toast(`Muse 操作失败：${error.message}`,4200);
           return;
         }finally{museNewBusy=false;}
@@ -958,11 +1028,15 @@ import {marked} from '/assets/marked.esm.js?v=1';
           await loadPanes();
           if(!state.panes.some(pane=>pane.id===state.wantedPane)){
             // a blank chat may not be listed yet; open it anyway
-            const fresh={id:state.wantedPane,title:made.title||'新对话',provider:'muse',workspace:museName,
-              session:'muse',command:'muse',target:museName,path:'',
-              host_id:data.museNew||'muse',host_name:museName,
+            const ownerName=answer.choice==='account'?accountName:museName;
+            const fresh={id:state.wantedPane,title:made.title||'新对话',provider:'muse',workspace:ownerName,
+              session:'muse',command:'muse',target:ownerName,path:'',
+              host_id:answer.choice==='account'?'muse-account:'+accountId:(data.museNew||'muse'),
+              host_name:ownerName,
+              mode:made.mode||made.item?.mode||answer.choice,
+              account_id:made.account_id||made.item?.account_id||accountId||undefined,
               muse_id:made.muse_id||made.item?.muse_id||museId,
-              muse_name:made.muse_name||made.item?.muse_name||museName,
+              muse_name:made.muse_name||made.item?.muse_name||ownerName,
               managed:true,capabilities:{...CAP_TEMPLATES.muse}};
             state.panes.push(fresh);
             state.hosts.find(h=>h.id===fresh.host_id)?.panes?.push(fresh);
@@ -1831,7 +1905,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
             style="display:block;width:100%;text-align:left;margin-top:8px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);cursor:pointer;font:inherit">
             <strong>${esc(item.label)}</strong>
             <span style="display:block;margin-top:2px;color:var(--muted);font-size:11.5px">${esc(item.description||'')}</span>
-          </button>`).join('');
+          </button>`
+          + (item.select?`<label data-fd-select-wrap="${esc(item.value)}"
+              style="display:block;margin:6px 2px 0 12px;font-size:11.5px;color:var(--muted)">${esc(item.select.label||'选择')}
+              <select data-fd-select="${esc(item.value)}"
+                style="display:block;width:100%;margin-top:4px;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--card);color:var(--ink);font:inherit">
+              ${(item.select.options||[]).map(option=>`<option value="${esc(option.value)}"${option.value===item.select.value?' selected':''}>${esc(option.label)}</option>`).join('')}
+              </select></label>`:'')).join('');
       const paintChoices=()=>{
         for(const node of box.querySelectorAll('[data-fd-choice]')){
           const on=node.dataset.fdChoice===choice;
@@ -1840,7 +1920,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
           node.style.background=on?'var(--card-hover)':'var(--card)';
           node.style.boxShadow=on?'inset 0 0 0 1px var(--accent)':'none';
         }
+        // a choice's select (e.g. which Muse account) shows only
+        // while that choice is the selected one
+        for(const wrap of box.querySelectorAll('[data-fd-select-wrap]'))
+          wrap.style.display=wrap.dataset.fdSelectWrap===choice?'block':'none';
       };
+      for(const select of box.querySelectorAll('[data-fd-select]'))
+        select.onchange=()=>{choice=select.dataset.fdSelect;paintChoices();};
       for(const node of box.querySelectorAll('[data-fd-choice]')){
         node.onclick=()=>{choice=node.dataset.fdChoice;paintChoices();};
         node.ondblclick=()=>finish(true);
@@ -1858,7 +1944,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
         box.hidden=true;box.classList.remove('on');
         box.onclick=null;box.onkeydown=null;ok.onclick=null;
         box.querySelector('[data-fd="cancel"]').onclick=null;
-        resolve(accepted?{ok:true,value:input.value.trim(),recursive:recBox.checked,choice}:{ok:false});
+        resolve(accepted?{ok:true,value:input.value.trim(),recursive:recBox.checked,choice,
+          selectValue:box.querySelector(`[data-fd-select="${CSS.escape(choice||'')}"]`)?.value||''}:{ok:false});
       };
       box.querySelector('[data-fd="cancel"]').onclick=()=>finish(false);
       ok.onclick=()=>finish(true);
@@ -1867,7 +1954,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         if(event.key==='Escape'){event.preventDefault();finish(false);}
         // Enter on a choice button selects it (native click); Enter
         // anywhere else confirms with the current (default) choice.
-        else if(event.key==='Enter'&&!event.target.closest?.('[data-fd-choice]')){
+        else if(event.key==='Enter'&&!event.target.closest?.('[data-fd-choice],[data-fd-select]')){
           event.preventDefault();finish(true);}
       };
       setTimeout(()=>{
@@ -2396,7 +2483,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function paneSearchHaystack(pane,host,prompt){
     const parts=[pane.custom_name,pane.title,pane.target,pane.command,pane.provider,pane.id,pane.path,
       pane.workspace,pane.session,pane.window,pane.window_name,host&&host.name,host&&host.id,
-      pane.muse_id,pane.muse_name,pane.host_name,
+      pane.muse_id,pane.muse_name,pane.host_name,pane.account_id,pane.mode,
+      host&&host.account_id,
       host&&(host.muse_id||(String(host.id||'').startsWith('muse:')?String(host.id).slice(5):''))];
     if(pane.bot_chat)parts.push('Bot',pane.bot_chat,window.TmuxBotSidebar?.cachedName?.(host?.id,pane.bot_chat));
     if(pane.number!=null&&pane.number!==''){parts.push(String(pane.number),(pane.prefix?pane.prefix+'#':'#')+pane.number);}
@@ -2794,7 +2882,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
   const museOnline=host.status!=='offline';
   const museRows=museChats.length?treePage('muse:'+host.id,museChats,p=>{
     const museName=p.muse_name||host.name||'Muse';
-    const row=`<button type="button" class="pane dsh-row muse-row ${p.id===state.selected?'selected':''}" data-pane="${esc(p.id)}" ${p.id===state.selected?'aria-current="page"':''}><span class="dot ${museOnline?'active':'offline'}" title="${esc(museName)} ${museOnline?'在线':'离线'}"></span>${p.number?`<span class="pane-num">${esc(paneLabel(p))}</span>`:''}<span class="dsh-name">${esc(paneDisplayName(p)||'Muse 对话')}</span><span class="pane-star ${state.favorites.has(p.id)?'on':''}" data-star="${esc(p.id)}" role="button" tabindex="-1" title="${state.favorites.has(p.id)?'取消收藏':'收藏到主页'}"><svg class="ico"><use href="#i-${state.favorites.has(p.id)?'star-fill':'star'}"/></svg></span><span class="pane-state ${p.active?'busy':'idle'}"></span></button>`;
+    const accountMode=p.mode==='account'||isMuseAccountHost(host);
+    const row=`<button type="button" class="pane dsh-row muse-row ${p.id===state.selected?'selected':''}" data-pane="${esc(p.id)}" ${p.id===state.selected?'aria-current="page"':''}><span class="dot ${museOnline?'active':'offline'}" title="${esc(museName)}${accountMode?' · 账号原生':''} ${museOnline?'在线':'离线'}"></span>${p.number?`<span class="pane-num">${esc(paneLabel(p))}</span>`:''}<span class="dsh-name">${esc(paneDisplayName(p)||'Muse 对话')}</span>${accountMode?'<span class="muse-mode-badge">账号</span>':''}<span class="pane-star ${state.favorites.has(p.id)?'on':''}" data-star="${esc(p.id)}" role="button" tabindex="-1" title="${state.favorites.has(p.id)?'取消收藏':'收藏到主页'}"><svg class="ico"><use href="#i-${state.favorites.has(p.id)?'star-fill':'star'}"/></svg></span><span class="pane-state ${p.active?'busy':'idle'}"></span></button>`;
     return `<div class="dsh-chat">${row}${museTool('rename-chat',p.id,'改对话名','pencil',` data-muse-title="${esc(p.title||'')}"`)}${museTool('archive-chat',p.id,'归档对话','trash',` data-muse-title="${esc(p.title||'')}"`)}</div>`;
   },hostBudget):'';
   const chatRows=hostOpen?window.TmuxSidebar.dshTree?.(host,chats,hostBudget,treePages,expanded,
@@ -2806,8 +2895,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
        +dshTool('remove-workspace',group.id,'移除工作区','trash',` data-dsh-title="${esc(group.label)}" data-dsh-count="${group.chats.length}"`)
        +`<button class="host-add dsh-tool" type="button" data-dsh-new-chat="${esc(group.id)}" data-dsh-key="${esc(group.key)}" title="在此工作区新建对话" aria-label="新建对话"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`})||'':'';
   return treeDetails(host.id,host.name||host.id,museRows+chatRows+sessionHtml,'host',host.listing_state==='unavailable'?'待获取':String((host.panes||[]).length),
-    `<span class="host-icon" role="img" aria-label="${host.kind==='fed'?'联邦子节点':host.kind==='chat'?'对话':'服务器'}" title="${host.kind==='fed'?'联邦子节点':host.kind==='chat'?'对话':'服务器'}"><svg class="ico" aria-hidden="true"><use href="#i-${host.kind==='fed'?'node':host.kind==='chat'?'chat':'server'}"/></svg></span><span class="host-status" title="${esc(host.error || (host.status==='offline'?'连接不可达':'连接可达'))}"></span>`,
-    isMuseHost(host)?`<button class="host-add muse-tool" type="button" data-muse-new="${esc(host.id)}" data-muse-id="${esc(museIdOf(host))}" data-muse-name="${esc(host.name||'Muse')}" title="在 ${esc(host.name||'Muse')} 新建对话" aria-label="在 ${esc(host.name||'Muse')} 新建对话"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`
+    (host.icon==='muse'||isMuseAccountHost(host)
+      ?`<span class="host-icon muse-host-icon" role="img" aria-label="Muse 账号" title="Muse 账号">${MUSE_ICON_SVG}</span>`
+      :`<span class="host-icon" role="img" aria-label="${host.kind==='fed'?'联邦子节点':host.kind==='chat'?'对话':'服务器'}" title="${host.kind==='fed'?'联邦子节点':host.kind==='chat'?'对话':'服务器'}"><svg class="ico" aria-hidden="true"><use href="#i-${host.kind==='fed'?'node':host.kind==='chat'?'chat':'server'}"/></svg></span>`)
+    +`<span class="host-status" title="${esc(host.error || (host.status==='offline'?'连接不可达':'连接可达'))}"></span>`,
+    isMuseHost(host)?`<button class="host-add muse-tool" type="button" data-muse-new="${esc(host.id)}" data-muse-id="${esc(museIdOf(host))}" data-muse-account-id="${esc(museAccountIdOf(host))}" data-muse-name="${esc(host.name||'Muse')}" title="在 ${esc(host.name||'Muse')} 新建对话" aria-label="在 ${esc(host.name||'Muse')} 新建对话"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`
     :host.kind==='chat'?'':`<button class="host-add" type="button" data-new-session="${esc(host.id)}" data-session-path="${esc(firstPath)}"`
     + ` title="在该主机新建 tmux 会话" aria-label="新建 tmux 会话"><svg class="ico"><use href="#i-plus"/></svg></button>`
     + `<button class="host-refresh" type="button" data-refresh-host="${esc(host.id)}"`
