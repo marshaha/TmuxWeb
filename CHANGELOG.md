@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.156.0
+
+- Muse 账号删除加确认（iOS）：此前 iOS「删除」按钮无确认且紧邻 headless 开关/Probe，误触即删账号及加密凭据（Web 端本有 confirm）；现弹 confirmationDialog 二次确认，与 Web 对齐。headless wake 补连接失败重试：休眠 VM 502 之外，被 wake/refresh 轮换取代的 access token 会让 Noise WS 握手直接失败（`WebSocket connection failed`），此前不触发 wake/refresh 导致 probe 误报 network_blocked；现与 502 同走 wake+cookie 刷新重试一次（pre-send 有界）。
+
 ## 0.155.0
 
 - 插件账号 probe 改走 headless worker + 宿主机 7890 代理（与实连发送同一路径）：此前 probe 做本机直连 TLS 检查，robo 无 IPv6/egress 路由时误报 `network_blocked`，与 worker 实连成功不一致，设置页状态误报。现 spawn `clients/muse-link/headless/worker.mjs` `{type:"probe"}`（凭据只走 stdin，代理 config `headless_proxy`/env `HTTPS_PROXY`/默认 `http://127.0.0.1:7890`），`connected` 即 `auth_verified`，结果带 `via:"worker"`+代理；worker 缺失/超时分别报 `worker_missing`/`worker_timeout` 不再冒充网络阻断。

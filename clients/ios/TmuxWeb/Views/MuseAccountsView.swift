@@ -18,6 +18,7 @@ struct MuseAccountsView: View {
     @State private var showingLogin = false
     @State private var browserSession: BrowserLoginSession?
     @State private var busy = false
+    @State private var pendingDelete: MuseAccount?
 
     var body: some View {
         Form {
@@ -65,7 +66,7 @@ struct MuseAccountsView: View {
                                 Task { await probe(account) }
                             }
                             Button("删除", role: .destructive) {
-                                Task { await delete(account) }
+                                pendingDelete = account
                             }
                         }
                         .font(.footnote)
@@ -112,6 +113,21 @@ struct MuseAccountsView: View {
         }
         .navigationTitle("Muse 账号")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            "删除账号 \(pendingDelete?.name ?? "") 及其加密凭据？",
+            isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("删除", role: .destructive) {
+                if let account = pendingDelete {
+                    pendingDelete = nil
+                    Task { await delete(account) }
+                }
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        }
         .task { await reload() }
         .refreshable { await reload() }
         .sheet(isPresented: $showingLogin) {

@@ -197,7 +197,11 @@ function createClient({ credential, ingressHost, proxy } = {}) {
     } catch (error) {
       gateway = null;
       sideChat = null;
-      const sleeping = /HTTP 502|MUSE_WS_HTTP_ERROR/.test(
+      // A sleeping VM answers 502, and a superseded access token
+      // (wake/refresh rotates it in memory only) fails the WS
+      // handshake outright.  Both are pre-send: wake + refresh from
+      // cookies and retry exactly once.
+      const sleeping = /HTTP 502|MUSE_WS_HTTP_ERROR|WebSocket connection failed/.test(
         `${error?.code || ""} ${error?.message || ""}`);
       if (!sleeping || !hasCookies) throw error;
       await wake();
