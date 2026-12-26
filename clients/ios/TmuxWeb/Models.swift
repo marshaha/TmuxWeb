@@ -198,17 +198,23 @@ struct Pane: Decodable, Identifiable, Hashable {
         struct Multifaced: Decodable, Hashable {
             var faces: [String]?
             var terminal: String?
+            /// "fifo" | "codex_queue" when queued, nil when queue=false.
+            var queue: String?
             var steer: Bool?
             var approval: String?
             var events: String?
-            enum CodingKeys: String, CodingKey { case faces, terminal, steer, approval, events }
+            /// "owner_mirror" | "app_server" | "gateway" | "hook" | "tui_only".
+            var attach: String?
+            enum CodingKeys: String, CodingKey { case faces, terminal, queue, steer, approval, events, attach }
             init(from decoder: Decoder) throws {
                 let c = try decoder.container(keyedBy: CodingKeys.self)
                 faces = try? c.decode([String].self, forKey: .faces)
                 terminal = c.flexibleString(forKey: .terminal)
+                queue = c.flexibleString(forKey: .queue)
                 steer = c.flexibleBool(forKey: .steer) ?? (c.flexibleString(forKey: .steer) != nil)
                 approval = c.flexibleString(forKey: .approval)
                 events = c.flexibleString(forKey: .events)
+                attach = c.flexibleString(forKey: .attach)
             }
         }
 

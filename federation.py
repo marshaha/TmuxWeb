@@ -652,8 +652,10 @@ class FedClient:
                 errors.append(f"{base}: {exc}")
         raise FederationError("; ".join(errors) or "node has no address")
 
-    def input(self, pane_id: str, text: str, submit: bool = True) -> dict:
-        body = json.dumps({"text": text, "submit": bool(submit)}).encode()
+    def input(self, pane_id: str, text: str, submit: bool = True,
+              source: str = "web", client_id: str | None = None) -> dict:
+        body = json.dumps({"text": text, "submit": bool(submit),
+                           "source": source, "client_id": client_id}).encode()
         path = f"/api/fed/panes/{urllib.parse.quote(pane_id, safe='')}/input"
         if text.startswith((HANDOFF_PREFIX, "[TMUXWEB_RELAY · host relay · ")):
             return self._post_once(path, body, self.timeout)
@@ -868,7 +870,7 @@ class FedTransport:
         self._panes_cache: tuple[float, list[dict]] | None = None
 
     # -- panes -------------------------------------------------------------
-    def ping(self) -> None:
+    def ping(self, timeout: float | None = None) -> None:
         if self.client.ping().get("tmuxweb") is not True:
             raise FederationError("远端未返回 TmuxWeb 握手")
 
@@ -974,8 +976,10 @@ class FedTransport:
         return []
 
     # -- 写操作：等价于在对端敲键盘（需要 input 作用域，对端自己校验）-------
-    def send(self, pane_id: str, text: str, submit: bool = True, pane: dict | None = None, **_kw) -> bool:
-        payload = self.client.input(self.raw_pane(pane_id), text, submit)
+    def send(self, pane_id: str, text: str, submit: bool = True, pane: dict | None = None,
+             source: str = "web", client_id: str | None = None) -> bool:
+        payload = self.client.input(self.raw_pane(pane_id), text, submit,
+                                    source=source, client_id=client_id)
         return payload.get("submitted", True)
 
     def send_key(self, pane_id: str, key: str, pane: dict | None = None) -> dict:
@@ -988,7 +992,13 @@ class FedTransport:
 
     # 管理会话（admin）：建会话、杀窗格。对端自己还会再查一次政策开关。
     def create_session(self, name: str, path: str = "", command: list[str] | None = None,
-                       create_dir: bool = True, keep_open: bool = True) -> dict:
+                       create_dir: bool = True, keep_open: bool = True, *,
+                       in_session: str = "", trust_agent: str = "") -> dict:
+        # Signature parity with local/SSH: options the child cannot honour
+        # fail readably here instead of TypeError-ing only on fed hosts.
+        # (Callers route in_session/trust_agent fed creates elsewhere.)
+        if in_session or trust_agent:
+            raise FederationError("子节点不支持 in_session/trust_agent 新建选项")
         return self.client.create_session(name, path, command, create_dir, keep_open)
 
     def rename_session(self, session: str, name: str) -> dict:
@@ -1046,8 +1056,17 @@ class FedTransport:
     def rename_path(self, path: str, new_name: str) -> str:
         return str(self.client.rename(path, new_name).get("path") or "")
 
+    def delete_file(self, path: str) -> None:
+        """Remove one file on the child (chat attachments), like local/SSH."""
+        self.client.delete(path)
+
     def delete_path(self, path: str, recursive: bool = False) -> str:
         return str(self.client.delete(path, recursive).get("path") or "")
+
+    def wake_sleeping(self, pane: dict) -> dict:
+        # No fed wake endpoint: say so readably (callers log wake_failed)
+        # instead of AttributeError-ing only on federated panes.
+        raise FederationError("子节点不支持远程唤醒休眠会话")
 
     def zip_files(self, paths, base: str, max_bytes: int, max_files: int) -> bytes:
         if len(paths) > max_files:
