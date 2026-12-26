@@ -258,6 +258,30 @@ enum CanvasLogic {
         return (0, 0)
     }
 
+    /// Full-screen page drag arbitration. A touch that starts
+    /// on a horizontal scroller inside the page (e.g. the
+    /// 主机与系统 tab strip) belongs to that scroller for its
+    /// whole lifetime: it must never slide/dismiss the page,
+    /// however far it travels. Elsewhere the page keeps its
+    /// gesture: leftward anywhere, rightward only from the
+    /// left edge (iOS edge-back), and only on a clearly
+    /// horizontal drag (|dx| > 2|dy|) so vertical list
+    /// scrolling keeps its touches. Returns the page offset
+    /// to apply, or nil to leave the page settled.
+    static func pageDragOffset(dx: Double, dy: Double,
+                               startX: Double,
+                               startExcluded: Bool) -> Double? {
+        if startExcluded { return nil }
+        guard abs(dx) > abs(dy) * 2 else { return nil }
+        if dx < 0 { return dx }
+        if startX < 36 { return dx }
+        return nil
+    }
+
+    static func pageDragShouldDismiss(offset: Double) -> Bool {
+        abs(offset) > 80
+    }
+
     /// Bounded rubber-band: past either end the canvas
     /// yields at most 28pt, never a growing white edge.
     static func canvasOffset(base: Double, dragX: Double,

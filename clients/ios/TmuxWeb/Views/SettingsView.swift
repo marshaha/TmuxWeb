@@ -112,6 +112,20 @@ struct SettingsView: View {
                 } label: {
                     Label { Text("Muse 账号") } icon: { MuseLogoIcon(size: 18).equatable() }
                 }
+                // Legacy daemon-registered muse groups duplicate
+                // the account groups; hidden by default once an
+                // account group exists (server-side, /api/prefs
+                // muse_daemon_hosts, shared with Web). Turning
+                // this on restores them; with no account they
+                // always show. Capability is never removed.
+                Toggle("显示 daemon 入口（旧）", isOn: Binding(
+                    get: { prefs["muse_daemon_hosts"] == "on" },
+                    set: { on in
+                        let value = on ? "on" : "off"
+                        prefs["muse_daemon_hosts"] = value
+                        syncPrefs(["muse_daemon_hosts": value])
+                    }))
+                    .disabled(!prefsLoaded)
                 NavigationLink {
                     LogFeedbackView(api: api)
                 } label: {

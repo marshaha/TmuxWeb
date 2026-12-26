@@ -572,6 +572,18 @@ class AccountSidebarTest(TestCase):
                 error = socket.receive_json()
                 self.assertEqual(error["code"], "cross_muse_frame")
                 hosts = self.hosts(client)
+                # Account group exists: the legacy daemon group
+                # hides by default (capability retained below).
+                self.assertNotIn("muse:juyan", hosts)
+                self.assertIn("muse-account:personal", hosts)
+                response = client.put(
+                    "/api/prefs",
+                    json={"muse_daemon_hosts": "on"})
+                self.assertEqual(response.status_code, 200,
+                                 response.text)
+                hosts = self.hosts(client)
+                self.assertEqual(hosts["muse:juyan"]["mode"],
+                                 "daemon")
                 daemon_sessions = hosts["muse:juyan"]["chat_sessions"]
                 self.assertNotIn(
                     "muse:" + sid,
@@ -580,6 +592,39 @@ class AccountSidebarTest(TestCase):
                     "muse:" + sid,
                     [s["id"] for s in
                      hosts["muse-account:personal"]["chat_sessions"]])
+
+    def test_daemon_hosts_hidden_beside_account_toggle_restores(self):
+        with self.app() as (client, _):
+            context, socket, _ = hello(client, muse_id="juyan",
+                                       name="巨妍")
+            with context:
+                # No account group yet: daemon group is the only
+                # Muse entry and always shows.
+                self.assertIn("muse:juyan", self.hosts(client))
+                self.create_account(client)
+                self.enable(client, "personal")
+                hosts = self.hosts(client)
+                self.assertIn("muse-account:personal", hosts)
+                self.assertNotIn("muse:juyan", hosts)
+                # Capability retained while hidden: sessions API
+                # still lists the daemon Muse and its sessions.
+                listed = client.get("/api/muse/sessions").json()
+                self.assertIn("juyan",
+                              [m["id"] for m in listed["muses"]])
+                # Toggle on restores, off hides again; bad value
+                # is rejected by prefs validation.
+                for value, visible in (("on", True), ("off", False)):
+                    response = client.put(
+                        "/api/prefs",
+                        json={"muse_daemon_hosts": value})
+                    self.assertEqual(response.status_code, 200,
+                                     response.text)
+                    self.assertEqual(
+                        "muse:juyan" in self.hosts(client), visible)
+                response = client.put(
+                    "/api/prefs",
+                    json={"muse_daemon_hosts": "maybe"})
+                self.assertEqual(response.status_code, 400)
 
     def test_account_rows_survive_restart_without_duplicates(self):
         data_dir = Path(self.tmp.name) / "data"

@@ -36,6 +36,13 @@ enum ListDensity: String, CaseIterable, Identifiable {
 }
 
 enum CanvasGestureExclusion {
+    /// Which surface's drag a registered scroller rejects:
+    /// the spliced sidebar/chat canvas, or a full-screen
+    /// page cover (settings and its sub-pages). Scoped so a
+    /// page scroller's stale frame can never block the
+    /// canvas after the cover dismisses, and vice versa.
+    enum Scope: String { case canvas, page }
+
     static var suppressed = false
     static func suppress() { suppressed = true }
     static func releaseSoon() {
@@ -55,13 +62,19 @@ enum CanvasGestureExclusion {
     // the predicted translation. Start-point geometry has
     // no race — the touch is rejected from its first event.
     private static var frames: [String: CGRect] = [:]
-    static func register(_ id: String, frame: CGRect) {
-        frames[id] = frame
+    static func register(_ id: String, frame: CGRect,
+                         scope: Scope = .canvas) {
+        frames[scope.rawValue + "/" + id] = frame
+    }
+    static func unregister(_ id: String, scope: Scope = .canvas) {
+        frames.removeValue(forKey: scope.rawValue + "/" + id)
     }
     static func contains(_ point: CGPoint,
                          panelW: CGFloat,
-                         sidebarOpen: Bool) -> Bool {
-        frames.values.contains { frame in
+                         sidebarOpen: Bool,
+                         scope: Scope = .canvas) -> Bool {
+        frames.filter { $0.key.hasPrefix(scope.rawValue + "/") }
+            .values.contains { frame in
             let rect = frame.insetBy(dx: -2, dy: -6)
             if rect.contains(point) { return true }
             // The registered frame goes stale in x: the
@@ -73,7 +86,7 @@ enum CanvasGestureExclusion {
             // a touch starting in that band on the sidebar
             // surface (x <= panelW) is on the chips row /
             // segment, so reject by band + surface.
-            return sidebarOpen
+            return scope == .canvas && sidebarOpen
                 && point.x <= panelW
                 && point.y >= rect.minY
                 && point.y <= rect.maxY
@@ -94,7 +107,10 @@ extension View {
     /// group segment) as canvas-gesture-excluded: touches
     /// starting inside it scroll/switch locally and never
     /// move the spliced sidebar/chat canvas.
-    func canvasGestureExcluded(_ id: String) -> some View {
+    func canvasGestureExcluded(
+        _ id: String,
+        scope: CanvasGestureExclusion.Scope = .canvas
+    ) -> some View {
         background(
             GeometryReader { geo in
                 Color.clear.preference(
@@ -103,8 +119,14 @@ extension View {
             })
         .onPreferenceChange(ExcludedFrameKey.self) { frames in
             for (key, frame) in frames {
-                CanvasGestureExclusion.register(key, frame: frame)
+                CanvasGestureExclusion.register(
+                    key, frame: frame, scope: scope)
             }
+        }
+        // A dismissed page's scroller must not keep rejecting
+        // drags on the next page at its stale frame.
+        .onDisappear {
+            CanvasGestureExclusion.unregister(id, scope: scope)
         }
     }
 }
@@ -336,25 +358,32 @@ struct MainTabView: View {
             .background(Color.twGroupedBackground)
             .offset(x: pageDragX)
             .simultaneousGesture(
-                DragGesture(minimumDistance: 12)
+                DragGesture(minimumDistance: 12,
+                            coordinateSpace: .global)
                     .onChanged { value in
-                        let dx = value.translation.width
-                        let dy = value.translation.height
-                        // Direction lock: vertical scrolls keep
-                        // their touches. Rightward only counts
-                        // from the left edge (iOS edge-back), so
-                        // horizontal rows/code blocks inside the
-                        // page never fight it; leftward counts
-                        // anywhere.
-                        guard abs(dx) > abs(dy) * 2 else { return }
-                        if dx < 0 {
-                            pageDragX = dx
-                        } else if value.startLocation.x < 36 {
-                            pageDragX = dx
-                        }
+                        // Arbitration (CanvasLogic, tested):
+                        // a touch starting on a horizontal
+                        // scroller inside the page (主机与系统
+                        // tab strip) scrolls it only and never
+                        // slides the page; elsewhere leftward
+                        // anywhere / rightward from the left
+                        // edge, clearly-horizontal only.
+                        let excluded = CanvasGestureExclusion
+                            .contains(value.startLocation,
+                                      panelW: 0, sidebarOpen: false,
+                                      scope: .page)
+                        guard let offset = CanvasLogic
+                            .pageDragOffset(
+                                dx: Double(value.translation.width),
+                                dy: Double(value.translation.height),
+                                startX: Double(value.startLocation.x),
+                                startExcluded: excluded)
+                        else { return }
+                        pageDragX = CGFloat(offset)
                     }
                     .onEnded { value in
-                        if abs(pageDragX) > 80 {
+                        if CanvasLogic.pageDragShouldDismiss(
+                            offset: Double(pageDragX)) {
                             self.page = nil
                         }
                         withAnimation(.spring(response: 0.3,

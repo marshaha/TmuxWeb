@@ -54,6 +54,9 @@ struct AdminView: View {
                 .padding(.horizontal)
                 .padding(.vertical, 8)
             }
+            // Tab strip horizontal scroll owns its touches:
+            // never slide/dismiss the settings page cover.
+            .canvasGestureExcluded("adminTabs", scope: .page)
 
             switch section {
             case .hosts: RemoteHostsAdminView(api: api)
