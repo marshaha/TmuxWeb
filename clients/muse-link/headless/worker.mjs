@@ -4,7 +4,11 @@
 // MUSE_HEADLESS_ENABLED).  Protocol:
 //   stdin  one line: {type:"send", id, chat_id, text, credential,
 //                     ingress_host, proxy?, timeout_ms?, poll_ms?,
-//                     create?}  -- create: chat_id is a fresh uuid the
+//                     create?, attachments?}  -- attachments:
+//                     [{path, filename, mime, kind?}] local files the
+//                     server staged from its attachment store; text
+//                     may be empty when attachments ride along.
+//                     create: chat_id is a fresh uuid the
 //                     server pre-allocated; chat.stream creates the
 //                     side chat on this first send (same wire shape
 //                     as createSideChat), so no history baseline.
@@ -119,6 +123,32 @@ function isComplete(message) {
     || message?.finished_at || message?.finishedAt);
 }
 
+export function normalizeAttachments(raw) {
+  // Shape check only -- existence/size/mime preflight is the core's
+  // job (tagged pre_send there).  Returns null on a malformed list.
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > 8) return null;
+  const rows = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object"
+        || typeof item.path !== "string" || !item.path.trim()) {
+      return null;
+    }
+    rows.push({
+      path: item.path,
+      ...(typeof item.filename === "string" && item.filename.trim()
+        ? { filename: item.filename } : {}),
+      ...(typeof item.name === "string" && item.name.trim()
+        && !item.filename ? { filename: item.name } : {}),
+      ...(typeof item.mime === "string" && item.mime.trim()
+        ? { mime: item.mime } : {}),
+      ...(item.kind === "file" || item.kind === "image"
+        ? { kind: item.kind } : {}),
+    });
+  }
+  return rows;
+}
+
 export async function runSend(request, coreFactory, sleep = defaultSleep) {
   const ingress = request.ingress_host || INGRESS_HOST;
   if (ingress !== INGRESS_HOST) {
@@ -129,6 +159,20 @@ export async function runSend(request, coreFactory, sleep = defaultSleep) {
   if (!coreFactory) {
     fail("pre_send", "core_missing",
          "headless Noise core 未 vendor（见 headless/vendor/README.md）");
+    return 2;
+  }
+  const attachments = normalizeAttachments(request.attachments);
+  if (attachments === null) {
+    fail("pre_send", "bad_attachments",
+         "attachments 必须是至多 8 项、每项带 path 的数组");
+    return 2;
+  }
+  // Whitespace-only text beside attachments means attachment-only:
+  // the core rejects a blank-but-present text item.
+  const rawText = typeof request.text === "string" ? request.text : "";
+  const text = attachments.length && !rawText.trim() ? "" : rawText;
+  if (!text.trim() && attachments.length === 0) {
+    fail("pre_send", "bad_request", "send 需要 text 或 attachments");
     return 2;
   }
   let client;
@@ -161,7 +205,7 @@ export async function runSend(request, coreFactory, sleep = defaultSleep) {
     return 2;
   }
   try {
-    await client.sendMessage(chatId, request.text);
+    await client.sendMessage(chatId, text, attachments);
   } catch (error) {
     // A send error is ambiguous unless the core marks it pre-send
     // (validation/auth before any bytes left).  Ambiguous = post.

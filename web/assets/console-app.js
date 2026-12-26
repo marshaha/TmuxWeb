@@ -80,6 +80,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
   const CAP_KEYS=['terminal','transcript','translate','share','handoff_source','handoff_target','model_label','model_switch','attachments','files','queue','interrupt','prompt_card','rename','archive'];
   function capsOf(pane){const raw=pane?.capabilities||{};const caps={};for(const k of CAP_KEYS)caps[k]=raw[k]===true;return caps;}
   function selectedCaps(){return state.selectedCaps||capsOf(null);}
+  // Attach entry title follows caps.attachments; repaintSelectedHeader
+  // re-runs this when a directory refresh flips the selected row's
+  // caps (e.g. an account chat whose server row lands after the
+  // synthetic blank row), so the tooltip never contradicts the
+  // data-cap-attachments visibility.
+  function syncAttachTitle(id){
+    const button=$('attach');if(!button)return;
+    button.title=selectedCaps().attachments?(harnessPane(id)?'添加附件到当前 '+harnessLabel(id)+' 对话':'添加附件（存到 pane 目录下的 upload_files）'):'此对话不支持附件';}
   // Synthetic blank-chat rows carry the provider's full caps template
   // (mirrors the server rows) so the first screen gates identically
   // before the directory refresh swaps in the real row.
@@ -87,6 +95,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
     muse:{terminal:false,transcript:true,translate:true,share:true,
       handoff_source:true,handoff_target:true,model_label:true,
       model_switch:false,attachments:true,files:true,queue:true,
+      interrupt:true,prompt_card:false,rename:true,archive:true},
+    // Account side chats are server-worker routed (no daemon):
+    // attachments ride the same uploads/receipts path as virtual
+    // sessions, session files have no worker path and stay off.
+    // Mirrors the server's _caps_for_row account row.
+    museAccount:{terminal:false,transcript:true,translate:true,share:true,
+      handoff_source:true,handoff_target:true,model_label:true,
+      model_switch:false,attachments:true,files:false,queue:true,
       interrupt:true,prompt_card:false,rename:true,archive:true},
     dsh:{terminal:false,transcript:true,translate:true,share:false,
       handoff_source:false,handoff_target:false,model_label:true,
@@ -836,6 +852,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     state.selectedCaps=capsOf(live);
     for(const key of CAP_KEYS)
       $('main').toggleAttribute('data-cap-'+key.replaceAll('_','-'),state.selectedCaps[key]);
+    syncAttachTitle(state.selected);
     if(!state.selectedCaps.model_switch&&state.selectedCaps.model_label){
       const m=live.model,label=[m?.provider,m?.model,m?.effort].filter(Boolean).join(' · ')||live.provider||'模型';
       if($('model-current').textContent!==label)resetPaneModels(state.selected);
@@ -1049,7 +1066,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
               account_id:made.account_id||made.item?.account_id||accountId||undefined,
               muse_id:made.muse_id||made.item?.muse_id||museId,
               muse_name:made.muse_name||made.item?.muse_name||ownerName,
-              managed:true,capabilities:{...CAP_TEMPLATES.muse}};
+              managed:true,capabilities:{...(answer.choice==='account'
+                ?CAP_TEMPLATES.museAccount:CAP_TEMPLATES.muse)}};
             state.panes.push(fresh);
             state.hosts.find(h=>h.id===fresh.host_id)?.panes?.push(fresh);
           }
@@ -4421,7 +4439,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     for(const key of CAP_KEYS)
       $('main').toggleAttribute('data-cap-'+key.replaceAll('_','-'),state.selectedCaps[key]);
     syncFilesEntry();
-    $('attach').title=state.selectedCaps.attachments?(harnessPane(id)?'添加附件到当前 '+harnessLabel(id)+' 对话':'添加附件（存到 pane 目录下的 upload_files）'):'此对话不支持附件';
+    syncAttachTitle(id);
     applyViewMode(defaultPaneMode(id,mode));
     if(remember){state.wantedPane=null;state.wantedMode=null;rememberPane(id);}
     $('main').toggleAttribute('data-chat-empty',!id);trackWorkspaceTab(fromTab!=='pointer');showOutbound([],[],0);state.stateAt=0;state.transcriptSession=null;state.hibernated=false;refreshPaneStates();state.transcriptProvider='';syncNativeForm();if(window.TmuxPrompt)TmuxPrompt.refresh();state.transcriptMtime=null;state.transcriptSession=null;state.transcriptSig=null;state.transcriptMessages=[];state.transcriptLimit=TRANSCRIPT_PAGE;state.hasMore=false;state.loadingEarlier=false;state.waiting=false;state.waitingSince=null;$('transcript').classList.remove('active');syncProgress();if(state.filesPane&&state.filesPane!==id){state.filesPane=null;state.filesData=null;state.filesPath=null;$('file-list').innerHTML='';showPath('');state.filesPicked.clear();syncFileSelection();$('file-host').textContent='';$('file-host').hidden=true;setFileStatus('');}renderList();term.textContent='';$('transcript-messages').innerHTML='';state.renderedMessages=new Map();$('message-shell').hidden=!id;$('empty').style.display=id?'none':'grid';input.disabled=!id;send.disabled=!id;if($('inspect-interaction'))$('inspect-interaction').disabled=!id;input.value=id?(state.drafts.get(id)||''):'';$('status-dot').className='status-dot';$('status-text').textContent=id?'连接中…':'未连接';if(!id){paintChatTitle();paintChatLanding();$('selected-title').textContent='选择一个会话';document.title='Tmux Chat';$('selected-number').hidden=true;$('selected-sub').textContent='从左侧选择 tmux pane';syncFavButton();const ab=$('agents-button');if(ab)ab.disabled=true;if(window.TmuxAgents)TmuxAgents.close();

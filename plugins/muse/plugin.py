@@ -1567,11 +1567,14 @@ class MuseLink(Plugin):
     def _caps_for_row(self, row):
         if self._is_account(row):
             # Server worker surface: interrupt kills the worker,
-            # queue/cancel ride the pending store; attachments and
-            # session files have no worker path and stay hidden.
+            # queue/cancel ride the pending store; attachments ride
+            # the worker send (staged store files, inline or
+            # file_ref in the vendored core); session files have no
+            # worker path and stay hidden.
             caps = chat_capabilities(None)
             caps["interrupt"] = True
             caps["model_label"] = True
+            caps["attachments"] = True
             return caps
         return self._caps_for(row["muse_id"])
 
@@ -2125,12 +2128,33 @@ class MuseLink(Plugin):
             if sid in self.sessions:
                 self._refresh_running(sid)
 
+    def _account_attachment_files(self, sid, metas):
+        """Worker attachment descriptors for stored metas, or None.
+
+        The blob is ``<aid>.bin`` in the attachment store; filename
+        and mime ride along explicitly so the worker core can inline
+        or file_ref it under its real name.  A meta whose blob is
+        gone (store pruned under a queued prompt) returns None and
+        the caller settles visibly instead of sending text-only.
+        """
+        files = []
+        for meta in metas or []:
+            stored = self.attachments.load(sid, meta.get("id"))
+            blob = self.attachments.blob_path(sid, meta.get("id"))
+            if stored is None or blob is None or not blob.is_file():
+                return None
+            files.append({"path": str(blob), "filename": stored["name"],
+                          "mime": stored["mime"]})
+        return files
+
     async def _account_send_once(self, entry):
         sid = entry["session"]
         row = self.sessions[sid]
-        if entry.get("attachments"):
+        attachment_files = self._account_attachment_files(
+            sid, entry.get("attachments"))
+        if attachment_files is None:
             await self._settle_entry(
-                entry, error="账号会话暂不支持附件，请改发文字")
+                entry, error="附件文件已不存在，请重新上传后发送")
             return
         try:
             credential = self._account_credential(row["account_id"])
@@ -2173,6 +2197,8 @@ class MuseLink(Plugin):
                    "ingress_host": INGRESS_HOST,
                    "proxy": self._headless_proxy(row["account_id"]),
                    "timeout_ms": int(timeout * 1000)}
+        if attachment_files:
+            request["attachments"] = attachment_files
         if not row.get("remote_created"):
             request["create"] = True
         try:
@@ -3383,8 +3409,6 @@ class MuseLink(Plugin):
             raise HTTPException(422, "无效的消息")
         row = self.sessions[sid]
         account = self._is_account(row)
-        if account and attachments:
-            raise HTTPException(422, "账号会话暂不支持附件，请改发文字")
         # Daemon scopes gate daemon rows only; an account row's gate
         # is the headless switches, checked when the worker spawns
         # (a closed gate settles the turn with a visible error).

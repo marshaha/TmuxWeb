@@ -313,6 +313,8 @@
    *   Optional device binding. nodeId identifies a device, not an account.
    * @param {(context: object) => void} [options.validateContext]
    *   Optional account validation, e.g. compare a user ID supplied by your app.
+   * @param {(input: object) => Promise<object>} [options.prepareAttachments]
+   *   Prepares local attachments using the resolved account's gateway.
    * @param {() => string | Promise<string>} [options.createSessionId]
    *   Optional UUID generator, mainly for tests or controlled ID generation.
    */
@@ -323,6 +325,7 @@
       resolveContext = () => resolveBrowserContext(),
       expectedNodeId,
       validateContext,
+      prepareAttachments,
       createSessionId = () => root.crypto?.randomUUID?.(),
     } = options;
 
@@ -334,6 +337,9 @@
     }
     if (validateContext !== undefined && typeof validateContext !== "function") {
       throw new TypeError("validateContext 必须是函数");
+    }
+    if (prepareAttachments !== undefined && typeof prepareAttachments !== "function") {
+      throw new TypeError("prepareAttachments 必须是函数");
     }
     if (typeof createSessionId !== "function") {
       throw new TypeError("createSessionId 必须是函数");
@@ -362,62 +368,124 @@
       return { gateway, nodeId };
     }
 
-    function messageParams(text, sessionId, nodeId, extraParams) {
-      if (extraParams !== undefined) {
-        assertObject(extraParams, "options.extraParams");
-      }
-
+    function messageParams(items, sessionId, nodeId, extraParams) {
+      if (extraParams !== undefined) assertObject(extraParams, "options.extraParams");
       // Core routing fields come last and cannot be overridden by extraParams.
       return {
         ...extraParams,
-        items: [{ type: "text", text }],
+        items,
         node_id: nodeId,
         session_id: sessionId,
       };
     }
 
-    async function createSideChat(text, options = {}) {
-      assertNonEmptyString(text, "text");
+    function inlineMessageBytes(items) {
+      return items.reduce((total, item) => {
+        if (item.type === "text") return total;
+        const contentBytes = item.type === "file_ref"
+          ? 0
+          : Math.floor(3 * item.data_base64.length / 4);
+        return total + contentBytes + 3 * (item.filename?.length ?? 0);
+      }, 65536);
+    }
+
+    async function dispatchSideChat(text, sessionId, options) {
+      assertNonEmptyString(sessionId, "sessionId");
       assertObject(options, "options");
-
-      const { extraParams, requestOptions } = options;
-      if (requestOptions !== undefined) {
-        assertObject(requestOptions, "options.requestOptions");
+      if (typeof text !== "string") throw new TypeError("text 必须是字符串");
+      const {
+        attachments = [],
+        extraParams,
+        requestOptions,
+        forceFileRef = false,
+        supportsVideoFileRefs = true,
+        onProgress,
+      } = options;
+      if (!Array.isArray(attachments)) throw new TypeError("options.attachments 必须是数组");
+      if (text.trim().length === 0 && (text.length > 0 || attachments.length === 0)) {
+        throw new TypeError("text 必须是非空字符串，或提供 attachments");
       }
+      if (requestOptions !== undefined) assertObject(requestOptions, "options.requestOptions");
 
+      let prepared = null;
+      let items = [];
+      let dispatchStarted = false;
+      try {
+        let gateway;
+        let nodeId;
+        if (attachments.length > 0) {
+          if (!prepareAttachments) {
+            const error = new Error("当前客户端未配置 prepareAttachments，不能发送附件");
+            error.code = "MUSE_ATTACHMENTS_UNSUPPORTED";
+            throw error;
+          }
+          ({ gateway, nodeId } = await getContext());
+          prepared = await prepareAttachments({
+            attachments,
+            gateway,
+            nodeId,
+            text,
+            requestOptions,
+            forceFileRef,
+            supportsVideoFileRefs,
+            onProgress,
+          });
+          assertObject(prepared, "prepareAttachments() 返回值");
+          if (!Array.isArray(prepared.items) || prepared.items.length === 0) {
+            throw new TypeError("prepareAttachments() 必须返回非空 items 数组");
+          }
+
+          // Uploads use the originally resolved gateway. Revalidate immediately
+          // before dispatch so an account/device switch cannot cross targets.
+          const latest = await getContext();
+          if (latest.gateway !== gateway || latest.nodeId !== nodeId) {
+            const error = new Error("附件准备期间账号或设备上下文发生变化，已阻止发送");
+            error.code = "MUSE_CONTEXT_MISMATCH";
+            throw error;
+          }
+          items = [...prepared.items];
+        } else {
+          ({ gateway, nodeId } = await getContext());
+        }
+
+        if (text.length > 0) items.push({ type: "text", text });
+        const estimatedBytes = 3 * text.length + inlineMessageBytes(items);
+        if (estimatedBytes > 0xffd100) {
+          const error = new Error("内联附件与文本超过单条加密请求预算；请改用 file_ref");
+          error.code = "MUSE_INLINE_TOO_LARGE";
+          error.estimatedInlineBytes = estimatedBytes;
+          error.limit = 0xffd100;
+          throw error;
+        }
+
+        // No automatic retry: after this call starts, even a timeout can mean
+        // the server accepted the message and its attachments.
+        dispatchStarted = true;
+        const result = await gateway.sendRequest(
+          "chat.stream",
+          messageParams(items, sessionId, nodeId, extraParams),
+          requestOptions,
+        );
+        const acknowledged = normalizeAck(result, sessionId);
+        if (prepared?.summaries) acknowledged.attachments = prepared.summaries;
+        return acknowledged;
+      } catch (error) {
+        if (!dispatchStarted && typeof prepared?.cleanup === "function") {
+          try { await prepared.cleanup(); } catch {}
+        }
+        if (prepared?.uploadedPaths) error.uploadedPaths = [...prepared.uploadedPaths];
+        throw error;
+      }
+    }
+
+    async function createSideChat(text, options = {}) {
       const sessionId = await createSessionId();
       assertNonEmptyString(sessionId, "createSessionId() 返回值");
-
-      // Resolve after ID creation, immediately before the request. No automatic
-      // retry: after a timeout, the server may already have created the thread.
-      const { gateway, nodeId } = await getContext();
-      const result = await gateway.sendRequest(
-        "chat.stream",
-        messageParams(text, sessionId, nodeId, extraParams),
-        requestOptions,
-      );
-
-      return normalizeAck(result, sessionId);
+      return dispatchSideChat(text, sessionId, options);
     }
 
     async function sendSideChat(text, sessionId, options = {}) {
-      assertNonEmptyString(text, "text");
-      assertNonEmptyString(sessionId, "sessionId");
-      assertObject(options, "options");
-
-      const { extraParams, requestOptions } = options;
-      if (requestOptions !== undefined) {
-        assertObject(requestOptions, "options.requestOptions");
-      }
-
-      const { gateway, nodeId } = await getContext();
-      const result = await gateway.sendRequest(
-        "chat.stream",
-        messageParams(text, sessionId, nodeId, extraParams),
-        requestOptions,
-      );
-
-      return normalizeAck(result, sessionId);
+      return dispatchSideChat(text, sessionId, options);
     }
 
     async function checkHealth(options = {}) {
