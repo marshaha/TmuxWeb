@@ -1,0 +1,250 @@
+"use strict";
+
+// Adapter between headless/worker.mjs and the vendored Noise core
+// (muse-side-chat.js + node-noise-gateway.cjs + lib/, owner-approved
+// vendoring 2026-12-26; code only, no credentials/fixtures).
+//
+// createClient({credential, ingressHost, proxy}) -> {
+//   connect(), history(chatId), sendMessage(chatId, text),
+//   createSideChat(text), probe(), close() }
+//
+// Credential shapes accepted (all arrive at runtime, none baked in):
+//   account bundle {accountId, gatewayUrl, vmId, nodeId,
+//                   accessToken, notaryToken?}
+//   session export {kind:"muse-session-export", accountId, cookies,
+//                   gateway:{gatewayUrl, vmId}, nodeId?}
+//                   (tokens refreshed in-memory via muse.ai token
+//                   endpoint; nothing is written to disk)
+//   snake_case variants of the above, optionally nested under
+//   credential.account.  Ingress is pinned by the worker to
+//   hatch.metaaivm.com before this factory is called.
+
+const { createClient: createSideChatClient } = require("./muse-side-chat.js");
+const { NoiseGateway } = require("./node-noise-gateway.cjs");
+const {
+  jarFromExport, postTokenRequest, TOKEN_URL,
+} = require("./muse-session.cjs");
+const { normalizeClient } = require("./muse-client-metadata.cjs");
+const { requestJson, WAKE_URL } = require("./muse-vm.cjs");
+const { randomUUID } = require("node:crypto");
+
+function pick(obj, ...keys) {
+  for (const key of keys) {
+    const value = obj?.[key];
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return undefined;
+}
+
+function preSend(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  error.phase = "pre_send";
+  error.preSend = true;
+  return error;
+}
+
+function normalizeCredential(credential) {
+  if (!credential || typeof credential !== "object") {
+    throw preSend("credential_invalid", "credential 必须是对象");
+  }
+  const base = credential.account && typeof credential.account === "object"
+    ? { ...credential, ...credential.account } : credential;
+  const gateway = base.gateway && typeof base.gateway === "object"
+    ? base.gateway : {};
+  const account = {
+    accountId: pick(base, "accountId", "account_id") || "headless",
+    gatewayUrl: pick(base, "gatewayUrl", "gateway_url", "vm_url")
+      || pick(gateway, "gatewayUrl", "gateway_url"),
+    vmId: pick(base, "vmId", "vm_id", "vmName", "vm_name")
+      || pick(gateway, "vmId", "vm_id", "vmName", "vm_name"),
+    nodeId: pick(base, "nodeId", "node_id", "deviceId", "device_id")
+      || pick(gateway, "nodeId", "node_id"),
+    accessToken: pick(base, "accessToken", "access_token", "token"),
+    notaryToken: pick(base, "notaryToken", "notary_token") || null,
+    appId: pick(base, "appId", "app_id"),
+    requestLocale: pick(base, "requestLocale", "request_locale"),
+  };
+  return { account, raw: base };
+}
+
+async function refreshTokens(account, raw, proxy) {
+  // Session-export shape: cookies -> short-lived gateway tokens,
+  // in memory only (mirrors muse-session refreshGatewayCredentials
+  // without its on-disk session file).
+  const payload = raw.kind === "muse-session-export" ? raw : {
+    kind: "muse-session-export", version: 1,
+    accountId: account.accountId, cookies: raw.cookies,
+    client: raw.client,
+  };
+  const { jar, client } = jarFromExport(payload, account.accountId);
+  const cookieHeader = jar.getCookieStringSync(TOKEN_URL);
+  if (!cookieHeader) {
+    throw preSend("reauth_required", "会话 cookie 已失效，需要重新登录");
+  }
+  const response = await postTokenRequest({
+    cookieHeader,
+    body: {
+      vmAddress: account.gatewayUrl, vmName: account.vmId,
+      force_refresh: true,
+    },
+    proxyUrl: proxy || undefined,
+    client: normalizeClient(client),
+  });
+  if (response.status === 401 || response.status === 403) {
+    throw preSend("reauth_required",
+      `登录会话被拒绝（HTTP ${response.status}），需要重新登录`);
+  }
+  if (response.status < 200 || response.status >= 300
+      || typeof response.json?.token !== "string") {
+    throw preSend("refresh_failed",
+      `gateway token 刷新失败（HTTP ${response.status}）`);
+  }
+  account.accessToken = response.json.token;
+  account.notaryToken = typeof response.json.notary_token === "string"
+    ? response.json.notary_token : null;
+}
+
+function createClient({ credential, ingressHost, proxy } = {}) {
+  const { account, raw } = normalizeCredential(credential);
+  if (!account.gatewayUrl || !account.vmId || !account.nodeId) {
+    throw preSend("credential_incomplete",
+      "credential 缺 gatewayUrl/vmId/nodeId（账号包或带 gateway 的会话导出）");
+  }
+  const gatewayHost = new URL(account.gatewayUrl).hostname;
+  if (!gatewayHost.endsWith(".metaaivm.com")) {
+    throw preSend("gateway_not_allowed",
+      `gateway 域名不在白名单: ${gatewayHost}`);
+  }
+  let gateway = null;
+  let sideChat = null;
+  const hasCookies = Array.isArray(raw.cookies) && raw.cookies.length > 0;
+
+  async function wake() {
+    // Sleeping VM: Noise ingress answers HTTP 502.  Wake via the
+    // muse.ai session (cookies), then refresh tokens and retry
+    // once -- bounded, pre-send, never a blind write replay.
+    const payload = raw.kind === "muse-session-export" ? raw : {
+      kind: "muse-session-export", version: 1,
+      accountId: account.accountId, cookies: raw.cookies,
+      client: raw.client,
+    };
+    const { jar, client } = jarFromExport(payload, account.accountId);
+    const cookieHeader = jar.getCookieStringSync(WAKE_URL);
+    if (!cookieHeader) {
+      throw preSend("reauth_required", "会话 cookie 已失效，需要重新登录");
+    }
+    const response = await requestJson({
+      url: WAKE_URL, method: "POST",
+      body: {
+        vm_id: account.vmId, retry_count: 0,
+        connect_attempt_id: randomUUID(), wake_trigger: "reconnect",
+      },
+      cookieHeader, client: normalizeClient(client),
+      proxyUrl: proxy || undefined,
+    });
+    if (response.status === 401 || response.status === 403) {
+      throw preSend("reauth_required",
+        `登录会话被拒绝（HTTP ${response.status}），需要重新登录`);
+    }
+    if (response.status < 200 || response.status >= 300) {
+      throw preSend("wake_failed", `VM 唤醒失败（HTTP ${response.status}）`);
+    }
+    await refreshTokens(account, raw, proxy);
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+  }
+
+  async function connectOnce() {
+    if (!account.accessToken) {
+      if (!hasCookies) {
+        throw preSend("credential_incomplete",
+          "credential 缺 accessToken 且无 cookies 可刷新");
+      }
+      await refreshTokens(account, raw, proxy);
+    }
+    gateway = new NoiseGateway({
+      gatewayUrl: account.gatewayUrl,
+      vmId: account.vmId,
+      nodeId: account.nodeId,
+      accountId: account.accountId,
+      getToken: async () => account.accessToken,
+      getNotaryToken: async () => account.notaryToken,
+      ingressUrl: `wss://${ingressHost || "hatch.metaaivm.com"}/v1/noise`,
+      proxyUrl: proxy || undefined,
+      ...(account.appId ? { appId: account.appId } : {}),
+      ...(account.requestLocale
+        ? { requestLocale: account.requestLocale } : {}),
+    });
+    await gateway.connect();
+    sideChat = createSideChatClient({
+      expectedNodeId: account.nodeId,
+      resolveContext: () => ({
+        gateway, nodeId: gateway.getDeviceId(),
+        accountId: gateway.getAccountId(),
+      }),
+      validateContext(context) {
+        if (context.accountId !== account.accountId) {
+          throw preSend("context_mismatch", "账号上下文不一致，已阻止发送");
+        }
+      },
+    });
+  }
+
+  async function connect() {
+    if (gateway?.isConnected()) return;
+    try {
+      await connectOnce();
+    } catch (error) {
+      gateway = null;
+      sideChat = null;
+      const sleeping = /HTTP 502|MUSE_WS_HTTP_ERROR/.test(
+        `${error?.code || ""} ${error?.message || ""}`);
+      if (!sleeping || !hasCookies) throw error;
+      await wake();
+      await connectOnce();
+    }
+  }
+
+  return {
+    connect,
+    async history(chatId) {
+      await connect();
+      const result = await gateway.sendRequest("chat.history", {
+        limit: 200, transcript_mode: "messages", session_id: chatId,
+      });
+      const events = Array.isArray(result?.chat_events)
+        ? result.chat_events : [];
+      return events.map((event, index) => ({
+        ...event,
+        id: String(event.id ?? event.message_id ?? event.event_id
+          ?? `${chatId}:${index}`),
+      }));
+    },
+    async sendMessage(chatId, text) {
+      await connect();
+      // sendSideChat validates before chat.stream; anything thrown
+      // after the request leaves is ambiguous and stays post-send
+      // (worker contract) unless already marked pre_send.
+      return sideChat.sendSideChat(text, chatId);
+    },
+    async createSideChat(text) {
+      await connect();
+      return sideChat.createSideChat(text);
+    },
+    async probe() {
+      await connect();
+      const health = await gateway.sendRequest("vm.health", {});
+      return { state: "connected", detail: `vm.health ${JSON.stringify(health).slice(0, 120)}` };
+    },
+    async close() {
+      const current = gateway;
+      gateway = null;
+      sideChat = null;
+      account.accessToken = "";
+      account.notaryToken = null;
+      await current?.close();
+    },
+  };
+}
+
+module.exports = { createClient };

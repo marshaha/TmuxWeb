@@ -64,8 +64,19 @@ export function loadCore(env = process.env) {
 function messageText(message) {
   if (!message || typeof message !== "object") return "";
   // chat.history events (live-verified 2026-12-26 via robo + host
-  // 7890 proxy): {type:"message.user"|"message.assistant", ...}
-  // with the text at .text/.content or nested under .message.
+  // 7890 proxy, vendored core): {event_name:"message.user"|
+  // "message.assistant", role, display_text, payload:{content,
+  // display_text, status:"completed"}}.  Older shapes used
+  // .type/.text/.content or nested under .message.
+  if (typeof message.display_text === "string" && message.display_text) {
+    return message.display_text;
+  }
+  const payload = message.payload && typeof message.payload === "object"
+    ? message.payload : null;
+  if (typeof payload?.display_text === "string" && payload.display_text) {
+    return payload.display_text;
+  }
+  if (typeof payload?.content === "string") return payload.content;
   const inner = message.message && typeof message.message === "object"
     ? message.message : message;
   if (typeof inner.text === "string") return inner.text;
@@ -79,16 +90,18 @@ function messageText(message) {
 }
 
 function isAssistant(message) {
-  if (message?.type === "message.assistant") return true;
-  if (message?.type === "message.user") return false;
+  const name = message?.event_name || message?.type;
+  if (name === "message.assistant") return true;
+  if (name === "message.user") return false;
   const role = String(message?.role || message?.author
-    || message?.message?.role || "").toLowerCase();
+    || message?.payload?.role || message?.message?.role || "").toLowerCase();
   return role === "assistant" || role === "agent" || role === "muse";
 }
 
 function isComplete(message) {
+  const status = message?.status || message?.payload?.status;
   return Boolean(message?.complete || message?.done
-    || message?.status === "complete" || message?.status === "done"
+    || status === "complete" || status === "completed" || status === "done"
     || message?.finished_at || message?.finishedAt);
 }
 

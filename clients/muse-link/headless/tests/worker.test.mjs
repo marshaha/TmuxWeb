@@ -124,3 +124,29 @@ test("chat.history event shape (message.assistant) is captured", async () => {
   assert.equal(events.at(-1).type, "done");
   assert.equal(events.at(-1).text, "原型OK");
 });
+
+test("vendored-core history shape (event_name/display_text) is captured", async () => {
+  // Live shape 2026-12-26: event_name + display_text +
+  // payload.{content,status:"completed"}; text/content absent.
+  let polls = 0;
+  const factory = async () => ({
+    async history() {
+      polls += 1;
+      if (polls === 1) return [];
+      return [
+        { id: "u1", event_name: "message.user", role: "user",
+          display_text: "hello", payload: { content: "hello" } },
+        { id: "a1", event_name: "message.assistant", role: "assistant",
+          display_text: "vendorOK",
+          payload: { content: "vendorOK", status: "completed" } },
+      ];
+    },
+    async sendMessage() {},
+    async close() {},
+  });
+  const { code, events } = await capture(
+    () => runSend(request, factory, noSleep));
+  assert.equal(code, 0);
+  assert.equal(events.at(-1).type, "done");
+  assert.equal(events.at(-1).text, "vendorOK");
+});
