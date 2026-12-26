@@ -75,3 +75,13 @@ events.db
 events.db-shm
 events.db-wal
 .scratch/
+
+# Muse headless accounts: encrypted credential store, key, browser
+# profile and any exported session bundle must never enter the repo
+accounts.json
+accounts.key
+browser-profile/
+muse-accounts*.json
+muse-session*.json
+*session-export*.json
+plugins/muse/config.json

@@ -108,6 +108,11 @@ struct SettingsView: View {
                     Label("Bots", systemImage: "person.2")
                 }
                 NavigationLink {
+                    MuseAccountsView(api: api)
+                } label: {
+                    Label("Muse 账号", systemImage: "person.crop.circle.badge.checkmark")
+                }
+                NavigationLink {
                     LogFeedbackView(api: api)
                 } label: {
                     Label("日志反馈", systemImage: "doc.text.magnifyingglass")

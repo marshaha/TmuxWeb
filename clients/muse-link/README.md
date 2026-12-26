@@ -492,3 +492,29 @@ sha 不符保原文件、chunk 乱序/越界 abort 清临时文件、abort 幂�
 files=True、daemon 帧分发），以及完整文件桥集成（本地假服务端验
 hello 注册字段 → 发 prompt → 验 ack/state/inbox 落盘 → 写 delta
 两段 → 原子 done → 验回传帧与清理，含 error 路径与 token 不落日志）。
+
+## Headless Noise 后端（0.153.0，默认关）
+
+`MUSE_HEADLESS_ENABLED=1` 后，带 `chat_id` 的 side-chat 通道 prompt
+改走 `headless/worker.mjs`（Node，JSON lines）：worker 用账号凭据经
+Noise 直连 `hatch.metaaivm.com`（白名单强制），发送前快照
+`chat.history`，发送后轮询 history 捕获新 assistant 回复并流式回
+delta/done。回退语义是硬契约：**发送前**失败（core 未 vendor、连接/
+history/凭据获取失败）回退 hook inbox；**发送后**失败（已 sent、回复
+超时）绝不回退，防重复发送，以 error 帧结算。主聊/虚拟会话/带附件
+prompt 仍走 hook。取消会杀 worker。
+
+凭据来源（二选一，都不落盘、不进日志）：插件账号库
+（`MUSE_HEADLESS_ACCOUNT_ID` 或 channels.json 每通道 `account_id`，
+daemon 以 link token 向 `GET /api/muse/link/accounts/{id}` 取，插件侧
+两级开关默认关）或本地 0600 文件 `MUSE_HEADLESS_ACCOUNT_FILE`。
+`MUSE_HEADLESS_WORKER` 可覆盖 worker 命令，
+`MUSE_HEADLESS_TIMEOUT_SECS` 回复捕获超时（默认 600）。
+
+Noise core 尚未 vendor：契约与 vendoring 规则见
+`headless/vendor/README.md`。未 vendor 时 worker 回
+`pre_send/core_missing`，daemon 回退 hook。live 实证已通过
+（2026-12-26，robo + 宿主机 7890 代理）：status connected、create
+side chat ack、chat.history `message.user`/`message.assistant`
+事件捕获回复，全程 5.6s。直连仍受沙箱 egress 403 / robo 无 IPv6
+限制，必须经 7890 代理。

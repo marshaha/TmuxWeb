@@ -269,6 +269,7 @@ CONSOLE_BUNDLE_SOURCES = (
     ("assets", "pane-preview.js"),
     ("assets", "plugins-ui.js"),
     ("assets", "recents.js"),
+    ("assets", "muse-accounts.js"),
     ("assets", "settings.js"),
 )
 
@@ -6261,6 +6262,12 @@ def create_app(
     async def plugins_ui_script():
         """Sidebar buttons contributed by plugins; no-store so a plugin edit shows up on reload."""
         return FileResponse(WEB_DIR / "assets" / "plugins-ui.js", media_type="text/javascript",
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/assets/muse-accounts.js")
+    async def muse_accounts_script() -> FileResponse:
+        """Muse plugin settings (headless accounts); no-store like settings."""
+        return FileResponse(WEB_DIR / "assets" / "muse-accounts.js", media_type="text/javascript",
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/assets/settings.js")
