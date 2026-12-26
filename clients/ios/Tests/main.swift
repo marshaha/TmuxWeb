@@ -124,6 +124,51 @@ check(CanvasLogic.canvasOffset(base: 300, dragX: 500, panelW: 300)
 check(CanvasLogic.canvasOffset(base: 0, dragX: 100, panelW: 300)
       == 100, "canvas: in-range offset exact")
 
+// 8. 20261226-101444: restore firing between willHide
+//    and didHide must defer, not focus mid-hide (stale
+//    keyboard inset, lower half white on return).
+var h = FocusCoverState()
+h.resumeOnForeground = true
+h.keyboardHiding = true
+let hg = h.scheduleRestore()!
+check(h.restoreFireDecision(generation: hg, app: .active)
+      == .deferredKeyboardHiding,
+      "hiding: restore defers during hide animation")
+check(h.resumeOnForeground && !h.restoreScheduled,
+      "hiding: intent kept for didHide edge")
+check(h.refocusDecision(focused: false, app: .active)
+      == .blockedRestorePending,
+      "hiding: refocus blocked while restore pending")
+var h2 = FocusCoverState()
+h2.keyboardHiding = true
+check(h2.refocusDecision(focused: false, app: .active)
+      == .blockedKeyboardHiding,
+      "hiding: plain refocus blocked mid-hide")
+h.keyboardHiding = false
+let hg2 = h.scheduleRestore()!
+check(h.restoreFireDecision(generation: hg2, app: .active)
+      == .focus, "hiding: after didHide restore focuses")
+
+// 9. Same log: settings cover view recreated (appear
+//    twice), unmatched disappear must not drop depth
+//    while still covered; keyed covers are idempotent.
+var k = FocusCoverState()
+k.coverResign(surface: "sidebar", focused: true)
+k.coverResign(surface: "page:settings", focused: false)
+k.coverResign(surface: "page:settings", focused: false)
+check(k.coverDepth == 2 && k.resumeAfterCover,
+      "keyed: duplicate appear does not double-count")
+check(k.coverRestore(surface: "page:settings")
+      == .deferredStillCovered && k.coverDepth == 1,
+      "keyed: inner close defers")
+check(k.coverRestore(surface: "page:settings")
+      == .nothingToRestore && k.coverDepth == 1,
+      "keyed: unmatched disappear does not leak depth")
+check(k.coverRestore(surface: "sidebar") == .restoreNow
+      && k.coverDepth == 0,
+      "keyed: outer close restores")
+
+
 if failures > 0 {
     print("\(failures) FAILURES")
     exit(1)

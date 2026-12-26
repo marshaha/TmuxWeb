@@ -478,6 +478,10 @@ struct ChatView: View {
             return false
         case .blockedRestorePending:
             return false
+        case .blockedKeyboardHiding:
+            AppLog.log("keyboard", "refocus-blocked pane=\(pane.id) "
+                       + "reason=keyboard-hiding")
+            return false
         case .focus:
             composerFocused = true
             return true
@@ -494,17 +498,25 @@ struct ChatView: View {
 
     /// External surfaces ask the owner to resign instead
     /// of broadcasting resignFirstResponder.
-    private func resignComposerForCover() {
+    private func resignComposerForCover(surface: String? = nil) {
         entryFocusGeneration += 1
-        focusState.coverResign(focused: composerFocused)
+        if let surface {
+            focusState.coverResign(surface: surface,
+                                   focused: composerFocused)
+        } else {
+            focusState.coverResign(focused: composerFocused)
+        }
         if composerFocused { composerFocused = false }
         AppLog.log("keyboard", "cover-resign pane=\(pane.id) "
                    + "resume=\(focusState.resumeAfterCover) "
                    + "depth=\(focusState.coverDepth)")
     }
 
-    private func restoreComposerAfterCover() {
-        switch focusState.coverRestore() {
+    private func restoreComposerAfterCover(surface: String? = nil) {
+        let decision = surface.map {
+            focusState.coverRestore(surface: $0)
+        } ?? focusState.coverRestore()
+        switch decision {
         case .deferredStillCovered:
             AppLog.log("keyboard", "covered-block pane=\(pane.id) "
                        + "depth=\(focusState.coverDepth) restore-deferred")
@@ -889,8 +901,26 @@ struct ChatView: View {
                 .onReceive(NotificationCenter.default.publisher(
                     for: UIResponder.keyboardWillHideNotification)) { _ in
                     keyboardVisible = false
+                    focusState.keyboardHiding = true
                     AppLog.log("keyboard", "willHide pane=\(pane.id) fr=\(currentTextInput() != nil) focused=\(composerFocused) "
                                + "msgs=\(messages.count) pinned=\(pinnedToBottom)")
+                }
+                .onReceive(NotificationCenter.default.publisher(
+                    for: UIResponder.keyboardDidHideNotification)) { _ in
+                    focusState.keyboardHiding = false
+                    AppLog.log("keyboard", "didHide pane=\(pane.id) "
+                               + "focused=\(composerFocused) "
+                               + "resume=\(focusState.resumeOnForeground)")
+                    // Restore deferred by the hide animation
+                    // lands now that it settled (20261226 log).
+                    if focusState.resumeOnForeground,
+                       focusState.coverDepth == 0,
+                       UIApplication.shared.applicationState == .active {
+                        refocusComposer()
+                        if composerFocused {
+                            focusState.resumeOnForeground = false
+                        }
+                    }
                 }
                 .onChange(of: composerFocused) { _, focused in
                     AppLog.log("keyboard", "focus=\(focused) pane=\(pane.id) "
@@ -1314,6 +1344,8 @@ struct ChatView: View {
                     focusState.resumeOnForeground = true
                 }
                 if composerFocused { composerFocused = false }
+                focusState.keyboardHiding = false
+                keyboardVisible = false
             } else if phase == .active {
                 if focusState.resumeOnForeground, !focusState.restoreScheduled {
                     // Was editing when leaving: raise the
@@ -1352,6 +1384,12 @@ struct ChatView: View {
                                 "covered-block pane=\(pane.id) "
                                 + "depth=\(focusState.coverDepth) "
                                 + "restore-transferred")
+                        case .deferredKeyboardHiding:
+                            AppLog.log(
+                                "keyboard",
+                                "restore-deferred pane=\(pane.id) "
+                                + "gen=\(generation) "
+                                + "reason=keyboard-hiding")
                         case .focus:
                             AppLog.log("keyboard", "restore-fired "
                                        + "pane=\(pane.id) gen=\(generation) "
@@ -1397,12 +1435,14 @@ struct ChatView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(
-            for: .refocusComposer)) { _ in
-            restoreComposerAfterCover()
+            for: .refocusComposer)) { note in
+            restoreComposerAfterCover(
+                surface: note.userInfo?["surface"] as? String)
         }
         .onReceive(NotificationCenter.default.publisher(
-            for: .resignComposer)) { _ in
-            resignComposerForCover()
+            for: .resignComposer)) { note in
+            resignComposerForCover(
+                surface: note.userInfo?["surface"] as? String)
         }
         .onChange(of: waiting) { _, nowWaiting in
             // No refocus on generation end: async moments

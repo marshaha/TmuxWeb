@@ -2273,6 +2273,11 @@ private struct ChatComposerView: View {
             return false
         case .blockedRestorePending:
             return false
+        case .blockedKeyboardHiding:
+            AppLog.log("keyboard", "refocus-blocked dsh "
+                       + "provider=\(providerName) "
+                       + "reason=keyboard-hiding")
+            return false
         case .focus:
             focused = true
             return true
@@ -2388,8 +2393,13 @@ private struct ChatComposerView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(
-            for: .resignComposer)) { _ in
-            focusState.coverResign(focused: focused)
+            for: .resignComposer)) { note in
+            if let surface = note.userInfo?["surface"] as? String {
+                focusState.coverResign(surface: surface,
+                                       focused: focused)
+            } else {
+                focusState.coverResign(focused: focused)
+            }
             if focused { focused = false }
             AppLog.log("keyboard", "cover-resign dsh "
                        + "provider=\(providerName) "
@@ -2397,8 +2407,11 @@ private struct ChatComposerView: View {
                        + "depth=\(focusState.coverDepth)")
         }
         .onReceive(NotificationCenter.default.publisher(
-            for: .refocusComposer)) { _ in
-            switch focusState.coverRestore() {
+            for: .refocusComposer)) { note in
+            let decision = (note.userInfo?["surface"] as? String)
+                .map { focusState.coverRestore(surface: $0) }
+                ?? focusState.coverRestore()
+            switch decision {
             case .deferredStillCovered:
                 AppLog.log("keyboard", "covered-block dsh "
                            + "provider=\(providerName) "
@@ -2411,6 +2424,20 @@ private struct ChatComposerView: View {
                 if refocusComposer() {
                     focusState.consumeCoverResume()
                 }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardWillHideNotification)) { _ in
+            focusState.keyboardHiding = true
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardDidHideNotification)) { _ in
+            focusState.keyboardHiding = false
+            if focusState.resumeOnForeground,
+               focusState.coverDepth == 0,
+               UIApplication.shared.applicationState == .active {
+                refocusComposer()
+                if focused { focusState.resumeOnForeground = false }
             }
         }
         .onChange(of: scenePhase) { oldPhase, phase in
@@ -2456,6 +2483,10 @@ private struct ChatComposerView: View {
                             + "provider=\(providerName) "
                             + "depth=\(focusState.coverDepth) "
                             + "restore-transferred")
+                    case .deferredKeyboardHiding:
+                        AppLog.log("keyboard", "restore-deferred dsh "
+                                   + "provider=\(providerName) "
+                                   + "reason=keyboard-hiding")
                     case .focus:
                         AppLog.log("keyboard", "restore-fired dsh "
                                    + "provider=\(providerName) "
