@@ -50,12 +50,26 @@ struct NewSessionView: View {
          anchorPane: Pane? = nil, anchorSession: String? = nil,
          onCreated: ((String?) -> Void)? = nil) {
         self.api = api
-        self.hosts = hosts
+        // Chat-host rows (Muse groups, the dsh gateway) are
+        // sidebar groups, not tmux hosts: creating a session
+        // on one can never offer agents/ACP, so they stay out
+        // of this picker and out of the default host pick.
+        let tmuxHosts = hosts.filter {
+            !$0.isMuseChatHost && $0.id != "dsh-gateway"
+        }
+        self.hosts = tmuxHosts
         self.anchorPane = anchorPane
         self.anchorSession = anchorSession
         self.onCreated = onCreated
-        _hostId = State(initialValue: initialHostId
-                        ?? hosts.first?.id ?? "localhost")
+        let initial = initialHostId.flatMap { wanted in
+            tmuxHosts.contains(where: { $0.id == wanted })
+                ? wanted : nil
+        }
+        _hostId = State(initialValue: initial
+                        ?? tmuxHosts.first(where: {
+                            $0.id == "localhost"
+                        })?.id
+                        ?? tmuxHosts.first?.id ?? "localhost")
         _path = State(initialValue: initialPath)
     }
 
@@ -71,10 +85,24 @@ struct NewSessionView: View {
 
     /// Structured Chat is a localhost-Linux launch mode; the
     /// server already empties structured_chat elsewhere, the
-    /// host check mirrors Web's syncAgentHint.
+    /// host check mirrors Web's syncAgentHint. This only says
+    /// the host *reported* ACP support — it no longer gates
+    /// whether the ACP option exists (see interfacePicker):
+    /// a missing/empty structured_chat list (catalog fetch
+    /// raced, federation child, older server) used to leave
+    /// 原生 TUI as the only visible choice.
     private var supportsStructuredChat: Bool {
         !agent.isEmpty && hostId == "localhost"
             && structuredChatAgents.contains(agent)
+    }
+
+    /// Kimi/agy/Claude/codex can start as an ACP structured
+    /// Chat; the picker always offers that option for them
+    /// and submits interface_mode "structured" (the server
+    /// creates it where supported and answers a readable
+    /// 422 where it is not, instead of silently making a TUI).
+    private var isACPAgent: Bool {
+        InterfaceDefaults.isACPAgent(agent)
     }
 
     /// Effective interface for the picked agent: the one-off
@@ -85,14 +113,17 @@ struct NewSessionView: View {
     }
 
     private var structuredSelected: Bool {
-        supportsStructuredChat && effectiveInterfaceMode == "structured"
+        (supportsStructuredChat || isACPAgent)
+            && effectiveInterfaceMode == "structured"
     }
 
     /// The 会话界面 picker shows for every harness with a
     /// default (hermes included: gateway send needs no
-    /// structured launch) and for codex's structured launch.
+    /// structured launch) and for every ACP agent (codex
+    /// included), so TUI vs ACP is always a visible choice.
     private var showsInterfacePicker: Bool {
         InterfaceDefaults.supportsDefault(agent)
+            || isACPAgent
             || supportsStructuredChat
     }
 
@@ -169,9 +200,9 @@ struct NewSessionView: View {
                 } footer: {
                     if agent == "hermes" {
                         Text("Hermes 终端始终保留；网关发送只改普通消息的发送方式，斜杠命令仍走终端。")
-                    } else if InterfaceDefaults.supportsDefault(agent)
-                                && !supportsStructuredChat {
-                        Text("此主机不支持结构化启动，将以原生 TUI 创建（默认偏好不生效）。")
+                    } else if isACPAgent && !supportsStructuredChat
+                                && structuredSelected {
+                        Text("此主机未报告 ACP 结构化支持；仍会按 ACP 结构化 Chat 创建（interface_mode: structured），服务端不支持时会返回原因，不会静默降级为 TUI。")
                     } else if structuredSelected && agent == "agy" {
                         Text("需先在本机运行 agy 登录。填写 --conversation ID 可续聊。")
                     } else if supportsLaunchPermissions {
@@ -205,14 +236,18 @@ struct NewSessionView: View {
         }
     }
 
-    /// 会话界面 picker: 跟随默认（显示当前默认）/ 原生 / 结构化
-    /// for the four default harnesses; codex keeps the plain
-    /// two-way launch picker. Structured is only offered where
-    /// it can actually start (hermes gateway excepted).
+    /// 会话界面 picker: 跟随默认（显示当前默认）/ 原生 TUI /
+    /// ACP 结构化 Chat for the four default harnesses; codex
+    /// keeps the plain two-way launch picker. The ACP option
+    /// is always offered for ACP agents (Kimi/agy/Claude/
+    /// codex) — gating it on the host's structured_chat
+    /// report is what made ACP disappear from this dialog —
+    /// and hermes keeps its gateway-send option.
     @ViewBuilder
     private var interfacePicker: some View {
         if let harness = InterfaceDefaults.harness(agent) {
-            let canStructure = agent == "hermes" || supportsStructuredChat
+            let canStructure = agent == "hermes" || isACPAgent
+                || supportsStructuredChat
             Picker("会话界面", selection: $interfaceOverride) {
                 Text(interfaceDefaultsLoaded
                      ? "跟随默认（\(harness.modeLabel(interfaceDefaults.mode(for: agent)))）"
@@ -224,8 +259,8 @@ struct NewSessionView: View {
             }
         } else {
             Picker("会话界面", selection: $interfaceOverride) {
-                Text("终端").tag("native")
-                Text("结构化 Chat + 终端").tag("structured")
+                Text("原生 TUI").tag("native")
+                Text("ACP 结构化 Chat + 终端").tag("structured")
             }
         }
     }
@@ -283,14 +318,21 @@ struct NewSessionView: View {
         let launchAgent = agent
         let launchFullAccess = supportsLaunchPermissions && fullAccess
         let launchArgs = effectiveAgentArgs
+        // ACP agents keep their override even when the host
+        // did not report structured_chat: picking ACP must
+        // reach the server as interface_mode "structured"
+        // (plus the legacy structured_chat flag below), never
+        // be dropped here and created as a plain TUI.
         var launchOverride = InterfaceDefaults.supportsDefault(launchAgent)
+            || InterfaceDefaults.isACPAgent(launchAgent)
             || supportsStructuredChat ? interfaceOverride : ""
         // Args disable the server-side default lookup (agy
         // --conversation / hermes flags); pin the followed
         // structured default explicitly so it still applies.
         if launchOverride.isEmpty && !launchArgs.isEmpty
             && effectiveInterfaceMode == "structured"
-            && (supportsStructuredChat || launchAgent == "hermes") {
+            && (supportsStructuredChat || isACPAgent
+                || launchAgent == "hermes") {
             launchOverride = "structured"
         }
         let launchStructured = launchOverride == "structured"

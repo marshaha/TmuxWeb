@@ -20,12 +20,15 @@ struct InterfaceDefaults: Equatable {
     }
 
     static let harnesses: [Harness] = [
+        // Structured = the ACP structured Chat (interface_mode
+        // "structured" on create); named ACP in the picker so
+        // the TUI/ACP choice reads as such, not a bare 结构化.
         Harness(id: "claude", label: "Claude Code",
-                nativeLabel: "原生 TUI", structuredLabel: "结构化"),
+                nativeLabel: "原生 TUI", structuredLabel: "ACP 结构化 Chat"),
         Harness(id: "kimi", label: "Kimi",
-                nativeLabel: "原生 TUI", structuredLabel: "结构化"),
+                nativeLabel: "原生 TUI", structuredLabel: "ACP 结构化 Chat"),
         Harness(id: "agy", label: "Agy",
-                nativeLabel: "原生 TUI", structuredLabel: "结构化"),
+                nativeLabel: "原生 TUI", structuredLabel: "ACP 结构化 Chat"),
         Harness(id: "hermes", label: "Hermes",
                 nativeLabel: "终端发送", structuredLabel: "网关发送"),
     ]
@@ -38,6 +41,17 @@ struct InterfaceDefaults: Equatable {
     /// creates keep their explicit picker / no picker.
     static func supportsDefault(_ agent: String) -> Bool {
         harness(agent) != nil
+    }
+
+    /// Agents whose structured mode is an ACP structured Chat
+    /// (server managed launchers: kimi_acp / agy_acp /
+    /// claude_chat / codex_shared, interface_mode
+    /// "structured"). Hermes structured is gateway send, not
+    /// ACP, so it is not in this set.
+    static let acpAgents: Set<String> = ["claude", "kimi", "agy", "codex"]
+
+    static func isACPAgent(_ agent: String) -> Bool {
+        acpAgents.contains(agent)
     }
 
     private var modes: [String: String]

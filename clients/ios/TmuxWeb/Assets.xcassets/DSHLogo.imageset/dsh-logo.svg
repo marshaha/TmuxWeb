@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <!-- DeepSeek Harness (dsh) whale, drawn in the official
+       DeepSeek style: side-profile whale in brand blue
+       (#4D6BFE), tail fluke raised at the right, white eye
+       and belly line. Vector asset so it stays crisp at
+       sidebar (16-22pt) and larger sizes. -->
+  <path fill="#4D6BFE" d="M14 62 C10 44 26 30 46 30 C62 30 74 38 82 30 L92 14 C94 11 98 13 97 17 L93 29 L99 36 C100 40 97 43 93 43 C88 43 84 48 80 58 C72 72 56 80 40 78 C26 76 16 72 14 62 Z"/>
+  <path fill="#2F4BD7" d="M48 62 C54 58 60 60 61 66 C55 69 49 68 48 62 Z"/>
+  <path fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" d="M22 66 C34 73 54 73 68 64"/>
+  <circle cx="30" cy="52" r="3.5" fill="#FFFFFF"/>
+</svg>
