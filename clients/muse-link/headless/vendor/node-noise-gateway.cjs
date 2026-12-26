@@ -14,6 +14,10 @@ const DEFAULT_ROUTES = Object.freeze({
   "chat.history": { httpMethod: "GET", path: "/chat/history" },
   "chat.stream": { httpMethod: "POST", path: "/chat/stream" },
   "widgets.state.set": { httpMethod: "POST", path: "/widgets/state" },
+  "fs.write": { httpMethod: "POST", path: "/fs/write" },
+  "fs.stat": { httpMethod: "POST", path: "/fs/stat" },
+  "fs.rename": { httpMethod: "POST", path: "/fs/rename" },
+  "fs.delete": { httpMethod: "POST", path: "/fs/delete" },
   "egress.approvals": { httpMethod: "GET", path: "/approvals", service: "sentinel" },
   "egress.approval": { httpMethod: "GET", path: "/approvals/{approval_id}", service: "sentinel" },
   "egress.approval.decide": {

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.159.0
+
+- Muse 账号会话附件打通（vendor+worker+服务端+Web/iOS）：附件增量 re-vendor 进 `clients/muse-link/headless/vendor/`（新增 `muse-attachments.cjs`，`muse-side-chat.js` 加 `prepareAttachments` 分发，`node-noise-gateway.cjs` 加 `fs.write`/`fs.stat`/`fs.rename`/`fs.delete` 路由；小文件 inline、大文件/HEIC 经 `fs.write`+`file_ref`，准备/校验错误标 `pre_send` 不回退防重复）。worker `send` 请求新增 `attachments:[{path,filename,mime,kind?}]`（至多 8 项形状校验，附件-only 时空白文本归一为空）。服务端账号行 caps 开 `attachments`（session files 仍无 worker 路径保持关），移除账号带附件的 422，发送时把附件 store 的 blob 路径+真实文件名/mime 交 worker，blob 已消失则可见结算报错不静默改发文字。Web 新建账号会话的合成首屏行用账号 caps 模板（附件开、files 关），目录刷新翻 caps 时附件按钮 title 同步； iOS 无 caps 行 fallback 按账号会话开 attachments/interrupt/model_label，虚拟会话仍 fail-closed 等 daemon 声明。
+
 ## 0.158.0
 
 - Muse 账号可修改，设置页与侧边栏双入口（Web+iOS 同步）：账号编辑面统一为别名/绑定 muse_id/启用开关/headless 开关/每账号代理/重新登录/Probe/删除确认。服务端账号行新增 `proxy`（http/https/socks5 校验、拒绝内嵌账号密码，留空清除回服务器默认），probe/sync/history/send 的 worker 调用优先用账号代理；重新登录替换凭据原地进行（PATCH credential、服务器浏览器导出带 `account_id`），不产生第二账号行。Web 设置账号行加「编辑」打开共用编辑对话框，侧边栏账号组头加铅笔按钮打开同一对话框（shell 与 console 双侧边栏）；iOS 设置账号行与侧边栏账号组头同理共用 `MuseAccountEditView` sheet，重新登录走 WKWebView 导出替换。

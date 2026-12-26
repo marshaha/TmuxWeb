@@ -1,9 +1,16 @@
 # Headless Noise core (vendored)
 
 Vendored 2026-12-26 with the owner's explicit go-ahead, from the
-owner-supplied `muse-side-chat-internal-2026-12-26` package.
-**Code only** — no credentials, account files, session exports or
-fixtures. Files: `muse-side-chat.js`, `node-noise-gateway.cjs`,
+owner-supplied `muse-side-chat-internal-2026-12-26` package;
+attachment support re-vendored the same day from
+`muse-side-chat-internal-attachments-2026-12-26` (only the
+attachment increments: `muse-attachments.cjs` added,
+`muse-side-chat.js` gained `prepareAttachments` dispatch,
+`node-noise-gateway.cjs` gained the `fs.write`/`fs.stat`/
+`fs.rename`/`fs.delete` routes — local whitelist/adapter code in
+`index.cjs` untouched). **Code only** — no credentials, account
+files, session exports or fixtures. Files: `muse-side-chat.js`,
+`muse-attachments.cjs`, `node-noise-gateway.cjs`,
 `lib/noise-xx.cjs`, `lib/noise-protocol.cjs`, `muse-session.cjs`,
 `muse-client-metadata.cjs`, `muse-vm.cjs`. `index.cjs` is the
 TmuxWeb adapter implementing the worker contract below.
@@ -21,8 +28,8 @@ returning:
 |---|---|
 | `connect()` | Noise session to `ingressHost` (worker pins `hatch.metaaivm.com`); sleeping-VM HTTP 502 with cookies present → wake + token refresh + one retry |
 | `history(chatId)` | `chat.history` events with stable `id`s, in order |
-| `sendMessage(chatId, text)` | one native user turn; validation errors carry `phase:"pre_send"`, anything ambiguous stays post-send (daemon must not fall back) |
-| `createSideChat(text)` | new side chat via fresh session UUID |
+| `sendMessage(chatId, text, attachments?)` | one native user turn; `attachments` are staged local files `[{path, filename, mime, kind?}]` (small ones inline, large/HEIC via `fs.write` + `file_ref`); attachment preparation and validation errors carry `phase:"pre_send"`, anything ambiguous stays post-send (daemon must not fall back) |
+| `createSideChat(text, attachments?)` | new side chat via fresh session UUID |
 | `listSideChats()` | `sessions.list` filtered to non-primary threads, raw rows |
 | `probe()` | `vm.health` → `{state, detail}` |
 | `close()` | tear down, wipe in-memory tokens |

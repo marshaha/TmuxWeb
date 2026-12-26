@@ -5,8 +5,15 @@
 // vendoring 2026-12-26; code only, no credentials/fixtures).
 //
 // createClient({credential, ingressHost, proxy}) -> {
-//   connect(), history(chatId), sendMessage(chatId, text),
-//   createSideChat(text), listSideChats(), probe(), close() }
+//   connect(), history(chatId),
+//   sendMessage(chatId, text, attachments?),
+//   createSideChat(text, attachments?), listSideChats(), probe(),
+//   close() }
+// attachments: [{path, filename?, mime?, kind?}] -- local files the
+// server staged (attachment store blobs); the vendored
+// muse-attachments core inlines small ones and uploads the rest via
+// fs.write + file_ref.  Preparation failures (missing/oversize file,
+// upload RPC) happen before chat.stream and are tagged pre_send.
 //
 // Credential shapes accepted (all arrive at runtime, none baked in):
 //   account bundle {accountId, gatewayUrl, vmId, nodeId,
@@ -20,6 +27,7 @@
 //   hatch.metaaivm.com before this factory is called.
 
 const { createClient: createSideChatClient } = require("./muse-side-chat.js");
+const { prepareNodeAttachments } = require("./muse-attachments.cjs");
 const { NoiseGateway } = require("./node-noise-gateway.cjs");
 const {
   jarFromExport, postTokenRequest, TOKEN_URL,
@@ -42,6 +50,63 @@ function preSend(code, message) {
   error.phase = "pre_send";
   error.preSend = true;
   return error;
+}
+
+const FILE_REF_ONLY_MIMES = new Set(
+  ["image/heic", "image/heif", "image/avif"]);
+
+// Worker attachment descriptors -> muse-attachments descriptors.
+// The blob on disk is <aid>.bin, so filename/mime must ride along
+// explicitly; kind defaults from the mime.  HEIC/HEIF/AVIF cannot be
+// inlined (no browser Canvas conversion headless), so they always
+// take the file_ref upload path.
+function normalizeAttachments(attachments) {
+  if (attachments === undefined || attachments === null) return [];
+  if (!Array.isArray(attachments) || attachments.length > 8) {
+    throw preSend("bad_attachments",
+      "attachments 必须是至多 8 项的数组");
+  }
+  return attachments.map((item, index) => {
+    const filePath = item?.path ?? item?.filePath;
+    if (typeof filePath !== "string" || !filePath.trim()) {
+      throw preSend("bad_attachments",
+        `attachments[${index}] 缺 path`);
+    }
+    const filename = item.filename ?? item.name;
+    const mimeType = item.mime ?? item.mimeType;
+    const kind = item.kind
+      ?? (typeof mimeType === "string" && mimeType.startsWith("image/")
+        ? "image" : "file");
+    if (kind !== "file" && kind !== "image") {
+      throw preSend("bad_attachments",
+        `attachments[${index}].kind 必须是 file 或 image`);
+    }
+    return {
+      filePath,
+      ...(typeof filename === "string" && filename.trim()
+        ? { filename } : {}),
+      ...(typeof mimeType === "string" && mimeType.trim()
+        ? { mimeType } : {}),
+      kind,
+      ...(FILE_REF_ONLY_MIMES.has(mimeType)
+        ? { requiresFileRef: true } : {}),
+    };
+  });
+}
+
+async function prepareAttachments(input) {
+  // Everything in here (preflight, inline read, fs.* upload) runs
+  // before chat.stream is dispatched, so a failure provably never
+  // delivered the prompt: tag it pre_send for the worker contract.
+  try {
+    return await prepareNodeAttachments(input);
+  } catch (error) {
+    if (error && typeof error === "object" && !error.phase) {
+      error.phase = "pre_send";
+      error.preSend = true;
+    }
+    throw error;
+  }
 }
 
 function normalizeCredential(credential) {
@@ -178,6 +243,7 @@ function createClient({ credential, ingressHost, proxy } = {}) {
     await gateway.connect();
     sideChat = createSideChatClient({
       expectedNodeId: account.nodeId,
+      prepareAttachments,
       resolveContext: () => ({
         gateway, nodeId: gateway.getDeviceId(),
         accountId: gateway.getAccountId(),
@@ -224,16 +290,21 @@ function createClient({ credential, ingressHost, proxy } = {}) {
           ?? `${chatId}:${index}`),
       }));
     },
-    async sendMessage(chatId, text) {
+    async sendMessage(chatId, text, attachments) {
+      const prepared = normalizeAttachments(attachments);
       await connect();
       // sendSideChat validates before chat.stream; anything thrown
       // after the request leaves is ambiguous and stays post-send
-      // (worker contract) unless already marked pre_send.
-      return sideChat.sendSideChat(text, chatId);
+      // (worker contract) unless already marked pre_send (attachment
+      // preparation failures are, see prepareAttachments above).
+      return sideChat.sendSideChat(text ?? "", chatId,
+        prepared.length ? { attachments: prepared } : {});
     },
-    async createSideChat(text) {
+    async createSideChat(text, attachments) {
+      const prepared = normalizeAttachments(attachments);
       await connect();
-      return sideChat.createSideChat(text);
+      return sideChat.createSideChat(text ?? "",
+        prepared.length ? { attachments: prepared } : {});
     },
     async listSideChats() {
       await connect();
@@ -258,4 +329,4 @@ function createClient({ credential, ingressHost, proxy } = {}) {
   };
 }
 
-module.exports = { createClient };
+module.exports = { createClient, normalizeAttachments };

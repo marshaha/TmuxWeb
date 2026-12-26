@@ -18,12 +18,25 @@ from unittest import TestCase
 from uuid import UUID, uuid4
 
 from tests.test_muse_accounts import CREDENTIAL
-from tests.test_muse_link import CHAT, SseReader, hello, muse_app, wait_for
+from tests.test_muse_link import (CHAT, SseReader, hello, muse_app,
+                                  upload_attachment, wait_for)
 
 FAKE_WORKER = r'''
 import json, sys, time
 state_path, log_path = sys.argv[1], sys.argv[2]
 req = json.loads(sys.stdin.readline())
+attachments = []
+for item in req.get("attachments") or []:
+    try:
+        with open(item["path"], "rb") as blob:
+            content = blob.read()
+    except Exception:
+        content = None
+    attachments.append({
+        "filename": item.get("filename"), "mime": item.get("mime"),
+        "size": None if content is None else len(content),
+        "content": None if content is None
+        else content.decode("utf-8", "replace")})
 with open(log_path, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({
         "type": req.get("type"), "chat_id": req.get("chat_id"),
@@ -31,6 +44,7 @@ with open(log_path, "a", encoding="utf-8") as fh:
         "ingress_host": req.get("ingress_host"),
         "proxy": req.get("proxy"),
         "credential_present": bool(req.get("credential")),
+        "attachments": attachments,
     }, ensure_ascii=False) + "\n")
 def load():
     try:
@@ -215,7 +229,7 @@ class AccountSidebarTest(TestCase):
                      item["muse_name"]),
                     ("account", "personal", True, "个人"))
                 self.assertTrue(item["capabilities"]["interrupt"])
-                self.assertFalse(item["capabilities"]["attachments"])
+                self.assertTrue(item["capabilities"]["attachments"])
                 self.assertFalse(item["capabilities"]["files"])
                 self.assertFalse(item["capabilities"]["terminal"])
 
@@ -592,3 +606,66 @@ class AccountSidebarTest(TestCase):
                 [m["text"] for m in
                  self.history_texts(client, sid)["messages"]],
                 ["留着"])
+
+
+    def test_account_send_with_attachment_reaches_worker(self):
+        with self.app() as (client, _):
+            self.create_account(client)
+            self.enable(client, "personal")
+            made = client.post(
+                "/api/muse/sessions",
+                json={"mode": "account", "account_id": "personal"},
+                headers=CHAT).json()
+            sid = made["session"]
+            data = "附件内容 hello".encode()
+            token, uploaded = upload_attachment(
+                client, sid, data, name="note.txt")
+            self.assertEqual(uploaded.status_code, 200, uploaded.text)
+            self.assertEqual(uploaded.json()["receipt"], token)
+            # Attachment-only send (empty text) into a fresh account
+            # chat: create + attachments ride the same worker request.
+            response = client.post(
+                "/api/muse/sessions/%s/messages" % sid,
+                json={"id": str(uuid4()), "text": "",
+                      "receipts": [token]}, headers=CHAT)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.wait_reply(client, sid, "回复:")
+            sends = self.worker_log("send")
+            self.assertEqual(len(sends), 1)
+            self.assertTrue(sends[0]["create"])
+            self.assertEqual(sends[0]["attachments"], [{
+                "filename": "note.txt", "mime": "text/plain",
+                "size": len(data), "content": data.decode()}])
+            messages = self.history_texts(client, sid)["messages"]
+            self.assertEqual(messages[0]["role"], "user")
+            self.assertEqual(
+                [(a["id"], a["name"], a["size"])
+                 for a in messages[0]["attachments"]],
+                [(token, "note.txt", len(data))])
+
+    def test_account_send_missing_blob_refused(self):
+        with self.app() as (client, data_dir):
+            self.create_account(client)
+            self.enable(client, "personal")
+            made = client.post(
+                "/api/muse/sessions",
+                json={"mode": "account", "account_id": "personal"},
+                headers=CHAT).json()
+            sid = made["session"]
+            token, uploaded = upload_attachment(
+                client, sid, b"gone soon", name="gone.txt")
+            self.assertEqual(uploaded.status_code, 200, uploaded.text)
+            blob = (data_dir / "attachments" / sid
+                    / (token + ".bin"))
+            self.assertTrue(blob.is_file())
+            blob.unlink()
+            # Receipt resolution refuses the send outright (409):
+            # text-only must never silently go out in its place.
+            # (A blob pruned under an already-queued prompt settles
+            # visibly in _account_send_once instead.)
+            response = client.post(
+                "/api/muse/sessions/%s/messages" % sid,
+                json={"id": str(uuid4()), "text": "看附件",
+                      "receipts": [token]}, headers=CHAT)
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertEqual(self.worker_log("send"), [])
