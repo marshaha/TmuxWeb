@@ -63,6 +63,40 @@ enum DebugLogic {
         return .generate
     }
 
+    /// Where the token actually lives (peer review,
+    /// 0.182.0): the fallback is weaker than Keychain
+    /// and must be disclosed, not hidden. Keychain =
+    /// AfterFirstUnlock; fallback file =
+    /// CompleteUntilFirstUserAuthentication, excluded
+    /// from backup, cleared on every rotation.
+    enum TokenStorage: Equatable {
+        case keychain, fallbackFile, none
+        var disclosure: String {
+            switch self {
+            case .keychain:
+                return "Keychain（首次解锁后可用）"
+            case .fallbackFile:
+                return "App 容器兜底文件（Keychain 不可用；"
+                    + "首次解锁后可用、不进备份、"
+                    + "轮换时清除旧兜底）"
+            case .none:
+                return "未保存"
+            }
+        }
+    }
+
+    static func tokenStorage(keychain: String?,
+                             fallback: String?)
+        -> TokenStorage {
+        if let keychain, !keychain.isEmpty {
+            return .keychain
+        }
+        if let fallback, !fallback.isEmpty {
+            return .fallbackFile
+        }
+        return .none
+    }
+
     /// Read-only routes. Screenshot is the only non-JSON
     /// one and the most sensitive (contains user content);
     /// it sits behind the same tailnet+token gate.

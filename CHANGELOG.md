@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.182.0
+
+- iOS 远程调试 token 兜底明示（对方评审）：设置页新增「token 存储」行，明示实际位置与保护等级（Keychain AfterFirstUnlock / 兜底容器文件 CompleteUntilFirstUserAuthentication）；兜底文件排除 iCloud/iTunes 备份（旧兜底读到即补排除，此前默认进备份）；轮换先清除旧兜底文件再落新 token，落盘失败不留旧 token 有效。契约测试强制覆盖新面披露/备份排除/轮换清兜底，删任一即红。
+
 ## 0.181.0
 
 - iOS 远程调试 MCP 端口可配 + token 持久（真机：8765 连不上疑冲突、token 变了）：设置 → 系统 · MCP 调试新增监听端口输入（1024–65535 校验，持久保存，开启中应用即原地重启监听；冲突/启动失败在设置页明示当前端口与错误，不再静默 refused）；MCP 客户端用既有 `TMUXWEB_IOS_DEBUG_PORT` 对齐。token 不再每次刷新：已有 token 开关/重启/打开设置都不动，只有主动轮换（新增二次确认）才换；落盘改 Keychain 写后回读校验，sideload 丢 Keychain 权限时兜底 App 容器数据保护文件（此前回读不到会每次开启新生成）；设置页显示 token 状态与生成时间。纯逻辑回归覆盖端口校验/回退与 token keep 决策。

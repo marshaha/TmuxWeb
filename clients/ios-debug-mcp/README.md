@@ -57,7 +57,7 @@ App 内置只读 debug server（默认关），本目录是它的 stdio MCP 封�
   iOS 无法稳定绑定 Tailscale 的 utun 接口，所以监听在所有
   接口上、靠逐连接来源校验划界——**不要把 8765 端口转发到
   tailnet 之外**。
-- **Bearer token**：32 字节随机、存设备 Keychain、常量时间比较；
+- **Bearer token**：32 字节随机、优先存设备 Keychain（AfterFirstUnlock）、常量时间比较；侧载丢 Keychain 时兜底 App 容器文件（CompleteUntilFirstUserAuthentication、排除 iCloud/iTunes 备份，弱于 Keychain），设置页「token 存储」明示实际位置与保护等级，轮换先清除旧兜底文件；
   设置页可复制/轮换，轮换后旧 token 立即失效。token 不进仓库、
   不进日志、不进错误信息；MCP 侧只从环境变量读，且拒绝把
   token 发往非 tailnet 地址（`TMUXWEB_IOS_DEBUG_ALLOW_NON_TAILNET=1`

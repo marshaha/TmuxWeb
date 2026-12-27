@@ -51,7 +51,8 @@ class DebugServerTest(unittest.TestCase):
                        "debug: log redacted/sensitive fields disclosed",
                        "debug: valid ports accepted",
                        "debug: invalid ports rejected",
-                       "debug: existing token never refreshed"):
+                       "debug: existing token never refreshed",
+                       "debug: token storage disclosed"):
             self.assertIn(marker, cases)
 
     def test_close_disconnects_and_restart_off(self):
@@ -84,6 +85,19 @@ class DebugServerTest(unittest.TestCase):
         self.assertIn("validatedPort", LOGIC.read_text())
         self.assertIn("tokenDecision", server)
         self.assertIn("tokenFallbackURL", server)
+        # Peer review 0.182: fallback disclosure is a
+        # forced contract on the new Settings surface —
+        # protection level, backup exclusion, rotation
+        # clears fallback. Removing any breaks here.
+        for marker in ("token 存储", "排除 iCloud/iTunes 备份",
+                       "CompleteUntilFirstUserAuthentication",
+                       "轮换先清除旧兜底"):
+            self.assertIn(marker, settings)
+        for marker in ("clearTokenFallback()",
+                       "isExcludedFromBackup",
+                       "tokenStorage"):
+            self.assertIn(marker, server)
+        self.assertIn("tokenStorage", LOGIC.read_text())
         self.assertIn("UIPasteboard", settings)
         # Token lives in Keychain, never UserDefaults/log.
         self.assertIn("Keychain.set", SERVER.read_text())
@@ -116,7 +130,8 @@ class DebugServerTest(unittest.TestCase):
         for marker in ("默认关", "仅 tailnet", "截图敏感",
                        "关闭即停", "限流", "连接数上限",
                        "脱敏字段", "轮换断旧连接",
-                       "后台挂起"):
+                       "后台挂起", "排除 iCloud/iTunes 备份",
+                       "轮换先清除旧兜底"):
             self.assertIn(marker, readme)
         node = shutil.which("node")
         if not node:
