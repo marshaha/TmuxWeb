@@ -187,6 +187,9 @@ struct MainTabView: View {
     /// live preview; portrait keeps its proportion.
     @AppStorage("sidebarWidthLandscape") private var sidebarWidthLandscape = 300.0
     @State private var dragX: CGFloat = 0
+    /// Manual keyboard lift for the chat surface; the canvas
+    /// itself ignores the keyboard safe area (see below).
+    @State private var keyboardOverlap: CGFloat = 0
     /// GestureState resets on end AND on cancellation
     /// (keyboard/layout change stealing the touch): a
     /// cancelled slide used to strand dragX half-open with
@@ -282,6 +285,8 @@ struct MainTabView: View {
                 sidebarColumn(panelW: panelW)
                     .frame(width: panelW, height: geo.size.height)
                 mainSurface
+                    .padding(.bottom, max(0, keyboardOverlap
+                        - geo.safeAreaInsets.bottom))
                     .frame(width: mainW, height: geo.size.height)
                     .background(Color.twSystemBackground)
                     .overlay(alignment: .leading) {
@@ -330,6 +335,42 @@ struct MainTabView: View {
                 !pinned && (sidebarOpen || landscape)
                     ? slideGesture(panelW: panelW, lockDirection: true)
                     : nil)
+        }
+        // Canvas height must never depend on the keyboard
+        // safe area: backgrounding with the keyboard up left
+        // a stuck inset on return — sidebar/chat occupied
+        // only the top ~60%, blank below (log
+        // 20261227-175337-6091fa). Chat lifts manually via
+        // keyboardOverlap; sidebar stays full height.
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardWillChangeFrameNotification)
+        ) { note in
+            guard let frame = note.userInfo?[
+                UIResponder.keyboardFrameEndUserInfoKey]
+                as? CGRect,
+                let window = UIApplication.shared.connectedScenes
+                    .compactMap({ $0 as? UIWindowScene })
+                    .first?.windows.first
+            else { return }
+            let overlap = CGFloat(CanvasLogic.keyboardOverlap(
+                windowHeight: Double(window.bounds.height),
+                keyboardMinY: Double(frame.minY)))
+            if overlap != keyboardOverlap {
+                let duration = note.userInfo?[
+                    UIResponder.keyboardAnimationDurationUserInfoKey]
+                    as? Double ?? 0.25
+                withAnimation(.easeOut(duration: duration)) {
+                    keyboardOverlap = overlap
+                }
+                AppLog.log("canvas",
+                    "keyboard-overlap=\(Int(overlap))")
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardWillHideNotification)
+        ) { _ in
+            if keyboardOverlap != 0 { keyboardOverlap = 0 }
         }
         // Full-screen pages, not sheets: a .large sheet still
         // leaves the dimmed strip + rounded top (ui30-settings
@@ -488,7 +529,18 @@ struct MainTabView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { PushManager.shared.clearBadge() }
+            if phase == .active {
+                PushManager.shared.clearBadge()
+                // Return from background: a keyboard that was
+                // up may be gone; never keep its lift (the
+                // stuck-inset blank-bottom bug). Refocus
+                // re-raises it via the frame notification.
+                if keyboardOverlap != 0 {
+                    AppLog.log("canvas",
+                        "scene-active clear keyboard-overlap=\(Int(keyboardOverlap))")
+                    keyboardOverlap = 0
+                }
+            }
             DebugState.update("scene_phase", "\(phase)")
         }
         // Debug-server surface snapshot: change-only

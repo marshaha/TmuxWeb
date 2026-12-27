@@ -72,6 +72,24 @@ class FocusLogicTest(unittest.TestCase):
             self.assertIn("widgetGenerating", src)
             self.assertIn("生成中…", src)
 
+    def test_canvas_geometry_keyboard_independent(self):
+        # 0.180 root fix (log 20261227-175337-6091fa): the
+        # spliced canvas is a full-screen shell; its height
+        # must be window geometry, never keyboard-reduced.
+        # A stuck keyboard inset after backgrounding left
+        # sidebar/chat in the top ~60% with blank below.
+        # Keyboard is an overlay on the chat surface only:
+        # canvas ignores its safe area, chat lifts by the
+        # measured overlap, stale lift clears on scene-active.
+        root = (ROOT / "clients/ios/TmuxWeb/Views/RootView.swift").read_text()
+        self.assertIn(".ignoresSafeArea(.keyboard, edges: .bottom)", root)
+        self.assertIn("CanvasLogic.keyboardOverlap", root)
+        self.assertIn("keyboardWillChangeFrameNotification", root)
+        self.assertIn("scene-active clear keyboard-overlap", root)
+        cases = CASES.read_text()
+        self.assertIn("kb hidden no overlap", cases)
+        self.assertIn("kb up overlap", cases)
+
     def test_cases_cover_shipped_bugs(self):
         self.assertTrue(CASES.exists(), "Tests/main.swift missing")
         cases = CASES.read_text()

@@ -278,6 +278,17 @@ enum CanvasLogic {
         return nil
     }
 
+    /// Keyboard overlap to pad the chat surface by, from the
+    /// keyboard frame in window coordinates. The canvas
+    /// ignores the keyboard safe area (a stuck inset after
+    /// backgrounding left the lower ~40% blank, log
+    /// 20261227-175337-6091fa), so lift is manual: only a
+    /// keyboard actually intersecting the window counts.
+    static func keyboardOverlap(windowHeight: Double,
+                                keyboardMinY: Double) -> Double {
+        max(0, windowHeight - keyboardMinY)
+    }
+
     static func pageDragShouldDismiss(offset: Double) -> Bool {
         abs(offset) > 80
     }

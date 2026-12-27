@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.180.0
+
+- iOS canvas no longer depends on the keyboard safe area:
+  backgrounding with the keyboard up left a stuck inset on
+  return (sidebar/chat top ~60%, blank below, log
+  20261227-175337-6091fa). Canvas ignores keyboard safe
+  area, chat lifts by measured keyboard overlap, stale
+  lift cleared on scene-active.
+
 ## 0.179.0
 
 - Muse 发送连接抖动重试+错误友好化（真机截图：`VM request failed: Client network socket disconnected before secure TLS` 原始英文落气泡）：根因 robo mihomo 7890 代理首连 muse.ai 000/5s、紧接着重试 200/1.4s，代理节点抖动；worker 每次新连接且发送前失败零重试。现 worker 发送前 coreFactory+connect、history baseline，及 list/history/probe/approvals 共用 connectClient（只读操作一并）对瞬时连接错误（connect_failed/VM request/TLS/socket disconnected/timeout/ECONNRESET/REFUSED/ETIMEDOUT/EAI_AGAIN 等）有界重试 3 次（退避 1s/2s，sleep 可注入测试）；auth/session expired/read-only/validation 不重试。重试只在 sendMessage 之前，耗尽仍 phase=pre_send，绝不 post_send 误判、绝不重复发送。耗尽时气泡中文友好文案「连接 Muse 失败（代理/TLS 抖动，已重试 3 次），消息未发送，请再发一次」，code/attempts 保留、原始英文 detail 只进服务端日志不进气泡；服务端 settle/_raise_worker_error 同映射兜底旧 worker。
