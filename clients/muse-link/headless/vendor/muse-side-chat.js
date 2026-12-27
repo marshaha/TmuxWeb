@@ -877,7 +877,9 @@
       let writeError;
       let phase = "chat.stream";
       try {
-        accepted = await sendSideChat(selectedOption.text, sessionId, {
+        // sendChat (any kind): option widgets also live in the
+        // main chat, whose ack is non-thread (2026-12-27).
+        accepted = await sendChat(selectedOption.text, sessionId, {
           extraParams: {
             metadata: {
               message_origin: {

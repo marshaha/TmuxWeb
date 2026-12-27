@@ -392,6 +392,41 @@ struct Pane: Decodable, Identifiable, Hashable {
     }
 }
 
+/// Muse structured widget on an assistant message (0.172.0):
+/// kind "option" renders tappable choices; anything else is an
+/// unknown placeholder (the raw embed token never renders).
+struct MuseWidget: Decodable, Hashable, Identifiable {
+    var kind: String
+    var widgetId: String
+    var options: [String]?
+    var status: String?
+    var selectedText: String?
+    var selectedIndex: Int?
+    var unknown: Bool?
+    var id: String { kind + "|" + widgetId }
+    var isOption: Bool {
+        kind == "option" && !(options ?? []).isEmpty
+            && !widgetId.isEmpty
+    }
+    var isSelected: Bool { status == "selected" }
+    enum CodingKeys: String, CodingKey {
+        case kind, options, status, unknown
+        case widgetId = "widget_id"
+        case selectedText = "selected_text"
+        case selectedIndex = "selected_index"
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = c.flexibleString(forKey: .kind) ?? "unknown"
+        widgetId = c.flexibleString(forKey: .widgetId) ?? ""
+        options = try? c.decode([String].self, forKey: .options)
+        status = c.flexibleString(forKey: .status)
+        selectedText = c.flexibleString(forKey: .selectedText)
+        selectedIndex = c.flexibleInt(forKey: .selectedIndex)
+        unknown = c.flexibleBool(forKey: .unknown)
+    }
+}
+
 struct ChatMessage: Decodable, Identifiable, Hashable {
     var id: String
     var role: String?
@@ -400,10 +435,13 @@ struct ChatMessage: Decodable, Identifiable, Hashable {
     var kind: String?
     var turnFinal: Bool?
     var failed: Bool?
+    var remoteId: String?
+    var widgets: [MuseWidget]?
 
     enum CodingKeys: String, CodingKey {
-        case id, role, text, timestamp, kind, failed
+        case id, role, text, timestamp, kind, failed, widgets
         case turnFinal = "turn_final"
+        case remoteId = "remote_id"
     }
 
     /// status / interaction rows are system notices, not speech.
@@ -428,6 +466,8 @@ struct ChatMessage: Decodable, Identifiable, Hashable {
         kind = c.flexibleString(forKey: .kind)
         turnFinal = c.flexibleBool(forKey: .turnFinal)
         failed = c.flexibleBool(forKey: .failed)
+        remoteId = c.flexibleString(forKey: .remoteId)
+        widgets = try? c.decode([MuseWidget].self, forKey: .widgets)
     }
 }
 

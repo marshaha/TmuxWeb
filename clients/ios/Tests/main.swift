@@ -453,6 +453,15 @@ check(withPlugin.setting("my-cli", to: "native")
         .jsonString.contains("\"my-cli\":\"native\""),
       "interface: plugin row persists in prefs json")
 
+// Widget tokens never render raw (0.172.0).
+check(WidgetLogic.stripTokens(
+        "想吃点啥？\n[[hatch_widget:widget-1]]") == "想吃点啥？",
+      "widget: token stripped")
+check(WidgetLogic.stripTokens("普通文本") == "普通文本"
+        && !WidgetLogic.hasToken("普通文本")
+        && WidgetLogic.hasToken("[[hatch_widget:x]]"),
+      "widget: plain text untouched")
+
 if failures > 0 {
     print("\(failures) FAILURES")
     exit(1)

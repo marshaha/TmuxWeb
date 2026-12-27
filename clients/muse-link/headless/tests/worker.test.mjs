@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { runHistory, runList, runProbe, runSend } from "../worker.mjs";
+import { runHistory, runList, runProbe, runSend, runWidgetRespond, stripWidgetTokens } from "../worker.mjs";
 
 function capture(fn) {
   const lines = [];
@@ -254,4 +254,85 @@ test("create send skips the history baseline", async () => {
   assert.equal(code, 0);
   assert.deepEqual(events.map((e) => e.type), ["sent", "delta", "done"]);
   assert.equal(events.at(-1).text, "新对话回复");
+});
+
+
+test("history strips widget token and surfaces option widget", async () => {
+  const factory = async () => ({
+    async connect() {},
+    async history() {
+      return [
+        { id: "a1", event_name: "message.assistant", role: "assistant",
+          display_text: "想吃热乎的还是随便对付一口？\n[[hatch_widget:widget-1]]",
+          payload: { content: "想吃热乎的还是随便对付一口？",
+            status: "completed",
+            widgets: [{ kind: "option", widget_id: "widget-1",
+              data: JSON.stringify({ options: ["帮我找附近吃的", "给我几个外卖灵感"] }),
+              state: { version: 0, data: {} } }] } },
+        { id: "a2", event_name: "message.assistant", role: "assistant",
+          display_text: "[[hatch_widget:widget-2]]",
+          payload: { widgets: [{ kind: "html", widget_id: "widget-2" }] } },
+        { id: "a3", event_name: "message.assistant", role: "assistant",
+          display_text: "旧形状 [[hatch_widget:widget-3]]", payload: {} },
+      ];
+    },
+    async close() {},
+  });
+  const { code, events } = await capture(() => runHistory(
+    { type: "history", chat_id: "chat-9", credential: {} }, factory));
+  assert.equal(code, 0);
+  const msgs = events[0].messages;
+  assert.equal(msgs[0].text, "想吃热乎的还是随便对付一口？");
+  assert.deepEqual(msgs[0].widgets, [{
+    kind: "option", widget_id: "widget-1",
+    options: ["帮我找附近吃的", "给我几个外卖灵感"],
+    status: "pending", selected_text: null, selected_index: null }]);
+  assert.equal(msgs[1].text, "");
+  assert.deepEqual(msgs[1].widgets,
+    [{ kind: "html", widget_id: "widget-2", unknown: true }]);
+  assert.equal(msgs[2].text, "旧形状");
+  assert.deepEqual(msgs[2].widgets,
+    [{ kind: "unknown", widget_id: "", unknown: true }]);
+  assert.equal(stripWidgetTokens("a [[hatch_widget:x]] b"), "a  b");
+});
+
+test("widget respond runs core interaction and reports selected", async () => {
+  let seen = null;
+  const factory = async () => ({
+    async connect() {},
+    async respondInteraction(chatId, response) {
+      seen = { chatId, response };
+      return { status: "selected", selectedText: "帮我找附近吃的",
+               optionIndex: 0 };
+    },
+    async close() {},
+  });
+  const { code, events } = await capture(() => runWidgetRespond(
+    { type: "widget_respond", chat_id: "chat-9", widget_id: "widget-1",
+      option_index: 0, assistant_message_id: "a1", credential: {} },
+    factory));
+  assert.equal(code, 0);
+  assert.deepEqual(seen, { chatId: "chat-9", response: {
+    widgetId: "widget-1", optionIndex: 0, assistantMessageId: "a1" } });
+  assert.equal(events[0].type, "widget_result");
+  assert.equal(events[0].selected_text, "帮我找附近吃的");
+});
+
+test("widget respond unconfirmed is post_send, bad request pre_send", async () => {
+  const factory = async () => ({
+    async connect() {},
+    async respondInteraction() {
+      const e = new Error("未确认"); e.code = "MUSE_UNCONFIRMED_INTERACTION";
+      throw e;
+    },
+    async close() {},
+  });
+  const un = await capture(() => runWidgetRespond(
+    { type: "widget_respond", chat_id: "c", widget_id: "w",
+      option_index: 1, credential: {} }, factory));
+  assert.equal(un.events[0].phase, "post_send");
+  const bad = await capture(() => runWidgetRespond(
+    { type: "widget_respond", chat_id: "c", credential: {} }, factory));
+  assert.equal(bad.events[0].phase, "pre_send");
+  assert.equal(bad.events[0].code, "bad_request");
 });

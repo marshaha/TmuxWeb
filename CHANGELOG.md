@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.172.0
+
+- Muse 结构化 widget 渲染（按 CLI 结构化数据）：history 的 `payload.widgets` option 组件不再以原始 `[[hatch_widget:...]]` token 显示——worker 剥 token 并结构化透传 options/selected 状态，服务端同步落行（已有行原地刷新文本与 widget 状态）、transcript 带 widgets/remote_id，Web/iOS 气泡内渲染虚线选项按钮（已选高亮禁用），未知 widget 显示占位。点击走 CLI 两步协议（chat.stream 带 options_widget origin 发选项文本 + widgets.state.set），main/side chat 均可（respond 改 sendChat 通用 ack），只读会话拦截，未确认回 409 不重发；服务端标记已选、落用户行并后台同步历史等回复。客户端另有 token 剥离兜底（旧缓存行）。
+
 ## 0.171.0
 
 - Muse main chat + 只读 chat 修复（headless vendor 增量 re-vendor，仅代码、未读未抄账号/会话文件）：main 回执不一定重复 `is_primary`，ack 校验改按期望类型（sendChat 通用接受非 thread main 回执、sendSideChat/create 严格 side），异常回执带脱敏字段摘要且不自动重发；harness 副本同步。只读（peer）会话 `can_send_messages:false`：worker list 透传 read_only/reason/channel，服务端同步落行、侧边栏/history 带 read_only 标记，发送在落盘前 403 明确阻止（不留假气泡），worker 发送前预检 `MUSE_CHAT_READ_ONLY` 兜底（list 失败不阻断，stream ack 为准）。登录文件新包早于本地 nodeId 适配，未取。

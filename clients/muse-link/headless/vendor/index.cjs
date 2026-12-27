@@ -7,6 +7,8 @@
 // createClient({credential, ingressHost, proxy}) -> {
 //   connect(), history(chatId),
 //   sendMessage(chatId, text, attachments?),
+//   respondInteraction(chatId, {widgetId, optionIndex,
+//     assistantMessageId?}) -- option widget two-step protocol,
 //   createSideChat(text, attachments?), listChats(), probe(),
 //   close() }
 // attachments: [{path, filename?, mime?, kind?}] -- local files the
@@ -275,6 +277,32 @@ function createClient({ credential, ingressHost, proxy } = {}) {
     }
   }
 
+  async function assertNotReadOnly(chatId) {
+    // Read-only (peer) chats report can_send_messages=false; block
+    // before any write.  A list failure does not block (the stream
+    // ack remains authoritative).
+    try {
+      const chats = await sideChat.listChats();
+      const target = (chats || []).find(
+        (chat) => chat?.session_id === chatId);
+      if (target?.can_send_messages === false) {
+        const reason = target.read_only_reason || "unknown";
+        const error = new Error(
+          `目标会话为只读会话（${reason}），已阻止发送`);
+        error.code = "MUSE_CHAT_READ_ONLY";
+        error.phase = "pre_send";
+        error.preSend = true;
+        error.details = {
+          sessionId: chatId, readOnlyReason: reason,
+          channel: target.channel ?? null,
+        };
+        throw error;
+      }
+    } catch (error) {
+      if (error?.code === "MUSE_CHAT_READ_ONLY") throw error;
+    }
+  }
+
   return {
     connect,
     async history(chatId) {
@@ -293,37 +321,18 @@ function createClient({ credential, ingressHost, proxy } = {}) {
     async sendMessage(chatId, text, attachments) {
       const prepared = normalizeAttachments(attachments);
       await connect();
-      // Read-only preflight (upstream CLI semantics 2026-12-27):
-      // peer chats report can_send_messages=false; block before any
-      // write with a clear terminal reason.  A list failure does not
-      // block the send (the stream ack remains authoritative).
-      try {
-        const chats = await sideChat.listChats();
-        const target = (chats || []).find(
-          (chat) => chat?.session_id === chatId);
-        if (target?.can_send_messages === false) {
-          const reason = target.read_only_reason || "unknown";
-          const error = new Error(
-            `目标会话为只读会话（${reason}），已阻止发送`);
-          error.code = "MUSE_CHAT_READ_ONLY";
-          error.phase = "pre_send";
-          error.preSend = true;
-          error.details = {
-            sessionId: chatId,
-            readOnlyReason: reason,
-            channel: target.channel ?? null,
-          };
-          throw error;
-        }
-      } catch (error) {
-        if (error?.code === "MUSE_CHAT_READ_ONLY") throw error;
-      }
+      await assertNotReadOnly(chatId);
       // sendChat validates before chat.stream; anything thrown
       // after the request leaves is ambiguous and stays post-send
       // (worker contract) unless already marked pre_send (attachment
       // preparation failures are, see prepareAttachments above).
       return sideChat.sendChat(text ?? "", chatId,
         prepared.length ? { attachments: prepared } : {});
+    },
+    async respondInteraction(chatId, response) {
+      await connect();
+      await assertNotReadOnly(chatId);
+      return sideChat.respondSideChatInteraction(chatId, response);
     },
     async createSideChat(text, attachments) {
       const prepared = normalizeAttachments(attachments);

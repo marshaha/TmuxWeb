@@ -208,6 +208,61 @@ def scopes_invalid(declared):
     return True
 
 
+# Muse structured widgets embed as [[hatch_widget:<id>]] tokens in
+# message text; history payloads carry the real data in
+# payload.widgets (worker extracts it structured).  The token must
+# never reach a client: strip it at every server boundary too, so
+# rows stored before widget support render clean on next sync.
+WIDGET_TOKEN_RE = re.compile(r"\[\[hatch_widget:[^\]]*\]\]")
+
+
+def strip_widget_tokens(text):
+    if not isinstance(text, str):
+        return ""
+    cleaned = WIDGET_TOKEN_RE.sub("", text)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def sanitize_widgets(raw):
+    """Worker widgets -> stored shape, or None.  Shape/caps only;
+    option text is display data, the respond path re-validates the
+    index against the upstream candidate list."""
+    if not isinstance(raw, list) or not raw:
+        return None
+    rows = []
+    for item in raw[:8]:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        widget_id = item.get("widget_id")
+        widget_id = widget_id[:128] if isinstance(widget_id, str) else ""
+        if kind == "option":
+            options = [o[:500] for o in (item.get("options") or [])
+                       if isinstance(o, str) and o.strip()][:12]
+            if not widget_id or not options:
+                rows.append({"kind": "unknown",
+                             "widget_id": widget_id, "unknown": True})
+                continue
+            selected = item.get("selected_text")
+            if selected not in options:
+                selected = None
+            rows.append({
+                "kind": "option", "widget_id": widget_id,
+                "options": options,
+                "status": "selected" if selected else "pending",
+                "selected_text": selected,
+                "selected_index": (options.index(selected)
+                                   if selected else None)})
+        else:
+            rows.append({
+                "kind": kind[:40] if isinstance(kind, str) and kind
+                        else "unknown",
+                "widget_id": widget_id, "unknown": True})
+    return rows or None
+
+
 class Prompt(BaseModel):
     id: UUID4
     # Empty text is allowed when the message carries attachments; the
@@ -282,6 +337,17 @@ class ScopeUpdate(BaseModel):
 
 class ShareUpdate(BaseModel):
     shared: bool
+
+
+class WidgetRespond(BaseModel):
+    # Option-widget click: the worker runs the upstream two-step
+    # protocol (chat.stream with options_widget origin, then
+    # widgets.state.set); option_index is validated against the
+    # server-side candidate list there, never trusted here.
+    widget_id: str = Field(min_length=1, max_length=128)
+    option_index: int = Field(ge=0, le=63)
+    assistant_message_id: str | None = Field(
+        default=None, max_length=256)
 
 
 class AccountCreate(BaseModel):
@@ -787,6 +853,15 @@ class MuseLink(Plugin):
             return await self.submit(sid, prompt.text, source="chat",
                                      prompt_id=str(prompt.id),
                                      attachments=attachments)
+
+        @ctx.app.post("/api/muse/chats/{sid}/widget/respond")
+        async def widget_respond(request: Request, sid: str,
+                                 body: WidgetRespond):
+            chat_write(request)
+            configured()
+            row = session_or_404(sid)
+            self.loop = asyncio.get_running_loop()
+            return await self._respond_widget(row, body)
 
         @ctx.app.get("/api/muse/sessions/{sid}/events")
         async def events(request: Request, sid: str):
@@ -1863,8 +1938,15 @@ class MuseLink(Plugin):
                       "credential_invalid", "MUSE_CHAT_READ_ONLY"):
             status = 403
         elif code in ("ingress_not_allowed", "gateway_not_allowed",
-                      "bad_request"):
+                      "bad_request", "MUSE_OPTION_NOT_FOUND",
+                      "MUSE_OPTION_AMBIGUOUS"):
             status = 422
+        elif code in ("MUSE_INTERACTION_NOT_FOUND",
+                      "MUSE_INTERACTION_ALREADY_RESOLVED",
+                      "MUSE_INTERACTION_AMBIGUOUS",
+                      "MUSE_UNCONFIRMED_INTERACTION"):
+            # Already selected / unconfirmed: never retry blindly.
+            status = 409
         else:
             status = 502
         raise HTTPException(status, detail)
@@ -2095,6 +2177,95 @@ class MuseLink(Plugin):
             self.log.warning("muse: account sync failed account=%s",
                              account_id, exc_info=True)
 
+    async def _respond_widget(self, row, body):
+        """Option-widget click on an account chat.
+
+        Runs the upstream two-step protocol in the worker (the
+        option text goes out as a native user turn tagged
+        options_widget, then widget state is set), marks the stored
+        widget selected, appends the chosen text as the user row
+        (history sync links it by text), and polls history in the
+        background until the assistant reply lands.  Errors from
+        the worker keep their code mapping; an unconfirmed result
+        is 409 and must not be retried as a plain send.
+        """
+        if not self._is_account(row) or not row.get("remote_chat_id"):
+            raise HTTPException(
+                422, "只有账号会话支持选项按钮")
+        if row.get("remote_read_only"):
+            raise HTTPException(403, "该会话为只读会话，已阻止发送")
+        sid = row["id"]
+        credential = self._account_credential(row["account_id"])
+        timeout = self._config_float(
+            "headless_worker_timeout", ACCOUNT_WORKER_TIMEOUT_S,
+            1, 3600)
+        events = await self._worker_call({
+            "type": "widget_respond",
+            "chat_id": row["remote_chat_id"],
+            "widget_id": body.widget_id,
+            "option_index": body.option_index,
+            "assistant_message_id": body.assistant_message_id,
+            "credential": credential,
+            "ingress_host": INGRESS_HOST,
+            "proxy": self._headless_proxy(row["account_id"])},
+            timeout)
+        result = next((e for e in events
+                       if e.get("type") == "widget_result"), None)
+        if result is None:
+            raise HTTPException(502, "headless worker 无 widget 结果")
+        selected = str(result.get("selected_text") or "")[:TEXT_MAX]
+        for message in self.messages.get(sid, []):
+            for widget in message.get("widgets") or []:
+                if widget.get("widget_id") == body.widget_id \
+                        and widget.get("kind") == "option":
+                    widget["status"] = "selected"
+                    widget["selected_text"] = selected or None
+                    widget["selected_index"] = body.option_index
+                    self.publish(sid, {"type": "message",
+                                       "message": dict(message)})
+        if selected:
+            user_row = {"seq": self._alloc_seq(sid), "role": "user",
+                        "text": selected, "at": time.time(),
+                        "id": str(uuid4())}
+            self._append_message(sid, user_row)
+            self.publish(sid, {"type": "message",
+                               "message": user_row})
+        await self.save_now()
+        self._audit("widget.responded", muse_id=row["muse_id"],
+                    session=sid,
+                    detail={"widget_id": body.widget_id,
+                            "option_index": body.option_index})
+        asyncio.create_task(self._widget_reply_sync(row))
+        return {"status": "selected", "selected_text": selected,
+                "option_index": body.option_index,
+                "widget_id": body.widget_id}
+
+    async def _widget_reply_sync(self, row):
+        """Poll remote history until the widget reply lands.
+
+        The click already sent the user turn upstream; the reply
+        only exists in remote history, so force-sync (bypassing the
+        throttle) a bounded number of times.  Sync itself dedupes
+        and publishes, so clients just see the reply appear.
+        """
+        sid = row["id"]
+        before = {m.get("remote_id")
+                  for m in self.messages.get(sid, [])
+                  if m.get("role") == "assistant"}
+        for _ in range(24):
+            await asyncio.sleep(5)
+            if sid not in self.sessions:
+                return
+            try:
+                await self._sync_history(row, force=True)
+            except Exception:
+                continue
+            after = {m.get("remote_id")
+                     for m in self.messages.get(sid, [])
+                     if m.get("role") == "assistant"}
+            if after - before:
+                return
+
     async def _sync_history(self, row, force=False):
         """Import remote history into the message store, incrementally.
 
@@ -2141,8 +2312,9 @@ class MuseLink(Plugin):
                     raise HTTPException(
                         502, "headless worker 无 history 结果")
                 stored = self.messages.setdefault(sid, [])
-                known = {m.get("remote_id") for m in stored
-                         if m.get("remote_id")}
+                by_remote = {m.get("remote_id"): m for m in stored
+                             if m.get("remote_id")}
+                known = set(by_remote)
                 unlinked = [m for m in stored if not m.get("remote_id")]
                 streaming = any(
                     e["session"] == sid and e["dispatched"]
@@ -2153,22 +2325,42 @@ class MuseLink(Plugin):
                     if not isinstance(item, dict):
                         continue
                     role = item.get("role")
-                    text = item.get("text")
+                    text = strip_widget_tokens(item.get("text"))
+                    widgets = sanitize_widgets(item.get("widgets"))
                     if role not in ("user", "assistant") \
-                            or not isinstance(text, str) or not text:
+                            or (not text and not widgets):
                         continue
                     remote_id = str(item.get("id") or "")[:256] or None
                     if remote_id and remote_id in known:
+                        # Refresh in place: widget selection state
+                        # changes upstream, and rows stored before
+                        # widget support still carry the raw token.
+                        existing = by_remote[remote_id]
+                        if existing.get("text") != text[:REPLY_MAX] \
+                                or existing.get("widgets") != widgets:
+                            existing["text"] = text[:REPLY_MAX]
+                            if widgets:
+                                existing["widgets"] = widgets
+                            else:
+                                existing.pop("widgets", None)
+                            linked = True
+                            self.publish(sid, {
+                                "type": "message",
+                                "message": dict(existing)})
                         continue
                     match = next(
                         (m for m in unlinked
                          if m.get("role") == role
-                         and m.get("text") == text), None)
+                         and strip_widget_tokens(m.get("text"))
+                         == text), None)
                     if match is not None:
                         unlinked.remove(match)
+                        if widgets:
+                            match["widgets"] = widgets
                         if remote_id:
                             match["remote_id"] = remote_id
                             known.add(remote_id)
+                            by_remote[remote_id] = match
                             linked = True
                         continue
                     if role == "assistant" and streaming:
@@ -2180,9 +2372,12 @@ class MuseLink(Plugin):
                               or time.time(),
                         "id": ("remote:" + remote_id) if remote_id
                               else str(uuid4())}
+                    if widgets:
+                        message["widgets"] = widgets
                     if remote_id:
                         message["remote_id"] = remote_id
                         known.add(remote_id)
+                        by_remote[remote_id] = message
                     self._append_message(sid, message)
                     self.publish(sid, {"type": "message",
                                        "message": message})
@@ -3795,8 +3990,14 @@ class MuseLink(Plugin):
         rows = self._snapshot_frame(sid)["messages"][-max(1, limit):]
         return {"provider": "muse", "session_id": sid,
                 "messages": [{"id": m.get("id") or str(m["seq"]),
-                              "role": m["role"], "text": m.get("text") or "",
+                              "role": m["role"],
+                              "text": strip_widget_tokens(
+                                  m.get("text") or ""),
                               "timestamp": m.get("at"),
+                              **({"remote_id": m["remote_id"]}
+                                 if m.get("remote_id") else {}),
+                              **({"widgets": m["widgets"]}
+                                 if m.get("widgets") else {}),
                               **({"attachments": m["attachments"]}
                                  if m.get("attachments") else {})}
                              for m in rows],
