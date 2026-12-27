@@ -419,17 +419,17 @@
         <div data-accounts>${state.accounts.length ? state.accounts.map(row => `
           <div class="ts-plugin" data-account="${esc(row.id)}">
             <div class="ts-plugin-main">
-              <span class="ts-plugin-name">${esc(row.name)}</span>
+              <span class="ts-plugin-name">${esc(row.name)}</span>${row.email ? `<p class="ts-hint">邮箱 ${esc(row.email)}</p>` : ''}
               <p class="ts-hint">${esc(row.id)} · Muse ${esc(row.muse_id || '未绑定')}
                 · cookie ${row.cookie_count} · ${esc(row.source)}
                 · 指纹 ${esc(row.fingerprint)}
-                ${row.last_probe ? `· probe ${esc(row.last_probe.state)}` : ''}
+                ${row.last_probe ? `· 连接状态 ${esc(row.last_probe.state)}` : ''}
                 ${row.proxy ? `· 代理 ${esc(row.proxy)}` : ''}</p>
             </div>
             <label class="ts-hint">headless
               <input type="checkbox" data-headless ${row.headless_enabled ? 'checked' : ''}></label>
             <button type="button" class="ts-btn" data-edit>编辑</button>
-            <button type="button" class="ts-btn" data-probe>Probe</button>
+            <button type="button" class="ts-btn" data-probe title="检测该账号当前能否连上 Muse（凭据是否有效）">检测连接状态</button>
             <button type="button" class="ts-btn" data-delete>删除</button>
           </div>`).join('') : '<p class="ts-hint">还没有账号，用上方验证码登录添加。</p>'}
         </div>
@@ -541,7 +541,7 @@
             const result = await api(
               `/api/muse/accounts/${encodeURIComponent(id)}/probe`,
               { method: 'POST', body: '{}' });
-            await reload(`probe: ${result.probe.state} — ${result.probe.detail || ''}`);
+            await reload(`连接状态: ${result.probe.state} — ${result.probe.detail || ''}`);
           } catch (error) { render(error.message, true); }
         };
         row.querySelector('[data-delete]').onclick = async () => {
@@ -671,9 +671,9 @@
         <label class="ts-field">代理（留空用服务器默认）
           <input data-f="proxy" value="${esc(row.proxy || '')}"
             placeholder="http://127.0.0.1:7890" autocomplete="off"></label>
-        <p class="ts-hint">${esc(row.id)} · cookie ${row.cookie_count}
+        <p class="ts-hint">${row.email ? `邮箱 ${esc(row.email)} · ` : ''}${esc(row.id)} · cookie ${row.cookie_count}
           · ${esc(row.source)} · 指纹 ${esc(row.fingerprint)}
-          ${row.last_probe ? `· probe ${esc(row.last_probe.state)}` : ''}</p>
+          ${row.last_probe ? `· 连接状态 ${esc(row.last_probe.state)}` : ''}</p>
         <h4>重新登录（验证码，推荐）</h4>
         ${headlessHtml()}
         <details class="tma-alt">
@@ -688,7 +688,7 @@
         <p class="ts-state" data-msg role="status"></p>
         <div class="ts-btns">
           <button type="button" class="ts-btn primary" data-save>保存</button>
-          <button type="button" class="ts-btn" data-probe>Probe</button>
+          <button type="button" class="ts-btn" data-probe title="检测该账号当前能否连上 Muse（凭据是否有效）">检测连接状态</button>
           <button type="button" class="ts-btn" data-delete>删除</button>
           <button type="button" class="ts-btn" data-close>关闭</button>
         </div>
@@ -745,7 +745,7 @@
         const result = await api(
           `/api/muse/accounts/${encodeURIComponent(id)}/probe`,
           { method: 'POST', body: '{}' });
-        msg(`probe: ${result.probe.state} — ${result.probe.detail || ''}`);
+        msg(`连接状态: ${result.probe.state} — ${result.probe.detail || ''}`);
         onChange?.();
       } catch (error) { msg(error.message); }
     };

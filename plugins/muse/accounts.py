@@ -177,11 +177,27 @@ def credential_fingerprint(credential):
     return hashlib.sha256(canonical).hexdigest()[:16]
 
 
+EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+
+
+def extract_email(value):
+    """Full email if value is one (owner's own account, shown in
+    account info per owner request); phone/other identifiers -> None."""
+    if isinstance(value, str):
+        text = value.strip()
+        if EMAIL_RE.fullmatch(text) and len(text) <= 254:
+            return text
+    return None
+
+
 def public_account(row):
-    """Redacted account shape: metadata only, never credential bytes."""
+    """Redacted account shape: metadata only, never credential bytes.
+    Email is account metadata the owner asked to see in full."""
     return {
         "id": row["id"],
         "name": row.get("name") or row["id"],
+        "email": extract_email(row.get("email"))
+                 or extract_email(row.get("name")),
         "muse_id": row.get("muse_id"),
         "enabled": bool(row.get("enabled", True)),
         "headless_enabled": bool(row.get("headless_enabled", False)),
@@ -204,7 +220,13 @@ def _summarize(credential):
                       for c in cookies if isinstance(c, dict)
                       and c.get("domain")})
     headers = credential.get("headers") or {}
+    email = None
+    for key in ("email", "user_email", "account_email", "identifier"):
+        email = extract_email(credential.get(key))
+        if email:
+            break
     return {
+        "email": email,
         "fingerprint": credential_fingerprint(credential),
         "cookie_count": len(cookies) if isinstance(cookies, list) else 0,
         "cookie_domains": domains,
@@ -326,7 +348,7 @@ class AccountStore:
 
     def create(self, credential, name="", muse_id=None, account_id=None,
                source="import", enabled=True, headless_enabled=False,
-               proxy=None):
+               proxy=None, email=None):
         credential = validate_credential(credential)
         if muse_id is not None and not MUSE_ID.fullmatch(muse_id):
             raise AccountError(422, "无效的 muse_id")
@@ -352,6 +374,8 @@ class AccountStore:
                 "credential": self._encrypt(credential),
                 **_summarize(credential),
             }
+            if extract_email(email):
+                row["email"] = extract_email(email)
             self.accounts[account_id] = row
             self._save()
             return public_account(row)
@@ -365,8 +389,13 @@ class AccountStore:
             if "credential" in fields and fields["credential"] is not None:
                 credential = validate_credential(fields["credential"])
                 row["credential"] = self._encrypt(credential)
-                row.update(_summarize(credential))
+                summary = _summarize(credential)
+                if not summary.get("email"):
+                    summary.pop("email", None)
+                row.update(summary)
                 row["last_probe"] = None
+            if extract_email(fields.get("email")):
+                row["email"] = extract_email(fields["email"])
             if isinstance(fields.get("name"), str) \
                     and fields["name"].strip():
                 row["name"] = fields["name"].strip()[:120]

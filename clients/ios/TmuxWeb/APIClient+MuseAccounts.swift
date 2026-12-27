@@ -8,6 +8,7 @@ import Foundation
 struct MuseAccount: Decodable, Identifiable, Hashable {
     var id: String
     var name: String
+    var email: String?
     var museId: String?
     var enabled: Bool
     var headlessEnabled: Bool
@@ -18,7 +19,7 @@ struct MuseAccount: Decodable, Identifiable, Hashable {
     var lastProbeState: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, source, fingerprint
+        case id, name, email, source, fingerprint
         case museId = "muse_id"
         case enabled
         case headlessEnabled = "headless_enabled"
@@ -31,6 +32,7 @@ struct MuseAccount: Decodable, Identifiable, Hashable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.flexibleString(forKey: .id) ?? ""
         name = c.flexibleString(forKey: .name) ?? id
+        email = c.flexibleString(forKey: .email)
         museId = c.flexibleString(forKey: .museId)
         enabled = c.flexibleBool(forKey: .enabled) ?? true
         headlessEnabled = c.flexibleBool(forKey: .headlessEnabled) ?? false

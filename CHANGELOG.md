@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.183.0
+
+- Muse 账号信息显示邮箱（本人账号完整显示）：登录标识为邮箱时存为账号元数据，凭据 bundle 含 email 字段时提取，别名本身是邮箱的存量账号直接显示；手机号标识不存不显。Web 账号列表/编辑、iOS 账号列表/编辑均显示邮箱行。Probe 改中文「检测连接状态」（用途：检测该账号当前能否连上 Muse、凭据是否有效），Web/iOS 按钮与状态文案同步。
+
 ## 0.182.0
 
 - iOS 远程调试 token 兜底明示（对方评审）：设置页新增「token 存储」行，明示实际位置与保护等级（Keychain AfterFirstUnlock / 兜底容器文件 CompleteUntilFirstUserAuthentication）；兜底文件排除 iCloud/iTunes 备份（旧兜底读到即补排除，此前默认进备份）；轮换先清除旧兜底文件再落新 token，落盘失败不留旧 token 有效。契约测试强制覆盖新面披露/备份排除/轮换清兜底，删任一即红。

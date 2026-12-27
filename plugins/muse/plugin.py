@@ -1691,7 +1691,8 @@ class MuseLink(Plugin):
         credential = validate_login_credential(credential)
         if session.get("relogin"):
             fields = {"credential": credential,
-                      "source": "headless_login"}
+                      "source": "headless_login",
+                      "email": session.get("email")}
             if session.get("name"):
                 fields["name"] = session["name"]
             row = self.accounts.patch(session["account_id"], fields)
@@ -1702,7 +1703,8 @@ class MuseLink(Plugin):
                 credential, name=session.get("name") or "",
                 muse_id=session.get("muse_id"),
                 account_id=session["account_id"],
-                source="headless_login", headless_enabled=True)
+                source="headless_login", headless_enabled=True,
+                email=session.get("email"))
         self.loop = asyncio.get_running_loop()
         self._maybe_background_sync()
         return row
