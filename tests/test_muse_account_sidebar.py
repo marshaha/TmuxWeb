@@ -592,33 +592,27 @@ class AccountSidebarTest(TestCase):
                 error = socket.receive_json()
                 self.assertEqual(error["code"], "cross_muse_frame")
                 hosts = self.hosts(client)
-                # Account group exists: the legacy daemon group
-                # hides by default (capability retained below).
+                # 0.184: no legacy daemon group at all
+                # (capability retained below).
                 self.assertNotIn("muse:juyan", hosts)
                 self.assertIn("muse-account:personal", hosts)
-                response = client.put(
-                    "/api/prefs",
-                    json={"muse_daemon_hosts": "on"})
-                self.assertEqual(response.status_code, 200,
-                                 response.text)
                 hosts = self.hosts(client)
-                # 0.168 hierarchy: direct sessions live under
-                # their bound account; no separate daemon group
-                # beside accounts even with the legacy toggle on.
+                # Direct sessions live under their bound
+                # account; no separate daemon group.
                 self.assertNotIn("muse:juyan", hosts)
                 self.assertIn(
                     "muse:" + sid,
                     [s["id"] for s in
                      hosts["muse-account:personal"]["chat_sessions"]])
 
-    def test_daemon_hosts_hidden_beside_account_toggle_restores(self):
+    def test_no_daemon_group_entry_capability_retained(self):
         with self.app() as (client, _):
             context, socket, _ = hello(client, muse_id="juyan",
                                        name="巨妍")
             with context:
-                # No account group yet: daemon group is the only
-                # Muse entry and always shows.
-                self.assertIn("muse:juyan", self.hosts(client))
+                # 0.184: daemon group entry removed entirely,
+                # even with no account group.
+                self.assertNotIn("muse:juyan", self.hosts(client))
                 self.create_account(client)
                 self.enable(client, "personal")
                 hosts = self.hosts(client)
@@ -629,22 +623,12 @@ class AccountSidebarTest(TestCase):
                 listed = client.get("/api/muse/sessions").json()
                 self.assertIn("juyan",
                               [m["id"] for m in listed["muses"]])
-                # 0.168 hierarchy: beside accounts the daemon
-                # group never reappears (direct sessions fold
-                # under the bound account); bad pref values are
-                # still rejected by prefs validation.
-                for value, visible in (("on", False), ("off", False)):
-                    response = client.put(
-                        "/api/prefs",
-                        json={"muse_daemon_hosts": value})
-                    self.assertEqual(response.status_code, 200,
-                                     response.text)
-                    self.assertEqual(
-                        "muse:juyan" in self.hosts(client), visible)
+                # The old toggle pref is gone: unknown pref.
                 response = client.put(
                     "/api/prefs",
-                    json={"muse_daemon_hosts": "maybe"})
+                    json={"muse_daemon_hosts": "on"})
                 self.assertEqual(response.status_code, 400)
+                self.assertNotIn("muse:juyan", self.hosts(client))
 
     def test_account_rows_survive_restart_without_duplicates(self):
         data_dir = Path(self.tmp.name) / "data"
