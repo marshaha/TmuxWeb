@@ -520,6 +520,7 @@ class MuseLinkTests(TestCase):
                                  [("user", "记住我"), ("assistant", "记住了")])
                 state = reader.wait(lambda f: f["type"] == "state")
                 self.assertEqual(state, {"type": "state", "running": False,
+                                         "state": "offline",
                                          "label": "离线"})
 
     def test_chat_hosts_coexist_with_dsh_row(self):

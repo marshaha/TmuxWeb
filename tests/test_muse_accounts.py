@@ -474,7 +474,7 @@ class SessionStateModelTest(TestCase):
     def test_state_priority(self):
         # Unit-level: waiting_approval > running > idle via the
         # plugin's single _session_state model.
-        from plugins.muse.plugin import MusePlugin
+        from plugins.muse.plugin import MuseLink as MusePlugin
         plugin = object.__new__(MusePlugin)
         plugin.sessions = {"s1": {"id": "s1", "mode": "account",
                                   "account_id": "a1",
