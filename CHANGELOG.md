@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.181.0
+
+- iOS 远程调试 MCP 端口可配 + token 持久（真机：8765 连不上疑冲突、token 变了）：设置 → 系统 · MCP 调试新增监听端口输入（1024–65535 校验，持久保存，开启中应用即原地重启监听；冲突/启动失败在设置页明示当前端口与错误，不再静默 refused）；MCP 客户端用既有 `TMUXWEB_IOS_DEBUG_PORT` 对齐。token 不再每次刷新：已有 token 开关/重启/打开设置都不动，只有主动轮换（新增二次确认）才换；落盘改 Keychain 写后回读校验，sideload 丢 Keychain 权限时兜底 App 容器数据保护文件（此前回读不到会每次开启新生成）；设置页显示 token 状态与生成时间。纯逻辑回归覆盖端口校验/回退与 token keep 决策。
+
 ## 0.180.0
 
 - iOS canvas no longer depends on the keyboard safe area:

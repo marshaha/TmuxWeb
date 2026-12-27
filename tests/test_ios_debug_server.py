@@ -48,7 +48,10 @@ class DebugServerTest(unittest.TestCase):
                        "debug: over-cap tailnet gets 429, others no reply",
                        "debug: rate limit blocks beyond limit",
                        "debug: screenshot limit tighter than general",
-                       "debug: log redacted/sensitive fields disclosed"):
+                       "debug: log redacted/sensitive fields disclosed",
+                       "debug: valid ports accepted",
+                       "debug: invalid ports rejected",
+                       "debug: existing token never refreshed"):
             self.assertIn(marker, cases)
 
     def test_close_disconnects_and_restart_off(self):
@@ -71,6 +74,16 @@ class DebugServerTest(unittest.TestCase):
         self.assertIn("远程调试服务（tailnet）", settings)
         self.assertIn("DebugServer.shared", settings)
         self.assertIn("rotateToken()", settings)
+        # Port configurable + token persistent (0.181.0).
+        self.assertIn("监听端口", settings)
+        self.assertIn("setPort(debugPortText)", settings)
+        self.assertIn("token 状态", settings)
+        self.assertIn("confirmingDebugRotate", settings)
+        server = SERVER.read_text()
+        self.assertIn("configuredPort", server)
+        self.assertIn("validatedPort", LOGIC.read_text())
+        self.assertIn("tokenDecision", server)
+        self.assertIn("tokenFallbackURL", server)
         self.assertIn("UIPasteboard", settings)
         # Token lives in Keychain, never UserDefaults/log.
         self.assertIn("Keychain.set", SERVER.read_text())
