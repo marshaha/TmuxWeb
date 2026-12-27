@@ -161,6 +161,9 @@ struct DSHSession: Decodable, Identifiable, Hashable {
     /// Account display name, filled from the owning account
     /// row at decode time when the session omits it.
     var accountName: String?
+    /// Sidebar hierarchy group (main/side/direct + label).
+    var groupKind: String?
+    var groupLabel: String?
     var capabilities: ChatCapabilities?
     var model: ChatModelLabel?
 
@@ -211,6 +214,8 @@ struct DSHSession: Decodable, Identifiable, Hashable {
         case mode
         case accountId = "account_id"
         case accountName = "account_name"
+        case groupKind = "group_kind"
+        case groupLabel = "group_label"
         case capabilities, model
     }
 
@@ -229,6 +234,8 @@ struct DSHSession: Decodable, Identifiable, Hashable {
         mode = c.flexibleString(forKey: .mode)
         accountId = c.flexibleString(forKey: .accountId)
         accountName = c.flexibleString(forKey: .accountName)
+        groupKind = c.flexibleString(forKey: .groupKind)
+        groupLabel = c.flexibleString(forKey: .groupLabel)
         capabilities = try? c.decode(ChatCapabilities.self,
                                      forKey: .capabilities)
         model = try? c.decode(ChatModelLabel.self, forKey: .model)

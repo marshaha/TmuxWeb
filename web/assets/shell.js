@@ -8,7 +8,7 @@
  */
 (() => {
   const state = {
-    hosts: [], states: new Map(), needs: new Map(), favorites: new Set(), activePanes: new Set(), open: new Set(), collapsed: false, hooks: {},
+    hosts: [], states: new Map(), needs: new Map(), favorites: new Set(), activePanes: new Set(), open: new Set(), museClosed: new Set(), collapsed: false, hooks: {},
   };
 
   const $ = id => document.getElementById(id);
@@ -75,13 +75,38 @@
       out.unshift({id: presetId, name: presetName || presetId});
     return out;
   }
+  // Muse sessions sit under one collapsible header per server
+  // group_kind/group_label （主聊 / Side Chat / 直连 · 账号名）,
+  // main first, then side, then direct; rows without the fields
+  // (older server) form one headerless group and stay flat.
+  // Headers default open, so only the closed ones are persisted
+  // (state.museClosed), unlike the open-set tree groups.
+  function museGroups(chats) {
+    const order = {main: 0, side: 1, direct: 2};
+    const groups = new Map();
+    for (const chat of chats || []) {
+      const kind = chat?.group_kind || '', label = chat?.group_label || '';
+      const key = kind + '\n' + label;
+      if (!groups.has(key)) groups.set(key, {kind, label, chats: []});
+      groups.get(key).chats.push(chat);
+    }
+    return [...groups.values()].sort((a, b) =>
+      (order[a.kind] ?? 3) - (order[b.kind] ?? 3));
+  }
+  function museGroupKey(hostId, group) {
+    return 'muse-group:' + hostId + ':' + group.kind + ':' + group.label;
+  }
+  function museGroupKeys(hostId, chats) {
+    return museGroups(chats).filter(group => group.kind || group.label)
+      .map(group => museGroupKey(hostId, group));
+  }
   const treePages = new Map();
   let lastTreeMarkup;
   function pageRows(key, rows, render, budget=120, level='panes', expanded=null) {
     return window.TmuxSidebar.pageRows?.(key, rows, render, treePages, budget, level, expanded) ?? rows.map(row => render(row,budget)).join('');
   }
-  function treeDetails(key, label, children, count, pad, tail, dshRoot=false, icon='') {
-    const open = query || state.open.has(key) ? ' open' : '';
+  function treeDetails(key, label, children, count, pad, tail, dshRoot=false, icon='', forceOpen=false) {
+    const open = query || forceOpen || state.open.has(key) ? ' open' : '';
     return `<details data-tree="${esc(key)}"${open}${dshRoot?' data-dsh-root':''}><summary${dshRoot?' title="dsh"':''}><span class="caret">▶</span>`
       + icon
       + `<span class="tree-label" style="padding-left:${pad}px">${esc(label)}</span>`
@@ -154,6 +179,7 @@
     const matches=(pane,host)=>{
       const text=[host.id,host.name,pane.id,pane.session,pane.title,pane.custom_name,pane.provider,pane.target,
         pane.muse_id,pane.muse_name,museIdOf(host),pane.account_id,pane.mode,host.account_id,
+        pane.group_kind,pane.group_label,
         pane.window_name,pane.workspace,pane.path,pane.command,pane.number && '#'+pane.number].filter(Boolean).join(' ').toLowerCase();
       return terms.every(term=>/^#\d+$/.test(term)?term==='#'+pane.number:window.TmuxSearch.matches(text,term));
     };
@@ -186,14 +212,27 @@
       const chats=window.TmuxSidebar.dshTree?.(host,host.chat_sessions||[],hostBudget,treePages,
         key=>query||state.open.has(key),(key,label,count,children,dshRoot)=>treeDetails(key,label,children,count,4,'',!!dshRoot),
         p=>`<a class="tpane dsh-row" href="/?pane=${encodeURIComponent(p.id)}&amp;mode=chat">${p.number?`<span class="pane-num">#${esc(p.number)}</span>`:''}<span>${esc(p.title)}</span></a>`)||'';
-      // Muse sessions sit flat under their own host row, with the
-      // host's online dot and their #N, like the console sidebar.
+      // Muse sessions group under a collapsible header per server
+      // group （主聊 / Side Chat / 直连 · 账号名） under their host
+      // row, with the host's online dot and their #N, like the
+      // console sidebar. Headerless rows (older server) stay flat.
       const museOnline=host.status!=='offline';
-      const museRows=pageRows('muse:'+host.id,(host.chat_sessions||[]).filter(p=>String(p.id).startsWith('muse:')),
-        p=>{const museName=p.muse_name||host.name||'Muse';
+      const museRow=p=>{const museName=p.muse_name||host.name||'Muse';
           const accountMode=p.mode==='account'||isMuseAccountHost(host);
           const title=window.TmuxRecents?.displayName?.({...p,muse_name:museName},false)||p.title||'Muse 对话';
-          return `<a class="tpane dsh-row muse-row" href="/?pane=${encodeURIComponent(p.id)}&amp;mode=chat" title="${esc(museName)}${accountMode?' · 账号原生':''} ${museOnline?'在线':'离线'}"><span class="tstate ${museOnline?'idle':''}"></span>${p.number?`<span class="pane-num">#${esc(p.number)}</span>`:''}<span>${esc(title)}</span>${accountMode?'<span class="muse-mode-badge">账号</span>':''}</a>`;},hostBudget);
+          return `<a class="tpane dsh-row muse-row" href="/?pane=${encodeURIComponent(p.id)}&amp;mode=chat" title="${esc(museName)}${accountMode?' · 账号原生':''} ${museOnline?'在线':'离线'}"><span class="tstate ${museOnline?'idle':''}"></span>${p.number?`<span class="pane-num">#${esc(p.number)}</span>`:''}<span>${esc(title)}</span>${accountMode?'<span class="muse-mode-badge">账号</span>':''}</a>`;};
+      const museRows=pageRows('muse-groups:'+host.id,
+        museGroups((host.chat_sessions||[]).filter(p=>String(p.id).startsWith('muse:'))),
+        (group,room)=>{
+          if(!group.kind&&!group.label)
+            return pageRows('muse:'+host.id,group.chats,museRow,room);
+          const key=museGroupKey(host.id,group);
+          return treeDetails(key,group.label||group.kind,
+            ()=>pageRows(key,group.chats,museRow,room),group.chats.length,4,'',false,'',
+            !!query||!state.museClosed.has(key));
+        },hostBudget,'windows',
+        group=>!!query||(!group.kind&&!group.label)
+          ||!state.museClosed.has(museGroupKey(host.id,group)));
       return museRows + chats + pageRows(host.id, [...sessions], ([session, windows],sessionBudget) => {
         const key = host.id + '/' + session;
         return treeDetails(key, session, () => pageRows(key, [...windows], ([wkey, panes],windowBudget) => {
@@ -225,12 +264,17 @@
 
   function saveOpen() {
     try { localStorage.setItem('tmux-tree-open', JSON.stringify([...state.open])); } catch {}
+    try { localStorage.setItem('tmux-muse-group-closed', JSON.stringify([...state.museClosed])); } catch {}
   }
 
   function loadOpen() {
     try {
       const saved = JSON.parse(localStorage.getItem('tmux-tree-open') || '[]');
       if (Array.isArray(saved)) state.open = new Set(saved);
+    } catch {}
+    try {
+      const closed = JSON.parse(localStorage.getItem('tmux-muse-group-closed') || '[]');
+      if (Array.isArray(closed)) state.museClosed = new Set(closed.filter(key => typeof key === 'string'));
     } catch {}
   }
 
@@ -473,10 +517,17 @@
     tree?.addEventListener('toggle', event => {
       if (query || !tree.contains(event.target)) return;
       const details = event.target.closest('details[data-tree]');
-      if (!details || details.open === state.open.has(details.dataset.tree)) return;
+      if (!details) return;
+      const key = details.dataset.tree;
+      // Muse group headers default open: persist the closed ones.
+      const museGroup = key.startsWith('muse-group:');
+      if (details.open === (museGroup ? !state.museClosed.has(key) : state.open.has(key))) return;
       if (projectView) expandNewProjects = false;
-      if (details.open) state.open.add(details.dataset.tree);
-      else state.open.delete(details.dataset.tree);
+      if (museGroup) {
+        if (details.open) state.museClosed.delete(key);
+        else state.museClosed.add(key);
+      } else if (details.open) state.open.add(key);
+      else state.open.delete(key);
       saveOpen();
       renderTree();
     }, true);
@@ -579,8 +630,8 @@
       if (row && state.hooks.onPane) state.hooks.onPane(row.dataset.pane, row);
     });
 
-    $('tree-expand')?.addEventListener('click', () => { expandNewProjects = projectView; state.open = new Set(treeKeys()); saveOpen(); renderTree(); });
-    $('tree-collapse')?.addEventListener('click', () => { expandNewProjects = false; state.open = new Set(); saveOpen(); renderTree(); });
+    $('tree-expand')?.addEventListener('click', () => { expandNewProjects = projectView; state.open = new Set(treeKeys()); state.museClosed.clear(); saveOpen(); renderTree(); });
+    $('tree-collapse')?.addEventListener('click', () => { expandNewProjects = false; state.open = new Set(); for (const host of state.hosts) for (const key of museGroupKeys(host.id, (host.chat_sessions || []).filter(p => String(p.id).startsWith('muse:')))) state.museClosed.add(key); saveOpen(); renderTree(); });
     $('reload')?.addEventListener('click', () => { loadHosts(); toast('已刷新'); });
     $('side-collapse')?.addEventListener('click', () => syncCollapsed(true));
     $('side-open')?.addEventListener('click', () => syncCollapsed(false));

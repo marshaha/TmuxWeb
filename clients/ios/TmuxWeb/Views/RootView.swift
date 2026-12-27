@@ -2876,9 +2876,7 @@ struct PaneListView: View {
                         // Muse sessions sit flat under their own
                         // host row; dsh chats render before the
                         // tmux sessions inside the host (web).
-                        ForEach(muse) { session in
-                            museChatRow(host: host, session: session)
-                        }
+                        museGroups(host: host, sessions: muse)
                         if hasDSH {
                             dshGroup(host: host, sessions: dsh)
                         }
@@ -3676,6 +3674,47 @@ struct PaneListView: View {
 
     /// Muse row: online state feeds the shared status dot.
     @ViewBuilder
+    /// Muse hierarchy: account hosts split 主聊 / Side Chat,
+    /// daemon hosts group as 直连 · <账号>; server group_kind/
+    /// group_label drives it, order preserved, collapsible.
+    @ViewBuilder
+    private func museGroups(host: Host,
+                            sessions: [DSHSession]) -> some View {
+        let groups = Dictionary(grouping: sessions) {
+            $0.groupLabel ?? "Muse"
+        }
+        let order = ["主聊", "Side Chat"]
+        let labels = groups.keys.sorted {
+            (order.firstIndex(of: $0) ?? 99, $0)
+                < (order.firstIndex(of: $1) ?? 99, $1)
+        }
+        ForEach(labels, id: \.self) { label in
+            let rows = groups[label] ?? []
+            let key = "muse-group:\(host.id):\(label)"
+            HStack(spacing: 6) {
+                Button { toggle(key, default: true) } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isExpanded(key, default: true)
+                              ? "chevron.down" : "chevron.right")
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .frame(width: 12)
+                        Text(label).font(.subheadline).lineLimit(1)
+                        Spacer()
+                        Text("\(rows.count)").font(.caption)
+                            .foregroundStyle(.secondary)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+            .listRowInsets(EdgeInsets(top: 6, leading: 32,
+                                      bottom: 6, trailing: 16))
+            if isExpanded(key, default: true) {
+                ForEach(rows) { session in
+                    museChatRow(host: host, session: session)
+                }
+            }
+        }
+    }
+
     private func museChatRow(host: Host,
                              session: DSHSession) -> some View {
         chatRow(session, online: host.isOnline)

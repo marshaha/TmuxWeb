@@ -905,6 +905,7 @@ class MuseLink(Plugin):
                     "mode": self._row_mode(row),
                     "account_id": row.get("account_id"),
                     "remote_chat_id": row.get("remote_chat_id"),
+                "remote_kind": row.get("remote_kind"),
                     "history_sync_error": sync_error,
                     "messages": page, "has_more": len(rows) > len(page),
                     "next_before": page[0]["seq"] if page and len(rows) > len(page) else None}
@@ -1953,13 +1954,19 @@ class MuseLink(Plugin):
                             self._account_muse_id(account),
                             mode="account", account_id=account_id,
                             remote_chat_id=remote_id, remote_created=True,
-                            account_name=name, remote_updated_at=stamp)
+                            account_name=name, remote_updated_at=stamp,
+                            remote_kind=("main" if item.get("kind") == "main"
+                                         else "side"))
                         created += 1
                         changed.append((row, None))
                         continue
                     dirty = False
                     if title and title != row["title"]:
                         row["title"] = title
+                        dirty = True
+                    kind = "main" if item.get("kind") == "main" else "side"
+                    if row.get("remote_kind") != kind:
+                        row["remote_kind"] = kind
                         dirty = True
                     if not row.get("remote_created"):
                         row["remote_created"] = True
@@ -3250,7 +3257,7 @@ class MuseLink(Plugin):
     def _create_session(self, sid, title, muse_id, channel_id=None,
                         mode=None, account_id=None, remote_chat_id=None,
                         remote_created=False, account_name=None,
-                        remote_updated_at=None):
+                        remote_updated_at=None, remote_kind=None):
         row = {"id": sid, "muse_id": muse_id, "title": title[:TITLE_MAX],
                "created": time.time(), "archived": False, "running": False,
                "channel_id": channel_id, "shared": True,
@@ -3258,7 +3265,8 @@ class MuseLink(Plugin):
                "remote_chat_id": remote_chat_id,
                "remote_created": bool(remote_created),
                "account_name": account_name,
-               "remote_updated_at": remote_updated_at}
+               "remote_updated_at": remote_updated_at,
+               "remote_kind": remote_kind}
         self.sessions[sid] = row
         self.messages.setdefault(sid, [])
         self.next_seq.setdefault(sid, 1)
@@ -3885,12 +3893,18 @@ class MuseLink(Plugin):
                              channel_id=None,
                              muse_id=r["muse_id"], muse_name=name,
                              mode="account", account_id=account_id,
+                             group_kind=("main" if r.get("remote_kind") == "main"
+                                         else "side"),
+                             group_label=("主聊" if r.get("remote_kind") == "main"
+                                          else "Side Chat"),
                              remote_chat_id=r.get("remote_chat_id"),
                              active=r["id"] in self.running_sids,
                              managed=True,
                              capabilities=self._caps_for_row(r),
                              model=self._model_for_row(r))
-                        for r in sessions_rows]
+                        for r in sorted(sessions_rows, key=lambda r: (
+                            r.get("remote_kind") != "main",
+                            -(r.get("remote_updated_at") or 0)))]
             account_hosts.append(dict(
                 id="muse-account:" + account_id, name=name, kind="chat",
                 icon="muse", account_id=account_id, mode="account",
@@ -3923,6 +3937,8 @@ class MuseLink(Plugin):
                              channel_id=r.get("channel_id"),
                              muse_id=muse_id, muse_name=name,
                              mode=self._row_mode(r),
+                             group_kind="direct",
+                             group_label="直连 · " + name,
                              account_id=None,
                              active=r["id"] in self.running_sids, managed=True,
                              capabilities=self._caps_for(muse_id),
