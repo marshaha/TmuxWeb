@@ -72,11 +72,37 @@ App 内置只读 debug server（默认关），本目录是它的 stdio MCP 封�
 - **关闭即停**：关开关取消 listener、断开所有现有连接、
   在途请求不再回包（generation 失效）；关后端口不可达
   （连接拒绝）是验收项。
+- **限流与连接数上限**：并发连接上限 8，超出静默关闭；
+  每来源固定窗口限流 120 请求/60s（含鉴权失败，防 token
+  猜测），`/screenshot` 更严 20/60s。超限回 429
+  `rate_limited` + `Retry-After`/`retry_after_s`；
+  `/health` 暴露连接数、限流参数与 `rate_limited` 计数。
+- **轮换断旧连接**：设置页轮换 token 时立即断开全部现有
+  连接并使在途请求失效（listener 保持），旧 token 的连接
+  不能继续用；新连接必须带新 token。
+- **日志脱敏字段**（`/logs` 每行 `sanitizeLine`）：脱敏
+  bearer token、`token/password/secret/api_key/authorization`
+  的值、JWT 形态三段串，每行截断 600 字符。**仍敏感、
+  不脱敏**：时间戳与事件名、pane/session/chat/host
+  标识、request id/状态/耗时、键盘/焦点/canvas/cover
+  状态、错误摘要。`/logs` 响应带 `redacted_fields` 与
+  `sensitive_fields` 清单；不要把日志当无害文本外传。
+  `/state` 同理含当前会话标识，`/screenshot` 含屏幕内容。
+- **后台挂起错误分型**：App 在后台但进程未挂起时除
+  `/health` 外回 503 `app_background`（health 带
+  `application_state`）；进程被 iOS 挂起时无法回包，
+  MCP 侧按连接结果分型：拒绝=
+  `debug_disabled_or_suspended`、超时=
+  `background_suspended_or_unreachable`、重置=
+  `connection_reset`（关开关/轮换断连）、429=
+  `rate_limited`、401/403 同名。错误码在消息
+  `[code]` 与 `err.code` 上，提示带处置动作。
 
 ## 限度（如实说明）
 
-- App 在后台时 iOS 可能挂起进程，debug server 随之无响应；
-  前台/锁屏未挂起时可用。真机 tailnet 实连需在用户环境验收。
+- App 在后台时 iOS 可能挂起进程，debug server 随之无响应
+  （分型见上）；前台/锁屏未挂起时可用。真机 tailnet
+  实连需在用户环境验收。
 - `/network` 只记 REST 决策链（与 AppLog `[net]` 同源事实，
   但成功 GET 也记，环形保留最近 64 条）；WebSocket 帧不记。
 - `/perf` 的窗口计数在探针关闭时为零值 + 说明；先在

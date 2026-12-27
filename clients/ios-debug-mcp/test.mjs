@@ -6,7 +6,8 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import test from "node:test";
 import {
-  TOOLS, baseURL, callTool, isTailnetHost, loadConfig,
+  TOOLS, baseURL, callTool, classifyHttpError,
+  classifyNetworkError, isTailnetHost, loadConfig,
 } from "./lib.mjs";
 
 const CFG = {
@@ -91,6 +92,49 @@ test("screenshot returns image content", async () => {
     "ios_debug_screenshot", {}, CFG, fetchImpl);
   assert.equal(out.content[0].type, "image");
   assert.equal(out.content[0].mimeType, "image/png");
+});
+
+test("background suspension error typing", async () => {
+  const refused = Object.assign(new Error("x"), {
+    cause: { code: "ECONNREFUSED" } });
+  assert.equal(classifyNetworkError(refused).code,
+               "debug_disabled_or_suspended");
+  const timeout = Object.assign(new Error("x"), {
+    name: "TimeoutError" });
+  assert.equal(classifyNetworkError(timeout).code,
+               "background_suspended_or_unreachable");
+  const reset = Object.assign(new Error("x"), {
+    cause: { code: "ECONNRESET" } });
+  assert.equal(classifyNetworkError(reset).code,
+               "connection_reset");
+  assert.equal(
+    classifyHttpError(503, "app_background").code,
+    "app_background");
+  assert.equal(classifyHttpError(429, "rate_limited").code,
+               "rate_limited");
+  // End to end: typed code rides the thrown error.
+  const fetchImpl = async () => { throw refused; };
+  await assert.rejects(
+    callTool("ios_debug_state", {}, CFG, fetchImpl),
+    (err) => err.code ===
+        "debug_disabled_or_suspended" &&
+      !err.message.includes(CFG.token));
+  const bg = async () => ({
+    ok: false, status: 503,
+    json: async () => ({ error: "app_background" }),
+  });
+  await assert.rejects(
+    callTool("ios_debug_state", {}, CFG, bg),
+    (err) => err.code === "app_background");
+  const limited = async () => ({
+    ok: false, status: 429,
+    json: async () => ({ error: "rate_limited",
+                          retry_after_s: 42 }),
+  });
+  await assert.rejects(
+    callTool("ios_debug_screenshot", {}, CFG, limited),
+    (err) => err.code === "rate_limited" &&
+      /42s/.test(err.message));
 });
 
 test("stdio MCP: initialize/list/call against mock device",

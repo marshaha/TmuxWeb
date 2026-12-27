@@ -378,6 +378,46 @@ check(DebugLogic.rotatedToken(current: nil) { "short" }
       "debug: short token rejected")
 
 
+// 13. Remote-debug bounds (0.165.0, peer review):
+//     connection cap, per-source rate limit, log
+//     redaction disclosure.
+check(DebugLogic.admitConnection(current: 0)
+      && DebugLogic.admitConnection(
+        current: DebugLogic.maxConnections - 1)
+      && !DebugLogic.admitConnection(
+        current: DebugLogic.maxConnections)
+      && !DebugLogic.admitConnection(current: -1),
+      "debug: connection cap admits below, closes at max")
+var rate = DebugLogic.RateWindow()
+var rateOK = true
+for _ in 0..<DebugLogic.maxRequestsPerWindow {
+    if rate.check(route: "/state", now: 1000) != nil {
+        rateOK = false
+    }
+}
+check(rateOK, "debug: rate window admits up to limit")
+check(rate.check(route: "/state", now: 1000) != nil,
+      "debug: rate limit blocks beyond limit")
+check(rate.check(route: "/state", now: 1061) == nil,
+      "debug: rate window rolls over after 60s")
+var shotRate = DebugLogic.RateWindow()
+var shotOK = true
+for _ in 0..<DebugLogic.maxScreenshotsPerWindow {
+    if shotRate.check(route: "/screenshot",
+                      now: 2000) != nil { shotOK = false }
+}
+check(shotOK
+      && shotRate.check(route: "/screenshot",
+                        now: 2000) != nil
+      && shotRate.check(route: "/state",
+                        now: 2000) == nil,
+      "debug: screenshot limit tighter than general")
+check(DebugLogic.logRedactedFields.contains(
+        "bearer_tokens")
+      && DebugLogic.logSensitiveFields.contains(
+        "pane/session/chat/host identifiers"),
+      "debug: log redacted/sensitive fields disclosed")
+
 if failures > 0 {
     print("\(failures) FAILURES")
     exit(1)

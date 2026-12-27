@@ -26,6 +26,74 @@ enum DebugLogic {
         "/network", "/screenshot",
     ]
 
+    // Resource bounds (peer review, 0.165.0): a debug
+    // listener must not become a local DoS / token-guessing
+    // oracle. Concurrent connections are capped globally;
+    // requests are fixed-window rate limited per source,
+    // screenshots (the expensive, sensitive route) tighter.
+    static let maxConnections = 8
+    static let rateWindowSeconds: Double = 60
+    static let maxRequestsPerWindow = 120
+    static let maxScreenshotsPerWindow = 20
+
+    static func admitConnection(current: Int) -> Bool {
+        current >= 0 && current < maxConnections
+    }
+
+    /// Fixed-window per-source limiter. `now` is injected
+    /// (seconds) so Tests can drive window rollover.
+    /// Returns retry-after seconds when limited, else nil.
+    /// Counts every authenticated-or-not tailnet request
+    /// the caller feeds it, so token guessing is bounded
+    /// too; non-tailnet sources never reach it.
+    struct RateWindow: Equatable {
+        var windowStart: Double = 0
+        var requests: Int = 0
+        var screenshots: Int = 0
+
+        mutating func check(route: String?,
+                            now: Double) -> Int? {
+            if now - windowStart >= rateWindowSeconds
+                || now < windowStart {
+                windowStart = now
+                requests = 0
+                screenshots = 0
+            }
+            let retry = max(1, Int(
+                rateWindowSeconds - (now - windowStart)))
+            if requests >= maxRequestsPerWindow {
+                return retry
+            }
+            if route == "/screenshot"
+                && screenshots >= maxScreenshotsPerWindow {
+                return retry
+            }
+            requests += 1
+            if route == "/screenshot" { screenshots += 1 }
+            return nil
+        }
+    }
+
+    /// What /logs redaction actually removes (per line,
+    /// LogLogic.sanitizeLine) — listed in the payload and
+    /// README so nobody over-trusts "sanitized".
+    static let logRedactedFields = [
+        "bearer_tokens",
+        "token/password/secret/api_key/authorization values",
+        "jwt_like_triplets",
+        "line_tail_beyond_600_chars",
+    ]
+    /// What /logs may still contain. Treat as sensitive:
+    /// decision-chain lines carry ids and state, and the
+    /// screenshot/state routes carry screen content.
+    static let logSensitiveFields = [
+        "timestamps_and_event_names",
+        "pane/session/chat/host identifiers",
+        "request_ids_status_and_timings",
+        "keyboard/focus/canvas/cover state",
+        "error_summaries",
+    ]
+
     enum Decision: Equatable {
         case allow(route: String)
         case disabled

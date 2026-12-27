@@ -43,7 +43,11 @@ class DebugServerTest(unittest.TestCase):
                        "debug: POST 405",
                        "debug: default off",
                        "debug: restart lands off",
-                       "debug: rotation replaces token"):
+                       "debug: rotation replaces token",
+                       "debug: connection cap admits below, closes at max",
+                       "debug: rate limit blocks beyond limit",
+                       "debug: screenshot limit tighter than general",
+                       "debug: log redacted/sensitive fields disclosed"):
             self.assertIn(marker, cases)
 
     def test_close_disconnects_and_restart_off(self):
@@ -96,7 +100,9 @@ class DebugServerTest(unittest.TestCase):
             self.assertIn(tool, lib)
         readme = (MCP / "README.md").read_text()
         for marker in ("默认关", "仅 tailnet", "截图敏感",
-                       "关闭即停"):
+                       "关闭即停", "限流", "连接数上限",
+                       "脱敏字段", "轮换断旧连接",
+                       "后台挂起"):
             self.assertIn(marker, readme)
         node = shutil.which("node")
         if not node:
