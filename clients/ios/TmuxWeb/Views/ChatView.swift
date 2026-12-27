@@ -3645,9 +3645,6 @@ struct MessageRow: View, Equatable {
     // Compared in == so a theme change re-renders the footer
     // icon (ChatTimestampLabel reads the same storage itself).
     @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
-    @State private var widgetBusy = false
-    @State private var widgetError: String?
-    @State private var widgetChosen: [String: Int] = [:]
 
     var body: some View {
         if let wire = RelayWire.parse(message) {
@@ -3767,91 +3764,16 @@ struct MessageRow: View, Equatable {
         }
     }
 
-    /// Muse option widgets: dashed full-width choices like the
-    /// Muse app; unknown kinds are a placeholder, never the raw
-    /// [[hatch_widget:...]] token.
     @ViewBuilder
     private var museWidgets: some View {
-        if let widgets = message.widgets, !widgets.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(widgets) { widget in
-                    if widget.isOption {
-                        ForEach(Array((widget.options ?? []).enumerated()),
-                                id: \.offset) { index, option in
-                            let chosen = widget.selectedIndex == index
-                                || widgetChosen[widget.widgetId] == index
-                            Button {
-                                Task {
-                                    await tapWidget(widget, index: index)
-                                }
-                            } label: {
-                                HStack {
-                                    Text(option)
-                                        .multilineTextAlignment(.leading)
-                                    Spacer()
-                                    if chosen {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                                .frame(maxWidth: .infinity,
-                                       alignment: .leading)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12)
-                                        .strokeBorder(
-                                            chosen ? Color.accentColor
-                                                : Color.secondary.opacity(0.5),
-                                            style: StrokeStyle(
-                                                lineWidth: 1,
-                                                dash: chosen ? [] : [5, 4])))
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(
-                                chosen ? Color.accentColor : Color.twLabel)
-                            .disabled(widgetBusy || widget.isSelected
-                                      || widgetChosen[widget.widgetId] != nil)
-                        }
-                    } else {
-                        Text("不支持的交互组件")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12)
-                                    .strokeBorder(
-                                        Color.secondary.opacity(0.5),
-                                        style: StrokeStyle(
-                                            lineWidth: 1, dash: [5, 4])))
-                    }
-                }
-                if let widgetError {
-                    Text(widgetError)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-            }
-            .padding(.top, 4)
-        }
-    }
-
-    private func tapWidget(_ widget: MuseWidget, index: Int) async {
-        guard !widgetBusy else { return }
-        widgetBusy = true
-        widgetError = nil
-        do {
-            try await client.respondMuseWidget(
-                pane: pane, widgetId: widget.widgetId,
-                optionIndex: index,
+        if let widgets = message.widgets, !widgets.isEmpty,
+           pane.id.hasPrefix("muse:") {
+            MuseWidgetsView(
+                api: client,
+                sid: String(pane.id.dropFirst(5)),
+                widgets: widgets,
                 assistantMessageId: message.remoteId)
-            widgetChosen[widget.widgetId] = index
-        } catch {
-            widgetError = error.localizedDescription
         }
-        widgetBusy = false
     }
 
     /// Markdown local image: absolute / ~/ paths go to the raw

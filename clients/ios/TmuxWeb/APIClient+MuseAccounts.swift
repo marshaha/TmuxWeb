@@ -174,7 +174,15 @@ extension APIClient {
         guard pane.id.hasPrefix("muse:") else {
             throw APIError.http(422, "只有 Muse 会话支持选项按钮")
         }
-        let sid = String(pane.id.dropFirst(5))
+        try await respondMuseWidget(
+            sid: String(pane.id.dropFirst(5)), widgetId: widgetId,
+            optionIndex: optionIndex,
+            assistantMessageId: assistantMessageId)
+    }
+
+    func respondMuseWidget(sid: String, widgetId: String,
+                           optionIndex: Int,
+                           assistantMessageId: String?) async throws {
         var body: [String: Any] = ["widget_id": widgetId,
                                    "option_index": optionIndex]
         if let assistantMessageId {
@@ -188,8 +196,12 @@ extension APIClient {
 
     func museApprovals(pane: Pane) async throws -> [MuseApproval] {
         guard pane.id.hasPrefix("muse:") else { return [] }
+        return try await museApprovals(
+            sid: String(pane.id.dropFirst(5)))
+    }
+
+    func museApprovals(sid: String) async throws -> [MuseApproval] {
         struct R: Decodable { var pending: [MuseApproval]? }
-        let sid = String(pane.id.dropFirst(5))
         let result: R = try await extSend(extRequest(
             "/api/muse/chats/\(sid)/approvals"))
         return (result.pending ?? []).filter {
@@ -202,7 +214,13 @@ extension APIClient {
         guard pane.id.hasPrefix("muse:") else {
             throw APIError.http(422, "只有 Muse 会话支持授权请求")
         }
-        let sid = String(pane.id.dropFirst(5))
+        try await decideMuseApproval(
+            sid: String(pane.id.dropFirst(5)),
+            approvalId: approvalId, decision: decision)
+    }
+
+    func decideMuseApproval(sid: String, approvalId: String,
+                            decision: String) async throws {
         let encoded = approvalId.addingPercentEncoding(
             withAllowedCharacters: .alphanumerics) ?? approvalId
         try await extSendVoid(extRequest(

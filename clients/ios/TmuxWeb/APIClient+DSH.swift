@@ -419,6 +419,11 @@ struct DSHRow: Decodable, Identifiable, Hashable {
     var files: [DSHFile]?
     var attachments: [ChatAttachment]?
     var failed: Bool?
+    /// Muse structured option widgets (0.177: DSHRow dropped
+    /// them, so Muse sessions in this view never rendered the
+    /// buttons the server snapshot already carried).
+    var widgets: [MuseWidget]?
+    var remoteId: String?
     /// Server timestamp raw (epoch string for Muse `at`, ISO
     /// or epoch for dsh `time`); parsed once per render by
     /// ChatTimestamp's cache for the message footer.
@@ -443,7 +448,8 @@ struct DSHRow: Decodable, Identifiable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case seq, id, role, text, content, files, attachments
-        case failed, time, at, error
+        case failed, time, at, error, widgets
+        case remoteId = "remote_id"
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -464,6 +470,8 @@ struct DSHRow: Decodable, Identifiable, Hashable {
         files = try? c.decode([DSHFile].self, forKey: .files)
         attachments = try? c.decode([ChatAttachment].self,
                                      forKey: .attachments)
+        widgets = try? c.decode([MuseWidget].self, forKey: .widgets)
+        remoteId = c.flexibleString(forKey: .remoteId)
     }
 }
 
