@@ -24,4 +24,34 @@ enum WidgetLogic {
     static func hasToken(_ text: String) -> Bool {
         text.contains("[[hatch_widget:")
     }
+
+    /// Merge an incremental transcript slice: rows already on
+    /// screen are replaced in place (a widget added/selected on
+    /// an existing row must render, 0.176 — filtering known ids
+    /// dropped exactly that update), new rows append in order.
+    /// Returns nil when nothing changed, so callers can skip the
+    /// @State write (performance rule).
+    static func mergeIncremental<Message: Identifiable & Equatable>(
+        current: [Message], incoming: [Message]
+    ) -> [Message]? where Message.ID == String {
+        var merged = current
+        var indexById: [String: Int] = [:]
+        for (index, message) in merged.enumerated() {
+            indexById[message.id] = index
+        }
+        var changed = false
+        for message in incoming {
+            if let index = indexById[message.id] {
+                if merged[index] != message {
+                    merged[index] = message
+                    changed = true
+                }
+            } else {
+                indexById[message.id] = merged.count
+                merged.append(message)
+                changed = true
+            }
+        }
+        return changed ? merged : nil
+    }
 }

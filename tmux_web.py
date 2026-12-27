@@ -192,6 +192,48 @@ def clamp_long_poll_wait(value) -> float:
     except (TypeError, ValueError):
         return 0.0
     return max(0.0, min(LONG_POLL_MAX_SECONDS, seconds))
+
+
+def transcript_widget_digest(messages) -> str:
+    """Digest of structured widgets attached to existing rows.
+
+    Widgets can be added to (or selected on) a row that is already
+    the tail: mtime/count/last-id do not move, so a signature
+    without this digest answered ``unchanged`` forever and iOS
+    (transcript long-poll, no SSE) never saw the option buttons
+    until a full reopen (0.176 root cause). Empty when no row
+    carries widgets, keeping other providers' signatures stable.
+    """
+    rows = [(str(m.get("id")), m.get("widgets"))
+            for m in messages or []
+            if isinstance(m, dict) and m.get("widgets")]
+    if not rows:
+        return ""
+    return hashlib.sha256(
+        json.dumps(rows, sort_keys=True, default=str).encode()
+    ).hexdigest()[:16]
+
+
+def transcript_signature(mtime, messages) -> str:
+    """Poll signature; last ``|`` segment stays the tail message id
+    (clients extract it as the ``since`` anchor)."""
+    digest = transcript_widget_digest(messages)
+    tail = messages[-1].get("id") if messages else ""
+    if not digest:
+        return "%s|%s|%s" % (mtime, len(messages or []), tail)
+    return "%s|%s|w%s|%s" % (mtime, len(messages or []), digest, tail)
+
+
+def signature_widget_digest(signature: str) -> str:
+    """Widget-digest segment of a client-echoed signature ('' when
+    absent, e.g. signatures issued before 0.176)."""
+    for segment in (signature or "").split("|"):
+        if len(segment) == 17 and segment.startswith("w") and all(
+                c in "0123456789abcdef" for c in segment[1:]):
+            return segment[1:]
+    return ""
+
+
 def safe_next_url(value: str, default: str = "/") -> str:
     """Only a same-origin path may be used as a post-login target."""
     candidate = (value or "").strip()
@@ -9152,8 +9194,7 @@ def create_app(
                         m = dict(m, relay_receipt=route)
                     annotated.append(m)
                 data = dict(data, messages=annotated)
-            signature = "%s|%s|%s" % (data.get("mtime"), len(messages),
-                                     messages[-1].get("id") if messages else "")
+            signature = transcript_signature(data.get("mtime"), messages)
             route_tag = ""
             if routes or returned:
                 route_tag = "relay-" + hashlib.sha256(
@@ -9211,7 +9252,13 @@ def create_app(
                     stub["long_poll"] = True
                 return stub
             same_routes = sig.startswith(route_tag) if route_tag else not sig.startswith("relay-")
-            if since and not refresh and same_routes:
+            # Widgets changed on an existing row: an incremental
+            # slice after the anchor would not carry the updated
+            # row, so answer in full (0.176).
+            widgets_changed = bool(sig) and (
+                signature_widget_digest(sig)
+                != transcript_widget_digest(messages))
+            if since and not refresh and same_routes and not widgets_changed:
                 anchor = since.rsplit("|", 1)[-1] if "|" in since else since
                 ids = [str(item.get("id")) for item in messages]
                 if anchor in ids:

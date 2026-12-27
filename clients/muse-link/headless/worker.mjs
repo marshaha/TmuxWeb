@@ -306,6 +306,8 @@ export async function runSend(request, coreFactory, sleep = defaultSleep) {
   const deadline = Date.now() + timeoutMs;
   let emitted = "";
   let stable = 0;
+  let widgetWaitSince = 0;
+  const widgetGraceMs = request.widget_grace_ms ?? 15000;
   try {
     while (Date.now() < deadline) {
       await sleep(pollMs);
@@ -332,7 +334,20 @@ export async function runSend(request, coreFactory, sleep = defaultSleep) {
       } else if (text === emitted && (text || widgets.length)) {
         stable += 1;
       }
-      if ((text || widgets.length)
+      // The widget token can land in display_text before
+      // payload.widgets is attached (0.176: text completed at
+      // 14:54:42, buttons only after a later sync, minutes
+      // late). Hold done for a short grace while the token has
+      // no real option widget yet, polling history each round.
+      const rawText = rawMessageText(reply);
+      const widgetPending = rawText.includes("[[hatch_widget:")
+        && !widgets.some((w) => w.widget_id);
+      if (widgetPending && !widgetWaitSince) {
+        widgetWaitSince = Date.now();
+      }
+      const widgetGrace = widgetPending
+        && Date.now() - widgetWaitSince < widgetGraceMs;
+      if ((text || widgets.length) && !widgetGrace
           && (isComplete(reply) || stable >= stableNeeded)) {
         emit({ type: "done", text,
                ...(widgets.length ? { widgets } : {}),
