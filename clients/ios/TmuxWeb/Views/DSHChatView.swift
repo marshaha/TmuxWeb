@@ -1223,7 +1223,8 @@ struct DSHChatView: View {
             // delta{id} is the prompt id, shared by the user row
             // and its reply: only the assistant row grows.
             if let i = rows.firstIndex(where: {
-                $0.messageId == pid && $0.role == "assistant"
+                MessageDedupeLogic.sameId($0.messageId, pid)
+                    && $0.role == "assistant"
             }) {
                 rows[i].text = (rows[i].text ?? "") + text
             } else {
@@ -1256,12 +1257,25 @@ struct DSHChatView: View {
                         pendingDelta = [:]
                         var next = messages.sorted { $0.seq < $1.seq }
                         // Keep optimistic bubbles the snapshot has
-                        // not echoed yet (same prompt id dedupes).
-                        let echoed = Set(next.compactMap(\.messageId))
-                        next += rows.filter {
+                        // not echoed yet. Ids compare
+                        // case-insensitively (client UUID is
+                        // uppercase, server echo lowercase) with
+                        // a timed text fallback for remote
+                        // history rows; see MessageDedupeLogic.
+                        let optimistic = rows.filter {
                             $0.streaming && $0.role == "user"
-                                && !echoed.contains($0.messageId ?? "")
                         }
+                        let keep = MessageDedupeLogic.unEchoed(
+                            snapshot: next.map {
+                                ($0.messageId, $0.role, $0.text,
+                                 Double($0.timestampRaw ?? ""))
+                            },
+                            optimistic: optimistic.map {
+                                ($0.messageId, $0.text,
+                                 Double($0.timestampRaw ?? ""))
+                            })
+                        next += zip(optimistic, keep)
+                            .filter(\.1).map(\.0)
                         if next != rows { rows = next }
                         if offline { offline = false }
                     case .message(let row):
@@ -1273,7 +1287,9 @@ struct DSHChatView: View {
                         }) {
                             rows[i] = row
                         } else if let i = rows.firstIndex(where: {
-                            $0.streaming && $0.messageId == row.messageId
+                            $0.streaming
+                                && MessageDedupeLogic.sameId(
+                                    $0.messageId, row.messageId)
                                 && $0.role == row.role
                         }) {
                             // Final row takes its placeholder's place.
@@ -1345,16 +1361,23 @@ struct DSHChatView: View {
     /// replaces it in place. A failed send keeps the bubble with a
     /// resend affordance instead of eating the text.
     private func performSend(text: String, receipts: [String],
-                             pid: String = UUID().uuidString) async {
+                             pid rawPid: String
+                                = UUID().uuidString) async {
+        // Server echoes the prompt id lowercase; mint it
+        // lowercase so the echo dedupes the optimistic bubble.
+        let pid = MessageDedupeLogic.canonicalId(rawPid)
         if !rows.contains(where: {
-            $0.messageId == pid && $0.role == "user"
+            MessageDedupeLogic.sameId($0.messageId, pid)
+                && $0.role == "user"
         }) {
             // Attachment-only send: a placeholder line until
             // the server echo replaces it with real chips.
             let shown = text.isEmpty && !receipts.isEmpty
                 ? "已发送 \(receipts.count) 个附件" : text
-            rows.append(DSHRow(messageId: pid, role: "user",
-                               text: shown, streaming: true))
+            rows.append(DSHRow(
+                messageId: pid, role: "user", text: shown,
+                streaming: true,
+                timestampRaw: String(Date().timeIntervalSince1970)))
         }
         sending = true
         error = nil

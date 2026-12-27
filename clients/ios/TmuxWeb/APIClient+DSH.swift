@@ -424,12 +424,14 @@ struct DSHRow: Decodable, Identifiable, Hashable {
     var id: String { seq > 0 ? "seq-\(seq)" : (messageId ?? "seq-0") }
 
     init(seq: Int = 0, messageId: String? = nil, role: String? = nil,
-         text: String? = nil, streaming: Bool = false) {
+         text: String? = nil, streaming: Bool = false,
+         timestampRaw: String? = nil) {
         self.seq = seq
         self.messageId = messageId
         self.role = role
         self.text = text
         self.streaming = streaming
+        self.timestampRaw = timestampRaw
     }
 
     enum CodingKeys: String, CodingKey {

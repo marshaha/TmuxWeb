@@ -295,3 +295,56 @@ enum CanvasLogic {
         return raw
     }
 }
+
+/// Optimistic-bubble dedupe against the server echo.
+/// The client mints the prompt id as an uppercase UUID
+/// string; the server parses it as a UUID and echoes it
+/// back lowercase, so exact string equality never matched
+/// and the optimistic bubble survived next to its echo
+/// (2026-12-27 account chat "hello" shown twice, log
+/// 20261227-084006-9f313b). Ids compare case-insensitively;
+/// a text fallback (remote history rows carry a different
+/// id) only counts echoes at/after the optimistic send,
+/// consumed one-for-one so a repeated identical message
+/// keeps its own bubble.
+enum MessageDedupeLogic {
+    static func canonicalId(_ id: String?) -> String {
+        (id ?? "").lowercased()
+    }
+
+    static func sameId(_ a: String?, _ b: String?) -> Bool {
+        let ca = canonicalId(a)
+        return !ca.isEmpty && ca == canonicalId(b)
+    }
+
+    /// Which optimistic user bubbles a snapshot has NOT
+    /// echoed yet. `snapshot` rows are (id, role, text, at);
+    /// `optimistic` rows are (id, text, sentAt).
+    static func unEchoed(
+        snapshot: [(id: String?, role: String?, text: String?,
+                    at: Double?)],
+        optimistic: [(id: String?, text: String?,
+                      sentAt: Double?)]
+    ) -> [Bool] {
+        let echoedIds = Set(snapshot.map { canonicalId($0.id) })
+        var textEchoes: [(text: String, at: Double)] =
+            snapshot.compactMap { row in
+                guard row.role == "user", let text = row.text,
+                      let at = row.at else { return nil }
+                return (text, at)
+            }
+        return optimistic.map { bubble in
+            if echoedIds.contains(canonicalId(bubble.id)),
+               !canonicalId(bubble.id).isEmpty {
+                return false
+            }
+            guard let text = bubble.text, !text.isEmpty,
+                  let sentAt = bubble.sentAt,
+                  let i = textEchoes.firstIndex(where: {
+                      $0.text == text && $0.at >= sentAt - 2
+                  }) else { return true }
+            textEchoes.remove(at: i)
+            return false
+        }
+    }
+}
