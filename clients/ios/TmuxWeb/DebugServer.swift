@@ -102,17 +102,49 @@ final class DebugServer {
             .appendingPathComponent("debug-token")
     }
 
-    static func token() -> String? {
-        if let stored = Keychain.get(
-            DebugLogic.tokenKeychainAccount),
-           !stored.isEmpty { return stored }
+    private static func fallbackToken() -> String? {
         guard let url = tokenFallbackURL,
               let raw = try? String(
                 contentsOf: url, encoding: .utf8)
         else { return nil }
+        // Existing fallback files (pre-0.182) may still
+        // be backup-included; exclude on sight.
+        excludeFromBackup(url)
         let trimmed = raw.trimmingCharacters(
             in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func token() -> String? {
+        if let stored = Keychain.get(
+            DebugLogic.tokenKeychainAccount),
+           !stored.isEmpty { return stored }
+        return fallbackToken()
+    }
+
+    /// Disclosed in Settings: which store holds the
+    /// token and at what protection level.
+    static var tokenStorage: DebugLogic.TokenStorage {
+        DebugLogic.tokenStorage(
+            keychain: Keychain.get(
+                DebugLogic.tokenKeychainAccount),
+            fallback: fallbackToken())
+    }
+
+    private static func excludeFromBackup(_ url: URL) {
+        var url = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+    }
+
+    /// Rotation clears the old fallback FIRST, so a
+    /// failed store can never leave the old token
+    /// valid in the container file.
+    private static func clearTokenFallback() {
+        if let url = tokenFallbackURL {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     static var tokenCreatedAt: Date? {
@@ -123,16 +155,12 @@ final class DebugServer {
     }
 
     private static func storeToken(_ value: String) {
+        clearTokenFallback()
         let inKeychain = Keychain.set(
             value, for: DebugLogic.tokenKeychainAccount)
             && Keychain.get(
                 DebugLogic.tokenKeychainAccount) == value
-        if inKeychain {
-            if let url = tokenFallbackURL {
-                try? FileManager.default
-                    .removeItem(at: url)
-            }
-        } else if let url = tokenFallbackURL {
+        if !inKeychain, let url = tokenFallbackURL {
             try? FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(),
                 withIntermediateDirectories: true)
@@ -144,6 +172,7 @@ final class DebugServer {
                     FileProtectionType
                         .completeUntilFirstUserAuthentication],
                 ofItemAtPath: url.path)
+            excludeFromBackup(url)
             AppLog.log("debug",
                 "keychain unavailable, token kept "
                 + "in app container")

@@ -410,6 +410,15 @@ check(DebugLogic.tokenDecision(existing: dbgToken)
       && DebugLogic.tokenDecision(existing: "short")
         == .generate,
       "debug: existing token never refreshed")
+check(DebugLogic.tokenStorage(keychain: "k",
+        fallback: "f") == .keychain
+      && DebugLogic.tokenStorage(keychain: nil,
+        fallback: "f") == .fallbackFile
+      && DebugLogic.tokenStorage(keychain: "",
+        fallback: nil) == .none
+      && DebugLogic.TokenStorage.fallbackFile
+        .disclosure.contains("不进备份"),
+      "debug: token storage disclosed")
 
 
 // 13. Remote-debug bounds (0.165.0, peer review):
