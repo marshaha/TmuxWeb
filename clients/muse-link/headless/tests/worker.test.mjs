@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { runHistory, runList, runProbe, runSend, runWidgetRespond, stripWidgetTokens } from "../worker.mjs";
+import { runHistory, runList, runProbe, runSend, runWidgetRespond, runApprovals, runApprovalDecide, stripWidgetTokens } from "../worker.mjs";
 
 function capture(fn) {
   const lines = [];
@@ -335,4 +335,54 @@ test("widget respond unconfirmed is post_send, bad request pre_send", async () =
     { type: "widget_respond", chat_id: "c", credential: {} }, factory));
   assert.equal(bad.events[0].phase, "pre_send");
   assert.equal(bad.events[0].code, "bad_request");
+});
+
+
+test("approvals list normalizes pending rows", async () => {
+  const factory = async () => ({
+    async connect() {},
+    async listApprovals() {
+      return { pending: [{
+        approvalId: "ap-1", status: "pending",
+        decisionOptions: ["allow_once", "deny"],
+        host: "example.com", method: "GET", path: "/x",
+        purposeSummary: "访问示例站", isActionable: true }],
+        recent: [] };
+    },
+    async close() {},
+  });
+  const { code, events } = await capture(() => runApprovals(
+    { type: "approvals", credential: {} }, factory));
+  assert.equal(code, 0);
+  assert.equal(events[0].pending[0].approval_id, "ap-1");
+  assert.deepEqual(events[0].pending[0].decision_options,
+    ["allow_once", "deny"]);
+  assert.equal(events[0].pending[0].purpose, "访问示例站");
+});
+
+test("approval decide reports status, unconfirmed is post_send", async () => {
+  const okFactory = async () => ({
+    async connect() {},
+    async decideApproval(id, decision) {
+      assert.equal(id, "ap-1"); assert.equal(decision, "deny");
+      return { status: "denied" };
+    },
+    async close() {},
+  });
+  const ok = await capture(() => runApprovalDecide(
+    { type: "approval_decide", approval_id: "ap-1",
+      decision: "deny", credential: {} }, okFactory));
+  assert.equal(ok.events[0].status, "denied");
+  const badFactory = async () => ({
+    async connect() {},
+    async decideApproval() {
+      const e = new Error("未确认");
+      e.code = "MUSE_UNCONFIRMED_APPROVAL"; throw e;
+    },
+    async close() {},
+  });
+  const un = await capture(() => runApprovalDecide(
+    { type: "approval_decide", approval_id: "ap-1",
+      decision: "allow_once", credential: {} }, badFactory));
+  assert.equal(un.events[0].phase, "post_send");
 });

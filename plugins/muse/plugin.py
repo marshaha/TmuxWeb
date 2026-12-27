@@ -350,6 +350,13 @@ class WidgetRespond(BaseModel):
         default=None, max_length=256)
 
 
+class ApprovalDecide(BaseModel):
+    # Decision string must be one of the server-returned
+    # decision_options; the worker/core re-validates against the
+    # live approval before any write.
+    decision: str = Field(min_length=1, max_length=64)
+
+
 class AccountCreate(BaseModel):
     # credential is the exported session bundle (cookies/tokens);
     # it is encrypted at rest and never echoed back.
@@ -862,6 +869,25 @@ class MuseLink(Plugin):
             row = session_or_404(sid)
             self.loop = asyncio.get_running_loop()
             return await self._respond_widget(row, body)
+
+        @ctx.app.get("/api/muse/chats/{sid}/approvals")
+        async def chat_approvals(request: Request, sid: str):
+            owner(request)
+            configured()
+            row = session_or_404(sid)
+            return await self._list_approvals(row)
+
+        @ctx.app.post(
+            "/api/muse/chats/{sid}/approvals/{approval_id}/decide")
+        async def approval_decide(request: Request, sid: str,
+                                  approval_id: str,
+                                  body: ApprovalDecide):
+            chat_write(request)
+            configured()
+            row = session_or_404(sid)
+            self.loop = asyncio.get_running_loop()
+            return await self._decide_approval(
+                row, approval_id, body.decision)
 
         @ctx.app.get("/api/muse/sessions/{sid}/events")
         async def events(request: Request, sid: str):
@@ -1941,7 +1967,16 @@ class MuseLink(Plugin):
                       "bad_request", "MUSE_OPTION_NOT_FOUND",
                       "MUSE_OPTION_AMBIGUOUS"):
             status = 422
-        elif code in ("MUSE_INTERACTION_NOT_FOUND",
+        elif code in ("MUSE_APPROVAL_DECISION_UNAVAILABLE",
+                      "MUSE_APPROVAL_SCOPE_REQUIRED",
+                      "MUSE_APPROVAL_REVISION_REQUIRED"):
+            status = 422
+        elif code in ("MUSE_APPROVAL_NOT_FOUND",
+                      "MUSE_APPROVAL_ALREADY_RESOLVED",
+                      "MUSE_APPROVAL_NOT_ACTIONABLE",
+                      "MUSE_APPROVAL_MISMATCH",
+                      "MUSE_UNCONFIRMED_APPROVAL",
+                      "MUSE_INTERACTION_NOT_FOUND",
                       "MUSE_INTERACTION_ALREADY_RESOLVED",
                       "MUSE_INTERACTION_AMBIGUOUS",
                       "MUSE_UNCONFIRMED_INTERACTION"):
@@ -2176,6 +2211,54 @@ class MuseLink(Plugin):
         except Exception:
             self.log.warning("muse: account sync failed account=%s",
                              account_id, exc_info=True)
+
+    async def _approval_worker(self, row, request):
+        if not self._is_account(row):
+            raise HTTPException(422, "只有账号会话支持授权请求")
+        credential = self._account_credential(row["account_id"])
+        timeout = self._config_float(
+            "headless_worker_timeout", ACCOUNT_WORKER_TIMEOUT_S,
+            1, 3600)
+        return await self._worker_call({
+            **request, "credential": credential,
+            "ingress_host": INGRESS_HOST,
+            "proxy": self._headless_proxy(row["account_id"])},
+            timeout)
+
+    async def _list_approvals(self, row):
+        """Pending egress approvals for this chat's account.
+
+        Approvals are account-level (CLI egress.approvals); the
+        card renders in the account chat the user is looking at.
+        """
+        events = await self._approval_worker(
+            row, {"type": "approvals"})
+        result = next((e for e in events
+                       if e.get("type") == "approvals_result"), None)
+        if result is None:
+            raise HTTPException(502, "headless worker 无 approvals 结果")
+        return {"pending": result.get("pending") or [],
+                "recent": result.get("recent") or []}
+
+    async def _decide_approval(self, row, approval_id, decision):
+        if row.get("remote_read_only"):
+            raise HTTPException(403, "该会话为只读会话，已阻止决策")
+        events = await self._approval_worker(row, {
+            "type": "approval_decide",
+            "approval_id": approval_id[:256],
+            "decision": decision})
+        result = next((e for e in events
+                       if e.get("type") == "approval_result"), None)
+        if result is None:
+            raise HTTPException(502, "headless worker 无 approval 结果")
+        self._audit("approval.decided", muse_id=row["muse_id"],
+                    session=row["id"],
+                    detail={"approval_id": approval_id[:256],
+                            "decision": decision,
+                            "status": result.get("status")})
+        await self.save_now()
+        return {"status": result.get("status"),
+                "approval_id": approval_id, "decision": decision}
 
     async def _respond_widget(self, row, body):
         """Option-widget click on an account chat.
