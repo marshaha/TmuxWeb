@@ -648,7 +648,10 @@
         );
       }
       const persistent = decision === "allow_always" || decision === "deny_always";
-      if (persistent && (scope === null || typeof scope !== "object" || Array.isArray(scope))) {
+      // Default to the scope the server itself returned for this
+      // approval (never invented/broadened locally).
+      const effectiveScope = scope ?? target.allowAlwaysScope ?? target.scope;
+      if (persistent && (effectiveScope === null || typeof effectiveScope !== "object" || Array.isArray(effectiveScope))) {
         throw approvalError(
           "MUSE_APPROVAL_SCOPE_REQUIRED",
           "持久授权必须显式提供对象形式的 scope",
@@ -671,8 +674,8 @@
         approval_id: approvalId,
         decision,
         ...(target.editableMessageAvailable ? { expected_message_revision: revision } : {}),
-        ...(persistent ? { always_scope: scope } : {}),
-        ...(decision === "allow_always" ? { allow_always_scope: scope } : {}),
+        ...(persistent ? { always_scope: effectiveScope } : {}),
+        ...(decision === "allow_always" ? { allow_always_scope: effectiveScope } : {}),
         notification_channel: "ui",
       };
       let writeResult = null;

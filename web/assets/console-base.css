@@ -927,3 +927,16 @@ html:not(.translation-enabled) [data-translate]{display:none}
 .muse-widget-option.chosen{border-style:solid;border-color:var(--accent,#0082fb);color:var(--accent,#0082fb)}
 .muse-widget-option:disabled{cursor:default;opacity:.75}
 .muse-widget-unknown{margin-top:10px;padding:10px 14px;border:1px dashed var(--line,#c9c6bb);border-radius:12px;color:var(--muted);font-size:13px}
+
+/* Muse egress approval cards above the composer. */
+#muse-approvals{max-width:820px;margin:0 auto 8px;display:flex;flex-direction:column;gap:8px}
+#muse-approvals[hidden]{display:none}
+.muse-approval-card{border:1px solid var(--line-strong,#b9b5a6);border-radius:16px;background:var(--card);box-shadow:0 14px 34px rgba(32,31,28,.18);padding:12px 14px}
+.muse-approval-title{font-weight:650;font-size:14px}
+.muse-approval-purpose{margin:6px 0 0;font-size:13px;color:var(--ink)}
+.muse-approval-meta{margin-top:4px;font-size:12px;color:var(--muted);word-break:break-all}
+.muse-approval-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.muse-approval-btn{padding:8px 16px;border:1px solid var(--line);border-radius:999px;background:var(--card);color:var(--ink);font:inherit;cursor:pointer}
+.muse-approval-btn.allow{background:var(--accent,#0082fb);border-color:var(--accent,#0082fb);color:#fff}
+.muse-approval-btn.deny{border-color:rgba(178,58,46,.5);color:var(--danger,#b23a2e)}
+.muse-approval-btn:disabled{opacity:.55;cursor:default}

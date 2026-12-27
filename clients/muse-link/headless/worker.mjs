@@ -16,6 +16,9 @@
 //          or      {type:"list", credential, ingress_host, proxy?}
 //          or      {type:"history", chat_id, credential,
 //                     ingress_host, proxy?}
+//          or      {type:"approvals", credential, ingress_host, proxy?}
+//          or      {type:"approval_decide", approval_id, decision,
+//                     credential, ingress_host, proxy?}
 //          or      {type:"widget_respond", chat_id, widget_id,
 //                     option_index, assistant_message_id?,
 //                     credential, ingress_host, proxy?}
@@ -550,6 +553,84 @@ export async function runWidgetRespond(request, coreFactory) {
 }
 
 
+
+function normalizeApprovalRow(a) {
+  if (!a || typeof a !== "object" || !a.approvalId) return null;
+  return {
+    approval_id: String(a.approvalId),
+    status: a.status || "unknown",
+    decision: a.decision ?? null,
+    decision_options: Array.isArray(a.decisionOptions)
+      ? a.decisionOptions.filter((d) => typeof d === "string") : [],
+    host: a.host ?? null, method: a.method ?? null,
+    path: a.path ?? null,
+    purpose: a.purposeSummary ?? null,
+    message_id: a.messageId ?? null, task_id: a.taskId ?? null,
+    requested_at_ms: a.requestedAtMs ?? null,
+    expires_at_ms: a.requestExpiresAtMs ?? null,
+    is_actionable: a.isActionable !== false,
+  };
+}
+
+export async function runApprovals(request, coreFactory) {
+  let client;
+  try {
+    client = await connectClient(request, coreFactory);
+    if (typeof client.listApprovals !== "function") {
+      fail("pre_send", "approvals_unsupported",
+           "headless core 不支持 approvals");
+      await closeQuietly(client);
+      return 2;
+    }
+    const result = await client.listApprovals();
+    emit({ type: "approvals_result",
+           pending: (result?.pending || [])
+             .map(normalizeApprovalRow).filter(Boolean),
+           recent: (result?.recent || [])
+             .map(normalizeApprovalRow).filter(Boolean) });
+    await closeQuietly(client);
+    return 0;
+  } catch (error) {
+    fail("pre_send", error?.code || "approvals_failed",
+         error?.message || error);
+    await closeQuietly(client);
+    return 2;
+  }
+}
+
+export async function runApprovalDecide(request, coreFactory) {
+  const approvalId = request.approval_id;
+  const decision = request.decision;
+  if (typeof approvalId !== "string" || !approvalId.trim()
+      || typeof decision !== "string" || !decision.trim()) {
+    fail("pre_send", "bad_request",
+         "approval_decide 需要 approval_id/decision");
+    return 2;
+  }
+  let client;
+  try {
+    client = await connectClient(request, coreFactory);
+    if (typeof client.decideApproval !== "function") {
+      fail("pre_send", "approvals_unsupported",
+           "headless core 不支持 approval decide");
+      await closeQuietly(client);
+      return 2;
+    }
+    const result = await client.decideApproval(approvalId, decision);
+    emit({ type: "approval_result", status: result?.status || "",
+           approval_id: approvalId, decision });
+    await closeQuietly(client);
+    return 0;
+  } catch (error) {
+    const unconfirmed = error?.code === "MUSE_UNCONFIRMED_APPROVAL";
+    fail(unconfirmed ? "post_send" : "pre_send",
+         error?.code || "approval_decide_failed",
+         error?.message || error);
+    await closeQuietly(client);
+    return 2;
+  }
+}
+
 export async function runProbe(request, coreFactory) {
   const ingress = request.ingress_host || INGRESS_HOST;
   if (ingress !== INGRESS_HOST) {
@@ -619,6 +700,10 @@ async function main() {
   else if (request.type === "list") code = await runList(request, factory);
   else if (request.type === "history") {
     code = await runHistory(request, factory);
+  } else if (request.type === "approvals") {
+    code = await runApprovals(request, factory);
+  } else if (request.type === "approval_decide") {
+    code = await runApprovalDecide(request, factory);
   } else if (request.type === "widget_respond") {
     code = await runWidgetRespond(request, factory);
   } else if (request.type === "send" || request.type === undefined) {

@@ -457,3 +457,14 @@ class WidgetUnitTest(TestCase):
                 json={"widget_id": "w1", "option_index": 0},
                 headers=CHAT)
             self.assertEqual(missing.status_code, 404, missing.text)
+
+
+class ApprovalEndpointTest(TestCase):
+    def test_approvals_requires_session(self):
+        with muse_app() as (client, _):
+            missing = client.get("/api/muse/chats/nope/approvals")
+            self.assertEqual(missing.status_code, 404, missing.text)
+            decide = client.post(
+                "/api/muse/chats/nope/approvals/ap-1/decide",
+                json={"decision": "deny"}, headers=CHAT)
+            self.assertEqual(decide.status_code, 404, decide.text)

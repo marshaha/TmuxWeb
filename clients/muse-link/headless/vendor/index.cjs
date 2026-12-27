@@ -334,6 +334,14 @@ function createClient({ credential, ingressHost, proxy } = {}) {
       await assertNotReadOnly(chatId);
       return sideChat.respondSideChatInteraction(chatId, response);
     },
+    async listApprovals() {
+      await connect();
+      return sideChat.listApprovals();
+    },
+    async decideApproval(approvalId, decision) {
+      await connect();
+      return sideChat.decideApproval(approvalId, decision);
+    },
     async createSideChat(text, attachments) {
       const prepared = normalizeAttachments(attachments);
       await connect();

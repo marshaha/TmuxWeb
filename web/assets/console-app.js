@@ -219,6 +219,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   }
   function followHarness(id){
     if(harnessStream || document.hidden || state.selected!==id)return;
+    if(musePane(id))refreshMuseApprovals();
     const label=harnessLabel(id);
     $('transcript').classList.add('active');
     $('message-shell').hidden=true;
@@ -3634,6 +3635,54 @@ import {marked} from '/assets/marked.esm.js?v=1';
       toast(`已关闭 ${result.pane}${result.session_alive?'，会话仍在':'，会话也随之结束'}`);
     }catch(error){$('pane-close-status').textContent=`关闭失败：${error.message}`;}
     finally{button.disabled=false;}}
+  // Muse egress approval cards (CLI egress.approvals): pending
+  // approvals for the selected account chat render above the
+  // composer; buttons are exactly the server decision_options.
+  const APPROVAL_LABELS={allow:'允许',allow_once:'允许一次',
+    allow_always:'始终允许',deny:'拒绝',deny_once:'拒绝一次',
+    deny_always:'始终拒绝',approve:'批准',reject:'拒绝'};
+  let museApprovalTimer=null,museApprovalBusy=false;
+  async function refreshMuseApprovals(){
+    const box=$('muse-approvals');
+    if(!box)return;
+    if(!musePane(state.selected)){box.hidden=true;box.innerHTML='';return;}
+    const sid=state.selected.slice(5);
+    try{
+      const data=await api(
+        `/api/muse/chats/${encodeURIComponent(sid)}/approvals`);
+      if(state.selected!=='muse:'+sid)return;
+      const pending=(data.pending||[]).filter(a=>a.is_actionable!==false);
+      if(!pending.length){box.hidden=true;box.innerHTML='';return;}
+      box.innerHTML=pending.map(a=>{
+        const meta=[a.method,a.host,a.path].filter(Boolean).join(' ');
+        const buttons=(a.decision_options||[]).map(d=>
+          `<button type="button" class="muse-approval-btn ${/deny|reject/.test(d)?'deny':'allow'}" data-approval="${esc(a.approval_id)}" data-decision="${esc(d)}">${esc(APPROVAL_LABELS[d]||d)}</button>`).join('');
+        return `<div class="muse-approval-card"><div class="muse-approval-title">授权请求</div>`
+          +(a.purpose?`<p class="muse-approval-purpose">${esc(a.purpose)}</p>`:'')
+          +(meta?`<div class="muse-approval-meta">${esc(meta)}</div>`:'')
+          +`<div class="muse-approval-actions">${buttons}</div></div>`;
+      }).join('');
+      box.hidden=false;
+    }catch(_error){ /* keep last card; next poll retries */ }
+  }
+  document.addEventListener('click',event=>{
+    const btn=event.target.closest('[data-approval]');
+    if(!btn||museApprovalBusy||!musePane(state.selected))return;
+    museApprovalBusy=true;
+    const sid=state.selected.slice(5);
+    btn.closest('.muse-approval-card')
+      ?.querySelectorAll('button').forEach(b=>{b.disabled=true;});
+    api(`/api/muse/chats/${encodeURIComponent(sid)}/approvals/`
+        +`${encodeURIComponent(btn.dataset.approval)}/decide`,
+      {method:'POST',
+       headers:{'Content-Type':'application/json','X-Tmuxweb-Muse':'chat'},
+       body:JSON.stringify({decision:btn.dataset.decision})})
+      .then(()=>{setSendState('授权已提交','ok');refreshMuseApprovals();})
+      .catch(error=>{showError(error.message||'授权提交失败');
+        refreshMuseApprovals();})
+      .finally(()=>{museApprovalBusy=false;});
+  });
+  museApprovalTimer=setInterval(refreshMuseApprovals,15000);
   $('transcript').addEventListener('click',event=>{
     const widgetBtn=event.target.closest('[data-muse-widget]');
     if(widgetBtn){

@@ -198,6 +198,8 @@ struct ChatView: View {
     @State private var sending = false
     @State private var queueItems: [QueueItem] = []
     @State private var showAnswer = false
+    @State private var museApprovals: [MuseApproval] = []
+    @State private var approvalBusy = false
     @StateObject private var translateStore: TranslationStore
     /// 0.118 direct-translate jobs live outside the view so a
     /// failed bubble survives pane switches for resend/remove
@@ -1148,6 +1150,7 @@ struct ChatView: View {
                     .padding(.horizontal, 10).padding(.top, 6)
                 }
                 if !queueItems.isEmpty || nativeQueue?.hasContent == true { queueBar }
+                museApprovalsBar
                 suggestionBar
                 if !attachments.isEmpty { attachmentBar }
                 if let delegateTarget { delegateBar(delegateTarget) }
@@ -1488,6 +1491,7 @@ struct ChatView: View {
         .task { await pollRelayLedger() }
         .task { await pollQueue() }
         .task { await pollAnswerState() }
+        .task { await pollMuseApprovals() }
         .task { await pollTranslation() }
         .task { await pollTail() }
         .task { await streamShellCapture() }
@@ -1640,6 +1644,84 @@ struct ChatView: View {
     /// Draft starts with / or $ → skill/command completions.
     /// Draft starts with @ → pane picker for delegation.
     @ViewBuilder
+    /// Muse egress approval cards above the composer (0.173.0).
+    @ViewBuilder
+    private var museApprovalsBar: some View {
+        if !museApprovals.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(museApprovals) { approval in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("授权请求")
+                            .font(.subheadline.weight(.semibold))
+                        if let purpose = approval.purpose,
+                           !purpose.isEmpty {
+                            Text(purpose).font(.footnote)
+                        }
+                        let meta = [approval.method, approval.host,
+                                    approval.path]
+                            .compactMap { $0 }
+                            .filter { !$0.isEmpty }
+                            .joined(separator: " ")
+                        if !meta.isEmpty {
+                            Text(meta)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 8) {
+                            ForEach(approval.decisionOptions ?? [],
+                                    id: \.self) { decision in
+                                let deny = decision.contains("deny")
+                                    || decision == "reject"
+                                Button(approval.label(decision)) {
+                                    Task {
+                                        await decideApproval(
+                                            approval, decision)
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(deny ? .red : .accentColor)
+                                .disabled(approvalBusy)
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.twSecondaryBackground,
+                                in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .strokeBorder(Color.secondary.opacity(0.35)))
+                }
+            }
+            .padding(.horizontal, 10).padding(.top, 6)
+        }
+    }
+
+    private func pollMuseApprovals() async {
+        guard pane.id.hasPrefix("muse:") else { return }
+        while !Task.isCancelled {
+            if let rows = try? await client.museApprovals(pane: pane) {
+                museApprovals = rows
+            }
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+        }
+    }
+
+    private func decideApproval(_ approval: MuseApproval,
+                                _ decision: String) async {
+        guard !approvalBusy else { return }
+        approvalBusy = true
+        do {
+            try await client.decideMuseApproval(
+                pane: pane, approvalId: approval.approvalId,
+                decision: decision)
+            museApprovals.removeAll { $0.id == approval.id }
+        } catch {
+            error = error.localizedDescription
+        }
+        approvalBusy = false
+    }
+
     private var suggestionBar: some View {
         if draft.hasPrefix("@"), delegateTarget == nil {
             let query = String(draft.dropFirst())

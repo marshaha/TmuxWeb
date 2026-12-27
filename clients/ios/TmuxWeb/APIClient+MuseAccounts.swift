@@ -112,6 +112,54 @@ private func museEncode(_ segment: String) -> String {
         withAllowedCharacters: allowed) ?? segment
 }
 
+/// Muse egress approval (CLI egress.approvals, 0.173.0): pending
+/// authorization request for the account; buttons are exactly the
+/// server decision_options.
+struct MuseApproval: Decodable, Identifiable, Hashable {
+    var approvalId: String
+    var status: String?
+    var decisionOptions: [String]?
+    var host: String?
+    var method: String?
+    var path: String?
+    var purpose: String?
+    var isActionable: Bool?
+    var id: String { approvalId }
+    enum CodingKeys: String, CodingKey {
+        case status, host, method, path, purpose
+        case approvalId = "approval_id"
+        case decisionOptions = "decision_options"
+        case isActionable = "is_actionable"
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        approvalId = c.flexibleString(forKey: .approvalId) ?? ""
+        status = c.flexibleString(forKey: .status)
+        decisionOptions = try? c.decode([String].self,
+                                        forKey: .decisionOptions)
+        host = c.flexibleString(forKey: .host)
+        method = c.flexibleString(forKey: .method)
+        path = c.flexibleString(forKey: .path)
+        purpose = c.flexibleString(forKey: .purpose)
+        isActionable = c.flexibleBool(forKey: .isActionable)
+    }
+    var label: (String) -> String {
+        { decision in
+            switch decision {
+            case "allow": return "允许"
+            case "allow_once": return "允许一次"
+            case "allow_always": return "始终允许"
+            case "deny": return "拒绝"
+            case "deny_once": return "拒绝一次"
+            case "deny_always": return "始终拒绝"
+            case "approve": return "批准"
+            case "reject": return "拒绝"
+            default: return decision
+            }
+        }
+    }
+}
+
 extension APIClient {
     private var museWriteHeaders: [String: String] {
         ["X-Tmuxweb-Muse": "chat"]
@@ -135,6 +183,31 @@ extension APIClient {
         try await extSendVoid(extRequest(
             "/api/muse/chats/\(sid)/widget/respond",
             method: "POST", jsonBody: body,
+            headers: museWriteHeaders))
+    }
+
+    func museApprovals(pane: Pane) async throws -> [MuseApproval] {
+        guard pane.id.hasPrefix("muse:") else { return [] }
+        struct R: Decodable { var pending: [MuseApproval]? }
+        let sid = String(pane.id.dropFirst(5))
+        let result: R = try await extSend(extRequest(
+            "/api/muse/chats/\(sid)/approvals"))
+        return (result.pending ?? []).filter {
+            $0.isActionable != false && !$0.approvalId.isEmpty
+        }
+    }
+
+    func decideMuseApproval(pane: Pane, approvalId: String,
+                            decision: String) async throws {
+        guard pane.id.hasPrefix("muse:") else {
+            throw APIError.http(422, "只有 Muse 会话支持授权请求")
+        }
+        let sid = String(pane.id.dropFirst(5))
+        let encoded = approvalId.addingPercentEncoding(
+            withAllowedCharacters: .alphanumerics) ?? approvalId
+        try await extSendVoid(extRequest(
+            "/api/muse/chats/\(sid)/approvals/\(encoded)/decide",
+            method: "POST", jsonBody: ["decision": decision],
             headers: museWriteHeaders))
     }
 

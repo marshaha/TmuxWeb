@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.173.0
+
+- Muse 授权请求卡集成（此前未集成，仅 CLI 核心有 approvals 能力）：worker 新增 approvals/approval_decide（CLI egress.approvals / egress.approval.decide，决策前只读预检、decision 必须在服务端 decision_options 内、持久授权 scope 用服务端返回的 scope 不本地编造、未确认不重发），服务端账号会话端点 GET approvals / POST approvals/{id}/decide（只读会话阻止决策、审计落账），Web/iOS 在 composer 上方渲染授权卡（用途 + method/host/path + 按 decision_options 的允许/拒绝按钮），15s 轮询待处理。
+
 ## 0.172.0
 
 - Muse 结构化 widget 渲染（按 CLI 结构化数据）：history 的 `payload.widgets` option 组件不再以原始 `[[hatch_widget:...]]` token 显示——worker 剥 token 并结构化透传 options/selected 状态，服务端同步落行（已有行原地刷新文本与 widget 状态）、transcript 带 widgets/remote_id，Web/iOS 气泡内渲染虚线选项按钮（已选高亮禁用），未知 widget 显示占位。点击走 CLI 两步协议（chat.stream 带 options_widget origin 发选项文本 + widgets.state.set），main/side chat 均可（respond 改 sendChat 通用 ack），只读会话拦截，未确认回 409 不重发；服务端标记已选、落用户行并后台同步历史等回复。客户端另有 token 剥离兜底（旧缓存行）。
