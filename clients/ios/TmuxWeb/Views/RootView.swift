@@ -3683,7 +3683,7 @@ struct PaneListView: View {
         let groups = Dictionary(grouping: sessions) {
             $0.groupLabel ?? "Muse"
         }
-        let order = ["主聊", "Side Chat"]
+        let order = ["主聊", "Side Chat", "直连模式"]
         let labels = groups.keys.sorted {
             (order.firstIndex(of: $0) ?? 99, $0)
                 < (order.firstIndex(of: $1) ?? 99, $1)

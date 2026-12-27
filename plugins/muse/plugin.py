@@ -3905,6 +3905,28 @@ class MuseLink(Plugin):
                         for r in sorted(sessions_rows, key=lambda r: (
                             r.get("remote_kind") != "main",
                             -(r.get("remote_updated_at") or 0)))]
+            bound_muse = (account or {}).get("muse_id")
+            if bound_muse:
+                sessions.extend(
+                    dict(id="muse:" + r["id"], session="muse",
+                         title=r["title"], command="muse",
+                         **({"number": numbers["muse:" + r["id"]]}
+                            if numbers.get("muse:" + r["id"]) else {}),
+                         provider="muse", target=name, path="",
+                         workspace=name,
+                         workspace_id="muse-account:" + account_id,
+                         channel_id=None, muse_id=bound_muse,
+                         muse_name=name, mode="virtual",
+                         account_id=account_id, group_kind="direct",
+                         group_label="直连模式",
+                         active=r["id"] in self.running_sids,
+                         managed=True,
+                         capabilities=self._caps_for(bound_muse),
+                         model=self._model_for(bound_muse))
+                    for r in rows if r["muse_id"] == bound_muse
+                    and not self._is_account(r)
+                    and self._row_mode(r) == "virtual"
+                    and not r.get("channel_id"))
             account_hosts.append(dict(
                 id="muse-account:" + account_id, name=name, kind="chat",
                 icon="muse", account_id=account_id, mode="account",
@@ -3916,7 +3938,11 @@ class MuseLink(Plugin):
         account_hosts.sort(key=lambda h: (h["name"], h["account_id"]))
         show_daemon = self.daemon_hosts_visible(
             self._daemon_hosts_pref(), bool(account_hosts))
-        if not show_daemon:
+        if account_hosts:
+            # Direct sessions live under their bound account
+            # (直连模式); no unbound daemon group beside accounts.
+            registry = []
+        elif not show_daemon:
             registry = []
         if not registry and not account_hosts and show_daemon:
             registry = [{"id": DEFAULT_MUSE, "name": "Muse",
@@ -3938,13 +3964,15 @@ class MuseLink(Plugin):
                              muse_id=muse_id, muse_name=name,
                              mode=self._row_mode(r),
                              group_kind="direct",
-                             group_label="直连 · " + name,
+                             group_label="直连模式",
                              account_id=None,
                              active=r["id"] in self.running_sids, managed=True,
                              capabilities=self._caps_for(muse_id),
                              model=self._model_for(muse_id))
                         for r in rows if r["muse_id"] == muse_id
-                        and not self._is_account(r)]
+                        and not self._is_account(r)
+                        and self._row_mode(r) == "virtual"
+                        and not r.get("channel_id")]
             hosts.append(dict(id="muse:" + muse_id, name=name, kind="chat",
                               icon="muse", mode="daemon",
                               status="online" if muse["online"] else "offline",
