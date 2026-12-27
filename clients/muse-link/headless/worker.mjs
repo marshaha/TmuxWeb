@@ -319,16 +319,25 @@ export async function runSend(request, coreFactory, sleep = defaultSleep) {
         (m) => isAssistant(m) && !baseline.has(String(m.id)));
       if (!reply) continue;
       const text = messageText(reply);
+      // Structured widgets ride the same history event; the done
+      // frame must carry them or the settled row renders without
+      // option buttons until a later history sync (0.175 root
+      // cause: buttons appeared minutes late, after sync+reopen).
+      const widgets = extractWidgets(reply, rawMessageText(reply));
       if (text.length > emitted.length
           && text.startsWith(emitted)) {
         emit({ type: "delta", text: text.slice(emitted.length) });
         emitted = text;
         stable = 0;
-      } else if (text === emitted && text) {
+      } else if (text === emitted && (text || widgets.length)) {
         stable += 1;
       }
-      if (text && (isComplete(reply) || stable >= stableNeeded)) {
-        emit({ type: "done", text });
+      if ((text || widgets.length)
+          && (isComplete(reply) || stable >= stableNeeded)) {
+        emit({ type: "done", text,
+               ...(widgets.length ? { widgets } : {}),
+               remote_id: String(reply.id ?? reply.message_id
+                                 ?? reply.event_id ?? "") || undefined });
         await closeQuietly(client);
         return 0;
       }

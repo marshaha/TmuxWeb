@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.175.0
+
+- Muse 选项按钮延迟数分钟才出现根因修复（真机：官方有按钮，IPA/Web 先只有文本、数分钟后才出）：发送路径 worker 回复捕获只发 done{text}，widgets 只在 history 同步时补；settle 落行无 widgets/remote_id；同步匹配未链接行时静默补 widgets 不 publish，实时客户端只能等下次同步（60s 节流）+ 重开/重连 snapshot。现 worker done 同帧带 widgets+remote_id（纯 widget 回复也可完成），服务端 settle 落行并 publish，同步补齐也 publish。按钮随回复同帧出现，不再等同步。Web/iOS 同因同修。
+
 ## 0.174.0
 
 - Muse 状态真实接线核查补齐：此前只有本地发送 dispatched→running、settle→idle，授权等待/远程轮次/工具运行不反映。现单一状态模型 `_session_state`（waiting_approval > running > idle）：pending 授权数按账号缓存并 publish_state（Web 胶囊显示等待授权并立即刷新授权卡，iOS 胶囊优先等待授权）；history 未完成 assistant 消息（worker 透传 status/complete/tool，空文本状态行保留）推导 remote_running + 工具运行中/生成中标签；账号发送 sent→thinking、首 delta→生成中；state frame/_item/transcript 带 state/state_label。
