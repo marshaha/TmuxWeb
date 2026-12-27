@@ -29,6 +29,9 @@ final class DebugServer {
     private var startedAt: Date?
     private var served = 0
     private var rejected = 0
+    private var rateLimited = 0
+    private var rateWindows: [String: DebugLogic.RateWindow]
+        = [:]
     private var keyboardFrame: CGRect?
     private var keyboardVisible = false
     private var observers: [NSObjectProtocol] = []
@@ -73,7 +76,14 @@ final class DebugServer {
         }
         Keychain.set(fresh,
                      for: DebugLogic.tokenKeychainAccount)
-        AppLog.log("debug", "token rotated")
+        // Rotation disconnects old connections: live
+        // sockets (possibly authenticated with the old
+        // token) are cancelled and in-flight work is
+        // invalidated via the generation bump. The
+        // listener itself stays up for the new token.
+        shared.disconnectForTokenRotation()
+        AppLog.log("debug", "token rotated, "
+            + "old connections disconnected")
         return fresh
     }
 
@@ -167,6 +177,19 @@ final class DebugServer {
         observers = []
     }
 
+    /// Cancel every live connection and invalidate
+    /// in-flight requests without stopping the listener
+    /// (token rotation). New connections capture the new
+    /// generation and must present the new token.
+    private func disconnectForTokenRotation() {
+        lock.lock()
+        generation += 1
+        let live = Array(connections.values)
+        connections = [:]
+        lock.unlock()
+        for conn in live { conn.cancel() }
+    }
+
     private func observeKeyboard() {
         guard observers.isEmpty else { return }
         let center = NotificationCenter.default
@@ -197,11 +220,40 @@ final class DebugServer {
         lock.lock()
         let gen = generation
         let listening = listener != nil
-        if listening {
+        // Connection cap: a tailnet caller over the cap
+        // gets an explicit 429 rate_limited (peer
+        // ruling, never a silent close) so the MCP
+        // client can type it and back off; non-tailnet
+        // sources still fail closed with no reply.
+        let admitted = listening
+            && DebugLogic.admitConnection(
+                current: connections.count)
+        if admitted {
             connections[ObjectIdentifier(conn)] = conn
+        } else if listening {
+            rejected += 1
+            if DebugLogic.excessConnectionStatus(
+                remoteAddress: remote) == 429 {
+                rateLimited += 1
+            }
         }
         lock.unlock()
-        guard listening else { conn.cancel(); return }
+        guard admitted else {
+            if listening,
+               DebugLogic.excessConnectionStatus(
+                   remoteAddress: remote) == 429 {
+                conn.start(queue: queue)
+                send(conn, status: 429,
+                     body: Self.json([
+                        "error": "rate_limited",
+                        "retry_after_s": 1]),
+                     contentType: "application/json",
+                     extraHeaders: ["Retry-After": "1"])
+            } else {
+                conn.cancel()
+            }
+            return
+        }
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
             case .cancelled, .failed:
@@ -281,6 +333,30 @@ final class DebugServer {
             remoteAddress: remote,
             authorization: headers["authorization"],
             token: Self.token())
+        // Rate limit tailnet callers (including failed
+        // auth, bounding token guessing). Disabled /
+        // non-tailnet callers get their plain rejection
+        // first and learn nothing about the limiter.
+        if decision != .disabled
+            && decision != .forbiddenSource {
+            let route: String?
+            if case .allow(let r) = decision {
+                route = r
+            } else { route = nil }
+            if let retry = checkRate(remote: remote,
+                                     route: route) {
+                count(served: false)
+                lock.lock(); rateLimited += 1; lock.unlock()
+                send(conn, status: 429,
+                     body: Self.json([
+                        "error": "rate_limited",
+                        "retry_after_s": retry]),
+                     contentType: "application/json",
+                     extraHeaders: [
+                        "Retry-After": String(retry)])
+                return
+            }
+        }
         switch decision {
         case .allow(let route):
             count(served: true)
@@ -307,6 +383,27 @@ final class DebugServer {
         }
     }
 
+    private func checkRate(remote: String?,
+                           route: String?) -> Int? {
+        let key = remote ?? "unknown"
+        let now = Date().timeIntervalSince1970
+        lock.lock(); defer { lock.unlock() }
+        // Bound the table itself: stale windows dropped
+        // when it grows past a small multiple of the
+        // connection cap.
+        if rateWindows.count > 64 {
+            rateWindows = rateWindows.filter {
+                now - $0.value.windowStart
+                    < DebugLogic.rateWindowSeconds
+            }
+        }
+        var window = rateWindows[key]
+            ?? DebugLogic.RateWindow()
+        let retry = window.check(route: route, now: now)
+        rateWindows[key] = window
+        return retry
+    }
+
     private func count(served ok: Bool) {
         lock.lock()
         if ok { served += 1 } else { rejected += 1 }
@@ -322,6 +419,20 @@ final class DebugServer {
             // Toggled off while queued: terminate, no reply.
             guard let self, self.isCurrent(gen) else {
                 conn.cancel(); return
+            }
+            // Awake-but-background is a typed error, not a
+            // hang: only /health answers (with the state),
+            // everything else says app_background. Fully
+            // suspended processes cannot answer at all;
+            // the MCP client types that as a timeout.
+            if route != "/health"
+                && UIApplication.shared.applicationState
+                    == .background {
+                self.sendJSON(conn, [
+                    "error": "app_background",
+                    "application_state": "background",
+                ], status: 503)
+                return
             }
             switch route {
             case "/screenshot":
@@ -342,7 +453,12 @@ final class DebugServer {
                 self.sendJSON(conn, [
                     "tail": tail,
                     "lines": Self.logTail(tail),
-                    "note": "AppLog, sanitized per line",
+                    "note": "AppLog, sanitized per line; "
+                        + "still sensitive, see fields",
+                    "redacted_fields":
+                        DebugLogic.logRedactedFields,
+                    "sensitive_fields":
+                        DebugLogic.logSensitiveFields,
                 ])
             case "/perf":
                 self.sendJSON(conn, PerfProbe.debugSnapshot())
@@ -370,7 +486,8 @@ final class DebugServer {
     }
 
     private func send(_ conn: NWConnection, status: Int,
-                      body: Data, contentType: String) {
+                      body: Data, contentType: String,
+                      extraHeaders: [String: String] = [:]) {
         let reason: String
         switch status {
         case 200: reason = "OK"
@@ -378,6 +495,7 @@ final class DebugServer {
         case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
         case 405: reason = "Method Not Allowed"
+        case 429: reason = "Too Many Requests"
         case 503: reason = "Service Unavailable"
         default: reason = "Error"
         }
@@ -385,6 +503,9 @@ final class DebugServer {
             + "Content-Type: \(contentType)\r\n"
             + "Content-Length: \(body.count)\r\n"
             + "Cache-Control: no-store\r\n"
+            + extraHeaders.sorted { $0.key < $1.key }
+                .map { "\($0.key): \($0.value)\r\n" }
+                .joined()
             + "Connection: close\r\n\r\n"
         var data = Data(head.utf8)
         data.append(body)
@@ -408,7 +529,8 @@ final class DebugServer {
         let uptime = startedAt.map {
             Int(Date().timeIntervalSince($0))
         } ?? 0
-        let counts = (served, rejected)
+        let counts = (served, rejected, rateLimited,
+                      connections.count)
         lock.unlock()
         return [
             "ok": true,
@@ -417,6 +539,19 @@ final class DebugServer {
             "uptime_s": uptime,
             "served": counts.0,
             "rejected": counts.1,
+            "rate_limited": counts.2,
+            "connections": counts.3,
+            "max_connections": DebugLogic.maxConnections,
+            "rate_limit": [
+                "window_s": Int(
+                    DebugLogic.rateWindowSeconds),
+                "max_requests":
+                    DebugLogic.maxRequestsPerWindow,
+                "max_screenshots":
+                    DebugLogic.maxScreenshotsPerWindow,
+            ],
+            "application_state": Self.stateName(
+                UIApplication.shared.applicationState),
             "routes": DebugLogic.routes.sorted(),
         ]
     }

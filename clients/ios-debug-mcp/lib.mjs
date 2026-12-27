@@ -25,8 +25,14 @@ export const TOOLS = [
   {
     name: "ios_debug_read_logs",
     description:
-      "Latest sanitized AppLog lines (decision chain " +
-      "only, no message text, no tokens).",
+      "Latest AppLog lines, sanitized per line " +
+      "(bearer tokens, token/password/secret/api_key/" +
+      "authorization values and JWT-like triplets " +
+      "redacted, lines capped at 600 chars). STILL " +
+      "SENSITIVE: timestamps, pane/session/chat/host " +
+      "ids, request ids, keyboard/focus/canvas state " +
+      "and error summaries remain. Payload lists " +
+      "redacted_fields and sensitive_fields.",
     inputSchema: {
       type: "object",
       properties: {
@@ -124,6 +130,85 @@ export function baseURL(config) {
   return `http://${host}:${config.port}`;
 }
 
+/// Typed failure classification. Background suspension
+/// is the common case: iOS freezes the process, so the
+/// socket either refuses (listener gone with the
+/// process), times out (frozen mid-connection), or
+/// resets (toggle off / token rotation disconnects).
+/// Each maps to a stable code + operator hint; no token
+/// or credential ever appears in the message.
+export function classifyNetworkError(err) {
+  const code = err?.cause?.code || err?.code || "";
+  const name = err?.name || "";
+  if (code === "ECONNREFUSED") {
+    return {
+      code: "debug_disabled_or_suspended",
+      hint: "connection refused: 远程调试 toggle is off, " +
+        "the app relaunched (always lands off), or iOS " +
+        "suspended it in the background",
+    };
+  }
+  if (code === "ETIMEDOUT" || name === "TimeoutError" ||
+      name === "AbortError") {
+    return {
+      code: "background_suspended_or_unreachable",
+      hint: "timed out: app likely suspended in the " +
+        "background (bring it to foreground) or the " +
+        "tailnet path is down",
+    };
+  }
+  if (code === "ECONNRESET" || code === "EPIPE" ||
+      code === "UND_ERR_SOCKET") {
+    return {
+      code: "connection_reset",
+      hint: "connection reset: toggle turned off or " +
+        "token rotated (old connections are " +
+        "disconnected) while the request was in flight",
+    };
+  }
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN") {
+    return {
+      code: "host_unresolvable",
+      hint: "host name did not resolve; check the " +
+        "tailnet name/IP and that Tailscale is up",
+    };
+  }
+  return {
+    code: "network_error",
+    hint: "is 远程调试 enabled on the device and the " +
+      "tailnet up?",
+  };
+}
+
+export function classifyHttpError(status, code) {
+  if (status === 429 || code === "rate_limited") {
+    return { code: "rate_limited",
+             hint: "rate limited on device; wait for " +
+               "retry_after_s and slow down polling" };
+  }
+  if (status === 503 && code === "app_background") {
+    return { code: "app_background",
+             hint: "app is in the background; bring it " +
+               "to the foreground (only /health answers " +
+               "while backgrounded)" };
+  }
+  if (status === 503) {
+    return { code: "debug_disabled",
+             hint: "debug server disabled on device" };
+  }
+  if (status === 401) {
+    return { code: "unauthorized",
+             hint: "token mismatch — re-copy or rotate " +
+               "in Settings (rotation disconnects old " +
+               "connections)" };
+  }
+  if (status === 403) {
+    return { code: "forbidden_source",
+             hint: "source not on tailnet" };
+  }
+  return { code: code || `http_${status}`, hint: "" };
+}
+
 export async function callTool(name, args, config,
                                fetchImpl = fetch) {
   const tool = TOOLS.find((t) => t.name === name);
@@ -142,27 +227,27 @@ export async function callTool(name, args, config,
       signal: AbortSignal.timeout(config.timeoutMs),
     });
   } catch (err) {
-    // No token, no URL credentials in errors. A refused
-    // connection usually means the toggle is off (the
-    // port closes immediately on toggle-off / relaunch).
-    throw new Error(
-      `debug server unreachable (${err.cause?.code ||
-        err.name || "network error"}); is 远程调试 ` +
-      "enabled on the device and the tailnet up?");
+    const typed = classifyNetworkError(err);
+    const e = new Error(
+      `debug server unreachable [${typed.code}]: ` +
+      typed.hint);
+    e.code = typed.code;
+    throw e;
   }
   if (!response.ok) {
-    let code = "";
-    try {
-      code = (await response.json())?.error || "";
-    } catch { /* non-JSON error body */ }
-    throw new Error(
-      `debug server HTTP ${response.status}` +
-      (code ? ` (${code})` : "") +
-      (response.status === 401
-        ? "; token mismatch — re-copy or rotate in Settings"
-        : response.status === 403
-          ? "; source not on tailnet"
-          : ""));
+    let body = {};
+    try { body = await response.json(); }
+    catch { /* non-JSON error body */ }
+    const typed = classifyHttpError(
+      response.status, body?.error || "");
+    const retry = body?.retry_after_s
+      ? `; retry after ${body.retry_after_s}s` : "";
+    const e = new Error(
+      `debug server HTTP ${response.status} ` +
+      `[${typed.code}]` +
+      (typed.hint ? `: ${typed.hint}` : "") + retry);
+    e.code = typed.code;
+    throw e;
   }
   if (tool.image) {
     const buf = Buffer.from(await response.arrayBuffer());
