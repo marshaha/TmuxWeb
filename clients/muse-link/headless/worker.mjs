@@ -66,8 +66,73 @@ function emit(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
 }
 
-function fail(phase, code, error) {
-  emit({ type: "error", phase, code, error: String(error).slice(0, 500) });
+function fail(phase, code, error, extra = {}) {
+  emit({ type: "error", phase, code,
+         error: String(error).slice(0, 500), ...extra });
+}
+
+// Bounded retry for transient pre-send connection failures (0.179:
+// robo mihomo proxy first-hit to muse.ai 000/5s, immediate retry
+// 200/1.4s -- node jitter; the worker opened a fresh connection per
+// prompt with zero retries and the raw English TLS error landed in
+// the bubble).  Retries happen ONLY before sendMessage, so a retry
+// can never double-send; exhaustion stays phase pre_send.
+export const CONNECT_ATTEMPTS = 3;
+const RETRY_BACKOFF_MS = [1000, 2000];
+
+const NON_TRANSIENT = /reauth|auth|unauthorized|forbidden|credential|session (?:expired|invalid)|login required|read[-_ ]?only|validation|invalid|bad_request|not[_ ]found|ambiguous|unsupported|ingress|core_missing|permission/i;
+const TRANSIENT_CODE = /^(?:connect_failed|history_failed|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|EHOSTUNREACH|ENETUNREACH|UND_ERR.*|ERR_SOCKET.*|ERR_TLS.*)$/i;
+const TRANSIENT_MSG = /vm request|tls|socket (?:disconnected|hang up|closed|reset)|disconnected before secure|timed? ?out|econnreset|econnrefused|econnaborted|etimedout|eai_again|enotfound|epipe|connection (?:reset|refused|closed|aborted)|network|fetch failed|proxy/i;
+
+export function isTransientConnectError(error) {
+  const code = String(error?.code || "");
+  const message = String(error?.message || error || "");
+  // Auth/session/read-only/validation never heal by retrying, even
+  // when the wording also mentions the network.
+  if (NON_TRANSIENT.test(code) || NON_TRANSIENT.test(message)) {
+    return false;
+  }
+  return TRANSIENT_CODE.test(code) || TRANSIENT_MSG.test(message)
+    || TRANSIENT_MSG.test(code);
+}
+
+export async function withTransientRetry(fn, sleep = defaultSleep,
+                                         attempts = CONNECT_ATTEMPTS) {
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await fn(attempt);
+    } catch (error) {
+      lastError = error;
+      if (attempt >= attempts || !isTransientConnectError(error)) {
+        if (error && typeof error === "object") {
+          error.attempts = attempt;
+        }
+        throw error;
+      }
+      await sleep(RETRY_BACKOFF_MS[attempt - 1] ?? 2000);
+    }
+  }
+  throw lastError;
+}
+
+// Friendly bubble text for exhausted pre-send connection failures;
+// the raw detail rides in `detail` for server logs/debug only.
+export function friendlyConnectError(code, attempts = CONNECT_ATTEMPTS) {
+  const tried = attempts > 1 ? `（代理/TLS 抖动，已重试 ${attempts} 次）` : "";
+  return `连接 Muse 失败${tried}，消息未发送，请再发一次`;
+}
+
+function failConnect(code, error) {
+  const attempts = error?.attempts || 1;
+  const transient = isTransientConnectError(error);
+  if (transient) {
+    fail("pre_send", code, friendlyConnectError(code, attempts),
+         { detail: String(error?.message || error).slice(0, 500),
+           attempts });
+  } else {
+    fail("pre_send", code, error?.message || error, { attempts });
+  }
 }
 
 export function loadCore(env = process.env) {
@@ -261,15 +326,25 @@ export async function runSend(request, coreFactory, sleep = defaultSleep) {
   }
   let client;
   try {
-    client = await coreFactory({
-      credential: request.credential,
-      ingressHost: ingress,
-      proxy: request.proxy || process.env.HTTPS_PROXY
-        || process.env.https_proxy || undefined,
-    });
-    if (client.connect) await client.connect();
+    client = await withTransientRetry(async () => {
+      let candidate;
+      try {
+        candidate = await coreFactory({
+          credential: request.credential,
+          ingressHost: ingress,
+          proxy: request.proxy || process.env.HTTPS_PROXY
+            || process.env.https_proxy || undefined,
+        });
+        if (candidate.connect) await candidate.connect();
+        return candidate;
+      } catch (error) {
+        await closeQuietly(candidate);
+        throw error;
+      }
+    }, sleep);
   } catch (error) {
-    fail("pre_send", "connect_failed", error?.message || error);
+    failConnect(error?.code && !isTransientConnectError(error)
+      ? error.code : "connect_failed", error);
     return 2;
   }
   const chatId = request.chat_id;
@@ -279,12 +354,14 @@ export async function runSend(request, coreFactory, sleep = defaultSleep) {
     // yet, so there is no history to baseline (and asking would fail
     // the send pre-send).  Every assistant message is new.
   } else try {
-    const before = await client.history(chatId);
+    const before = await withTransientRetry(
+      () => client.history(chatId), sleep);
     baseline = new Set((before || []).map((m) => String(m.id)));
   } catch (error) {
     // History unreadable before sending: we could not tell our reply
     // from an old one, so do not send at all.
-    fail("pre_send", "history_failed", error?.message || error);
+    failConnect(error?.code && !isTransientConnectError(error)
+      ? error.code : "history_failed", error);
     await closeQuietly(client);
     return 2;
   }
@@ -369,7 +446,8 @@ export async function runSend(request, coreFactory, sleep = defaultSleep) {
 }
 
 
-async function connectClient(request, coreFactory) {
+async function connectClient(request, coreFactory,
+                             sleep = defaultSleep) {
   // Shared connect for list/history: same ingress whitelist and
   // proxy resolution as send/probe.  Throws {code, message}; the
   // caller turns it into a pre_send error line.
@@ -385,21 +463,25 @@ async function connectClient(request, coreFactory) {
     error.code = "core_missing";
     throw error;
   }
-  let client;
-  try {
-    client = await coreFactory({
-      credential: request.credential,
-      ingressHost: ingress,
-      proxy: request.proxy || process.env.HTTPS_PROXY
-        || process.env.https_proxy || undefined,
-    });
-    if (client.connect) await client.connect();
-  } catch (error) {
-    if (!error.code) error.code = "connect_failed";
-    await closeQuietly(client);
-    throw error;
-  }
-  return client;
+  return withTransientRetry(async () => {
+    let client;
+    try {
+      client = await coreFactory({
+        credential: request.credential,
+        ingressHost: ingress,
+        proxy: request.proxy || process.env.HTTPS_PROXY
+          || process.env.https_proxy || undefined,
+      });
+      if (client.connect) await client.connect();
+      return client;
+    } catch (error) {
+      if (error && typeof error === "object" && !error.code) {
+        error.code = "connect_failed";
+      }
+      await closeQuietly(client);
+      throw error;
+    }
+  }, sleep);
 }
 
 function sessionTitle(session) {
@@ -455,23 +537,29 @@ export function normalizeSessions(sessions) {
   return rows;
 }
 
-export async function runList(request, coreFactory) {
+export async function runList(request, coreFactory,
+                              sleep = defaultSleep) {
   let client;
   try {
-    client = await connectClient(request, coreFactory);
+    client = await connectClient(request, coreFactory, sleep);
     if (typeof client.listChats !== "function") {
       fail("pre_send", "list_unsupported",
            "headless core 不支持 listChats");
       await closeQuietly(client);
       return 2;
     }
-    const sessions = await client.listChats();
+    const sessions = await withTransientRetry(
+      () => client.listChats(), sleep);
     emit({ type: "list_result", sessions: normalizeSessions(sessions) });
     await closeQuietly(client);
     return 0;
   } catch (error) {
-    fail("pre_send", error?.code || "list_failed",
-         error?.message || error);
+    if (isTransientConnectError(error)) {
+      failConnect("connect_failed", error);
+    } else {
+      fail("pre_send", error?.code || "list_failed",
+           error?.message || error);
+    }
     await closeQuietly(client);
     return 2;
   }
@@ -528,7 +616,8 @@ export function normalizeHistory(messages) {
   return rows;
 }
 
-export async function runHistory(request, coreFactory) {
+export async function runHistory(request, coreFactory,
+                                 sleep = defaultSleep) {
   const chatId = request.chat_id;
   if (typeof chatId !== "string" || !chatId.trim()) {
     fail("pre_send", "bad_request", "history 需要 chat_id");
@@ -536,21 +625,27 @@ export async function runHistory(request, coreFactory) {
   }
   let client;
   try {
-    client = await connectClient(request, coreFactory);
-    const messages = await client.history(chatId);
+    client = await connectClient(request, coreFactory, sleep);
+    const messages = await withTransientRetry(
+      () => client.history(chatId), sleep);
     emit({ type: "history_result", chat_id: chatId,
            messages: normalizeHistory(messages) });
     await closeQuietly(client);
     return 0;
   } catch (error) {
-    fail("pre_send", error?.code || "history_failed",
-         error?.message || error);
+    if (isTransientConnectError(error)) {
+      failConnect("history_failed", error);
+    } else {
+      fail("pre_send", error?.code || "history_failed",
+           error?.message || error);
+    }
     await closeQuietly(client);
     return 2;
   }
 }
 
-export async function runWidgetRespond(request, coreFactory) {
+export async function runWidgetRespond(request, coreFactory,
+                              sleep = defaultSleep) {
   const chatId = request.chat_id;
   const widgetId = request.widget_id;
   const optionIndex = request.option_index;
@@ -563,7 +658,7 @@ export async function runWidgetRespond(request, coreFactory) {
   }
   let client;
   try {
-    client = await connectClient(request, coreFactory);
+    client = await connectClient(request, coreFactory, sleep);
     if (typeof client.respondInteraction !== "function") {
       fail("pre_send", "widget_unsupported",
            "headless core 不支持 widget respond");
@@ -586,6 +681,11 @@ export async function runWidgetRespond(request, coreFactory) {
     // Unconfirmed = the option message may already be accepted;
     // phase post_send so no caller retries it as a plain send.
     const unconfirmed = error?.code === "MUSE_UNCONFIRMED_INTERACTION";
+    if (!unconfirmed && isTransientConnectError(error)) {
+      failConnect("connect_failed", error);
+      await closeQuietly(client);
+      return 2;
+    }
     fail(unconfirmed ? "post_send" : "pre_send",
          error?.code || "widget_respond_failed",
          error?.message || error);
@@ -614,17 +714,19 @@ function normalizeApprovalRow(a) {
   };
 }
 
-export async function runApprovals(request, coreFactory) {
+export async function runApprovals(request, coreFactory,
+                              sleep = defaultSleep) {
   let client;
   try {
-    client = await connectClient(request, coreFactory);
+    client = await connectClient(request, coreFactory, sleep);
     if (typeof client.listApprovals !== "function") {
       fail("pre_send", "approvals_unsupported",
            "headless core 不支持 approvals");
       await closeQuietly(client);
       return 2;
     }
-    const result = await client.listApprovals();
+    const result = await withTransientRetry(
+      () => client.listApprovals(), sleep);
     emit({ type: "approvals_result",
            pending: (result?.pending || [])
              .map(normalizeApprovalRow).filter(Boolean),
@@ -633,14 +735,19 @@ export async function runApprovals(request, coreFactory) {
     await closeQuietly(client);
     return 0;
   } catch (error) {
-    fail("pre_send", error?.code || "approvals_failed",
-         error?.message || error);
+    if (isTransientConnectError(error)) {
+      failConnect("connect_failed", error);
+    } else {
+      fail("pre_send", error?.code || "approvals_failed",
+           error?.message || error);
+    }
     await closeQuietly(client);
     return 2;
   }
 }
 
-export async function runApprovalDecide(request, coreFactory) {
+export async function runApprovalDecide(request, coreFactory,
+                              sleep = defaultSleep) {
   const approvalId = request.approval_id;
   const decision = request.decision;
   if (typeof approvalId !== "string" || !approvalId.trim()
@@ -651,7 +758,7 @@ export async function runApprovalDecide(request, coreFactory) {
   }
   let client;
   try {
-    client = await connectClient(request, coreFactory);
+    client = await connectClient(request, coreFactory, sleep);
     if (typeof client.decideApproval !== "function") {
       fail("pre_send", "approvals_unsupported",
            "headless core 不支持 approval decide");
@@ -665,6 +772,11 @@ export async function runApprovalDecide(request, coreFactory) {
     return 0;
   } catch (error) {
     const unconfirmed = error?.code === "MUSE_UNCONFIRMED_APPROVAL";
+    if (!unconfirmed && isTransientConnectError(error)) {
+      failConnect("connect_failed", error);
+      await closeQuietly(client);
+      return 2;
+    }
     fail(unconfirmed ? "post_send" : "pre_send",
          error?.code || "approval_decide_failed",
          error?.message || error);
@@ -673,7 +785,8 @@ export async function runApprovalDecide(request, coreFactory) {
   }
 }
 
-export async function runProbe(request, coreFactory) {
+export async function runProbe(request, coreFactory,
+                               sleep = defaultSleep) {
   const ingress = request.ingress_host || INGRESS_HOST;
   if (ingress !== INGRESS_HOST) {
     emit({ type: "probe_result", state: "invalid",
@@ -687,12 +800,7 @@ export async function runProbe(request, coreFactory) {
   }
   let client;
   try {
-    client = await coreFactory({
-      credential: request.credential,
-      ingressHost: ingress,
-      proxy: request.proxy || process.env.HTTPS_PROXY || undefined,
-    });
-    if (client.connect) await client.connect();
+    client = await connectClient(request, coreFactory, sleep);
     const state = client.probe ? await client.probe() : "connected";
     emit({ type: "probe_result", state: String(state?.state || state),
            detail: String(state?.detail || "Noise 连接建立") });
