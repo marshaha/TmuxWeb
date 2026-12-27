@@ -614,3 +614,190 @@ extension ChatSidebarRow where Trailing == EmptyView {
                   museLogo: museLogo, dshLogo: dshLogo) { EmptyView() }
     }
 }
+
+/// Muse option widgets, shared by pane Chat and the Muse/DSH
+/// session view (0.177: rendering existed only in pane Chat, so
+/// Muse account sessions never showed buttons). Dashed
+/// full-width choices like the Muse app; unknown kinds are a
+/// placeholder, never the raw [[hatch_widget:...]] token.
+struct MuseWidgetsView: View {
+    let api: APIClient
+    let sid: String
+    let widgets: [MuseWidget]
+    var assistantMessageId: String? = nil
+    @State private var busy = false
+    @State private var error: String?
+    @State private var chosen: [String: Int] = [:]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(widgets) { widget in
+                if widget.isOption {
+                    ForEach(Array((widget.options ?? []).enumerated()),
+                            id: \.offset) { index, option in
+                        let isChosen = widget.selectedIndex == index
+                            || chosen[widget.widgetId] == index
+                        Button {
+                            Task { await tap(widget, index: index) }
+                        } label: {
+                            HStack {
+                                Text(option)
+                                    .multilineTextAlignment(.leading)
+                                Spacer()
+                                if isChosen {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity,
+                                   alignment: .leading)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .strokeBorder(
+                                        isChosen ? Color.accentColor
+                                            : Color.secondary.opacity(0.5),
+                                        style: StrokeStyle(
+                                            lineWidth: 1,
+                                            dash: isChosen ? [] : [5, 4])))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(
+                            isChosen ? Color.accentColor : Color.twLabel)
+                        .disabled(busy || widget.isSelected
+                                  || chosen[widget.widgetId] != nil)
+                    }
+                } else {
+                    Text("不支持的交互组件")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12)
+                                .strokeBorder(
+                                    Color.secondary.opacity(0.5),
+                                    style: StrokeStyle(
+                                        lineWidth: 1, dash: [5, 4])))
+                }
+            }
+            if let error {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private func tap(_ widget: MuseWidget, index: Int) async {
+        guard !busy else { return }
+        busy = true
+        error = nil
+        do {
+            try await api.respondMuseWidget(
+                sid: sid, widgetId: widget.widgetId,
+                optionIndex: index,
+                assistantMessageId: assistantMessageId)
+            chosen[widget.widgetId] = index
+        } catch {
+            self.error = error.localizedDescription
+        }
+        busy = false
+    }
+}
+
+/// Muse egress approval cards above the composer, shared by
+/// pane Chat and the Muse session view (0.177: existed only in
+/// pane Chat). Polls pending approvals every 15s.
+struct MuseApprovalsBar: View {
+    let api: APIClient
+    let sid: String
+    @State private var approvals: [MuseApproval] = []
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        Group {
+            if !approvals.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(approvals) { approval in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("授权请求")
+                                .font(.subheadline.weight(.semibold))
+                            if let purpose = approval.purpose,
+                               !purpose.isEmpty {
+                                Text(purpose).font(.footnote)
+                            }
+                            let meta = [approval.method, approval.host,
+                                        approval.path]
+                                .compactMap { $0 }
+                                .filter { !$0.isEmpty }
+                                .joined(separator: " ")
+                            if !meta.isEmpty {
+                                Text(meta)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            HStack(spacing: 8) {
+                                ForEach(approval.decisionOptions ?? [],
+                                        id: \.self) { decision in
+                                    let deny = decision.contains("deny")
+                                        || decision == "reject"
+                                    Button(approval.label(decision)) {
+                                        Task {
+                                            await decide(approval, decision)
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(deny ? .red : .accentColor)
+                                    .disabled(busy)
+                                }
+                            }
+                            if let error {
+                                Text(error).font(.caption)
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.twSecondaryBackground,
+                                    in: RoundedRectangle(cornerRadius: 16))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16)
+                                .strokeBorder(
+                                    Color.secondary.opacity(0.35)))
+                    }
+                }
+                .padding(.horizontal, 10).padding(.top, 6)
+            }
+        }
+        .task { await poll() }
+    }
+
+    private func poll() async {
+        while !Task.isCancelled {
+            if let rows = try? await api.museApprovals(sid: sid) {
+                if rows != approvals { approvals = rows }
+            }
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+        }
+    }
+
+    private func decide(_ approval: MuseApproval,
+                        _ decision: String) async {
+        guard !busy else { return }
+        busy = true
+        do {
+            try await api.decideMuseApproval(
+                sid: sid, approvalId: approval.approvalId,
+                decision: decision)
+            approvals.removeAll { $0.id == approval.id }
+        } catch let failure {
+            error = failure.localizedDescription
+        }
+        busy = false
+    }
+}

@@ -36,6 +36,21 @@ class FocusLogicTest(unittest.TestCase):
         self.assertIn("CanvasLogic", root)
         self.assertIn("LogLogic", applog)
 
+    def test_muse_widgets_render_on_both_surfaces(self):
+        # 0.177: option widgets/approvals existed only in pane
+        # Chat; Muse account sessions render in DSHChatView and
+        # showed no buttons at all on device.
+        dsh = (ROOT / "clients/ios/TmuxWeb/Views/DSHChatView.swift").read_text()
+        chat = (ROOT / "clients/ios/TmuxWeb/Views/ChatView.swift").read_text()
+        shared = (ROOT / "clients/ios/TmuxWeb/Views/ChatSharedUI.swift").read_text()
+        model = (ROOT / "clients/ios/TmuxWeb/APIClient+DSH.swift").read_text()
+        self.assertIn("struct MuseWidgetsView", shared)
+        self.assertIn("struct MuseApprovalsBar", shared)
+        self.assertIn("MuseWidgetsView(", dsh)
+        self.assertIn("MuseApprovalsBar(", dsh)
+        self.assertIn("MuseWidgetsView(", chat)
+        self.assertIn("var widgets: [MuseWidget]?", model)
+
     def test_cases_cover_shipped_bugs(self):
         self.assertTrue(CASES.exists(), "Tests/main.swift missing")
         cases = CASES.read_text()
@@ -54,6 +69,7 @@ class FocusLogicTest(unittest.TestCase):
             [swiftc, str(LOGIC),
              str(ROOT / "clients/ios/TmuxWeb/DebugLogic.swift"),
              str(ROOT / "clients/ios/TmuxWeb/InterfaceDefaults.swift"),
+             str(ROOT / "clients/ios/TmuxWeb/WidgetLogic.swift"),
              str(CASES), "-o", "/tmp/focus_test"],
             capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0,

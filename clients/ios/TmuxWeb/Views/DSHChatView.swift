@@ -559,6 +559,9 @@ struct DSHChatView: View {
                 }
                 .padding(.top, 4)
             }
+            if provider == .muse {
+                MuseApprovalsBar(api: api, sid: session.sid)
+            }
             ChatComposerView(
                 model: composer, caps: caps, draftKey: draftKey,
                 providerName: provider.rawValue,
@@ -1439,7 +1442,9 @@ private struct DSHRowView: View, Equatable {
     var onEdit: (String) -> Void = { _ in }
     var onTranslate: () -> Void = {}
 
-    private var text: String { row.text ?? "" }
+    private var text: String {
+        WidgetLogic.stripTokens(row.text ?? "")
+    }
     private var timestamp: Date? {
         ChatTimestamp.parse(row.timestampRaw)
     }
@@ -1479,6 +1484,13 @@ private struct DSHRowView: View, Equatable {
                             Divider()
                             MarkdownView(text: translation,
                                          onQuote: onQuote)
+                        }
+                        if provider == .muse,
+                           let widgets = row.widgets,
+                           !widgets.isEmpty {
+                            MuseWidgetsView(
+                                api: api, sid: sid, widgets: widgets,
+                                assistantMessageId: row.remoteId)
                         }
                         attachmentChips
                         fileChips
