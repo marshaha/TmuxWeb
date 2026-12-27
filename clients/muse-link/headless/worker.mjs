@@ -321,6 +321,20 @@ export function normalizeSessions(sessions) {
     seen.add(id);
     const row = { session_id: id, title: sessionTitle(session),
       kind: session.is_primary === true ? "main" : "side" };
+    // Read-only (peer) chats: can_send_messages=false upstream.
+    // Surface it so the server/UI can mark the row and block sends
+    // with a clear reason instead of a confusing stream failure.
+    if (session.can_send_messages === false) {
+      row.can_send_messages = false;
+      row.read_only = true;
+      if (typeof session.read_only_reason === "string"
+          && session.read_only_reason.trim()) {
+        row.read_only_reason = session.read_only_reason.trim();
+      }
+      if (typeof session.channel === "string" && session.channel.trim()) {
+        row.channel = session.channel.trim();
+      }
+    }
     const created = sessionStamp(session,
       ["created_at", "createdAt", "created"]);
     const updated = sessionStamp(session,

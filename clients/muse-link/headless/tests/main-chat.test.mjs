@@ -72,11 +72,37 @@ test("sendChat accepts the main chat non-thread ack", async () => {
   });
 });
 
-test("sendChat still rejects a non-primary non-thread ack", async () => {
+test("sendChat accepts main ack without is_primary (2026-12-27 fix)", async () => {
+  // Main Chat acks do not consistently repeat is_primary.
   const gateway = gatewayWith([], {
-    is_thread: false, is_primary: false, message_id: "x",
+    is_thread: false, message_id: "main-message",
+  });
+  const result = await clientFor(gateway).sendChat("hi", "primary");
+  assert.equal(result.sessionId, "primary");
+  assert.equal(result.messageId, "main-message");
+});
+
+test("sendSideChat stays strict: non-thread ack rejected with details", async () => {
+  const gateway = gatewayWith([], {
+    is_thread: false, message_id: "x", channel: "peer",
   });
   await assert.rejects(
-    clientFor(gateway).sendChat("hi", "not-chat"),
+    clientFor(gateway).sendSideChat("hi", "side-a"),
+    (error) => error.code === "MUSE_UNCONFIRMED_SIDE_CHAT"
+      && error.details?.expectedKind === "side"
+      && error.details?.acknowledgement?.isThread === false
+      && error.details?.acknowledgement?.channel === "peer");
+});
+
+test("sendChat rejects ack for a different session", async () => {
+  const gateway = {
+    getDeviceId: () => "node-1",
+    getAccountId: () => "personal",
+    async sendRequest() {
+      return { session_id: "other", is_thread: false, message_id: "x" };
+    },
+  };
+  await assert.rejects(
+    clientFor(gateway).sendChat("hi", "primary"),
     (error) => error.code === "MUSE_UNCONFIRMED_SIDE_CHAT");
 });

@@ -48,19 +48,40 @@
     return { gateway, nodeId };
   }
 
-  function normalizeAck(result, requestedSessionId) {
+  function normalizeAck(result, requestedSessionId, expectedKind = "any") {
     const isSideChatAck = result?.is_thread === true;
-    const isMainChatAck = result?.is_thread === false && result?.is_primary === true;
+    // Main Chat acks are non-thread and do not consistently repeat
+    // is_primary (upstream fix 2026-12-27).
+    const isMainChatAck = result?.is_thread === false;
+    const matchesChatKind = expectedKind === "side"
+      ? isSideChatAck
+      : expectedKind === "main"
+        ? isMainChatAck
+        : isSideChatAck || isMainChatAck;
     if (
       result === null ||
       typeof result !== "object" ||
-      (!isSideChatAck && !isMainChatAck) ||
+      !matchesChatKind ||
       result.session_id !== requestedSessionId
     ) {
       const error = new Error("服务端未确认目标会话；请先用 listChats 检查状态，勿直接重试");
       error.code = "MUSE_UNCONFIRMED_SIDE_CHAT";
       error.requestedSessionId = requestedSessionId;
       error.result = result;
+      error.details = {
+        requestedSessionId,
+        expectedKind,
+        acknowledgement: result && typeof result === "object"
+          ? {
+            sessionId: result.session_id ?? null,
+            messageId: result.message_id ?? null,
+            isThread: result.is_thread ?? null,
+            isPrimary: result.is_primary ?? null,
+            channel: result.channel ?? null,
+            keys: Object.keys(result).sort(),
+          }
+          : null,
+      };
       throw error;
     }
 
@@ -167,7 +188,7 @@
         requestOptions,
       );
 
-      return normalizeAck(result, sessionId);
+      return normalizeAck(result, sessionId, "side");
     }
 
     async function sendChat(text, sessionId, options = {}) {
@@ -187,11 +208,26 @@
         requestOptions,
       );
 
-      return normalizeAck(result, sessionId);
+      return normalizeAck(result, sessionId, "any");
     }
 
     async function sendSideChat(text, sessionId, options = {}) {
-      return sendChat(text, sessionId, options);
+      // Strict side-only ack: route through sendChat would accept a
+      // main (non-thread) ack for a side target.
+      assertNonEmptyString(text, "text");
+      assertNonEmptyString(sessionId, "sessionId");
+      assertObject(options, "options");
+      const { extraParams, requestOptions } = options;
+      if (requestOptions !== undefined) {
+        assertObject(requestOptions, "options.requestOptions");
+      }
+      const { gateway, nodeId } = await getContext();
+      const result = await gateway.sendRequest(
+        "chat.stream",
+        messageParams(text, sessionId, nodeId, extraParams),
+        requestOptions,
+      );
+      return normalizeAck(result, sessionId, "side");
     }
 
     async function listChats(options = {}) {

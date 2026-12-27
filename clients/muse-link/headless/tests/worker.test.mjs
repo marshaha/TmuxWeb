@@ -160,6 +160,8 @@ test("list normalizes sessions and drops junk rows", async () => {
           is_thread: false, updated_at: 200 },
         { session_id: "side-a", title: "甲", updated_at: 123 },
         { id: "side-b", name: "乙" },
+        { session_id: "peer-1", title: "对等", can_send_messages: false,
+          read_only_reason: "peer", channel: "peer" },
         { session_id: "side-a", title: "重复" },
         { title: "无 id" },
         "junk",
@@ -177,6 +179,9 @@ test("list normalizes sessions and drops junk rows", async () => {
     { session_id: "side-a", title: "甲", kind: "side",
       updated_at: 123 },
     { session_id: "side-b", title: "乙", kind: "side" },
+    { session_id: "peer-1", title: "对等", kind: "side",
+      can_send_messages: false, read_only: true,
+      read_only_reason: "peer", channel: "peer" },
   ]);
 });
 
