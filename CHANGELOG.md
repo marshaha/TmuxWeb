@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.170.0
+
+- Muse main chat 发送打通（headless vendor 增量 re-vendor，仅代码、未读未抄账号/会话文件）：新版核心 `listChats()` 同时返回 main（`is_primary:true, is_thread:false`）与 side chat，`sendChat()` 接受 main 的非 thread 回执，`listSideChats/sendSideChat` 保留 side-only 别名。此前 0.166 起 main 只列得出、发不出（旧 ack 校验只认 thread，main 发送必报未确认）；现 adapter/worker 改走 `listChats/sendChat`，worker 行标 `kind: main/side`，本地 `includePrimary` 选项退役。harness 旧副本同步同一语义（list 带 kind、send 走 sendChat）。登录文件新包版本早于本地 nodeId 适配，未取。回归：headless main-chat 用例（list 分型/别名 side-only/main ack 接受/非主非 thread 拒绝）、worker list kind 断言（修 0.166 遗留过期期望）、harness main 用例。
+
 ## 0.169.0
 
 - 设置重组（Web/iOS 同步，定版层次）：主机与连接（主机列表排序、点开单服务器下一级：agent 安装/token、WS 切换、harness 版本升级、重启恢复；联邦、隧道、导入的分享）、插件与 Bot（插件、Bots/外部机器人、Muse 账号含 daemon 开关）、会话（休眠、快照、分享链接）、Agent 调用、系统（邮件配置、版本/服务器信息、MCP 调试、日志反馈）。系统深度拆解归位，每功能一个入口，不删功能；localhost 亦有服务器详情页（harness/重启）。

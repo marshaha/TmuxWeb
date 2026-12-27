@@ -105,6 +105,32 @@ test("listSideChats 只返回非主会话的 thread，并传递归档参数", as
   });
 });
 
+test("sendChat 接受 Main Chat 的非 thread 回执", async () => {
+  const gateway = makeGateway();
+  gateway.sendRequest = async (method, params, options) => {
+    gateway.calls.push({ method, params, options });
+    return { is_thread: false, is_primary: true,
+             message_id: "main-message", session_id: params.session_id };
+  };
+  const client = createClient({ resolveContext: () => context(gateway) });
+  const result = await client.sendChat("main follow up", "primary");
+  assert.equal(result.sessionId, "primary");
+  assert.equal(result.messageId, "main-message");
+});
+
+test("listChats 返回 Main Chat 和 Side Chat，排除其他记录", async () => {
+  const sessions = [
+    { session_id: "side-a", is_thread: true, is_primary: false },
+    { session_id: "primary", is_thread: false, is_primary: true },
+    { session_id: "not-chat", is_thread: false, is_primary: false },
+  ];
+  const gateway = makeGateway(sessions);
+  const client = createClient({ resolveContext: () => context(gateway) });
+  const result = await client.listChats({ view: "active" });
+  assert.deepEqual(result.map((item) => item.session_id),
+                   ["side-a", "primary"]);
+});
+
 test("上下文在每次调用前重新解析，避免缓存旧网关", async () => {
   const firstGateway = makeGateway();
   const secondGateway = makeGateway();

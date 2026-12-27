@@ -49,13 +49,15 @@
   }
 
   function normalizeAck(result, requestedSessionId) {
+    const isSideChatAck = result?.is_thread === true;
+    const isMainChatAck = result?.is_thread === false && result?.is_primary === true;
     if (
       result === null ||
       typeof result !== "object" ||
-      result.is_thread !== true ||
+      (!isSideChatAck && !isMainChatAck) ||
       result.session_id !== requestedSessionId
     ) {
-      const error = new Error("服务端未确认目标旁聊；请先用 listSideChats 检查状态，勿直接重试");
+      const error = new Error("服务端未确认目标会话；请先用 listChats 检查状态，勿直接重试");
       error.code = "MUSE_UNCONFIRMED_SIDE_CHAT";
       error.requestedSessionId = requestedSessionId;
       error.result = result;
@@ -484,8 +486,12 @@
       return dispatchSideChat(text, sessionId, options);
     }
 
-    async function sendSideChat(text, sessionId, options = {}) {
+    async function sendChat(text, sessionId, options = {}) {
       return dispatchSideChat(text, sessionId, options);
+    }
+
+    async function sendSideChat(text, sessionId, options = {}) {
+      return sendChat(text, sessionId, options);
     }
 
     async function checkHealth(options = {}) {
@@ -499,21 +505,17 @@
       return gateway.sendRequest("vm.health", {}, requestOptions);
     }
 
-    async function listSideChats(options = {}) {
+    async function listChats(options = {}) {
       assertObject(options, "options");
 
       const {
         includePeerSideChats = true,
-        includePrimary = false,
         view,
         requestOptions,
       } = options;
 
       if (typeof includePeerSideChats !== "boolean") {
         throw new TypeError("includePeerSideChats 必须是布尔值");
-      }
-      if (typeof includePrimary !== "boolean") {
-        throw new TypeError("includePrimary 必须是布尔值");
       }
       if (view !== undefined) {
         assertNonEmptyString(view, "view");
@@ -542,11 +544,13 @@
       }
 
       return result.sessions.filter(
-        (session) =>
-          session?.is_thread === true &&
-          (session?.is_primary === false ||
-            (includePrimary && session?.is_primary === true)),
+        (session) => session?.is_thread === true || session?.is_primary === true,
       );
+    }
+
+    async function listSideChats(options = {}) {
+      const chats = await listChats(options);
+      return chats.filter((session) => session.is_primary === false);
     }
 
     async function listApprovals(options = {}) {
@@ -969,8 +973,10 @@
 
     return Object.freeze({
       createSideChat,
+      sendChat,
       sendSideChat,
       checkHealth,
+      listChats,
       listSideChats,
       listApprovals,
       getApproval,

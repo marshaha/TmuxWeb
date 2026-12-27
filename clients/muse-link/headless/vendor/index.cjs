@@ -7,7 +7,7 @@
 // createClient({credential, ingressHost, proxy}) -> {
 //   connect(), history(chatId),
 //   sendMessage(chatId, text, attachments?),
-//   createSideChat(text, attachments?), listSideChats(), probe(),
+//   createSideChat(text, attachments?), listChats(), probe(),
 //   close() }
 // attachments: [{path, filename?, mime?, kind?}] -- local files the
 // server staged (attachment store blobs); the vendored
@@ -293,11 +293,11 @@ function createClient({ credential, ingressHost, proxy } = {}) {
     async sendMessage(chatId, text, attachments) {
       const prepared = normalizeAttachments(attachments);
       await connect();
-      // sendSideChat validates before chat.stream; anything thrown
+      // sendChat validates before chat.stream; anything thrown
       // after the request leaves is ambiguous and stays post-send
       // (worker contract) unless already marked pre_send (attachment
       // preparation failures are, see prepareAttachments above).
-      return sideChat.sendSideChat(text ?? "", chatId,
+      return sideChat.sendChat(text ?? "", chatId,
         prepared.length ? { attachments: prepared } : {});
     },
     async createSideChat(text, attachments) {
@@ -306,12 +306,13 @@ function createClient({ credential, ingressHost, proxy } = {}) {
       return sideChat.createSideChat(text ?? "",
         prepared.length ? { attachments: prepared } : {});
     },
-    async listSideChats() {
+    async listChats() {
       await connect();
-      // sessions.list filtered to non-primary threads by the core;
-      // raw rows ({session_id, title?, ...}) -- the worker
-      // normalizes them before they leave the process.
-      return sideChat.listSideChats({ includePrimary: true });
+      // sessions.list filtered by the core to main chat
+      // (is_primary, non-thread) + side chats (threads); raw rows
+      // ({session_id, title?, is_primary, ...}) -- the worker
+      // normalizes them (kind main/side) before they leave.
+      return sideChat.listChats();
     },
     async probe() {
       await connect();

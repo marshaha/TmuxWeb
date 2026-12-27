@@ -34,6 +34,17 @@ system Chrome (see `plugins/muse/headless_login.py`).  The server
 drives it through `../login-worker.mjs` (identifier/OTP on stdin,
 stage/need_otp/done/error JSON lines on stdout).
 
+Main-chat support re-vendored 2026-12-27 from the owner-supplied
+`muse-side-chat-internal-headless-2026-12-27` update (code only;
+account/session files in the package were not read or copied):
+`muse-side-chat.js` gained `listChats()` (main + side) and
+`sendChat()` accepting the main chat ack (`is_primary:true,
+is_thread:false`); `listSideChats()`/`sendSideChat()` remain as
+side-only aliases.  The local `includePrimary` list option is
+retired -- the adapter calls `listChats()` and the worker tags
+rows `kind: main/side`.  `muse-headless-login.cjs` in that package
+predates the local `nodeId` divergence above and was not taken.
+
 ## Adapter contract
 
 `index.cjs` exports `createClient({credential, ingressHost, proxy})`
@@ -43,9 +54,9 @@ returning:
 |---|---|
 | `connect()` | Noise session to `ingressHost` (worker pins `hatch.metaaivm.com`); sleeping-VM HTTP 502 with cookies present → wake + token refresh + one retry |
 | `history(chatId)` | `chat.history` events with stable `id`s, in order |
-| `sendMessage(chatId, text, attachments?)` | one native user turn; `attachments` are staged local files `[{path, filename, mime, kind?}]` (small ones inline, large/HEIC via `fs.write` + `file_ref`); attachment preparation and validation errors carry `phase:"pre_send"`, anything ambiguous stays post-send (daemon must not fall back) |
+| `sendMessage(chatId, text, attachments?)` | one native user turn in a main or side chat (core `sendChat` accepts the main chat's non-thread ack); `attachments` are staged local files `[{path, filename, mime, kind?}]` (small ones inline, large/HEIC via `fs.write` + `file_ref`); attachment preparation and validation errors carry `phase:"pre_send"`, anything ambiguous stays post-send (daemon must not fall back) |
 | `createSideChat(text, attachments?)` | new side chat via fresh session UUID |
-| `listSideChats()` | `sessions.list` filtered to non-primary threads, raw rows |
+| `listChats()` | `sessions.list` filtered to main chat (`is_primary:true, is_thread:false`) + side chats (threads), raw rows; worker tags `kind: main/side` |
 | `probe()` | `vm.health` → `{state, detail}` |
 | `close()` | tear down, wipe in-memory tokens |
 
