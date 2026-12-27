@@ -150,6 +150,12 @@ check(CanvasLogic.pageDragOffset(dx: -60, dy: 80, startX: 200,
 check(CanvasLogic.pageDragOffset(dx: -60, dy: 30, startX: 200,
                                  startExcluded: false) == nil,
       "page: exactly 2:1 is not clearly horizontal")
+check(CanvasLogic.keyboardOverlap(windowHeight: 852,
+      keyboardMinY: 852) == 0, "kb hidden no overlap")
+check(CanvasLogic.keyboardOverlap(windowHeight: 852,
+      keyboardMinY: 516) == 336, "kb up overlap")
+check(CanvasLogic.keyboardOverlap(windowHeight: 852,
+      keyboardMinY: 900) == 0, "kb below window no overlap")
 check(!CanvasLogic.pageDragShouldDismiss(offset: -80)
       && CanvasLogic.pageDragShouldDismiss(offset: -81),
       "page: dismiss threshold past 80")
