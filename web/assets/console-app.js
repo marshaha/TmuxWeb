@@ -277,10 +277,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
       }
       const showState=()=>{state.waiting=harnessState.running;state.waitingSince=harnessState.running?harnessState.since:null;syncProgress();};
       if(frame.type==='state'){
-        harnessState={running:!!frame.running,since:frame.since||(frame.running?(harnessState.running?harnessState.since:Date.now()/1000):null),label:frame.label||''};
+        harnessState={running:!!frame.running,state:frame.state||'',since:frame.since||(frame.running?(harnessState.running?harnessState.since:Date.now()/1000):null),label:frame.label||''};
         if(musePane(id)){
           harnessOffline=/离线|排队/.test(harnessState.label);
           if(harnessOffline)$('status-text').textContent='Muse '+harnessState.label+'，消息将排队发送';
+          if(harnessState.state==='waiting_approval')refreshMuseApprovals();
         }
         showState();return;
       }

@@ -470,13 +470,31 @@ export function normalizeHistory(messages) {
     const role = messageRole(message);
     const text = messageText(message);
     const widgets = extractWidgets(message, rawMessageText(message));
-    if (!role || (!text && !widgets.length)) continue;
+    // Status wiring: an incomplete assistant message means a turn
+    // is in flight remotely (thinking / tool running), even with
+    // no text yet -- keep the row so the server can derive state.
+    const status = String(message.status
+      || message.payload?.status || "").toLowerCase();
+    const complete = isComplete(message);
+    const tool = message.payload?.tool || message.payload?.tool_name
+      || message.tool || null;
+    if (!role || (!text && !widgets.length
+                  && !(role === "assistant" && status && !complete))) {
+      continue;
+    }
     const row = {
       id: String(message.id ?? message.message_id
                  ?? message.event_id ?? ""),
       role, text,
     };
     if (widgets.length) row.widgets = widgets;
+    if (status) row.status = status;
+    row.complete = complete;
+    if (typeof tool === "string" && tool) row.tool = tool.slice(0, 80);
+    else if (tool && typeof tool === "object"
+             && typeof tool.name === "string") {
+      row.tool = tool.name.slice(0, 80);
+    }
     const at = sessionStamp(message,
       ["created_at", "createdAt", "timestamp", "at", "ts",
        "finished_at", "finishedAt"]);

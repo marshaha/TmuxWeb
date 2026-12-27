@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.174.0
+
+- Muse 状态真实接线核查补齐：此前只有本地发送 dispatched→running、settle→idle，授权等待/远程轮次/工具运行不反映。现单一状态模型 `_session_state`（waiting_approval > running > idle）：pending 授权数按账号缓存并 publish_state（Web 胶囊显示等待授权并立即刷新授权卡，iOS 胶囊优先等待授权）；history 未完成 assistant 消息（worker 透传 status/complete/tool，空文本状态行保留）推导 remote_running + 工具运行中/生成中标签；账号发送 sent→thinking、首 delta→生成中；state frame/_item/transcript 带 state/state_label。
+
 ## 0.173.0
 
 - Muse 授权请求卡集成（此前未集成，仅 CLI 核心有 approvals 能力）：worker 新增 approvals/approval_decide（CLI egress.approvals / egress.approval.decide，决策前只读预检、decision 必须在服务端 decision_options 内、持久授权 scope 用服务端返回的 scope 不本地编造、未确认不重发），服务端账号会话端点 GET approvals / POST approvals/{id}/decide（只读会话阻止决策、审计落账），Web/iOS 在 composer 上方渲染授权卡（用途 + method/host/path + 按 decision_options 的允许/拒绝按钮），15s 轮询待处理。

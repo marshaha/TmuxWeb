@@ -220,8 +220,9 @@ test("history normalizes roles/text and skips non-chat events", async () => {
   assert.equal(events[0].type, "history_result");
   assert.equal(events[0].chat_id, "chat-9");
   assert.deepEqual(events[0].messages, [
-    { id: "u1", role: "user", text: "问" },
-    { id: "a1", role: "assistant", text: "答" },
+    { id: "u1", role: "user", text: "问", complete: false },
+    { id: "a1", role: "assistant", text: "答",
+      status: "completed", complete: true },
   ]);
 });
 
@@ -385,4 +386,28 @@ test("approval decide reports status, unconfirmed is post_send", async () => {
     { type: "approval_decide", approval_id: "ap-1",
       decision: "allow_once", credential: {} }, badFactory));
   assert.equal(un.events[0].phase, "post_send");
+});
+
+
+test("history keeps incomplete assistant as status marker", async () => {
+  const factory = async () => ({
+    async connect() {},
+    async history() {
+      return [
+        { id: "u1", event_name: "message.user", role: "user",
+          display_text: "查一下", payload: { content: "查一下" } },
+        { id: "a1", event_name: "message.assistant", role: "assistant",
+          display_text: "",
+          payload: { content: "", status: "streaming",
+                     tool: { name: "web_search" } } },
+      ];
+    },
+    async close() {},
+  });
+  const { events } = await capture(() => runHistory(
+    { type: "history", chat_id: "chat-9", credential: {} }, factory));
+  const last = events[0].messages.at(-1);
+  assert.equal(last.status, "streaming");
+  assert.equal(last.complete, false);
+  assert.equal(last.tool, "web_search");
 });

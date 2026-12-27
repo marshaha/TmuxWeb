@@ -468,3 +468,29 @@ class ApprovalEndpointTest(TestCase):
                 "/api/muse/chats/nope/approvals/ap-1/decide",
                 json={"decision": "deny"}, headers=CHAT)
             self.assertEqual(decide.status_code, 404, decide.text)
+
+
+class SessionStateModelTest(TestCase):
+    def test_state_priority(self):
+        # Unit-level: waiting_approval > running > idle via the
+        # plugin's single _session_state model.
+        from plugins.muse.plugin import MusePlugin
+        plugin = object.__new__(MusePlugin)
+        plugin.sessions = {"s1": {"id": "s1", "mode": "account",
+                                  "account_id": "a1",
+                                  "muse_id": "m1"}}
+        plugin.approval_pending = {}
+        plugin.remote_running = set()
+        plugin.daemon_running = set()
+        plugin.running_sids = set()
+        plugin.pending = {}
+        plugin.labels = {}
+        self.assertEqual(plugin._session_state("s1")[0], "idle")
+        plugin.remote_running.add("s1")
+        plugin.labels["s1"] = "工具运行中 · web_search"
+        state, label = plugin._session_state("s1")
+        self.assertEqual(state, "running")
+        self.assertIn("工具运行中", label)
+        plugin.approval_pending["a1"] = 1
+        self.assertEqual(plugin._session_state("s1"),
+                         ("waiting_approval", "等待授权"))

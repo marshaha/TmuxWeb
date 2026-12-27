@@ -2609,6 +2609,7 @@ struct ChatView: View {
 
     /// Capsule label for ComposerShell's top edge.
     private var statusFrameText: String {
+        if !museApprovals.isEmpty { return "等待授权" }
         if agentWorking { return progressText }
         if activity == .needsAnswer { return "等待作答" }
         if isShellChatPane && !screenStatus.isEmpty {
