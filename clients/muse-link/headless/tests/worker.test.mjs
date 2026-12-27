@@ -411,3 +411,31 @@ test("history keeps incomplete assistant as status marker", async () => {
   assert.equal(last.complete, false);
   assert.equal(last.tool, "web_search");
 });
+
+test("send done carries option widgets + remote_id (no sync wait)", async () => {
+  let polls = 0;
+  const factory = async () => ({
+    async history() {
+      polls += 1;
+      if (polls === 1) return [];
+      return [{ id: "a1", event_name: "message.assistant",
+        role: "assistant",
+        display_text: "挑一个。\n[[hatch_widget:widget-1]]",
+        payload: { status: "completed", widgets: [{
+          kind: "option", widget_id: "widget-1",
+          data: JSON.stringify({ options: ["牛肉面", "麻辣烫"] }),
+          state: JSON.stringify({ version: 0, data: {} }),
+        }] } }];
+    },
+    async sendMessage() {},
+    async close() {},
+  });
+  const { code, events } = await capture(
+    () => runSend(request, factory, noSleep));
+  assert.equal(code, 0);
+  const done = events.at(-1);
+  assert.equal(done.type, "done");
+  assert.equal(done.text, "挑一个。");
+  assert.equal(done.remote_id, "a1");
+  assert.deepEqual(done.widgets[0].options, ["牛肉面", "麻辣烫"]);
+});

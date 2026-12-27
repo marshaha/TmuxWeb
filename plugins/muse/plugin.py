@@ -2466,13 +2466,23 @@ class MuseLink(Plugin):
                          == text), None)
                     if match is not None:
                         unlinked.remove(match)
-                        if widgets:
+                        changed = False
+                        if widgets and match.get("widgets") != widgets:
                             match["widgets"] = widgets
+                            changed = True
                         if remote_id:
                             match["remote_id"] = remote_id
                             known.add(remote_id)
                             by_remote[remote_id] = match
                             linked = True
+                        if changed:
+                            # Live clients must see the widget buttons
+                            # now, not on next reopen (0.175: sync
+                            # linked silently, buttons minutes late).
+                            linked = True
+                            self.publish(sid, {
+                                "type": "message",
+                                "message": dict(match)})
                         continue
                     if role == "assistant" and streaming:
                         continue  # the pending settle owns this reply
@@ -2699,6 +2709,13 @@ class MuseLink(Plugin):
                     "text_length": len(text)})
             elif kind == "done":
                 outcome["done"] = str(event.get("text") or "")
+                outcome["widgets"] = sanitize_widgets(
+                    event.get("widgets"))
+                remote_id = event.get("remote_id")
+                outcome["remote_id"] = (
+                    str(remote_id)[:256]
+                    if isinstance(remote_id, str) and remote_id
+                    else None)
             elif kind == "error":
                 outcome["error"] = event
 
@@ -2730,8 +2747,10 @@ class MuseLink(Plugin):
             return  # cancelled while the worker ran; cancel settled it
         if "done" in outcome:
             row["remote_created"] = True
-            await self._settle_entry(entry, final_text=outcome["done"],
-                                     notify=True)
+            await self._settle_entry(
+                entry, final_text=outcome["done"], notify=True,
+                widgets=outcome.get("widgets"),
+                remote_id=outcome.get("remote_id"))
         elif "error" in outcome:
             event = outcome["error"]
             detail = str(event.get("error")
@@ -3848,7 +3867,8 @@ class MuseLink(Plugin):
     # -- prompts -------------------------------------------------------------
     async def _settle_entry(self, entry, final_text=None, error=None,
                             cancelled=False, notify=False,
-                            attachments=None, save_now=True):
+                            attachments=None, save_now=True,
+                            widgets=None, remote_id=None):
         """Settle one pending entry exactly once, whoever ends it.
 
         Daemon done/error frames, a local cancel and the account
@@ -3865,11 +3885,16 @@ class MuseLink(Plugin):
         row = self.sessions.get(sid) or {}
         if error is None:
             message = {"seq": entry["seq"], "role": "assistant",
-                       "text": final_text if isinstance(final_text, str)
-                       else entry["accumulated"],
+                       "text": strip_widget_tokens(
+                           final_text if isinstance(final_text, str)
+                           else entry["accumulated"]),
                        "at": time.time(), "id": entry["id"]}
             if attachments:
                 message["attachments"] = attachments
+            if widgets:
+                message["widgets"] = widgets
+            if remote_id:
+                message["remote_id"] = remote_id
         else:
             message = {"seq": entry["seq"], "role": "assistant",
                        "text": entry["accumulated"], "at": time.time(),
