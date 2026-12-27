@@ -199,7 +199,7 @@ QuoteView(label: "加载模型…")
     /// failed used to hide the whole section silently.)
     private var interfaceProvider: String? {
         guard let provider = pane.provider,
-              InterfaceDefaults.supportsDefault(provider)
+              InterfaceDefaults.canSwitchMode(provider)
         else { return nil }
         return provider
     }

@@ -14,6 +14,16 @@ The manifest:
     description = "one line for /api/plugins"
     default_enabled = false     # true only for first-party plugins
 
+A plugin that provides a harness may declare it so the harness joins
+the default-interface catalog (a settings row on Web/iOS, no client
+update needed); disabling the plugin removes the row again:
+
+    [harness]
+    id = "my-cli"
+    label = "My CLI"
+    native_label = "原生 TUI"        # optional
+    structured_label = "结构化 Chat"  # optional
+
 and the module exposes a class (``PLUGIN`` or ``Plugin``) derived from :class:`Plugin`:
 
     from plugin_api import Plugin
@@ -172,6 +182,10 @@ class PluginSpec:
     permissions: tuple[str, ...] = ()
     error: str = ""
     display_name: str = ""
+    # Optional [harness] table: {id, label, native_label,
+    # structured_label}. When present the plugin's harness joins the
+    # default-interface catalog (settings rows on every face).
+    harness: dict = None
 
     @property
     def path(self) -> Path:
@@ -196,6 +210,9 @@ def read_manifest(directory: Path) -> PluginSpec:
     spec.entry = str(data.get("entry") or "plugin.py")
     spec.description = str(data.get("description") or "")
     spec.display_name = str(data.get("display_name") or spec.name)
+    harness = data.get("harness")
+    if isinstance(harness, dict) and harness.get("id"):
+        spec.harness = {str(k): str(v) for k, v in harness.items()}
     spec.default_enabled = bool(data.get("default_enabled", False))
     declared = data.get("permissions") or []
     spec.permissions = tuple(str(item) for item in declared) if isinstance(declared, list) else ()
@@ -386,7 +403,19 @@ class PluginManager:
                     self.paths[path] = spec.name
         self.loaded[spec.name] = instance
         self.contexts[spec.name] = context
+        self._register_harness(spec)
         self.log.info("plugin %s %s loaded", spec.name, spec.version)
+
+    def _register_harness(self, spec: PluginSpec) -> None:
+        if not spec.harness:
+            return
+        from tmuxweb import interface_modes
+        interface_modes.register_harness(
+            spec.harness.get("id", ""),
+            label=spec.harness.get("label", ""),
+            native_label=spec.harness.get("native_label", "原生 TUI"),
+            structured_label=spec.harness.get(
+                "structured_label", "结构化 Chat"))
 
     # -- things plugins register -------------------------------------------
     def permissions_of(self, name: str) -> tuple[str, ...]:
@@ -490,6 +519,8 @@ class PluginManager:
             raise PluginError(spec.error)
         if name not in self.loaded:
             self._load(spec)                 # first time: import + setup now
+        else:
+            self._register_harness(spec)     # re-enable after disable
         self.state[name] = True
         self.errors.pop(name, None)
         self._write_state()
@@ -499,6 +530,10 @@ class PluginManager:
     def disable(self, name: str) -> dict:
         if name not in {item.name for item in self.specs}:
             raise KeyError(name)
+        spec = next(item for item in self.specs if item.name == name)
+        if spec.harness:
+            from tmuxweb import interface_modes
+            interface_modes.unregister_harness(spec.harness.get("id", ""))
         self.state[name] = False
         self._write_state()
         self.log.info("plugin %s disabled", name)

@@ -229,7 +229,7 @@ struct NewSessionView: View {
             .onChange(of: agent) { _, newAgent in
                 // A one-off override belongs to the agent it was
                 // picked for; switching agent re-follows that
-                // harness's default (codex: native, no default).
+                // harness's default.
                 interfaceOverride = InterfaceDefaults
                     .supportsDefault(newAgent) ? "" : "native"
             }
@@ -237,15 +237,16 @@ struct NewSessionView: View {
     }
 
     /// 会话界面 picker: 跟随默认（显示当前默认）/ 原生 TUI /
-    /// ACP 结构化 Chat for the four default harnesses; codex
-    /// keeps the plain two-way launch picker. The ACP option
+    /// ACP 结构化 Chat for catalog harnesses (codex and plugin
+    /// rows included). The ACP option
     /// is always offered for ACP agents (Kimi/agy/Claude/
     /// codex) — gating it on the host's structured_chat
     /// report is what made ACP disappear from this dialog —
     /// and hermes keeps its gateway-send option.
     @ViewBuilder
     private var interfacePicker: some View {
-        if let harness = InterfaceDefaults.harness(agent) {
+        if let harness = interfaceDefaults.harnessRow(agent)
+            ?? InterfaceDefaults.harness(agent) {
             let canStructure = agent == "hermes" || isACPAgent
                 || supportsStructuredChat
             Picker("会话界面", selection: $interfaceOverride) {
@@ -271,9 +272,10 @@ struct NewSessionView: View {
     /// server applies its own copy of the default.
     private func loadInterfaceDefaults() async {
         guard !interfaceDefaultsLoaded else { return }
-        if let fetched = try? await api.prefs() {
+        if let fetched = try? await api.prefsWithCatalog() {
             interfaceDefaults = InterfaceDefaults(
-                raw: fetched["interface_defaults"])
+                raw: fetched.prefs["interface_defaults"],
+                catalog: fetched.catalog)
             interfaceDefaultsLoaded = true
         }
     }

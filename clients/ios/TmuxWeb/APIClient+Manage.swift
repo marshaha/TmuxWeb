@@ -202,6 +202,16 @@ extension APIClient {
         return resp.prefs ?? [:]
     }
 
+    /// Prefs plus the dynamic harness catalog (plugin harnesses
+    /// included) for the default-interface rows.
+    func prefsWithCatalog() async throws
+        -> (prefs: [String: String],
+            catalog: [InterfaceDefaults.Harness]) {
+        let resp: PrefsResponse = try await twSend(try twRequest("/api/prefs"))
+        return (resp.prefs ?? [:],
+                (resp.harnessCatalog ?? []).map(\.harness))
+    }
+
     /// PUT /api/prefs — partial update; server validates keys and
     /// enum values (layout/sidebar/preview/transfer/manual_inspect).
     /// Returns the full saved prefs.
@@ -460,6 +470,31 @@ struct CreatedShare: Decodable {
 
 struct PrefsResponse: Decodable {
     var prefs: [String: String]?
+    var harnessCatalog: [HarnessCatalogRow]?
+    enum CodingKeys: String, CodingKey {
+        case prefs
+        case harnessCatalog = "harness_catalog"
+    }
+}
+
+/// One row of the server harness_catalog (built-ins + plugin
+/// [harness] declarations) for the default-interface setting.
+struct HarnessCatalogRow: Decodable {
+    var id: String
+    var label: String?
+    var nativeLabel: String?
+    var structuredLabel: String?
+    enum CodingKeys: String, CodingKey {
+        case id, label
+        case nativeLabel = "native_label"
+        case structuredLabel = "structured_label"
+    }
+    var harness: InterfaceDefaults.Harness {
+        InterfaceDefaults.Harness(
+            id: id, label: label ?? id,
+            nativeLabel: nativeLabel ?? "原生 TUI",
+            structuredLabel: structuredLabel ?? "结构化 Chat")
+    }
 }
 
 struct ShareItem: Decodable, Identifiable, Hashable {

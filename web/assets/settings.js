@@ -24,6 +24,8 @@
   .ts-heading small{color:var(--muted,#73716b);font-size:12px;overflow-wrap:anywhere}
   .ts-form h2{margin:0;font:500 18px/1.3 Georgia,serif}
   .ts-block{padding:0 20px}
+  .ts-form{display:flex;flex-direction:column}
+  .ts-group{padding:18px 20px 2px;font-size:12px;font-weight:700;letter-spacing:.08em;color:var(--muted)}
   .ts-row{display:flex;width:100%;align-items:center;justify-content:space-between;padding:10px 0 8px;
     border:0;border-bottom:1px solid var(--line,#dddcd5);background:none;color:inherit;font:600 13px/1.4 inherit;cursor:pointer}
   .ts-row:hover{color:var(--accent,#c96442)}
@@ -217,13 +219,14 @@
 
   const MARKUP = `
   <form class="ts-form" id="ts-form">
-    <div class="ts-heading"><h2>设置</h2><small id="ts-version"></small></div>
+    <div class="ts-heading" style="order:0"><h2>设置</h2><small id="ts-version"></small></div>
 
-    <section class="ts-block">
-      <a class="ts-row ts-link" href="/hosts?from=settings"><span>服务器管理</span><span class="ts-go" aria-hidden="true"></span></a>
-      <a class="ts-row ts-link" href="/shares"><span>分享管理</span><span class="ts-go" aria-hidden="true"></span></a>
+    <div class="ts-group" style="order:1">主机与连接</div>
+    <section class="ts-block" style="order:2">
+      <a class="ts-row ts-link" href="/hosts?from=settings"><span>主机列表（排序 / 单服务器 agent·WS·harness·重启恢复）</span><span class="ts-go" aria-hidden="true"></span></a>
+      <a class="ts-row ts-link" href="/hosts?from=settings#imported-panel"><span>导入的分享</span><span class="ts-go" aria-hidden="true"></span></a>
     </section>
-    <section class="ts-block">
+    <section class="ts-block" style="order:3">
   <details id="harness-panel">
     <summary>harness管理</summary>
     <div class="harness-row"><select id="harness-host" aria-label="选择服务器"></select>
@@ -240,7 +243,7 @@
     </section>
 
 
-    <section class="ts-block">
+    <section class="ts-block" style="order:4">
       <button class="ts-row" type="button" id="ts-child-toggle" aria-expanded="false" aria-controls="ts-child-panel">
         <span>子节点：让别人接入</span>
         <span class="ts-tail"><span class="ts-hint" id="ts-child-count"></span><span class="ts-caret" aria-hidden="true"></span></span>
@@ -281,7 +284,8 @@
       </div>
     </section>
 
-    <section class="ts-block">
+        <div class="ts-group" style="order:30">系统</div>
+    <section class="ts-block" style="order:31">
       <button class="ts-row" type="button" id="ts-pw-toggle" aria-expanded="false" aria-controls="ts-pw-panel">
         <span>修改密码</span><span class="ts-caret" aria-hidden="true"></span>
       </button>
@@ -295,7 +299,7 @@
       </div>
     </section>
 
-    <section class="ts-block">
+    <section class="ts-block" style="order:5">
       <button class="ts-row" type="button" id="ts-direct-toggle" aria-expanded="false" aria-controls="ts-direct-panel">
         <span>直连地址</span><span class="ts-caret" aria-hidden="true"></span>
       </button>
@@ -317,7 +321,7 @@
       </div>
     </section>
 
-    <section class="ts-block">
+    <section class="ts-block" style="order:32">
       <button class="ts-row" type="button" id="ts-io-toggle" aria-expanded="false" aria-controls="ts-io-panel">
         <span>导入 / 导出</span><span class="ts-caret" aria-hidden="true"></span>
       </button>
@@ -352,7 +356,8 @@
       </div>
     </section>
 
-    <section class="ts-block">
+        <div class="ts-group" style="order:10">插件与 Bot</div>
+    <section class="ts-block" style="order:11">
       <button class="ts-row" type="button" id="ts-plugin-toggle" aria-expanded="false" aria-controls="ts-plugin-panel">
         <span>插件</span>
         <span class="ts-tail"><span class="ts-hint" id="ts-plugins-count"></span><span class="ts-caret" aria-hidden="true"></span></span>
@@ -362,7 +367,7 @@
       </div>
     </section>
 
-    <section class="ts-block">
+    <section class="ts-block" style="order:12">
       <button class="ts-row" type="button" id="ts-bots-toggle" aria-expanded="false" aria-controls="ts-bots-panel">
         <span>外部机器人</span>
         <span class="ts-tail"><span class="ts-hint" id="ts-bots-count"></span><span class="ts-caret" aria-hidden="true"></span></span>
@@ -393,26 +398,11 @@
           <p id="ts-bot-copy-state" role="status" class="ts-state"></p>
           <textarea id="ts-bot-access" readonly rows="5" spellcheck="false" autocomplete="off" aria-label="机器人接入说明"></textarea>
         </div>
-        <p class="ts-hint" style="margin-top:14px">发信邮箱：通知邮件从这里发出，只含请求编号，不含任务内容。<span id="ts-mail-status"></span></p>
-        <label class="ts-field">SMTP 主机
-          <input id="ts-mail-host" type="text" maxlength="200" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="smtp.163.com">
-        </label>
-        <label class="ts-field">端口（465 或 587）
-          <input id="ts-mail-port" type="number" min="1" max="65535" value="465" inputmode="numeric">
-        </label>
-        <label class="ts-field">发件地址（也是登录账号）
-          <input id="ts-mail-user" type="email" maxlength="200" autocomplete="off" placeholder="name@163.com">
-        </label>
-        <label class="ts-field">授权码
-          <input id="ts-mail-password" type="password" maxlength="200" autocomplete="new-password" placeholder="">
-        </label>
-        <div class="ts-btns"><button class="ts-btn" type="button" id="ts-mail-save">保存发信邮箱</button></div>
-        <p class="ts-state" id="ts-mail-state" role="status"></p>
       </div>
     </section>
 
 
-    <section class="ts-block">
+    <section class="ts-block" style="order:6">
       <button class="ts-row" type="button" id="ts-tunnel-toggle" aria-expanded="false" aria-controls="ts-tunnel-panel">
         <span>公网地址（零配置）</span><span class="ts-caret" aria-hidden="true"></span>
       </button>
@@ -428,7 +418,12 @@
       </div>
     </section>
 
-    <section class="ts-block">
+        <div class="ts-group" style="order:18">会话</div>
+    <section class="ts-block" style="order:19">
+      <a class="ts-row ts-link" href="/shares"><span>分享链接</span><span class="ts-go" aria-hidden="true"></span></a>
+    </section>
+    <div class="ts-group" style="order:20">外观与默认界面</div>
+    <section class="ts-block" style="order:21">
       <button class="ts-row" type="button" id="ts-theme-toggle" aria-expanded="false" aria-controls="ts-theme-panel">
         <span>主题</span>
         <span class="ts-tail"><span class="ts-hint" id="ts-theme-current"></span><span class="ts-caret" aria-hidden="true"></span></span>
@@ -450,7 +445,7 @@
       </div>
     </section>
 
-    <section class="ts-block">
+    <section class="ts-block" style="order:22">
       <div class="ts-row ts-static">
         <span>悬停预览</span>
         <span class="ts-tail">
@@ -465,7 +460,7 @@
       <p class="ts-hint" id="ts-preview-hint">鼠标在侧栏的服务器或「最近」一行上停多久，才弹出最后一条消息。手机没有悬停，默认关闭。</p>
     </section>
 
-    <section class="ts-block">
+    <section class="ts-block" style="order:23">
       <div class="ts-row ts-static">
         <span>侧栏</span>
         <span class="ts-tail">
@@ -476,29 +471,32 @@
       <p class="ts-hint" id="ts-sidebar-hint">关闭时每次进控制台都从会话列表开始；开启后每个 pane 记住自己上次是会话列表还是文件面板（含目录）。</p>
     </section>
 
-    <section class="ts-block">
-      <div class="ts-row ts-static"><span>默认界面</span></div>
+    <section class="ts-block" style="order:24">
+      <div class="ts-row ts-static"><span>默认会话界面</span></div>
       <p class="ts-hint">新建会话时每个 harness 默认用哪种界面；新建时仍可单次覆盖。Hermes 两种都保留终端，只切换普通消息的发送方式（斜杠命令仍走终端）。</p>
-      <label class="ts-row ts-static" for="ts-interface-claude"><span>Claude Code</span>
-        <span class="ts-tail"><select class="ts-select" id="ts-interface-claude" data-interface-default="claude" aria-label="Claude Code 默认界面">
-          <option value="native">原生 TUI</option><option value="structured">结构化</option>
-        </select></span></label>
-      <label class="ts-row ts-static" for="ts-interface-kimi"><span>Kimi</span>
-        <span class="ts-tail"><select class="ts-select" id="ts-interface-kimi" data-interface-default="kimi" aria-label="Kimi 默认界面">
-          <option value="native">原生 TUI</option><option value="structured">结构化</option>
-        </select></span></label>
-      <label class="ts-row ts-static" for="ts-interface-agy"><span>Antigravity (agy)</span>
-        <span class="ts-tail"><select class="ts-select" id="ts-interface-agy" data-interface-default="agy" aria-label="Antigravity 默认界面">
-          <option value="native">原生 TUI</option><option value="structured">结构化</option>
-        </select></span></label>
-      <label class="ts-row ts-static" for="ts-interface-hermes"><span>Hermes</span>
-        <span class="ts-tail"><select class="ts-select" id="ts-interface-hermes" data-interface-default="hermes" aria-label="Hermes 默认发送方式">
-          <option value="native">终端发送</option><option value="structured">网关发送</option>
-        </select></span></label>
+      <div id="ts-interface-rows"></div>
       <p class="ts-state" id="ts-interface-state" role="status"></p>
     </section>
 
-    <div class="ts-actions">
+    <section class="ts-block" style="order:33">
+      <div class="ts-row ts-static"><span>邮件配置</span></div>
+        <p class="ts-hint" style="margin-top:14px">发信邮箱：通知邮件从这里发出，只含请求编号，不含任务内容。<span id="ts-mail-status"></span></p>
+        <label class="ts-field">SMTP 主机
+          <input id="ts-mail-host" type="text" maxlength="200" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="smtp.163.com">
+        </label>
+        <label class="ts-field">端口（465 或 587）
+          <input id="ts-mail-port" type="number" min="1" max="65535" value="465" inputmode="numeric">
+        </label>
+        <label class="ts-field">发件地址（也是登录账号）
+          <input id="ts-mail-user" type="email" maxlength="200" autocomplete="off" placeholder="name@163.com">
+        </label>
+        <label class="ts-field">授权码
+          <input id="ts-mail-password" type="password" maxlength="200" autocomplete="new-password" placeholder="">
+        </label>
+        <div class="ts-btns"><button class="ts-btn" type="button" id="ts-mail-save">保存发信邮箱</button></div>
+        <p class="ts-state" id="ts-mail-state" role="status"></p>
+    </section>
+    <div class="ts-actions" style="order:99">
       <button class="ts-btn danger" type="button" id="ts-logout">退出登录</button>
       <button class="ts-btn" type="button" id="ts-close">关闭</button>
     </div>
@@ -935,18 +933,27 @@
   // ------------------------------------------------- 每 harness 默认界面
   // prefs key interface_defaults 存 JSON 字符串，如
   // {"claude":"structured","hermes":"native"}；没设过的 harness 用原生。
-  const INTERFACE_HARNESSES = ['claude', 'kimi', 'agy', 'hermes'];
-  let interfaceDefaults = { claude: 'native', kimi: 'native', agy: 'native', hermes: 'native' };
+  // Rows come from the server harness_catalog (built-ins + plugin
+  // [harness] declarations); this fallback only covers first paint.
+  let interfaceCatalog = [
+    { id: 'claude', label: 'Claude Code', native_label: '原生 TUI', structured_label: 'ACP 结构化 Chat' },
+    { id: 'codex', label: 'Codex', native_label: '原生 TUI', structured_label: '结构化 Chat' },
+    { id: 'kimi', label: 'Kimi', native_label: '原生 TUI', structured_label: 'ACP 结构化 Chat' },
+    { id: 'agy', label: 'Antigravity (agy)', native_label: '原生 TUI', structured_label: 'ACP 结构化 Chat' },
+    { id: 'hermes', label: 'Hermes', native_label: '终端发送', structured_label: '网关发送' },
+  ];
+  let interfaceDefaults = {};
   let interfaceWrites = 0;
 
   function parseInterfaceDefaults(raw) {
-    const out = { claude: 'native', kimi: 'native', agy: 'native', hermes: 'native' };
+    const out = {};
+    for (const row of interfaceCatalog) out[row.id] = 'native';
     let data = raw;
     if (typeof raw === 'string' && raw.trim()) {
       try { data = JSON.parse(raw); } catch { return out; }
     }
     if (data && typeof data === 'object') {
-      for (const name of INTERFACE_HARNESSES) {
+      for (const { id: name } of interfaceCatalog) {
         if (data[name] === 'native' || data[name] === 'structured') out[name] = data[name];
       }
     }
@@ -954,9 +961,19 @@
   }
 
   function paintInterfaceDefaults() {
-    for (const name of INTERFACE_HARNESSES) {
-      const select = $('ts-interface-' + name);
-      if (select) select.value = interfaceDefaults[name];
+    const box = $('ts-interface-rows');
+    if (!box) return;
+    box.innerHTML = interfaceCatalog.map(row => `
+      <label class="ts-row ts-static" for="ts-interface-${esc(row.id)}"><span>${esc(row.label || row.id)}</span>
+        <span class="ts-tail"><select class="ts-select" id="ts-interface-${esc(row.id)}" data-interface-default="${esc(row.id)}" aria-label="${esc(row.label || row.id)} 默认界面">
+          <option value="native">${esc(row.native_label || '原生 TUI')}</option><option value="structured">${esc(row.structured_label || '结构化 Chat')}</option>
+        </select></span></label>`).join('');
+    for (const row of interfaceCatalog) {
+      const select = $('ts-interface-' + row.id);
+      if (select) {
+        select.value = interfaceDefaults[row.id] || 'native';
+        select.addEventListener('change', () => saveInterfaceDefault(row.id, select.value));
+      }
     }
   }
 
@@ -967,6 +984,9 @@
       const data = await api('/api/prefs');
       // 读取期间用户已经改过：别用旧响应盖掉他的选择
       if (writes !== interfaceWrites) return;
+      if (Array.isArray(data.harness_catalog) && data.harness_catalog.length) {
+        interfaceCatalog = data.harness_catalog;
+      }
       interfaceDefaults = parseInterfaceDefaults((data.prefs || {}).interface_defaults);
       paintInterfaceDefaults();
       window.dispatchEvent(new CustomEvent('tmuxweb:interface-defaults',
@@ -980,7 +1000,7 @@
   }
 
   async function saveInterfaceDefault(name, value) {
-    if (!INTERFACE_HARNESSES.includes(name)) return;
+    if (!interfaceCatalog.some(row => row.id === name)) return;
     if (value !== 'native' && value !== 'structured') return;
     interfaceWrites += 1;
     interfaceDefaults = { ...interfaceDefaults, [name]: value };
@@ -1909,10 +1929,7 @@
     $('ts-transfer-direct').addEventListener('click', () => toggleTransferDirect());
     $('ts-sidebar-memory').addEventListener('click', () => toggleSidebarMemory());
     $('ts-preview-delay').addEventListener('change', event => savePreviewDelay(event.target.value));
-    for (const select of dialog.querySelectorAll('[data-interface-default]')) {
-      select.addEventListener('change', event =>
-        saveInterfaceDefault(event.target.dataset.interfaceDefault, event.target.value));
-    }
+    // interface rows bind their own change handler on paint (dynamic catalog)
   window.addEventListener('storage', event => {
     if (event.key !== 'tmux-manual-inspect') return;
     inspectWrites++;

@@ -19,28 +19,44 @@ struct InterfaceDefaults: Equatable {
         }
     }
 
-    static let harnesses: [Harness] = [
+    /// Built-in catalog; the server harness_catalog (built-ins +
+    /// plugin [harness] declarations) replaces it at load time so
+    /// a plugin harness appears without an app update.
+    static let builtinHarnesses: [Harness] = [
         // Structured = the ACP structured Chat (interface_mode
         // "structured" on create); named ACP in the picker so
         // the TUI/ACP choice reads as such, not a bare 结构化.
         Harness(id: "claude", label: "Claude Code",
                 nativeLabel: "原生 TUI", structuredLabel: "ACP 结构化 Chat"),
+        Harness(id: "codex", label: "Codex",
+                nativeLabel: "原生 TUI", structuredLabel: "结构化 Chat"),
         Harness(id: "kimi", label: "Kimi",
                 nativeLabel: "原生 TUI", structuredLabel: "ACP 结构化 Chat"),
-        Harness(id: "agy", label: "Agy",
+        Harness(id: "agy", label: "Antigravity (agy)",
                 nativeLabel: "原生 TUI", structuredLabel: "ACP 结构化 Chat"),
         Harness(id: "hermes", label: "Hermes",
                 nativeLabel: "终端发送", structuredLabel: "网关发送"),
     ]
 
+    static var harnesses: [Harness] { builtinHarnesses }
+
     static func harness(_ id: String) -> Harness? {
         harnesses.first(where: { $0.id == id })
     }
 
-    /// Only the four harnesses with a default; codex/shell
-    /// creates keep their explicit picker / no picker.
+    /// Built-in harnesses with a default (plugin rows join via
+    /// the loaded catalog instance).
     static func supportsDefault(_ agent: String) -> Bool {
         harness(agent) != nil
+    }
+
+    /// Harnesses with a live in-session mode-switch endpoint.
+    /// Codex/plugin harnesses carry a new-session default only.
+    static let modeSwitchAgents: Set<String> =
+        ["claude", "kimi", "agy", "hermes"]
+
+    static func canSwitchMode(_ agent: String) -> Bool {
+        modeSwitchAgents.contains(agent)
     }
 
     /// Agents whose structured mode is an ACP structured Chat
@@ -55,30 +71,40 @@ struct InterfaceDefaults: Equatable {
     }
 
     private var modes: [String: String]
+    /// Rows to render: server catalog when loaded, else built-ins.
+    var catalog: [Harness]
 
-    init(modes: [String: String] = [:]) {
+    init(modes: [String: String] = [:],
+         catalog: [Harness] = InterfaceDefaults.builtinHarnesses) {
+        self.catalog = catalog.isEmpty
+            ? Self.builtinHarnesses : catalog
         var filled: [String: String] = [:]
-        for harness in Self.harnesses {
+        for harness in self.catalog {
             filled[harness.id] = modes[harness.id] == "structured"
                 ? "structured" : "native"
         }
         self.modes = filled
     }
 
+    func harnessRow(_ agent: String) -> Harness? {
+        catalog.first(where: { $0.id == agent })
+    }
+
     /// Parse the prefs JSON string; anything malformed or
     /// unknown degrades to native per harness, never throws.
-    init(raw: String?) {
+    init(raw: String?,
+         catalog: [Harness] = InterfaceDefaults.builtinHarnesses) {
         var parsed: [String: String] = [:]
         if let raw, let data = raw.data(using: .utf8),
            let object = try? JSONSerialization.jsonObject(with: data),
            let dict = object as? [String: Any] {
-            for harness in Self.harnesses {
+            for harness in catalog {
                 if let mode = dict[harness.id] as? String {
                     parsed[harness.id] = mode
                 }
             }
         }
-        self.init(modes: parsed)
+        self.init(modes: parsed, catalog: catalog)
     }
 
     func mode(for agent: String) -> String {
@@ -88,11 +114,11 @@ struct InterfaceDefaults: Equatable {
     func setting(_ agent: String, to mode: String) -> InterfaceDefaults {
         var next = modes
         next[agent] = mode == "structured" ? "structured" : "native"
-        return InterfaceDefaults(modes: next)
+        return InterfaceDefaults(modes: next, catalog: catalog)
     }
 
     /// Canonical JSON string for PUT /api/prefs (sorted keys,
-    /// all four harnesses explicit so other faces agree).
+    /// every catalog harness explicit so other faces agree).
     var jsonString: String {
         guard let data = try? JSONSerialization.data(
             withJSONObject: modes, options: [.sortedKeys]),

@@ -53,6 +53,7 @@ class FocusLogicTest(unittest.TestCase):
         proc = subprocess.run(
             [swiftc, str(LOGIC),
              str(ROOT / "clients/ios/TmuxWeb/DebugLogic.swift"),
+             str(ROOT / "clients/ios/TmuxWeb/InterfaceDefaults.swift"),
              str(CASES), "-o", "/tmp/focus_test"],
             capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0,

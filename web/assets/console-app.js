@@ -134,14 +134,17 @@ import {marked} from '/assets/marked.esm.js?v=1';
   // 每 harness 默认界面（设置页存 prefs interface_defaults 的 JSON 字符串）：
   // 新建会话默认沿用、可单次覆盖；这里只缓存一份，打开新建对话框时再读一次，
   // 设置页改完也会发 tmuxweb:interface-defaults 事件过来。不新增轮询。
-  const INTERFACE_HARNESSES=['claude','kimi','agy','hermes'];
-  const INTERFACE_NAMES={claude:'Claude Code',kimi:'Kimi',agy:'Antigravity',hermes:'Hermes'};
+  let INTERFACE_HARNESSES=['claude','codex','kimi','agy','hermes'];
+  // Harnesses with a live mode-switch endpoint; codex/plugin rows only
+  // carry a new-session default, no in-session switch.
+  const MODE_SWITCH_HARNESSES=['claude','kimi','agy','hermes'];
+  const INTERFACE_NAMES={claude:'Claude Code',codex:'Codex',kimi:'Kimi',agy:'Antigravity',hermes:'Hermes'};
   function interfaceModeLabel(provider,mode){
     if(provider==='hermes')return mode==='structured'?'网关发送':'终端发送';
     return mode==='structured'?'结构化':'原生 TUI';}
-  let interfaceDefaults={claude:'native',kimi:'native',agy:'native',hermes:'native'};
+  let interfaceDefaults={claude:'native',codex:'native',kimi:'native',agy:'native',hermes:'native'};
   function parseInterfaceDefaults(raw){
-    const out={claude:'native',kimi:'native',agy:'native',hermes:'native'};
+    const out={};for(const name of INTERFACE_HARNESSES)out[name]='native';
     let data=raw;
     if(typeof raw==='string'&&raw.trim()){try{data=JSON.parse(raw);}catch{return out;}}
     if(data&&typeof data==='object')for(const name of INTERFACE_HARNESSES)
@@ -153,6 +156,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if($('session-dialog')?.open)syncAgentHint();}
   async function loadInterfaceDefaults(){
     try{const data=await api('/api/prefs');
+      if(Array.isArray(data?.harness_catalog)&&data.harness_catalog.length){
+        INTERFACE_HARNESSES=data.harness_catalog.map(row=>row.id);
+        for(const row of data.harness_catalog)INTERFACE_NAMES[row.id]=row.label||row.id;}
       applyInterfaceDefaults((data&&data.prefs||{}).interface_defaults);}catch{/* 用缓存的默认 */}}
   globalThis.addEventListener?.('tmuxweb:interface-defaults',event=>applyInterfaceDefaults(event.detail));
   // 当前会话的界面模式显示：knownInterfaceModes 是最近一次 GET/POST 确认的模式，
@@ -171,7 +177,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         refreshInterfaceModeDisplay(pane.id);}}
   async function refreshInterfaceModeDisplay(id){
     const pane=state.panes.find(p=>p.id===id),provider=pane?.provider;
-    if(!INTERFACE_HARNESSES.includes(provider))return;
+    if(!MODE_SWITCH_HARNESSES.includes(provider))return;
     try{const info=await api(`/api/panes/${encodeURIComponent(id)}/${provider}-mode`);
       if(state.selected!==id)return;
       if(info&&(info.mode==='native'||info.mode==='structured'))
@@ -3080,9 +3086,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(!(data.agents||[]).length){const option=document.createElement('option');option.value='';option.disabled=true;
         option.textContent='这台主机没检测到 agent';select.appendChild(option);}
     }catch(error){select.dataset.count='0';}}
-  // 会话界面选择：claude/kimi/agy/hermes 默认「沿用默认」（设置页的每 harness
-  // 默认，提交 interface_mode:""），选原生/结构化即单次覆盖；codex 没有默认
-  // 界面设置，保留原终端/结构化 Chat 二选一（structured_chat）。
+  // 会话界面选择：目录内 harness（含 codex 与插件新增）默认「沿用默认」
+  // （设置页的每 harness 默认，提交 interface_mode:""），选原生/结构化即
+  // 单次覆盖。
   function syncAgentHint(){
     $('session-bot-tools').hidden=$('session-bot').value!=='new'||$('session-agent').value!=='hermes';
     const select=$('session-agent');const option=select.options[select.selectedIndex];
@@ -3167,11 +3173,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
           ($('session-args-field').hidden || !$('session-args').value.trim())?{trust_workspace:true}:{}),
         agent,agent_args:$('session-args-field').hidden?'':$('session-args').value.trim(),
         // "" = 沿用设置页的每 harness 默认；native/structured = 本次覆盖。
-        // structured_chat 只留给没有默认界面设置的 codex 旧路径。
         interface_mode:INTERFACE_HARNESSES.includes(agent)&&!$('session-kimi-mode').hidden
           ?$('session-kimi-chat').value:'',
-        structured_chat:agent==='codex'&&!$('session-kimi-mode').hidden &&
-          $('session-kimi-chat').value==='acp'})});
+        structured_chat:false})});
       state.treeOpen.add(hostId);if(result.session&&result.session.session)state.treeOpen.add(`${hostId}/${result.session.session}`);
       $('session-dialog').close();
       const fresh=result.panes?.[0];
@@ -3335,7 +3339,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     document.querySelector('#model-menu [data-chat-interface-note]')?.remove();
     const pane=state.panes.find(p=>p.id===id);
     const provider=pane?.provider;
-    if(!open||!INTERFACE_HARNESSES.includes(provider))return;
+    if(!open||!MODE_SWITCH_HARNESSES.includes(provider))return;
     const url=`/api/panes/${encodeURIComponent(id)}/${provider}-mode`;
     let info=null,error=null;
     try{info=await api(url);}catch(e){error=e;}

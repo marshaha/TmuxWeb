@@ -63,47 +63,30 @@ struct SettingsView: View {
                     }
                 }
             }
-            Section("功能") {
-                // Moved out of the sidebar … menu (lower-frequency
-                // destinations belong in Settings).
+            // Settings hierarchy (2026-12-27 定版): 主机与连接 /
+            // 插件与 Bot / 会话 / Agent 调用 / 系统, one entry
+            // per feature; 系统深度拆解 into these groups and
+            // each server's detail page.
+            Section("主机与连接") {
                 NavigationLink {
-                    AdminView(api: api)
+                    AdminView(api: api, group: .hosts)
                 } label: {
-                    Label("主机与系统", systemImage: "server.rack")
-                }
-                NavigationLink {
-                    AdminDeepView(api: api)
-                } label: {
-                    Label("系统深度", systemImage: "wrench.and.screwdriver")
-                }
-                NavigationLink {
-                    AdminView(api: api, initialSection: .sleep)
-                        .navigationTitle("会话休眠")
-                        .navigationBarTitleDisplayMode(.inline)
-                } label: {
-                    Label("会话休眠", systemImage: "moon.zzz")
-                }
-                NavigationLink {
-                    AdminView(api: api, initialSection: .snapshots)
-                        .navigationTitle("对话快照与恢复")
-                        .navigationBarTitleDisplayMode(.inline)
-                } label: {
-                    Label("对话快照", systemImage: "clock.arrow.circlepath")
+                    Label("主机 / 联邦 / 隧道",
+                          systemImage: "server.rack")
                 }
                 NavigationLink {
                     ImportedChatsView(api: api)
                 } label: {
-                    Label("导入的分享", systemImage: "square.and.arrow.down")
+                    Label("导入的分享",
+                          systemImage: "square.and.arrow.down")
                 }
+            }
+            Section("插件与 Bot") {
                 NavigationLink {
-                    AgentsView(api: api, paneId: nil)
+                    AdminView(api: api, group: .plugins)
                 } label: {
-                    Label("Agent 调用", systemImage: "arrow.triangle.branch")
-                }
-                NavigationLink {
-                    SharesView(api: api)
-                } label: {
-                    Label("分享链接", systemImage: "link")
+                    Label("插件 / 外部机器人 / 委派",
+                          systemImage: "puzzlepiece.extension")
                 }
                 NavigationLink {
                     BotsView(api: api, hosts: [],
@@ -130,19 +113,47 @@ struct SettingsView: View {
                         syncPrefs(["muse_daemon_hosts": value])
                     }))
                     .disabled(!prefsLoaded)
+            }
+            Section("会话") {
                 NavigationLink {
-                    LogFeedbackView(api: api)
+                    AdminView(api: api, group: .sessions)
                 } label: {
-                    Label("日志反馈", systemImage: "doc.text.magnifyingglass")
+                    Label("会话休眠 / 对话快照",
+                          systemImage: "moon.zzz")
+                }
+                NavigationLink {
+                    SharesView(api: api)
+                } label: {
+                    Label("分享链接", systemImage: "link")
                 }
                 NavigationLink {
                     ShareGuestView(serverURL: api.config.baseURL)
                 } label: {
-                    Label("打开分享链接", systemImage: "link.badge.plus")
+                    Label("打开分享链接",
+                          systemImage: "link.badge.plus")
                 }
             }
-            Section {
-                DisclosureGroup("服务器信息") {
+            Section("Agent 调用") {
+                NavigationLink {
+                    AgentsView(api: api, paneId: nil)
+                } label: {
+                    Label("Agent 调用",
+                          systemImage: "arrow.triangle.branch")
+                }
+            }
+            Section("系统") {
+                NavigationLink {
+                    AdminDeepView(api: api, scope: .mail)
+                } label: {
+                    Label("邮件配置", systemImage: "envelope")
+                }
+                NavigationLink {
+                    LogFeedbackView(api: api)
+                } label: {
+                    Label("日志反馈",
+                          systemImage: "doc.text.magnifyingglass")
+                }
+                DisclosureGroup("服务器信息 / 版本") {
                 LabeledContent("地址", value: api.config.baseURL.absoluteString)
                 LabeledContent("凭据类型",
                                value: api.config.usesToken ? "API token" : "登录密码")
@@ -188,7 +199,7 @@ struct SettingsView: View {
                 Text("与 Web 控制台共用同一偏好，切换会同步到服务器（/api/prefs）。")
             }
             Section {
-                ForEach(InterfaceDefaults.harnesses) { harness in
+                ForEach(interfaceDefaults.catalog) { harness in
                     InterfaceDefaultRow(
                         harness: harness,
                         mode: interfaceDefaults.mode(for: harness.id),
@@ -219,7 +230,7 @@ struct SettingsView: View {
                         PerfProbe.setEnabled(perfProbe)
                     }
             } header: {
-                Text("诊断")
+                Text("系统诊断")
             } footer: {
                 Text("默认关闭。开启后每 10 秒把帧率直方图、卡顿、输入延迟、body 次数和内存写入日志（不记消息内容），复现卡顿后到「日志反馈」一键上传。")
             }
@@ -265,7 +276,7 @@ struct SettingsView: View {
                     }
                 }
             } header: {
-                Text("远程调试（MCP）")
+                Text("系统 · MCP 调试")
             } footer: {
                 Text("默认关闭，每次启动 App 都回到关闭，需手动开启。开启后在本机 8765 端口提供只读调试接口（状态/日志/性能/网络/截图），仅接受 Tailscale tailnet 来源（100.64.0.0/10、fd7a:115c:a1e0::/48）且必须带上面的 Bearer token；局域网与公网来源一律拒绝。截图包含当前屏幕内容，只给可信的调试端。随时关闭开关即停监听、断开现有连接、终止在途请求，端口随即不可达。token 只存本机 Keychain，轮换后旧 token 立即失效。")
             }
@@ -541,7 +552,9 @@ struct SettingsView: View {
         } catch {
             self.error = error.localizedDescription
         }
-        if let fetched = try? await api.prefs() {
+        if let loaded = try? await api.prefsWithCatalog() {
+            let fetched = loaded.prefs
+            let catalog = loaded.catalog
             prefs = fetched
             prefsLoaded = true
             // Server theme wins on load (another device may have set it).
@@ -554,7 +567,8 @@ struct SettingsView: View {
                 AppLayout.stored = layout
             }
             interfaceDefaults = InterfaceDefaults(
-                raw: fetched["interface_defaults"])
+                raw: fetched["interface_defaults"],
+                catalog: catalog)
         }
         if let current = try? await api.version() {
             version = current

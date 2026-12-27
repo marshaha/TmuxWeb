@@ -121,7 +121,9 @@ class DebugServerTest(unittest.TestCase):
                           "#614 executes the cases")
         proc = subprocess.run(
             [swiftc, str(IOS / "FocusLogic.swift"),
-             str(LOGIC), str(CASES), "-o", "/tmp/debug_test"],
+             str(LOGIC),
+             str(IOS / "InterfaceDefaults.swift"),
+             str(CASES), "-o", "/tmp/debug_test"],
             capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0,
                          proc.stdout + proc.stderr)
