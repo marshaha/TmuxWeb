@@ -30,7 +30,7 @@ App 内置只读 debug server（默认关），本目录是它的 stdio MCP 封�
 }
 ```
 
-可选 `TMUXWEB_IOS_DEBUG_PORT`（默认 8765）、
+可选 `TMUXWEB_IOS_DEBUG_PORT`（默认 8765；App 设置 → 系统 · MCP 调试端口可配避冲突，此处对齐）、
 `TMUXWEB_IOS_DEBUG_TIMEOUT_MS`（默认 10000）。
 
 ## 工具（全部只读 GET）

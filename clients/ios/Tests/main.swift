@@ -383,6 +383,33 @@ check(DebugLogic.rotatedToken(current: dbgToken) {
 check(DebugLogic.rotatedToken(current: nil) { "short" }
       == nil,
       "debug: short token rejected")
+// Port configurable + token persistent (0.181.0).
+check(DebugLogic.validatedPort("8765") == 8765
+      && DebugLogic.validatedPort(" 9000 ") == 9000
+      && DebugLogic.validatedPort("1024") == 1024
+      && DebugLogic.validatedPort("65535") == 65535,
+      "debug: valid ports accepted")
+check(DebugLogic.validatedPort("1023") == nil
+      && DebugLogic.validatedPort("65536") == nil
+      && DebugLogic.validatedPort("0") == nil
+      && DebugLogic.validatedPort("08765") == nil
+      && DebugLogic.validatedPort("87a65") == nil
+      && DebugLogic.validatedPort("") == nil
+      && DebugLogic.validatedPort("-1") == nil,
+      "debug: invalid ports rejected")
+check(DebugLogic.resolvedPort(stored: 0)
+        == DebugLogic.defaultPort
+      && DebugLogic.resolvedPort(stored: 99999)
+        == DebugLogic.defaultPort
+      && DebugLogic.resolvedPort(stored: 9001) == 9001,
+      "debug: stored port resolved with fallback")
+check(DebugLogic.tokenDecision(existing: dbgToken)
+        == .keepExisting
+      && DebugLogic.tokenDecision(existing: nil)
+        == .generate
+      && DebugLogic.tokenDecision(existing: "short")
+        == .generate,
+      "debug: existing token never refreshed")
 
 
 // 13. Remote-debug bounds (0.165.0, peer review):

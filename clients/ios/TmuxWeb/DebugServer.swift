@@ -4,7 +4,7 @@ import Security
 import UIKit
 
 /// In-app remote-debug server (0.164.0): read-only HTTP on
-/// port 8765 for tailnet debugging from an MCP client
+/// a configurable port (default 8765) for tailnet debugging from an MCP client
 /// (clients/ios-debug-mcp). Default OFF — no listener, no
 /// observers, no cost until Settings → 诊断 turns it on.
 /// When on, every request passes DebugLogic.authorize:
@@ -26,6 +26,8 @@ final class DebugServer {
     private let queue = DispatchQueue(label: "tmuxweb.debug")
     private let lock = NSLock()
     private var listener: NWListener?
+    private var boundPort: UInt16?
+    private var lastError: String?
     private var startedAt: Date?
     private var served = 0
     private var rejected = 0
@@ -49,6 +51,36 @@ final class DebugServer {
         return listener != nil
     }
 
+    /// Port the listener actually bound (nil when off
+    /// or failed, e.g. conflict) + last start error,
+    /// surfaced in Settings instead of silent refusal.
+    var status: (boundPort: UInt16?, error: String?) {
+        lock.lock(); defer { lock.unlock() }
+        return (boundPort, lastError)
+    }
+
+    static var configuredPort: UInt16 {
+        DebugLogic.resolvedPort(stored:
+            UserDefaults.standard.integer(
+                forKey: DebugLogic.portDefaultsKey))
+    }
+
+    /// Persist a new port; restart the listener in
+    /// place when on. Returns false on invalid input.
+    @discardableResult
+    func setPort(_ raw: String) -> Bool {
+        guard let port = DebugLogic.validatedPort(raw)
+        else { return false }
+        UserDefaults.standard.set(
+            Int(port), forKey: DebugLogic.portDefaultsKey)
+        AppLog.log("debug", "port set to \(port)")
+        if Self.enabledFlag {
+            stop()
+            start()
+        }
+        return true
+    }
+
     static var enabledFlag: Bool {
         UserDefaults.standard.bool(
             forKey: DebugLogic.enabledDefaultsKey)
@@ -56,14 +88,77 @@ final class DebugServer {
 
     // MARK: - token (Keychain; never logged)
 
-    static func token() -> String? {
-        Keychain.get(DebugLogic.tokenKeychainAccount)
+    /// Token persistence: Keychain first, verified by
+    /// read-back. Sideloaded/unsigned installs can lose
+    /// Keychain access (entitlement), which previously
+    /// made every enable mint a fresh token — fall back
+    /// to an app-container file with data protection so
+    /// the token survives toggles/relaunches/updates
+    /// until the user explicitly rotates it.
+    private static var tokenFallbackURL: URL? {
+        FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask).first?
+            .appendingPathComponent("debug-token")
     }
 
+    static func token() -> String? {
+        if let stored = Keychain.get(
+            DebugLogic.tokenKeychainAccount),
+           !stored.isEmpty { return stored }
+        guard let url = tokenFallbackURL,
+              let raw = try? String(
+                contentsOf: url, encoding: .utf8)
+        else { return nil }
+        let trimmed = raw.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static var tokenCreatedAt: Date? {
+        let stamp = UserDefaults.standard.double(
+            forKey: DebugLogic.tokenCreatedDefaultsKey)
+        return stamp > 0
+            ? Date(timeIntervalSince1970: stamp) : nil
+    }
+
+    private static func storeToken(_ value: String) {
+        let inKeychain = Keychain.set(
+            value, for: DebugLogic.tokenKeychainAccount)
+            && Keychain.get(
+                DebugLogic.tokenKeychainAccount) == value
+        if inKeychain {
+            if let url = tokenFallbackURL {
+                try? FileManager.default
+                    .removeItem(at: url)
+            }
+        } else if let url = tokenFallbackURL {
+            try? FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try? value.write(
+                to: url, atomically: true,
+                encoding: .utf8)
+            try? FileManager.default.setAttributes(
+                [.protectionKey:
+                    FileProtectionType
+                        .completeUntilFirstUserAuthentication],
+                ofItemAtPath: url.path)
+            AppLog.log("debug",
+                "keychain unavailable, token kept "
+                + "in app container")
+        }
+        UserDefaults.standard.set(
+            Date().timeIntervalSince1970,
+            forKey: DebugLogic.tokenCreatedDefaultsKey)
+    }
+
+    /// Never refreshes an existing token.
     @discardableResult
     static func ensureToken() -> String? {
-        if let existing = token(), !existing.isEmpty {
-            return existing
+        if DebugLogic.tokenDecision(existing: token())
+            == .keepExisting {
+            return token()
         }
         return rotateToken()
     }
@@ -74,8 +169,7 @@ final class DebugServer {
             current: token(), generate: generateToken) else {
             return nil
         }
-        Keychain.set(fresh,
-                     for: DebugLogic.tokenKeychainAccount)
+        storeToken(fresh)
         // Rotation disconnects old connections: live
         // sockets (possibly authenticated with the old
         // token) are cancelled and in-flight work is
@@ -125,22 +219,43 @@ final class DebugServer {
         lock.lock()
         guard listener == nil else { lock.unlock(); return }
         lock.unlock()
+        let wanted = Self.configuredPort
         guard let port = NWEndpoint.Port(
-            rawValue: DebugLogic.port),
+            rawValue: wanted),
               let listener = try? NWListener(
                 using: .tcp, on: port) else {
+            lock.lock()
+            lastError = "端口 \(wanted) 监听创建失败"
+            lock.unlock()
             AppLog.log("debug", "listener create failed")
             return
         }
         listener.newConnectionHandler = { [weak self] conn in
             self?.handle(conn)
         }
-        listener.stateUpdateHandler = { state in
+        listener.stateUpdateHandler = {
+            [weak self] state in
             switch state {
             case .ready:
+                self?.lock.lock()
+                self?.boundPort = wanted
+                self?.lastError = nil
+                self?.lock.unlock()
                 AppLog.log("debug",
-                           "listening port=\(DebugLogic.port)")
+                           "listening port=\(wanted)")
             case .failed(let error):
+                // Port conflict lands here: surface it,
+                // clear the dead listener so Settings
+                // shows 启动失败/冲突 instead of a
+                // silent connection-refused.
+                self?.lock.lock()
+                if self?.listener === listener {
+                    self?.listener = nil
+                    self?.boundPort = nil
+                }
+                self?.lastError =
+                    "端口 \(wanted) 启动失败（可能冲突）：\(error)"
+                self?.lock.unlock()
                 AppLog.log("debug",
                            "listener failed \(error)")
             default:
@@ -164,6 +279,7 @@ final class DebugServer {
         lock.lock()
         let current = listener
         listener = nil
+        boundPort = nil
         startedAt = nil
         generation += 1
         let live = Array(connections.values)
@@ -535,7 +651,7 @@ final class DebugServer {
         return [
             "ok": true,
             "app_version": Self.appVersion,
-            "port": Int(DebugLogic.port),
+            "port": Int(Self.configuredPort),
             "uptime_s": uptime,
             "served": counts.0,
             "rejected": counts.1,

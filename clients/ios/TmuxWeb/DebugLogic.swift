@@ -14,9 +14,54 @@ import Foundation
 /// (Keychain, rotatable in Settings) must match in
 /// constant time. Anything unparseable fails closed.
 enum DebugLogic {
-    static let port: UInt16 = 8765
+    static let defaultPort: UInt16 = 8765
+    /// Back-compat alias; live code uses configuredPort.
+    static let port: UInt16 = defaultPort
     static let enabledDefaultsKey = "debugServerEnabled"
+    static let portDefaultsKey = "debugServerPort"
     static let tokenKeychainAccount = "debug-server-token"
+    static let tokenCreatedDefaultsKey =
+        "debugServerTokenCreatedAt"
+    /// Configurable to dodge conflicts (user report:
+    /// 8765 may collide). Unprivileged range only.
+    static let portRange: ClosedRange<Int> = 1024...65535
+
+    static func validatedPort(_ raw: String) -> UInt16? {
+        let trimmed = raw.trimmingCharacters(
+            in: .whitespaces)
+        guard !trimmed.isEmpty,
+              trimmed.allSatisfy({ $0.isNumber }),
+              !(trimmed.count > 1
+                && trimmed.hasPrefix("0")),
+              let value = Int(trimmed),
+              portRange.contains(value) else { return nil }
+        return UInt16(value)
+    }
+
+    /// Persisted value (0/absent = never set) resolved
+    /// to a usable port; garbage falls back to default
+    /// rather than silently listening somewhere odd.
+    static func resolvedPort(stored: Int) -> UInt16 {
+        portRange.contains(stored)
+            ? UInt16(stored) : defaultPort
+    }
+
+    enum TokenDecision: Equatable {
+        case keepExisting
+        case generate
+    }
+
+    /// Token is persistent: an existing token is NEVER
+    /// refreshed by toggling, relaunching or opening
+    /// Settings — only explicit user rotation replaces
+    /// it (user requirement, 2026-12-27).
+    static func tokenDecision(
+        existing: String?) -> TokenDecision {
+        if let existing, existing.count >= 32 {
+            return .keepExisting
+        }
+        return .generate
+    }
 
     /// Read-only routes. Screenshot is the only non-JSON
     /// one and the most sensitive (contains user content);
