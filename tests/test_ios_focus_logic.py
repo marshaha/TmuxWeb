@@ -44,13 +44,22 @@ class FocusLogicTest(unittest.TestCase):
             self.assertIn(marker, cases)
 
     def test_swift_cases_pass(self):
-        swift = shutil.which("swift")
-        if not swift:
+        swiftc = shutil.which("swiftc")
+        if not swiftc:
             self.skipTest("no swift toolchain on this host; "
                           "macOS CI / #614 executes the cases")
+        # swiftc, not the swift interpreter: the cases
+        # span FocusLogic + DebugLogic + main.swift.
         proc = subprocess.run(
-            [swift, str(LOGIC), str(CASES)],
+            [swiftc, str(LOGIC),
+             str(ROOT / "clients/ios/TmuxWeb/DebugLogic.swift"),
+             str(CASES), "-o", "/tmp/focus_test"],
             capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 0,
+                         proc.stdout + proc.stderr)
+        proc = subprocess.run(
+            ["/tmp/focus_test"],
+            capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("ALL PASS", proc.stdout)
 

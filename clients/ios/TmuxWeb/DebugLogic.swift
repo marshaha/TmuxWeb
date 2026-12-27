@@ -1,0 +1,213 @@
+import Foundation
+
+/// Pure decision logic for the in-app remote-debug server
+/// (0.164.0). No UIKit/SwiftUI/Network imports: every
+/// security decision — tailnet source check, Bearer auth,
+/// method/route gating, default-off — is made here so
+/// Tests/main.swift can execute it on macOS CI / #614 and
+/// the Linux regression can guard the wiring.
+///
+/// Security boundary (see clients/ios-debug-mcp/README.md):
+/// default OFF; when on, read-only GET only, source must be
+/// a Tailscale tailnet address (CGNAT 100.64.0.0/10 or ULA
+/// fd7a:115c:a1e0::/48), and a per-device Bearer token
+/// (Keychain, rotatable in Settings) must match in
+/// constant time. Anything unparseable fails closed.
+enum DebugLogic {
+    static let port: UInt16 = 8765
+    static let enabledDefaultsKey = "debugServerEnabled"
+    static let tokenKeychainAccount = "debug-server-token"
+
+    /// Read-only routes. Screenshot is the only non-JSON
+    /// one and the most sensitive (contains user content);
+    /// it sits behind the same tailnet+token gate.
+    static let routes: Set<String> = [
+        "/health", "/state", "/logs", "/perf",
+        "/network", "/screenshot",
+    ]
+
+    enum Decision: Equatable {
+        case allow(route: String)
+        case disabled
+        case forbiddenSource
+        case unauthorized
+        case methodNotAllowed
+        case notFound
+    }
+
+    /// Single gate for every request. Order matters:
+    /// disabled → source → auth → method → route, so a
+    /// non-tailnet caller learns nothing (not even whether
+    /// the token or route was right).
+    static func authorize(enabled: Bool, method: String,
+                          path: String, remoteAddress: String?,
+                          authorization: String?,
+                          token: String?) -> Decision {
+        guard enabled else { return .disabled }
+        guard let remoteAddress,
+              isTailnetAddress(remoteAddress) else {
+            return .forbiddenSource
+        }
+        guard let token, !token.isEmpty,
+              let presented = bearerToken(authorization),
+              constantTimeEqual(presented, token) else {
+            return .unauthorized
+        }
+        guard method == "GET" else { return .methodNotAllowed }
+        guard routes.contains(path) else { return .notFound }
+        return .allow(route: path)
+    }
+
+    /// "Bearer <token>" only; scheme case-insensitive,
+    /// exactly one token, no embedded whitespace.
+    static func bearerToken(_ header: String?) -> String? {
+        guard let header else { return nil }
+        let parts = header.split(separator: " ",
+                                 omittingEmptySubsequences: true)
+        guard parts.count == 2,
+              parts[0].lowercased() == "bearer" else { return nil }
+        return String(parts[1])
+    }
+
+    /// Constant-time over the longer length; length itself
+    /// is not secret (fixed-size generated tokens).
+    static func constantTimeEqual(_ a: String,
+                                  _ b: String) -> Bool {
+        let ab = Array(a.utf8), bb = Array(b.utf8)
+        var diff = ab.count ^ bb.count
+        for i in 0..<max(ab.count, bb.count) {
+            let x: UInt8 = i < ab.count ? ab[i] : 0
+            let y: UInt8 = i < bb.count ? bb[i] : 0
+            diff |= Int(x ^ y)
+        }
+        return diff == 0
+    }
+
+    /// Tailscale addresses only:
+    ///   IPv4 CGNAT 100.64.0.0/10 (100.64–100.127)
+    ///   IPv6 ULA fd7a:115c:a1e0::/48
+    /// IPv4-mapped IPv6 (::ffff:100.x) unwraps first.
+    /// Loopback, LAN (RFC1918), link-local and public
+    /// addresses are all rejected; garbage fails closed.
+    static func isTailnetAddress(_ raw: String) -> Bool {
+        var addr = raw.trimmingCharacters(in: .whitespaces)
+        // Strip a zone id (fe80::1%en0) — never tailnet,
+        // but parse deterministically.
+        if let pct = addr.firstIndex(of: "%") {
+            addr = String(addr[..<pct])
+        }
+        let lower = addr.lowercased()
+        if lower.hasPrefix("::ffff:") {
+            return isTailnetIPv4(String(lower.dropFirst(7)))
+        }
+        if addr.contains(":") {
+            return isTailnetIPv6(lower)
+        }
+        return isTailnetIPv4(addr)
+    }
+
+    private static func isTailnetIPv4(_ addr: String) -> Bool {
+        let parts = addr.split(separator: ".",
+                               omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        var octets: [Int] = []
+        for part in parts {
+            // No leading zeros / signs / spaces: inet_aton
+            // spellings (0100.64.0.1, 0x64...) fail closed.
+            guard !part.isEmpty, part.count <= 3,
+                  part.allSatisfy({ $0.isNumber }),
+                  !(part.count > 1 && part.hasPrefix("0")),
+                  let value = Int(part), value <= 255 else {
+                return false
+            }
+            octets.append(value)
+        }
+        return octets[0] == 100 && (64...127).contains(octets[1])
+    }
+
+    private static func isTailnetIPv6(_ addr: String) -> Bool {
+        // Expand "::" then require fd7a:115c:a1e0 prefix.
+        let halves = addr.split(separator: ":",
+                                omittingEmptySubsequences: false)
+        var groups: [String] = []
+        if let empty = halves.firstIndex(of: "") {
+            // "::" yields empty group(s); rebuild by
+            // splitting on the literal "::" instead.
+            let sides = addr.components(separatedBy: "::")
+            guard sides.count == 2 else { return false }
+            let left = sides[0].isEmpty ? []
+                : sides[0].split(separator: ":").map(String.init)
+            let right = sides[1].isEmpty ? []
+                : sides[1].split(separator: ":").map(String.init)
+            guard left.count + right.count <= 8 else {
+                return false
+            }
+            groups = left
+                + Array(repeating: "0",
+                        count: 8 - left.count - right.count)
+                + right
+            _ = empty
+        } else {
+            groups = halves.map(String.init)
+        }
+        guard groups.count == 8 else { return false }
+        var values: [UInt16] = []
+        for group in groups {
+            guard !group.isEmpty, group.count <= 4,
+                  let value = UInt16(group, radix: 16) else {
+                return false
+            }
+            values.append(value)
+        }
+        return values[0] == 0xfd7a && values[1] == 0x115c
+            && values[2] == 0xa1e0
+    }
+
+    /// `?tail=N` for /logs and /network: default 200,
+    /// clamped 1...2000, garbage falls back to default.
+    static func tailParameter(_ query: String?) -> Int {
+        guard let query else { return 200 }
+        for pair in query.split(separator: "&") {
+            let kv = pair.split(separator: "=",
+                                maxSplits: 1)
+            if kv.count == 2, kv[0] == "tail",
+               let value = Int(kv[1]) {
+                return min(max(value, 1), 2000)
+            }
+        }
+        return 200
+    }
+
+    /// Token rotation: the replacement must differ from
+    /// the current token; a generator that repeats itself
+    /// (broken RNG) yields nil rather than silently
+    /// keeping the old credential valid.
+    static func rotatedToken(current: String?,
+                             generate: () -> String?) -> String? {
+        for _ in 0..<4 {
+            guard let candidate = generate(),
+                  candidate.count >= 32 else { continue }
+            if candidate != current { return candidate }
+        }
+        return nil
+    }
+
+    /// Default-off is a load-bearing invariant: absent or
+    /// false in defaults means no listener, ever.
+    static func shouldListen(enabledFlag: Bool?,
+                             hasToken: Bool) -> Bool {
+        enabledFlag == true && hasToken
+    }
+
+    /// Restart always lands OFF (user requirement): the
+    /// toggle is a per-session grant, never restored by
+    /// launch. A persisted "on" from a previous session
+    /// is cleared at startup; only an explicit in-session
+    /// toggle starts the listener. "Off" therefore also
+    /// persists trivially across restarts.
+    static func shouldListenOnLaunch(enabledFlag: Bool?,
+                                     hasToken: Bool) -> Bool {
+        _ = enabledFlag; _ = hasToken
+        return false
+    }
+}

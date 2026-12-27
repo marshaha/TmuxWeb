@@ -1,0 +1,1 @@
+{"bin":{"tmuxweb-ios-debug-mcp":"server.mjs"},"description":"Stdio MCP server for the TmuxWeb iOS in-app remote-debug interface (tailnet + token, read-only)","engines":{"node":">=18"},"name":"tmuxweb-ios-debug-mcp","private":true,"scripts":{"start":"node server.mjs","test":"node --test test.mjs"},"type":"module","version":"0.164.0"}

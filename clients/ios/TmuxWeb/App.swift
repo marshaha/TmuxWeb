@@ -70,6 +70,9 @@ final class AppModel {
     }
 
     init() {
+        // Remote-debug server is a per-session grant:
+        // every launch lands off, never auto-listens.
+        DebugServer.shared.resetToOffOnLaunch()
         if let config = ServerConfig.load() {
             client = APIClient(config: config)
         }
