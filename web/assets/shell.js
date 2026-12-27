@@ -189,11 +189,22 @@
       // Muse sessions sit flat under their own host row, with the
       // host's online dot and their #N, like the console sidebar.
       const museOnline=host.status!=='offline';
-      const museRows=pageRows('muse:'+host.id,(host.chat_sessions||[]).filter(p=>String(p.id).startsWith('muse:')),
+      const museAll=(host.chat_sessions||[]).filter(p=>String(p.id).startsWith('muse:'));
+      const museGroups=new Map();
+      for(const p of museAll){const label=p.group_label||'Muse';
+        if(!museGroups.has(label))museGroups.set(label,[]);
+        museGroups.get(label).push(p);}
+      const museOrder=['主聊','Side Chat'];
+      const museLabels=[...museGroups.keys()].sort((a,b)=>
+        ((museOrder.indexOf(a)+1||99)-(museOrder.indexOf(b)+1||99))||a.localeCompare(b));
+      const museRows=museLabels.map(label=>{
+        const rows=museGroups.get(label);
+        const key='muse-group:'+host.id+':'+label;
+        return treeDetails(key,label,()=>pageRows(key,rows,
         p=>{const museName=p.muse_name||host.name||'Muse';
           const accountMode=p.mode==='account'||isMuseAccountHost(host);
           const title=window.TmuxRecents?.displayName?.({...p,muse_name:museName},false)||p.title||'Muse 对话';
-          return `<a class="tpane dsh-row muse-row" href="/?pane=${encodeURIComponent(p.id)}&amp;mode=chat" title="${esc(museName)}${accountMode?' · 账号原生':''} ${museOnline?'在线':'离线'}"><span class="tstate ${museOnline?'idle':''}"></span>${p.number?`<span class="pane-num">#${esc(p.number)}</span>`:''}<span>${esc(title)}</span>${accountMode?'<span class="muse-mode-badge">账号</span>':''}</a>`;},hostBudget);
+          return `<a class="tpane dsh-row muse-row" href="/?pane=${encodeURIComponent(p.id)}&amp;mode=chat" title="${esc(museName)}${accountMode?' · 账号原生':''} ${museOnline?'在线':'离线'}"><span class="tstate ${museOnline?'idle':''}"></span>${p.number?`<span class="pane-num">#${esc(p.number)}</span>`:''}<span>${esc(title)}</span>${accountMode?'<span class="muse-mode-badge">账号</span>':''}</a>`;},hostBudget),rows.length,4);}).join('');
       return museRows + chats + pageRows(host.id, [...sessions], ([session, windows],sessionBudget) => {
         const key = host.id + '/' + session;
         return treeDetails(key, session, () => pageRows(key, [...windows], ([wkey, panes],windowBudget) => {

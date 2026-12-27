@@ -319,7 +319,8 @@ export function normalizeSessions(sessions) {
     const id = session.session_id ?? session.id ?? session.chat_id;
     if (typeof id !== "string" || !id.trim() || seen.has(id)) continue;
     seen.add(id);
-    const row = { session_id: id, title: sessionTitle(session) };
+    const row = { session_id: id, title: sessionTitle(session),
+      kind: session.is_primary === true ? "main" : "side" };
     const created = sessionStamp(session,
       ["created_at", "createdAt", "created"]);
     const updated = sessionStamp(session,

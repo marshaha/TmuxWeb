@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.166.0
+
+- Muse 侧边栏层次：账号同步带回 main 主聊（此前只列 side chat），账号组内分「主聊 / Side Chat」两层，主聊置顶；直连（daemon）会话按账号加「直连 · <账号>」层。服务端会话行新增 group_kind/group_label，Web/iOS 同步分组渲染。
+
 ## 0.164.0
 
 - iOS 远程调试 MCP MVP（客户端放 tailnet 环境时远程直接分析调试）：App 内置只读 debug server（8765 端口），**默认关、每次启动 App 回到关**（per-session 授权，不自动恢复监听）；设置 → 远程调试（MCP）开关随时关，关闭即取消 listener、断开现有连接、终止在途请求，关后端口不可达。开启时逐连接校验来源仅放行 Tailscale tailnet（100.64.0.0/10、fd7a:115c:a1e0::/48，含 v4-mapped），局域网/公网/loopback/无法判定一律 fail-closed 拒绝；另需 Keychain 中的 Bearer token（设置页生成/复制/轮换，常量时间比较，轮换后旧 token 立即失效，不进日志）。只读 GET 路由：/health、/state（版本/scene/当前表面与会话/canvas/键盘焦点/cover/内存/最近网络）、/logs（AppLog 脱敏 tail）、/perf（PerfProbe 摘要）、/network（REST 决策链环，无 query/header/body）、/screenshot（key window PNG，含用户内容，同等门控）。仓库新增 `clients/ios-debug-mcp/` 零依赖 Node stdio MCP 封装（ios_debug_list/state/read_logs/perf/network/screenshot，host/token 走环境变量，拒绝把 token 发往非 tailnet）。纯逻辑 `DebugLogic.swift` 用例覆盖网段边界/鉴权拒绝/只读/默认关/重启关/轮换（Tests/main.swift 第 12 组，44 条），MCP 单测 6 条，robo 回归 `tests/test_ios_debug_server.py` 守接线。服务端无改动，robo 仅同步 VERSION。真机 tailnet 实连（含关后端口不可达）待用户环境验收；#614 无模拟器截图。

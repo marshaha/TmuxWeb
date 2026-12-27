@@ -165,7 +165,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
             // Fill attribution from the owning Muse row when the
             // session row itself does not carry it yet.
             const museName=muse?(p.muse_name||host.name||'Muse'):p.muse_name;
-            return {session:p.provider,command:p.provider,
+            return {session:(muse&&p.group_label)||p.provider,command:p.provider,
               target:p.workspace||p.provider,path:'',...p,
               ...(muse?{muse_id:p.muse_id||museIdOf(host),muse_name:museName,
                 account_id:p.account_id||museAccountIdOf(host)||undefined,

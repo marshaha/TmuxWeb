@@ -504,12 +504,16 @@
 
       const {
         includePeerSideChats = true,
+        includePrimary = false,
         view,
         requestOptions,
       } = options;
 
       if (typeof includePeerSideChats !== "boolean") {
         throw new TypeError("includePeerSideChats 必须是布尔值");
+      }
+      if (typeof includePrimary !== "boolean") {
+        throw new TypeError("includePrimary 必须是布尔值");
       }
       if (view !== undefined) {
         assertNonEmptyString(view, "view");
@@ -539,7 +543,9 @@
 
       return result.sessions.filter(
         (session) =>
-          session?.is_thread === true && session?.is_primary === false,
+          session?.is_thread === true &&
+          (session?.is_primary === false ||
+            (includePrimary && session?.is_primary === true)),
       );
     }
 

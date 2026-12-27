@@ -311,7 +311,7 @@ function createClient({ credential, ingressHost, proxy } = {}) {
       // sessions.list filtered to non-primary threads by the core;
       // raw rows ({session_id, title?, ...}) -- the worker
       // normalizes them before they leave the process.
-      return sideChat.listSideChats();
+      return sideChat.listSideChats({ includePrimary: true });
     },
     async probe() {
       await connect();

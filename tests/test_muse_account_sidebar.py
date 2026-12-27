@@ -308,6 +308,26 @@ class AccountSidebarTest(TestCase):
             self.assertEqual(
                 plugin.sessions[sid_a]["remote_updated_at"], 2000)
 
+
+    def test_main_chat_listed_first_with_group_labels(self):
+        with self.app() as (client, _):
+            self.create_account(client)
+            self.enable(client, "personal")
+            self.write_state({
+                "sessions": [
+                    {"session_id": "side-1", "title": "侧聊",
+                     "updated_at": 3000, "kind": "side"},
+                    {"session_id": "main-1", "title": "主聊标题",
+                     "updated_at": 1000, "kind": "main"},
+                ], "histories": {}})
+            self.sync(client)
+            sessions = self.hosts(client)["muse-account:personal"]["chat_sessions"]
+            self.assertEqual(
+                [(s["remote_chat_id"], s["group_kind"], s["group_label"])
+                 for s in sessions],
+                [("main-1", "main", "主聊"),
+                 ("side-1", "side", "Side Chat")])
+
     def test_two_accounts_group_separately_same_remote_id(self):
         with self.app() as (client, _):
             self.create_account(client, "personal", "个人")
