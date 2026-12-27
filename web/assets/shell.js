@@ -76,7 +76,7 @@
     return out;
   }
   // Muse sessions sit under one collapsible header per server
-  // group_kind/group_label （主聊 / Side Chat / 直连 · 账号名）,
+  // group_kind/group_label （主聊 / Side Chat / 直连模式）,
   // main first, then side, then direct; rows without the fields
   // (older server) form one headerless group and stay flat.
   // Headers default open, so only the closed ones are persisted
@@ -213,7 +213,7 @@
         key=>query||state.open.has(key),(key,label,count,children,dshRoot)=>treeDetails(key,label,children,count,4,'',!!dshRoot),
         p=>`<a class="tpane dsh-row" href="/?pane=${encodeURIComponent(p.id)}&amp;mode=chat">${p.number?`<span class="pane-num">#${esc(p.number)}</span>`:''}<span>${esc(p.title)}</span></a>`)||'';
       // Muse sessions group under a collapsible header per server
-      // group （主聊 / Side Chat / 直连 · 账号名） under their host
+      // group （主聊 / Side Chat / 直连模式） under their host
       // row, with the host's online dot and their #N, like the
       // console sidebar. Headerless rows (older server) stay flat.
       const museOnline=host.status!=='offline';
@@ -436,7 +436,6 @@
             </select></label>` : ''}
         ${choice('add_account', '＋ 添加 Muse 账号',
           '手机号/邮箱验证码登录（推荐），导入与服务器浏览器为备选')}
-        ${choice('side_chat', 'Side Chat', '绑定真实对话，隔离唤醒')}
         <div style="display:flex;gap:10px;margin-top:14px">
           <button type="button" data-muse-mode-cancel
             style="flex:1;height:34px;border-radius:9px;border:1px solid var(--line,#ddd);
