@@ -130,14 +130,18 @@ class HeadlessLoginApiTest(TestCase):
             self.assertTrue(account["headless_enabled"])
             self.assertEqual(done["account_id"], account["id"])
             self.assertNotIn("LOGIN-SECRET", json.dumps(done))
-            self.assertNotIn(IDENTIFIER, json.dumps(done))
+            # Owner asked account info to show the email in full: the
+            # identifier appears exactly once, as account.email.
+            self.assertEqual(account["email"], IDENTIFIER)
+            self.assertEqual(json.dumps(done).count(IDENTIFIER), 1)
 
             listed = client.get("/api/muse/accounts").json()["items"]
             self.assertEqual([row["id"] for row in listed],
                              [account["id"]])
             store = (data_dir / "accounts.json").read_text()
             self.assertNotIn("LOGIN-SECRET", store)
-            self.assertNotIn(IDENTIFIER, store)
+            # Stored once, as the account's display email (see above).
+            self.assertEqual(store.count(IDENTIFIER), 1)
             state = (data_dir / "state.json").read_text()
             self.assertNotIn(IDENTIFIER, state)
             self.assertNotIn('"%s"' % OTP, state)
