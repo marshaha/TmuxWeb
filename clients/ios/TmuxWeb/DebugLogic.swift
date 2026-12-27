@@ -40,6 +40,21 @@ enum DebugLogic {
         current >= 0 && current < maxConnections
     }
 
+    /// Over-cap reply (peer ruling): a tailnet caller
+    /// over the connection cap gets an explicit 429
+    /// `rate_limited`, never a silent close, so the MCP
+    /// client can type and back off. Non-tailnet /
+    /// unparseable sources still fail closed with no
+    /// reply (they learn nothing, cap or not).
+    static func excessConnectionStatus(
+        remoteAddress: String?) -> Int? {
+        guard let remoteAddress,
+              isTailnetAddress(remoteAddress) else {
+            return nil
+        }
+        return 429
+    }
+
     /// Fixed-window per-source limiter. `now` is injected
     /// (seconds) so Tests can drive window rollover.
     /// Returns retry-after seconds when limited, else nil.

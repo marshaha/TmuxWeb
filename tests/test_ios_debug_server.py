@@ -44,7 +44,8 @@ class DebugServerTest(unittest.TestCase):
                        "debug: default off",
                        "debug: restart lands off",
                        "debug: rotation replaces token",
-                       "debug: connection cap admits below, closes at max",
+                       "debug: connection cap admits below, rejects at max",
+                       "debug: over-cap tailnet gets 429, others no reply",
                        "debug: rate limit blocks beyond limit",
                        "debug: screenshot limit tighter than general",
                        "debug: log redacted/sensitive fields disclosed"):

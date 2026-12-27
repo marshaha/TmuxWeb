@@ -387,7 +387,16 @@ check(DebugLogic.admitConnection(current: 0)
       && !DebugLogic.admitConnection(
         current: DebugLogic.maxConnections)
       && !DebugLogic.admitConnection(current: -1),
-      "debug: connection cap admits below, closes at max")
+      "debug: connection cap admits below, rejects at max")
+check(DebugLogic.excessConnectionStatus(
+        remoteAddress: "100.100.1.2") == 429
+      && DebugLogic.excessConnectionStatus(
+        remoteAddress: "fd7a:115c:a1e0::1") == 429
+      && DebugLogic.excessConnectionStatus(
+        remoteAddress: "192.168.1.2") == nil
+      && DebugLogic.excessConnectionStatus(
+        remoteAddress: nil) == nil,
+      "debug: over-cap tailnet gets 429, others no reply")
 var rate = DebugLogic.RateWindow()
 var rateOK = true
 for _ in 0..<DebugLogic.maxRequestsPerWindow {

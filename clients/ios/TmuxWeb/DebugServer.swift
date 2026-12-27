@@ -220,8 +220,11 @@ final class DebugServer {
         lock.lock()
         let gen = generation
         let listening = listener != nil
-        // Connection cap: excess sockets are closed
-        // silently (no auth oracle, bounded resources).
+        // Connection cap: a tailnet caller over the cap
+        // gets an explicit 429 rate_limited (peer
+        // ruling, never a silent close) so the MCP
+        // client can type it and back off; non-tailnet
+        // sources still fail closed with no reply.
         let admitted = listening
             && DebugLogic.admitConnection(
                 current: connections.count)
@@ -229,9 +232,28 @@ final class DebugServer {
             connections[ObjectIdentifier(conn)] = conn
         } else if listening {
             rejected += 1
+            if DebugLogic.excessConnectionStatus(
+                remoteAddress: remote) == 429 {
+                rateLimited += 1
+            }
         }
         lock.unlock()
-        guard admitted else { conn.cancel(); return }
+        guard admitted else {
+            if listening,
+               DebugLogic.excessConnectionStatus(
+                   remoteAddress: remote) == 429 {
+                conn.start(queue: queue)
+                send(conn, status: 429,
+                     body: Self.json([
+                        "error": "rate_limited",
+                        "retry_after_s": 1]),
+                     contentType: "application/json",
+                     extraHeaders: ["Retry-After": "1"])
+            } else {
+                conn.cancel()
+            }
+            return
+        }
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
             case .cancelled, .failed:

@@ -2,7 +2,7 @@
 
 ## 0.165.0
 
-- iOS 远程调试 MCP 对方评审四项补齐：限流/连接数上限（并发 8 超出静默关闭；每来源 120 请求/60s 含鉴权失败防 token 猜测，/screenshot 20/60s，超限 429 rate_limited + Retry-After，/health 暴露连接数/限流参数/计数）；logs 脱敏字段列明与敏感明示（/logs 响应带 redacted_fields/sensitive_fields，README 与工具描述列清脱敏什么、仍含什么标识与状态）；token 轮换断旧连接（轮换即断全部现有连接、在途失效，listener 保持，新连接须新 token）；后台挂起 MCP 错误分型（后台未挂起除 /health 外 503 app_background，挂起时 MCP 按拒绝/超时/重置分型 debug_disabled_or_suspended/background_suspended_or_unreachable/connection_reset，429/401/403 同名，带处置提示）。纯逻辑用例新增连接上限/限流窗口/截图严限/字段披露，MCP 单测新增分型。服务端无改动，robo 仅同步 VERSION。
+- iOS 远程调试 MCP 对方评审四项补齐：限流/连接数上限（并发 8，tailnet 超出回 429 不静默关闭、非 tailnet 无回复 fail-closed；每来源 120 请求/60s 含鉴权失败防 token 猜测，/screenshot 20/60s，超限 429 rate_limited + Retry-After，/health 暴露连接数/限流参数/计数）；logs 脱敏字段列明与敏感明示（/logs 响应带 redacted_fields/sensitive_fields，README 与工具描述列清脱敏什么、仍含什么标识与状态）；token 轮换断旧连接（轮换即断全部现有连接、在途失效，listener 保持，新连接须新 token）；后台挂起 MCP 错误分型（后台未挂起除 /health 外 503 app_background，挂起时 MCP 按拒绝/超时/重置分型 debug_disabled_or_suspended/background_suspended_or_unreachable/connection_reset，429/401/403 同名，带处置提示）。纯逻辑用例新增连接上限/限流窗口/截图严限/字段披露，MCP 单测新增分型。服务端无改动，robo 仅同步 VERSION。
 
 ## 0.164.0
 

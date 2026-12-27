@@ -72,7 +72,7 @@ App 内置只读 debug server（默认关），本目录是它的 stdio MCP 封�
 - **关闭即停**：关开关取消 listener、断开所有现有连接、
   在途请求不再回包（generation 失效）；关后端口不可达
   （连接拒绝）是验收项。
-- **限流与连接数上限**：并发连接上限 8，超出静默关闭；
+- **限流与连接数上限**：并发连接上限 8，tailnet 来源超出回 429 `rate_limited`（不静默关闭），非 tailnet 仍无回复 fail-closed；
   每来源固定窗口限流 120 请求/60s（含鉴权失败，防 token
   猜测），`/screenshot` 更严 20/60s。超限回 429
   `rate_limited` + `Retry-After`/`retry_after_s`；
