@@ -246,6 +246,20 @@ struct ChatView: View {
     // Optimistic bubbles + resend state machine.
     @State private var optimistic: [OptimisticMessage] = []
     @State private var consumedRealIds: Set<String> = []
+    /// Widget-tap optimistic 生成中 override (0.178): bubble
+    /// ids still holding it. Transcript `waiting` only flips
+    /// once history sync sees the incomplete reply (seconds
+    /// later, or never if it lands complete), and every poll
+    /// overwrites it -- so the capsule needs this local
+    /// bridge. Clears when a poll reports waiting (server
+    /// owns it), a new assistant message lands, on failure,
+    /// or at the safety expiry; never on waiting=false.
+    @State private var widgetGenerating: Set<UUID> = []
+    @State private var widgetGeneratingSince: Date?
+    @State private var widgetBaselineAssistantIds: Set<String>?
+    private var widgetOptimisticRunning: Bool {
+        !widgetGenerating.isEmpty
+    }
 
     /// Local optimistic bubbles merged with this pane's
     /// direct-translate bubbles in submission order (web's
@@ -775,7 +789,15 @@ struct ChatView: View {
                                            sentOriginal: originalsByMessage[message.id],
                                            sentView: translateEffective.sentView,
                                            showTranslateButton: translateStore.isEnabled && isTranslatablePane && !translateEffective.incomingDisabled,
-                                           onTranslate: { toggleReplyTranslation(message) })
+                                           onTranslate: { toggleReplyTranslation(message) },
+                                           onWidgetTap: { widgetTap(text: $0) },
+                                           onWidgetSuccess: {
+                                               widgetTapSucceeded(token: $0)
+                                           },
+                                           onWidgetFailure: {
+                                               widgetTapFailed(token: $0,
+                                                               message: $1)
+                                           })
                                     // Typing mutates `draft` on this
                                     // view, re-running body per
                                     // keystroke; equatable rows skip
@@ -2216,10 +2238,12 @@ struct ChatView: View {
         ComposerShell(
             status: ComposerStatus(
                 label: statusFrameText,
-                kind: agentWorking ? .busy
+                kind: agentWorking || widgetOptimisticRunning
+                    ? .busy
                     : activity == .needsAnswer ? .needsAnswer
                     : .idle,
-                since: agentWorking ? waitingSince : nil),
+                since: widgetGeneratingSince
+                    ?? (agentWorking ? waitingSince : nil)),
             onTap: nil) {
             HStack(alignment: .bottom, spacing: 4) {
                 Button { resignComposerForCover(); showPlusMenu = true } label: {
@@ -2585,6 +2609,71 @@ struct ChatView: View {
         }
     }
 
+    // MARK: - Widget tap optimistic bubble + 生成中 (0.178)
+
+    /// Same-frame user bubble + generating override; returns
+    /// the bubble id as the rollback token. The server user
+    /// row echoes the option text, so reconcileOptimistic
+    /// retires the bubble exactly like a typed send.
+    private func widgetTap(text: String) -> String {
+        let bubbleId = UUID()
+        if widgetGenerating.isEmpty {
+            widgetGeneratingSince = Date()
+            widgetBaselineAssistantIds = Set(
+                messages.filter { $0.role == "assistant" }
+                    .map(\.id))
+        }
+        widgetGenerating.insert(bubbleId)
+        optimistic.append(OptimisticMessage(
+            id: bubbleId, text: text, state: .sending,
+            createdAt: Date()))
+        error = nil
+        // Safety expiry: server reply sync gives up after
+        // ~2min; never strand the capsule on 生成中 if the
+        // reply/waiting never lands.
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(150))
+            widgetGenerating.remove(bubbleId)
+            if widgetGenerating.isEmpty {
+                widgetGeneratingSince = nil
+                widgetBaselineAssistantIds = nil
+            }
+        }
+        return bubbleId.uuidString
+    }
+
+    private func widgetTapSucceeded(token: String) {
+        guard let bubbleId = UUID(uuidString: token) else {
+            return
+        }
+        // Bubble flips to 已提交; the 生成中 override stays
+        // until waiting/reply takes over (pollLoop).
+        setOptimistic(bubbleId, state: .submitted)
+    }
+
+    /// Respond failed: remove the bubble and the generating
+    /// override, surface the error (overlay here, plus under
+    /// the re-enabled options in the widget view).
+    private func widgetTapFailed(token: String,
+                                 message: String) {
+        if let bubbleId = UUID(uuidString: token) {
+            optimistic.removeAll { $0.id == bubbleId }
+            widgetGenerating.remove(bubbleId)
+            if widgetGenerating.isEmpty {
+                widgetGeneratingSince = nil
+                widgetBaselineAssistantIds = nil
+            }
+        }
+        error = message
+    }
+
+    private func clearWidgetGenerating() {
+        guard !widgetGenerating.isEmpty else { return }
+        widgetGenerating = []
+        widgetGeneratingSince = nil
+        widgetBaselineAssistantIds = nil
+    }
+
     /// Drop optimistic bubbles whose real user message arrived
     /// (trimmed-text match, each real id consumed once, 10-minute
     /// window so an identical old message cannot eat a new bubble).
@@ -2611,6 +2700,9 @@ struct ChatView: View {
     private var statusFrameText: String {
         if !museApprovals.isEmpty { return "等待授权" }
         if agentWorking { return progressText }
+        // Widget tap bridge until transcript waiting catches
+        // up; the stop button stays on server agentWorking.
+        if widgetOptimisticRunning { return "生成中…" }
         if activity == .needsAnswer { return "等待作答" }
         if isShellChatPane && !screenStatus.isEmpty {
             return screenStatus
@@ -3407,6 +3499,25 @@ struct ChatView: View {
                     }
                 }
                 reconcileOptimistic()
+                // Widget 生成中 handoff: waiting=true means the
+                // server owns the status; a new assistant
+                // message past the tap baseline is the reply
+                // landing complete. waiting=false alone must
+                // not clear it -- that is the gap it bridges.
+                // Guarded on a live token, so idle polls pay
+                // nothing.
+                if !widgetGenerating.isEmpty {
+                    if waiting {
+                        clearWidgetGenerating()
+                    } else if let baseline =
+                                widgetBaselineAssistantIds,
+                              messages.contains(where: {
+                                  $0.role == "assistant"
+                                      && !baseline.contains($0.id)
+                              }) {
+                        clearWidgetGenerating()
+                    }
+                }
                 error = nil
             } catch is CancellationError {
                 return
@@ -3606,7 +3717,10 @@ struct MessageRow: View, Equatable {
     // Closures/client are not render inputs; everything that
     // changes pixels is compared. Without this, every composer
     // keystroke re-rendered all ~40 tail rows (inline Markdown
-    // parse + UITextView attributed rebuild per block).
+    // parse + UITextView attributed rebuild per block). The
+    // widget optimistic callbacks are excluded on the same
+    // basis: they only mutate parent @State storage (shared
+    // across view copies), so a retained closure stays correct.
     static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
         lhs.pane.id == rhs.pane.id
             && lhs.message == rhs.message
@@ -3640,6 +3754,9 @@ struct MessageRow: View, Equatable {
     var sentView = "both"
     var showTranslateButton = false
     var onTranslate: (() -> Void)?
+    var onWidgetTap: ((String) -> String)?
+    var onWidgetSuccess: ((String) -> Void)?
+    var onWidgetFailure: ((String, String) -> Void)?
     /// 「复制全部」success feedback, reverts after 1.4s (web
     /// copyFeedback timer).
     // Compared in == so a theme change re-renders the footer
@@ -3772,7 +3889,10 @@ struct MessageRow: View, Equatable {
                 api: client,
                 sid: String(pane.id.dropFirst(5)),
                 widgets: widgets,
-                assistantMessageId: message.remoteId)
+                assistantMessageId: message.remoteId,
+                onOptimisticTap: onWidgetTap,
+                onOptimisticSuccess: onWidgetSuccess,
+                onOptimisticFailure: onWidgetFailure)
         }
     }
 

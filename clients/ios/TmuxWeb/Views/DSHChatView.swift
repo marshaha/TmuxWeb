@@ -423,6 +423,22 @@ struct DSHChatView: View {
     /// same attachment references (409 = expired, re-upload).
     @State private var failedReceipts: [String: [String]] = [:]
     @State private var runningSince: Date?
+    /// Widget-tap optimistic state (0.178): tokens (bubble
+    /// pids) still holding the local 生成中 override, and the
+    /// subset whose bubble the server user row has not echoed
+    /// yet. The override bridges tap -> server running frame
+    /// (history sync can lag seconds, or skip running entirely
+    /// when the reply lands complete); it clears when the
+    /// server reports running, a new assistant row lands, or
+    /// the safety expiry fires -- never on an idle frame,
+    /// which is exactly the gap it covers.
+    @State private var widgetGenerating: Set<String> = []
+    @State private var widgetBubbles: Set<String> = []
+    @State private var widgetGeneratingSince: Date?
+    @State private var widgetBaselineSeq: Int?
+    private var widgetOptimisticRunning: Bool {
+        !widgetGenerating.isEmpty
+    }
     @State private var scrollTarget: String?
     // Plain reference for the same reason: TranslationStore publishes
     // on poll/refresh, and that must not invalidate the whole Chat.
@@ -483,7 +499,11 @@ struct DSHChatView: View {
                         onResend: { resend(pid: $0) },
                         onQuote: { quote($0) },
                         onEdit: { editDraft($0) },
-                        onTranslate: { toggleTranslation($0) })
+                        onTranslate: { toggleTranslation($0) },
+                        onWidgetTap: { widgetTap(text: $0) },
+                        onWidgetFailure: {
+                            widgetTapFailed(token: $0, message: $1)
+                        })
                         .equatable()
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
@@ -933,6 +953,10 @@ struct DSHChatView: View {
 
     /// Composer capsule judgement: the SSE state frame is the
     /// single activity source, mapped onto the shared kinds.
+    /// A widget tap adds a local 生成中 override until the
+    /// server frame catches up; the stop button stays bound
+    /// to server `running` (interrupt before the turn
+    /// registers could cancel the wrong thing).
     private var composerStatus: ComposerStatus {
         if offline {
             return ComposerStatus(
@@ -940,13 +964,16 @@ struct DSHChatView: View {
                     : "连接已断开，重连中…",
                 kind: .offline)
         }
-        if running {
-            var label = stateLabel.isEmpty ? "运行中…" : stateLabel
+        if running || widgetOptimisticRunning {
+            var label = running
+                ? (stateLabel.isEmpty ? "运行中…" : stateLabel)
+                : "生成中…"
             if let model = session.model?.text {
                 label += " · " + model
             }
-            return ComposerStatus(label: label, kind: .busy,
-                                  since: runningSince)
+            return ComposerStatus(
+                label: label, kind: .busy,
+                since: widgetGeneratingSince ?? runningSince)
         }
         if queuedNotice {
             return ComposerStatus(label: "已排队，等待上线",
@@ -1281,6 +1308,16 @@ struct DSHChatView: View {
                             .filter(\.1).map(\.0)
                         if next != rows { rows = next }
                         if offline { offline = false }
+                        // Widget bubbles the snapshot echoed are
+                        // gone from rows; drop their tokens. A
+                        // new assistant row past the tap baseline
+                        // is the reply: the local 生成中 override
+                        // has done its job.
+                        if !widgetBubbles.isEmpty {
+                            widgetBubbles.formIntersection(
+                                Set(rows.compactMap(\.messageId)))
+                        }
+                        clearWidgetGeneratingIfReplied(in: rows)
                     case .message(let row):
                         if let pid = row.messageId {
                             pendingDelta[pid] = nil
@@ -1297,8 +1334,24 @@ struct DSHChatView: View {
                         }) {
                             // Final row takes its placeholder's place.
                             rows[i] = row
+                        } else if row.role == "user",
+                                  let i = widgetEchoIndex(for: row) {
+                            // Widget echo: the server user row
+                            // carries a fresh id, not the bubble
+                            // pid, so match the pending widget
+                            // bubble by text+time (same heuristic
+                            // as the snapshot unEchoed fallback)
+                            // and take its place instead of
+                            // duplicating it.
+                            if let pid = rows[i].messageId {
+                                widgetBubbles.remove(pid)
+                            }
+                            rows[i] = row
                         } else {
                             rows.append(row)
+                        }
+                        if row.role == "assistant" {
+                            clearWidgetGeneratingIfReplied(in: [row])
                         }
                         offline = false
                     case .delta(let pid, let text):
@@ -1309,6 +1362,10 @@ struct DSHChatView: View {
                             running = isRunning
                             runningSince = isRunning ? Date() : nil
                         }
+                        // Server owns the status now; an idle
+                        // frame must not clear the widget
+                        // override (that gap is its whole job).
+                        if isRunning { clearWidgetGenerating() }
                         if stateLabel != label { stateLabel = label }
                         if isMuse {
                             let away = label.contains("离线")
@@ -1411,11 +1468,105 @@ struct DSHChatView: View {
             await performSend(text: text, receipts: receipts, pid: pid)
         }
     }
+
+    // MARK: - Widget tap optimistic bubble + 生成中 (0.178)
+
+    /// Same-frame user bubble + generating override; returns
+    /// the bubble pid as the rollback token. The bubble is a
+    /// streaming user row like performSend's, so snapshot
+    /// dedupe (unEchoed) already knows how to retire it.
+    private func widgetTap(text: String) -> String {
+        let pid = MessageDedupeLogic.canonicalId(
+            UUID().uuidString)
+        if widgetGenerating.isEmpty {
+            widgetGeneratingSince = Date()
+            widgetBaselineSeq = rows.map(\.seq).max() ?? 0
+        }
+        widgetGenerating.insert(pid)
+        widgetBubbles.insert(pid)
+        rows.append(DSHRow(
+            messageId: pid, role: "user", text: text,
+            streaming: true,
+            timestampRaw: String(Date().timeIntervalSince1970)))
+        error = nil
+        // Safety expiry: server reply sync gives up after
+        // ~2min; never strand the capsule on 生成中 if the
+        // reply/running frame never lands.
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(150))
+            widgetGenerating.remove(pid)
+            if widgetGenerating.isEmpty {
+                widgetGeneratingSince = nil
+                widgetBaselineSeq = nil
+            }
+        }
+        return pid
+    }
+
+    /// Respond failed: remove the bubble and the generating
+    /// override, surface the error at the tail (the widget
+    /// also shows it under the re-enabled options).
+    private func widgetTapFailed(token: String, message: String) {
+        rows.removeAll {
+            $0.streaming && $0.role == "user"
+                && MessageDedupeLogic.sameId($0.messageId, token)
+        }
+        widgetBubbles.remove(token)
+        widgetGenerating.remove(token)
+        if widgetGenerating.isEmpty {
+            widgetGeneratingSince = nil
+            widgetBaselineSeq = nil
+        }
+        error = message
+    }
+
+    private func clearWidgetGenerating() {
+        guard !widgetGenerating.isEmpty else { return }
+        widgetGenerating = []
+        widgetGeneratingSince = nil
+        widgetBaselineSeq = nil
+    }
+
+    /// A new assistant row past the tap baseline is the
+    /// reply landing (possibly complete, with no running
+    /// frame ever published): hand the status back.
+    private func clearWidgetGeneratingIfReplied(
+        in candidates: [DSHRow]) {
+        guard !widgetGenerating.isEmpty,
+              let baseline = widgetBaselineSeq else { return }
+        if candidates.contains(where: {
+            $0.role == "assistant" && $0.seq > baseline
+        }) {
+            clearWidgetGenerating()
+        }
+    }
+
+    /// Pending widget bubble this server user row echoes:
+    /// exact text, stamped no earlier than the tap (2s clock
+    /// slack, mirroring MessageDedupeLogic.unEchoed).
+    private func widgetEchoIndex(for row: DSHRow) -> Int? {
+        guard !widgetBubbles.isEmpty, let text = row.text,
+              !text.isEmpty else { return nil }
+        let at = Double(row.timestampRaw ?? "")
+        return rows.firstIndex { bubble in
+            guard bubble.streaming, bubble.role == "user",
+                  let pid = bubble.messageId,
+                  widgetBubbles.contains(pid),
+                  bubble.text == text else { return false }
+            guard let at,
+                  let sentAt = Double(bubble.timestampRaw ?? "")
+            else { return true }
+            return at >= sentAt - 2
+        }
+    }
 }
 
 // Equatable on the render inputs is safe: callbacks are
 // excluded (they capture only the row text / parent actions
-// whose own inputs are compared here), the view reads no
+// whose own inputs are compared here; the widget optimistic
+// callbacks likewise only touch parent @State storage, which
+// is shared across view copies, so a retained closure never
+// acts on stale state), the view reads no
 // @State/@Environment itself (descendant modifiers keep their
 // own environment invalidation), and row strings are
 // COW-shared with the rows array so == is a buffer check, not
@@ -1441,6 +1592,9 @@ private struct DSHRowView: View, Equatable {
     var onQuote: (String) -> Void = { _ in }
     var onEdit: (String) -> Void = { _ in }
     var onTranslate: () -> Void = {}
+    // Widget optimistic callbacks: excluded from == above.
+    var onWidgetTap: ((String) -> String)? = nil
+    var onWidgetFailure: ((String, String) -> Void)? = nil
 
     private var text: String {
         WidgetLogic.stripTokens(row.text ?? "")
@@ -1490,7 +1644,9 @@ private struct DSHRowView: View, Equatable {
                            !widgets.isEmpty {
                             MuseWidgetsView(
                                 api: api, sid: sid, widgets: widgets,
-                                assistantMessageId: row.remoteId)
+                                assistantMessageId: row.remoteId,
+                                onOptimisticTap: onWidgetTap,
+                                onOptimisticFailure: onWidgetFailure)
                         }
                         attachmentChips
                         fileChips
@@ -2586,7 +2742,9 @@ private struct ChatComposerView: View {
 /// Row list as an Equatable child: parent body re-evaluations that
 /// change none of these inputs (toolbar state, sheets, composer)
 /// skip the whole list -- no per-row view construction, context
-/// menus, or Markdown. Callbacks are excluded from ==. Activity
+/// menus, or Markdown. Callbacks are excluded from ==
+/// (widget optimistic ones included: they only mutate parent
+/// @State, so a retained closure stays correct). Activity
 /// status lives in the composer capsule now, not a row here.
 private struct ChatRowsView: View, Equatable {
     static func == (lhs: ChatRowsView, rhs: ChatRowsView) -> Bool {
@@ -2614,6 +2772,8 @@ private struct ChatRowsView: View, Equatable {
     var onQuote: (String) -> Void
     var onEdit: (String) -> Void
     var onTranslate: (DSHRow) -> Void
+    var onWidgetTap: ((String) -> String)? = nil
+    var onWidgetFailure: ((String, String) -> Void)? = nil
 
     var body: some View {
         PerfProbe.body("rows")
@@ -2632,7 +2792,9 @@ private struct ChatRowsView: View, Equatable {
                         },
                         onQuote: onQuote,
                         onEdit: onEdit,
-                        onTranslate: { onTranslate(row) })
+                        onTranslate: { onTranslate(row) },
+                        onWidgetTap: onWidgetTap,
+                        onWidgetFailure: onWidgetFailure)
                         .equatable()
                     if let pid = row.messageId,
                        failedSends[pid] != nil {

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.178.0
+
+- Muse 选项点击乐观显示（iOS 两面）：此前点选项要等上游两步 respond 返回才高亮选中，用户气泡与生成中状态更要等 history 同步，数秒死寂。现 MuseWidgetsView 点击同帧置 chosen 并回调父视图立即加用户气泡+生成中胶囊（DSHChatView 与 pane ChatView 共用同一回调契约，token 标识气泡）；本地生成中覆盖桥接 tap 到服务端 running/waiting（同步可迟数秒、回复完整落行时甚至永不置 running），服务端接管或新 assistant 行到达即交接清除，150s 安全过期防卡死；respond 失败回滚 chosen（按钮恢复可点）/气泡/状态并显示错误。DSH 面服务端用户行是新 id，echo 按文本+时间窗替换乐观气泡防重复；pane 面复用既有 optimistic reconcile。回调不进 DSHRowView/ChatRowsView/MessageRow 的 Equatable 比较（只动父 @State 存储），行渲染性能不变。Web 同样乐观气泡+生成中、失败回滚。重复回显气泡根因：上游 incomplete assistant 占位行 text 等于用户选项文本，history 同步当真回复导入（真机 seq148 user/seq149 assistant 同文）——现不导入回显、已存同 remote_id 行 sync 时清理发 snapshot，真回复 complete 后正常导入。生成中 25m 卡住根因：widget reply sync 见新 assistant id 即停、remote_running 不清——现 poll 到 complete（有界 15min），超时 finally 强制清状态 publish；respond 成功即置生成中。
+
 ## 0.177.0
 
 - Muse 选项按钮 IPA 仍不显示真根因（真机复报）：Muse 账号会话在 iOS 走 DSHChatView 表面，而 widget 渲染只加在 pane ChatView，DSHRow 解码直接丢弃服务端 snapshot 已带的 widgets——按钮在实际表面根本不存在。现抽共享 MuseWidgetsView 两面共用，DSHRow 解码 widgets/remote_id，行内剥 token；授权卡同样只有 pane Chat 有，一并以共享 MuseApprovalsBar 补到 Muse 会话面。静态契约回归防再漏面。

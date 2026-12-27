@@ -127,6 +127,13 @@ ACCOUNT_WORKER_TIMEOUT_S = 60.0
 ACCOUNT_SEND_TIMEOUT_S = 600.0
 ACCOUNT_MAX_WORKERS = 4
 ACCOUNT_MODEL = {"provider": "muse", "model": "Muse Spark"}
+# Widget-click reply poll: the reply only exists in remote history,
+# and a long generation must not be abandoned after a couple of
+# minutes (0.177: 24x5s, then remote_running stuck on for 25m+).
+# Poll until the assistant turn completes / remote_running clears,
+# bounded so a dead upstream cannot pin the state forever.
+WIDGET_REPLY_SYNC_INTERVAL_S = 5.0
+WIDGET_REPLY_SYNC_TIMEOUT_S = 900.0
 
 # Unified Chat capabilities (0.130.0): one isomorphic dict for every
 # chat surface (pane / dsh / muse). Clients gate UI on these fields
@@ -2292,8 +2299,9 @@ class MuseLink(Plugin):
         option text goes out as a native user turn tagged
         options_widget, then widget state is set), marks the stored
         widget selected, appends the chosen text as the user row
-        (history sync links it by text), and polls history in the
-        background until the assistant reply lands.  Errors from
+        (history sync links it by text), marks the session
+        generating at once, and polls history in the background
+        until the assistant reply completes.  Errors from
         the worker keep their code mapping; an unconfirmed result
         is 409 and must not be retried as a plain send.
         """
@@ -2338,43 +2346,102 @@ class MuseLink(Plugin):
             self._append_message(sid, user_row)
             self.publish(sid, {"type": "message",
                                "message": user_row})
+        # Generating from the click, not from the first history
+        # sync that happens to see the incomplete assistant row:
+        # every client (and a reload) shows 生成中 immediately.
+        # _widget_reply_sync / _sync_history clear it on completion.
+        self.remote_running.add(sid)
+        self.labels[sid] = "生成中"
+        self._refresh_running(sid)
         await self.save_now()
         self._audit("widget.responded", muse_id=row["muse_id"],
                     session=sid,
                     detail={"widget_id": body.widget_id,
                             "option_index": body.option_index})
+        self.publish_state(sid)
         asyncio.create_task(self._widget_reply_sync(row))
         return {"status": "selected", "selected_text": selected,
                 "option_index": body.option_index,
                 "widget_id": body.widget_id}
 
     async def _widget_reply_sync(self, row):
-        """Poll remote history until the widget reply lands.
+        """Poll remote history until the widget reply completes.
 
         The click already sent the user turn upstream; the reply
         only exists in remote history, so force-sync (bypassing the
-        throttle) a bounded number of times.  Sync itself dedupes
-        and publishes, so clients just see the reply appear.
+        throttle) until the assistant turn is complete.  A new
+        assistant remote_id alone is NOT completion: upstream first
+        exposes an incomplete placeholder (echoing the user text),
+        and stopping there left remote_running set with nothing
+        left to clear it (生成中 stuck 25m+, 0.177).  Completion is
+        a new assistant turn (per the sync's remote_turn record)
+        reported complete with remote_running clear, or
+        remote_running clearing after a sync saw it incomplete
+        (reply settled without an importable row).  Until history
+        shows the new turn at all, the generating state preset by
+        the click is held (hold_running_for), so a lagging history
+        whose last assistant is the old complete widget message
+        cannot clear it early.  Bounded by
+        WIDGET_REPLY_SYNC_TIMEOUT_S; on the bound (or any
+        non-completion exit) the generating state is cleared and
+        published, so it can never pin forever -- a later history
+        sync re-adds it if upstream really is still running.
+        Sync itself dedupes and publishes, so clients just see the
+        reply appear.
         """
         sid = row["id"]
         before = {m.get("remote_id")
                   for m in self.messages.get(sid, [])
                   if m.get("role") == "assistant"}
-        for _ in range(24):
-            await asyncio.sleep(5)
-            if sid not in self.sessions:
-                return
-            try:
-                await self._sync_history(row, force=True)
-            except Exception:
-                continue
-            after = {m.get("remote_id")
-                     for m in self.messages.get(sid, [])
-                     if m.get("role") == "assistant"}
-            if after - before:
-                return
+        saw_sync_running = False
+        completed = False
+        deadline = time.monotonic() + WIDGET_REPLY_SYNC_TIMEOUT_S
+        try:
+            while time.monotonic() < deadline:
+                await asyncio.sleep(min(
+                    WIDGET_REPLY_SYNC_INTERVAL_S,
+                    max(0.0, deadline - time.monotonic())))
+                if sid not in self.sessions:
+                    return
+                try:
+                    await self._sync_history(
+                        row, force=True, hold_running_for=before)
+                except Exception:
+                    continue
+                if sid in self.remote_running:
+                    # Only a sync that itself saw the incomplete
+                    # turn counts; the click's preset does not.
+                    turn = (self.history_sync.get(sid) or {}).get(
+                        "remote_turn") or {}
+                    if not turn.get("complete", True):
+                        saw_sync_running = True
+                    continue
+                turn = (self.history_sync.get(sid) or {}).get(
+                    "remote_turn") or {}
+                new_turn = turn.get("assistant_id") is not None \
+                    and turn["assistant_id"] not in before
+                if saw_sync_running or (new_turn
+                                        and turn.get("complete")):
+                    completed = True
+                    return
+                # New turn not in history yet (or no sync record):
+                # keep polling to the bound.
+        finally:
+            # Timeout / session gone / cancelled: never leave the
+            # generating state pinned.  A normal completion already
+            # cleared it via sync; do not touch a newer turn's
+            # running state that may have started since.
+            if not completed and sid in self.remote_running:
+                self.remote_running.discard(sid)
+                if not any(e["session"] == sid and e["dispatched"]
+                           for e in self.pending.values()):
+                    self.labels[sid] = ""
+                self._refresh_running(sid)
+                if sid in self.sessions:
+                    self.publish_state(sid)
 
-    async def _sync_history(self, row, force=False):
+    async def _sync_history(self, row, force=False,
+                            hold_running_for=None):
         """Import remote history into the message store, incrementally.
 
         Deduped by remote message id; a remote message matching an
@@ -2382,7 +2449,16 @@ class MuseLink(Plugin):
         id was known) links to it instead of duplicating.  Assistant
         messages arriving while a send is streaming are deferred to
         the next sync so the pending settle stays the single copy.
-        Returns how many messages were imported.
+        An incomplete assistant row echoing the immediately
+        preceding user text is an upstream placeholder, not a
+        reply: it is never imported, and a copy stored by an older
+        sync (same remote_id) is removed.  The last assistant
+        turn's id/completeness is recorded in
+        history_sync[sid]["remote_turn"] for the widget poll.
+        hold_running_for (a set of pre-click assistant remote_ids)
+        keeps a preset remote_running while history's last
+        assistant is still one of those old rows.  Returns how
+        many messages were imported.
         """
         if not self._is_account(row) or not row.get("remote_created") \
                 or not row.get("remote_chat_id"):
@@ -2429,6 +2505,8 @@ class MuseLink(Plugin):
                     for e in self.pending.values())
                 imported = 0
                 linked = False
+                cleaned = False
+                prev_user_text = None
                 for item in result["messages"]:
                     if not isinstance(item, dict):
                         continue
@@ -2442,6 +2520,29 @@ class MuseLink(Plugin):
                     if not text and not widgets:
                         continue  # status-only marker row
                     remote_id = str(item.get("id") or "")[:256] or None
+                    # Upstream placeholder: while generating, history
+                    # exposes an incomplete assistant row whose text
+                    # echoes the user turn it answers (robo seq149
+                    # assistant 文艺复古 right after seq148 user
+                    # 文艺复古).  Importing it showed a fake reply
+                    # and fooled the widget poll into stopping.
+                    # A complete row repeating the user verbatim is
+                    # a real reply and is kept.
+                    echo = role == "assistant" \
+                        and not item.get("complete", True) \
+                        and bool(text) and not widgets \
+                        and prev_user_text is not None \
+                        and text == prev_user_text
+                    prev_user_text = text if role == "user" else None
+                    if echo:
+                        existing = by_remote.pop(remote_id, None) \
+                            if remote_id else None
+                        if existing is not None:
+                            known.discard(remote_id)
+                            if existing in stored:
+                                stored.remove(existing)
+                            cleaned = True
+                        continue
                     if remote_id and remote_id in known:
                         # Refresh in place: widget selection state
                         # changes upstream, and rows stored before
@@ -2508,13 +2609,27 @@ class MuseLink(Plugin):
                 assistants = [i for i in result["messages"]
                               if isinstance(i, dict)
                               and i.get("role") == "assistant"]
+                last = assistants[-1] if assistants else None
+                last_id = (str(last.get("id") or "")[:256] or None) \
+                    if last else None
+                state["remote_turn"] = {
+                    "assistant_id": last_id,
+                    "complete": bool(last.get("complete", True))
+                    if last else True}
                 was_remote = sid in self.remote_running
-                if assistants and not assistants[-1].get(
-                        "complete", True):
+                if last and not last.get("complete", True):
                     self.remote_running.add(sid)
-                    tool = assistants[-1].get("tool")
+                    tool = last.get("tool")
                     self.labels[sid] = (
                         "工具运行中 · %s" % tool if tool else "生成中")
+                elif hold_running_for is not None and was_remote \
+                        and (last is None
+                             or last_id in hold_running_for):
+                    # Widget poll: history has not registered the
+                    # new turn yet; the old complete assistant row
+                    # must not clear the click's generating state.
+                    if not self.labels.get(sid):
+                        self.labels[sid] = "生成中"
                 else:
                     self.remote_running.discard(sid)
                     if was_remote and not any(
@@ -2524,7 +2639,12 @@ class MuseLink(Plugin):
                 if was_remote != (sid in self.remote_running):
                     self._refresh_running(sid)
                     self.publish_state(sid)
-                if imported or linked:
+                if cleaned:
+                    # No per-message delete frame exists; a fresh
+                    # snapshot replaces the client's rows, dropping
+                    # the stored echo placeholder from display.
+                    self.publish(sid, self._snapshot_frame(sid))
+                if imported or linked or cleaned:
                     await self.save_now()
                 if imported:
                     self.publish_event({
