@@ -16,6 +16,9 @@
 //          or      {type:"list", credential, ingress_host, proxy?}
 //          or      {type:"history", chat_id, credential,
 //                     ingress_host, proxy?}
+//          or      {type:"widget_respond", chat_id, widget_id,
+//                     option_index, assistant_message_id?,
+//                     credential, ingress_host, proxy?}
 //   stdout lines:    {type:"sent"}                 -- prompt accepted
 //                    {type:"delta", text}          -- reply increment
 //                    {type:"done", text}           -- final reply
@@ -23,7 +26,11 @@
 //                    {type:"list_result", sessions:[{session_id,
 //                     title, created_at?, updated_at?}]}
 //                    {type:"history_result", chat_id, messages:
-//                     [{id, role, text, at?}]}
+//                     [{id, role, text, at?, widgets?}]} -- text has
+//                     [[hatch_widget:...]] embed tokens stripped;
+//                     option widgets ride structured in widgets.
+//                    {type:"widget_result", status, selected_text,
+//                     option_index, widget_id}
 //                    {type:"error", phase, code, error}
 // list/history never send a prompt, so their failures are always
 // phase "pre_send".  Credentials arrive on stdin only and are never
@@ -79,7 +86,77 @@ export function loadCore(env = process.env) {
   return null;
 }
 
-function messageText(message) {
+// Muse structured widgets embed as [[hatch_widget:<id>]] tokens in
+// display_text; the payload carries payload.widgets[] with the real
+// data (option kind: data.options + state.selectedText).  Clients
+// must never see the raw token: strip it from text and surface the
+// widget structured.  Unknown kinds keep a placeholder entry so the
+// UI can say "unsupported widget" instead of leaking the token.
+const WIDGET_TOKEN = /\[\[hatch_widget:[^\]]*\]\]/g;
+
+export function stripWidgetTokens(text) {
+  if (typeof text !== "string") return "";
+  return text.replace(WIDGET_TOKEN, "")
+    .replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function parseWidgetJson(value) {
+  let parsed = value;
+  if (typeof parsed === "string") {
+    try { parsed = JSON.parse(parsed); } catch { return null; }
+  }
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    ? parsed : null;
+}
+
+export function extractWidgets(message, rawText) {
+  const widgets = [];
+  const list = Array.isArray(message?.payload?.widgets)
+    ? message.payload.widgets : [];
+  for (const widget of list.slice(0, 8)) {
+    if (!widget || typeof widget !== "object") continue;
+    const widgetId = typeof widget.widget_id === "string"
+      ? widget.widget_id : "";
+    if (widget.kind === "option") {
+      const data = parseWidgetJson(widget.data);
+      const options = Array.isArray(data?.options)
+        ? data.options.filter(
+            (o) => typeof o === "string" && o.trim()).slice(0, 12)
+        : [];
+      if (!widgetId || !options.length) {
+        widgets.push({ kind: "unknown", widget_id: widgetId });
+        continue;
+      }
+      const state = parseWidgetJson(widget.state);
+      const stateData = parseWidgetJson(state?.data) || state || {};
+      const selected = typeof stateData.selectedText === "string"
+        && options.includes(stateData.selectedText)
+        ? stateData.selectedText : null;
+      widgets.push({
+        kind: "option", widget_id: widgetId, options,
+        status: selected ? "selected" : "pending",
+        selected_text: selected,
+        selected_index: selected ? options.indexOf(selected) : null,
+      });
+    } else {
+      widgets.push({
+        kind: typeof widget.kind === "string" && widget.kind
+          ? widget.kind : "unknown",
+        widget_id: widgetId, unknown: true,
+      });
+    }
+  }
+  // Token in text but no payload widgets (older history shape):
+  // still hide the token behind an unknown placeholder.
+  if (!widgets.length && typeof rawText === "string"
+      && rawText.includes("[[hatch_widget:")) {
+    widgets.push({ kind: "unknown", widget_id: "", unknown: true });
+  }
+  return widgets;
+}
+
+function rawMessageText(message) {
   if (!message || typeof message !== "object") return "";
   // chat.history events (live-verified 2026-12-26 via robo + host
   // 7890 proxy, vendored core): {event_name:"message.user"|
@@ -105,6 +182,10 @@ function messageText(message) {
       .join("");
   }
   return "";
+}
+
+function messageText(message) {
+  return stripWidgetTokens(rawMessageText(message));
 }
 
 function isAssistant(message) {
@@ -385,12 +466,14 @@ export function normalizeHistory(messages) {
     if (!message || typeof message !== "object") continue;
     const role = messageRole(message);
     const text = messageText(message);
-    if (!role || !text) continue;
+    const widgets = extractWidgets(message, rawMessageText(message));
+    if (!role || (!text && !widgets.length)) continue;
     const row = {
       id: String(message.id ?? message.message_id
                  ?? message.event_id ?? ""),
       role, text,
     };
+    if (widgets.length) row.widgets = widgets;
     const at = sessionStamp(message,
       ["created_at", "createdAt", "timestamp", "at", "ts",
        "finished_at", "finishedAt"]);
@@ -421,6 +504,51 @@ export async function runHistory(request, coreFactory) {
     return 2;
   }
 }
+
+export async function runWidgetRespond(request, coreFactory) {
+  const chatId = request.chat_id;
+  const widgetId = request.widget_id;
+  const optionIndex = request.option_index;
+  if (typeof chatId !== "string" || !chatId.trim()
+      || typeof widgetId !== "string" || !widgetId.trim()
+      || !Number.isInteger(optionIndex) || optionIndex < 0) {
+    fail("pre_send", "bad_request",
+         "widget_respond 需要 chat_id/widget_id/option_index");
+    return 2;
+  }
+  let client;
+  try {
+    client = await connectClient(request, coreFactory);
+    if (typeof client.respondInteraction !== "function") {
+      fail("pre_send", "widget_unsupported",
+           "headless core 不支持 widget respond");
+      await closeQuietly(client);
+      return 2;
+    }
+    const result = await client.respondInteraction(chatId, {
+      widgetId, optionIndex,
+      ...(typeof request.assistant_message_id === "string"
+          && request.assistant_message_id
+        ? { assistantMessageId: request.assistant_message_id } : {}),
+    });
+    emit({ type: "widget_result", status: result?.status || "selected",
+           selected_text: result?.selectedText || "",
+           option_index: result?.optionIndex ?? optionIndex,
+           widget_id: widgetId });
+    await closeQuietly(client);
+    return 0;
+  } catch (error) {
+    // Unconfirmed = the option message may already be accepted;
+    // phase post_send so no caller retries it as a plain send.
+    const unconfirmed = error?.code === "MUSE_UNCONFIRMED_INTERACTION";
+    fail(unconfirmed ? "post_send" : "pre_send",
+         error?.code || "widget_respond_failed",
+         error?.message || error);
+    await closeQuietly(client);
+    return 2;
+  }
+}
+
 
 export async function runProbe(request, coreFactory) {
   const ingress = request.ingress_host || INGRESS_HOST;
@@ -491,6 +619,8 @@ async function main() {
   else if (request.type === "list") code = await runList(request, factory);
   else if (request.type === "history") {
     code = await runHistory(request, factory);
+  } else if (request.type === "widget_respond") {
+    code = await runWidgetRespond(request, factory);
   } else if (request.type === "send" || request.type === undefined) {
     code = await runSend(request, factory);
   } else {

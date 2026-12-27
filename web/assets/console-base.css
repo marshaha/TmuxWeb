@@ -919,3 +919,11 @@ html:not(.translation-enabled) [data-translate]{display:none}
 .muse-host-icon{background:transparent;color:inherit}
 .muse-host-icon .muse-icon{width:16px;height:16px;flex:none}
 .muse-mode-badge{flex:none;font-size:10px;line-height:1;padding:3px 6px;border-radius:999px;background:color-mix(in srgb,#2e9bff 16%,var(--card));color:var(--ink);font-weight:650;white-space:nowrap}
+
+/* Muse option widgets: dashed full-width choices like the Muse app. */
+.muse-widget-options{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.muse-widget-option{display:block;width:100%;padding:10px 14px;border:1px dashed var(--line,#c9c6bb);border-radius:12px;background:transparent;color:var(--ink);font:inherit;text-align:left;cursor:pointer}
+.muse-widget-option:hover:not(:disabled){background:var(--surface2,rgba(0,0,0,.04))}
+.muse-widget-option.chosen{border-style:solid;border-color:var(--accent,#0082fb);color:var(--accent,#0082fb)}
+.muse-widget-option:disabled{cursor:default;opacity:.75}
+.muse-widget-unknown{margin-top:10px;padding:10px 14px;border:1px dashed var(--line,#c9c6bb);border-radius:12px;color:var(--muted);font-size:13px}

@@ -251,11 +251,17 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const normalize=row=>{
       // Rows key by seq: user and assistant rows share the prompt id.
       const key=row.seq!=null ? 'seq'+row.seq : String(row.id ?? '');
-      const text=(row.text ?? row.content ?? '')
-        + (row.error ? (row.text ? '\n\n' : '') + '⚠ ' + row.error : '');
+      // Muse widget embed tokens never render raw (server strips
+      // them too; this covers rows stored before widget support).
+      const clean=String(row.text ?? row.content ?? '')
+        .replace(/\[\[hatch_widget:[^\]]*\]\]/g,'').trim();
+      const text=clean
+        + (row.error ? (clean ? '\n\n' : '') + '⚠ ' + row.error : '');
       return [key,{id:harnessOf(id)+'-'+key,messageId:row.id,role:row.role,
         timestamp:row.at ?? row.time ?? row.timestamp,
         text,files:row.files,seq:row.seq,failed:!!row.failed||!!row.error,
+        remoteId:row.remote_id||undefined,
+        widgets:Array.isArray(row.widgets)?row.widgets:undefined,
         attachments:Array.isArray(row.attachments)?row.attachments:undefined}];
     };
     source.onmessage=event=>{
@@ -3629,6 +3635,30 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }catch(error){$('pane-close-status').textContent=`关闭失败：${error.message}`;}
     finally{button.disabled=false;}}
   $('transcript').addEventListener('click',event=>{
+    const widgetBtn=event.target.closest('[data-muse-widget]');
+    if(widgetBtn){
+      event.preventDefault();
+      if(widgetBtn.disabled||!musePane(state.selected))return;
+      const sid=state.selected.slice(5);
+      const row=state.transcriptMessages?.find(
+        msg=>msg.id===widgetBtn.closest('article')?.dataset.id);
+      const group=widgetBtn.closest('.muse-widget-options');
+      group?.querySelectorAll('button').forEach(b=>{b.disabled=true;});
+      widgetBtn.classList.add('chosen');
+      api(`/api/muse/chats/${encodeURIComponent(sid)}/widget/respond`,
+        {method:'POST',
+         headers:{'Content-Type':'application/json','X-Tmuxweb-Muse':'chat'},
+         body:JSON.stringify({widget_id:widgetBtn.dataset.museWidget,
+           option_index:Number(widgetBtn.dataset.optionIndex),
+           assistant_message_id:row?.remoteId||null})})
+        .then(()=>setSendState('已发送选项','ok'))
+        .catch(error=>{
+          group?.querySelectorAll('button').forEach(b=>{b.disabled=false;});
+          widgetBtn.classList.remove('chosen');
+          showError(error.message||'选项发送失败');
+        });
+      return;
+    }
     const delivery=event.target.closest('[data-delivery-index]');
     if(delivery && dshPane(state.selected)){
       const row=state.transcriptMessages.find(msg=>msg.id===delivery.closest('article')?.dataset.id);
@@ -4795,6 +4825,23 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }).join('');
     return items?`<div class="upload-grid">${items}</div>`:'';
   }
+  // Muse structured widgets: option buttons (dashed, like the
+  // Muse app) send the chosen text via the widget protocol;
+  // unknown kinds show a placeholder, never the raw token.
+  function museWidgetsHtml(message){
+    const widgets=Array.isArray(message.widgets)?message.widgets:[];
+    if(!widgets.length)return '';
+    return widgets.map(widget=>{
+      if(widget.kind!=='option'||!Array.isArray(widget.options))
+        return '<div class="muse-widget-unknown">不支持的交互组件</div>';
+      const selected=widget.status==='selected';
+      const buttons=widget.options.map((option,index)=>{
+        const chosen=selected&&widget.selected_index===index;
+        return `<button type="button" class="muse-widget-option${chosen?' chosen':''}" data-muse-widget="${esc(widget.widget_id)}" data-option-index="${index}"${selected?' disabled':''}>${esc(option)}</button>`;
+      }).join('');
+      return `<div class="muse-widget-options">${buttons}</div>`;
+    }).join('');
+  }
   function transcriptBubble(message, plain=false, receipt='', call=null, wire=null){
     if(call){
       const label=call.return_state==='received'?'发送方已接收回复':call.relay_ask && call.status==='ok'?'已回复':call.status==='timeout'?'等待超时':call.received_at?'目标会话已接收':(call.status==='error'?'发送失败':'尚未确认接收');
@@ -4838,7 +4885,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const attachments=harnessAttachmentsHtml(message);
     return message.role==='user'
       ? `<article class="chat-message user" data-id="${esc(message.id)}"><div class="chat-user-wrap"><div class="chat-bubble">${text??userBubbleHtml(message)}${attachments}</div>${receipt?`<span class="message-delivery sent">${receipt}</span>`:''}${copy}</div></article>`
-      : `<article class="chat-message assistant" data-id="${esc(message.id)}"><div class="assistant-body">${text??markdown(message.text)}${attachments}${copy}</div></article>`;
+      : `<article class="chat-message assistant" data-id="${esc(message.id)}"><div class="assistant-body">${text??markdown(String(message.text||'').replace(/\[\[hatch_widget:[^\]]*\]\]/g,'').trim())}${museWidgetsHtml(message)}${attachments}${copy}</div></article>`;
   }
   // Borrowed from Open WebUI (src/lib/components/chat/Messages/Markdown.svelte:121):
   // while streaming, marked parses at most once per animation frame — every
@@ -4965,7 +5012,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const receipt=receipts.get(id)||'';
       const senderCall=message.senderCall || (message===relayView?.sender?relayView.call:null);
       const wire=wireTurns.get(source);
-      const revision=[message.role,message.timestamp,message.text,message.files,original,receipt,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.received_at,senderCall?.status,senderCall?.return_state,senderCall?.progress,message.relay_return?.id, message.relay_return?.body, message.relay_receipt?.id, message.relay_receipt?.task_stage, senderCall?.task_stage,
+      const revision=[message.role,message.timestamp,message.text,message.files,original,receipt,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.received_at,senderCall?.status,senderCall?.return_state,senderCall?.progress,JSON.stringify(message.widgets||null),message.relay_return?.id, message.relay_return?.body, message.relay_receipt?.id, message.relay_receipt?.task_stage, senderCall?.task_stage,
         message.attachments?JSON.stringify(message.attachments):null,
         message.relay_receipt && relayPaneLabel(message.relay_receipt.parent),
         message.relay_receipt && relayPaneLabel(message.relay_receipt.child)];

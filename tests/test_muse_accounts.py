@@ -418,3 +418,42 @@ class AccountEditTest(TestCase):
             self.assertNotIn("FRESH-SECRET", patched.text)
             listed = client.get("/api/muse/accounts").json()["items"]
             self.assertEqual(len(listed), 1)
+
+
+class WidgetUnitTest(TestCase):
+    def test_strip_and_sanitize(self):
+        from plugins.muse.plugin import (
+            sanitize_widgets, strip_widget_tokens)
+        self.assertEqual(
+            strip_widget_tokens(
+                "想吃点啥？\n[[hatch_widget:widget-1]]"),
+            "想吃点啥？")
+        self.assertEqual(strip_widget_tokens(None), "")
+        rows = sanitize_widgets([
+            {"kind": "option", "widget_id": "w1",
+             "options": ["帮我找附近吃的", "给我几个外卖灵感"],
+             "status": "pending", "selected_text": None},
+            {"kind": "html", "widget_id": "w2", "unknown": True},
+            {"kind": "option", "widget_id": "", "options": ["x"]},
+            "junk",
+        ])
+        self.assertEqual(rows[0]["options"],
+                         ["帮我找附近吃的", "给我几个外卖灵感"])
+        self.assertEqual(rows[0]["status"], "pending")
+        self.assertTrue(rows[1]["unknown"])
+        self.assertTrue(rows[2]["unknown"])
+        selected = sanitize_widgets([
+            {"kind": "option", "widget_id": "w1",
+             "options": ["a", "b"], "selected_text": "b"}])
+        self.assertEqual(selected[0]["status"], "selected")
+        self.assertEqual(selected[0]["selected_index"], 1)
+        self.assertIsNone(sanitize_widgets([]))
+        self.assertIsNone(sanitize_widgets("nope"))
+
+    def test_widget_respond_requires_account_session(self):
+        with muse_app() as (client, _):
+            missing = client.post(
+                "/api/muse/chats/nope/widget/respond",
+                json={"widget_id": "w1", "option_index": 0},
+                headers=CHAT)
+            self.assertEqual(missing.status_code, 404, missing.text)

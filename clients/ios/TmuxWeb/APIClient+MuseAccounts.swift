@@ -117,6 +117,27 @@ extension APIClient {
         ["X-Tmuxweb-Muse": "chat"]
     }
 
+    /// Option-widget click: server runs the upstream two-step
+    /// protocol; the chosen text lands as a native user turn and
+    /// the reply arrives via history sync.
+    func respondMuseWidget(pane: Pane, widgetId: String,
+                           optionIndex: Int,
+                           assistantMessageId: String?) async throws {
+        guard pane.id.hasPrefix("muse:") else {
+            throw APIError.http(422, "只有 Muse 会话支持选项按钮")
+        }
+        let sid = String(pane.id.dropFirst(5))
+        var body: [String: Any] = ["widget_id": widgetId,
+                                   "option_index": optionIndex]
+        if let assistantMessageId {
+            body["assistant_message_id"] = assistantMessageId
+        }
+        try await extSendVoid(extRequest(
+            "/api/muse/chats/\(sid)/widget/respond",
+            method: "POST", jsonBody: body,
+            headers: museWriteHeaders))
+    }
+
     func museAccounts() async throws -> [MuseAccount] {
         struct R: Decodable { var items: [MuseAccount] }
         let result: R = try await extSend(extRequest("/api/muse/accounts"))
