@@ -4828,6 +4828,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
   // Muse structured widgets: option buttons (dashed, like the
   // Muse app) send the chosen text via the widget protocol;
   // unknown kinds show a placeholder, never the raw token.
+  function museCleanText(text){
+    return String(text||'').replace(/\[\[hatch_widget:[^\]]*\]\]/g,'').trim();
+  }
   function museWidgetsHtml(message){
     const widgets=Array.isArray(message.widgets)?message.widgets:[];
     if(!widgets.length)return '';
@@ -4885,7 +4888,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const attachments=harnessAttachmentsHtml(message);
     return message.role==='user'
       ? `<article class="chat-message user" data-id="${esc(message.id)}"><div class="chat-user-wrap"><div class="chat-bubble">${text??userBubbleHtml(message)}${attachments}</div>${receipt?`<span class="message-delivery sent">${receipt}</span>`:''}${copy}</div></article>`
-      : `<article class="chat-message assistant" data-id="${esc(message.id)}"><div class="assistant-body">${text??markdown(String(message.text||'').replace(/\[\[hatch_widget:[^\]]*\]\]/g,'').trim())}${museWidgetsHtml(message)}${attachments}${copy}</div></article>`;
+      : `<article class="chat-message assistant" data-id="${esc(message.id)}"><div class="assistant-body">${text??markdown(museCleanText(message.text))}${museWidgetsHtml(message)}${attachments}${copy}</div></article>`;
   }
   // Borrowed from Open WebUI (src/lib/components/chat/Messages/Markdown.svelte:121):
   // while streaming, marked parses at most once per animation frame — every
