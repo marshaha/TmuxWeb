@@ -179,16 +179,14 @@ class MuseLinkTests(TestCase):
         with muse_app(login=False) as (client, _):
             self.assertEqual(client.get("/api/muse/sessions").status_code, 401)
 
-    def test_hello_creates_main_and_decorates_hosts_and_peers(self):
+    def test_hello_creates_main_no_daemon_host_peers_retained(self):
         with muse_app() as (client, _):
             before = client.get("/api/muse/sessions").json()
             self.assertEqual((before["items"], before["muses"], before["online"]),
                              ([], [], False))
-            row = next(h for h in client.get("/api/hosts").json()["chat_hosts"]
-                       if h["id"] == "muse:default")
-            self.assertEqual((row["name"], row["kind"], row["status"], row["panes"],
-                              row["chat_sessions"]),
-                             ("Muse", "chat", "offline", [], []))
+            self.assertFalse(any(
+                h["id"].startswith("muse")
+                for h in client.get("/api/hosts").json()["chat_hosts"]))
             context, socket, ok = hello(client)
             with context:
                 self.assertEqual((ok["type"], ok["queued"]), ("hello_ok", 0))
@@ -210,37 +208,15 @@ class MuseLinkTests(TestCase):
                 self.assertEqual([(m["id"], m["name"], m["online"])
                                   for m in items["muses"]],
                                  [("default", "巨妍", True)])
-                row = next(h for h in client.get("/api/hosts").json()["chat_hosts"]
-                           if h["id"] == "muse:default")
-                self.assertEqual((row["name"], row["status"]), ("巨妍", "online"))
-                (chat,) = row["chat_sessions"]
-                self.assertEqual(
-                    {k: chat[k] for k in ("id", "session", "title", "command",
-                                          "provider", "target", "path", "workspace",
-                                          "workspace_id", "muse_id", "muse_name",
-                                          "active", "managed", "capabilities")},
-                    {"id": "muse:main", "session": "muse", "title": "巨妍",
-                     "command": "muse", "provider": "muse", "target": "巨妍",
-                     "path": "", "workspace": "巨妍",
-                     "workspace_id": "muse:default", "muse_id": "default",
-                     "muse_name": "巨妍",
-                     "active": False, "managed": True,
-                     "capabilities": {
-                         "terminal": False, "transcript": True,
-                         "translate": True, "share": True,
-                         "handoff_source": True, "handoff_target": True,
-                         "model_label": False, "model_switch": False,
-                         "attachments": False, "files": False,
-                         "queue": True, "interrupt": False,
-                         "prompt_card": False, "rename": True,
-                         "archive": True}})
-                self.assertIsInstance(chat["number"], int)
+                self.assertFalse(any(
+                    h["id"].startswith("muse")
+                    for h in client.get("/api/hosts").json()["chat_hosts"]))
                 peer = next(p for p in client.get("/api/relay/peers").json()["peers"]
                             if p["id"] == "muse:main")
                 self.assertEqual(
                     (peer["number"], peer["handle"], peer["provider"], peer["status"],
                      peer["host_name"], peer["target"], peer["title"]),
-                    (chat["number"], "#%d" % chat["number"], "muse", "idle",
+                    (peer["number"], "#%d" % peer["number"], "muse", "idle",
                      "巨妍", "巨妍", "巨妍"))
                 socket.send_json({"type": "ping"})
                 self.assertEqual(socket.receive_json(), {"type": "pong"})
@@ -533,7 +509,7 @@ class MuseLinkTests(TestCase):
                      "status": "online", "panes": [], "chat_sessions": []}]}
                 decorated = asyncio.run(plugin.with_chat_sessions(snapshot))
                 self.assertEqual([h["id"] for h in decorated["chat_hosts"]],
-                                 ["dsh-gateway", "muse:default"])
+                                 ["dsh-gateway"])
         with muse_app(token=None) as (client, _):
             plugin = client.app.state.plugins.loaded["muse"]
             snapshot = {"hosts": []}
@@ -596,17 +572,9 @@ class MuseLinkTests(TestCase):
                 self.assertEqual(
                     (defaults["bob-main"]["muse_id"], defaults["bob-main"]["title"]),
                     ("bob", "鲍勃"))
-                rows = {h["id"]: h for h in
-                        client.get("/api/hosts").json()["chat_hosts"]}
-                self.assertEqual(
-                    [(rows[k]["name"], rows[k]["status"],
-                      [c["id"] for c in rows[k]["chat_sessions"]])
-                     for k in ("muse:alice", "muse:bob")],
-                    [("爱丽丝", "online", ["muse:alice-main"]),
-                     ("鲍勃", "online", ["muse:bob-main"])])
-                chat = rows["muse:bob"]["chat_sessions"][0]
-                self.assertEqual((chat["muse_id"], chat["muse_name"]),
-                                 ("bob", "鲍勃"))
+                self.assertFalse(any(
+                    h["id"].startswith("muse")
+                    for h in client.get("/api/hosts").json()["chat_hosts"]))
                 # A chat created for bob routes only to bob's daemon.
                 made = client.post("/api/muse/chats", headers=CHAT,
                                    json={"muse_id": "bob", "title": "鲍勃的活"})
@@ -778,11 +746,8 @@ class MuseUnifiedChatTests(TestCase):
                 # Terminal is never negotiable.
                 self.assertFalse(item["capabilities"]["terminal"])
                 self.assertEqual(item["model"]["model"], "muse-spark")
-                hosts = client.get("/api/hosts").json()
-                rows = [s for h in hosts.get("chat_hosts", [])
-                        for s in h.get("chat_sessions", [])]
-                self.assertTrue(rows[0]["capabilities"]["share"])
-                self.assertFalse(rows[0]["capabilities"]["terminal"])
+                self.assertTrue(item["capabilities"]["share"])
+                self.assertFalse(item["capabilities"]["terminal"])
 
     def test_queue_list_and_cancel_offline_and_online(self):
         with muse_app() as (client, _):

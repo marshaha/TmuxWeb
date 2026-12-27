@@ -4436,36 +4436,10 @@ class MuseLink(Plugin):
                 path="", title=title))
         return peers
 
-    @staticmethod
-    def daemon_hosts_visible(pref, has_account_hosts):
-        """Legacy daemon-group visibility in the sidebar.
-
-        The daemon-registered ``muse:<muse_id>`` groups predate
-        headless accounts; once an account group exists they
-        duplicate the same Muse beside ``muse-account:<id>``,
-        so they hide by default.  Nothing is removed: the
-        daemon link, virtual/side-chat sessions, relay peers
-        and the sessions API keep working, and the
-        ``muse_daemon_hosts`` pref (Settings toggle, Web+iOS)
-        brings the groups back.  With no account group they
-        always show -- they are the only Muse entry then.
-        """
-        return pref == "on" or not has_account_hosts
-
-    def _daemon_hosts_pref(self):
-        store = getattr(self.ctx.services, "home_store", None)
-        get_prefs = getattr(store, "get_prefs", None)
-        if get_prefs is None:
-            return None
-        try:
-            return get_prefs().get("muse_daemon_hosts")
-        except Exception:
-            return None
-
     async def with_chat_sessions(self, snapshot):
         """Decorate the owner-facing directory only: one chat_hosts row
-        per Muse, then one per headless account (``muse-account:<id>``,
-        icon ``muse``) holding that account's side chats, appended
+        per headless account (``muse-account:<id>``, icon ``muse``)
+        holding main/side chats plus bound virtual sessions, appended
         after any row dsh already added.  Pure memory after the first
         number lookup; the read also drives the throttled background
         account sync and resumes any account queue left by a restart.
@@ -4476,7 +4450,6 @@ class MuseLink(Plugin):
         self._resume_account_queue()
         rows = self._visible()
         numbers = await self._numbers(["muse:" + r["id"] for r in rows])
-        registry = self._registry_rows()
         account_ids = []
         for account in self.accounts.list():
             account_ids.append(account["id"])
@@ -4552,47 +4525,14 @@ class MuseLink(Plugin):
                 sync_error=state.get("error"),
                 panes=[], chat_sessions=sessions))
         account_hosts.sort(key=lambda h: (h["name"], h["account_id"]))
-        show_daemon = self.daemon_hosts_visible(
-            self._daemon_hosts_pref(), bool(account_hosts))
-        if account_hosts:
-            # Direct sessions live under their bound account
-            # (直连模式); no unbound daemon group beside accounts.
-            registry = []
-        elif not show_daemon:
-            registry = []
-        if not registry and not account_hosts and show_daemon:
-            registry = [{"id": DEFAULT_MUSE, "name": "Muse",
-                         "online": False, "last_seen": 0,
-                         "capabilities": {}}]
+        # Legacy daemon-registered groups are gone (0.184): virtual
+        # sessions surface only under their bound account's
+        # 直连模式.  Daemon link, delegation, files, offline queue
+        # and the sessions API are untouched.
         hosts = [h for h in (snapshot.get("chat_hosts") or [])
                  if h.get("id") != "muse"
                  and not str(h.get("id", "")).startswith("muse:")
                  and not str(h.get("id", "")).startswith("muse-account:")]
-        for muse in registry:
-            muse_id, name = muse["id"], muse["name"]
-            sessions = [dict(id="muse:" + r["id"], session="muse", title=r["title"],
-                             command="muse",
-                             **({"number": numbers["muse:" + r["id"]]}
-                                if numbers.get("muse:" + r["id"]) else {}),
-                             provider="muse", target=name, path="",
-                             workspace=name, workspace_id="muse:" + muse_id,
-                             channel_id=r.get("channel_id"),
-                             muse_id=muse_id, muse_name=name,
-                             mode=self._row_mode(r),
-                             group_kind="direct",
-                             group_label="直连模式",
-                             account_id=None,
-                             active=r["id"] in self.running_sids, managed=True,
-                             capabilities=self._caps_for(muse_id),
-                             model=self._model_for(muse_id))
-                        for r in rows if r["muse_id"] == muse_id
-                        and not self._is_account(r)
-                        and self._row_mode(r) == "virtual"
-                        and not r.get("channel_id")]
-            hosts.append(dict(id="muse:" + muse_id, name=name, kind="chat",
-                              icon="muse", mode="daemon",
-                              status="online" if muse["online"] else "offline",
-                              panes=[], chat_sessions=sessions))
         hosts.extend(account_hosts)
         return dict(snapshot, chat_hosts=hosts)
 
