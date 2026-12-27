@@ -1184,14 +1184,17 @@ class MuseChannelTests(TestCase):
         shell = (root / "web/assets/shell.js").read_text(encoding="utf-8")
         base_css = (root / "web/assets/console-base.css").read_text(
             encoding="utf-8")
-        for source in (console, shell):
-            for text in ("虚拟会话", "Muse app 不可见，由主聊处理（默认）",
-                         "Side Chat", "绑定真实对话，隔离唤醒",
-                         "/api/muse/channels",
-                         "正在创建 Side Chat（池空时排队等待补池）…",
-                         "Muse 离线，无法创建 Side Chat",
-                         "mode:'virtual'"):
-                self.assertIn(text, source)
+        for text in ("虚拟会话", "Muse app 不可见，由主聊处理（默认）",
+                     "Side Chat", "绑定真实对话，隔离唤醒",
+                     "/api/muse/channels",
+                     "正在创建 Side Chat（池空时排队等待补池）…",
+                     "Muse 离线，无法创建 Side Chat",
+                     "mode:'virtual'"):
+            self.assertIn(text, console)
+        # Shell entry: virtual + account-native only, no channel
+        # side-chat entry (0.168 hierarchy定版).
+        for text in ("虚拟会话", "mode:'virtual'"):
+            self.assertIn(text, shell)
         self.assertIn("choice:'virtual'", console)
         self.assertIn("let selected = 'virtual'", shell)
         self.assertIn(

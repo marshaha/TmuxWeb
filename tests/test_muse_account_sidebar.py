@@ -602,12 +602,10 @@ class AccountSidebarTest(TestCase):
                 self.assertEqual(response.status_code, 200,
                                  response.text)
                 hosts = self.hosts(client)
-                self.assertEqual(hosts["muse:juyan"]["mode"],
-                                 "daemon")
-                daemon_sessions = hosts["muse:juyan"]["chat_sessions"]
-                self.assertNotIn(
-                    "muse:" + sid,
-                    [s["id"] for s in daemon_sessions])
+                # 0.168 hierarchy: direct sessions live under
+                # their bound account; no separate daemon group
+                # beside accounts even with the legacy toggle on.
+                self.assertNotIn("muse:juyan", hosts)
                 self.assertIn(
                     "muse:" + sid,
                     [s["id"] for s in
@@ -631,9 +629,11 @@ class AccountSidebarTest(TestCase):
                 listed = client.get("/api/muse/sessions").json()
                 self.assertIn("juyan",
                               [m["id"] for m in listed["muses"]])
-                # Toggle on restores, off hides again; bad value
-                # is rejected by prefs validation.
-                for value, visible in (("on", True), ("off", False)):
+                # 0.168 hierarchy: beside accounts the daemon
+                # group never reappears (direct sessions fold
+                # under the bound account); bad pref values are
+                # still rejected by prefs validation.
+                for value, visible in (("on", False), ("off", False)):
                     response = client.put(
                         "/api/prefs",
                         json={"muse_daemon_hosts": value})
