@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { runHistory, runList, runProbe, runSend, runWidgetRespond, runApprovals, runApprovalDecide, stripWidgetTokens } from "../worker.mjs";
+import { isTransientConnectError, runHistory, runList, runProbe, runSend, runWidgetRespond, runApprovals, runApprovalDecide, stripWidgetTokens } from "../worker.mjs";
 
 function capture(fn) {
   const lines = [];
@@ -470,4 +470,155 @@ test("send waits widget grace when payload lags token", async () => {
   const done = events.at(-1);
   assert.equal(done.type, "done");
   assert.deepEqual(done.widgets[0].options, ["牛肉面", "麻辣烫"]);
+});
+
+// 0.179: proxy/TLS first-hit jitter -- bounded pre-send retry.
+const TLS_ERROR = "VM request failed: Client network socket "
+  + "disconnected before secure TLS connection was established";
+
+test("transient classifier: network yes, auth/read-only no", () => {
+  assert.equal(isTransientConnectError(new Error(TLS_ERROR)), true);
+  for (const code of ["connect_failed", "ECONNRESET", "ECONNREFUSED",
+                      "ETIMEDOUT", "EAI_AGAIN"]) {
+    const e = new Error("boom"); e.code = code;
+    assert.equal(isTransientConnectError(e), true, code);
+  }
+  assert.equal(isTransientConnectError(
+    new Error("request timeout")), true);
+  for (const [code, msg] of [
+      ["reauth_required", "session expired"],
+      ["MUSE_CHAT_READ_ONLY", "chat is read-only"],
+      ["bad_request", "validation failed"],
+      ["credential_invalid", "credential invalid"]]) {
+    const e = new Error(msg); e.code = code;
+    assert.equal(isTransientConnectError(e), false, code);
+  }
+});
+
+test("send: first connect TLS failure retries then succeeds", async () => {
+  let factoryCalls = 0;
+  const sleeps = [];
+  const factory = async () => {
+    factoryCalls += 1;
+    if (factoryCalls === 1) throw new Error(TLS_ERROR);
+    let polls = 0;
+    return {
+      async connect() {},
+      async history() {
+        polls += 1;
+        return polls === 1 ? [] : [{ id: "a1", role: "assistant",
+          text: "好", complete: true }];
+      },
+      async sendMessage() {},
+      async close() {},
+    };
+  };
+  const { code, events } = await capture(() => runSend(
+    request, factory, async (ms) => { sleeps.push(ms); }));
+  assert.equal(code, 0);
+  assert.equal(factoryCalls, 2);
+  assert.deepEqual(sleeps.filter((ms) => ms >= 1000), [1000]);
+  assert.equal(events.at(-1).type, "done");
+});
+
+test("send: connect retry exhausted stays pre_send, friendly", async () => {
+  let factoryCalls = 0;
+  const sleeps = [];
+  const factory = async () => {
+    factoryCalls += 1;
+    throw new Error(TLS_ERROR);
+  };
+  const { code, events } = await capture(() => runSend(
+    request, factory, async (ms) => { sleeps.push(ms); }));
+  assert.equal(code, 2);
+  assert.equal(factoryCalls, 3);
+  assert.deepEqual(sleeps, [1000, 2000]);
+  assert.equal(events[0].phase, "pre_send");
+  assert.equal(events[0].code, "connect_failed");
+  assert.equal(events[0].attempts, 3);
+  assert.match(events[0].error, /连接 Muse 失败.*已重试 3 次.*消息未发送/);
+  assert.doesNotMatch(events[0].error, /socket disconnected/);
+  assert.match(events[0].detail, /socket disconnected/);
+});
+
+test("send: auth failure is not retried", async () => {
+  let factoryCalls = 0;
+  const factory = async () => {
+    factoryCalls += 1;
+    const e = new Error("session expired, reauth required");
+    e.code = "reauth_required";
+    throw e;
+  };
+  const { events } = await capture(
+    () => runSend(request, factory, noSleep));
+  assert.equal(factoryCalls, 1);
+  assert.equal(events[0].phase, "pre_send");
+  assert.equal(events[0].code, "reauth_required");
+});
+
+test("send: history baseline transient failure retries", async () => {
+  let historyCalls = 0;
+  let sent = 0;
+  const factory = async () => ({
+    async connect() {},
+    async history() {
+      historyCalls += 1;
+      if (historyCalls === 1) {
+        const e = new Error("read ECONNRESET"); e.code = "ECONNRESET";
+        throw e;
+      }
+      if (historyCalls === 2) return [];
+      return [{ id: "a1", role: "assistant", text: "好",
+                complete: true }];
+    },
+    async sendMessage() { sent += 1; },
+    async close() {},
+  });
+  const { code, events } = await capture(
+    () => runSend(request, factory, noSleep));
+  assert.equal(code, 0);
+  assert.equal(sent, 1);
+  assert.equal(events.at(-1).type, "done");
+});
+
+test("send: history baseline exhausted is pre_send, never sends",
+     async () => {
+  let sent = 0;
+  const factory = async () => ({
+    async connect() {},
+    async history() { throw new Error(TLS_ERROR); },
+    async sendMessage() { sent += 1; },
+    async close() {},
+  });
+  const { events } = await capture(
+    () => runSend(request, factory, noSleep));
+  assert.equal(sent, 0);
+  assert.equal(events[0].phase, "pre_send");
+  assert.equal(events[0].code, "history_failed");
+  assert.equal(events[0].attempts, 3);
+  assert.match(events[0].error, /连接 Muse 失败.*消息未发送/);
+  assert.doesNotMatch(events[0].error, /VM request/);
+});
+
+test("history/list: connect retry shared via connectClient",
+     async () => {
+  let calls = 0;
+  const factory = async () => {
+    calls += 1;
+    if (calls < 3) throw new Error(TLS_ERROR);
+    return {
+      async connect() {},
+      async history() {
+        return [{ id: "a1", role: "assistant", text: "好",
+                  complete: true }];
+      },
+      async close() {},
+    };
+  };
+  const { code, events } = await capture(() => runHistory(
+    { type: "history", chat_id: "chat-1", credential: {} },
+    factory, noSleep));
+  assert.equal(code, 0);
+  assert.equal(calls, 3);
+  assert.equal(events[0].type, "history_result");
 });

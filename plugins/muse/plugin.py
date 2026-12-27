@@ -1968,9 +1968,37 @@ class MuseLink(Plugin):
                 return event
         return None
 
-    def _raise_worker_error(self, event):
+    @staticmethod
+    def _friendly_worker_error(event):
+        """(bubble_text, code, raw_detail) for a worker error event.
+
+        Pre-send connect/history failures (0.179: proxy/TLS jitter,
+        worker already retried) map to Chinese friendly text so raw
+        English ("VM request failed: Client network socket
+        disconnected before secure TLS...") never lands in the
+        bubble; code + raw detail stay available for logs/debug.
+        Other errors keep their detail verbatim.
+        """
         code = str(event.get("code") or "")
         detail = str(event.get("error") or "headless worker 出错")[:500]
+        raw = str(event.get("detail") or detail)[:500]
+        if code in ("connect_failed", "history_failed") and \
+                str(event.get("phase") or "pre_send") == "pre_send":
+            if "连接 Muse 失败" in detail:
+                return detail, code, raw
+            attempts = event.get("attempts")
+            tried = ("（代理/TLS 抖动，已重试 %s 次）" % attempts
+                     if isinstance(attempts, int) and attempts > 1
+                     else "（代理/TLS 抖动）")
+            return ("连接 Muse 失败%s，消息未发送，请再发一次" % tried,
+                    code, raw)
+        return detail, code, raw
+
+    def _raise_worker_error(self, event):
+        detail, code, raw = self._friendly_worker_error(event)
+        if raw != detail:
+            self.log.warning(
+                "muse: worker error code=%s detail=%s", code, raw)
         if code in ("core_missing", "worker_missing"):
             status = 503
         elif code in ("reauth_required", "credential_incomplete",
@@ -2873,12 +2901,19 @@ class MuseLink(Plugin):
                 remote_id=outcome.get("remote_id"))
         elif "error" in outcome:
             event = outcome["error"]
-            detail = str(event.get("error")
-                         or "headless worker 出错")[:500]
-            code = str(event.get("code") or "")
+            detail, code, raw = self._friendly_worker_error(event)
+            if raw != detail:
+                self.log.warning(
+                    "muse: worker send error code=%s phase=%s "
+                    "attempts=%s detail=%s",
+                    code, event.get("phase"), event.get("attempts"),
+                    raw)
+            friendly = code in ("connect_failed", "history_failed") \
+                and str(event.get("phase") or "pre_send") == "pre_send"
             await self._settle_entry(
                 entry,
-                error="%s（%s）" % (detail, code) if code else detail,
+                error=detail if friendly or not code
+                else "%s（%s）" % (detail, code),
                 notify=True)
         else:
             await self._settle_entry(

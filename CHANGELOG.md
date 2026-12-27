@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.179.0
+
+- Muse 发送连接抖动重试+错误友好化（真机截图：`VM request failed: Client network socket disconnected before secure TLS` 原始英文落气泡）：根因 robo mihomo 7890 代理首连 muse.ai 000/5s、紧接着重试 200/1.4s，代理节点抖动；worker 每次新连接且发送前失败零重试。现 worker 发送前 coreFactory+connect、history baseline，及 list/history/probe/approvals 共用 connectClient（只读操作一并）对瞬时连接错误（connect_failed/VM request/TLS/socket disconnected/timeout/ECONNRESET/REFUSED/ETIMEDOUT/EAI_AGAIN 等）有界重试 3 次（退避 1s/2s，sleep 可注入测试）；auth/session expired/read-only/validation 不重试。重试只在 sendMessage 之前，耗尽仍 phase=pre_send，绝不 post_send 误判、绝不重复发送。耗尽时气泡中文友好文案「连接 Muse 失败（代理/TLS 抖动，已重试 3 次），消息未发送，请再发一次」，code/attempts 保留、原始英文 detail 只进服务端日志不进气泡；服务端 settle/_raise_worker_error 同映射兜底旧 worker。
+
 ## 0.178.0
 
 - Muse 选项点击乐观显示（iOS 两面）：此前点选项要等上游两步 respond 返回才高亮选中，用户气泡与生成中状态更要等 history 同步，数秒死寂。现 MuseWidgetsView 点击同帧置 chosen 并回调父视图立即加用户气泡+生成中胶囊（DSHChatView 与 pane ChatView 共用同一回调契约，token 标识气泡）；本地生成中覆盖桥接 tap 到服务端 running/waiting（同步可迟数秒、回复完整落行时甚至永不置 running），服务端接管或新 assistant 行到达即交接清除，150s 安全过期防卡死；respond 失败回滚 chosen（按钮恢复可点）/气泡/状态并显示错误。DSH 面服务端用户行是新 id，echo 按文本+时间窗替换乐观气泡防重复；pane 面复用既有 optimistic reconcile。回调不进 DSHRowView/ChatRowsView/MessageRow 的 Equatable 比较（只动父 @State 存储），行渲染性能不变。Web 同样乐观气泡+生成中、失败回滚。重复回显气泡根因：上游 incomplete assistant 占位行 text 等于用户选项文本，history 同步当真回复导入（真机 seq148 user/seq149 assistant 同文）——现不导入回显、已存同 remote_id 行 sync 时清理发 snapshot，真回复 complete 后正常导入。生成中 25m 卡住根因：widget reply sync 见新 assistant id 即停、remote_running 不清——现 poll 到 complete（有界 15min），超时 finally 强制清状态 publish；respond 成功即置生成中。
