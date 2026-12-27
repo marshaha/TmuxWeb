@@ -620,11 +620,26 @@ extension ChatSidebarRow where Trailing == EmptyView {
 /// Muse account sessions never showed buttons). Dashed
 /// full-width choices like the Muse app; unknown kinds are a
 /// placeholder, never the raw [[hatch_widget:...]] token.
+///
+/// Optimistic tap (0.178): `chosen` flips synchronously in the
+/// button action and the parent is called back in the same
+/// frame to add the user bubble + 生成中 status, instead of
+/// waiting out the two-step upstream respond (seconds of dead
+/// UI before anything moved). The parent returns a token
+/// identifying its bubble; failure rolls `chosen` back here
+/// and hands the token + message to the parent to roll back
+/// bubble/status and surface the error. Callbacks are not
+/// render inputs: both row views exclude them from their
+/// Equatable ==, and they only touch parent @State storage
+/// (shared across view copies) plus immutable ids.
 struct MuseWidgetsView: View {
     let api: APIClient
     let sid: String
     let widgets: [MuseWidget]
     var assistantMessageId: String? = nil
+    var onOptimisticTap: ((String) -> String)? = nil
+    var onOptimisticSuccess: ((String) -> Void)? = nil
+    var onOptimisticFailure: ((String, String) -> Void)? = nil
     @State private var busy = false
     @State private var error: String?
     @State private var chosen: [String: Int] = [:]
@@ -638,7 +653,7 @@ struct MuseWidgetsView: View {
                         let isChosen = widget.selectedIndex == index
                             || chosen[widget.widgetId] == index
                         Button {
-                            Task { await tap(widget, index: index) }
+                            tap(widget, index: index)
                         } label: {
                             HStack {
                                 Text(option)
@@ -692,20 +707,37 @@ struct MuseWidgetsView: View {
         .padding(.top, 4)
     }
 
-    private func tap(_ widget: MuseWidget, index: Int) async {
-        guard !busy else { return }
+    /// Synchronous entry: chosen + parent bubble/status land
+    /// in the tap frame; only the network leg is async.
+    private func tap(_ widget: MuseWidget, index: Int) {
+        guard !busy, !widget.isSelected,
+              chosen[widget.widgetId] == nil else { return }
         busy = true
         error = nil
-        do {
-            try await api.respondMuseWidget(
-                sid: sid, widgetId: widget.widgetId,
-                optionIndex: index,
-                assistantMessageId: assistantMessageId)
-            chosen[widget.widgetId] = index
-        } catch {
-            self.error = error.localizedDescription
+        chosen[widget.widgetId] = index
+        let token = onOptimisticTap?(
+            widget.options?[index] ?? "")
+        Task {
+            do {
+                try await api.respondMuseWidget(
+                    sid: sid, widgetId: widget.widgetId,
+                    optionIndex: index,
+                    assistantMessageId: assistantMessageId)
+                if let token { onOptimisticSuccess?(token) }
+            } catch {
+                // Roll back the optimistic selection (buttons
+                // re-enable) and let the parent remove its
+                // bubble/status; the error shows here under
+                // the options and via the parent banner.
+                chosen[widget.widgetId] = nil
+                self.error = error.localizedDescription
+                if let token {
+                    onOptimisticFailure?(
+                        token, error.localizedDescription)
+                }
+            }
+            busy = false
         }
-        busy = false
     }
 }
 

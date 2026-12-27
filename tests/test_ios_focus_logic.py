@@ -51,6 +51,27 @@ class FocusLogicTest(unittest.TestCase):
         self.assertIn("MuseWidgetsView(", chat)
         self.assertIn("var widgets: [MuseWidget]?", model)
 
+    def test_muse_widget_tap_optimistic_both_surfaces(self):
+        # 0.178: tap flips chosen synchronously and both
+        # surfaces add the user bubble + 生成中 override in
+        # the same frame; failure rolls all three back.
+        dsh = (ROOT / "clients/ios/TmuxWeb/Views/DSHChatView.swift").read_text()
+        chat = (ROOT / "clients/ios/TmuxWeb/Views/ChatView.swift").read_text()
+        shared = (ROOT / "clients/ios/TmuxWeb/Views/ChatSharedUI.swift").read_text()
+        # Shared: chosen set before the network leg, rolled
+        # back on failure, parent notified with the token.
+        self.assertIn("chosen[widget.widgetId] = index", shared)
+        self.assertIn("chosen[widget.widgetId] = nil", shared)
+        self.assertIn("onOptimisticTap?", shared)
+        self.assertIn("onOptimisticFailure?", shared)
+        # Both surfaces wire tap + failure (bubble/status
+        # rollback) into the shared view.
+        for src in (dsh, chat):
+            self.assertIn("onWidgetTap:", src)
+            self.assertIn("onWidgetFailure:", src)
+            self.assertIn("widgetGenerating", src)
+            self.assertIn("生成中…", src)
+
     def test_cases_cover_shipped_bugs(self):
         self.assertTrue(CASES.exists(), "Tests/main.swift missing")
         cases = CASES.read_text()

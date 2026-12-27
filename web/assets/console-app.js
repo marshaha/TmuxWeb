@@ -3695,16 +3695,44 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const group=widgetBtn.closest('.muse-widget-options');
       group?.querySelectorAll('button').forEach(b=>{b.disabled=true;});
       widgetBtn.classList.add('chosen');
+      // Optimistic user bubble + 生成中 at click time, like a
+      // composer send: the respond round-trip (upstream two-step)
+      // and the reply generation must not look like a dead click.
+      // reconcilePending swaps the bubble for the server user row
+      // when it lands; the server state frame owns 生成中 from
+      // the respond on.  Failure rolls all of it back.
+      const pane=state.selected;
+      const optionText=widgetBtn.textContent.trim();
+      harnessState={running:true,state:'running',
+        since:Date.now()/1000,label:'生成中'};
+      const localId=optionText?addOptimisticMessage(optionText):null;
+      if(!localId){state.waiting=true;state.waitingSince=Date.now()/1000;syncProgress();}
       api(`/api/muse/chats/${encodeURIComponent(sid)}/widget/respond`,
         {method:'POST',
          headers:{'Content-Type':'application/json','X-Tmuxweb-Muse':'chat'},
          body:JSON.stringify({widget_id:widgetBtn.dataset.museWidget,
            option_index:Number(widgetBtn.dataset.optionIndex),
            assistant_message_id:row?.remoteId||null})})
-        .then(()=>setSendState('已发送选项','ok'))
+        .then(result=>{
+          // Match the bubble to the text upstream actually took,
+          // so reconciliation pairs it with the server user row.
+          const pending=localId&&state.pendingMessages.get(localId);
+          if(pending&&result?.selected_text
+              &&result.selected_text!==pending.text){
+            pending.text=result.selected_text;renderTranscriptNow();
+          }
+          if(localId)setOptimisticStatus(localId,'sent');
+          setSendState('已发送选项','ok');
+        })
         .catch(error=>{
           group?.querySelectorAll('button').forEach(b=>{b.disabled=false;});
           widgetBtn.classList.remove('chosen');
+          if(localId)state.pendingMessages.delete(localId);
+          if(state.selected===pane){
+            harnessState={running:false,state:'',since:null,label:''};
+            state.waiting=false;state.waitingSince=null;
+            renderTranscriptNow();syncProgress();
+          }
           showError(error.message||'选项发送失败');
         });
       return;

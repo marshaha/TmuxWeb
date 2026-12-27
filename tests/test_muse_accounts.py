@@ -519,3 +519,265 @@ class SessionStateModelTest(TestCase):
         plugin.approval_pending["a1"] = 1
         self.assertEqual(plugin._session_state("s1"),
                          ("waiting_approval", "等待授权"))
+
+
+class WidgetEchoSyncTest(TestCase):
+    """0.178: incomplete assistant echo placeholder + widget poll.
+
+    Robo evidence: seq148 user 文艺复古, seq149 assistant 文艺复古
+    (remote assistant-msg-...) imported from history while the
+    reply was still generating; the widget poll stopped on that
+    new remote_id after 24x5s and 生成中 stayed stuck 25m+.
+    """
+
+    SID = "s1"
+
+    def make_plugin(self, histories, stored):
+        from plugins.muse.plugin import MuseLink as MusePlugin
+        plugin = object.__new__(MusePlugin)
+        row = {"id": self.SID, "mode": "account",
+               "account_id": "a1", "muse_id": "m1",
+               "remote_created": True, "remote_chat_id": "chat-1"}
+        plugin.sessions = {self.SID: row}
+        plugin.messages = {self.SID: list(stored)}
+        plugin.next_seq = {self.SID: max(
+            [m["seq"] for m in stored], default=0) + 1}
+        plugin.pending = {}
+        plugin.remote_running = set()
+        plugin.daemon_running = set()
+        plugin.running_sids = set()
+        plugin.approval_pending = {}
+        plugin.labels = {}
+        plugin.history_sync = {}
+        plugin.history_sync_locks = {}
+        plugin.published = []
+        plugin.states = []
+        plugin.saves = 0
+        plugin._config_float = lambda key, default, low, high: default
+        plugin._account_credential = lambda account_id: {}
+        plugin._headless_proxy = lambda account_id: None
+        queue = list(histories)
+
+        async def worker_call(payload, timeout):
+            return [{"type": "history_result",
+                     "messages": queue.pop(0)}]
+        plugin._worker_call = worker_call
+
+        async def save_now():
+            plugin.saves += 1
+        plugin.save_now = save_now
+        plugin.publish = lambda sid, frame: plugin.published.append(frame)
+        plugin.publish_event = lambda frame: None
+        plugin.publish_state = (
+            lambda sid, label=None: plugin.states.append(sid))
+        return plugin, row
+
+    @staticmethod
+    def msg(role, text, remote_id, complete=True):
+        return {"role": role, "text": text, "id": remote_id,
+                "complete": complete}
+
+    def sync_once(self, plugin, row, **kwargs):
+        import asyncio
+        return asyncio.run(
+            plugin._sync_history(row, force=True, **kwargs))
+
+    def test_echo_placeholder_not_imported_then_reply_lands(self):
+        stored = [{"seq": 148, "role": "user", "text": "文艺复古",
+                   "at": 1.0, "id": "local-user"}]
+        plugin, row = self.make_plugin([
+            [self.msg("user", "文艺复古", "u1"),
+             self.msg("assistant", "文艺复古", "a1", complete=False)],
+            [self.msg("user", "文艺复古", "u1"),
+             self.msg("assistant", "真正的回复", "a1")],
+        ], stored)
+        self.sync_once(plugin, row)
+        rows = plugin.messages[self.SID]
+        self.assertEqual([m["role"] for m in rows], ["user"])
+        self.assertEqual(rows[0]["remote_id"], "u1")
+        self.assertEqual(plugin.remote_running, {self.SID})
+        self.assertEqual(plugin.labels[self.SID], "生成中")
+        self.assertEqual(
+            plugin.history_sync[self.SID]["remote_turn"],
+            {"assistant_id": "a1", "complete": False})
+        self.sync_once(plugin, row)
+        rows = plugin.messages[self.SID]
+        self.assertEqual([m["text"] for m in rows],
+                         ["文艺复古", "真正的回复"])
+        self.assertEqual(plugin.remote_running, set())
+        self.assertEqual(plugin.labels[self.SID], "")
+
+    def test_stored_echo_row_cleaned_with_snapshot(self):
+        stored = [
+            {"seq": 148, "role": "user", "text": "文艺复古",
+             "at": 1.0, "id": "remote:u1", "remote_id": "u1"},
+            {"seq": 149, "role": "assistant", "text": "文艺复古",
+             "at": 2.0, "id": "remote:a1", "remote_id": "a1"},
+        ]
+        plugin, row = self.make_plugin([
+            [self.msg("user", "文艺复古", "u1"),
+             self.msg("assistant", "文艺复古", "a1", complete=False)],
+            [self.msg("user", "文艺复古", "u1"),
+             self.msg("assistant", "真正的回复", "a1")],
+        ], stored)
+        self.sync_once(plugin, row)
+        rows = plugin.messages[self.SID]
+        self.assertEqual([m["seq"] for m in rows], [148])
+        snapshots = [f for f in plugin.published
+                     if f.get("type") == "snapshot"]
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(
+            [m["seq"] for m in snapshots[0]["messages"]], [148])
+        self.assertGreaterEqual(plugin.saves, 1)
+        self.assertEqual(plugin.remote_running, {self.SID})
+        # The completed reply re-imports under the same remote_id.
+        self.sync_once(plugin, row)
+        rows = plugin.messages[self.SID]
+        self.assertEqual([m["text"] for m in rows],
+                         ["文艺复古", "真正的回复"])
+        self.assertEqual(rows[1]["remote_id"], "a1")
+        self.assertEqual(plugin.remote_running, set())
+
+    def test_complete_repeat_and_incomplete_partial_kept(self):
+        plugin, row = self.make_plugin([[
+            self.msg("user", "你好", "u1"),
+            self.msg("assistant", "你好", "a1"),
+        ]], [])
+        self.sync_once(plugin, row)
+        self.assertEqual(
+            [m["text"] for m in plugin.messages[self.SID]],
+            ["你好", "你好"])
+        self.assertEqual(plugin.remote_running, set())
+
+        plugin, row = self.make_plugin([[
+            self.msg("user", "问题", "u1"),
+            self.msg("assistant", "部分回答", "a1", complete=False),
+        ]], [])
+        self.sync_once(plugin, row)
+        self.assertEqual(
+            [m["text"] for m in plugin.messages[self.SID]],
+            ["问题", "部分回答"])
+        self.assertEqual(plugin.remote_running, {self.SID})
+
+    def test_hold_running_until_new_turn_registered(self):
+        stored = [{"seq": 10, "role": "assistant", "text": "挑一个风格",
+                   "at": 1.0, "id": "remote:a0", "remote_id": "a0"}]
+        plugin, row = self.make_plugin([
+            # Lagging history: last assistant is still the old
+            # complete widget message.
+            [self.msg("assistant", "挑一个风格", "a0")],
+            [self.msg("assistant", "挑一个风格", "a0"),
+             self.msg("user", "文艺复古", "u1"),
+             self.msg("assistant", "文艺复古", "a1", complete=False)],
+            [self.msg("assistant", "挑一个风格", "a0"),
+             self.msg("user", "文艺复古", "u1"),
+             self.msg("assistant", "真正的回复", "a1")],
+        ], stored)
+        plugin.remote_running.add(self.SID)
+        plugin.labels[self.SID] = "生成中"
+        self.sync_once(plugin, row, hold_running_for={"a0"})
+        self.assertEqual(plugin.remote_running, {self.SID})
+        self.assertEqual(plugin.labels[self.SID], "生成中")
+        self.sync_once(plugin, row, hold_running_for={"a0"})
+        self.assertEqual(plugin.remote_running, {self.SID})
+        self.assertNotIn(
+            "a1", [m.get("remote_id")
+                   for m in plugin.messages[self.SID]])
+        self.sync_once(plugin, row, hold_running_for={"a0"})
+        self.assertEqual(plugin.remote_running, set())
+        self.assertEqual(plugin.messages[self.SID][-1]["text"],
+                         "真正的回复")
+
+    def run_widget_sync(self, plugin, row, interval=0, timeout=5):
+        import asyncio
+        from unittest.mock import patch
+        import plugins.muse.plugin as plugin_module
+        with patch.object(plugin_module,
+                          "WIDGET_REPLY_SYNC_INTERVAL_S", interval), \
+                patch.object(plugin_module,
+                             "WIDGET_REPLY_SYNC_TIMEOUT_S", timeout):
+            asyncio.run(plugin._widget_reply_sync(row))
+
+    def scripted_sync(self, plugin, steps):
+        calls = []
+
+        async def fake_sync(row, force=False, hold_running_for=None):
+            calls.append(hold_running_for)
+            step = steps[min(len(calls) - 1, len(steps) - 1)]
+            step()
+            return 0
+        plugin._sync_history = fake_sync
+        return calls
+
+    def test_widget_poll_continues_past_incomplete_new_assistant(self):
+        stored = [{"seq": 10, "role": "assistant", "text": "挑一个风格",
+                   "at": 1.0, "id": "remote:a0", "remote_id": "a0"}]
+        plugin, row = self.make_plugin([], stored)
+        plugin.remote_running.add(self.SID)
+        plugin.labels[self.SID] = "生成中"
+
+        def incomplete():
+            # A new assistant remote_id exists but is incomplete:
+            # the old poll stopped here and pinned 生成中.
+            if not any(m.get("remote_id") == "a1"
+                       for m in plugin.messages[self.SID]):
+                plugin.messages[self.SID].append(
+                    {"seq": 11, "role": "assistant", "text": "部分",
+                     "at": 2.0, "id": "remote:a1", "remote_id": "a1"})
+            plugin.history_sync[self.SID] = {"remote_turn": {
+                "assistant_id": "a1", "complete": False}}
+            plugin.remote_running.add(self.SID)
+
+        def complete():
+            plugin.history_sync[self.SID] = {"remote_turn": {
+                "assistant_id": "a1", "complete": True}}
+            plugin.remote_running.discard(self.SID)
+            plugin.labels[self.SID] = ""
+
+        calls = self.scripted_sync(
+            plugin, [incomplete, incomplete, complete])
+        self.run_widget_sync(plugin, row)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0], {"a0"})
+        self.assertEqual(plugin.remote_running, set())
+
+    def test_widget_poll_lagging_history_then_complete(self):
+        stored = [{"seq": 10, "role": "assistant", "text": "挑一个风格",
+                   "at": 1.0, "id": "remote:a0", "remote_id": "a0"}]
+        plugin, row = self.make_plugin([], stored)
+        plugin.remote_running.add(self.SID)
+        plugin.labels[self.SID] = "生成中"
+
+        def lagging():
+            plugin.history_sync[self.SID] = {"remote_turn": {
+                "assistant_id": "a0", "complete": True}}
+            # hold_running_for keeps the preset state set.
+
+        def complete():
+            plugin.history_sync[self.SID] = {"remote_turn": {
+                "assistant_id": "a1", "complete": True}}
+            plugin.remote_running.discard(self.SID)
+            plugin.labels[self.SID] = ""
+
+        calls = self.scripted_sync(plugin, [lagging, complete])
+        self.run_widget_sync(plugin, row)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(plugin.remote_running, set())
+
+    def test_widget_poll_timeout_clears_generating_state(self):
+        plugin, row = self.make_plugin([], [])
+        plugin.remote_running.add(self.SID)
+        plugin.labels[self.SID] = "生成中"
+
+        def stuck():
+            plugin.history_sync[self.SID] = {"remote_turn": {
+                "assistant_id": "a1", "complete": False}}
+            plugin.remote_running.add(self.SID)
+
+        calls = self.scripted_sync(plugin, [stuck])
+        self.run_widget_sync(plugin, row, interval=0.01, timeout=0.035)
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertLessEqual(len(calls), 10)
+        self.assertEqual(plugin.remote_running, set())
+        self.assertEqual(plugin.labels[self.SID], "")
+        self.assertTrue(plugin.states)  # final state published
