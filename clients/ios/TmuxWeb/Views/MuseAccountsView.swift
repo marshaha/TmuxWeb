@@ -63,11 +63,15 @@ struct MuseAccountsView: View {
                                 }))
                                 .labelsHidden()
                         }
-                        Text("\(account.id) · Muse \(account.museId ?? "未绑定") · cookie \(account.cookieCount) · \(account.source) · 指纹 \(account.fingerprint)\(account.lastProbeState.map { " · probe \($0)" } ?? "")")
+                        if let email = account.email {
+                            Text("邮箱 \(email)")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        Text("\(account.id) · Muse \(account.museId ?? "未绑定") · cookie \(account.cookieCount) · \(account.source) · 指纹 \(account.fingerprint)\(account.lastProbeState.map { " · 连接状态 \($0)" } ?? "")")
                             .font(.footnote).foregroundStyle(.secondary)
                         HStack {
                             Button("编辑") { editing = account }
-                            Button("Probe") {
+                            Button("检测连接状态") {
                                 Task { await probe(account) }
                             }
                             Button("删除", role: .destructive) {
@@ -762,7 +766,10 @@ struct MuseAccountEditView: View {
                         .autocorrectionDisabled()
                     Toggle("启用账号", isOn: $enabled)
                     Toggle("headless 后端", isOn: $headlessEnabled)
-                    Text("\(account.id) · cookie \(account.cookieCount) · \(account.source) · 指纹 \(account.fingerprint)\(account.lastProbeState.map { " · probe \($0)" } ?? "")")
+                    if let email = account.email {
+                        LabeledContent("邮箱", value: email)
+                    }
+                    Text("\(account.id) · cookie \(account.cookieCount) · \(account.source) · 指纹 \(account.fingerprint)\(account.lastProbeState.map { " · 连接状态 \($0)" } ?? "")")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {
@@ -783,7 +790,7 @@ struct MuseAccountEditView: View {
                     Button("备选：本机浏览器重新登录") {
                         showingRelogin = true
                     }
-                    Button("Probe") { Task { await probe() } }
+                    Button("检测连接状态") { Task { await probe() } }
                     Button("删除账号", role: .destructive) {
                         confirmingDelete = true
                     }

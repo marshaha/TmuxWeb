@@ -222,6 +222,12 @@ class HeadlessLoginManager:
             "detail": "正在启动登录",
             "attempt": 0,
             "name": str(name or "")[:120],
+            # Owner asked account info to show the email in full;
+            # only an email-shaped identifier is kept, phone is not.
+            "email": identifier.strip()
+                     if "@" in identifier and "." in identifier
+                     and not any(c.isspace() for c in identifier)
+                     else None,
             "account_id": account_id,
             "relogin": bool(relogin),
             "muse_id": muse_id,

@@ -781,3 +781,28 @@ class WidgetEchoSyncTest(TestCase):
         self.assertEqual(plugin.remote_running, set())
         self.assertEqual(plugin.labels[self.SID], "")
         self.assertTrue(plugin.states)  # final state published
+
+
+class AccountEmailTest(TestCase):
+    def test_email_full_display_sources(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            store = AccountStore(Path(td))
+            row = store.create(dict(CREDENTIAL, email="a@b.com"),
+                               name="x")
+            self.assertEqual(row["email"], "a@b.com")
+            row2 = store.create(CREDENTIAL, name="c@d.com")
+            self.assertEqual(row2["email"], "c@d.com")
+            row3 = store.create(CREDENTIAL, name="y",
+                                email="e@f.com")
+            self.assertEqual(row3["email"], "e@f.com")
+            row4 = store.create(CREDENTIAL, name="z",
+                                email="13800000000")
+            self.assertIsNone(row4["email"])
+            patched = store.patch(row4["id"], {"email": "g@h.com"})
+            self.assertEqual(patched["email"], "g@h.com")
+            # Credential replacement without email keeps stored email.
+            patched = store.patch(row4["id"],
+                                  {"credential": CREDENTIAL})
+            self.assertEqual(patched["email"], "g@h.com")
