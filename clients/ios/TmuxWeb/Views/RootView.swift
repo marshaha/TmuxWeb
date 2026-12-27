@@ -3672,8 +3672,6 @@ struct PaneListView: View {
         chatRow(session, leadingInset: 48)
     }
 
-    /// Muse row: online state feeds the shared status dot.
-    @ViewBuilder
     /// Muse hierarchy: account hosts split 主聊 / Side Chat,
     /// daemon hosts group as 直连 · <账号>; server group_kind/
     /// group_label drives it, order preserved, collapsible.
