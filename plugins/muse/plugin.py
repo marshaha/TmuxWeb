@@ -906,6 +906,9 @@ class MuseLink(Plugin):
                     "account_id": row.get("account_id"),
                     "remote_chat_id": row.get("remote_chat_id"),
                 "remote_kind": row.get("remote_kind"),
+                    "read_only": bool(row.get("remote_read_only")),
+                    "read_only_reason": row.get(
+                        "remote_read_only_reason"),
                     "history_sync_error": sync_error,
                     "messages": page, "has_more": len(rows) > len(page),
                     "next_before": page[0]["seq"] if page and len(rows) > len(page) else None}
@@ -1857,7 +1860,7 @@ class MuseLink(Plugin):
         if code in ("core_missing", "worker_missing"):
             status = 503
         elif code in ("reauth_required", "credential_incomplete",
-                      "credential_invalid"):
+                      "credential_invalid", "MUSE_CHAT_READ_ONLY"):
             status = 403
         elif code in ("ingress_not_allowed", "gateway_not_allowed",
                       "bad_request"):
@@ -1956,7 +1959,13 @@ class MuseLink(Plugin):
                             remote_chat_id=remote_id, remote_created=True,
                             account_name=name, remote_updated_at=stamp,
                             remote_kind=("main" if item.get("kind") == "main"
-                                         else "side"))
+                                         else "side"),
+                            remote_read_only=bool(
+                                item.get("read_only")
+                                or item.get("can_send_messages") is False),
+                            remote_read_only_reason=(
+                                str(item.get("read_only_reason") or "")
+                                [:120] or None))
                         created += 1
                         changed.append((row, None))
                         continue
@@ -1967,6 +1976,16 @@ class MuseLink(Plugin):
                     kind = "main" if item.get("kind") == "main" else "side"
                     if row.get("remote_kind") != kind:
                         row["remote_kind"] = kind
+                        dirty = True
+                    read_only = bool(
+                        item.get("read_only")
+                        or item.get("can_send_messages") is False)
+                    reason = (str(item.get("read_only_reason") or "")
+                              [:120] or None) if read_only else None
+                    if bool(row.get("remote_read_only")) != read_only \
+                            or row.get("remote_read_only_reason") != reason:
+                        row["remote_read_only"] = read_only
+                        row["remote_read_only_reason"] = reason
                         dirty = True
                     if not row.get("remote_created"):
                         row["remote_created"] = True
@@ -3257,7 +3276,9 @@ class MuseLink(Plugin):
     def _create_session(self, sid, title, muse_id, channel_id=None,
                         mode=None, account_id=None, remote_chat_id=None,
                         remote_created=False, account_name=None,
-                        remote_updated_at=None, remote_kind=None):
+                        remote_updated_at=None, remote_kind=None,
+                        remote_read_only=False,
+                        remote_read_only_reason=None):
         row = {"id": sid, "muse_id": muse_id, "title": title[:TITLE_MAX],
                "created": time.time(), "archived": False, "running": False,
                "channel_id": channel_id, "shared": True,
@@ -3266,7 +3287,9 @@ class MuseLink(Plugin):
                "remote_created": bool(remote_created),
                "account_name": account_name,
                "remote_updated_at": remote_updated_at,
-               "remote_kind": remote_kind}
+               "remote_kind": remote_kind,
+               "remote_read_only": bool(remote_read_only),
+               "remote_read_only_reason": remote_read_only_reason}
         self.sessions[sid] = row
         self.messages.setdefault(sid, [])
         self.next_seq.setdefault(sid, 1)
@@ -3570,6 +3593,14 @@ class MuseLink(Plugin):
             raise HTTPException(422, "无效的消息")
         row = self.sessions[sid]
         account = self._is_account(row)
+        if account and row.get("remote_read_only"):
+            # Peer/read-only chat: fail before persisting a user
+            # bubble that can never be delivered.  The worker
+            # preflight (MUSE_CHAT_READ_ONLY) stays authoritative
+            # for rows whose flag is stale.
+            reason = row.get("remote_read_only_reason") or "unknown"
+            raise HTTPException(
+                403, "目标会话为只读会话（%s），已阻止发送" % reason)
         # Daemon scopes gate daemon rows only; an account row's gate
         # is the headless switches, checked when the worker spawns
         # (a closed gate settles the turn with a visible error).
@@ -3898,6 +3929,9 @@ class MuseLink(Plugin):
                              group_label=("主聊" if r.get("remote_kind") == "main"
                                           else "Side Chat"),
                              remote_chat_id=r.get("remote_chat_id"),
+                             read_only=bool(r.get("remote_read_only")),
+                             read_only_reason=r.get(
+                                 "remote_read_only_reason"),
                              active=r["id"] in self.running_sids,
                              managed=True,
                              capabilities=self._caps_for_row(r),

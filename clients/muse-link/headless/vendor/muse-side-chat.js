@@ -48,19 +48,40 @@
     return { gateway, nodeId };
   }
 
-  function normalizeAck(result, requestedSessionId) {
+  function normalizeAck(result, requestedSessionId, expectedKind = "any") {
     const isSideChatAck = result?.is_thread === true;
-    const isMainChatAck = result?.is_thread === false && result?.is_primary === true;
+    // Main Chat acknowledgements are non-thread and do not consistently repeat
+    // is_primary, even though sessions.list marks the same session as primary.
+    const isMainChatAck = result?.is_thread === false;
+    const matchesChatKind = expectedKind === "side"
+      ? isSideChatAck
+      : expectedKind === "main"
+        ? isMainChatAck
+        : isSideChatAck || isMainChatAck;
     if (
       result === null ||
       typeof result !== "object" ||
-      (!isSideChatAck && !isMainChatAck) ||
+      !matchesChatKind ||
       result.session_id !== requestedSessionId
     ) {
       const error = new Error("服务端未确认目标会话；请先用 listChats 检查状态，勿直接重试");
       error.code = "MUSE_UNCONFIRMED_SIDE_CHAT";
       error.requestedSessionId = requestedSessionId;
       error.result = result;
+      error.details = {
+        requestedSessionId,
+        expectedKind,
+        acknowledgement: result && typeof result === "object"
+          ? {
+            sessionId: result.session_id ?? null,
+            messageId: result.message_id ?? null,
+            isThread: result.is_thread ?? null,
+            isPrimary: result.is_primary ?? null,
+            channel: result.channel ?? null,
+            keys: Object.keys(result).sort(),
+          }
+          : null,
+      };
       throw error;
     }
 
@@ -391,7 +412,7 @@
       }, 65536);
     }
 
-    async function dispatchSideChat(text, sessionId, options) {
+    async function dispatchSideChat(text, sessionId, options, expectedKind = "side") {
       assertNonEmptyString(sessionId, "sessionId");
       assertObject(options, "options");
       if (typeof text !== "string") throw new TypeError("text 必须是字符串");
@@ -468,7 +489,7 @@
           messageParams(items, sessionId, nodeId, extraParams),
           requestOptions,
         );
-        const acknowledged = normalizeAck(result, sessionId);
+        const acknowledged = normalizeAck(result, sessionId, expectedKind);
         if (prepared?.summaries) acknowledged.attachments = prepared.summaries;
         return acknowledged;
       } catch (error) {
@@ -483,15 +504,15 @@
     async function createSideChat(text, options = {}) {
       const sessionId = await createSessionId();
       assertNonEmptyString(sessionId, "createSessionId() 返回值");
-      return dispatchSideChat(text, sessionId, options);
+      return dispatchSideChat(text, sessionId, options, "side");
     }
 
     async function sendChat(text, sessionId, options = {}) {
-      return dispatchSideChat(text, sessionId, options);
+      return dispatchSideChat(text, sessionId, options, "any");
     }
 
     async function sendSideChat(text, sessionId, options = {}) {
-      return sendChat(text, sessionId, options);
+      return dispatchSideChat(text, sessionId, options, "side");
     }
 
     async function checkHealth(options = {}) {

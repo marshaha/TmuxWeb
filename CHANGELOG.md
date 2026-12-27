@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.171.0
+
+- Muse main chat + 只读 chat 修复（headless vendor 增量 re-vendor，仅代码、未读未抄账号/会话文件）：main 回执不一定重复 `is_primary`，ack 校验改按期望类型（sendChat 通用接受非 thread main 回执、sendSideChat/create 严格 side），异常回执带脱敏字段摘要且不自动重发；harness 副本同步。只读（peer）会话 `can_send_messages:false`：worker list 透传 read_only/reason/channel，服务端同步落行、侧边栏/history 带 read_only 标记，发送在落盘前 403 明确阻止（不留假气泡），worker 发送前预检 `MUSE_CHAT_READ_ONLY` 兜底（list 失败不阻断，stream ack 为准）。登录文件新包早于本地 nodeId 适配，未取。
+
 ## 0.170.0
 
 - Muse main chat 发送打通（headless vendor 增量 re-vendor，仅代码、未读未抄账号/会话文件）：新版核心 `listChats()` 同时返回 main（`is_primary:true, is_thread:false`）与 side chat，`sendChat()` 接受 main 的非 thread 回执，`listSideChats/sendSideChat` 保留 side-only 别名。此前 0.166 起 main 只列得出、发不出（旧 ack 校验只认 thread，main 发送必报未确认）；现 adapter/worker 改走 `listChats/sendChat`，worker 行标 `kind: main/side`，本地 `includePrimary` 选项退役。harness 旧副本同步同一语义（list 带 kind、send 走 sendChat）。登录文件新包版本早于本地 nodeId 适配，未取。回归：headless main-chat 用例（list 分型/别名 side-only/main ack 接受/非主非 thread 拒绝）、worker list kind 断言（修 0.166 遗留过期期望）、harness main 用例。
