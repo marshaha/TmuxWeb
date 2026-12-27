@@ -489,6 +489,40 @@ struct MainTabView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { PushManager.shared.clearBadge() }
+            DebugState.update("scene_phase", "\(phase)")
+        }
+        // Debug-server surface snapshot: change-only
+        // hooks (ids/labels, never message text).
+        .onChange(of: sidebarOpen) { _, open in
+            DebugState.update("sidebar_open", open ? "1" : "0")
+        }
+        .onChange(of: page) { _, page in
+            DebugState.update("cover_page", page?.rawValue)
+        }
+        .onChange(of: currentPane?.id) { _, id in
+            DebugState.update("pane_id", id)
+            DebugState.update("surface",
+                              id == nil ? nil : "pane")
+        }
+        .onChange(of: dragX) { _, x in
+            // Per-frame while dragging: only pay when the
+            // debug server is actually on.
+            if DebugServer.enabledFlag {
+                DebugState.update("canvas_drag_x",
+                                  String(Int(x)))
+            }
+        }
+        .onChange(of: pageDragX) { _, x in
+            if DebugServer.enabledFlag {
+                DebugState.update("page_drag_x",
+                                  String(Int(x)))
+            }
+        }
+        .onChange(of: currentChat?.id) { _, id in
+            DebugState.update("chat_id", id)
+            if id != nil {
+                DebugState.update("surface", "chat")
+            }
         }
         .task {
             PushManager.shared.clearBadge()

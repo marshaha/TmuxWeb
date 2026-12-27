@@ -1,6 +1,7 @@
 // Standalone regression tests for the pure focus/cover/
 // scene/canvas/log logic. Run with:
 //   swiftc clients/ios/TmuxWeb/FocusLogic.swift \
+//          clients/ios/TmuxWeb/DebugLogic.swift \
 //          clients/ios/Tests/main.swift -o /tmp/focus_test
 //   /tmp/focus_test
 // (swift interpreter runs only the first file; swiftc
@@ -244,6 +245,137 @@ check(MessageDedupeLogic.unEchoed(
     optimistic: [("p1", "hello", 99), ("p2", "hello", 99)])
       == [false, true],
     "dedupe: repeat send consumed one-for-one")
+
+
+// 12. Remote-debug server gate (0.164.0): tailnet-only
+//     source, Bearer auth, GET-only, default-off and
+//     restart-off, token rotation. Every rejection here
+//     is a security boundary, not a nicety.
+check(DebugLogic.isTailnetAddress("100.64.0.1"),
+      "debug: CGNAT low edge allowed")
+check(DebugLogic.isTailnetAddress("100.127.255.254"),
+      "debug: CGNAT high edge allowed")
+check(DebugLogic.isTailnetAddress("100.123.123.3"),
+      "debug: robo tailnet allowed")
+check(!DebugLogic.isTailnetAddress("100.63.255.255"),
+      "debug: below CGNAT rejected")
+check(!DebugLogic.isTailnetAddress("100.128.0.1"),
+      "debug: above CGNAT rejected")
+check(!DebugLogic.isTailnetAddress("192.168.1.5"),
+      "debug: LAN rejected")
+check(!DebugLogic.isTailnetAddress("10.0.0.5"),
+      "debug: RFC1918 rejected")
+check(!DebugLogic.isTailnetAddress("8.8.8.8"),
+      "debug: public rejected")
+check(!DebugLogic.isTailnetAddress("127.0.0.1"),
+      "debug: loopback rejected")
+check(!DebugLogic.isTailnetAddress("0100.64.0.1"),
+      "debug: leading-zero spelling rejected")
+check(!DebugLogic.isTailnetAddress("100.64.0"),
+      "debug: short IPv4 rejected")
+check(!DebugLogic.isTailnetAddress("100.64.0.256"),
+      "debug: octet overflow rejected")
+check(DebugLogic.isTailnetAddress("fd7a:115c:a1e0::1"),
+      "debug: tailnet ULA allowed")
+check(DebugLogic.isTailnetAddress(
+        "fd7a:115c:a1e0:0:0:0:0:5"),
+      "debug: tailnet ULA expanded allowed")
+check(!DebugLogic.isTailnetAddress("fd7a:115c:a1e1::1"),
+      "debug: neighbouring ULA rejected")
+check(!DebugLogic.isTailnetAddress("fd00::1"),
+      "debug: generic ULA rejected")
+check(!DebugLogic.isTailnetAddress("fe80::1%en0"),
+      "debug: link-local rejected")
+check(DebugLogic.isTailnetAddress("::ffff:100.100.1.2"),
+      "debug: v4-mapped tailnet allowed")
+check(!DebugLogic.isTailnetAddress("::ffff:192.168.1.5"),
+      "debug: v4-mapped LAN rejected")
+check(!DebugLogic.isTailnetAddress("garbage"),
+      "debug: garbage fails closed")
+check(!DebugLogic.isTailnetAddress(""),
+      "debug: empty fails closed")
+
+let dbgToken = String(repeating: "a", count: 43)
+func dbgAuth(enabled: Bool = true, method: String = "GET",
+             path: String = "/state",
+             remote: String? = "100.100.1.2",
+             header: String? = nil,
+             token: String? = nil) -> DebugLogic.Decision {
+    DebugLogic.authorize(
+        enabled: enabled, method: method, path: path,
+        remoteAddress: remote,
+        authorization: header ?? "Bearer \(dbgToken)",
+        token: token ?? dbgToken)
+}
+check(dbgAuth() == .allow(route: "/state"),
+      "debug: tailnet+token GET allowed")
+check(dbgAuth(path: "/screenshot")
+      == .allow(route: "/screenshot"),
+      "debug: screenshot same gate")
+check(dbgAuth(enabled: false) == .disabled,
+      "debug: disabled rejects everything")
+check(dbgAuth(remote: "192.168.1.5") == .forbiddenSource,
+      "debug: LAN source 403 before auth")
+check(dbgAuth(remote: nil) == .forbiddenSource,
+      "debug: unknown source fails closed")
+check(dbgAuth(header: "Bearer wrong") == .unauthorized,
+      "debug: wrong token 401")
+check(dbgAuth(header: "") == .unauthorized,
+      "debug: missing header 401")
+check(dbgAuth(header: "Basic \(dbgToken)") == .unauthorized,
+      "debug: non-Bearer scheme 401")
+check(dbgAuth(header: "Bearer") == .unauthorized,
+      "debug: bare Bearer 401")
+check(dbgAuth(token: "") == .unauthorized,
+      "debug: empty stored token never matches")
+check(dbgAuth(method: "POST") == .methodNotAllowed,
+      "debug: POST 405 read-only")
+check(dbgAuth(method: "DELETE", path: "/logs")
+      == .methodNotAllowed, "debug: DELETE 405")
+check(dbgAuth(path: "/admin") == .notFound,
+      "debug: unknown route 404")
+check(DebugLogic.constantTimeEqual("abc", "abc")
+      && !DebugLogic.constantTimeEqual("abc", "abd")
+      && !DebugLogic.constantTimeEqual("abc", "abcd")
+      && !DebugLogic.constantTimeEqual("", "a"),
+      "debug: constant-time compare semantics")
+check(DebugLogic.tailParameter(nil) == 200
+      && DebugLogic.tailParameter("tail=5") == 5
+      && DebugLogic.tailParameter("tail=99999") == 2000
+      && DebugLogic.tailParameter("tail=0") == 1
+      && DebugLogic.tailParameter("tail=abc") == 200,
+      "debug: tail clamped with default")
+check(!DebugLogic.shouldListen(enabledFlag: nil,
+                               hasToken: true),
+      "debug: default off, no listener")
+check(!DebugLogic.shouldListen(enabledFlag: false,
+                               hasToken: true),
+      "debug: explicit off, no listener")
+check(!DebugLogic.shouldListen(enabledFlag: true,
+                               hasToken: false),
+      "debug: on without token, no listener")
+check(DebugLogic.shouldListen(enabledFlag: true,
+                              hasToken: true),
+      "debug: on with token listens")
+check(!DebugLogic.shouldListenOnLaunch(enabledFlag: true,
+                                       hasToken: true),
+      "debug: restart lands off even if left on")
+var rotateCalls = 0
+let rotated = DebugLogic.rotatedToken(current: dbgToken) {
+    rotateCalls += 1
+    return rotateCalls < 3
+        ? dbgToken
+        : String(repeating: "b", count: 43)
+}
+check(rotated == String(repeating: "b", count: 43),
+      "debug: rotation replaces token")
+check(DebugLogic.rotatedToken(current: dbgToken) {
+        dbgToken
+      } == nil,
+      "debug: repeating generator yields nil, old not kept")
+check(DebugLogic.rotatedToken(current: nil) { "short" }
+      == nil,
+      "debug: short token rejected")
 
 
 if failures > 0 {

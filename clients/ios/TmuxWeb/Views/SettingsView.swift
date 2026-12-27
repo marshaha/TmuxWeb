@@ -15,6 +15,10 @@ struct SettingsView: View {
     @AppStorage("listDensity") private var densityRaw = ListDensity.compact.rawValue
     @AppStorage("sidebarWidthLandscape") private var sidebarWidthLandscape = 300.0
     @AppStorage(PerfProbe.defaultsKey) private var perfProbe = false
+    @AppStorage(DebugLogic.enabledDefaultsKey)
+    private var debugServerOn = false
+    @State private var debugToken: String?
+    @State private var debugCopied = false
     @State private var settings: ServerSettings?
     @State private var version: String?
     @State private var baselineVersion: String?
@@ -219,6 +223,52 @@ struct SettingsView: View {
             } footer: {
                 Text("默认关闭。开启后每 10 秒把帧率直方图、卡顿、输入延迟、body 次数和内存写入日志（不记消息内容），复现卡顿后到「日志反馈」一键上传。")
             }
+            Section {
+                Toggle("远程调试服务（tailnet）",
+                       isOn: $debugServerOn)
+                    .onChange(of: debugServerOn) {
+                        DebugServer.shared
+                            .setEnabled(debugServerOn)
+                        debugToken = DebugServer.token()
+                        debugCopied = false
+                    }
+                if debugServerOn {
+                    LabeledContent("监听端口",
+                                   value: String(DebugLogic.port))
+                    LabeledContent("状态", value:
+                        DebugServer.shared.isListening
+                            ? "监听中（仅 tailnet + token）"
+                            : "启动失败，看日志反馈")
+                    if let debugToken {
+                        Text(debugToken)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                        HStack {
+                            Button(debugCopied ? "已复制" : "复制 token") {
+                                UIPasteboard.general.string =
+                                    debugToken
+                                debugCopied = true
+                            }
+                            Spacer()
+                            Button("轮换 token",
+                                   role: .destructive) {
+                                self.debugToken =
+                                    DebugServer.rotateToken()
+                                debugCopied = false
+                            }
+                        }
+                    } else {
+                        Button("生成 token") {
+                            debugToken =
+                                DebugServer.ensureToken()
+                        }
+                    }
+                }
+            } header: {
+                Text("远程调试（MCP）")
+            } footer: {
+                Text("默认关闭，每次启动 App 都回到关闭，需手动开启。开启后在本机 8765 端口提供只读调试接口（状态/日志/性能/网络/截图），仅接受 Tailscale tailnet 来源（100.64.0.0/10、fd7a:115c:a1e0::/48）且必须带上面的 Bearer token；局域网与公网来源一律拒绝。截图包含当前屏幕内容，只给可信的调试端。随时关闭开关即停监听、断开现有连接、终止在途请求，端口随即不可达。token 只存本机 Keychain，轮换后旧 token 立即失效。")
+            }
             Section("布局与偏好") {
                 Picker("列表密度", selection: $densityRaw) {
                     ForEach(ListDensity.allCases) { d in
@@ -377,6 +427,7 @@ struct SettingsView: View {
         }
         .navigationTitle("设置")
         .appThemed()
+        .onAppear { debugToken = DebugServer.token() }
         .confirmationDialog("退出登录？",
                             isPresented: $confirmingSignOut,
                             titleVisibility: .visible) {

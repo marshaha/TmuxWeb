@@ -85,6 +85,13 @@ enum PerfProbe {
         guard enabled, span.start > 0 else { return }
         Engine.shared.end(span)
     }
+
+    /// Read-only summary for the debug server's /perf.
+    /// Does not reset the window; last_flush is the most
+    /// recent 10s line exactly as written to AppLog.
+    static func debugSnapshot() -> [String: Any] {
+        Engine.shared.snapshot(enabled: enabled)
+    }
 }
 
 private final class Engine: NSObject {
@@ -116,6 +123,7 @@ private final class Engine: NSObject {
     private var bodies: [String: Int] = [:]
     private var marks: [String: (n: Int, sum: Int, max: Int)] = [:]
     private var spans: [String: (n: Int, sumMs: Double, maxMs: Double)] = [:]
+    private var lastFlushLine: String?
 
     // MARK: - lifecycle (main thread)
 
@@ -332,8 +340,35 @@ private final class Engine: NSObject {
             + " body[\(bodyText)] mark[\(markText)] span[\(spanText)]"
             + " mem=\(mem.footprint)/\(mem.resident)MB"
         if line.count > 590 { line = String(line.prefix(590)) }
+        lastFlushLine = line
         resetWindowLocked()
         return line
+    }
+
+    /// Non-destructive snapshot for /perf (caller: debug
+    /// server). Window counters are the in-progress 10s
+    /// window; last_flush is the previous completed line.
+    func snapshot(enabled: Bool) -> [String: Any] {
+        lock.lock(); defer { lock.unlock() }
+        let fps = activeSeconds > 0
+            ? Double(frames) / activeSeconds : 0
+        let mem = Self.memoryMB()
+        return [
+            "enabled": enabled,
+            "mode": mode,
+            "activity": activity,
+            "window_frames": frames,
+            "window_fps": (fps * 10).rounded() / 10,
+            "window_hitches": hitches,
+            "window_worst_ms": (worstMs * 10).rounded() / 10,
+            "window_worst_context": worstContext,
+            "last_flush": lastFlushLine ?? NSNull(),
+            "memory_mb": ["footprint": mem.footprint,
+                          "resident": mem.resident],
+            "note": enabled
+                ? "10s flush lines also land in AppLog [perf]"
+                : "probe off; enable in Settings → 诊断",
+        ]
     }
 
     private static func fmt(_ value: Double) -> String {

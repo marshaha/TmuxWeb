@@ -1,0 +1,130 @@
+"""Regression gate for the iOS remote-debug server
+(0.164.0): default-off, tailnet+token gate, close stops
+everything, restart lands off.
+
+Swift pure logic lives in DebugLogic.swift with cases in
+clients/ios/Tests/main.swift (executed on macOS CI /
+#614; here we guard purity + wiring so coverage cannot
+rot on Linux-only runs). The MCP wrapper's own unit
+tests run under node when available.
+"""
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+IOS = ROOT / "clients/ios/TmuxWeb"
+LOGIC = IOS / "DebugLogic.swift"
+SERVER = IOS / "DebugServer.swift"
+CASES = ROOT / "clients/ios/Tests/main.swift"
+MCP = ROOT / "clients/ios-debug-mcp"
+
+
+class DebugServerTest(unittest.TestCase):
+    def test_logic_is_pure(self):
+        self.assertTrue(LOGIC.exists())
+        src = LOGIC.read_text()
+        for banned in ("import UIKit", "import SwiftUI",
+                       "import Network"):
+            self.assertNotIn(banned, src)
+        for name in ("isTailnetAddress", "constantTimeEqual",
+                     "authorize", "rotatedToken",
+                     "shouldListenOnLaunch"):
+            self.assertIn(name, src)
+        # Tailnet ranges are the boundary; pin them.
+        self.assertIn("100", src)
+        self.assertIn("0xfd7a", src)
+
+    def test_cases_cover_gate(self):
+        cases = CASES.read_text()
+        for marker in ("debug: LAN rejected",
+                       "debug: wrong token 401",
+                       "debug: POST 405",
+                       "debug: default off",
+                       "debug: restart lands off",
+                       "debug: rotation replaces token"):
+            self.assertIn(marker, cases)
+
+    def test_close_disconnects_and_restart_off(self):
+        server = SERVER.read_text()
+        # Toggle off: listener cancelled, live connections
+        # disconnected, in-flight invalidated.
+        self.assertIn("current?.cancel()", server)
+        self.assertIn("for conn in live { conn.cancel() }",
+                      server)
+        self.assertIn("generation += 1", server)
+        self.assertIn("isCurrent(gen)", server)
+        # Launch resets to off; nothing auto-listens.
+        self.assertIn("resetToOffOnLaunch", server)
+        app = (IOS / "App.swift").read_text()
+        self.assertIn("resetToOffOnLaunch()", app)
+        self.assertNotIn("startIfEnabled", app + server)
+
+    def test_settings_toggle_and_token(self):
+        settings = (IOS / "Views/SettingsView.swift").read_text()
+        self.assertIn("远程调试服务（tailnet）", settings)
+        self.assertIn("DebugServer.shared", settings)
+        self.assertIn("rotateToken()", settings)
+        self.assertIn("UIPasteboard", settings)
+        # Token lives in Keychain, never UserDefaults/log.
+        self.assertIn("Keychain.set", SERVER.read_text())
+        self.assertNotIn("AppLog.log(\"debug\", \"token \\(",
+                         SERVER.read_text())
+
+    def test_routes_and_wiring(self):
+        server = SERVER.read_text()
+        for route in ("/health", "/state", "/logs", "/perf",
+                      "/network", "/screenshot"):
+            self.assertIn(route, LOGIC.read_text())
+        api = (IOS / "APIClient.swift").read_text()
+        self.assertIn("DebugNetworkRing.record", api)
+        root = (IOS / "Views/RootView.swift").read_text()
+        self.assertIn("DebugState.update", root)
+        perf = (IOS / "PerfProbe.swift").read_text()
+        self.assertIn("debugSnapshot", perf)
+
+    def test_mcp_wrapper(self):
+        for name in ("server.mjs", "lib.mjs", "test.mjs",
+                     "README.md", "package.json"):
+            self.assertTrue((MCP / name).exists(), name)
+        lib = (MCP / "lib.mjs").read_text()
+        for tool in ("ios_debug_list", "ios_debug_state",
+                     "ios_debug_read_logs", "ios_debug_perf",
+                     "ios_debug_network",
+                     "ios_debug_screenshot"):
+            self.assertIn(tool, lib)
+        readme = (MCP / "README.md").read_text()
+        for marker in ("默认关", "仅 tailnet", "截图敏感",
+                       "关闭即停"):
+            self.assertIn(marker, readme)
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("no node on this host")
+        proc = subprocess.run(
+            [node, "--test", "test.mjs"], cwd=MCP,
+            capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0,
+                         proc.stdout + proc.stderr)
+
+    def test_swift_cases_pass(self):
+        swiftc = shutil.which("swiftc")
+        if not swiftc:
+            self.skipTest("no swift toolchain; macOS CI / "
+                          "#614 executes the cases")
+        proc = subprocess.run(
+            [swiftc, str(IOS / "FocusLogic.swift"),
+             str(LOGIC), str(CASES), "-o", "/tmp/debug_test"],
+            capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 0,
+                         proc.stdout + proc.stderr)
+        proc = subprocess.run(["/tmp/debug_test"],
+                              capture_output=True, text=True,
+                              timeout=60)
+        self.assertEqual(proc.returncode, 0,
+                         proc.stdout + proc.stderr)
+        self.assertIn("ALL PASS", proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

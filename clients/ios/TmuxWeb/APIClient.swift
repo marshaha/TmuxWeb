@@ -103,9 +103,12 @@ final class APIClient {
             let ms = Int(Date().timeIntervalSince(start) * 1000)
             let http = response as? HTTPURLResponse
             let status = http?.statusCode ?? 0
+            let rid = http?.value(forHTTPHeaderField: "X-Request-Id")
+                ?? sentId
+            DebugNetworkRing.record(method: method, path: path,
+                                    status: status, ms: ms,
+                                    rid: rid)
             if method != "GET" || status >= 400 || ms > 2000 {
-                let rid = http?.value(forHTTPHeaderField: "X-Request-Id")
-                    ?? sentId
                 var line = "\(method) \(path) -> \(status) \(ms)ms rid=\(rid)"
                 if status >= 400 {
                     let object = try? JSONSerialization.jsonObject(with: data)
@@ -118,6 +121,10 @@ final class APIClient {
             return (data, response)
         } catch {
             let ms = Int(Date().timeIntervalSince(start) * 1000)
+            DebugNetworkRing.record(
+                method: method, path: path, status: 0, ms: ms,
+                rid: sentId,
+                error: String(error.localizedDescription.prefix(160)))
             AppLog.log("net", "\(method) \(path) -> error \(ms)ms rid=\(sentId) \(error.localizedDescription.prefix(160))")
             throw error
         }
