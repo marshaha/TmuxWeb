@@ -468,6 +468,12 @@ class MuseLink(Plugin):
         self.labels = {}         # sid -> last state label from the daemon
         self.daemon_running = set()
         self.running_sids = set()
+        # Real status wiring (0.174.0): remote turn in flight
+        # (history shows an incomplete assistant message) and
+        # pending egress approvals per account.  Both feed the
+        # single _session_state model below.
+        self.remote_running = set()
+        self.approval_pending = {}  # account_id -> pending count
         self.send_lock = asyncio.Lock()
         self.write_lock = threading.Lock()
         self.save_task = None
@@ -2225,6 +2231,18 @@ class MuseLink(Plugin):
             "proxy": self._headless_proxy(row["account_id"])},
             timeout)
 
+    def _set_approval_pending(self, row, count):
+        account_id = row.get("account_id")
+        if not account_id:
+            return
+        if self.approval_pending.get(account_id, 0) == count:
+            return
+        self.approval_pending[account_id] = count
+        for other in self.sessions.values():
+            if other.get("account_id") == account_id \
+                    and not other.get("archived"):
+                self.publish_state(other["id"])
+
     async def _list_approvals(self, row):
         """Pending egress approvals for this chat's account.
 
@@ -2237,7 +2255,9 @@ class MuseLink(Plugin):
                        if e.get("type") == "approvals_result"), None)
         if result is None:
             raise HTTPException(502, "headless worker 无 approvals 结果")
-        return {"pending": result.get("pending") or [],
+        pending = result.get("pending") or []
+        self._set_approval_pending(row, len(pending))
+        return {"pending": pending,
                 "recent": result.get("recent") or []}
 
     async def _decide_approval(self, row, approval_id, decision):
@@ -2257,6 +2277,11 @@ class MuseLink(Plugin):
                             "decision": decision,
                             "status": result.get("status")})
         await self.save_now()
+        # Refresh the pending count so waiting_approval clears.
+        try:
+            await self._list_approvals(row)
+        except HTTPException:
+            self._set_approval_pending(row, 0)
         return {"status": result.get("status"),
                 "approval_id": approval_id, "decision": decision}
 
@@ -2411,8 +2436,11 @@ class MuseLink(Plugin):
                     text = strip_widget_tokens(item.get("text"))
                     widgets = sanitize_widgets(item.get("widgets"))
                     if role not in ("user", "assistant") \
-                            or (not text and not widgets):
+                            or (not text and not widgets
+                                and item.get("complete", True)):
                         continue
+                    if not text and not widgets:
+                        continue  # status-only marker row
                     remote_id = str(item.get("id") or "")[:256] or None
                     if remote_id and remote_id in known:
                         # Refresh in place: widget selection state
@@ -2465,6 +2493,27 @@ class MuseLink(Plugin):
                     self.publish(sid, {"type": "message",
                                        "message": message})
                     imported += 1
+                # Remote turn state: last assistant incomplete =>
+                # running (tool label when the payload names one).
+                assistants = [i for i in result["messages"]
+                              if isinstance(i, dict)
+                              and i.get("role") == "assistant"]
+                was_remote = sid in self.remote_running
+                if assistants and not assistants[-1].get(
+                        "complete", True):
+                    self.remote_running.add(sid)
+                    tool = assistants[-1].get("tool")
+                    self.labels[sid] = (
+                        "工具运行中 · %s" % tool if tool else "生成中")
+                else:
+                    self.remote_running.discard(sid)
+                    if was_remote and not any(
+                            e["session"] == sid and e["dispatched"]
+                            for e in self.pending.values()):
+                        self.labels[sid] = ""
+                if was_remote != (sid in self.remote_running):
+                    self._refresh_running(sid)
+                    self.publish_state(sid)
                 if imported or linked:
                     await self.save_now()
                 if imported:
@@ -2628,11 +2677,16 @@ class MuseLink(Plugin):
                 entry["status"] = "sent"
                 if not row.get("remote_created"):
                     row["remote_created"] = True
+                self.labels[sid] = "thinking"
+                self.publish_state(sid)
                 self.schedule_save()
             elif kind == "delta" and isinstance(event.get("text"), str):
                 text = event["text"]
                 room = REPLY_MAX - len(entry["accumulated"])
                 if room > 0:
+                    if not entry["accumulated"]:
+                        self.labels[sid] = "生成中"
+                        self.publish_state(sid)
                     entry["accumulated"] += text[:room]
                 self.publish(sid, {"type": "delta", "id": entry["id"],
                                    "text": text})
@@ -3598,7 +3652,10 @@ class MuseLink(Plugin):
                 "mode": self._row_mode(row),
                 "account_id": row.get("account_id"),
                 "remote_chat_id": row.get("remote_chat_id"),
-                "running": row["id"] in self.running_sids,
+                "running": self._session_state(row["id"])[0]
+                           in ("running", "waiting_approval"),
+                "state": self._session_state(row["id"])[0],
+                "state_label": self._session_state(row["id"])[1],
                 "blank": self._blank(row["id"]),
                 "online": self._row_online(row),
                 "capabilities": self._caps_for_row(row),
@@ -3619,13 +3676,33 @@ class MuseLink(Plugin):
         del rows[:-MAX_MESSAGES]
 
     def _refresh_running(self, sid):
-        running = sid in self.daemon_running or any(
-            e["session"] == sid and e["dispatched"] for e in self.pending.values())
+        running = sid in self.daemon_running \
+            or sid in self.remote_running or any(
+                e["session"] == sid and e["dispatched"]
+                for e in self.pending.values())
         if running:
             self.running_sids.add(sid)
         else:
             self.running_sids.discard(sid)
         return running
+
+    def _session_state(self, sid):
+        """Single status model: waiting_approval > running > idle.
+
+        running covers local dispatched sends, daemon turns and
+        remote turns seen in history (incomplete assistant);
+        waiting_approval is a pending egress approval on the
+        session's account.  Label carries the human detail
+        (thinking / 生成中 / 工具运行中 / 等待授权).
+        """
+        row = self.sessions.get(sid) or {}
+        if self._is_account(row) and self.approval_pending.get(
+                row.get("account_id"), 0) > 0:
+            return "waiting_approval", "等待授权"
+        self._refresh_running(sid)
+        if sid in self.running_sids:
+            return "running", self.labels.get(sid) or "thinking"
+        return "idle", self.labels.get(sid, "")
 
     def _state_frame(self, sid, label=None):
         row = self.sessions[sid]
@@ -3633,9 +3710,13 @@ class MuseLink(Plugin):
             offline = "账号 headless 未开启" if self._is_account(row) \
                 else OFFLINE_LABEL
             return {"type": "state", "running": False,
+                    "state": "offline",
                     "label": label if label is not None else offline}
-        return {"type": "state", "running": sid in self.running_sids,
-                "label": label if label is not None else self.labels.get(sid, "")}
+        state, derived = self._session_state(sid)
+        return {"type": "state",
+                "running": state in ("running", "waiting_approval"),
+                "state": state,
+                "label": label if label is not None else derived}
 
     def publish_state(self, sid, label=None):
         frame = self._state_frame(sid, label)
@@ -3648,7 +3729,9 @@ class MuseLink(Plugin):
                             "mode": self._row_mode(row),
                             "account_id": row.get("account_id"),
                             "running": frame["running"],
-                            "state": "running" if frame["running"] else "idle",
+                            "state": frame.get("state") or (
+                                "running" if frame["running"]
+                                else "idle"),
                             "label": frame["label"]})
 
     def _snapshot_frame(self, sid):
@@ -4085,7 +4168,9 @@ class MuseLink(Plugin):
                                  if m.get("attachments") else {})}
                              for m in rows],
                 "mtime": rows[-1]["at"] if rows else 0,
-                "waiting": sid in self.running_sids}
+                "waiting": self._session_state(sid)[0] in ("running", "waiting_approval"),
+                "state": self._session_state(sid)[0],
+                "state_label": self._session_state(sid)[1]}
 
     def relay_target(self, ref):
         """(transport, session, pane, host) for a relay addressed to ``muse:<session>``. Runs on a worker."""
