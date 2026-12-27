@@ -1643,7 +1643,6 @@ struct ChatView: View {
 
     /// Draft starts with / or $ → skill/command completions.
     /// Draft starts with @ → pane picker for delegation.
-    @ViewBuilder
     /// Muse egress approval cards above the composer (0.173.0).
     @ViewBuilder
     private var museApprovalsBar: some View {
@@ -1716,12 +1715,13 @@ struct ChatView: View {
                 pane: pane, approvalId: approval.approvalId,
                 decision: decision)
             museApprovals.removeAll { $0.id == approval.id }
-        } catch {
-            error = error.localizedDescription
+        } catch let failure {
+            error = failure.localizedDescription
         }
         approvalBusy = false
     }
 
+    @ViewBuilder
     private var suggestionBar: some View {
         if draft.hasPrefix("@"), delegateTarget == nil {
             let query = String(draft.dropFirst())
