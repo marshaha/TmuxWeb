@@ -217,6 +217,35 @@ w2.markActive(0)
 check(w2.summary(didShowAt: 0.3)?.contains("activeToFocusMs=nil")
       == true, "wake: missing focus reported nil")
 
+// 11. Optimistic dedupe: client UUID uppercase, server
+//     echo lowercase (2026-12-27 "hello" twice, log
+//     20261227-084006-9f313b); remote history text
+//     fallback timed + consumed one-for-one.
+let upper = "77C3446F-E9DA-4BAD-A3FB-E1AC07E155AD"
+check(MessageDedupeLogic.sameId(upper, upper.lowercased()),
+      "dedupe: uuid case-insensitive")
+check(!MessageDedupeLogic.sameId(nil, upper)
+      && !MessageDedupeLogic.sameId("", ""),
+      "dedupe: empty id never matches")
+check(MessageDedupeLogic.unEchoed(
+    snapshot: [(upper.lowercased(), "user", "hello", 100)],
+    optimistic: [(upper, "hello", 99)]) == [false],
+    "dedupe: lowercase echo drops optimistic")
+check(MessageDedupeLogic.unEchoed(
+    snapshot: [("remote:abc", "user", "hello", 100)],
+    optimistic: [("pid-1", "hello", 99)]) == [false],
+    "dedupe: remote history text fallback")
+check(MessageDedupeLogic.unEchoed(
+    snapshot: [("remote:old", "user", "hello", 10)],
+    optimistic: [("pid-1", "hello", 99)]) == [true],
+    "dedupe: earlier identical message keeps bubble")
+check(MessageDedupeLogic.unEchoed(
+    snapshot: [("remote:a", "user", "hello", 100)],
+    optimistic: [("p1", "hello", 99), ("p2", "hello", 99)])
+      == [false, true],
+    "dedupe: repeat send consumed one-for-one")
+
+
 if failures > 0 {
     print("\(failures) FAILURES")
     exit(1)
