@@ -462,6 +462,29 @@ check(WidgetLogic.stripTokens("普通文本") == "普通文本"
         && WidgetLogic.hasToken("[[hatch_widget:x]]"),
       "widget: plain text untouched")
 
+// Incremental merge updates known rows in place (0.176: a
+// widget added to the tail row was filtered out as "known").
+struct MergeRow: Identifiable, Equatable {
+    var id: String
+    var widgets: Int
+}
+let mergeBase = [MergeRow(id: "a", widgets: 0),
+                 MergeRow(id: "b", widgets: 0)]
+check(WidgetLogic.mergeIncremental(
+        current: mergeBase,
+        incoming: [MergeRow(id: "b", widgets: 6)])
+      == [MergeRow(id: "a", widgets: 0),
+          MergeRow(id: "b", widgets: 6)],
+      "widget: incremental updates known row")
+check(WidgetLogic.mergeIncremental(
+        current: mergeBase,
+        incoming: [MergeRow(id: "c", widgets: 1)])
+      == mergeBase + [MergeRow(id: "c", widgets: 1)],
+      "widget: incremental appends new row")
+check(WidgetLogic.mergeIncremental(
+        current: mergeBase, incoming: mergeBase) == nil,
+      "widget: incremental no-change is nil")
+
 if failures > 0 {
     print("\(failures) FAILURES")
     exit(1)

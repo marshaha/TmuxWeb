@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.176.0
+
+- Muse 选项按钮在 IPA 仍不出现根因修复（真机 0.175 后复报）：transcript 轮询签名只有 mtime|条数|末 id，widgets 补到已有尾行时三者都不动，服务端一直回 unchanged，iOS 长轮询（无 SSE）永远拿不到按钮，只能重开全量；且 iOS 增量合并按 id 过滤已知行，更新行即使送达也被丢。现签名纳入 widgets 摘要（变化强制全量回包），iOS 增量合并改为已知行原地替换。Web 走 SSE publish 不受影响。延迟链量化（真机行时间戳）：用户 14:54:33 发、回复 14:54:42 落行、14:56 仍无按钮、约 15:03 才出——widget payload 可晚于文本完成，done 先 settle；其后唯一同步触发是 Web 打开（60s 节流）/手动同步，iOS 从不触发。加速：worker 见 token 无 payload 时 grace 轮询最长 15s 等 payload 同帧 done；服务端账号 settle 后 3s 强制 history 同步绕节流并 publish；iOS 2s 轮询签名变化即全量。目标同帧至秒级。
+
 ## 0.175.0
 
 - Muse 选项按钮延迟数分钟才出现根因修复（真机：官方有按钮，IPA/Web 先只有文本、数分钟后才出）：发送路径 worker 回复捕获只发 done{text}，widgets 只在 history 同步时补；settle 落行无 widgets/remote_id；同步匹配未链接行时静默补 widgets 不 publish，实时客户端只能等下次同步（60s 节流）+ 重开/重连 snapshot。现 worker done 同帧带 widgets+remote_id（纯 widget 回复也可完成），服务端 settle 落行并 publish，同步补齐也 publish。按钮随回复同帧出现，不再等同步。Web/iOS 同因同修。

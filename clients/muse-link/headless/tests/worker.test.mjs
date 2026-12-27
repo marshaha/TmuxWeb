@@ -439,3 +439,35 @@ test("send done carries option widgets + remote_id (no sync wait)", async () => 
   assert.equal(done.remote_id, "a1");
   assert.deepEqual(done.widgets[0].options, ["牛肉面", "麻辣烫"]);
 });
+
+test("send waits widget grace when payload lags token", async () => {
+  // 0.176: text completed with only the [[hatch_widget:]] token;
+  // payload.widgets attached two polls later. Done must carry
+  // the real options, not settle minutes before a sync.
+  let polls = 0;
+  const factory = async () => ({
+    async history() {
+      polls += 1;
+      if (polls === 1) return [];
+      const base = { id: "a1", event_name: "message.assistant",
+        role: "assistant",
+        display_text: "挑一个。\n[[hatch_widget:widget-1]]" };
+      if (polls < 4) {
+        return [{ ...base, payload: { status: "completed" } }];
+      }
+      return [{ ...base, payload: { status: "completed", widgets: [{
+        kind: "option", widget_id: "widget-1",
+        data: JSON.stringify({ options: ["牛肉面", "麻辣烫"] }),
+        state: JSON.stringify({ version: 0, data: {} }),
+      }] } }];
+    },
+    async sendMessage() {},
+    async close() {},
+  });
+  const { code, events } = await capture(
+    () => runSend(request, factory, noSleep));
+  assert.equal(code, 0);
+  const done = events.at(-1);
+  assert.equal(done.type, "done");
+  assert.deepEqual(done.widgets[0].options, ["牛肉面", "麻辣烫"]);
+});

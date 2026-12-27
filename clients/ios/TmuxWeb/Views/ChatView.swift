@@ -3360,14 +3360,15 @@ struct ChatView: View {
                         try? await Task.sleep(for: .seconds(2))
                     }
                 } else if resp.incremental == true, let new = resp.messages {
-                    let known = Set(messages.map(\.id))
-                    let fresh = new.filter { !known.contains($0.id) }
-                    if !fresh.isEmpty {
+                    // Known rows are replaced in place, not
+                    // dropped: widgets added/selected on an
+                    // existing row ride this slice (0.176).
+                    if let merged = WidgetLogic.mergeIncremental(
+                        current: messages, incoming: new) {
                         AppLog.log("transcript", "incremental pane=\(pane.id) "
-                                   + "added=\(fresh.count) total="
-                                   + "\(messages.count + fresh.count)")
+                                   + "msgs \(messages.count)->\(merged.count)")
+                        messages = merged
                     }
-                    messages.append(contentsOf: fresh)
                 } else if let full = resp.messages {
                     if full.isEmpty, !messages.isEmpty,
                        resp.hasMore == true {

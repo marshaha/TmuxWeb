@@ -450,6 +450,31 @@ class WidgetUnitTest(TestCase):
         self.assertIsNone(sanitize_widgets([]))
         self.assertIsNone(sanitize_widgets("nope"))
 
+    def test_transcript_signature_tracks_widgets(self):
+        # 0.176: widgets added to the existing tail row move
+        # neither mtime nor count nor last id; the poll signature
+        # must still change or iOS gets `unchanged` forever.
+        from tmux_web import (signature_widget_digest,
+                              transcript_signature,
+                              transcript_widget_digest)
+        rows = [{"id": "a", "role": "user", "text": "有点饿"},
+                {"id": "b", "role": "assistant", "text": "挑一个"}]
+        before = transcript_signature(200.0, rows)
+        self.assertEqual(signature_widget_digest(before), "")
+        rows[1]["widgets"] = [{"kind": "option", "widget_id": "w1",
+                               "options": ["牛肉面", "麻辣烫"]}]
+        after = transcript_signature(200.0, rows)
+        self.assertNotEqual(before, after)
+        self.assertEqual(signature_widget_digest(after),
+                         transcript_widget_digest(rows))
+        # Tail id stays the last segment (since-anchor extraction).
+        self.assertEqual(after.rsplit("|", 1)[-1], "b")
+        # Selection state changes also move the signature.
+        rows[1]["widgets"][0]["status"] = "selected"
+        self.assertNotEqual(after, transcript_signature(200.0, rows))
+        # Pre-0.176 signatures parse as no digest.
+        self.assertEqual(signature_widget_digest("200.0|2|b"), "")
+
     def test_widget_respond_requires_account_session(self):
         with muse_app() as (client, _):
             missing = client.post(

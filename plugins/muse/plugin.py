@@ -3954,7 +3954,38 @@ class MuseLink(Plugin):
             await self.save_now()
         else:
             self.schedule_save()
+        if error is None and row and self._is_account(row):
+            self._schedule_settle_sync(row)
         return True
+
+    def _schedule_settle_sync(self, row):
+        """Force one history sync seconds after an account settle.
+
+        Widget payloads can attach after the text completes; the
+        only other sync triggers were Web-open (60s throttle) and
+        manual account sync, so iOS buttons lagged minutes
+        (0.176). One forced sync per settle bounds the lag to
+        ~3s + one history call; the sync publishes widget
+        updates and the transcript signature now tracks them.
+        """
+        state = self.history_sync.setdefault(row["id"], {})
+        task = state.get("settle_task")
+        if task is not None and not task.done():
+            return
+
+        async def run():
+            await asyncio.sleep(3)
+            try:
+                await self._sync_history(row, force=True)
+            except Exception:
+                self.log.warning(
+                    "muse: settle history sync failed session=%s",
+                    row["id"], exc_info=True)
+
+        try:
+            state["settle_task"] = asyncio.create_task(run())
+        except RuntimeError:
+            pass
 
     async def submit(self, sid, text, source="chat", caller="",
                      prompt_id=None, waiter=None, attachments=None):
