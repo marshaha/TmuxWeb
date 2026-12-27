@@ -4126,7 +4126,8 @@ def create_app(
         prefs = home.get_prefs()
         if "prompt_card" in prefs:
             prefs["prompt_card"] = "off"
-        return {"prefs": prefs}
+        return {"prefs": prefs,
+                "harness_catalog": interface_modes.catalog()}
 
     @app.put("/api/prefs")
     async def write_prefs(request: Request):
@@ -8099,7 +8100,7 @@ def create_app(
         # Defaults only apply where structured can actually start, so a
         # remote/args create never fails because of a preference.
         _defaultable = (transport is tmux and sys.platform.startswith("linux")
-                        and wanted in interface_modes.HARNESSES
+                        and wanted in interface_modes.harnesses()
                         and not payload.agent_args.strip())
         _resolved_mode = interface_modes.resolve_new_session_mode(
             wanted, payload.interface_mode,

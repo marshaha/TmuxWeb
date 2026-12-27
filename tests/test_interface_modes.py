@@ -35,6 +35,35 @@ class InterfaceModesTests(unittest.TestCase):
         self.assertEqual(
             im.resolve_new_session_mode("kimi", "", False, prefs), "native")
 
+    def test_catalog_includes_codex_and_hermes(self):
+        ids = [row["id"] for row in im.catalog()]
+        self.assertEqual(ids, ["claude", "codex", "kimi", "agy", "hermes"])
+        self.assertEqual(
+            im.validate_defaults('{"codex":"structured"}'),
+            '{"codex":"structured"}')
+        self.assertEqual(
+            im.resolve_new_session_mode(
+                "codex", "", False, '{"codex":"structured"}'),
+            "structured")
+
+    def test_plugin_harness_registers_and_unregisters(self):
+        self.assertTrue(im.register_harness("my-cli", "My CLI"))
+        try:
+            self.assertIn("my-cli", im.harnesses())
+            self.assertEqual(
+                im.validate_defaults('{"my-cli":"structured"}'),
+                '{"my-cli":"structured"}')
+            row = im.catalog()[-1]
+            self.assertEqual(row["label"], "My CLI")
+        finally:
+            im.unregister_harness("my-cli")
+        self.assertNotIn("my-cli", im.harnesses())
+        with self.assertRaises(ValueError):
+            im.validate_defaults('{"my-cli":"native"}')
+        # Built-ins cannot be shadowed, junk ids rejected.
+        self.assertFalse(im.register_harness("codex", "Fake"))
+        self.assertFalse(im.register_harness("bad id!", "Bad"))
+
     def test_ledger_lock_revision_events(self):
         led = im.ModeLedger()
         self.assertEqual(led.state("%1", "native")["revision"], 0)

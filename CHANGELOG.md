@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.169.0
+
+- 设置重组（Web/iOS 同步，定版层次）：主机与连接（主机列表排序、点开单服务器下一级：agent 安装/token、WS 切换、harness 版本升级、重启恢复；联邦、隧道、导入的分享）、插件与 Bot（插件、Bots/外部机器人、Muse 账号含 daemon 开关）、会话（休眠、快照、分享链接）、Agent 调用、系统（邮件配置、版本/服务器信息、MCP 调试、日志反馈）。系统深度拆解归位，每功能一个入口，不删功能；localhost 亦有服务器详情页（harness/重启）。
+- 默认会话界面动态列 harness：补 Codex（Hermes 已在列），服务端 `harness_catalog` 随 `/api/prefs` 下发，插件在 `plugin.toml` 声明 `[harness]` 后自动出现在 Web/iOS 设置与新建会话「跟随默认」中，禁用插件即移除；Codex/插件 harness 只有新建默认、无会话内模式切换端点。新建 codex 会话改走 `interface_mode` 沿用默认。
+
 ## 0.168.0
 
 - 修 0.167.0 iOS 编译错误（museGroups 重复 @ViewBuilder）。

@@ -15,23 +15,81 @@ import threading
 import time
 from collections import deque
 
-HARNESSES = ("claude", "kimi", "agy", "hermes")
+# Built-in harness catalog for the default-interface setting. Codex
+# belongs here too: its structured mode is the shared app-server Chat.
+# Plugins add rows at load time via register_harness() (manifest
+# [harness] table, see plugin_api) so a new harness appears in every
+# face's settings without a client update; unregister on unload.
+BUILTIN_CATALOG = (
+    {"id": "claude", "label": "Claude Code",
+     "native_label": "原生 TUI", "structured_label": "ACP 结构化 Chat"},
+    {"id": "codex", "label": "Codex",
+     "native_label": "原生 TUI", "structured_label": "结构化 Chat"},
+    {"id": "kimi", "label": "Kimi",
+     "native_label": "原生 TUI", "structured_label": "ACP 结构化 Chat"},
+    {"id": "agy", "label": "Antigravity (agy)",
+     "native_label": "原生 TUI", "structured_label": "ACP 结构化 Chat"},
+    {"id": "hermes", "label": "Hermes",
+     "native_label": "终端发送", "structured_label": "网关发送"},
+)
+HARNESSES = tuple(row["id"] for row in BUILTIN_CATALOG)
 MODES = ("native", "structured")
 # Built-in defaults when the user never set a preference: native TUI is
 # the universal base, structured is opt-in enhancement.
 BUILTIN_DEFAULTS = {name: "native" for name in HARNESSES}
 
+_registered: dict[str, dict] = {}
+_registered_lock = threading.Lock()
+
+
+def register_harness(harness_id: str, label: str = "",
+                     native_label: str = "原生 TUI",
+                     structured_label: str = "结构化 Chat") -> bool:
+    """Add a plugin harness to the default-interface catalog.
+
+    Built-in ids cannot be shadowed. Returns True when registered.
+    """
+    hid = str(harness_id or "").strip().lower()
+    if not hid or hid in HARNESSES:
+        return False
+    if not all(ch.isalnum() or ch in "-_" for ch in hid):
+        return False
+    with _registered_lock:
+        _registered[hid] = {
+            "id": hid,
+            "label": str(label or hid),
+            "native_label": str(native_label or "原生 TUI"),
+            "structured_label": str(structured_label or "结构化 Chat"),
+        }
+    return True
+
+
+def unregister_harness(harness_id: str) -> None:
+    with _registered_lock:
+        _registered.pop(str(harness_id or "").strip().lower(), None)
+
+
+def catalog() -> list[dict]:
+    """Built-ins first (stable order), then plugin harnesses by id."""
+    with _registered_lock:
+        extra = [_registered[k] for k in sorted(_registered)]
+    return [dict(row) for row in BUILTIN_CATALOG] + extra
+
+
+def harnesses() -> tuple[str, ...]:
+    return tuple(row["id"] for row in catalog())
+
 
 def parse_defaults(raw) -> dict:
     """prefs value (JSON string) -> {harness: mode} with builtin fill."""
-    out = dict(BUILTIN_DEFAULTS)
+    out = {name: "native" for name in harnesses()}
     if isinstance(raw, str) and raw.strip():
         try:
             data = json.loads(raw)
         except ValueError:
             return out
         if isinstance(data, dict):
-            for name in HARNESSES:
+            for name in harnesses():
                 if data.get(name) in MODES:
                     out[name] = data[name]
     return out
@@ -47,7 +105,7 @@ def validate_defaults(raw: str) -> str:
         raise ValueError("interface_defaults must be a JSON object")
     clean = {}
     for name, mode in data.items():
-        if name not in HARNESSES:
+        if name not in harnesses():
             raise ValueError(f"unknown harness {name}")
         if mode not in MODES:
             raise ValueError(f"interface_defaults.{name} must be native|structured")

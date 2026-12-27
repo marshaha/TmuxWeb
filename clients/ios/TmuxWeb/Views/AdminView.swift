@@ -8,7 +8,32 @@ import UIKit
 /// moment they are issued — the server never returns them again.
 struct AdminView: View {
     let api: APIClient
+    var group: Group = .hosts
     var initialSection: Section = .hosts
+
+    /// Settings hierarchy groups (2026-12-27 定版): each feature
+    /// has exactly one entry; 系统深度 is拆解 into these groups
+    /// and the per-server detail page.
+    enum Group {
+        case hosts       // 主机与连接: 主机/联邦/隧道 (+导入分享 in settings)
+        case plugins     // 插件与 Bot: 插件/外部机器人/委派
+        case sessions    // 会话: 休眠/快照
+
+        var sections: [Section] {
+            switch self {
+            case .hosts: return [.hosts, .federation, .tunnel]
+            case .plugins: return [.plugins, .extBots, .relay]
+            case .sessions: return [.sleep, .snapshots]
+            }
+        }
+        var title: String {
+            switch self {
+            case .hosts: return "主机与连接"
+            case .plugins: return "插件与 Bot"
+            case .sessions: return "会话"
+            }
+        }
+    }
 
     enum Section: String, CaseIterable, Identifiable {
         case hosts = "主机"
@@ -18,26 +43,26 @@ struct AdminView: View {
         case extBots = "外部机器人"
         case sleep = "休眠"
         case snapshots = "快照"
-        case harness = "版本"
         case relay = "委派"
         var id: String { rawValue }
     }
 
     @State private var section: Section
 
-    init(api: APIClient, initialSection: Section = .hosts) {
+    init(api: APIClient, group: Group = .hosts,
+         initialSection: Section? = nil) {
         self.api = api
-        self.initialSection = initialSection
-        _section = State(initialValue: initialSection)
+        self.group = group
+        let initial = initialSection ?? group.sections[0]
+        self.initialSection = initial
+        _section = State(initialValue: initial)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Eight sections no longer fit a segmented control;
-            // a scrolling chip row keeps every entry visible.
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(Section.allCases) { s in
+                    ForEach(group.sections) { s in
                         Button(s.rawValue) { section = s }
                             .font(.subheadline.weight(
                                 section == s ? .semibold : .regular))
@@ -66,10 +91,11 @@ struct AdminView: View {
             case .extBots: ExtBotsAdminView(api: api)
             case .sleep: SleepAdminView(api: api)
             case .snapshots: SnapshotsAdminView(api: api)
-            case .harness: HarnessAdminView(api: api)
             case .relay: RelayAdminView(api: api)
             }
         }
+        .navigationTitle(group.title)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -136,7 +162,20 @@ private struct RemoteHostsAdminView: View {
     var body: some View {
         List {
             if let error { AdminErrorRow(message: error) }
+            Section {
+                NavigationLink {
+                    HostDetailView(api: api, host: nil)
+                } label: {
+                    Label("localhost（本机）", systemImage: "desktopcomputer")
+                }
+            } footer: {
+                Text("点开一台服务器进下一级：agent 安装/token、WS 切换、harness 升级、重启恢复都在里面。长按拖动或点「排序」调整主机顺序。")
+            }
+            Section("远程主机") {
             ForEach(hosts) { host in
+                NavigationLink {
+                    HostDetailView(api: api, host: host)
+                } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         // Dot = directory observation, not WS client:
@@ -172,6 +211,7 @@ private struct RemoteHostsAdminView: View {
                         }
                     }
                 }
+                }
                 .swipeActions(edge: .trailing) {
                     Button(role: .destructive) { deleting = host } label: {
                         Label("删除", systemImage: "trash")
@@ -181,12 +221,29 @@ private struct RemoteHostsAdminView: View {
                     }
                 }
             }
+            .onMove { source, destination in
+                var reordered = hosts
+                reordered.move(fromOffsets: source,
+                               toOffset: destination)
+                hosts = reordered
+                Task {
+                    do {
+                        hosts = try await api.reorderRemoteHosts(
+                            ids: reordered.map(\.id))
+                    } catch {
+                        self.error = error.localizedDescription
+                        await load()
+                    }
+                }
+            }
+            }
             Section {
                 Button { creating = true } label: {
                     Label("添加远程主机", systemImage: "plus")
                 }
             }
         }
+        .toolbar { EditButton() }
         .refreshable { await load() }
         .task { await load() }
         .sheet(isPresented: $creating) {
@@ -1377,8 +1434,10 @@ struct ExtBotFormView: View {
 
 // MARK: - Harness versions
 
-private struct HarnessAdminView: View {
+struct HarnessAdminView: View {
     let api: APIClient
+    /// Fixed server when opened from a host detail page.
+    var fixedHost: String?
     @State private var host = "localhost"
     @State private var rows: [HarnessRow] = []
     @State private var error: String?
@@ -1398,12 +1457,16 @@ private struct HarnessAdminView: View {
     var body: some View {
         List {
             Section("主机") {
+                if let fixedHost {
+                    LabeledContent("服务器", value: fixedHost)
+                } else {
                 HStack {
                     TextField("主机 id", text: $host)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     Button("查询") { Task { await load() } }
                         .disabled(busy || host.isEmpty)
+                }
                 }
             }
             if let error { AdminErrorRow(message: error) }
@@ -1450,7 +1513,10 @@ private struct HarnessAdminView: View {
             }
         }
         .refreshable { await load() }
-        .task { await load() }
+        .task {
+            if let fixedHost { host = fixedHost }
+            await load()
+        }
         .confirmationDialog(
             "在 \(host) 重启 \(batchProvider.map { batchPanes($0).count } ?? 0) 个 \(batchProvider ?? "") 会话并接回原对话？终端滚动记录会清空。忙碌或无法核对身份的窗格将跳过。",
             isPresented: Binding(
@@ -1496,5 +1562,97 @@ private struct HarnessAdminView: View {
             self.error = error.localizedDescription
         }
         busy = false
+    }
+}
+
+/// One server's next-level menu (2026-12-27 定版): agent
+/// install/token, WS switch (in the edit form's 传输 picker,
+/// like Web), harness upgrade and restart-resume all live
+/// here instead of a flat 系统深度 page. `host == nil` is
+/// localhost: no agent install / edit, harness + restart only.
+struct HostDetailView: View {
+    let api: APIClient
+    let host: RemoteHostRow?
+    @State private var editing = false
+    @State private var deleting = false
+    @Environment(\.dismiss) private var dismiss
+
+    private var hostId: String { host?.id ?? "localhost" }
+    private var title: String {
+        host?.name ?? host?.id ?? "localhost（本机）"
+    }
+
+    var body: some View {
+        List {
+            if let host {
+                Section("连接") {
+                    LabeledContent(
+                        "地址",
+                        value: "\(host.username ?? "")@\(host.hostname ?? ""):\(host.port ?? 22)")
+                    LabeledContent(
+                        "传输",
+                        value: host.transport == "agent"
+                            ? "WS（agent）" : "SSH")
+                    Button { editing = true } label: {
+                        Label("编辑主机（WS 切换）",
+                              systemImage: "pencil")
+                    }
+                }
+                Section("服务器 Agent") {
+                    NavigationLink {
+                        AdminDeepView(api: api, scope: .agent(hostId))
+                    } label: {
+                        Label("Agent 安装 / Token",
+                              systemImage: "arrow.down.circle")
+                    }
+                }
+            }
+            Section("Harness") {
+                NavigationLink {
+                    AdminDeepView(api: api, scope: .harness(hostId))
+                } label: {
+                    Label("Harness 版本升级",
+                          systemImage: "arrow.up.circle")
+                }
+                NavigationLink {
+                    HarnessAdminView(api: api, fixedHost: hostId)
+                } label: {
+                    Label("Harness 版本与全部重启续聊",
+                          systemImage: "list.bullet.rectangle")
+                }
+                NavigationLink {
+                    AdminDeepView(api: api, scope: .restart(hostId))
+                } label: {
+                    Label("重启恢复（单窗格）",
+                          systemImage: "arrow.counterclockwise")
+                }
+            }
+            if host != nil {
+                Section {
+                    Button(role: .destructive) {
+                        deleting = true
+                    } label: {
+                        Label("删除主机", systemImage: "trash")
+                    }
+                }
+            }
+        }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $editing) {
+            RemoteHostFormView(api: api, existing: host) {
+                editing = false
+            }
+        }
+        .confirmationDialog("删除主机 \(title)？",
+                            isPresented: $deleting) {
+            Button("删除", role: .destructive) {
+                Task {
+                    try? await api.deleteRemoteHost(id: hostId)
+                    dismiss()
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
     }
 }

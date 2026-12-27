@@ -220,8 +220,14 @@ class SettingsPageWiringTests(unittest.TestCase):
 
     def test_the_panel_offers_server_and_share_management(self):
         script = self.client.get("/assets/settings.js").text
-        self.assertIn('<a class="ts-row ts-link" href="/hosts?from=settings"><span>服务器管理</span>', script)
-        self.assertIn('<a class="ts-row ts-link" href="/shares"><span>分享管理</span>', script)
+        # 0.169 hierarchy: 主机与连接 (hosts + imported shares),
+        # 会话 (share links), grouped headings.
+        self.assertIn('主机与连接', script)
+        self.assertIn('href="/hosts?from=settings"><span>主机列表', script)
+        self.assertIn('href="/hosts?from=settings#imported-panel"><span>导入的分享</span>', script)
+        self.assertIn('<a class="ts-row ts-link" href="/shares"><span>分享链接</span>', script)
+        for group in ('插件与 Bot', '会话', '系统'):
+            self.assertIn(group, script)
         self.assertIn(".ts-row.ts-link{text-decoration:none}", script)
         # both target pages exist
         for path in ("/hosts", "/shares"):
@@ -275,7 +281,7 @@ class SettingsPageWiringTests(unittest.TestCase):
             self.assertIn(marker, script, marker)
         # 添加子节点搬到 /hosts（和服务器管理合并），设置里不该再有它
         self.assertNotIn('id="ts-node-toggle"', script)
-        self.assertIn("服务器管理", script)
+        self.assertIn("主机列表", script)
         # 政策：勾选既是"本机允许"也是"签给这把 key 的权限"，不再有第二个权限下拉
         self.assertIn("/api/fed/policy", script)
         self.assertNotIn('id="ts-child-scopes"', script, "权限下拉是重复的，已经去掉")

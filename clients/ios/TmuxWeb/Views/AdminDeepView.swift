@@ -239,8 +239,36 @@ extension APIClient {
 
 // MARK: - view
 
+/// Scoped deep-management pages. The old flat 系统深度 page is
+///拆解 (2026-12-27 定版): host ordering lives in the host list,
+/// federation in 主机与连接， agent/harness/restart in each
+/// server's detail page, mail in 系统. No feature removed.
 struct AdminDeepView: View {
     let api: APIClient
+    var scope: Scope = .mail
+
+    enum Scope: Equatable {
+        case agent(String)     // host id
+        case harness(String)   // host id
+        case restart(String)   // host id
+        case mail
+
+        var title: String {
+            switch self {
+            case .agent: return "Agent 安装 / Token"
+            case .harness: return "Harness 版本升级"
+            case .restart: return "重启恢复"
+            case .mail: return "邮件配置"
+            }
+        }
+        var hostId: String? {
+            switch self {
+            case .agent(let id), .harness(let id),
+                 .restart(let id): return id
+            case .mail: return nil
+            }
+        }
+    }
 
     @State private var hosts: [RemoteHostRow] = []
     @State private var nodes: [FedNodeRow] = []
@@ -300,16 +328,21 @@ struct AdminDeepView: View {
                     }
                 }
             }
-            reorderSection
-            agentSection
-            federationSection
-            mailSection
-            harnessSection
-            restartSection
+            switch scope {
+            case .agent: agentSection
+            case .harness: harnessSection
+            case .restart: restartSection
+            case .mail: mailSection
+            }
         }
-        .navigationTitle("深度管理")
+        .navigationTitle(scope.title)
+        .navigationBarTitleDisplayMode(.inline)
         .refreshable { await loadAll() }
         .task {
+            if let hostId = scope.hostId {
+                agentHostId = hostId
+                harnessHost = hostId
+            }
             if !loaded {
                 loaded = true
                 await loadAll()
@@ -350,61 +383,6 @@ struct AdminDeepView: View {
         }
     }
 
-    // MARK: host ordering
-
-    private var reorderSection: some View {
-        Section {
-            if hosts.isEmpty {
-                Text("暂无远程主机").font(.footnote).foregroundStyle(.secondary)
-            }
-            ForEach(Array(hosts.enumerated()), id: \.element.id) { pair in
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(pair.element.name ?? pair.element.id)
-                            .fontWeight(.medium).lineLimit(1)
-                        Text("\(pair.element.username ?? "")@\(pair.element.hostname ?? "")")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Button {
-                        moveHost(from: pair.offset, by: -1)
-                    } label: {
-                        Image(systemName: "chevron.up")
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(busy || pair.offset == 0)
-                    Button {
-                        moveHost(from: pair.offset, by: 1)
-                    } label: {
-                        Image(systemName: "chevron.down")
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(busy || pair.offset == hosts.count - 1)
-                }
-            }
-        } header: {
-            Text("主机排序")
-        } footer: {
-            Text("顺序即侧边栏中的主机顺序，移动后立即保存。")
-        }
-    }
-
-    private func moveHost(from index: Int, by delta: Int) {
-        let target = index + delta
-        guard hosts.indices.contains(index), hosts.indices.contains(target)
-        else { return }
-        var reordered = hosts
-        reordered.swapAt(index, target)
-        hosts = reordered
-        perform("保存排序…") {
-            hosts = try await api.reorderRemoteHosts(ids: reordered.map(\.id))
-            notice = "主机顺序已保存"
-        } onFailure: {
-            hosts = (try? await api.remoteHosts()) ?? hosts
-        }
-    }
-
     // MARK: agent install / token
 
     private var agentSection: some View {
@@ -412,11 +390,7 @@ struct AdminDeepView: View {
             if hosts.isEmpty {
                 Text("暂无远程主机").font(.footnote).foregroundStyle(.secondary)
             } else {
-                Picker("远程主机", selection: $agentHostId) {
-                    ForEach(hosts) { host in
-                        Text(host.name ?? host.id).tag(host.id)
-                    }
-                }
+                LabeledContent("服务器", value: agentHostName)
                 Button {
                     agentAction = .install
                 } label: {
@@ -539,119 +513,6 @@ struct AdminDeepView: View {
         }
     }
 
-    // MARK: federation nodes
-
-    private var federationSection: some View {
-        Section {
-            if nodes.isEmpty {
-                Text("暂无联邦节点").font(.footnote).foregroundStyle(.secondary)
-            }
-            ForEach(nodes) { node in
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Text(node.label ?? node.id).fontWeight(.medium)
-                            .lineLimit(1)
-                        if let prefix = node.prefix, !prefix.isEmpty {
-                            Text(prefix).font(.caption2.monospaced())
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(.quaternary, in: Capsule())
-                        }
-                        if node.enabled == false {
-                            Text("已停用").font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    if let base = node.baseUrl, !base.isEmpty {
-                        Text(base).font(.caption).foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Picker("首选线路", selection: preferBinding(node)) {
-                        Text("直连优先").tag("direct")
-                        Text("公网优先").tag("public")
-                    }
-                    .pickerStyle(.segmented)
-                    .disabled(busy)
-                    HStack(spacing: 8) {
-                        Text("首选地址").font(.caption)
-                            .foregroundStyle(.secondary)
-                        ForEach(["tailnet", "lan", "public"], id: \.self) { kind in
-                            Button {
-                                setRoute(node, kind: kind)
-                            } label: {
-                                HStack(spacing: 3) {
-                                    if node.routes?.first == kind {
-                                        Image(systemName: "checkmark")
-                                            .font(.caption2)
-                                    }
-                                    Text(kind).font(.caption)
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(busy
-                                      || !(node.routes ?? []).contains(kind))
-                        }
-                    }
-                    Toggle("允许该节点创建机器人",
-                           isOn: botCreationBinding(node))
-                        .font(.subheadline)
-                        .disabled(busy)
-                }
-                .padding(.vertical, 4)
-            }
-        } header: {
-            Text("联邦节点")
-        } footer: {
-            Text("首选线路只调整地址顺序；没有对应类型地址的按钮不可用。")
-        }
-    }
-
-    private func preferBinding(_ node: FedNodeRow) -> Binding<String> {
-        Binding(
-            get: {
-                nodes.first { $0.id == node.id }?.prefer ?? "direct"
-            },
-            set: { newValue in
-                perform("切换首选线路…") {
-                    let updated = try await api.setFedPrefer(
-                        id: node.id, prefer: newValue)
-                    replaceNode(updated)
-                    notice = "首选线路已切换"
-                }
-            })
-    }
-
-    private func botCreationBinding(_ node: FedNodeRow) -> Binding<Bool> {
-        Binding(
-            get: {
-                nodes.first { $0.id == node.id }?.allowBotCreate ?? false
-            },
-            set: { newValue in
-                perform("保存机器人创建策略…") {
-                    try await api.setFedBotCreation(id: node.id,
-                                                    allow: newValue)
-                    if let index = nodes.firstIndex(where: { $0.id == node.id }) {
-                        nodes[index].allowBotCreate = newValue
-                    }
-                    notice = newValue ? "已允许该节点创建机器人"
-                        : "已禁止该节点创建机器人"
-                }
-            })
-    }
-
-    private func setRoute(_ node: FedNodeRow, kind: String) {
-        perform("切换首选地址…") {
-            let updated = try await api.setFedRoute(id: node.id, kind: kind)
-            replaceNode(updated)
-            notice = "首选地址已切换为 \(kind)"
-        }
-    }
-
-    private func replaceNode(_ updated: FedNodeRow) {
-        if let index = nodes.firstIndex(where: { $0.id == updated.id }) {
-            nodes[index] = updated
-        }
-    }
-
     // MARK: ext-bot mail
 
     private var mailSection: some View {
@@ -722,10 +583,8 @@ struct AdminDeepView: View {
     private var harnessSection: some View {
         Section {
             HStack(spacing: 8) {
-                TextField("主机 id（localhost 或远程/联邦）",
-                          text: $harnessHost)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
+                LabeledContent("服务器", value: harnessHost)
+                Spacer()
                 Button("加载") { loadHarnesses() }
                     .disabled(busy || harnessHost.trimmingCharacters(
                         in: .whitespaces).isEmpty)

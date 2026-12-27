@@ -2,6 +2,7 @@
 // scene/canvas/log logic. Run with:
 //   swiftc clients/ios/TmuxWeb/FocusLogic.swift \
 //          clients/ios/TmuxWeb/DebugLogic.swift \
+//          clients/ios/TmuxWeb/InterfaceDefaults.swift \
 //          clients/ios/Tests/main.swift -o /tmp/focus_test
 //   /tmp/focus_test
 // (swift interpreter runs only the first file; swiftc
@@ -426,6 +427,31 @@ check(DebugLogic.logRedactedFields.contains(
       && DebugLogic.logSensitiveFields.contains(
         "pane/session/chat/host identifiers"),
       "debug: log redacted/sensitive fields disclosed")
+
+// 13. Default-interface catalog: codex + hermes built in,
+// plugin rows join via the server catalog, mode-switch set
+// excludes codex (no live switch endpoint).
+check(InterfaceDefaults.builtinHarnesses.map(\.id)
+        == ["claude", "codex", "kimi", "agy", "hermes"],
+      "interface: builtin catalog has codex and hermes")
+check(InterfaceDefaults.supportsDefault("codex")
+        && !InterfaceDefaults.canSwitchMode("codex")
+        && InterfaceDefaults.canSwitchMode("hermes"),
+      "interface: codex default only, hermes switchable")
+let pluginRow = InterfaceDefaults.Harness(
+    id: "my-cli", label: "My CLI",
+    nativeLabel: "原生 TUI", structuredLabel: "结构化 Chat")
+let withPlugin = InterfaceDefaults(
+    raw: "{\"codex\":\"structured\",\"my-cli\":\"structured\"}",
+    catalog: InterfaceDefaults.builtinHarnesses + [pluginRow])
+check(withPlugin.mode(for: "codex") == "structured"
+        && withPlugin.mode(for: "my-cli") == "structured"
+        && withPlugin.mode(for: "claude") == "native"
+        && withPlugin.harnessRow("my-cli")?.label == "My CLI",
+      "interface: plugin catalog row parses and renders")
+check(withPlugin.setting("my-cli", to: "native")
+        .jsonString.contains("\"my-cli\":\"native\""),
+      "interface: plugin row persists in prefs json")
 
 if failures > 0 {
     print("\(failures) FAILURES")
