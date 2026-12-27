@@ -271,9 +271,10 @@ def do_gateway(op: str, text: str = "", session_id: str = "",
             return {"ok": True, "probe": gateway_eval(
                 page, "async (c) => c.probeGateway()")}
         if op == "list":
-            sessions = gateway_eval(page, "async (c) => c.listSideChats()")
+            sessions = gateway_eval(page, "async (c) => c.listChats()")
             return {"ok": True, "sessions": [
                 {"session_id": s.get("session_id") or s.get("id"),
+                 "kind": "main" if s.get("is_primary") is True else "side",
                  "title": s.get("title") or s.get("name")}
                 for s in sessions]}
         before = page.inner_text("body")
@@ -286,12 +287,12 @@ def do_gateway(op: str, text: str = "", session_id: str = "",
         else:
             if not session_id:
                 sessions = gateway_eval(
-                    page, "async (c) => c.listSideChats()")
+                    page, "async (c) => c.listChats()")
                 session_id, err = resolve_title(sessions, chat_title)
                 if err:
                     return {"ok": False, "error": err}
             ack = gateway_eval(page,
-                "async (c, a) => { const r = await c.sendSideChat("
+                "async (c, a) => { const r = await c.sendChat("
                 "a.text, a.sessionId);"
                 " return {sessionId: r.sessionId, messageId: r.messageId}; }",
                 {"text": text, "sessionId": session_id})

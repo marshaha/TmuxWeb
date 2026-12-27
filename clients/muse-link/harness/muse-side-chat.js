@@ -49,13 +49,15 @@
   }
 
   function normalizeAck(result, requestedSessionId) {
+    const isSideChatAck = result?.is_thread === true;
+    const isMainChatAck = result?.is_thread === false && result?.is_primary === true;
     if (
       result === null ||
       typeof result !== "object" ||
-      result.is_thread !== true ||
+      (!isSideChatAck && !isMainChatAck) ||
       result.session_id !== requestedSessionId
     ) {
-      const error = new Error("服务端未确认目标旁聊；请先用 listSideChats 检查状态，勿直接重试");
+      const error = new Error("服务端未确认目标会话；请先用 listChats 检查状态，勿直接重试");
       error.code = "MUSE_UNCONFIRMED_SIDE_CHAT";
       error.requestedSessionId = requestedSessionId;
       error.result = result;
@@ -168,7 +170,7 @@
       return normalizeAck(result, sessionId);
     }
 
-    async function sendSideChat(text, sessionId, options = {}) {
+    async function sendChat(text, sessionId, options = {}) {
       assertNonEmptyString(text, "text");
       assertNonEmptyString(sessionId, "sessionId");
       assertObject(options, "options");
@@ -188,7 +190,11 @@
       return normalizeAck(result, sessionId);
     }
 
-    async function listSideChats(options = {}) {
+    async function sendSideChat(text, sessionId, options = {}) {
+      return sendChat(text, sessionId, options);
+    }
+
+    async function listChats(options = {}) {
       assertObject(options, "options");
 
       const {
@@ -227,9 +233,13 @@
       }
 
       return result.sessions.filter(
-        (session) =>
-          session?.is_thread === true && session?.is_primary === false,
+        (session) => session?.is_thread === true || session?.is_primary === true,
       );
+    }
+
+    async function listSideChats(options = {}) {
+      const chats = await listChats(options);
+      return chats.filter((session) => session.is_primary === false);
     }
 
     const HISTORY_METHODS = [
@@ -316,7 +326,9 @@
 
     return Object.freeze({
       createSideChat,
+      sendChat,
       sendSideChat,
+      listChats,
       listSideChats,
       fetchHistory,
       waitForReply,

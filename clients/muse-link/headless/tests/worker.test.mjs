@@ -154,8 +154,10 @@ test("vendored-core history shape (event_name/display_text) is captured", async 
 test("list normalizes sessions and drops junk rows", async () => {
   const factory = async () => ({
     async connect() {},
-    async listSideChats() {
+    async listChats() {
       return [
+        { session_id: "main-1", title: "主聊", is_primary: true,
+          is_thread: false, updated_at: 200 },
         { session_id: "side-a", title: "甲", updated_at: 123 },
         { id: "side-b", name: "乙" },
         { session_id: "side-a", title: "重复" },
@@ -170,8 +172,11 @@ test("list normalizes sessions and drops junk rows", async () => {
   assert.equal(code, 0);
   assert.equal(events[0].type, "list_result");
   assert.deepEqual(events[0].sessions, [
-    { session_id: "side-a", title: "甲", updated_at: 123 },
-    { session_id: "side-b", title: "乙" },
+    { session_id: "main-1", title: "主聊", kind: "main",
+      updated_at: 200 },
+    { session_id: "side-a", title: "甲", kind: "side",
+      updated_at: 123 },
+    { session_id: "side-b", title: "乙", kind: "side" },
   ]);
 });
 

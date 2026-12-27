@@ -337,13 +337,13 @@ export async function runList(request, coreFactory) {
   let client;
   try {
     client = await connectClient(request, coreFactory);
-    if (typeof client.listSideChats !== "function") {
+    if (typeof client.listChats !== "function") {
       fail("pre_send", "list_unsupported",
-           "headless core 不支持 listSideChats");
+           "headless core 不支持 listChats");
       await closeQuietly(client);
       return 2;
     }
-    const sessions = await client.listSideChats();
+    const sessions = await client.listChats();
     emit({ type: "list_result", sessions: normalizeSessions(sessions) });
     await closeQuietly(client);
     return 0;
