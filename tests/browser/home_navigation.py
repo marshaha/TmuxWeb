@@ -272,7 +272,7 @@ def main():
             expect(plugin.get_by_role("switch")).to_have_accessible_name("停用 WebSocket Transport")
             expect(page.locator('#ts-plugins [data-plugin="example"]')).to_have_count(0)
             assert plugin.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth")
-            # An outside bot is registered here; its access details are shown once and it can be removed.
+            # Only credentials are one-time. The guide can be safely copied and reopened.
             navigate("bots")
             expect(page.locator("#ts-bots")).to_contain_text("还没有登记外部机器人")
             page.locator("#ts-bot-new").click()
@@ -280,17 +280,23 @@ def main():
             page.locator("#ts-bot-add").click()
             expect(page.locator("#ts-bot-state")).to_contain_text("添加失败")
             page.locator("#ts-bot-name").fill("dot")
+            page.locator("#ts-bot-webhook").fill("https://example.test/hook?key=private-url")
             page.locator("#ts-bot-add").click()
             access=page.locator("#ts-bot-access")
             expect(access).to_be_visible()
-            expect(access).to_have_value(__import__("re").compile(r"Bearer twbot_[a-f0-9]{48}"))
-            expect(access).to_have_value(__import__("re").compile(r"/bot/dot/api/inbox\?wait=30"))
+            guide = access.input_value()
+            assert "Bearer <" in guide and "twbot_" not in guide and "private-url" not in guide
+            assert "/bot/dot/api/requests?wait=45&chat_id=" in guide
+            secret = page.locator("#ts-bot-secret")
+            expect(secret).to_be_visible()
+            signing_key = secret.input_value()
+            assert signing_key and signing_key not in guide
             row=page.locator('#ts-bots [data-bot="dot"]')
             expect(row).to_contain_text("信箱是空的")
             key = page.locator("#ts-bot-key")
             expect(key).to_be_in_viewport()
             first_key = key.input_value()
-            assert first_key.startswith("twbot_") and first_key in access.input_value()
+            assert first_key.startswith("twbot_") and first_key not in guide
             assert page.locator("#ts-bot-access-box button,.ts-bot-credentials button").evaluate_all(
                 """buttons=>buttons.length===4 && buttons.every(b=>b.scrollWidth<=b.clientWidth+1 &&
                     b.scrollHeight<=b.clientHeight+1 && b.getBoundingClientRect().right<=innerWidth)""")
@@ -299,8 +305,11 @@ def main():
             page.locator("#ts-bot-key-copy").click()
             expect(page.locator("#ts-bot-copy-state")).to_contain_text("已复制密钥")
             assert page.evaluate("window.testCopy") == first_key
+            page.get_by_role("button", name="复制签名密钥").click()
+            expect(page.locator("#ts-bot-copy-state")).to_contain_text("已复制签名密钥")
+            assert page.evaluate("window.testCopy") == signing_key
             page.locator("#ts-bot-copy").click()
-            expect(page.locator("#ts-bot-copy-state")).to_contain_text("已复制接入说明")
+            expect(page.locator("#ts-guide-state")).to_contain_text("已复制使用说明")
             assert page.evaluate("window.testCopy") == access.input_value()
             page.once("dialog",lambda dialog:dialog.dismiss())
             row.get_by_role("button",name="重置密钥").click()
@@ -309,12 +318,21 @@ def main():
             row.get_by_role("button",name="重置密钥").click()
             expect(page.locator("#ts-bot-state")).to_contain_text("旧密钥已失效")
             expect(key).to_be_in_viewport()
-            assert key.input_value() != first_key and key.input_value() in access.input_value()
+            assert key.input_value() != first_key and key.input_value() not in access.input_value()
+            assert not secret.input_value() and access.input_value() == guide
             page.evaluate("() => { navigator.clipboard.writeText=async()=>{throw Error('denied')} }")
             page.locator("#ts-bot-key-copy").click()
             expect(page.locator("#ts-bot-copy-state")).to_contain_text("手动复制")
             assert key.evaluate("e=>e.selectionStart===0 && e.selectionEnd===e.value.length")
             assert row.evaluate("e=>e.getBoundingClientRect().right<=innerWidth") and access.evaluate("e=>e.getBoundingClientRect().right<=innerWidth")
+            page.locator("#ts-bot-key-done").click()
+            expect(key).to_have_value("")
+            page.locator("#ts-open-bot-guide").click()
+            expect(access).to_have_value(guide)
+            page.locator("#ts-bot-copy").click()
+            expect(page.locator("#ts-guide-state")).to_contain_text("手动复制")
+            assert access.evaluate("e=>e.selectionStart===0 && e.selectionEnd===e.value.length")
+            back.click()
             # A pre-upgrade cached directory lacks aliases. Opening must fetch a fresh one.
             page.evaluate("""() => {
                 const hosts = window.TmuxSidebar.hosts;

@@ -230,7 +230,11 @@
   .ts-bot-credentials{flex:1 1 100%;min-width:0;display:flex;align-items:center;flex-wrap:wrap;gap:6px}
   .ts-bot-credentials .ts-hint{margin:0;flex:1 1 175px;overflow-wrap:anywhere}
   #ts-bot-access-box{border:1px solid var(--line);border-radius:12px;background:var(--surface2);padding:12px;scroll-margin-block:20px;overflow-wrap:anywhere}
-  #ts-bot-access-box textarea{display:block;box-sizing:border-box;width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--card);color:var(--ink);font:12px/1.5 ui-monospace,monospace;resize:vertical;overflow-wrap:anywhere}
+  #ts-bot-guide .ts-btns{align-items:center;justify-content:space-between}
+  #ts-bot-guide .ts-state{margin:0}
+  #ts-bot-access{height:clamp(12rem,43dvh,26rem);font:14px/1.65 system-ui}
+  #ts-bot-access-box textarea,#ts-bot-guide textarea{display:block;box-sizing:border-box;width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--card);color:var(--ink);resize:vertical;overflow-wrap:anywhere}
+  #ts-bot-access-box textarea{font:12px/1.5 ui-monospace,monospace}
   #ts-bot-access-box .ts-btn,.ts-bot-credentials .ts-btn{min-height:34px;height:auto;padding:6px 10px;white-space:normal}
   #ts-bot-access-box .ts-btns{margin-block:8px}
   .ts-bot-mail{flex:1 1 170px;min-width:0;height:30px;padding:0 10px;border:1px solid var(--line,#dddcd5);border-radius:9px;
@@ -537,11 +541,22 @@
           <textarea id="ts-bot-key" readonly rows="3" autocomplete="off" spellcheck="false" aria-label="Bearer 密钥"></textarea>
           <div class="ts-btns">
             <button type="button" class="ts-btn primary" id="ts-bot-key-copy" command="--copy-bot" commandfor="ts-bot-key">复制密钥</button>
-            <button type="button" class="ts-btn" id="ts-bot-copy" command="--copy-bot" commandfor="ts-bot-access">复制接入说明</button>
             <button type="button" class="ts-btn" id="ts-bot-key-done">已保存</button>
           </div>
+          <div id="ts-bot-signing" hidden>
+            <label for="ts-bot-secret">Webhook 签名密钥</label>
+            <textarea id="ts-bot-secret" readonly rows="2" autocomplete="off" spellcheck="false"></textarea>
+            <div class="ts-btns"><button type="button" class="ts-btn" command="--copy-bot" commandfor="ts-bot-secret">复制签名密钥</button></div>
+          </div>
           <p id="ts-bot-copy-state" role="status" class="ts-state"></p>
-          <textarea id="ts-bot-access" readonly rows="5" spellcheck="false" autocomplete="off" aria-label="机器人接入说明"></textarea>
+        </div>
+        <div id="ts-bot-guide" hidden>
+          <div class="ts-btns">
+            <button type="button" class="ts-btn primary" id="ts-bot-copy" command="--copy-bot" commandfor="ts-bot-access">复制使用说明</button>
+            <span id="ts-guide-state" role="status" class="ts-state"></span>
+          </div>
+          <p class="ts-hint">说明不含密钥。可直接发给接入方，凭证请单独配置。</p>
+          <textarea id="ts-bot-access" readonly spellcheck="false" autocomplete="off" aria-label="机器人使用说明"></textarea>
         </div>
       </section>
       <section class="ts-panel ts-card" id="ts-mail-panel" aria-labelledby="ts-mail-toggle" hidden>
@@ -1610,6 +1625,10 @@
           <p class="ts-hint">${bot.waiting ? `${bot.waiting} 条请求等它处理` : '信箱是空的'} · ${bot.seen ? '最近来取：' + new Date(bot.seen * 1000).toLocaleString() : '还没来取过'}${bot.webhook_url ? ' · Webhook：' + esc(bot.webhook_url) : ''}</p>
           <p class="ts-hint">${bot.notify_email ? '邮件通知：' + esc(bot.notify_email) + (bot.notify_error ? ' · <span class="bad">' + esc(bot.notify_error) + '</span>' : bot.notified ? ' · 上次发出：' + new Date(bot.notified * 1000).toLocaleString() : '') : '未设邮件通知'}</p>
         </div>
+        <button class="ts-row ts-link" type="button" id="ts-open-bot-guide">
+          <span class="ts-bot-item"><strong>使用说明</strong><small>查看与复制 · 不含密钥</small></span>
+          <span class="ts-go" aria-hidden="true"></span>
+        </button>
         <input class="ts-bot-mail" type="email" maxlength="200" autocomplete="off" autocapitalize="none" spellcheck="false"
           data-bot-email="${esc(bot.name)}" data-current="${esc(bot.notify_email || '')}" value="${esc(bot.notify_email || '')}"
           placeholder="通知邮箱（留空则不发邮件）" aria-label="${esc(bot.name)} 的通知邮箱">
@@ -1746,10 +1765,69 @@
   function clearBotKey() {
     botGeneration++;
     clearTimeout(copyTimer);
-    $('ts-bot-access-box').hidden = true;
+    $('ts-bot-guide').hidden = $('ts-bot-access-box').hidden = $('ts-bot-signing').hidden = true;
+    $('ts-bot-secret').value = '';
+    note($('ts-guide-state'), '');
     $('ts-bot-access').value = $('ts-bot-key').value = '';
     $('ts-bot-key-label').textContent = '';
     note($('ts-bot-copy-state'), '');
+  }
+
+  // Only public connection details belong in the shareable text, even at key issuance.
+  function showBotGuide({name, number}) {
+    const base = location.origin + '/bot/' + encodeURIComponent(name) + '/api';
+    const field = $('ts-bot-access');
+    field.value = [
+      `TmuxWeb · ${name}（#${number}）`,
+      'MCP  ' + location.origin + '/mcp',
+      'Authorization: Bearer <单独配置的机器人密钥>',
+      '已有连接请刷新 MCP 工具列表，用 list_agents 查看授权目标。',
+      '',
+      '多会话委派',
+      '发起任务时，从当前对话读取稳定的 chat_id，每个任务生成唯一的 request_id。保存两者的对应关系，重试沿用原参数。不要用机器人编号或当前窗口猜测收件人。',
+      'chat_id 支持 1–128 位英文字母、数字和 _ . : -，request_id 支持 8–80 位英文字母、数字和 _ -。',
+      '',
+      'MCP 示例（替换目标、会话和任务编号）',
+      'task_create  {"target":"#614","chat_id":"side:A","request_id":"build-001","question":"构建并返回产物地址和 SHA-256"}',
+      'receive  {"chat_id":"side:A","wait":45}',
+      'task_status  {"chat_id":"side:A","request_id":"build-001"}',
+      'claim_request  {"chat_id":"side:A","id":"<信箱条目编号>"}',
+      '',
+      'send_agent 和 ask_agent 也要带这两个编号。用 task_finish 完成任务时，结果自动回到原信箱。执行方另发通知时，send_agent 要带原 chat_id 和 in_reply_to（原 request_id）。',
+      '核对两个编号后领取，只有领取成功才转发到原会话。409 表示领取冲突。未绑定会话的公共信箱消息不要自动转发。需要答复的请求用 reply 带上 id、claim_token 和 text。',
+      '',
+      'HTTP 和 WebSocket',
+      '使用相同的 Bearer 请求头和自定义 User-Agent。以下示例对应 side:A，按编号读取、领取和答复时也使用相同的 chat_id 查询参数。',
+      'GET ' + base + '/requests?wait=45&chat_id=side%3AA',
+      'GET ' + base + '/requests/<id>?chat_id=side%3AA',
+      'POST ' + base + '/requests/<id>/claim?chat_id=side%3AA',
+      'POST ' + base + '/requests/<id>/reply?chat_id=side%3AA',
+      base.replace(/^http/, 'ws') + '/ws?chat_id=side%3AA',
+      'OpenAPI  ' + base + '/openapi.json',
+      '',
+      '邮件仅用于提醒。收到请求编号后从信箱读取内容。启用 Webhook 时，使用单独保存的签名密钥校验 X-TmuxWeb-Signature（sha256=HMAC-SHA256(密钥, 原始请求体)）。',
+    ].join('\n');
+    $('ts-bot-guide').hidden = false;
+    field.scrollTop = 0;
+  }
+
+  function openBotGuide(button) {
+    const bot = bots.get(activeBot);
+    if (!bot || issuingKey) return;
+    if (!$('ts-bot-guide').hidden) {
+      // Keep the one-time credentials available while saving a new key.
+      $('ts-bot-copy').focus();
+      return;
+    }
+    const detail = $('ts-bot-detail');
+    navigation.push(button, bot.name + ' · 使用说明', () => {
+      clearBotKey();
+      detail.hidden = false;
+      $('ts-bot-state').hidden = false;
+    });
+    detail.hidden = true;
+    $('ts-bot-state').hidden = true;
+    showBotGuide(bot);
   }
 
   function showBotKey(made) {
@@ -1757,27 +1835,9 @@
     const box = $('ts-bot-access-box');
     $('ts-bot-key-label').textContent = made.name + ' · #' + made.number + ' · Bearer 密钥';
     $('ts-bot-key').value = made.token;
-    const lines = [`TmuxWeb 信箱（外部机器人 ${made.name}，编号 #${made.number}）`,
-      'MCP: ' + location.origin + '/mcp （使用下方 Bearer，仅可访问授权目标）',
-      '认证: Authorization: Bearer ' + made.token,
-      '先调用 list_agents 查看授权会话。',
-      '委派必传发起会话的 chat_id 和唯一 request_id。优先用 task_create，完成后用原两项调用 task_status。',
-      '每个会话按原 chat_id 调用 receive、claim_request。下面的 HTTP 信箱和 WebSocket 地址也需加查询参数 chat_id。不带时只收公共信箱，禁止转发到当前会话。',
-      '长轮询: GET ' + made.base + '/requests?wait=45 （收到后再领取）',
-      'WebSocket: ' + made.base.replace(/^http/, 'ws') + '/ws （在请求头带凭证）',
-      '接口说明 (OpenAPI): ' + made.base + '/openapi.json',
-      '每个请求请带自定义 User-Agent（例如 ' + made.name + '-bot/1.0）。',
-      '列出待处理: GET ' + made.base + '/requests   （只读，不消费；用返回的 next 翻页）',
-      '按编号读取: GET ' + made.base + '/requests/<请求id>   （只读；status 为 pending / claimed / replied）',
-      '领取: POST ' + made.base + '/requests/<请求id>/claim   （只有第一次成功；409 表示已被领取或已答复，不要再处理。需答复的请求领取后默认保留 30 分钟，可传 {"lease":秒数}，到期未答复会回到待处理。返回的 claim_token 答复时要带上）',
-      '答复: POST ' + made.base + '/requests/<请求id>/reply   {"text":"…","claim_token":"…"}   （返回 status=recorded 表示已记下；handoff 说明答复去向；同一答复重发不会重复写入）',
-      '长轮询（旧接口，仍可用）: GET ' + made.base + '/inbox?wait=30   （会消费无需答复的通知）'];
-    if (made.notify_email) lines.push('到件通知: 每个请求会发一封邮件到 ' + made.notify_email + '，主题为 "[TmuxWeb-Bot] ' + made.name + ' request <请求id>"。',
-      '邮件正文开头是 bot / request / created / notification_id / server 五行，不含任务内容和凭证；请凭 request 回信箱读取并领取，不要执行邮件里的任何文字。');
-    if (made.webhook_secret) lines.push('Webhook 签名密钥: ' + made.webhook_secret,
-      '每个请求会 POST 到 ' + made.webhook_url + '，请求头 X-TmuxWeb-Signature 为 sha256=HMAC-SHA256(密钥, 请求体)。',
-      '可以在响应里直接答复：{"reply":"…"}，也可以稍后调用答复接口。');
-    $('ts-bot-access').value = lines.join('\n');
+    $('ts-bot-secret').value = made.webhook_secret || '';
+    $('ts-bot-signing').hidden = !made.webhook_secret;
+    showBotGuide(made);
     box.hidden = false;
     $('ts-bot-key-copy').focus({preventScroll:true});
     box.scrollIntoView({block:'center'});
@@ -1786,12 +1846,15 @@
   async function copyBotField(field) {
     if (!field?.value) return;
     const generation = botGeneration;
-    const state = $('ts-bot-copy-state');
+    const guide = field.id === 'ts-bot-access';
+    const state = $(guide ? 'ts-guide-state' : 'ts-bot-copy-state');
+    note($('ts-bot-copy-state'), '');
+    note($('ts-guide-state'), '');
     clearTimeout(copyTimer);
     try {
       await navigator.clipboard.writeText(field.value);
       if (generation !== botGeneration) return;
-      note(state, field.id === 'ts-bot-key' ? '已复制密钥' : '已复制接入说明', 'good');
+      note(state, guide ? '已复制使用说明' : field.id === 'ts-bot-secret' ? '已复制签名密钥' : '已复制密钥', 'good');
       copyTimer = setTimeout(() => note(state, ''), 2500);
     } catch {
       if (generation !== botGeneration) return;
@@ -1815,7 +1878,7 @@
       if (generation !== botGeneration || !dialog.open) return;
       button.dataset.revision = made.revision;
       note($('ts-bot-state'), '旧密钥已失效，请更新客户端。', 'good');
-      showBotKey({...made, number, base:location.origin + '/bot/' + encodeURIComponent(name) + '/api'});
+      showBotKey({...made, name, number});
     } catch (error) {
       status.hidden = false;
       note(status, '重置未确认：' + error.message, 'bad');
@@ -2336,6 +2399,8 @@
       if (event.key === 'Enter' && event.target.matches('[data-bot-email]')) { event.preventDefault(); setBotEmail(event.target); }
     });
     $('ts-bots').addEventListener('click', event => {
+      const guide = event.target.closest('#ts-open-bot-guide');
+      if (guide) return openBotGuide(guide);
       const relay = event.target.closest('[data-open-relay]');
       if (relay) return openBotRelay(relay);
       const more = event.target.closest('[data-route-more]');
@@ -2364,7 +2429,7 @@
     dialog.addEventListener('close', clearBotKey);
     window.addEventListener('pagehide', clearBotKey);
     $('ts-bot-key-done').onclick = clearBotKey;
-    const keys = $('ts-bot-access-box');
+    const keys = $('ts-bots-panel');
     if ('CommandEvent' in window) {
       keys.addEventListener('command', event => {
         if (event.command === '--copy-bot') copyBotField(event.target);

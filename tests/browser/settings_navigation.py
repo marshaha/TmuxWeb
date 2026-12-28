@@ -13,6 +13,8 @@ def main():
     client.post("/login", data={"password": "unit-test-admin-password"})
     base = "http://tmuxweb.test/home"
     bots = [dict(name=f"test-external-bot-{i:03}", number=500+i, waiting=i%4) for i in range(120)]
+    bots[-1].update(notify_email="private@example.test", webhook_url="https://example.test/private",
+                    token="twbot_never_copy", webhook_secret="private-signature")
     host = dict(id="test1", name="Server "*14, hostname="example.test", port=22, username="fixture",
                 auth_type="agent", transport="ssh", fingerprint="SHA256:fixture", status="online")
     share = dict(id="share1", slug="sample", title="HTML "*32, status="active", pane_id="%1",
@@ -241,6 +243,28 @@ def main():
             rows.last.click()
             expect(page.locator("#ts-bot-detail [data-bot]")).to_have_count(1)
             expect(page.locator("#ts-bot-directory")).to_be_hidden()
+            page.evaluate("""() => Object.defineProperty(navigator, 'clipboard', {configurable:true,
+                value:{writeText: async text=>{ window.copied=text }}})""")
+            opener = page.locator("#ts-open-bot-guide")
+            expect(opener).to_be_visible()
+            fit_buttons(dialog)
+            opener.click()
+            guide = page.locator("#ts-bot-access")
+            expect(guide).to_be_visible()
+            expect(page.locator("#ts-bot-access-box")).to_be_hidden()
+            page.locator("#ts-bot-copy").click()
+            expect(page.locator("#ts-guide-state")).to_contain_text("已复制使用说明")
+            copied = page.evaluate("window.copied")
+            assert copied == guide.input_value()
+            assert all(t in copied for t in ("test-external-bot-119", "#619", "chat_id", "request_id",
+                                              "in_reply_to", "task_create", "http://tmuxweb.test/mcp"))
+            assert "twbot_" not in copied and "private" not in copied
+            assert guide.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+            contained()
+            fit_buttons(dialog)
+            page.keyboard.press("Escape")
+            expect(opener).to_be_focused()
+            expect(guide).to_have_value("")
             page.locator("[data-open-relay]").click()
             expect(page.locator("[data-route-number]")).to_be_visible()
             contained()
