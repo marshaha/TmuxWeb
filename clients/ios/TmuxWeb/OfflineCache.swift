@@ -30,11 +30,11 @@ enum OfflineCache {
     /// (clearAll on logout/switch stays as a second guard).
     private static var serverScope = ""
 
-    static func setScope(baseURL: URL) {
+    static func setScope(baseURL: URL, profileId: String = "") {
         // FNV-1a over the absolute string: stable across launches,
         // no CryptoKit dependency for a filename namespace.
         var hash: UInt64 = 0xcbf29ce484222325
-        for byte in baseURL.absoluteString.utf8 {
+        for byte in (profileId + "|" + baseURL.absoluteString).utf8 {
             hash ^= UInt64(byte)
             hash = hash &* 0x100000001b3
         }

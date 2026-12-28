@@ -59,6 +59,9 @@ enum DeepLink: Equatable {
 final class AppModel {
     var client: APIClient?
     var serverVersion: String?
+    /// Saved logins, most-recently-used first.
+    var profiles: [AccountProfile] = []
+    var activeProfileId: String?
     /// Set by onOpenURL, consumed by MainTabView once a client
     /// exists (links arriving on the setup screen wait there).
     var pendingDeepLink: DeepLink?
@@ -73,35 +76,110 @@ final class AppModel {
         // Remote-debug server is a per-session grant:
         // every launch lands off, never auto-listens.
         DebugServer.shared.resetToOffOnLaunch()
-        if let config = ServerConfig.load() {
+        profiles = AccountProfileStore.loadAll()
+        activeProfileId = AccountProfileStore.activeId()
+        if let active = profiles.first(where: { $0.id == activeProfileId }),
+           let config = AccountProfileStore.config(for: active) {
+            client = APIClient(config: config)
+        } else if let first = profiles.first,
+                  let config = AccountProfileStore.config(for: first) {
+            activeProfileId = first.id
             client = APIClient(config: config)
         }
         Task { @MainActor in PushManager.shared.attach(client: client) }
     }
 
+    /// Log in with a (possibly new) account and save it.
+    /// Re-login to the same server+kind with the same credential
+    /// reuses the saved profile instead of duplicating it.
     func configure(_ config: ServerConfig) async throws {
         let candidate = APIClient(config: config)
         try await candidate.establishSession()
         serverVersion = try? await candidate.version()
-        // Cached hosts/transcripts belong to the previous server.
-        if client?.config.baseURL != config.baseURL {
+        var profile = profiles.first { $0.id == config.profileId }
+            ?? AccountProfileLogic.match(
+                profiles, url: config.baseURL.absoluteString,
+                usesToken: config.usesToken)
+                .flatMap { match in
+                    AccountProfileStore.credential(for: match)
+                        == config.credential ? match : nil
+                }
+            ?? AccountProfile(
+                id: UUID().uuidString.lowercased(), name: "",
+                url: config.baseURL.absoluteString,
+                usesToken: config.usesToken, lastUsedAt: 0)
+        if !config.profileName.isEmpty { profile.name = config.profileName }
+        profile.url = config.baseURL.absoluteString
+        profile.usesToken = config.usesToken
+        profile.lastUsedAt = Date().timeIntervalSince1970
+        Keychain.set(config.credential,
+                     for: AccountProfileStore.keychainKey(profile.id))
+        profiles = AccountProfileLogic.upsert(profiles, profile)
+        AccountProfileStore.saveAll(profiles)
+        activate(profile, candidate: candidate)
+        AppLog.log("account",
+                   "saved+activated profile \(profile.displayName) total=\(profiles.count)")
+    }
+
+    /// Quick-switch to a saved account. Failure keeps the
+    /// current account untouched (no half-switched state).
+    func switchTo(_ profile: AccountProfile) async throws {
+        guard profile.id != activeProfileId else { return }
+        guard let config = AccountProfileStore.config(for: profile)
+        else { throw APIError.unauthorized }
+        let candidate = APIClient(config: config)
+        try await candidate.establishSession()
+        serverVersion = try? await candidate.version()
+        var bumped = profile
+        bumped.lastUsedAt = Date().timeIntervalSince1970
+        profiles = AccountProfileLogic.upsert(profiles, bumped)
+        AccountProfileStore.saveAll(profiles)
+        activate(bumped, candidate: candidate)
+        AppLog.log("account", "switched to \(profile.displayName)")
+    }
+
+    private func activate(_ profile: AccountProfile,
+                          candidate: APIClient) {
+        if client?.config.profileId != profile.id {
             OfflineCache.clearAll()
             TransferOriginCache.shared.forget()
         }
-        config.save()
+        activeProfileId = profile.id
+        AccountProfileStore.setActiveId(profile.id)
+        // Legacy mirror so a downgrade still finds this login.
+        candidate.config.save()
         client = candidate
-        await PushManager.shared.attach(client: candidate)
+        Task { @MainActor in
+            await PushManager.shared.attach(client: candidate)
+        }
+    }
+
+    /// Delete a saved account (credential included). Deleting
+    /// the active one signs out to the account picker.
+    func removeProfile(_ profile: AccountProfile) {
+        Keychain.remove(AccountProfileStore.keychainKey(profile.id))
+        profiles = AccountProfileLogic.removing(profiles, id: profile.id)
+        AccountProfileStore.saveAll(profiles)
+        AppLog.log("account", "removed profile \(profile.displayName)")
+        if profile.id == activeProfileId { signOutLocal() }
     }
 
     func signOut() {
+        if let active = profiles.first(where: { $0.id == activeProfileId }) {
+            removeProfile(active)
+        } else {
+            signOutLocal()
+        }
+    }
+
+    private func signOutLocal() {
         ServerConfig.clear()
+        AccountProfileStore.setActiveId(nil)
+        activeProfileId = nil
         OfflineCache.clearAll()
         TransferOriginCache.shared.forget()
         client = nil
         serverVersion = nil
-        // Unregister this device's push token and blank the
-        // widget: both would otherwise keep showing (and
-        // waking for) the signed-out server.
         AppGroup.writeWidgetData(needsCount: 0, recentTitle: nil,
                                  recentPaneId: nil)
         Task { @MainActor in await PushManager.shared.detach() }
