@@ -743,6 +743,16 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }catch(e){showError(e.message);}
     finally{if(button)button.classList.remove('busy');}
   }
+  async function refreshMuseAccount(accountId,button){
+    if(!accountId||button?.classList.contains('busy'))return;
+    if(button)button.classList.add('busy');
+    try{
+      const r=await api(`/api/muse/accounts/${encodeURIComponent(accountId)}/sync?history=0`,{method:'POST'});
+      await loadPanes(true);
+      showError(r.created?`已刷新，新增 ${r.created} 个对话`:'');
+    }catch(e){showError('刷新失败：'+e.message);}
+    finally{if(button)button.classList.remove('busy');}
+  }
   // 冷启动先把「上次看到的服务器树」画出来：从 /hosts 返回时不再白屏等一轮 SSH 探测
   function flattenHostPanes(hosts) {
     return hosts.flatMap(host=>{
@@ -3002,7 +3012,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       ?`<span class="host-icon muse-host-icon" role="img" aria-label="Muse 账号" title="Muse 账号">${MUSE_ICON_SVG}</span>`
       :`<span class="host-icon" role="img" aria-label="${host.kind==='fed'?'联邦子节点':host.kind==='chat'?'对话':'服务器'}" title="${host.kind==='fed'?'联邦子节点':host.kind==='chat'?'对话':'服务器'}"><svg class="ico" aria-hidden="true"><use href="#i-${host.kind==='fed'?'node':host.kind==='chat'?'chat':'server'}"/></svg></span>`)
     +`<span class="host-status" title="${esc(host.error || (host.status==='offline'?'连接不可达':'连接可达'))}"></span>`,
-    isMuseHost(host)?(isMuseAccountHost(host)?`<button class="host-add muse-tool" type="button" data-muse-edit-account="${esc(museAccountIdOf(host))}" title="编辑账号 ${esc(host.name||'')}" aria-label="编辑账号"><svg class="ico" aria-hidden="true"><use href="#i-pencil"/></svg></button>`:'')+`<button class="host-add muse-tool" type="button" data-muse-new="${esc(host.id)}" data-muse-id="${esc(museIdOf(host))}" data-muse-account-id="${esc(museAccountIdOf(host))}" data-muse-name="${esc(host.name||'Muse')}" title="在 ${esc(host.name||'Muse')} 新建对话" aria-label="在 ${esc(host.name||'Muse')} 新建对话"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`
+    isMuseHost(host)?(isMuseAccountHost(host)?`<button class="host-refresh muse-tool" type="button" data-muse-refresh-account="${esc(museAccountIdOf(host))}" title="刷新 ${esc(host.name||'')} 的 Side Chat 列表" aria-label="刷新 Side Chat 列表"><svg class="ico"><use href="#i-refresh"/></svg></button><button class="host-add muse-tool" type="button" data-muse-edit-account="${esc(museAccountIdOf(host))}" title="编辑账号 ${esc(host.name||'')}" aria-label="编辑账号"><svg class="ico" aria-hidden="true"><use href="#i-pencil"/></svg></button>`:'')+`<button class="host-add muse-tool" type="button" data-muse-new="${esc(host.id)}" data-muse-id="${esc(museIdOf(host))}" data-muse-account-id="${esc(museAccountIdOf(host))}" data-muse-name="${esc(host.name||'Muse')}" title="在 ${esc(host.name||'Muse')} 新建对话" aria-label="在 ${esc(host.name||'Muse')} 新建对话"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`
     :host.kind==='chat'?'':`<button class="host-add" type="button" data-new-session="${esc(host.id)}" data-session-path="${esc(firstPath)}"`
     + ` title="在该主机新建 tmux 会话" aria-label="新建 tmux 会话"><svg class="ico"><use href="#i-plus"/></svg></button>`
     + `<button class="host-refresh" type="button" data-refresh-host="${esc(host.id)}"`
@@ -6920,7 +6930,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const renameWindow=e.target.closest('[data-rename-window]');
     if(renameWindow){e.preventDefault();e.stopPropagation();
       renameTmuxWindow(renameWindow.dataset.renameWindow,renameWindow.dataset.renameValue);return;}
-    const star=e.target.closest('[data-star]');if(star){e.preventDefault();e.stopPropagation();toggleFavorite(star.dataset.star);return;}const refresh=e.target.closest('[data-refresh-host]');if(refresh){e.preventDefault();e.stopPropagation();refreshHost(refresh.dataset.refreshHost,refresh);return;}const b=e.target.closest('[data-pane]');if(b){e.preventDefault();openSidebarPane(b.dataset.pane);}};function saveTree(){try{localStorage.setItem('tmux-tree-open',JSON.stringify([...state.treeOpen]));}catch{}}function treeKeys(){if(projectView)return ['',...projectNames].map(name=>'project:'+name);const keys=[];for(const host of state.hosts||[]){keys.push(host.id,...(window.TmuxSidebar.dshKeys?.(host)||[]));for(const p of host.panes||[]){const session=ownerSession(p);keys.push(`${host.id}/${session}`);keys.push(`${host.id}/${session}/${p.window}:${p.window_name||''}`);}}return keys;}$('tree-expand').onclick=()=>{expandNewProjects=projectView;state.treeOpen=new Set(treeKeys());museClosed.clear();saveMuseClosed();saveTree();renderList();};$('tree-collapse').onclick=()=>{expandNewProjects=false;state.treeOpen=new Set();for(const host of state.hosts||[])for(const key of museGroupKeys(host.id,(host.panes||[]).filter(p=>musePane(p.id))))museClosed.add(key);saveMuseClosed();saveTree();renderList();};
+    const star=e.target.closest('[data-star]');if(star){e.preventDefault();e.stopPropagation();toggleFavorite(star.dataset.star);return;}const museRefresh=e.target.closest('[data-muse-refresh-account]');if(museRefresh){e.preventDefault();e.stopPropagation();refreshMuseAccount(museRefresh.dataset.museRefreshAccount,museRefresh);return;}const refresh=e.target.closest('[data-refresh-host]');if(refresh){e.preventDefault();e.stopPropagation();refreshHost(refresh.dataset.refreshHost,refresh);return;}const b=e.target.closest('[data-pane]');if(b){e.preventDefault();openSidebarPane(b.dataset.pane);}};function saveTree(){try{localStorage.setItem('tmux-tree-open',JSON.stringify([...state.treeOpen]));}catch{}}function treeKeys(){if(projectView)return ['',...projectNames].map(name=>'project:'+name);const keys=[];for(const host of state.hosts||[]){keys.push(host.id,...(window.TmuxSidebar.dshKeys?.(host)||[]));for(const p of host.panes||[]){const session=ownerSession(p);keys.push(`${host.id}/${session}`);keys.push(`${host.id}/${session}/${p.window}:${p.window_name||''}`);}}return keys;}$('tree-expand').onclick=()=>{expandNewProjects=projectView;state.treeOpen=new Set(treeKeys());museClosed.clear();saveMuseClosed();saveTree();renderList();};$('tree-collapse').onclick=()=>{expandNewProjects=false;state.treeOpen=new Set();for(const host of state.hosts||[])for(const key of museGroupKeys(host.id,(host.panes||[]).filter(p=>musePane(p.id))))museClosed.add(key);saveMuseClosed();saveTree();renderList();};
   function contentSnippet(id){
     const hit=contentRun?.hits.get(id);
     return hit?'<div class="pane-search-snippet">'+(hit.cached?'浏览器缓存':hit.source==='screen'?'终端':'聊天')+' · '+contentRun.highlight(hit.snippet)+'</div>':'';

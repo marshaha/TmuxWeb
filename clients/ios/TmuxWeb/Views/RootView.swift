@@ -1382,6 +1382,7 @@ struct PaneListView: View {
     /// session value itself (state isolation / perf).
     @State private var museNewChatHost: Host?
     @State private var creatingMuseChatHostIds: Set<String> = []
+    @State private var refreshingHostIds: Set<String> = []
     @State private var museAccounts: [MuseAccount] = []
     @State private var museAccountsLoading = false
     @State private var museAccountsError: String?
@@ -3034,10 +3035,22 @@ struct PaneListView: View {
                         Button {
                             Task { await refreshHost(host) }
                         } label: {
-                            Image(systemName: "arrow.clockwise").font(.caption)
+                            Group {
+                                if refreshingHostIds.contains(host.id) {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.caption)
+                                }
+                            }
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("刷新 \(host.displayName)")
+                        .disabled(refreshingHostIds.contains(host.id))
+                        .accessibilityLabel(host.isMuseAccountHost
+                            ? "刷新 \(host.displayName) 的 Side Chat 列表"
+                            : "刷新 \(host.displayName)")
                     }
                 }
             }
@@ -4803,7 +4816,17 @@ struct PaneListView: View {
     }
 
     private func refreshHost(_ host: Host) async {
+        guard !refreshingHostIds.contains(host.id) else { return }
+        refreshingHostIds.insert(host.id)
+        defer { refreshingHostIds.remove(host.id) }
         do {
+            // Muse account rows: force a list-sync first (the
+            // background sync is throttled 60s/account, so a side
+            // chat created elsewhere can be missing); plain hosts
+            // refresh below is not enough for account hosts.
+            if host.isMuseAccountHost, let accountId = host.museAccountId {
+                _ = try await client.syncMuseAccount(id: accountId)
+            }
             let fresh = try await client.hosts(refresh: true, host: host.id)
             if let updated = fresh.first(where: { $0.id == host.id }),
                let idx = hosts.firstIndex(where: { $0.id == host.id }) {

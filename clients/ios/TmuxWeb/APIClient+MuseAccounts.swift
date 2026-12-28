@@ -312,6 +312,17 @@ extension APIClient {
             headers: museWriteHeaders))
     }
 
+    /// Force list-sync one account (bypasses the 60s background
+    /// throttle; history=0 keeps the sidebar refresh fast, history
+    /// imports on open / next background sync).
+    func syncMuseAccount(id: String) async throws -> Int {
+        struct R: Decodable { var created: Int? }
+        let r: R = try await extSend(extRequest(
+            "/api/muse/accounts/\(museEncode(id))/sync?history=0",
+            method: "POST", jsonBody: [:], headers: museWriteHeaders))
+        return r.created ?? 0
+    }
+
     func probeMuseAccount(id: String) async throws -> String {
         struct Probe: Decodable { var state: String; var detail: String? }
         struct R: Decodable { var probe: Probe }
