@@ -396,6 +396,65 @@ class AccountSidebarTest(TestCase):
                          ).read_text(encoding="utf-8")
             self.assertIn("syncMuseAccount(id: accountId)", root_view)
 
+    def test_side_chats_sorted_by_last_used_after_list_refresh(self):
+        # 0.193: official-client order = last-used first.  A
+        # list-only refresh (history=0) must move a just-used chat
+        # to the top immediately (the sort stamp used to roll back
+        # with the deferred history import, so order never moved),
+        # and the deferred history still imports on the next sync.
+        with self.app() as (client, _):
+            self.create_account(client)
+            self.enable(client, "personal")
+            self.write_state({
+                "sessions": [
+                    {"session_id": "side-a", "title": "甲",
+                     "updated_at": 1000},
+                    {"session_id": "side-b", "title": "乙",
+                     "updated_at": 2000},
+                ],
+                "histories": {"side-a": [], "side-b": []}})
+            self.sync(client)
+            sessions = self.hosts(client)["muse-account:personal"]["chat_sessions"]
+            self.assertEqual([s["remote_chat_id"] for s in sessions],
+                             ["side-b", "side-a"])
+            self.assertEqual(
+                [s["remote_updated_at"] for s in sessions], [2000, 1000])
+            # 甲 just used in the official client; list-only refresh.
+            state = self.read_state()
+            state["sessions"][0]["updated_at"] = 3000
+            state["histories"]["side-a"] = [
+                {"id": "a9", "role": "user", "text": "新消息", "at": 2900}]
+            self.write_state(state)
+            response = client.post(
+                "/api/muse/accounts/personal/sync?history=0",
+                json={}, headers=CHAT)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["history_deferred"], 1)
+            sessions = self.hosts(client)["muse-account:personal"]["chat_sessions"]
+            self.assertEqual([s["remote_chat_id"] for s in sessions],
+                             ["side-a", "side-b"])
+            # Deferred history imports on the next full sync.
+            full = self.sync(client)
+            self.assertEqual(full["history_imported"], 1)
+            sid_a = next(s["id"][len("muse:"):] for s in sessions
+                         if s["remote_chat_id"] == "side-a")
+            self.assertEqual(
+                [m["text"] for m in
+                 self.history_texts(client, sid_a)["messages"]],
+                ["新消息"])
+            # Static contract: Web two faces + iOS sort by the stamp.
+            root = Path(__file__).resolve().parent.parent
+            for rel in ("web/assets/shell.js",
+                        "web/assets/console-app.js"):
+                self.assertIn("remote_updated_at",
+                              (root / rel).read_text(encoding="utf-8"), rel)
+            ios = (root / "clients/ios/TmuxWeb/APIClient+DSH.swift"
+                   ).read_text(encoding="utf-8")
+            self.assertIn("remoteUpdatedAt", ios)
+            root_view = (root / "clients/ios/TmuxWeb/Views/RootView.swift"
+                         ).read_text(encoding="utf-8")
+            self.assertIn("remoteUpdatedAt", root_view)
+
     def test_main_chat_listed_first_with_group_labels(self):
         with self.app() as (client, _):
             self.create_account(client)

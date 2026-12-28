@@ -2594,7 +2594,7 @@ class MuseLink(Plugin):
                                           if isinstance(item.get("order"),
                                                         int) else None))
                         created += 1
-                        changed.append((row, None))
+                        changed.append((row, stamp))
                         continue
                     dirty = False
                     if title and title != row["title"]:
@@ -2629,21 +2629,34 @@ class MuseLink(Plugin):
                         row["remote_order"] = item["order"]
                         dirty = True
                     old_stamp = row.get("remote_updated_at")
+                    # remote_updated_at is the sidebar sort truth
+                    # (last-used, like the official client): always
+                    # advance it.  History import progress is a
+                    # separate watermark so a deferred/failed import
+                    # retries without rolling the sort stamp back
+                    # (0.193: list-only refresh used to revert every
+                    # stamp, so the order never moved).
                     stamp_changed = stamp is not None and (
                         old_stamp is None or stamp > old_stamp)
                     if stamp_changed:
                         row["remote_updated_at"] = stamp
                         dirty = True
+                    history_at = row.get("remote_history_at")
+                    if history_at is None:
+                        history_at = old_stamp
+                    needs_history = stamp is not None and (
+                        history_at is None or stamp > history_at)
                     if dirty:
                         updated += 1
-                    if stamp_changed and not row.get("archived"):
-                        changed.append((row, old_stamp))
+                    if needs_history and not row.get("archived"):
+                        changed.append((row, stamp))
                 await self.save_now()
                 # History import is one worker spawn per chat: cap a
                 # single sync (newest first) so a first sync over a
                 # long side-chat list cannot run for minutes; deferred
-                # or failed chats keep their old stamp, so the next
-                # sync retries them (opening one imports on demand).
+                # or failed chats keep their history watermark, so
+                # the next sync retries them (opening one imports
+                # on demand); their sort stamp stays advanced.
                 cap = int(self._config_float(
                     "account_history_import_per_sync", 20, 1, 1000)) \
                     if import_history else 0
@@ -2653,20 +2666,18 @@ class MuseLink(Plugin):
                 imported = 0
                 history_errors = 0
                 deferred = changed[cap:]
-                for row, old_stamp in deferred:
-                    row["remote_updated_at"] = old_stamp
-                for row, old_stamp in changed[:cap]:
+                for row, stamp in changed[:cap]:
                     try:
                         imported += await self._sync_history(
                             row, force=True)
+                        row["remote_history_at"] = stamp
                     except HTTPException as exc:
                         history_errors += 1
-                        row["remote_updated_at"] = old_stamp
                         self.log.warning(
                             "muse: account history sync failed "
                             "account=%s session=%s: %s",
                             account_id, row["id"], exc.detail)
-                if deferred or history_errors:
+                if changed:
                     await self.save_now()
                 state["last_ok"] = time.time()
                 state["error"] = None
@@ -3197,6 +3208,13 @@ class MuseLink(Plugin):
                         "account_id": row["account_id"],
                         "imported": imported})
                 state["error"] = None
+                # History is current as of the sort stamp; advance
+                # the import watermark (sort stamp never rolls back).
+                stamp = row.get("remote_updated_at")
+                if isinstance(stamp, (int, float)) and stamp > (
+                        row.get("remote_history_at") or 0):
+                    row["remote_history_at"] = stamp
+                    await self.save_now()
                 return imported
             except HTTPException as exc:
                 state["error"] = str(exc.detail)
@@ -4204,6 +4222,9 @@ class MuseLink(Plugin):
                     "remote_updated_at": row.get("remote_updated_at")
                     if isinstance(row.get("remote_updated_at"),
                                   (int, float)) else None,
+                    "remote_history_at": row.get("remote_history_at")
+                    if isinstance(row.get("remote_history_at"),
+                                  (int, float)) else None,
                 }
         for sid, rows in (raw.get("messages") or {}).items():
             if sid in self.sessions and isinstance(rows, list):
@@ -4310,7 +4331,7 @@ class MuseLink(Plugin):
     def _create_session(self, sid, title, muse_id, channel_id=None,
                         mode=None, account_id=None, remote_chat_id=None,
                         remote_created=False, account_name=None,
-                        remote_updated_at=None, remote_kind=None,
+                        remote_updated_at=None, remote_history_at=None, remote_kind=None,
                         remote_read_only=False,
                         remote_read_only_reason=None,
                         remote_order=None):
@@ -4322,6 +4343,7 @@ class MuseLink(Plugin):
                "remote_created": bool(remote_created),
                "account_name": account_name,
                "remote_updated_at": remote_updated_at,
+               "remote_history_at": remote_history_at,
                "remote_kind": remote_kind,
                "remote_read_only": bool(remote_read_only),
                "remote_read_only_reason": remote_read_only_reason,
@@ -5026,6 +5048,8 @@ class MuseLink(Plugin):
                              group_label=("主聊" if r.get("remote_kind") == "main"
                                           else "Side Chat"),
                              remote_chat_id=r.get("remote_chat_id"),
+                             remote_updated_at=r.get(
+                                 "remote_updated_at"),
                              read_only=bool(r.get("remote_read_only")),
                              read_only_reason=r.get(
                                  "remote_read_only_reason"),

@@ -78,6 +78,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const key=kind+'\n'+label;
       if(!groups.has(key))groups.set(key,{kind,label,chats:[]});
       groups.get(key).chats.push(chat);}
+    for(const group of groups.values())
+      group.chats=group.chats.map((chat,i)=>[chat,i])
+        .sort((a,b)=>((b[0].remote_updated_at||0)
+          -(a[0].remote_updated_at||0))||a[1]-b[1])
+        .map(pair=>pair[0]);
     return [...groups.values()].sort((a,b)=>
       (order[a.kind]??3)-(order[b.kind]??3));}
   function museGroupKey(hostId,group){

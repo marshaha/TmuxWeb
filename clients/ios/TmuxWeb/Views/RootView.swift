@@ -3752,7 +3752,13 @@ struct PaneListView: View {
                 < (order.firstIndex(of: $1) ?? 99, $1)
         }
         ForEach(labels, id: \.self) { label in
-            let rows = groups[label] ?? []
+            // Last-used first within the group, like the
+            // official client; stable for ties/absent stamps.
+            let rows = (groups[label] ?? []).enumerated().sorted {
+                let a = $0.element.remoteUpdatedAt ?? 0
+                let b = $1.element.remoteUpdatedAt ?? 0
+                return a != b ? a > b : $0.offset < $1.offset
+            }.map(\.element)
             let key = "muse-group:\(host.id):\(label)"
             HStack(spacing: 6) {
                 Button { toggle(key, default: true) } label: {

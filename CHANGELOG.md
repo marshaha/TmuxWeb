@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.194.0
+
+- Muse side chat 排序 stamp 不再回滚（0.193 续）：排序 stamp 与历史导入水位共用 `remote_updated_at` 时，list-only 刷新/延后或失败的历史导入会把 stamp 回滚，刚用过的对话顺序不更新。分离为排序 stamp（永远推进）+ `remote_history_at` 导入水位（成功才推进、延后仍重试）；服务端 chat_sessions 下发 `remote_updated_at`，Web 两面与 iOS 组内按 stamp 降序（稳定排序）。
+
 ## 0.193.0
 
 - Muse side chat 排序与官方客户端一致（按最后使用时间）：worker 保留上游 sessions.list 顺序（order）并补 last_activity/last_used 等时间戳别名；服务端侧边栏主聊置顶、其余按 remote_updated_at 降序、同戳/无戳按上游顺序；本地发送即 bump 最后使用时间，不等下次同步。Web/iOS 保序渲染无需改。
