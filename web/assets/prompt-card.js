@@ -34,15 +34,15 @@
       data = {...data, source:'codex_command_approval', screen_revision:observedScreen,
         options:data.choices.map((label,i)=>({label,description:i===0?data.hint:''}))};
     }
-    if (!codexCard(data) || data.position || ![2,3].includes(data.options?.length)) return data;
-    if (data.verified && !data.options.some(o=>o.native_only)) return data;
+    if (!codexCard(data) || ![2,3].includes(data.options?.length)) return data;
+    if ((data.position || data.verified) && !actionable(data)) return data;
     return {...data, shortcut:true, title:'Codex 命令审批',
-      hint:data.verified?'选好后确认。记住前缀将直接发送 P。':'确认后直接发送快捷键到当前窗格。请确认仍是这条命令。'};
+      hint:data.verified?'选好后确认，快捷键将发至当前窗格。':'确认后直接发送快捷键到当前窗格。请确认仍是这条命令。'};
   }
 
-  function directKey(data, index, manualKey=false) {
+  function directKey(data, index) {
     if (!codexCard(data) || !data.options[index] || ![2,3].includes(data.options.length)) return '';
-    if (!manualKey && (!data.shortcut || (data.verified && !data.options[index].native_only))) return '';
+    if (!data.shortcut) return '';
     return index === 0 ? 'y' : index === data.options.length-1 ? 'Escape' : 'p';
   }
 
@@ -128,14 +128,6 @@
 
   function paintCursor() {
     const key = directKey(current,cursor);
-    const alternate = $('key');
-    if (alternate) {
-      const fallback = !key && actionable(current) && canUseTerminal?.() &&
-        window.TmuxTerminalSelection?.commandKey && directKey(current,cursor,true);
-      alternate.hidden = !fallback;
-      alternate.textContent = !fallback ? '' : fallback === 'y' ? '直接按 Y · 仅批准一次' :
-        fallback === 'p' ? '直接按 P · 记住前缀' : '直接按 Esc · 拒绝';
-    }
     const terminal = !key && codexCard(current) && (!actionable(current) || (current.options[cursor]?.native_only && !current.position));
     const remember = codexCard(current) && current.options.length === 3 && cursor === 1 && !terminal;
     $('confirm').textContent = terminal ? '在 Codex 中确认' : remember ? '批准并记住前缀' : '确认选择';
@@ -422,11 +414,10 @@
     }
   }
 
-  async function submit(action, manualKey=false) {
+  async function submit(action) {
     const pane = paneNow(), saved = current, screen = currentScreen, version = epoch;
     const selected = cursor;
-    const key = Number.isInteger(action.index) && directKey(saved,action.index,manualKey);
-    if (manualKey && !key) return;
+    const key = Number.isInteger(action.index) && directKey(saved,action.index);
     const guarded = codexCard(saved) && saved.position && actionable(saved) && Number.isInteger(action.index) &&
       (!saved.verified || saved.options[action.index]?.native_only);
     const viaTerminal = !guarded && codexCard(saved) && Number.isInteger(action.index) &&
@@ -544,7 +535,6 @@
     bound = true;
     $('recheck').onclick = () => inspect(paneNow, '', 0, false, true);
     $('confirm').onclick = () => submit({index: cursor});
-    if ($('key')) $('key').onclick = () => submit({index: cursor},true);
     $('close').onclick = () => {
       suppressed = current?.revision || lastStatus;
       reshowAt = Infinity;

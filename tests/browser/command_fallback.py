@@ -52,31 +52,31 @@ def main():
             choice = radios.nth(1)
             choice.tap() if width==390 else choice.click()
             expect(choice).to_be_checked()
-            expect(card.locator("#prompt-card-key")).to_have_text("直接按 P · 记住前缀")
-            button = card.get_by_role("button",name="批准并记住前缀")
+            expect(card.locator(".prompt-foot button:visible:not(#prompt-card-terminal):not(#prompt-card-recheck)")).to_have_count(1)
+            button = card.get_by_role("button",name="直接按 P · 记住前缀")
             expect(button).to_be_visible()
             assert card.evaluate("""el => el.scrollWidth <= el.clientWidth+1 &&
                 Array.from(el.querySelectorAll('button,label')).every(b=> !b.offsetWidth ||
                    b.scrollWidth<=b.clientWidth+1 && b.scrollHeight<=b.clientHeight+1)""")
             assert not backend.position_keys and not writes
-            with page.expect_response(lambda r:r.url.endswith("/position")) as done:
+            with page.expect_response(lambda r:r.url.endswith("/key")) as done:
                 if width == 390:
                     button.tap()
                 elif width == 834:
                     button.press("Enter")
                 else:
                     button.click()
-            assert done.value.json().get('confirmed'), done.value.text()
+            assert done.value.json().get("key")=="p", done.value.text()
             expect(card).to_be_hidden()
-            assert len(writes)==1 and writes[0][1]["target"]==1 and writes[0][1]["confirm_cache"]
-            assert backend.position_keys==["Down","Enter"]
+            assert len(writes)==1 and writes[0][1]=={"key":"p"}
+            assert not backend.position_keys and backend.keys==[("%4","p")]
             assert not failures,failures
-            # A native request offers the same guarded prefix without changing its native answer indices.
+            # A single native request uses the same one-key path, even if the position ticket expired.
             backend.pid = str(int(backend.pid)+1)
             backend.panes[0]["pane_pid"] = backend.pid
             backend.live = True
             backend.selected = 0
-            backend.position_keys.clear()
+            backend.keys.clear()
             writes.clear()
             tail = server.get("/api/panes/%254/tail?color=1").json()
             position = tail["codex_position_approval"]["position"]
@@ -90,14 +90,15 @@ def main():
             article = page.locator('#native-form')
             prefix = article.get_by_role('radio',name="批准并记住命令前缀 · printf")
             prefix.tap() if width == 390 else prefix.click()
-            submit = article.get_by_role("button",name="批准并记住前缀")
+            expect(article.locator("form button:visible")).to_have_count(1)
+            submit = article.get_by_role("button",name="直接按 P · 记住前缀")
             assert submit.evaluate("b=> b.scrollWidth<=b.clientWidth+1 && b.scrollHeight<=b.clientHeight+1")
             assert not backend.position_keys and not writes
-            with page.expect_response(lambda r:r.url.endswith("/position")) as done:
+            with page.expect_response(lambda r:r.url.endswith("/key")) as done:
                 submit.tap() if width==390 else submit.click()
-            assert done.value.json().get("confirmed")
-            assert len(writes)==1 and writes[0][1]["snapshot"]!="0"*64
-            assert backend.position_keys==["Down","Enter"]
+            assert done.value.json().get("key")=="p"
+            assert len(writes)==1 and writes[0][1]=={"key":"p"}
+            assert not backend.position_keys and backend.keys==[("%4","p")]
             assert not failures,failures
             page.close()
             server.close()

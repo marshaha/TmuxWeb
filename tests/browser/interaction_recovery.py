@@ -31,6 +31,7 @@ def main():
                 if (url.endsWith('/key')) {
                   const {key}=JSON.parse(init.body);
                   keys.push([url,key]);
+                  if(window.dropKey) throw Error("lost key acknowledgement");
                   return {ok:true,json:async()=>({status:'sent',pane:'%4',key})};
                 }
                 if (init.method === 'POST') {
@@ -59,48 +60,50 @@ def main():
             send = page.locator('#native-form button[type=submit]')
             recheck = page.locator('#native-recheck')
             choice.tap() if width == 390 else choice.click()
-            manual = page.locator('#native-command-key')
-            expect(manual).to_have_text("直接按 Esc · 拒绝")
+            expect(page.locator('#native-form form button')).to_have_count(1)
+            expect(send).to_have_text("直接按 Esc · 拒绝")
             check_size()
             for response in (None, {"status": "unavailable"}, {"status": "closed"}):
                 page.evaluate("value => { window.reply = value; check(); }", response)
-                expect(send).to_be_disabled()
                 expect(choice).to_be_checked()
                 if response and response["status"]=="closed":
-                    expect(manual).to_be_hidden()
+                    expect(send).to_be_disabled()
                 else:
-                    expect(manual).to_be_enabled()
+                    expect(send).to_be_enabled()
                     expect(choice).to_be_enabled()
-                    expect(manual).to_have_text("直接按 Esc · 拒绝")
+                    expect(send).to_have_text("直接按 Esc · 拒绝")
                 expect(recheck).to_be_visible()
                 check_size()
                 page.evaluate("window.reply = live")
                 recheck.click()
                 expect(send).to_be_enabled()
                 expect(choice).to_be_checked()
+            # Two open requests must use the revision-specific API, never a blind keystroke.
+            page.evaluate("live.forms=[live.form,{...live.form,revision:'queued'}];check()")
+            expect(send).to_have_text("提交审批决定")
             send.click()
             expect(recheck).to_be_visible()
             recheck.click()
             expect(send).to_be_disabled()
-            expect(manual).to_be_hidden()
+            assert page.evaluate("keys.length === 0")
             assert page.evaluate("posts.length === 1 && posts[0].answers.decision.indices[0] === 1")
-            page.evaluate("live.form.revision = 'second'")
+            page.evaluate("delete live.forms; live.form.revision = 'second'")
             recheck.click()
-            expect(send).to_be_enabled()
+            expect(send).to_be_disabled()
             expect(choice).not_to_be_checked()
             page.evaluate("window.reply=null; TmuxNativeForm.focusRequest('%4','second')")
-            expect(manual).to_be_visible()
-            expect(manual).to_be_disabled()
+            expect(send).to_be_visible()
+            expect(send).to_be_disabled()
             choice.click()
             once=page.locator('#native-form input').first
             once.tap() if width==390 else once.click()
             expect(once).to_be_checked()
-            expect(manual).to_have_text("直接按 Y · 仅批准一次")
+            expect(send).to_have_text("直接按 Y · 仅批准一次")
             check_size()
             count=page.evaluate("reads")
             assert page.evaluate("keys.length===0")
-            manual.tap() if width==390 else manual.click()
-            expect(manual).to_be_hidden()
+            send.tap() if width==390 else send.click()
+            expect(send).to_be_hidden()
             assert page.evaluate("keys") == [["/api/panes/%254/key","y"]]
             assert page.evaluate("reads")==count
             page.evaluate("""async () => {
@@ -148,12 +151,24 @@ def main():
               TmuxPrompt.observeCodexScreen('%4','s',card,true);
             }""")
             decline.click()
-            other=page.locator('#prompt-card-key')
-            expect(other).to_have_text('直接按 Esc · 拒绝')
+            expect(page.locator('#prompt-card-key')).to_have_count(0)
+            expect(confirm).to_have_text('直接按 Esc · 拒绝')
             check_size()
-            other.click()
+            confirm.click()
             expect(page.locator('#prompt-card')).to_be_hidden()
             assert page.evaluate("keys.length === 3 && keys[2][1] === 'Escape'")
+            page.evaluate("""async () => {
+              window.dropKey = true;
+              window.reply = live;
+              live.form.revision = 'lost';
+              await TmuxNativeForm.sync('%4',null,true,true,'Codex');
+            }""")
+            choice.click()
+            send.click()
+            expect(recheck).to_be_visible()
+            recheck.click()
+            expect(send).to_be_disabled()
+            assert page.evaluate("keys.length === 4 && posts.length === 1")
             assert not failures, failures
             page.close()
             print(f"{width}px pass", flush=True)

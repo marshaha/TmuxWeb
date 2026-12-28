@@ -197,11 +197,11 @@ def main():
                 expect(once).to_be_checked()
                 expect(decline).not_to_be_checked()
                 assert not submissions and not fixture.tmux.keys
-                confirm = card.get_by_role("button", name="确认当前选项")
+                confirm = card.get_by_role("button", name="直接按 Y · 仅批准一次")
                 confirm.tap() if width == 390 else confirm.press("Enter")
                 expect(card).to_be_hidden()
-                expect(page.locator("#toast")).to_have_text("已发送「仅批准这一次」")
-                assert len(submissions) == 1 and submissions[0]["index"] == 0
+                expect(page.locator("#toast")).to_have_text("已发送快捷键，等待 Codex 更新")
+                assert not submissions
                 assert fixture.tmux.keys == [("%4", "y")] and not fixture.tmux.sent
                 page.close()
                 print(f"{width}px pass", flush=True)

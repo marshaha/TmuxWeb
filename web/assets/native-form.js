@@ -7,11 +7,7 @@
   const send = form.querySelector('button');
   const recheck = document.getElementById('native-recheck');
   let paused = false, missingAt = 0;
-  const shortcut = document.createElement('button');
-  shortcut.type = 'button';
-  shortcut.id = 'native-command-key';
-  shortcut.hidden = true;
-  send.after(shortcut);
+  let allowPausedKey = false;
   function canPress() {
     return access === 'owner' && current?.provider === 'Codex' && current.approval_type === 'command'
       && queue.length === 1 && current.questions.length === 1 && current.questions[0].id === 'decision'
@@ -22,30 +18,35 @@
     if (prefixInput?.checked) return 'p';
     return ['y','Escape'][draft.decision?.indices?.[0]];
   }
-  function updateShortcut() {
-    const key = chosenKey();
-    shortcut.hidden = !canPress() || (!key && !paused);
-    shortcut.disabled = !key || busy;
-    shortcut.textContent = !key ? '选好后直接按键' : key === 'y' ? '直接按 Y · 仅批准一次'
-      : key === 'p' ? '直接按 P · 记住前缀' : '直接按 Esc · 拒绝';
+  // A direct key addresses the foreground request, never a queued request by id.
+  function updateSubmit() {
+    if (!current) return;
+    send.disabled = busy || (paused && !allowPausedKey);
+    if (canPress()) {
+      const key = chosenKey();
+      send.disabled ||= !key;
+      send.textContent = !key ? '请选择审批决定' : key === 'y' ? '直接按 Y · 仅批准一次'
+        : key === 'p' ? '直接按 P · 记住前缀' : '直接按 Esc · 拒绝';
+    } else {
+      send.textContent = prefixInput?.checked ? '批准并记住前缀'
+        : current.kind === 'approval' ? '提交审批决定' : '提交全部答案';
+    }
   }
   const uncertain = new Set();
   function lock(locked) {
     paused = locked;
-    shortcut.hidden = true;
-    send.hidden = false;
+    allowPausedKey = false;
     chooser.disabled = locked;
-    send.disabled = locked;
     for (const group of fields.children) group.disabled = locked;
-    if (!locked) updateShortcut();
+    updateSubmit();
   }
   function pause(message, allowShortcut = false) {
     lock(true);
     recheck.hidden = false;
     if (allowShortcut && canPress()) {
       for (const group of fields.children) group.disabled = false;
-      send.hidden = true;
-      updateShortcut();
+      allowPausedKey = true;
+      updateSubmit();
       note.textContent = '暂时无法读取原生请求。直接按键会发到当前窗格，请确认仍是这条命令。';
     } else note.textContent = message;
   }
@@ -190,13 +191,12 @@
       read();
       fields.append(group);
     }
-    send.textContent = next.kind === 'approval' ? '提交审批决定' : '提交全部答案';
     lock(false);
     missingAt = 0;
     recheck.hidden = true;
     form.hidden = false;
     box.hidden = false;
-    note.textContent = canPress() ? '提交审批决定会核对请求。直接按键会发到当前窗格。' :
+    note.textContent = canPress() ? '选好后确认，快捷键将发至当前窗格。' :
       provider === 'Codex' && next.kind !== 'approval' ? '可先改选。提交后，答案会作为聊天消息发回本轮对话。' : '可修改选项，确认后提交';
     box.toggleAttribute('data-command',next.approval_type==='command');
     if (uncertain.has(next.revision)) resume();
@@ -214,38 +214,15 @@
       return await res.json();
     } finally { clearTimeout(timer); }
   }
-  form.addEventListener('change', () => {
-    if (!paused || !shortcut.hidden) updateShortcut();
-    if (prefixInput) send.textContent = prefixInput.checked ? '批准并记住前缀' : '提交审批决定';
-  });
+  form.addEventListener('change', updateSubmit);
   form.addEventListener('keydown', event => {
     if (event.key === 'Enter' && event.target.matches('input')) event.preventDefault();
   });
-  shortcut.onclick = async () => {
-    const key = chosenKey();
-    if (shortcut.hidden || busy || !canPress() || !key || !pane) return;
-    const revision = current.revision, version = ++epoch;
-    reading = false;
-    busy = true;
-    lock(true);
-    recheck.hidden = true;
-    note.textContent = '正在发送按键…';
-    try {
-      await window.TmuxTerminalSelection.commandKey(pane,key);
-      if (version !== epoch) return;
-      completed = revision;
-      current = null;
-      storeDraft(revision,null);
-      status('已发送快捷键，等待 Codex 更新');
-    } catch {
-      if (version === epoch) markUncertain(revision);
-    } finally {
-      if (version === epoch) busy = false;
-    }
-  };
   form.onsubmit = async event => {
     event.preventDefault();
-    if (event.submitter !== send || busy || paused || !current) return;
+    if (event.submitter !== send || busy || !pane || !current || send.disabled) return;
+    const key = canPress() && chosenKey();
+    if (paused && !(allowPausedKey && key)) return;
     const missing = current.questions.findIndex(q => !draft[q.id]?.indices.length && !draft[q.id]?.other?.trim());
     const prefix = prefixInput?.checked && current.prefix_choice;
     if (!prefix && missing >= 0) {
@@ -261,12 +238,23 @@
     recheck.disabled = false;
     chooser.disabled = true;
     lock(true);
-    note.textContent = '正在提交，请稍候…';
+    note.textContent = key ? '正在发送按键…' : '正在提交，请稍候…';
     try {
+      if (key) {
+        await window.TmuxTerminalSelection.commandKey(pane,key);
+        if (version !== epoch) return;
+        target = null;
+        completed = revision;
+        current = null;
+        storeDraft(revision,null);
+        status('已发送快捷键，等待 Codex 更新');
+        return;
+      }
       const result = prefix ? await window.TmuxTerminalSelection.confirmCommand(pane, prefix.position, 1)
         : await call('POST', {revision, answers:draft});
       if (version !== epoch) return;
       if (result.status === 'resolved' || result.status === 'closed') {
+        target = null;
         completed = revision;
         current = null;
         storeDraft(revision, null);
@@ -281,7 +269,8 @@
       }
     } catch (error) {
       if (version === epoch) {
-        if (prefix && error.beforeSubmit) pause(error.message, true);
+        if (key) markUncertain(revision);
+        else if (prefix && error.beforeSubmit) pause(error.message, true);
         else {
           markUncertain(revision);
           if (prefix) note.textContent = error.message;
@@ -291,7 +280,7 @@
     finally {
       if (version === epoch) {
         busy = false;
-        if (!shortcut.hidden) updateShortcut();
+        if (current) updateSubmit();
         chooser.disabled = paused && !!current;
         if (queue.length > 1 && completed === revision) {
           lastRead = 0;
@@ -356,7 +345,7 @@
           } else {
             current = selected;
             if (paused) resume();
-            else updateShortcut();
+            else updateSubmit();
           }
         }
         if (requested) target = null;
