@@ -138,24 +138,32 @@
   .ts-field input{height:36px;padding:0 10px;border:1px solid var(--line,#dddcd5);border-radius:9px;background:var(--card);
     color:inherit;font:13px inherit;outline:none}
   .ts-field input:focus{border-color:var(--accent,#c96442)}
+  .ts-field textarea{width:100%;max-width:100%;min-width:0;box-sizing:border-box;resize:vertical;
+    padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);
+    font:13px/1.5 ui-monospace,monospace}
+  .ts-field textarea:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+  @media(max-width:600px){.ts-field textarea{font-size:16px}}
   .ts-state{margin:6px 0 0;min-height:16px;color:var(--muted,#73716b);font-size:12px}
   .ts-state.good{color:var(--green,#4f9a65)}
   .ts-state.bad{color:var(--danger,#b34b43)}
   .ts-tabs{display:inline-flex;gap:2px;padding:2px;margin-bottom:10px;border:1px solid var(--line,#dddcd5);
     border-radius:9px;background:var(--surface2)}
-  .ts-tabs button{height:26px;padding:0 12px;border:0;border-radius:7px;background:transparent;
+  .ts-tabs button{height:auto;min-height:34px;padding:0 12px;border:0;border-radius:7px;background:transparent;
     color:var(--muted,#73716b);font:12px inherit;cursor:pointer}
-  .ts-tabs button.on{background:#292825;color:#fff}
+  .ts-tabs button.on{background:var(--card);color:var(--accent,var(--ink));box-shadow:0 1px 3px #0002;font-weight:600}
   .ts-btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:2px}
-  .ts-btn{height:30px;padding:0 12px;border:1px solid var(--line,#dddcd5);border-radius:9px;background:var(--card);
-    color:inherit;font:12px inherit;cursor:pointer}
-  .ts-btn:hover{border-color:#c8c5bc;background:var(--surface2)}
-  .ts-btn.primary{border-color:#292825;background:#292825;color:#fff}
-  .ts-btn.primary:hover{background:#3a3934}
+  .ts-btn{height:auto;min-height:36px;max-width:100%;white-space:normal;overflow-wrap:anywhere;padding:6px 12px;border:1px solid var(--line,#dddcd5);border-radius:9px;background:var(--card);
+    color:var(--ink);font:500 13px/1.4 system-ui;cursor:pointer}
+  .ts-btn:disabled{opacity:.52;cursor:not-allowed}
+  .ts-btn:enabled:hover{border-color:#c8c5bc;background:var(--surface2)}
+  .ts-btn.primary{border-color:transparent;background:color-mix(in srgb,var(--accent,#594698) 84%,#171030);color:#fff}
+  :is([data-theme=night],[data-theme=claude-code]) .ts-btn.primary{background:var(--accent);color:var(--bg)}
+  .ts-btn.primary:enabled:hover{filter:brightness(.94)}
   .ts-btn.danger{color:var(--danger,#b34b43);border-color:#eed6cf}
   .ts-btn.danger:hover{background:color-mix(in srgb,var(--danger) 12%,var(--card))}
-  .ts-file{display:flex;align-items:center;gap:10px;margin:0 0 10px;padding:8px 10px;border:1px dashed var(--line,#dddcd5);
-    border-radius:10px;background:var(--surface2)}
+  .ts-file{display:flex;align-items:center;min-width:0;gap:10px;margin:0 0 10px}
+  .ts-file .ts-btn{display:inline-flex;justify-content:center;align-items:center;gap:6px;flex:none}
+  .ts-file .ts-file-name{min-width:0;flex:1}
   .ts-file-name{color:var(--muted,#73716b);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .ts-file-name.picked{color:inherit}
   /* 子节点：共享出去的 auth key / 已接入的节点 */
@@ -269,11 +277,11 @@
   /* fingers need bigger targets than a mouse pointer */
   @media (pointer:coarse){
     .ts-row{padding:13px 0 11px}
-    .ts-tabs button{height:32px}
-    .ts-btn{height:38px;padding:0 14px;font-size:13px}
+    .ts-tabs button{min-height:44px}
+    .ts-dialog .ts-btn{min-height:44px}
     .ts-field input,.ts-field select{height:42px;font-size:16px}
     .ts-key{padding:11px 12px}
-    .ts-key .ts-btn{height:34px}
+    .ts-file{gap:7px}
   }
   #harness-panel summary{display:none}
   #harness-preview[data-state]{--job-color:var(--accent);border-inline-start:3px solid var(--job-color);padding:5px 8px;background:var(--surface2);border-radius:5px}

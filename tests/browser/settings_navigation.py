@@ -23,6 +23,10 @@ def main():
     account = dict(id="fixture", name="Example Studio "*5, enabled=True, headless_enabled=False,
                    cookie_count=1, source="test", fingerprint="sample")
 
+    addresses = [dict(kind="tailnet",url="http://100.90.0.3:8787"),
+                 dict(kind="lan",url="http://192.168.1.12:8787"),
+                 dict(kind="public",url="https://example.test")]
+
     def route(r):
         url = urlsplit(r.request.url)
         if url.path in ("/home", "/hosts", "/shares") or url.path.startswith("/assets/"):
@@ -31,10 +35,21 @@ def main():
         if r.request.method=="PATCH" and url.path=="/api/muse/headless/settings":
             updates.append(r.request.post_data_json)
             settings.update(updates[-1])
+        if r.request.method=="POST" and url.path=="/api/muse/accounts":
+            imports.append(r.request.post_data_json)
+            return r.fulfill(json={})
+        if url.path=="/api/fed/nodes/node1/route":
+            assert r.request.method=="POST"
+            kind=r.request.post_data_json["kind"]
+            changes.append(kind)
+            if len(changes)==1:
+                return r.fulfill(status=422,json={"detail":"route unavailable"})
+            nodes[0]["addresses"].sort(key=lambda a:a["kind"]!=kind)
+            return r.fulfill(json=nodes[0])
         data = {"/api/muse/accounts": {"items":[account]}, "/api/muse/accounts/fixture":account,
                 "/api/muse/headless/settings": {"settings":settings},
                 "/api/ext-bots": {"bots": bots}, "/api/shares": {"shares": [share]},
-                "/api/remote-hosts": {"hosts": [host]}, "/api/fed/nodes": {"nodes": []},
+                "/api/remote-hosts": {"hosts": [host]}, "/api/fed/nodes": {"nodes": nodes},
                 "/api/imported-chats": {"chats": []}, "/api/plugins": {"plugins": plugins}}
         r.fulfill(json=data.get(url.path, dict(hosts=[], items=[], panes=[], prefs={}, cards=[], recent=[])))
 
@@ -45,6 +60,9 @@ def main():
             page.set_default_timeout(4500)
             errors, updates = [], []
             settings = {"headless_enabled":True}
+            changes, imports = [], []
+            nodes = [dict(id="node1", prefix="desk", addresses=addresses.copy()),
+                     dict(id="node2", prefix="remote", addresses=addresses[::2], allow_bot_create=True)]
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.route("**/*",route)
             page.route_web_socket("**/*",lambda _:None)
@@ -67,6 +85,16 @@ def main():
                     back.tap()
                 page.locator(f'#ts-{name}-toggle').click()
 
+            def fit_buttons(root):
+                bad=root.locator("button:visible").evaluate_all("""buttons=>buttons.filter(b=>
+                  b.scrollWidth>b.clientWidth+1 || b.scrollHeight>b.clientHeight+1 ||
+                  b.getBoundingClientRect().right>innerWidth+1).map(b=>b.id||b.textContent.trim())""")
+                assert not bad,(width,bad)
+            for tab in ("theme","harness","child","tunnel","mail","pw","io"):
+                section(tab)
+                fit_buttons(dialog)
+            page.locator('[data-ts-tab="import"]').click()
+            fit_buttons(dialog)
             section("session")
             if page.locator("#ts-interface-rows").count():
                 fields=page.locator("[data-interface-default]")
@@ -105,12 +133,43 @@ def main():
                     expect(frame.locator("#name" if name=="server" else "#child-name")).to_be_visible()
                     back.click()
                     expect(frame.locator(".manager-add")).to_be_visible()
+                if name=="node":
+                    groups=frame.locator(".route-chips")
+                    expect(groups).to_have_count(2)
+                    assert groups.evaluate_all("""rows=>rows.every(row=>{
+                      const parts=[...row.children];
+                      return parts.length===3 && parts.every(b=>b.offsetTop===parts[0].offsetTop &&
+                        b.offsetHeight===parts[0].offsetHeight && Math.abs(b.offsetWidth-parts[0].offsetWidth)<=1)
+                    })""")
+                    expect(groups.last.locator('[data-kind="lan"]')).to_be_disabled()
+                    group=groups.first
+                    lan=group.locator('[data-kind="lan"]')
+                    ts=group.locator('[data-kind="tailnet"]')
+                    expect(ts).to_have_attribute("aria-pressed","true")
+                    ts.click()
+                    lan.click()
+                    expect(frame.locator(".child-feedback").first).to_contain_text("route unavailable")
+                    expect(ts).to_have_attribute("aria-pressed","true")
+                    for kind in ("lan","public","tailnet"):
+                        control=group.locator(f'[data-kind="{kind}"]')
+                        if width==390:
+                            control.tap()
+                        else:
+                            control.press("Enter")
+                        expect(control).to_have_attribute("aria-pressed","true")
+                        expect(group.locator('[aria-pressed=true]')).to_have_count(1)
+                    assert changes==["lan","lan","public","tailnet"]
+                    expect(frame.locator(".child-meta").first).not_to_contain_text("SSH")
+                    frame.locator('[data-child="edit"]').first.click()
+                    expect(frame.locator("#child-edit-base")).to_be_visible()
+                    frame.locator("#child-edit-cancel").click()
                 if name=="server":
                     frame.locator("[data-edit]").click()
                     expect(frame.locator("#edit-dialog")).to_be_visible()
                     back.click()
                     expect(frame.locator("#edit-dialog")).to_be_hidden()
                 contained()
+                fit_buttons(frame)
                 assert frame.locator("html").evaluate("el=>el.scrollWidth<=el.clientWidth+1"), (name,width)
                 back.click()
                 expect(button).to_be_focused()
@@ -141,9 +200,30 @@ def main():
                 assert updates==[{"headless_enabled":False}]
                 view.locator("[data-alt] summary").click()
                 switches(view,3)
+                pick=view.locator("[data-pick]")
+                submit=view.locator("[data-import]")
+                expect(submit).to_be_disabled()
+                def choose_file():
+                    with page.expect_file_chooser() as selected:
+                        pick.tap() if width==390 else pick.click()
+                    selected.value.set_files(dict(name="export-"+"x"*128+".json",
+                                                  mimeType="application/json",buffer=b'{"demo":"fixture"}'))
+                choose_file()
+                expect(view.locator("[data-filename]")).to_contain_text("export-")
+                expect(view.locator("[data-credential]")).to_have_value("")
+                expect(submit).to_be_enabled()
+                fit_buttons(view)
+                contained()
+                view.locator("[data-clear]").click()
+                expect(submit).to_be_disabled()
+                choose_file()
+                submit.click()
+                expect(view.locator(".ts-state").last).to_contain_text("账号已导入")
+                assert len(imports)==1 and imports[0]["credential"]=={"demo":"fixture"}
                 view.locator("[data-edit]").click()
                 edit=page.locator("dialog.tma-dialog")
                 switches(edit,2)
+                fit_buttons(edit)
                 edit.locator("[data-close]").click()
                 back.click()
 

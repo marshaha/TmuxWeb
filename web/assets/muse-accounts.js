@@ -64,7 +64,7 @@
       .tma-headless{border:1px solid var(--line,#dddcd5);border-radius:14px;
         padding:14px;margin:0 0 14px;background:var(--card,#fff)}
       .tma-headless .ts-field input,.tma-headless .ts-field select{min-width:0;max-width:100%}
-      .tma-headless .ts-btn.primary{border:none;background:var(--accent,#62419e);color:white;min-height:38px}
+      .tma-headless .ts-btn.primary{min-height:38px}
       .tma-headless .ts-state:empty{display:none}
       @media(max-width:600px){.tma-headless .ts-btns .ts-btn{flex:auto;min-height:44px}}
 
@@ -73,7 +73,20 @@
       .tma-alt{border:1px solid var(--line,#dddcd5);border-radius:12px;
         padding:10px 12px;margin:14px 0}
       .tma-alt>summary{cursor:pointer;font-weight:650;font-size:13px;padding:2px 0}
-      .tma-alt h4{margin:14px 0 8px;font-size:12.5px}
+      .tma-alt h4{margin:16px 0 12px;font-size:14px}
+      .tma-alt .ts-file+h4{border-top:1px solid var(--line);padding-top:16px}
+      .tma-alt .ts-file [data-pick]{color:var(--accent);font-weight:600}
+      .tma-alt .ts-file [data-clear]{min-width:36px;padding-inline:6px}
+      .tma-alt .ts-file [hidden]{display:none}
+      .tma-alt .ts-file .ts-file-name{overflow-wrap:anywhere}
+      .tma-alt .ts-btns{align-items:stretch}
+      .tma-alt .tma-toggle{margin-bottom:12px}
+      @media(max-width:480px){
+        .tma-alt .ts-file{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px}
+        .tma-alt .ts-file .ts-file-name{grid-column:1/-1;grid-row:2}
+        .tma-alt .ts-file [data-import]{grid-column:3}
+        .tma-alt .ts-btns .ts-btn{flex:auto;padding-inline:8px}
+      }
       dialog.tma-dialog{border:1px solid var(--line,#dddcd5);border-radius:14px;
         padding:18px;background:var(--card,#fff);color:var(--ink,#242421);
         width:min(460px,92vw);box-sizing:border-box}
@@ -93,9 +106,10 @@
         color:var(--muted,#73716b);font-size:12px}
       .tma-dialog .ts-state.bad{color:var(--danger,#b34b43)}
       .tma-dialog .ts-btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-      .tma-dialog .ts-btn{height:32px;padding:0 12px;
+      .tma-dialog .ts-btn{height:auto;min-height:36px;max-width:100%;white-space:normal;overflow-wrap:anywhere;padding:6px 12px;
         border:1px solid var(--line,#dddcd5);border-radius:9px;
-        background:var(--card,#fff);color:inherit;font:12px inherit;cursor:pointer}
+        background:var(--card,#fff);color:inherit;font:500 13px/1.4 system-ui;cursor:pointer}
+      @media(pointer:coarse){.tma-dialog .ts-btn{min-height:44px}}
       .tma-dialog .ts-btn:disabled{opacity:.5;cursor:default}
       .tma-dialog .ts-btn.primary{border-color:var(--accent,#c96442);
         background:var(--accent,#c96442);color:#fff}`;
@@ -460,11 +474,18 @@
           <h4>导入账号</h4>
           <label class="ts-field">名字<input data-name autocomplete="off"></label>
           <label class="ts-field">绑定 muse_id（可选）<input data-muse autocomplete="off"></label>
-          <label class="ts-field">会话导出 JSON（cookies/token，提交后即清空）
-            <textarea data-credential rows="5" autocomplete="off" spellcheck="false"></textarea></label>
-          <label class="ts-field">或选导出文件
-            <input type="file" data-file accept=".json,application/json"></label>
-          <div class="ts-btns"><button type="button" class="ts-btn" data-import>导入</button></div>
+          <label class="ts-field">会话导出 JSON（提交后清空）
+            <textarea data-credential rows="4" autocomplete="off" spellcheck="false"
+              placeholder="在这里粘贴 JSON，或选择导出文件"></textarea></label>
+          <div class="ts-file">
+            <input type="file" data-file accept=".json,application/json" hidden>
+            <button class="ts-btn" type="button" data-pick>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M3 18V5h7l2 3h9v4M3 18l3-7h16l-3 8H3z"/></svg>选择文件</button>
+            <span class="ts-file-name" data-filename role="status">未选择文件</span>
+            <button class="ts-btn" type="button" data-clear hidden aria-label="移除所选文件">移除</button>
+            <button type="button" class="ts-btn primary" data-import disabled>导入</button>
+          </div>
           <h4>服务器浏览器登录（kVNC）</h4>
           <p class="ts-hint">在一次性登录容器（经宿主机 7890 代理）里亲自登录 Muse，完成后点导出，
             会话进加密账号库，容器与 profile 随即销毁，下个账号新容器。密码只进 Muse 登录页，服务器不存密码。
@@ -484,7 +505,7 @@
               <option value="">新建账号</option>${accountOptions}
             </select></label>
           <div class="ts-btns">
-            <button type="button" class="ts-btn" data-browser-start
+            <button type="button" class="ts-btn primary" data-browser-start
               ${s.browser_login_enabled && browser.available ? '' : 'disabled'}>开始登录</button>
             <button type="button" class="ts-btn" data-browser-export disabled>完成登录，导出会话</button>
             <button type="button" class="ts-btn" data-browser-stop disabled>停止</button>
@@ -563,16 +584,29 @@
         };
       });
       const file = root.querySelector('[data-file]');
-      file.onchange = async () => {
-        if (file.files[0]) {
-          root.querySelector('[data-credential]').value =
-            await file.files[0].text();
-        }
-      };
-      root.querySelector('[data-import]').onclick = async () => {
-        const box = root.querySelector('[data-credential]');
+      const box = root.querySelector('[data-credential]');
+      const pick = root.querySelector('[data-pick]'), clear = root.querySelector('[data-clear]');
+      const filename = root.querySelector('[data-filename]'), submit = root.querySelector('[data-import]');
+      pick.onclick = () => file.click();
+      function updateSource() {
+        const selected = file.files[0];
+        filename.textContent = selected?.name || '未选择文件';
+        filename.classList.toggle('picked', !!selected);
+        clear.hidden = !selected;
+        box.disabled = !!selected;
+        submit.disabled = !selected && !box.value.trim();
+      }
+      file.onchange = updateSource;
+      box.oninput = updateSource;
+      clear.onclick = () => { file.value = ''; updateSource(); pick.focus(); };
+      submit.onclick = async () => {
+        if (submit.disabled) return;
+        submit.disabled = pick.disabled = clear.disabled = box.disabled = true;
         try {
-          const credential = JSON.parse(box.value);
+          // Keep credentials out of the rendered file preview.
+          const selected = file.files[0];
+          const credential = JSON.parse(selected ? await selected.text() : box.value);
+          if (!submit.isConnected) return;
           await api('/api/muse/accounts', {
             method: 'POST',
             body: JSON.stringify({
@@ -584,7 +618,7 @@
           await reload('账号已导入（凭据加密存储，不回显）');
         } catch (error) {
           box.value = '';
-          render(error.message, true);
+          render(error instanceof SyntaxError ? '无法解析 JSON，请检查导出文件或粘贴的内容。' : error.message, true);
         }
       };
       root.querySelector('[data-browser-start]').onclick = async () => {

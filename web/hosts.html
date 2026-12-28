@@ -15,20 +15,50 @@
 .connection-details{margin-top:6px;font-size:12px;color:var(--muted)}
 .connection-details>summary{cursor:pointer;width:fit-content}
 .connection-details .meta{margin-top:4px}
-.row-actions{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}.row-actions button{height:32px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font-size:12px;cursor:pointer}.row-actions button:hover{border-color:var(--line-strong);background:var(--page,#faf9f5)}.row-actions button:disabled{opacity:.35;cursor:not-allowed}.row-actions button.danger{color:var(--red)}.route-chips{display:inline-flex;gap:4px;margin-right:6px;vertical-align:middle}
-.route-chip{height:20px;padding:0 7px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--muted);
-  font:600 10px ui-monospace,SFMono-Regular,Menlo,monospace;cursor:pointer}
-.route-chip.on{background:#292825;border-color:#292825;color:#fff}
-.route-chip.none{opacity:.4;cursor:default;border-style:dashed}
+.row-actions{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}.row-actions button{height:32px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font-size:12px;cursor:pointer}.row-actions button:hover{border-color:var(--line-strong);background:var(--page,#faf9f5)}.row-actions button:disabled{opacity:.35;cursor:not-allowed}.row-actions button.danger{color:var(--danger,var(--red))}
+/* Keep the address separate from the three equal route targets. */
+.child-heading{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.child-heading .host-title{flex:1 1 9rem;min-width:0}
+.route-chips{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:216px;max-width:100%;
+  padding:3px;gap:2px;background:color-mix(in srgb,var(--ink) 7%,var(--card));border-radius:12px}
+.route-chips .route-chip{appearance:none;border:1px solid transparent;border-radius:9px;margin:0;padding:6px 4px;
+  background:transparent;color:var(--muted);font:550 13px/1.3 system-ui;min-width:0;min-height:34px;cursor:pointer}
+.route-chips .route-chip[aria-pressed=true]{background:var(--card);border-color:var(--line);
+  box-shadow:0 1px 3px #0001;color:var(--accent,var(--ink));font-weight:700;cursor:default}
+.route-chips .route-chip:disabled{opacity:.46;cursor:not-allowed}
+.route-chips[aria-busy=true] button{cursor:progress}
+.route-chips button:focus-visible{outline:2px solid var(--accent,var(--ink));outline-offset:-2px}
+@media(hover:hover){.route-chip[aria-pressed=false]:enabled:hover{background:var(--card);color:var(--ink)}}
+#child-list .child-card{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+#child-list .child-meta{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 10px;margin-top:8px;line-height:1.5}
+#child-list .child-meta span:nth-child(odd){font-weight:550}
+#child-list .row-actions{border-top:1px solid var(--line);padding-top:9px;align-items:stretch}
+#child-list .row-actions button{min-height:36px;height:auto;padding:6px 12px;border-radius:10px;line-height:1.4}
+#child-list [data-child=bots]{margin-inline-end:auto}
+#child-list [data-child=bots][aria-pressed=true]{color:var(--accent,var(--ink));background:var(--surface2,var(--bg))}
+.child-feedback{font-size:12px;color:var(--muted);margin-top:6px;overflow-wrap:anywhere}
+.child-feedback:empty{display:none}
+.child-feedback.bad{color:var(--danger,var(--red))}
+@media(max-width:480px){
+  .child-heading{align-items:stretch;flex-direction:column}
+  .child-heading .host-title{flex:auto}
+  .route-chips{width:100%}
+  #child-list .row-actions{display:grid;grid-template-columns:1.65fr repeat(3,1fr);gap:5px}
+  #child-list .row-actions button{min-width:0;margin:0;padding:5px 3px;overflow-wrap:anywhere}
+}
+@media(max-width:480px),(pointer:coarse){
+  #child-list .route-chip,#child-list .row-actions button{min-height:44px}
+}
 .child-meta{margin-top:2px;color:var(--muted);font-size:12px;overflow-wrap:anywhere}.child-card{padding:14px 16px;border:1px solid var(--line);border-radius:14px;background:var(--card);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}dialog{border:1px solid var(--line);border-radius:16px;padding:0;width:min(560px,calc(100vw - 32px));background:var(--card);color:var(--ink);box-shadow:0 24px 70px #0000002e}dialog::backdrop{background:#00000059}.dlg-head{display:flex;align-items:center;justify-content:space-between;padding:16px 18px 0}.dlg-head h2{margin:0;font-size:16px}.dlg-body{padding:14px 18px 0}.dlg-note{margin:8px 0 0;font-size:11.5px;color:var(--muted)}.dlg-actions{display:flex;justify-content:flex-end;gap:8px;padding:16px 18px 18px}.dlg-actions button{height:38px;padding:0 14px;border:1px solid var(--line);border-radius:10px;background:var(--card);cursor:pointer}.dlg-actions .primary{background:#292825;color:#fff;border-color:#292825}.dlg-actions .primary:disabled{opacity:.5;cursor:not-allowed}@media(max-width:700px){.grid{grid-template-columns:1fr 1fr}.field.name,.field.host-row{grid-column:1/-1}.host{align-items:flex-start}.wrap{margin-top:12px}}
     /* iOS zooms the page when a field under 16px takes focus and never zooms back out */
     @media(max-width:760px){input,textarea,select{font-size:16px!important}}
 .transport-badge{display:inline-block;padding:1px 7px;border:1px solid var(--line);border-radius:20px;font-size:11px;font-weight:600;vertical-align:1px}
 .transport-badge.agent{color:var(--green);border-color:var(--green)}
 .agent-line{margin-top:2px}.agent-online{color:var(--green)}
-.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
-.seg button{height:32px;padding:0 10px;border:0;border-radius:0;background:var(--card);color:var(--ink)}
-.seg button.active{background:#292825;color:#fff}
+.seg{display:inline-flex;align-items:center;padding:3px;gap:2px;border-radius:11px;
+  background:color-mix(in srgb,var(--ink) 7%,var(--card))}
+.seg button{height:32px;padding:0 10px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--muted)}
+.seg button.active{background:var(--card);border-color:var(--line);color:var(--accent,var(--ink));box-shadow:0 1px 3px #0001;font-weight:600}
 .seg button:disabled{opacity:.35;cursor:not-allowed}
 .manual-install{flex-basis:100%;display:grid;gap:8px}
 .manual-install[hidden]{display:none}
@@ -136,7 +166,13 @@ html[data-settings-view="imported"] #imported-panel .panel-body{padding:8px 12px
 #snap-confirm .snap-row{justify-content:flex-end;margin:0}
 #snap-confirm::backdrop{background:#0c152759;overflow:hidden;overscroll-behavior:contain}
 
-html[data-settings-view] .top{display:none}
+html[data-settings-view] .top,html[data-settings-view] .status:empty{display:none}
+html[data-settings-view] .row-actions button{height:auto;line-height:1.35;padding-block:6px}
+html[data-settings-view] .dlg-actions{flex-wrap:wrap}
+html[data-settings-view] .dlg-actions button:not(.primary){color:var(--ink)}
+@media(pointer:coarse){
+  html[data-settings-view] :is(.manager-add,.row-actions button,.actions button,.dlg-actions button){min-height:44px}
+}
 html[data-settings-view] .wrap{max-width:100%;width:auto;margin:0;padding:12px;overflow-wrap:anywhere}
 html[data-settings-view] dialog[open]{box-sizing:border-box;inset:0;margin:0;width:100%;max-width:100%;height:100%;max-height:100%;border:0;border-radius:0;overflow:auto;color:var(--ink);background:var(--card)}
 html[data-settings-view] :is(button,a,input,select,textarea){max-width:100%;min-width:0}
@@ -267,6 +303,10 @@ html[data-settings-view] .grid .full{grid-column:1/-1}
       editor.hidden = true;
       while(body.firstElementChild && body.firstElementChild!==list)editor.append(body.firstElementChild);
       body.prepend(add,editor);
+      // Status and edit controls also belong to the list when the add form is closed.
+      const feedback = $(server?'status':'child-status');
+      feedback.setAttribute('role','status');
+      list.before(feedback);
       let y=0;
       add.onclick=()=>{
         if(editor.hidden)y=window.scrollY;
@@ -312,11 +352,16 @@ function fillJumpSelects(){const options=hosts.map(h=>`<option value="${esc(h.id
   const add=$('jump-host');if(add&&add.dataset.filled!==String(hosts.length)){const keep=add.value;add.innerHTML=direct+options;add.value=keep;add.dataset.filled=String(hosts.length);}
   const edit=$('edit-jump-host');if(edit){const self=editing?editing.id:'';edit.innerHTML=direct+hosts.filter(h=>h.id!==self).map(h=>`<option value="${esc(h.id)}">${esc(h.name)} · ${esc(h.hostname)}</option>`).join('');}
 }
-function routeLabel(url){
-  const host=(url||'').replace(/^https?:\/\//,'').split(/[:/]/)[0];
-  if(!host) return '—';
-  if(/^(100\.|10\.|127\.|192\.168\.|localhost)/.test(host)) return '直连';
-  return 'Cloudflare';
+const routeKinds={tailnet:'TS',lan:'局域网',public:'CF'};
+// The node returns its ordered address list. Older servers only report two URLs.
+function childAddresses(node){
+  if(node.addresses?.length)return node.addresses;
+  return [node.base_url,node.fallback_url].filter(Boolean).map(url=>{
+    const host=url.replace(/^https?:\/\//,'').split(/[:/]/)[0];
+    const kind=/^100\./.test(host)?'tailnet':
+      /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|localhost$)/.test(host)?'lan':'public';
+    return {url,kind};
+  });
 }
 
 async function editChildAddresses(id){
@@ -340,12 +385,13 @@ async function editChildAddresses(id){
       <button type="button" id="child-edit-cancel">取消</button>
     </div></div>`;
   out.appendChild(box);
+  $('child-edit-base').focus();
   $('child-edit-cancel').onclick=()=>{ box.remove(); out.textContent=''; };
   $('child-edit-save').onclick=async()=>{
     try{
       const saved=await api(`/api/fed/nodes/${id}/addresses`,{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({base_url:$('child-edit-base').value.trim(),fallback_url:$('child-edit-fallback').value.trim()})});
-      out.textContent=`已保存：现在走 ${routeLabel(saved.base_url)}（${saved.base_url}）`;
+      out.textContent=`已保存优先地址：${saved.base_url}`;
       await loadChildNodes();
     }catch(error){ out.textContent=error.message; }
   };
@@ -435,33 +481,35 @@ async function finishShareImport(){
   }catch(error){out.textContent=error.message;}
 }
 if(!view||view==='imported')loadImports().then(finishShareImport);
+function childCard(node){
+  const entries=childAddresses(node);
+  const name=node.label||node.prefix;
+  const chips=Object.entries(routeKinds).map(([kind,label])=>{
+    const entry=entries.find(item=>item.kind===kind);
+    const title=entry?`优先使用 ${label} · ${entry.url}`:`未配置 ${label} 地址`;
+    return `<button type="button" class="route-chip" data-child="route" data-id="${esc(node.id)}"
+      data-kind="${kind}" aria-pressed="${entries[0]?.kind===kind}" ${entry?'':'disabled'}
+      title="${esc(title)}">${label}</button>`;
+  }).join('');
+  const addresses=entries.map((entry,i)=>`<span>${i?'备用':'优先'} · ${esc(routeKinds[entry.kind]||entry.kind)}</span><span>${esc(entry.url)}</span>`).join('');
+  return `<article class="child-card"><div class="host-main">`
+    +`<div class="child-heading"><div class="host-title"><svg class="source-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8v5M5 16v-3h14v3"/><rect x="9" y="2" width="6" height="6" rx="1.5"/><rect x="2" y="16" width="6" height="6" rx="1.5"/><rect x="16" y="16" width="6" height="6" rx="1.5"/></svg>${esc(name)}${name===node.prefix?'':` <span class="meta">前缀 ${esc(node.prefix)}</span>`}</div>`
+    +`<div class="route-chips" role="group" aria-label="${esc(name)} 优先线路">${chips}</div></div>`
+    +`<div class="child-meta">${addresses}</div><div role="status" class="child-feedback"></div></div>`
+    +`<div class="row-actions">`
+    +`<button type="button" data-child="bots" data-id="${esc(node.id)}" data-to="${!node.allow_bot_create}" aria-pressed="${!!node.allow_bot_create}">新建 Bot · ${node.allow_bot_create?'允许':'关闭'}</button>`
+    +`<button type="button" data-child="edit" data-id="${esc(node.id)}">改地址</button>`
+    +`<button type="button" data-child="probe" data-id="${esc(node.id)}">测试</button>`
+    +`<button type="button" class="danger" data-child="drop" data-id="${esc(node.id)}">删除</button>`
+    +`</div></article>`;
+}
+
 async function loadChildNodes(){
   const box=$('child-list');
   try{
     const d=await api('/api/fed/nodes',{cache:'no-store'});
     $('child-count').textContent=d.nodes.length;
-    box.innerHTML=d.nodes.length?d.nodes.map(node=>{
-      const entries=Array.isArray(node.addresses)&&node.addresses.length?node.addresses:[{url:node.base_url,kind:'public'}];
-      const route=routeLabel(node.base_url);
-      const spare=node.fallback_url?`（备用 ${esc(node.fallback_url)}）`:'';
-      // 每类地址一个可点的格子：点它就是"这类优先"
-      const kinds={tailnet:'TS',lan:'局域网',public:'CF'};
-      const chips=Object.entries(kinds).map(([kind,label])=>{
-        const entry=entries.find(item=>item.kind===kind);
-        if(!entry)return `<span class="route-chip none" title="这个节点没有${label}地址">${label}</span>`;
-        const on=entries[0].kind===kind?' on':'';
-        return `<button type="button" class="route-chip${on}" data-child="route" data-id="${esc(node.id)}" data-kind="${kind}" title="${esc(entry.url)}">${label}</button>`;
-      }).join('');
-      return `<article class="child-card"><div class="host-main">`
-        +`<div class="host-title"><svg class="source-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8v5M5 16v-3h14v3"/><rect x="9" y="2" width="6" height="6" rx="1.5"/><rect x="2" y="16" width="6" height="6" rx="1.5"/><rect x="16" y="16" width="6" height="6" rx="1.5"/></svg>${esc(node.label||node.prefix)} <span class="meta">前缀 ${esc(node.prefix)}</span></div>`
-        +`<div class="child-meta"><span class="route-chips">${chips}</span> 现在走 ${esc(route)}：${esc(node.base_url||'—')}${esc(spare)}</div></div>`
-        +`<div class="row-actions">`
-        +`<button type="button" data-child="bots" data-id="${esc(node.id)}" data-to="${!node.allow_bot_create}" aria-pressed="${!!node.allow_bot_create}">新建 Bot · ${node.allow_bot_create?'允许':'关闭'}</button>`
-        +`<button type="button" data-child="edit" data-id="${esc(node.id)}">改地址</button>`
-        +`<button type="button" data-child="probe" data-id="${esc(node.id)}">测试</button>`
-        +`<button type="button" class="danger" data-child="drop" data-id="${esc(node.id)}">删除</button>`
-        +`</div></article>`;
-    }).join(''):'<div class="meta">还没有子节点。</div>';
+    box.innerHTML=d.nodes.length?d.nodes.map(childCard).join(''):'<div class="meta">还没有子节点。</div>';
   }catch(error){box.innerHTML=`<div class="status">读取子节点失败：${esc(error.message)}</div>`}
 }
 
@@ -487,7 +535,33 @@ async function addChildNode(){
   finally{$('child-add').disabled=false}
 }
 
-async function handleChildAction(action,id,to){
+async function switchChildRoute(button){
+  const {id,kind}=button.dataset;
+  const group=button.closest('.route-chips');
+  if(button.disabled||button.getAttribute('aria-pressed')==='true'||group.getAttribute('aria-busy')==='true')return;
+  const card=button.closest('article'), status=card.querySelector('.child-feedback');
+  group.setAttribute('aria-busy','true');
+  status.classList.remove('bad');
+  status.textContent='正在切换优先线路…';
+  try{
+    const saved=await api(`/api/fed/nodes/${encodeURIComponent(id)}/route`,{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({kind})});
+    if(!card.isConnected)return;
+    const focused=group.contains(document.activeElement);
+    const template=document.createElement('template');
+    template.innerHTML=childCard(saved);
+    const updated=template.content.firstElementChild;
+    card.replaceWith(updated);
+    if(focused)updated.querySelector('[aria-pressed=true].route-chip')?.focus({preventScroll:true});
+  }catch(error){
+    status.classList.add('bad');
+    status.textContent='切换失败 · '+error.message;
+  }finally{group.removeAttribute('aria-busy');}
+}
+
+async function handleChildAction(button){
+  const {child:action,id,to}=button.dataset;
+  if(action==='route')return switchChildRoute(button);
   const out=$('child-status');
   try{
     if(action==='bots'){await api('/api/fed/nodes/'+id+'/bot-creation',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({allow_bot_create:to==='true'})});await loadChildNodes();return}
@@ -497,10 +571,6 @@ async function handleChildAction(action,id,to){
       const r=await api(`/api/fed/nodes/${id}/probe`,{method:'POST'});
       out.textContent=`通了：${r.host} · ${r.panes===null?'窗格列表还没准备好':r.panes+' 个窗格'}`
         +(r.learned?`（记下直连地址 ${r.learned}，大文件走它）`:'');
-    }else if(action==='route'){
-      const saved=await api(`/api/fed/nodes/${id}/route`,{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({kind:button.dataset.kind})});
-      $('child-status').textContent=`已切换：现在走 ${saved.base_url}`;
     }else if(action==='prefer'){
       const node=await api(`/api/fed/nodes/${id}/prefer`,{method:'POST',
         headers:{'Content-Type':'application/json'},body:JSON.stringify({prefer:to})});
@@ -1080,4 +1150,4 @@ if(!view||view==='server'||view==='snapshot'){
   }).finally(()=>{if(view==='snapshot')$('snapshot-panel').open=true;});
 }
 if(view&&view!=='snapshot')$(view+'-panel').open=true;
-$("child-add").onclick=()=>addChildNode();$("child-list").onclick=async e=>{const b=e.target.closest("[data-child]");if(b){await handleChildAction(b.dataset.child,b.dataset.id,b.dataset.to)}};})();</script></body></html>
+$("child-add").onclick=()=>addChildNode();$("child-list").onclick=async e=>{const b=e.target.closest("[data-child]");if(b){await handleChildAction(b)}};})();</script></body></html>
