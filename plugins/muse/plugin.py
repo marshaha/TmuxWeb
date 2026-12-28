@@ -260,20 +260,25 @@ def strip_widget_tokens(text):
 # (files/download + files/raw), which jails to workspace/.
 SANDBOX_FILE_RE = re.compile(
     r"(!?)\[([^\]]*)\]\(sandbox://(workspace/[^)\s]+)\)"
-    r"|sandbox://(workspace/[^\s)\]]+)")
+    r"|sandbox://(workspace/[^\s)\]]+)"
+    # Upload echo marker: [image:image/png workspace/.../x.png]
+    # (also [file:<mime> workspace/...]); same file, structured.
+    r"|\[(?:image|file):[^\]\s]+\s+(workspace/[^\]\s]+)\]")
 REMOTE_FILE_MAX = 8
 
 
 def extract_remote_files(text):
     """(clean_text, [{name, path}]) for sandbox file links."""
-    if not isinstance(text, str) or "sandbox://" not in text:
+    if not isinstance(text, str) or (
+            "sandbox://" not in text and "[image:" not in text
+            and "[file:" not in text):
         return text if isinstance(text, str) else "", []
     files = []
     seen = set()
 
     def repl(match):
         label = (match.group(2) or "").strip()
-        raw = match.group(3) or match.group(4) or ""
+        raw = match.group(3) or match.group(4) or match.group(5) or ""
         try:
             from urllib.parse import unquote
             rel = clean_rel_path(
@@ -2986,6 +2991,26 @@ class MuseLink(Plugin):
                             cleaned = True
                         continue
                     if remote_id and remote_id in known:
+                        # Drop a stored local duplicate of this row:
+                        # an upload echo ([image:...] marker) once
+                        # failed the text match and imported beside
+                        # the optimistic row.  File evidence is
+                        # required so repeated plain text survives.
+                        if remote_files:
+                            dup = next(
+                                (m for m in unlinked
+                                 if m.get("role") == role
+                                 and extract_remote_files(
+                                     strip_widget_tokens(
+                                         m.get("text")))[0] == text
+                                 and (m.get("attachments")
+                                      or not text)),
+                                None)
+                            if dup is not None:
+                                unlinked.remove(dup)
+                                if dup in stored:
+                                    stored.remove(dup)
+                                cleaned = True
                         # Refresh in place: widget selection state
                         # changes upstream, and rows stored before
                         # widget support still carry the raw token.

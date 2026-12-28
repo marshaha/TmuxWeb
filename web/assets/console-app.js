@@ -4937,6 +4937,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       .replace(/!?\[([^\]]*)\]\(sandbox:\/\/workspace\/[^)\s]+\)/g,
         (m,label)=>label && !/\.[a-z0-9]{1,8}$/i.test(label)?label:'')
       .replace(/sandbox:\/\/workspace\/[^\s)\]]+/g,'')
+      .replace(/\[(?:image|file):[^\]\s]+\s+workspace\/[^\]\s]+\]/g,'')
       .replace(/\n{3,}/g,'\n\n').trim();
   }
   // Muse generated files (remote_files from sandbox links):

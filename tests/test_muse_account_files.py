@@ -448,3 +448,13 @@ class RemoteFileLinkTests(TestCase):
                 ).read_text(encoding="utf-8")
         self.assertIn("MuseRemoteFileChip", view)
         self.assertIn("museDownloadFile", view)
+
+    def test_image_marker_extracted(self):
+        text, files = self.extract(
+            "[image:image/png workspace/user/media_library/image/"
+            "pasted-20261228.png]")
+        self.assertEqual(text, "")
+        self.assertEqual(files, [{
+            "name": "pasted-20261228.png",
+            "path": "workspace/user/media_library/image/"
+                    "pasted-20261228.png"}])
