@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { isTransientConnectError, runHistory, runList, runProbe, runSend, runWidgetRespond, runApprovals, runApprovalDecide, stripWidgetTokens } from "../worker.mjs";
+import { isTransientConnectError, runFilesList, runFilesRead, runFilesStat, runHistory, runList, runProbe, runSend, runWidgetRespond, runApprovals, runApprovalDecide, stripWidgetTokens } from "../worker.mjs";
 
 function capture(fn) {
   const lines = [];
@@ -637,4 +637,119 @@ test("list: background connect stays 3 attempts (no pile-up)",
   assert.equal(code, 2);
   assert.equal(calls, 3);
   assert.equal(events[0].attempts, 3);
+});
+
+
+test("files_list normalizes entries, missing session dir is empty",
+     async () => {
+  const factory = async () => ({
+    async connect() {},
+    async listGeneratedFiles(options) {
+      assert.deepEqual(options, { sessionId: "sess-1" });
+      return { directory: "workspace/side-chats/sess-1",
+               missing: false,
+               entries: [
+                 { name: "a.md", path: "workspace/side-chats/sess-1/a.md",
+                   type: "file", size: 12,
+                   modifiedAt: "2026-12-28T00:00:00.000Z",
+                   readOnly: false },
+                 { name: "junk" },
+               ] };
+    },
+    async close() {},
+  });
+  const { code, events } = await capture(() => runFilesList(
+    { type: "files_list", session_id: "sess-1", credential: {} },
+    factory, noSleep));
+  assert.equal(code, 0);
+  assert.equal(events[0].type, "files_list_result");
+  assert.equal(events[0].entries.length, 1);
+  assert.equal(events[0].entries[0].modified_at,
+               "2026-12-28T00:00:00.000Z");
+});
+
+test("files_read streams <=512KiB chunks then result", async () => {
+  const data = Buffer.alloc(1024 * 1024 + 5, 9);
+  const factory = async () => ({
+    async connect() {},
+    async readWorkspaceFile(path, options) {
+      assert.equal(path, "workspace/big.bin");
+      assert.equal(options.maxBytes, 64 * 1024 * 1024);
+      options.onChunk(new Uint8Array(data), 0);
+      return new Uint8Array(data);
+    },
+    async close() {},
+  });
+  const { code, events } = await capture(() => runFilesRead(
+    { type: "files_read", path: "workspace/big.bin", credential: {} },
+    factory, noSleep));
+  assert.equal(code, 0);
+  const chunks = events.filter((e) => e.type === "files_read_chunk");
+  assert.deepEqual(chunks.map((c) => c.offset),
+                   [0, 512 * 1024, 1024 * 1024]);
+  const joined = Buffer.concat(
+    chunks.map((c) => Buffer.from(c.data_base64, "base64")));
+  assert.deepEqual(joined, data);
+  assert.equal(events.at(-1).type, "files_read_result");
+  assert.equal(events.at(-1).size, data.length);
+});
+
+test("files errors are typed pre_send (404/413/bad request)", async () => {
+  const notFound = async () => ({
+    async connect() {},
+    async statWorkspaceFile() {
+      const error = new Error("path not found");
+      error.httpStatus = 404;
+      throw error;
+    },
+    async close() {},
+  });
+  const missing = await capture(() => runFilesStat(
+    { type: "files_stat", path: "workspace/nope", credential: {} },
+    notFound, noSleep));
+  assert.equal(missing.events[0].phase, "pre_send");
+  assert.equal(missing.events[0].code, "not_found");
+
+  const tooLarge = async () => ({
+    async connect() {},
+    async readWorkspaceFile() {
+      const error = new Error("too big");
+      error.code = "MUSE_FILE_TOO_LARGE";
+      error.httpStatus = 413;
+      throw error;
+    },
+    async close() {},
+  });
+  const big = await capture(() => runFilesRead(
+    { type: "files_read", path: "workspace/big", credential: {} },
+    tooLarge, noSleep));
+  assert.equal(big.events[0].code, "too_large");
+
+  const bad = await capture(() => runFilesRead(
+    { type: "files_read", credential: {} }, tooLarge, noSleep));
+  assert.equal(bad.events[0].code, "bad_request");
+  const overCap = await capture(() => runFilesRead(
+    { type: "files_read", path: "workspace/big",
+      max_bytes: 65 * 1024 * 1024, credential: {} },
+    tooLarge, noSleep));
+  assert.equal(overCap.events[0].code, "bad_request");
+});
+
+test("files_stat emits kind (type stays the event discriminator)",
+     async () => {
+  const factory = async () => ({
+    async connect() {},
+    async statWorkspaceFile(path) {
+      return { path, name: "a.md", type: "file", size: 3,
+               modifiedMs: 123, readOnly: false };
+    },
+    async close() {},
+  });
+  const { code, events } = await capture(() => runFilesStat(
+    { type: "files_stat", path: "workspace/a.md", credential: {} },
+    factory, noSleep));
+  assert.equal(code, 0);
+  assert.equal(events[0].type, "files_stat_result");
+  assert.equal(events[0].kind, "file");
+  assert.equal(events[0].size, 3);
 });

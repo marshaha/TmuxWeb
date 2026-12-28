@@ -88,11 +88,11 @@ struct ChatCapabilities: Decodable, Hashable {
     /// refresh swaps in its real row): only the surfaces that
     /// provider is known to carry. A Muse account session is
     /// server-worker routed, not daemon-declared, so its
-    /// attachments/interrupt/model-label surfaces are known the
-    /// same way the server's _caps_for_row account row declares
-    /// them; a virtual session's attachments stay fail-closed
-    /// until its daemon declares them. Session files have no
-    /// worker path and stay off for account chats.
+    /// attachments/interrupt/model-label/files surfaces are known
+    /// the same way the server's _caps_for_row account row declares
+    /// them (account files are the workspace, read-only); a virtual
+    /// session's attachments stay fail-closed until its daemon
+    /// declares them.
     static func fallback(provider: ChatProvider,
                          isAccountSession: Bool = false)
         -> ChatCapabilities {
@@ -116,6 +116,7 @@ struct ChatCapabilities: Decodable, Hashable {
                 caps.attachments = true
                 caps.interrupt = true
                 caps.modelLabel = true
+                caps.files = true
             }
         }
         return caps

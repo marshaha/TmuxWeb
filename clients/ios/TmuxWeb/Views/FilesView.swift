@@ -8,6 +8,9 @@ import PDFKit
 /// root "", parent nil there; caps.files gates the entry, and
 /// there is no zip / direct transfer): navigate, preview
 /// text/images, download/share, rename, delete, upload, mkdir.
+/// Account-session listings carry readonly=true (the account
+/// workspace over worker fs.* ops): write affordances hide and
+/// only navigate/preview/download remain.
 struct FilesView: View {
     let client: APIClient
     let source: FileBrowserSource
@@ -114,7 +117,7 @@ struct FilesView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if selecting {
+                if selecting && !isReadonly {
                     if !source.isMuse {
                         Button {
                             Task { await zipSelected() }
@@ -131,7 +134,7 @@ struct FilesView: View {
                         selecting = false
                         selected = []
                     }
-                } else {
+                } else if !isReadonly {
                     Button("选择") { selecting = true }
                 }
                 // One menu instead of four loose icons: with the
@@ -145,13 +148,15 @@ struct FilesView: View {
                         Label(showHidden ? "隐藏隐藏文件" : "显示隐藏文件",
                               systemImage: showHidden ? "eye.slash" : "eye")
                     }
-                    Button {
-                        importing = true
-                    } label: {
-                        Label("上传文件到当前目录", systemImage: "square.and.arrow.up")
+                    if !isReadonly {
+                        Button {
+                            importing = true
+                        } label: {
+                            Label("上传文件到当前目录", systemImage: "square.and.arrow.up")
+                        }
+                        .disabled(listing == nil || busy)
                     }
-                    .disabled(listing == nil || busy)
-                    if source.isMuse {
+                    if source.isMuse && !isReadonly {
                         Button {
                             mkdirText = ""
                             mkdirPresented = true
@@ -289,6 +294,8 @@ struct FilesView: View {
         }
     }
 
+    private var isReadonly: Bool { listing?.readonly == true }
+
     private var currentDirLabel: String {
         guard let path = listing?.path, !path.isEmpty else { return "根目录" }
         return path
@@ -348,14 +355,16 @@ struct FilesView: View {
             }
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) {
-                deleteEntry = entry
-            } label: { Label("删除", systemImage: "trash") }
-            Button {
-                renameText = entry.name
-                renameEntry = entry
-            } label: { Label("改名", systemImage: "pencil") }
-            .tint(.orange)
+            if !isReadonly {
+                Button(role: .destructive) {
+                    deleteEntry = entry
+                } label: { Label("删除", systemImage: "trash") }
+                Button {
+                    renameText = entry.name
+                    renameEntry = entry
+                } label: { Label("改名", systemImage: "pencil") }
+                .tint(.orange)
+            }
             if !entry.isDirectory {
                 Button {
                     Task { await download(entry) }

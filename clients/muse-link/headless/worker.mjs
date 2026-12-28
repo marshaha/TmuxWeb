@@ -22,6 +22,12 @@
 //          or      {type:"widget_respond", chat_id, widget_id,
 //                     option_index, assistant_message_id?,
 //                     credential, ingress_host, proxy?}
+//          or      {type:"files_list", session_id?, directory?,
+//                     credential, ingress_host, proxy?}
+//          or      {type:"files_stat", path, credential,
+//                     ingress_host, proxy?}
+//          or      {type:"files_read", path, max_bytes?,
+//                     credential, ingress_host, proxy?}
 //   stdout lines:    {type:"sent"}                 -- prompt accepted
 //                    {type:"delta", text}          -- reply increment
 //                    {type:"done", text}           -- final reply
@@ -34,6 +40,15 @@
 //                     option widgets ride structured in widgets.
 //                    {type:"widget_result", status, selected_text,
 //                     option_index, widget_id}
+//                    {type:"files_list_result", directory, missing,
+//                     entries:[{name, path, type, size,
+//                     modified_at, read_only}]}
+//                    {type:"files_stat_result", path, name,
+//                     kind:"dir"|"file", size, modified_ms,
+//                     read_only}
+//                    {type:"files_read_chunk", offset, data_base64}
+//                     (<=512KiB raw per line) then
+//                    {type:"files_read_result", path, size}
 //                    {type:"error", phase, code, error}
 // list/history never send a prompt, so their failures are always
 // phase "pre_send".  Credentials arrive on stdin only and are never
@@ -663,6 +678,176 @@ export async function runHistory(request, coreFactory,
   }
 }
 
+// -- account workspace files (read-only; failures always pre_send) --
+// fs.list/fs.read/fs.stat on the account VM (wire shapes verified
+// live 2026-12-28; see vendor/muse-side-chat.js).  User-facing taps,
+// so connect gets the send-depth retry; the list RPC itself is an
+// idempotent read and also retries transient failures, while a
+// chunked read never replays (chunks already emitted would dup).
+export const FILES_READ_MAX_BYTES = 64 * 1024 * 1024;
+const FILES_CHUNK_EMIT_BYTES = 512 * 1024;
+
+function filesErrorCode(error, fallback) {
+  if (error?.httpStatus === 404) return "not_found";
+  if (error?.httpStatus === 400) return "invalid_params";
+  if (error?.httpStatus === 413
+      || error?.code === "MUSE_FILE_TOO_LARGE") return "too_large";
+  return error?.code || fallback;
+}
+
+function failFiles(error, fallback) {
+  if (isTransientConnectError(error)) {
+    failConnect("connect_failed", error);
+  } else {
+    fail("pre_send", filesErrorCode(error, fallback),
+         error?.message || error,
+         error?.httpStatus ? { http_status: error.httpStatus } : {});
+  }
+}
+
+export function normalizeFileEntries(entries) {
+  const rows = [];
+  for (const entry of entries || []) {
+    if (!entry || typeof entry.name !== "string"
+        || typeof entry.path !== "string") continue;
+    rows.push({
+      name: entry.name, path: entry.path,
+      type: entry.type === "dir" ? "dir" : "file",
+      size: Number.isSafeInteger(entry.size) && entry.size >= 0
+        ? entry.size : 0,
+      modified_at: typeof entry.modifiedAt === "string"
+        ? entry.modifiedAt : null,
+      read_only: entry.readOnly === true,
+    });
+  }
+  return rows;
+}
+
+export async function runFilesList(request, coreFactory,
+                                   sleep = defaultSleep) {
+  const sessionId = request.session_id;
+  const directory = request.directory;
+  if ((sessionId !== undefined
+        && (typeof sessionId !== "string" || !sessionId.trim()))
+      || (directory !== undefined
+        && (typeof directory !== "string" || !directory.trim()))) {
+    fail("pre_send", "bad_request",
+         "files_list 的 session_id/directory 必须是非空字符串");
+    return 2;
+  }
+  let client;
+  try {
+    client = await connectClient(
+      request, coreFactory, sleep, SEND_CONNECT_ATTEMPTS);
+    if (typeof client.listGeneratedFiles !== "function") {
+      fail("pre_send", "files_unsupported",
+           "headless core 不支持账号文件列表");
+      await closeQuietly(client);
+      return 2;
+    }
+    const result = await withTransientRetry(
+      () => client.listGeneratedFiles({
+        ...(sessionId ? { sessionId } : {}),
+        ...(directory ? { directory } : {}),
+      }), sleep);
+    emit({ type: "files_list_result",
+           directory: result.directory,
+           missing: result.missing === true,
+           entries: normalizeFileEntries(result.entries) });
+    await closeQuietly(client);
+    return 0;
+  } catch (error) {
+    failFiles(error, "files_list_failed");
+    await closeQuietly(client);
+    return 2;
+  }
+}
+
+export async function runFilesStat(request, coreFactory,
+                                   sleep = defaultSleep) {
+  const path = request.path;
+  if (typeof path !== "string" || !path.trim()) {
+    fail("pre_send", "bad_request", "files_stat 需要 path");
+    return 2;
+  }
+  let client;
+  try {
+    client = await connectClient(
+      request, coreFactory, sleep, SEND_CONNECT_ATTEMPTS);
+    if (typeof client.statWorkspaceFile !== "function") {
+      fail("pre_send", "files_unsupported",
+           "headless core 不支持账号文件 stat");
+      await closeQuietly(client);
+      return 2;
+    }
+    const result = await withTransientRetry(
+      () => client.statWorkspaceFile(path), sleep);
+    emit({ type: "files_stat_result", path: result.path,
+           name: result.name,
+           kind: result.type === "dir" ? "dir" : "file",
+           size: result.size,
+           modified_ms: result.modifiedMs ?? null,
+           read_only: result.readOnly === true });
+    await closeQuietly(client);
+    return 0;
+  } catch (error) {
+    failFiles(error, "files_stat_failed");
+    await closeQuietly(client);
+    return 2;
+  }
+}
+
+export async function runFilesRead(request, coreFactory,
+                                   sleep = defaultSleep) {
+  const path = request.path;
+  const maxBytes = request.max_bytes ?? FILES_READ_MAX_BYTES;
+  if (typeof path !== "string" || !path.trim()
+      || !Number.isSafeInteger(maxBytes) || maxBytes < 0
+      || maxBytes > FILES_READ_MAX_BYTES) {
+    fail("pre_send", "bad_request",
+         `files_read 需要 path，max_bytes 上限 ${FILES_READ_MAX_BYTES}`);
+    return 2;
+  }
+  let client;
+  try {
+    client = await connectClient(
+      request, coreFactory, sleep, SEND_CONNECT_ATTEMPTS);
+    if (typeof client.readWorkspaceFile !== "function") {
+      fail("pre_send", "files_unsupported",
+           "headless core 不支持账号文件读取");
+      await closeQuietly(client);
+      return 2;
+    }
+    // Emit in <=512KiB lines: the server's worker reader caps a
+    // line at 16MiB, and a whole-file base64 line would blow it
+    // (and pin the file twice in memory on both sides).
+    let emitted = 0;
+    const bytes = await client.readWorkspaceFile(path, {
+      maxBytes,
+      onChunk(chunk, offset) {
+        for (let at = 0; at < chunk.length;
+             at += FILES_CHUNK_EMIT_BYTES) {
+          const part = chunk.subarray(
+            at, Math.min(at + FILES_CHUNK_EMIT_BYTES, chunk.length));
+          emit({ type: "files_read_chunk", offset: offset + at,
+                 data_base64: Buffer.from(
+                   part.buffer, part.byteOffset,
+                   part.byteLength).toString("base64") });
+          emitted += part.length;
+        }
+      },
+    });
+    emit({ type: "files_read_result", path,
+           size: bytes.length, emitted });
+    await closeQuietly(client);
+    return 0;
+  } catch (error) {
+    failFiles(error, "files_read_failed");
+    await closeQuietly(client);
+    return 2;
+  }
+}
+
 export async function runWidgetRespond(request, coreFactory,
                               sleep = defaultSleep) {
   const chatId = request.chat_id;
@@ -875,6 +1060,12 @@ async function main() {
     code = await runApprovalDecide(request, factory);
   } else if (request.type === "widget_respond") {
     code = await runWidgetRespond(request, factory);
+  } else if (request.type === "files_list") {
+    code = await runFilesList(request, factory);
+  } else if (request.type === "files_stat") {
+    code = await runFilesStat(request, factory);
+  } else if (request.type === "files_read") {
+    code = await runFilesRead(request, factory);
   } else if (request.type === "send" || request.type === undefined) {
     code = await runSend(request, factory);
   } else {

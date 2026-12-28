@@ -230,7 +230,7 @@ class AccountSidebarTest(TestCase):
                     ("account", "personal", True, "个人"))
                 self.assertTrue(item["capabilities"]["interrupt"])
                 self.assertTrue(item["capabilities"]["attachments"])
-                self.assertFalse(item["capabilities"]["files"])
+                self.assertTrue(item["capabilities"]["files"])
                 self.assertFalse(item["capabilities"]["terminal"])
 
             hosts = self.hosts(client)

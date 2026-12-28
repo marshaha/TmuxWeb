@@ -574,6 +574,213 @@
       return chats.filter((session) => session.is_primary === false);
     }
 
+    // -- account workspace files (fs.list / fs.read / fs.stat) -------
+    // Wire shapes verified against a live account VM (2026-12-28):
+    //   fs.list {path} -> {path, entries: [{name,
+    //     type: "directory"|"file", size? (files), modifiedAt (ISO),
+    //     read_only}]}; a missing directory is HTTP 404 not_found,
+    //     absolute paths HTTP 400.  GET is ACL-refused; POST only.
+    //   fs.read {path, offset, len} -> {path: "/workspace/...",
+    //     offset (clamped to size), len (actual), eof, data_base64,
+    //     text? (UTF-8 files), read_only}; one call returns at most
+    //     2 MiB however large len is, so full reads chunk by offset
+    //     until eof.  Missing file 404, directory/traversal 400.
+    //   fs.stat {path} -> {kind: "dir"|"file", size, modified_ms,
+    //     path: "/workspace/...", read_only}.
+    // Paths are jailed client-side to workspace/ as defence in
+    // depth; the VM re-jails on its side.
+    const FILE_READ_CHUNK = 2 * 1024 * 1024;
+    const FILE_READ_MAX = 512 * 1024 * 1024;
+
+    function normalizeWorkspacePath(value, name = "path") {
+      assertNonEmptyString(value, name);
+      if (/[\0-\x1f\x7f\\?#]/.test(value)) {
+        const error = new Error(`${name} 无效`);
+        error.code = "MUSE_FILE_PATH_INVALID";
+        throw error;
+      }
+      const normalized = value.replace(/^\/+/, "").replace(/\/+$/, "");
+      if ((normalized !== "workspace"
+            && !normalized.startsWith("workspace/"))
+          || normalized.split("/").some(
+            (part) => !part || part === "." || part === "..")) {
+        const error = new Error(`${name} 必须是 workspace/ 下的规范路径`);
+        error.code = "MUSE_FILE_PATH_INVALID";
+        throw error;
+      }
+      return normalized;
+    }
+
+    function fileEntry(raw, directory) {
+      if (!raw || typeof raw !== "object"
+          || typeof raw.name !== "string" || !raw.name
+          || raw.name.includes("/")) {
+        return null;
+      }
+      const isDir = raw.type === "directory" || raw.type === "dir";
+      return {
+        name: raw.name,
+        path: `${directory}/${raw.name}`,
+        type: isDir ? "dir" : "file",
+        size: Number.isSafeInteger(raw.size) && raw.size >= 0
+          ? raw.size : 0,
+        modifiedAt: typeof raw.modifiedAt === "string"
+          ? raw.modifiedAt : null,
+        readOnly: raw.read_only === true,
+      };
+    }
+
+    // Generated-file listing: with a sessionId the default directory
+    // is that side chat's generated-files dir
+    // (workspace/side-chats/<sessionId>); an explicit directory
+    // (any workspace/ path) wins, and neither means workspace/.
+    // A session that generated nothing has no such directory
+    // upstream (404) -- that is an empty listing, not an error,
+    // but only for the implicit session directory: an explicit
+    // directory that is missing stays a 404 so typos surface.
+    async function listGeneratedFiles(options = {}) {
+      assertObject(options, "options");
+      const { sessionId, directory, requestOptions } = options;
+      if (sessionId !== undefined) {
+        assertNonEmptyString(sessionId, "sessionId");
+        if (/[\0-\x1f\x7f\\/]/.test(sessionId)) {
+          const error = new Error("sessionId 无效");
+          error.code = "MUSE_FILE_PATH_INVALID";
+          throw error;
+        }
+      }
+      if (requestOptions !== undefined) {
+        assertObject(requestOptions, "options.requestOptions");
+      }
+      const implicit = directory === undefined && sessionId !== undefined;
+      const dir = normalizeWorkspacePath(
+        directory ?? (sessionId !== undefined
+          ? `workspace/side-chats/${sessionId}` : "workspace"),
+        "directory");
+      const { gateway } = await getContext();
+      let result;
+      try {
+        result = await gateway.sendRequest(
+          "fs.list", { path: dir }, requestOptions);
+      } catch (error) {
+        if (implicit && error?.httpStatus === 404) {
+          return { directory: dir, entries: [], missing: true };
+        }
+        throw error;
+      }
+      if (!Array.isArray(result?.entries)) {
+        const error = new Error("fs.list 响应缺少 entries 数组");
+        error.code = "MUSE_INVALID_FILE_LIST";
+        throw error;
+      }
+      return {
+        directory: dir,
+        entries: result.entries
+          .map((raw) => fileEntry(raw, dir)).filter(Boolean),
+        missing: false,
+      };
+    }
+
+    async function statWorkspaceFile(remotePath, options = {}) {
+      assertObject(options, "options");
+      const { requestOptions } = options;
+      if (requestOptions !== undefined) {
+        assertObject(requestOptions, "options.requestOptions");
+      }
+      const path = normalizeWorkspacePath(remotePath, "remotePath");
+      const { gateway } = await getContext();
+      const result = await gateway.sendRequest(
+        "fs.stat", { path }, requestOptions);
+      return {
+        path,
+        name: path.split("/").pop(),
+        type: result?.kind === "dir" ? "dir" : "file",
+        size: Number.isSafeInteger(result?.size) && result.size >= 0
+          ? result.size : 0,
+        modifiedMs: typeof result?.modified_ms === "number"
+          ? result.modified_ms : null,
+        readOnly: result?.read_only === true,
+      };
+    }
+
+    function decodeBase64(text) {
+      const binary = root.atob(text);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return bytes;
+    }
+
+    // Full binary read, chunked at the VM's 2 MiB per-call cap.
+    // maxBytes defaults to the upstream 512 MiB ceiling; callers
+    // serving HTTP pass a tighter bound.  The size is statted first
+    // so an oversize file fails before any bytes move, and every
+    // chunk's offset/len is verified against the request -- a
+    // short or shifted chunk is an error, never silent corruption.
+    // onChunk(bytes, offset) fires per chunk (streaming callers);
+    // the complete Uint8Array is still returned.
+    async function readWorkspaceFile(remotePath, options = {}) {
+      assertObject(options, "options");
+      const {
+        maxBytes = FILE_READ_MAX, requestOptions, onChunk,
+      } = options;
+      if (!Number.isSafeInteger(maxBytes) || maxBytes < 0
+          || maxBytes > FILE_READ_MAX) {
+        throw new TypeError(
+          `maxBytes 必须是 0..${FILE_READ_MAX} 的整数`);
+      }
+      if (requestOptions !== undefined) {
+        assertObject(requestOptions, "options.requestOptions");
+      }
+      if (onChunk !== undefined && typeof onChunk !== "function") {
+        throw new TypeError("onChunk 必须是函数");
+      }
+      const path = normalizeWorkspacePath(remotePath, "remotePath");
+      const stat = await statWorkspaceFile(path, { requestOptions });
+      if (stat.type !== "file") {
+        const error = new Error("path is not a file");
+        error.code = "MUSE_FILE_NOT_FILE";
+        error.httpStatus = 400;
+        throw error;
+      }
+      if (stat.size > maxBytes) {
+        const error = new Error(
+          `文件 ${stat.size} 字节超过上限 ${maxBytes}`);
+        error.code = "MUSE_FILE_TOO_LARGE";
+        error.httpStatus = 413;
+        error.size = stat.size;
+        throw error;
+      }
+      const { gateway } = await getContext();
+      const out = new Uint8Array(stat.size);
+      let offset = 0;
+      while (offset < stat.size) {
+        const len = Math.min(FILE_READ_CHUNK, stat.size - offset);
+        const result = await gateway.sendRequest(
+          "fs.read", { path, offset, len },
+          { maxResponseBytes: 8 * 1024 * 1024, ...requestOptions });
+        const bytes = typeof result?.data_base64 === "string"
+          ? decodeBase64(result.data_base64) : null;
+        if (!bytes || result.offset !== offset
+            || result.len !== bytes.length
+            || bytes.length === 0 || bytes.length > len) {
+          const error = new Error("fs.read 分段响应无效");
+          error.code = "MUSE_INVALID_FILE_READ";
+          throw error;
+        }
+        out.set(bytes, offset);
+        onChunk?.(bytes, offset);
+        offset += bytes.length;
+        if (result.eof && offset < stat.size) {
+          const error = new Error("fs.read 提前 eof，文件可能已变化");
+          error.code = "MUSE_INVALID_FILE_READ";
+          throw error;
+        }
+      }
+      return out;
+    }
+
     async function listApprovals(options = {}) {
       assertObject(options, "options");
       const { pendingOnly = false, requestOptions } = options;
@@ -1004,6 +1211,9 @@
       checkHealth,
       listChats,
       listSideChats,
+      listGeneratedFiles,
+      statWorkspaceFile,
+      readWorkspaceFile,
       listApprovals,
       getApproval,
       decideApproval,
