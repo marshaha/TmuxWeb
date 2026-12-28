@@ -77,8 +77,26 @@ function fail(phase, code, error, extra = {}) {
 // prompt with zero retries and the raw English TLS error landed in
 // the bubble).  Retries happen ONLY before sendMessage, so a retry
 // can never double-send; exhaustion stays phase pre_send.
+//
+// 0.185 root-cause pass (2026-12-28, retry-3 exhausted then manual
+// resend worked): the muse.ai/metaaivm.com DOMAIN-SUFFIX->GPT
+// rules never matched -- an earlier RuleSet(ProxyGFW) sent both to
+// PROXY[us_t0], whose hysteria2 server dial timed out at exactly
+// 5.03s on ~65% of fresh connections (curl 2/10 muse.ai, 4/10
+// ingress; mihomo log "dial PROXY ... context deadline exceeded";
+// CONNECT itself answers 200 immediately, so the client sees TLS
+// EOF after ClientHello).  Per-attempt success p~=0.35 makes
+// 3 attempts fail-all ~27% of sends; user-facing sends therefore
+// get 6 attempts (fail-all ~7.5% even on a bad node) while
+// background list/history/probe stay at 3 so a dead node cannot
+// pile up 30s+ sync workers.  Backoff is short because each failed
+// attempt already burns the ~5s dial timeout.  The proxy-side fix
+// (PROXY/GPT selectors moved to a healthy node, 16/16 curl success,
+// TLS 0.65s->0.24s) is operator state, not code; this depth is the
+// guard for the next bad node.
 export const CONNECT_ATTEMPTS = 3;
-const RETRY_BACKOFF_MS = [1000, 2000];
+export const SEND_CONNECT_ATTEMPTS = 6;
+const RETRY_BACKOFF_MS = [300, 600, 1200, 2400, 4000];
 
 const NON_TRANSIENT = /reauth|auth|unauthorized|forbidden|credential|session (?:expired|invalid)|login required|read[-_ ]?only|validation|invalid|bad_request|not[_ ]found|ambiguous|unsupported|ingress|core_missing|permission/i;
 const TRANSIENT_CODE = /^(?:connect_failed|history_failed|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|EHOSTUNREACH|ENETUNREACH|UND_ERR.*|ERR_SOCKET.*|ERR_TLS.*)$/i;
@@ -341,7 +359,7 @@ export async function runSend(request, coreFactory, sleep = defaultSleep) {
         await closeQuietly(candidate);
         throw error;
       }
-    }, sleep);
+    }, sleep, SEND_CONNECT_ATTEMPTS);
   } catch (error) {
     failConnect(error?.code && !isTransientConnectError(error)
       ? error.code : "connect_failed", error);
@@ -355,7 +373,7 @@ export async function runSend(request, coreFactory, sleep = defaultSleep) {
     // the send pre-send).  Every assistant message is new.
   } else try {
     const before = await withTransientRetry(
-      () => client.history(chatId), sleep);
+      () => client.history(chatId), sleep, SEND_CONNECT_ATTEMPTS);
     baseline = new Set((before || []).map((m) => String(m.id)));
   } catch (error) {
     // History unreadable before sending: we could not tell our reply
@@ -447,7 +465,8 @@ export async function runSend(request, coreFactory, sleep = defaultSleep) {
 
 
 async function connectClient(request, coreFactory,
-                             sleep = defaultSleep) {
+                             sleep = defaultSleep,
+                             attempts = CONNECT_ATTEMPTS) {
   // Shared connect for list/history: same ingress whitelist and
   // proxy resolution as send/probe.  Throws {code, message}; the
   // caller turns it into a pre_send error line.
@@ -481,7 +500,7 @@ async function connectClient(request, coreFactory,
       await closeQuietly(client);
       throw error;
     }
-  }, sleep);
+  }, sleep, attempts);
 }
 
 function sessionTitle(session) {
@@ -658,7 +677,7 @@ export async function runWidgetRespond(request, coreFactory,
   }
   let client;
   try {
-    client = await connectClient(request, coreFactory, sleep);
+    client = await connectClient(request, coreFactory, sleep, SEND_CONNECT_ATTEMPTS);
     if (typeof client.respondInteraction !== "function") {
       fail("pre_send", "widget_unsupported",
            "headless core 不支持 widget respond");
@@ -758,7 +777,7 @@ export async function runApprovalDecide(request, coreFactory,
   }
   let client;
   try {
-    client = await connectClient(request, coreFactory, sleep);
+    client = await connectClient(request, coreFactory, sleep, SEND_CONNECT_ATTEMPTS);
     if (typeof client.decideApproval !== "function") {
       fail("pre_send", "approvals_unsupported",
            "headless core 不支持 approval decide");

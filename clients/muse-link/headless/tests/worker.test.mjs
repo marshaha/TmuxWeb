@@ -517,7 +517,7 @@ test("send: first connect TLS failure retries then succeeds", async () => {
     request, factory, async (ms) => { sleeps.push(ms); }));
   assert.equal(code, 0);
   assert.equal(factoryCalls, 2);
-  assert.deepEqual(sleeps.filter((ms) => ms >= 1000), [1000]);
+  assert.deepEqual(sleeps.filter((ms) => ms === 300), [300]);
   assert.equal(events.at(-1).type, "done");
 });
 
@@ -531,12 +531,14 @@ test("send: connect retry exhausted stays pre_send, friendly", async () => {
   const { code, events } = await capture(() => runSend(
     request, factory, async (ms) => { sleeps.push(ms); }));
   assert.equal(code, 2);
-  assert.equal(factoryCalls, 3);
-  assert.deepEqual(sleeps, [1000, 2000]);
+  // 0.185: user-facing sends get 6 attempts (bad proxy node
+  // per-attempt success ~35% made 3 attempts fail-all ~27%).
+  assert.equal(factoryCalls, 6);
+  assert.deepEqual(sleeps, [300, 600, 1200, 2400, 4000]);
   assert.equal(events[0].phase, "pre_send");
   assert.equal(events[0].code, "connect_failed");
-  assert.equal(events[0].attempts, 3);
-  assert.match(events[0].error, /连接 Muse 失败.*已重试 3 次.*消息未发送/);
+  assert.equal(events[0].attempts, 6);
+  assert.match(events[0].error, /连接 Muse 失败.*已重试 6 次.*消息未发送/);
   assert.doesNotMatch(events[0].error, /socket disconnected/);
   assert.match(events[0].detail, /socket disconnected/);
 });
@@ -595,7 +597,7 @@ test("send: history baseline exhausted is pre_send, never sends",
   assert.equal(sent, 0);
   assert.equal(events[0].phase, "pre_send");
   assert.equal(events[0].code, "history_failed");
-  assert.equal(events[0].attempts, 3);
+  assert.equal(events[0].attempts, 6);
   assert.match(events[0].error, /连接 Muse 失败.*消息未发送/);
   assert.doesNotMatch(events[0].error, /VM request/);
 });
@@ -621,4 +623,18 @@ test("history/list: connect retry shared via connectClient",
   assert.equal(code, 0);
   assert.equal(calls, 3);
   assert.equal(events[0].type, "history_result");
+});
+
+test("list: background connect stays 3 attempts (no pile-up)",
+     async () => {
+  let calls = 0;
+  const factory = async () => {
+    calls += 1;
+    throw new Error(TLS_ERROR);
+  };
+  const { code, events } = await capture(() => runList(
+    { type: "list", credential: {} }, factory, noSleep));
+  assert.equal(code, 2);
+  assert.equal(calls, 3);
+  assert.equal(events[0].attempts, 3);
 });
