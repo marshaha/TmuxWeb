@@ -90,6 +90,13 @@
       if (!groups.has(key)) groups.set(key, {kind, label, chats: []});
       groups.get(key).chats.push(chat);
     }
+    // Within a group: last-used first, like the official client
+    // (server sends remote_updated_at; stable for ties/absent).
+    for (const group of groups.values())
+      group.chats = group.chats.map((chat, i) => [chat, i])
+        .sort((a, b) => ((b[0].remote_updated_at || 0)
+          - (a[0].remote_updated_at || 0)) || a[1] - b[1])
+        .map(pair => pair[0]);
     return [...groups.values()].sort((a, b) =>
       (order[a.kind] ?? 3) - (order[b.kind] ?? 3));
   }

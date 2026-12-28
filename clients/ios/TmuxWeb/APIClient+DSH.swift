@@ -165,6 +165,8 @@ struct DSHSession: Decodable, Identifiable, Hashable {
     /// Sidebar hierarchy group (main/side/direct + label).
     var groupKind: String?
     var groupLabel: String?
+    /// Last-used stamp for sidebar order (official client order).
+    var remoteUpdatedAt: Double?
     var capabilities: ChatCapabilities?
     var model: ChatModelLabel?
 
@@ -217,6 +219,7 @@ struct DSHSession: Decodable, Identifiable, Hashable {
         case accountName = "account_name"
         case groupKind = "group_kind"
         case groupLabel = "group_label"
+        case remoteUpdatedAt = "remote_updated_at"
         case capabilities, model
     }
 
@@ -237,6 +240,8 @@ struct DSHSession: Decodable, Identifiable, Hashable {
         accountName = c.flexibleString(forKey: .accountName)
         groupKind = c.flexibleString(forKey: .groupKind)
         groupLabel = c.flexibleString(forKey: .groupLabel)
+        remoteUpdatedAt = try? c.decodeIfPresent(Double.self,
+                                         forKey: .remoteUpdatedAt)
         capabilities = try? c.decode(ChatCapabilities.self,
                                      forKey: .capabilities)
         model = try? c.decode(ChatModelLabel.self, forKey: .model)
