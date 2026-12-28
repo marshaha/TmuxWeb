@@ -444,7 +444,8 @@ color:var(--muted);font-size:11px;cursor:pointer;line-height:1}
   }
 }
 @media (max-width: 760px) {
-  .app .sidebar:not(.open) { box-shadow: none; }
+  .app #sidebar:not(.open) { box-shadow: none; pointer-events: none; }
+  #menu, #chat-corner-menu { touch-action: manipulation; }
 }
 
 .ag-result{padding:2px 9px 4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:12px}

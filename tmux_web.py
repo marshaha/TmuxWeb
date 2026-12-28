@@ -4691,7 +4691,9 @@ def create_app(
         with pane_state_lock:
             fresh_states = pane_state_cache["states"] if time.time() - pane_state_cache["at"] < 45 else []
         turns = {s["id"]: s for s in fresh_states if s.get("status_source") == "session"}
-        can_read_form = "input" in grants["scopes"] and fed_policy.allows("input")
+        policy = fed_policy.read()
+        can_read_form = "input" in grants["scopes"] and policy["input"]
+        can_use_files = "files" in grants["scopes"] and policy["files"]
         for host_id, host_name, panes in groups:
             for pane in panes:
                 raw = pane.get("pane_id") or pane.get("id") or ""
@@ -4701,6 +4703,8 @@ def create_app(
                     continue
                 if not federation.pane_allowed(grants, pane_id):
                     continue
+                # /api/fed/files operates on this node, never on a downstream SSH host.
+                local_files = can_use_files and host_id == "localhost"
                 found.append({
                     "id": pane_id, "number": None, "host": host_name,
                     "pane_fingerprint": pane_aliases.fingerprint(pane),
@@ -4710,6 +4714,8 @@ def create_app(
                     "command": pane.get("command"), "path": pane.get("path"),
                     "active": pane.get("active"), "provider": pane_provider(pane),
                     "capabilities": {"cursor_menu": bool(pane.get("pane_pid")),
+                        "files": local_files,
+                        "attachments": bool(local_files and can_read_form and pane.get("path")),
                         "position": bool(can_read_form and pane.get("pane_pid")),
                         "native_form": native_form_access(pane_provider(pane), host_id == "localhost", pane.get("pane_pid"))
                         if can_read_form else "view"},
@@ -4957,11 +4963,14 @@ def create_app(
         target = Path(directory) / name
         try:
             Path(directory).mkdir(parents=True, exist_ok=True)
-            if total and total > 0:
-                with open(target, "r+b" if target.exists() else "wb") as handle:
-                    handle.seek(offset)
-                    handle.write(body)
-                written = target.stat().st_size
+            if offset < 0 or total < 0 or (total and offset + len(body) > total) or (offset and not total):
+                raise HTTPException(status_code=422, detail="invalid upload range")
+            if total:
+                try:
+                    written = await asyncio.to_thread(tmux.upload_chunk, str(target), body, offset)
+                except UploadOffsetMismatch as exc:
+                    return JSONResponse(status_code=409, content={"offset": exc.offset},
+                                        headers={"X-Upload-Offset": str(exc.offset)})
                 if written < total:
                     return {"status": "partial", "path": str(target), "offset": written,
                             "size": total}
@@ -11903,7 +11912,10 @@ def create_app(
                                         detail=f"file exceeds the upload limit of {upload_limit} bytes")
                 part = os.path.join(directory, f".{token or 'upload'}-{name}.part")
                 try:
-                    written = await asyncio.to_thread(transport.upload_chunk, part, body, offset)
+                    if isinstance(transport, federation.FedTransport):
+                        written = await asyncio.to_thread(transport.upload_chunk, part, body, offset, total)
+                    else:
+                        written = await asyncio.to_thread(transport.upload_chunk, part, body, offset)
                 except UploadOffsetMismatch as exc:
                     # 头部 + body 都给：客户端从哪边读都行
                     return JSONResponse(status_code=409,
@@ -11914,6 +11926,10 @@ def create_app(
                     return {"status": "uploaded", "path": target, "size": written}
                 return {"status": "partial", "path": target, "offset": written, "size": total}
             await asyncio.to_thread(transport.upload_file, target, body)
+        except federation.FederationAccessError as exc:
+            raise HTTPException(403, "子节点未授权文件上传") from exc
+        except federation.FederationError as exc:
+            raise HTTPException(503, "子节点文件上传失败") from exc
         except HTTPException:
             raise
         except (TmuxError, RuntimeError, OSError, ValueError) as exc:

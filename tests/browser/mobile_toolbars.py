@@ -8,6 +8,7 @@ from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tests.test_tmux_web import TmuxWebTests
+from tmux_web import pane_metadata
 
 MODEL = "openai/gpt-5.2-codex-extra-long-model-name"
 WIDTHS = (1440, 1180, 1024, 900, 834, 768, 390)
@@ -179,6 +180,10 @@ def composer(page, width):
     assert sent.value.post_data_json == {"text": "first\nx", "submit": True}
     expect(field).to_have_value("")
     if width == 390:
+        # The compact header keeps the corner menu after a mobile send.
+        page.locator("#chat-corner-menu").tap()
+        expect(page.locator("#sidebar.open")).to_be_visible()
+        page.locator("#sidebar-close").tap()
         expect(page.locator("#menu")).to_be_visible()
 
 
@@ -189,7 +194,7 @@ def main():
         with fixture.client as client, sync_playwright() as pw:
             fixture.login()
             browser = pw.chromium.launch()
-            pane = dict(fixture.tmux.panes[0], provider="codex", command="codex")
+            pane = pane_metadata(dict(fixture.tmux.panes[0], provider="codex", command="codex"))
             buttons = [dict(label=f"插件 {n}", icon="grid", href="/grid", plugin=str(n)) for n in range(10)]
 
             def route(r):

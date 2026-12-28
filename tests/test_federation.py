@@ -428,6 +428,69 @@ class WriteScopeTests(unittest.TestCase):
         self.assertEqual(self.client.post(f"/api/fed/panes/{self.pane}/key",
                                           json={"key": "rm -rf"}, headers=headers).status_code, 422)
 
+    def test_attachment_capability_needs_effective_file_and_input_grants(self):
+        def caps(headers):
+            panes = self.client.get("/api/fed/panes", headers=headers).json()["panes"]
+            return next(p["capabilities"] for p in panes if p["id"] == self.pane)
+        for scopes in (["view"], ["view", "input"], ["view", "files"]):
+            self.assertFalse(caps(self.headers(scopes))["attachments"])
+        full = self.headers(["view", "files", "input"])
+        self.assertTrue(caps(full)["attachments"])
+        for key in ("files", "input"):
+            self.client.post("/api/fed/policy", json={key: False}).raise_for_status()
+            self.assertFalse(caps(full)["attachments"])
+            self.client.post("/api/fed/policy", json={key: True}).raise_for_status()
+
+    def test_federated_composer_chunks_resume_and_publish_only_complete_bytes(self):
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+        from urllib.parse import urlsplit
+
+        headers = self.headers(["view", "files", "input"])
+        parent, nodes, _ = make_client()
+        nodes.add("child", "old", "http://node.invalid", "", "fed_x.y")
+        node = nodes.listing()[0]["id"]
+        child = self.client
+
+        # Keep FedClient serialization and both real upload endpoints. Only replace the wire.
+        def route(req, timeout=None):
+            url = urlsplit(req.full_url)
+            self.assertEqual(url.hostname, "node.invalid")
+            reply = child.request(req.method, url.path + "?" + url.query,
+                                  headers={**headers, "Content-Type":req.get_header("Content-type") or "application/json"},
+                                  content=req.data)
+            if reply.is_error:
+                raise HTTPError(req.full_url, reply.status_code, "test", reply.headers, io.BytesIO(reply.content))
+            return io.BytesIO(reply.content)
+
+        with tempfile.TemporaryDirectory() as tmp, parent, patch("urllib.request.urlopen", route):
+            parent.post("/login", data={"password":"unit-test-admin-password"})
+            url = f"/api/panes/{node}~{self.pane.replace('%', '%25')}/files/upload"
+            dest = Path(tmp) / "upload_files" / "report.bin"
+            chunks = [b"a"*262144, b"b"*262144, b"end"]
+            whole = b"".join(chunks)
+            def put(offset, data):
+                return parent.put(url, params={"name":dest.name, "dir":str(dest.parent), "total":len(whole),
+                                              "offset":offset, "token":"fixture"}, content=data)
+            first = put(0, chunks[0])
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertEqual(first.json()["offset"], len(chunks[0]))
+            self.assertFalse(dest.exists())
+            conflict = put(2, chunks[1])
+            self.assertEqual(conflict.status_code, 409, conflict.text)
+            self.assertEqual(conflict.headers["X-Upload-Offset"], str(len(chunks[0])))
+            second = put(len(chunks[0]), chunks[1])
+            self.assertEqual(second.json()["offset"], len(whole)-3)
+            self.assertFalse(dest.exists())
+            final = put(second.json()["offset"], chunks[2])
+            self.assertEqual(final.status_code, 200, final.text)
+            self.assertEqual(final.json()["status"], "uploaded")
+            self.assertTrue(dest.read_bytes() == whole)
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
+
     def test_files_need_the_files_scope_and_round_trip(self):
         view_only = self.headers(["view"])
         self.assertEqual(self.client.get("/api/fed/files?path=/tmp", headers=view_only).status_code, 403)

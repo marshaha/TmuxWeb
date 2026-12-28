@@ -417,11 +417,36 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function isTouch(){return matchMedia('(pointer:coarse)').matches
       ||(matchMedia('(hover:none)').matches&&navigator.maxTouchPoints>0);}
   function canAutoFocusComposer(){return !isMobile()&&!isTouch();}
-  function openSidebar(){if(isMobile()){$('sidebar').classList.add('open');}else{document.querySelector('.app').classList.remove('sidebar-collapsed');localStorage.setItem('tmux-sidebar-collapsed','0');}}
+  // A closing drawer can still cover both the menu and the composer while
+  // WebKit animates its transform. Release pointer and focus targets immediately.
+  function syncDrawerInteraction(){
+    const drawer=$('sidebar'), mobile=isMobile();
+    const open=drawer.classList.contains('open');
+    drawer.inert=mobile&&!open;
+    for(const id of ['menu','chat-corner-menu']){
+      if(mobile)$(id).setAttribute('aria-expanded',String(open));
+      else $(id).removeAttribute('aria-expanded');
+    }
+  }
+  function setDrawerOpen(open){
+    $('sidebar').classList.toggle('open',open);
+    syncDrawerInteraction();
+  }
+  function openSidebar(){
+    if(isMobile()){
+      restoreChatNavigation();
+      if(keyboardWanted())document.activeElement.blur();
+      if(document.querySelector('.app').classList.contains('mobile-composing'))setComposing(false);
+      setDrawerOpen(true);
+    }else{
+      document.querySelector('.app').classList.remove('sidebar-collapsed');
+      localStorage.setItem('tmux-sidebar-collapsed','0');
+    }
+  }
   function closeSidebar(){
     if(!$('project-editor').hidden)closeProjectEditor(false);
     window.TmuxPanePreview?.hide();
-    if(isMobile()){$('sidebar').classList.remove('open');}else{document.querySelector('.app').classList.add('sidebar-collapsed');localStorage.setItem('tmux-sidebar-collapsed','1');}}
+    if(isMobile()){setDrawerOpen(false);}else{document.querySelector('.app').classList.add('sidebar-collapsed');localStorage.setItem('tmux-sidebar-collapsed','1');}}
   // Terminal sizing. A soft keyboard firing visualViewport/resize/ResizeObserver for ~250ms used to refit and
   // repaint six times, each fit sending a new rows/cols to the PTY (tmux then redraws the whole screen).
   // Now: fit once now (so the box lifts with the keyboard), once when it settles, and only notify the PTY
@@ -6413,7 +6438,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(isFullscreen()){app.classList.remove('page-full');if(document.fullscreenElement)await document.exitFullscreen();}
     else{
       sidebarBeforeFullscreen=app.classList.contains('sidebar-collapsed');
-      if(isMobile())$('sidebar').classList.remove('open');else app.classList.add('sidebar-collapsed');
+      if(isMobile())setDrawerOpen(false);else app.classList.add('sidebar-collapsed');
       fullscreenEntering=true;
       try{if(!app.requestFullscreen)throw new Error('unsupported');await app.requestFullscreen();}catch{app.classList.add('page-full');}
       fullscreenEntering=false;
@@ -7243,8 +7268,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if (document.activeElement === input) input.blur();
     setComposing(false);
   }
-  async function openChatSidebar() {
-    restoreChatNavigation();
+  function openChatSidebar() {
     openSidebar();
     $('sidebar-close').focus({preventScroll:true});
   }
@@ -7292,6 +7316,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
       destination.focus({preventScroll:true});
     }
   };
+  syncDrawerInteraction();
+  window.addEventListener('pageshow',syncDrawerInteraction);
+  matchMedia('(max-width:760px)').addEventListener('change',syncDrawerInteraction);
   window.addEventListener('resize',()=>{handleVisualViewportChange();if(!isMobile()){$('sidebar').classList.remove('open');document.querySelector('.app').classList.remove('mobile-composing','mobile-chat-compact');}fitCapture();scheduleTerminalFit();});if(window.visualViewport){visualViewport.addEventListener('resize',handleVisualViewportChange);visualViewport.addEventListener('scroll',handleVisualViewportChange);}useEditableCapture();setupTerminalControls();setupTerminalInput();setupFiles();setupGitPanel();setupQueueStrip();setupPanePreview();// 侧栏每次进控制台都从会话列表开始：文件面板是"我要看文件"这个动作的结果，不是一个
 // 会跨页面加载记住的偏好。以前这里会读 localStorage，于是你上次开着文件面板，之后每次
 // 进 chat（主页卡片、多窗口、直接链接）侧栏都先弹文件管理，看起来像是随机的。

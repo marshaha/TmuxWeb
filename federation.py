@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from remote_hosts import split_pane_ref
+from remote_hosts import UploadOffsetMismatch, split_pane_ref
 
 LOGGER = logging.getLogger(__name__)
 
@@ -644,6 +644,10 @@ class FedClient:
                 if "1010" in detail:
                     detail += "（Cloudflare 把这类请求当成机器人封了：换成 tailnet/局域网地址直连，或让对面放行）"
                 errors.append(f"{base}: HTTP {exc.code} {detail}")
+                if exc.code == 409 and path.startswith("/api/fed/files/upload?"):
+                    if exc.headers and exc.headers.get("X-Upload-Offset", "").isdigit():
+                        raise UploadOffsetMismatch(exc.headers["X-Upload-Offset"]) from exc
+                    raise FederationError("子节点未返回上传偏移") from exc
                 if once and exc.code == 409:
                     raise FederationConflict("子节点的选项已变化，请重新选择") from exc
                 if exc.code in (401, 403):
@@ -1041,10 +1045,15 @@ class FedTransport:
             raise FederationError(f"文件超过上限（{len(payload)} > {max_bytes} 字节）")
         return payload
 
-    def upload_chunk(self, part: str, data: bytes, offset: int) -> int:
+    def upload_chunk(self, part: str, data: bytes, offset: int, total: int = 0) -> int:
         directory, name = os.path.split(part)
-        answer = self.client.upload(directory or "/tmp", name, data, offset=offset)
-        return int(answer.get("offset") or answer.get("size") or 0)
+        # total=0 selects whole-file replacement on the child, even at a nonzero offset.
+        end = offset + len(data)
+        answer = self.client.upload(directory or "/tmp", name, data, offset=offset, total=total or end)
+        written = answer.get("offset", answer.get("size"))
+        if written != end:
+            raise FederationError("子节点未确认完整分块")
+        return written
 
     def finish_upload(self, part: str, path: str) -> None:
         self.client.rename(part, os.path.basename(path))
