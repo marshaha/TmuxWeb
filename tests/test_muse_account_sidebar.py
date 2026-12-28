@@ -309,6 +309,54 @@ class AccountSidebarTest(TestCase):
                 plugin.sessions[sid_a]["remote_updated_at"], 2000)
 
 
+    def test_manual_refresh_list_only_sync(self):
+        # Sidebar refresh (0.187.0): history=0 lists new side chats
+        # fast without importing history; a later full sync imports.
+        with self.app() as (client, _):
+            self.create_account(client)
+            self.enable(client, "personal")
+            self.write_state({
+                "sessions": [{"session_id": "new-1", "title": "新侧聊",
+                              "updated_at": 5000}],
+                "histories": {"new-1": [
+                    {"id": "u1", "role": "user", "text": "在吗",
+                     "at": 4900}]}})
+            response = client.post(
+                "/api/muse/accounts/personal/sync?history=0",
+                json={}, headers=CHAT)
+            self.assertEqual(response.status_code, 200, response.text)
+            result = response.json()
+            self.assertEqual(
+                (result["created"], result["history_imported"],
+                 result["history_deferred"]), (1, 0, 1))
+            sessions = self.hosts(client)["muse-account:personal"]["chat_sessions"]
+            self.assertEqual([s["remote_chat_id"] for s in sessions],
+                             ["new-1"])
+            sid = result["items"][0]["id"]
+            # No history worker call during the list-only refresh;
+            # opening the chat imports on demand.
+            self.assertEqual(self.worker_log("history"), [])
+            self.assertEqual(
+                [m["text"] for m in
+                 self.history_texts(client, sid)["messages"]], ["在吗"])
+            full = self.sync(client)
+            self.assertEqual(full["created"], 0)
+            # Static contract: both Web sidebars + iOS wire the
+            # refresh button to the forced sync (no漏面).
+            root = Path(__file__).resolve().parent.parent
+            for rel in ("web/assets/shell.js",
+                        "web/assets/console-app.js"):
+                text = (root / rel).read_text(encoding="utf-8")
+                self.assertIn("data-muse-refresh-account", text, rel)
+                self.assertIn("/sync?history=0", text, rel)
+            ios = (root / "clients/ios/TmuxWeb/APIClient+MuseAccounts.swift"
+                   ).read_text(encoding="utf-8")
+            self.assertIn("func syncMuseAccount", ios)
+            self.assertIn("/sync?history=0", ios)
+            root_view = (root / "clients/ios/TmuxWeb/Views/RootView.swift"
+                         ).read_text(encoding="utf-8")
+            self.assertIn("syncMuseAccount(id: accountId)", root_view)
+
     def test_main_chat_listed_first_with_group_labels(self):
         with self.app() as (client, _):
             self.create_account(client)

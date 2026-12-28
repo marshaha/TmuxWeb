@@ -250,7 +250,8 @@
         + ` title="刷新这台主机" aria-label="刷新主机"><svg class="ico"><use href="#i-refresh"/></svg></button>`;
       const museEdit = isMuseAccountHost(host)
         ? `<button class="trefresh" type="button" data-muse-edit-account="${esc(museAccountIdOf(host))}" title="编辑账号 ${esc(host.name || '')}" aria-label="编辑账号"><svg class="ico" aria-hidden="true"><use href="#i-pencil"/></svg></button>` : '';
-      const museTail = museEdit + `<button class="trefresh" type="button" data-muse-new="${esc(host.id)}" data-muse-id="${esc(museIdOf(host))}" data-muse-account-id="${esc(museAccountIdOf(host))}" data-muse-name="${esc(host.name || 'Muse')}" title="在 ${esc(host.name || 'Muse')} 新建对话" aria-label="在 ${esc(host.name || 'Muse')} 新建对话"><span aria-hidden="true">+</span></button>`;
+      const museRefresh = isMuseAccountHost(host) ? `<button class="trefresh" type="button" data-muse-refresh-account="${esc(museAccountIdOf(host))}" title="刷新 ${esc(host.name || '')} 的 Side Chat 列表" aria-label="刷新 Side Chat 列表"><svg class="ico"><use href="#i-refresh"/></svg></button>` : '';
+      const museTail = museRefresh + museEdit + `<button class="trefresh" type="button" data-muse-new="${esc(host.id)}" data-muse-id="${esc(museIdOf(host))}" data-muse-account-id="${esc(museAccountIdOf(host))}" data-muse-name="${esc(host.name || 'Muse')}" title="在 ${esc(host.name || 'Muse')} 新建对话" aria-label="在 ${esc(host.name || 'Muse')} 新建对话"><span aria-hidden="true">+</span></button>`;
       const museIcon = (host.icon === 'muse' || isMuseAccountHost(host))
         ? `<span class="muse-host-icon" role="img" aria-label="Muse 账号" title="Muse 账号">${MUSE_ICON_SVG}</span>` : '';
       return treeDetails(host.id, host.name || host.id, () => sessionRows(host,hostBudget), (host.panes || []).length+(host.chat_sessions||[]).length, 0, isMuseHost(host)?museTail:host.kind==='chat'?'':tail, false, museIcon);
@@ -623,6 +624,8 @@
         })();
         return;
       }
+      const museRefresh = event.target.closest('[data-muse-refresh-account]');
+      if (museRefresh) { event.preventDefault(); event.stopPropagation(); refreshMuseAccount(museRefresh.dataset.museRefreshAccount, museRefresh); return; }
       const refresh = event.target.closest('[data-refresh-host]');
       if (refresh) { event.preventDefault(); event.stopPropagation(); refreshHost(refresh.dataset.refreshHost, refresh); return; }
       const row = event.target.closest('[data-pane]');
@@ -690,6 +693,17 @@
       syncCollapsed(collapsed);
     }
     window.addEventListener('resize', () => syncCollapsed(state.collapsed));
+  }
+
+  async function refreshMuseAccount(accountId, button) {
+    if (!accountId || button?.classList.contains('busy')) return;
+    button?.classList.add('busy');
+    try {
+      const r = await api(`/api/muse/accounts/${encodeURIComponent(accountId)}/sync?history=0`, {method: 'POST'});
+      await loadHosts();
+      toast(r.created ? `已刷新，新增 ${r.created} 个对话` : '已刷新');
+    } catch (error) { toast('刷新失败：' + error.message, 4200); }
+    finally { button?.classList.remove('busy'); }
   }
 
   async function refreshHost(hostId, button) {

@@ -1330,7 +1330,8 @@ class MuseLink(Plugin):
             return {"account": row, "probe": result}
 
         @ctx.app.post("/api/muse/accounts/{account_id}/sync")
-        async def accounts_sync(request: Request, account_id: str):
+        async def accounts_sync(request: Request, account_id: str,
+                                history: int = 1):
             """Sync this account's side-chat list into local session
             rows (upsert by remote_chat_id, remote title wins) and
             import history for new/changed chats.  Manual sync
@@ -1338,7 +1339,8 @@ class MuseLink(Plugin):
             chat_write(request)
             account_or_404(account_id)
             self.loop = asyncio.get_running_loop()
-            result = await self._sync_account(account_id)
+            result = await self._sync_account(
+                account_id, import_history=bool(history))
             self._audit("account.synced",
                         muse_id=(self.accounts.row(account_id)
                                  or {}).get("muse_id"),
@@ -2429,7 +2431,7 @@ class MuseLink(Plugin):
                 return row
         return None
 
-    async def _sync_account(self, account_id):
+    async def _sync_account(self, account_id, import_history=True):
         """List-sync one account: upsert rows, import new history."""
         lock = self.account_sync_locks.setdefault(
             account_id, asyncio.Lock())
@@ -2535,7 +2537,8 @@ class MuseLink(Plugin):
                 # or failed chats keep their old stamp, so the next
                 # sync retries them (opening one imports on demand).
                 cap = int(self._config_float(
-                    "account_history_import_per_sync", 20, 1, 1000))
+                    "account_history_import_per_sync", 20, 1, 1000)) \
+                    if import_history else 0
                 changed.sort(
                     key=lambda pair: pair[0].get("remote_updated_at")
                     or 0, reverse=True)

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.187.0
+
+- 侧边栏 Muse 账号刷新按钮（真机：新 side chat 没 list 在上面）：根因是账号列表同步靠 60s 节流的后台 sync 驱动，Web 侧边栏 Muse 行只有编辑+新建、没有刷新按钮，iOS 刷新按钮只拉 /api/hosts 不强制同步。Web 两面（shell/console）Muse 账号行新增刷新按钮，iOS 刷新按钮对账号行先强制 list-sync 再拉 hosts（带转圈防重复点）；sync 端点新增 `?history=0` 快速模式只拉列表不导入历史（新对话立即上侧边栏，历史打开时/下轮后台同步补），按钮回报新增个数，失败明示。静态契约回归断言三面都接线防漏面。
+
 ## 0.186.0
 
 - Muse 账号文件下载（list/show/download）：此前只有 daemon 虚拟会话有文件管理，账号（headless side/main chat）生成的文件在 TmuxWeb 里看不到下不了。先在 robo 用已配置账号实测协议（凭据只走 stdin、只看元数据）：Noise 网关 `POST /fs/list {path}`→`{path,entries:[{name,type:"directory"|"file",size?,modifiedAt,read_only}]}`、`POST /fs/read {path,offset,len}`→`{path,offset,len,eof,data_base64,read_only}`（单次上限 2MiB、offset 越界钳制、不存在 404、目录/穿越/绝对路径 400；GET /fs/list 被 ACL 拒 403），`workspace/side-chats/<sessionId>` 确有生成文件。实现：网关加 fs.list/fs.read 路由；vendor 客户端 `listGeneratedFiles({sessionId,directory})`（默认该会话生成目录、隐式目录不存在回空列表）/`statWorkspaceFile`/`readWorkspaceFile`（2MiB 分段拼完整、逐段校验 offset/len、默认上限 512MiB）；worker 加 files_list/files_stat/files_read（≤512KiB 分片 emit、错误分型 not_found/invalid_params/too_large、全 pre_send、连接重试 6 次）；服务端账号网关 `GET /api/muse/accounts/{id}/files?session_id=&directory=` + `.../files/stat|show|download?path=`（show inline、download attachment、路径 jail 只允许 workspace/、单文件上限 64MiB、list/read 打日志）；账号会话 caps.files 打开，复用既有会话文件 UI 只读浏览（根=该会话生成目录、无生成回退 workspace 根，listing 带 readonly，Web/iOS 藏上传/新建/改名/删除/勾选，服务端写端点 501 兜底），静态契约回归防漏面。
