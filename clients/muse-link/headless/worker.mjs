@@ -586,6 +586,7 @@ function sessionStamp(session, keys) {
 
 export function normalizeSessions(sessions) {
   const rows = [];
+  let order = 0;
   const seen = new Set();
   for (const session of sessions || []) {
     if (!session || typeof session !== "object") continue;
@@ -593,6 +594,7 @@ export function normalizeSessions(sessions) {
     if (typeof id !== "string" || !id.trim() || seen.has(id)) continue;
     seen.add(id);
     const row = { session_id: id, title: sessionTitle(session),
+      order: order++,
       kind: session.is_primary === true ? "main" : "side" };
     // Read-only (peer) chats: can_send_messages=false upstream.
     // Surface it so the server/UI can mark the row and block sends
@@ -612,6 +614,8 @@ export function normalizeSessions(sessions) {
       ["created_at", "createdAt", "created"]);
     const updated = sessionStamp(session,
       ["updated_at", "updatedAt", "last_message_at", "lastMessageAt",
+       "last_activity_at", "lastActivityAt", "last_active_at",
+       "lastActiveAt", "last_used_at", "lastUsedAt", "activity_at",
        "modified_at", "modifiedAt"]);
     if (created !== undefined) row.created_at = created;
     if (updated !== undefined) row.updated_at = updated;

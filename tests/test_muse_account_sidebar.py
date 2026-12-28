@@ -309,6 +309,45 @@ class AccountSidebarTest(TestCase):
                 plugin.sessions[sid_a]["remote_updated_at"], 2000)
 
 
+    def test_side_chats_sorted_by_last_used(self):
+        # Official client order = last used first.  Stamps win;
+        # equal/missing stamps fall back to upstream list order.
+        with self.app() as (client, _):
+            self.create_account(client)
+            self.enable(client, "personal")
+            self.write_state({
+                "sessions": [
+                    {"session_id": "main-1", "title": "主聊",
+                     "kind": "main", "updated_at": 100, "order": 0},
+                    {"session_id": "old", "title": "旧",
+                     "updated_at": 1000, "order": 2},
+                    {"session_id": "new", "title": "新",
+                     "updated_at": 3000, "order": 1},
+                    {"session_id": "nostamp-a", "title": "无戳甲",
+                     "order": 3},
+                    {"session_id": "nostamp-b", "title": "无戳乙",
+                     "order": 4}],
+                "histories": {}})
+            self.sync(client)
+            sessions = self.hosts(client)["muse-account:personal"][
+                "chat_sessions"]
+            self.assertEqual(
+                [s["remote_chat_id"] for s in sessions],
+                ["main-1", "new", "old", "nostamp-a", "nostamp-b"])
+            # Reorder upstream with no stamps: order follows.
+            state = self.read_state()
+            for row in state["sessions"]:
+                row.pop("updated_at", None)
+            state["sessions"][3]["order"] = 4
+            state["sessions"][4]["order"] = 3
+            self.write_state(state)
+            self.sync(client)
+            sessions = self.hosts(client)["muse-account:personal"][
+                "chat_sessions"]
+            self.assertEqual(
+                [s["remote_chat_id"] for s in sessions][-2:],
+                ["nostamp-b", "nostamp-a"])
+
     def test_manual_refresh_list_only_sync(self):
         # Sidebar refresh (0.187.0): history=0 lists new side chats
         # fast without importing history; a later full sync imports.

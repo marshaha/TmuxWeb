@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.193.0
+
+- Muse side chat 排序与官方客户端一致（按最后使用时间）：worker 保留上游 sessions.list 顺序（order）并补 last_activity/last_used 等时间戳别名；服务端侧边栏主聊置顶、其余按 remote_updated_at 降序、同戳/无戳按上游顺序；本地发送即 bump 最后使用时间，不等下次同步。Web/iOS 保序渲染无需改。
+
 ## 0.192.0
 
 - Muse 文件交付真根因修复（0.190 只处理正文 sandbox 链接，真机 Gnoix IPA 仍只显示文件名）：live history 实证文件交付是独立 `delta.presentation` 事件，`payload.kind=file`、`data.file.path=sandbox://workspace/...`，display_text 只有裸文件名。worker 新增 extractFiles 提取结构化 files（history 行 + send done 帧，fallback_text 兜底），服务端 sanitize 后合并进 remote_files 并清除裸文件名文本，存量消息下次 sync 原地补 chip。
