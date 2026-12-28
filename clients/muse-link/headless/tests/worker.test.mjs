@@ -159,7 +159,7 @@ test("list normalizes sessions and drops junk rows", async () => {
         { session_id: "main-1", title: "主聊", is_primary: true,
           is_thread: false, updated_at: 200 },
         { session_id: "side-a", title: "甲", updated_at: 123 },
-        { id: "side-b", name: "乙" },
+        { id: "side-b", name: "乙", last_activity_at: 456 },
         { session_id: "peer-1", title: "对等", can_send_messages: false,
           read_only_reason: "peer", channel: "peer" },
         { session_id: "side-a", title: "重复" },
@@ -174,12 +174,13 @@ test("list normalizes sessions and drops junk rows", async () => {
   assert.equal(code, 0);
   assert.equal(events[0].type, "list_result");
   assert.deepEqual(events[0].sessions, [
-    { session_id: "main-1", title: "主聊", kind: "main",
+    { session_id: "main-1", title: "主聊", order: 0, kind: "main",
       updated_at: 200 },
-    { session_id: "side-a", title: "甲", kind: "side",
+    { session_id: "side-a", title: "甲", order: 1, kind: "side",
       updated_at: 123 },
-    { session_id: "side-b", title: "乙", kind: "side" },
-    { session_id: "peer-1", title: "对等", kind: "side",
+    { session_id: "side-b", title: "乙", order: 2, kind: "side",
+      updated_at: 456 },
+    { session_id: "peer-1", title: "对等", order: 3, kind: "side",
       can_send_messages: false, read_only: true,
       read_only_reason: "peer", channel: "peer" },
   ]);

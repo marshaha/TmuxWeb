@@ -2589,7 +2589,10 @@ class MuseLink(Plugin):
                                 or item.get("can_send_messages") is False),
                             remote_read_only_reason=(
                                 str(item.get("read_only_reason") or "")
-                                [:120] or None))
+                                [:120] or None),
+                            remote_order=(item.get("order")
+                                          if isinstance(item.get("order"),
+                                                        int) else None))
                         created += 1
                         changed.append((row, None))
                         continue
@@ -2620,6 +2623,10 @@ class MuseLink(Plugin):
                     muse_id = self._account_muse_id(account)
                     if row["muse_id"] != muse_id:
                         row["muse_id"] = muse_id
+                        dirty = True
+                    if isinstance(item.get("order"), int) \
+                            and row.get("remote_order") != item["order"]:
+                        row["remote_order"] = item["order"]
                         dirty = True
                     old_stamp = row.get("remote_updated_at")
                     stamp_changed = stamp is not None and (
@@ -3270,6 +3277,13 @@ class MuseLink(Plugin):
 
     async def _run_account_send(self, entry):
         sid = entry["session"]
+        row = self.sessions.get(sid)
+        if row is not None:
+            # Last-used ordering: a local send makes this chat the
+            # most recent, matching the official client, even
+            # before the next account sync brings a remote stamp.
+            row["remote_updated_at"] = max(
+                float(row.get("remote_updated_at") or 0), time.time())
         try:
             lock = self.account_session_locks.setdefault(
                 sid, asyncio.Lock())
@@ -4298,7 +4312,8 @@ class MuseLink(Plugin):
                         remote_created=False, account_name=None,
                         remote_updated_at=None, remote_kind=None,
                         remote_read_only=False,
-                        remote_read_only_reason=None):
+                        remote_read_only_reason=None,
+                        remote_order=None):
         row = {"id": sid, "muse_id": muse_id, "title": title[:TITLE_MAX],
                "created": time.time(), "archived": False, "running": False,
                "channel_id": channel_id, "shared": True,
@@ -4309,7 +4324,8 @@ class MuseLink(Plugin):
                "remote_updated_at": remote_updated_at,
                "remote_kind": remote_kind,
                "remote_read_only": bool(remote_read_only),
-               "remote_read_only_reason": remote_read_only_reason}
+               "remote_read_only_reason": remote_read_only_reason,
+               "remote_order": remote_order}
         self.sessions[sid] = row
         self.messages.setdefault(sid, [])
         self.next_seq.setdefault(sid, 1)
@@ -5019,7 +5035,11 @@ class MuseLink(Plugin):
                              model=self._model_for_row(r))
                         for r in sorted(sessions_rows, key=lambda r: (
                             r.get("remote_kind") != "main",
-                            -(r.get("remote_updated_at") or 0)))]
+                            -(r.get("remote_updated_at") or 0),
+                            r.get("remote_order")
+                            if isinstance(r.get("remote_order"), int)
+                            else 1 << 30,
+                            -(r.get("created") or 0)))]
             bound_muse = (account or {}).get("muse_id")
             if bound_muse:
                 sessions.extend(
