@@ -233,7 +233,11 @@ enum PaneContentSearch {
         if let number = pane.number {
             parts.append(String(number))
             parts.append("#\(number)")
+            if let prefix = pane.prefix, !prefix.isEmpty {
+                parts.append("\(prefix)#\(number)")
+            }
         }
+        parts.append(pane.searchAliases.joined(separator: " "))
         return parts.compactMap { $0 }.joined(separator: " ").lowercased()
     }
 

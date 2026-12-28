@@ -30,6 +30,7 @@ struct BotRelayView: View {
         let number: Int
         let title: String
         let detail: String
+        let aliases: [String]
         let searchText: String
         var id: String { "\(target)|\(paneId)" }
     }
@@ -68,8 +69,20 @@ struct BotRelayView: View {
             .split(whereSeparator: { $0.isWhitespace })
             .map(String.init)
         if terms.isEmpty { return candidates }
+        var words: [String] = []
+        var handles: [String] = []
+        for term in terms {
+            guard term.range(of: #"^@?[a-z][a-z0-9]{1,15}[#:/][1-9][0-9]{0,4}$"#,
+                             options: .regularExpression) != nil else {
+                words.append(term)
+                continue
+            }
+            handles.append(term.trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+                .replacingOccurrences(of: "/", with: "#")
+                .replacingOccurrences(of: ":", with: "#"))
+        }
         return candidates.filter { candidate in
-            terms.allSatisfy { term in
+            handles.allSatisfy { candidate.aliases.contains($0) } && words.allSatisfy { term in
                 let digits = term.hasPrefix("#")
                     ? String(term.dropFirst()) : term
                 if !digits.isEmpty,
@@ -447,8 +460,8 @@ struct BotRelayView: View {
                 let target = "#\(number)"
                 let title = pane.displayTitle == pane.id
                     ? provider : pane.displayTitle
-                let detail = [host.displayName, pane.session ?? "",
-                              provider]
+                let aliases = pane.searchAliases.map { $0.lowercased() }
+                let detail = (aliases + [host.displayName, pane.session ?? "", provider])
                     .filter { !$0.isEmpty }
                     .joined(separator: " · ")
                 let searchText = [target, title, detail,
@@ -461,7 +474,7 @@ struct BotRelayView: View {
                 rows.append(Candidate(paneId: pane.id, target: target,
                                       number: number,
                                       title: title, detail: detail,
-                                      searchText: searchText))
+                                      aliases: aliases, searchText: searchText))
             }
         }
         return rows.sorted { $0.number > $1.number }

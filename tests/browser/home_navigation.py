@@ -275,9 +275,14 @@ def main():
             expect(page.locator("#ts-bot-copy-state")).to_contain_text("手动复制")
             assert key.evaluate("e=>e.selectionStart===0 && e.selectionEnd===e.value.length")
             assert row.evaluate("e=>e.getBoundingClientRect().right<=innerWidth") and access.evaluate("e=>e.getBoundingClientRect().right<=innerWidth")
-            page.evaluate("""() => window.TmuxSidebar.hosts.push(
-                {kind:'fed',panes:[{number:618,provider:'codex',title:'duplicate'}]},
-                {kind:'local',panes:[{number:619,command:'bash'}]})""")
+            # A pre-upgrade cached directory lacks aliases. Opening must fetch a fresh one.
+            page.evaluate("""() => {
+                const hosts = window.TmuxSidebar.hosts;
+                window.originalRoutes = structuredClone(hosts);
+                delete hosts[0].panes.find(p=>p.number===618).search_aliases;
+                hosts.push({kind:'fed',panes:[{number:618,provider:'codex',title:'duplicate'}]},
+                    {kind:'local',panes:[{number:619,command:'bash'}]});
+            }""")
             row.get_by_text("Relay 权限",exact=True).click()
             expect(row).to_contain_text("尚未授权任何会话")
             search=row.get_by_label("搜索会话")
@@ -300,6 +305,29 @@ def main():
             expect(found).to_have_count(3)
             expect(row.locator("[data-picked-count]")).to_have_text("待授权 1 个")
             more=row.locator("[data-route-more]")
+            # A late pairing must update the open filter without confusing #32 or old#320.
+            search.fill("old#32")
+            page.evaluate("""() => {
+                const hosts = structuredClone(window.originalRoutes);
+                delete hosts[0].panes.find(p=>p.number===618).search_aliases;
+                hosts[0].panes.push({id:'other',number:32,provider:'codex',search_aliases:['old#320']});
+                hosts.push({kind:'fed',prefix:'old',panes:[{number:32,provider:'codex'}]});
+                window.TmuxSidebar.setHosts(hosts);
+            }""")
+            expect(found).to_have_count(0)
+            expect(row.locator(".ts-targets p")).to_contain_text("尚未匹配")
+            page.evaluate("""() => {
+                const hosts = window.TmuxSidebar.hosts;
+                hosts[0].panes.push({id:'paired',number:413,provider:'codex',search_aliases:['old#32']});
+                window.TmuxSidebar.setHosts(hosts);
+            }""")
+            expect(search).to_be_focused()
+            expect(found).to_have_count(1)
+            expect(found).to_have_value("#413")
+            search.press("Enter")
+            row.get_by_label("移除待选 #413",exact=True).click()
+            page.evaluate("() => window.TmuxSidebar.setHosts(window.originalRoutes)")
+            expect(row.get_by_label("移除待选 #618")).to_be_visible()
             search.fill("does not exist")
             more.tap() if width==390 else more.click()
             expect(search).to_be_focused()

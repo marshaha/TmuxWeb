@@ -33,10 +33,13 @@ const host = (id, panes = 2) => ({
 
 test('hosts 只存画树需要的字段', () => {
   const {cache} = load();
-  assert.equal(cache.saveHosts([host('h1')]), true);
+  const h = host('h1');
+  h.panes[1].search_aliases = ['old#32'];
+  assert.equal(cache.saveHosts([h]), true);
   const read = cache.readHosts();
   assert.equal(read.hosts.length, 1);
   assert.equal(read.hosts[0].panes.length, 2);
+  assert.equal(read.hosts[0].panes[1].search_aliases[0], 'old#32');
   assert.equal(read.hosts[0].panes[0].heavy, undefined);
 });
 

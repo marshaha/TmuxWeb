@@ -182,6 +182,7 @@ struct Pane: Decodable, Identifiable, Hashable {
     /// Federation prefix ("" / nil for local + direct hosts);
     /// relay candidates exclude prefixed panes, like web.
     var prefix: String?
+    var searchAliases: [String] = []
     /// tmux target string (session:window.pane), for search.
     var target: String?
     var botChat: String?
@@ -302,6 +303,7 @@ struct Pane: Decodable, Identifiable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case id, number, session, window, index, title, command, path, provider, prefix, target, capabilities, active
+        case searchAliases = "search_aliases"
         case hostId = "host_id"
         case hostName = "host_name"
         case windowName = "window_name"
@@ -331,6 +333,7 @@ struct Pane: Decodable, Identifiable, Hashable {
         path = c.flexibleString(forKey: .path)
         provider = c.flexibleString(forKey: .provider)
         prefix = c.flexibleString(forKey: .prefix)
+        searchAliases = (try? c.decode([String].self, forKey: .searchAliases)) ?? []
         target = c.flexibleString(forKey: .target)
         botChat = c.flexibleString(forKey: .botChat)
         panePid = c.flexibleString(forKey: .panePid)

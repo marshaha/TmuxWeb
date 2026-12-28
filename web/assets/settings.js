@@ -1144,6 +1144,9 @@
     if (focus) search.focus();
   }
 
+  // An alias is searchable metadata only. PUT always uses the direct checkbox value.
+  const routeViews = new WeakMap();
+  const routeHandle = /^@?([a-z][a-z0-9]{1,15})[#:/]([1-9]\d{0,4})$/;
   function filterRoutes(panel) {
     const query = panel.querySelector('[data-route-number]').value.trim().toLowerCase();
     const terms = window.TmuxSearch?.tokens(query) ?? query.split(/\s+/);
@@ -1151,50 +1154,85 @@
     if (!list.querySelector('p')) return;
     let count = 0;
     for (const row of list.querySelectorAll('label')) {
-      const match = terms.every(term=>/^#?\d+$/.test(term)
-        ? row.dataset.number.startsWith(term.replace(/^#/, ''))
-        : (window.TmuxSearch?.matches(row.searchText,term) ?? row.searchText.includes(term)));
+      const match = terms.every(term => {
+        const handle = routeHandle.exec(term);
+        if (handle) return row.aliases.includes(handle[1]+'#'+handle[2]);
+        if (/^#?\d+$/.test(term)) return row.dataset.number.startsWith(term.replace(/^#/, ''));
+        return window.TmuxSearch?.matches(row.searchText,term) ?? row.searchText.includes(term);
+      });
       row.hidden = !match;
       if (match) count++;
     }
     list.scrollTop = 0;
-    list.querySelector('p').hidden = count > 0;
+    const empty = list.querySelector('p');
+    empty.hidden = count > 0;
+    const handle = routeHandle.exec(query);
+    if (!count) {
+      const key = handle && handle[1]+'#'+handle[2];
+      empty.textContent = key && routeViews.get(panel)?.federated.has(key)
+        ? key+' 尚未匹配到可授权的直属 Agent，请检查对应的主机连接。'
+        : '没有匹配的会话。仅显示本机和直属主机的 Agent。';
+    }
     panel.querySelector('[data-route-count]').textContent = count ? `找到 ${count} 个会话` : '';
   }
 
   function routeChoices(panel, hosts) {
-    const selected = new Set(pickedRoutes(panel));
     const list = panel.querySelector('.ts-targets');
-    const rows = [];
+    const previous = routeViews.get(panel);
+    const federated = new Set();
+    const choices = [];
     for (const host of hosts) {
-      if (host.kind === 'fed') continue;
+      if (host.kind === 'fed') {
+        for (const p of host.panes || []) {
+          const prefix = p.prefix || host.prefix;
+          if (prefix && p.number) federated.add((prefix+'#'+p.number).toLowerCase());
+        }
+        continue;
+      }
       for (const p of host.panes || []) {
         if (p.prefix || !/^[1-9]\d{0,4}$/.test(p.number) || !['hermes','kimi','codex','claude'].includes(p.provider)) continue;
         if (host.status === 'offline' && !p.search_aliases?.length) continue;
         const target = '#'+p.number;
         const title = window.TmuxRecents?.displayName?.(p) || p.custom_name || p.title || p.session || p.target;
-        const detail = [...(p.search_aliases || []),host.name || host.id,p.session,p.provider].filter(Boolean).join(' · ');
-        const row = document.createElement('label');
-        row.dataset.number = p.number;
-        row.searchText = [target,title,detail,p.custom_name,p.title,p.window_name,p.target,p.path].join(' ').toLowerCase();
-        row.innerHTML = `<input type="checkbox" data-target value="${target}" ${selected.has(target)?'checked':''}>
-          <span><b>${target} · ${esc(title || p.provider)}</b><small>${esc(detail)}</small></span><em hidden>已授权</em>`;
-        if (host.status === 'offline') {
-          row.querySelector('input').disabled = true;
-          row.querySelector('small').append(' · 直属连接离线');
-        }
-        rows.push(row);
+        const aliases = (p.search_aliases || []).map(a=>a.toLowerCase());
+        const detail = [...aliases,host.name || host.id,p.session,p.provider].filter(Boolean).join(' · ');
+        const searchText = [target,title,detail,p.custom_name,p.title,p.window_name,p.target,p.path].join(' ').toLowerCase();
+        choices.push({target,number:p.number,id:p.id,title:title || p.provider,aliases,detail,searchText,offline:host.status==='offline'});
       }
     }
-    const empty = document.createElement('p');
-    empty.textContent = '没有匹配的会话。仅显示本机和直属主机的 Agent。';
-    list.replaceChildren(...rows.sort((a,b)=>b.dataset.number-a.dataset.number),empty);
+    const signature = JSON.stringify([choices,[...federated]]);
+    if (previous?.signature === signature) return;
+    const selected = new Set(pickedRoutes(panel));
+    const scroll = list.scrollTop;
+    const focus = list.contains(document.activeElement) && document.activeElement.value;
+    const granted = previous?.granted || new Set();
+    routeViews.set(panel,{signature,granted,federated});
+    const rows = choices.sort((a,b)=>b.number-a.number).map(choice=>{
+      const {target,number,title,aliases,detail,searchText,offline} = choice;
+      const row = document.createElement('label');
+      row.dataset.number = number;
+      row.searchText = searchText;
+      row.aliases = aliases;
+      row.innerHTML = `<input type="checkbox" data-target value="${target}">
+        <span><b>${target} · ${esc(title)}</b><small>${esc(detail)}</small></span><em hidden>已授权</em>`;
+      const box = row.querySelector('input');
+      box.disabled = offline;
+      box.checked = !offline && selected.has(target);
+      if (offline) row.querySelector('small').append(' · 直属连接离线');
+      row.querySelector('em').hidden = !granted.has(target);
+      return row;
+    });
+    list.replaceChildren(...rows,document.createElement('p'));
     filterRoutes(panel);
+    list.scrollTop = scroll;
+    if (focus) list.querySelector(`[data-target][value="${CSS.escape(focus)}"]`)?.focus({preventScroll:true});
     showPicked(panel);
   }
 
   function renderRoutes(panel, agents) {
     const granted = new Set(agents.map(agent=>agent.target));
+    const view = routeViews.get(panel);
+    if (view) view.granted = granted;
     for (const row of panel.querySelectorAll('.ts-targets label')) {
       row.querySelector('em').hidden = !granted.has('#'+row.dataset.number);
     }
@@ -1224,10 +1262,13 @@
     try {
       if (!action) {
         const hosts = window.TmuxSidebar?.hosts;
-        const directory = hosts?.length ? Promise.resolve({hosts}) : api('/api/hosts');
-        const [access, catalog] = await Promise.allSettled([api(url), directory]);
-        if (catalog.status === 'fulfilled') routeChoices(panel,catalog.value.hosts);
-        else panel.querySelector('.ts-targets').textContent = '会话列表加载失败，请重新展开。';
+        if (hosts?.length) routeChoices(panel,hosts);
+        const [access, catalog] = await Promise.allSettled([api(url), api('/api/hosts')]);
+        // A sidebar update during either read is newer than the initial snapshot.
+        const current = window.TmuxSidebar?.hosts;
+        if (current !== hosts && current?.length) routeChoices(panel,current);
+        else if (catalog.status === 'fulfilled') routeChoices(panel,catalog.value.hosts);
+        else if (!hosts?.length) panel.querySelector('.ts-targets').textContent = '会话列表加载失败，请重新展开。';
         if (access.status === 'rejected') throw access.reason;
         renderRoutes(panel,access.value.agents);
         return note(state,'');
@@ -1291,7 +1332,7 @@
             </div>
             <div class="ts-picked"></div>
             <label class="ts-field">搜索会话<input type="search" autocomplete="off" spellcheck="false"
-              placeholder="#618、618、名称、主机或工具" data-route-number></label>
+              placeholder="#618、dev#3、名称或主机" data-route-number></label>
             <div class="ts-targets"><p>读取会话中…</p></div>
             <small aria-live="polite" data-route-count></small>
           </fieldset>
@@ -1840,7 +1881,12 @@
       maintenance?.pause();
     });
     window.addEventListener('tmuxweb:sidebar-hosts', () => {
-      if (harness.open && dialog.open) maintenance?.setHosts(window.TmuxSidebar.hosts);
+      if (!dialog.open) return;
+      const hosts = window.TmuxSidebar.hosts;
+      if (harness.open) maintenance?.setHosts(hosts);
+      for (const panel of dialog.querySelectorAll('.ts-relay[open]')) {
+        if (!panel.dataset.busy && hosts?.length) routeChoices(panel,hosts);
+      }
     });
     dialog.querySelector('h2').id = 'ts-title';
 

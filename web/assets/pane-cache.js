@@ -87,6 +87,7 @@
       dsh_drafts: host.dsh_drafts,
       panes: (host.panes || []).map(pane => ({
         id: pane.id, number: pane.number, prefix: pane.prefix || '',
+        search_aliases: pane.search_aliases,
         session: pane.session, window: pane.window, window_name: pane.window_name,
         // target / command 必须存：顶栏副标题拿它们拼，少了会在"缓存先画"那一瞬
         // 显示成 "undefined · undefined · /path"（历史 bug）。
