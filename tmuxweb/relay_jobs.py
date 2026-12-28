@@ -68,9 +68,16 @@ class Store:
                   heartbeat_at REAL, updated REAL NOT NULL, due REAL NOT NULL,
                   note TEXT DEFAULT '', result TEXT DEFAULT '{}', notified INTEGER DEFAULT 0);
                 CREATE INDEX IF NOT EXISTS jobs_due ON relay_jobs(due) WHERE status IN ('queued','running');
+                CREATE INDEX IF NOT EXISTS jobs_origin ON relay_jobs(owner,child,created) WHERE owner!='';
                 CREATE INDEX IF NOT EXISTS jobs_fifo ON relay_jobs(child) WHERE status IN ('queued','running');
                 CREATE INDEX IF NOT EXISTS jobs_notify ON relay_jobs(notified) WHERE owner!='' AND notified=0;
             """)
+
+    def has_chat_task(self, owner, child, grant_id, cutoff):
+        with self.lock:
+            return self.db.execute("""SELECT 1 FROM relay_jobs WHERE owner!='' AND owner=? AND child=?
+                AND created>=? AND json_extract(binding,'$.grant_id')=?
+                AND json_extract(binding,'$.chat_id')!='' LIMIT 1""", (owner, child, cutoff, grant_id)).fetchone() is not None
 
     def lookup(self, rid, owner="", digest=None):
         with self.lock:
@@ -181,6 +188,8 @@ def public(row):
         time.time() - (row["heartbeat_at"] or row["updated"]) > STALE)
     out = {k: row[k] for k in ("request_id","target","status","delivery","created","heartbeat_at","updated","note")}
     out.update(stale=stale, still_running=status not in FINAL, **json.loads(row["result"]))
+    if binding.get("chat_id"):
+        out["chat_id"] = binding["chat_id"]
     if not row["owner"]:
         out.update(call=row["call"], source=row["source"], pane=row["child"], host=binding["host"],
                    provider=binding["provider"], return_state=row["return_state"])
@@ -221,7 +230,8 @@ class Jobs:
         if not row:
             if grant:
                 child = grant["target"]
-                binding = {"grant_id": grant["grant_id"], "session": grant["session"]}
+                binding = {"grant_id": grant["grant_id"], "session": grant["session"],
+                           "chat_id": grant["chat_id"]}
             else:
                 transport, actual, pane, host = resolved
                 child = pane["id"]

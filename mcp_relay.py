@@ -280,6 +280,9 @@ class RelayTools:
         text = self._text(arguments, "text", limit=20_000)
         body = {"target": target, "text": text, "submit": bool(arguments.get("submit", True))}
         returning = wants_result(arguments)
+        for key in ("chat_id", "in_reply_to"):
+            if key in arguments:
+                body[key] = arguments[key]
         body.update(caller=self.message_caller(arguments), require_caller=True)
         if returning or arguments.get("delegate") is True:
             body["delegate"] = True
@@ -808,6 +811,10 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
                     "target": target,
                     "text": {"type": "string", "minLength": 1, "maxLength": 20000},
                     "caller": caller,
+                    "in_reply_to": {"type": "string", "pattern": "^[A-Za-z0-9_-]{8,80}$",
+                                    "description": "For a separate message back to an external bot, copy its original request_id and include chat_id. Prefer task_finish for queued tasks."},
+                    "chat_id": {"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+                                "description": "Exact external bot sidechat ID from the originating task. Requires in_reply_to."},
                     "submit": {"type": "boolean", "default": True},
                     "return_result": {"type": "boolean", "default": False,
                                       "description": "True: track the task and deliver its final result to the caller’s original agent session. Requires caller (local stdio can infer it) and submit=true. False or omitted: no automatic reply."},

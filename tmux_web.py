@@ -2368,6 +2368,8 @@ class TaskUpdate(BaseModel):
 
 
 class RelayMessageRequest(BaseModel):
+    chat_id: str = Field(default_factory=str, pattern=bot_mailbox.CHAT_PATTERN)
+    in_reply_to: str = Field(default_factory=str, pattern=r"^[A-Za-z0-9_-]{8,80}$")
     require_caller: bool = False
     agent_only: bool = False
     return_result: bool = False
@@ -6872,7 +6874,9 @@ def create_app(
                 if returning and len(text) > 20000:
                     raise ValueError("text exceeds 20000 characters")
                 result = await perform_relay_message(RelayMessageRequest(
-                    target=target, text=text[:20000], delegate=returning or arguments.get("delegate") is True,
+                    target=target, text=text[:20000],
+                    **{k: arguments[k] for k in ("chat_id", "in_reply_to") if k in arguments},
+                    delegate=returning or arguments.get("delegate") is True,
                     return_result=returning, agent_only=returning, submit=bool(arguments.get("submit", True)),
                     caller=mcp_relay.checked_caller(arguments.get("caller")), require_caller=True), retry=False)
             except ValueError as exc:
@@ -13050,10 +13054,15 @@ def create_app(
             return "#%d" % home.ensure_numbers([caller])[caller]
         return ""
 
-    async def mailbox_post(name, text, *, caller="", needs_reply=True, waiter=None):
+    async def mailbox_post(name, text, *, caller="", needs_reply=True, waiter=None, chat_id="", request_id=""):
         sender = await asyncio.to_thread(mailbox_sender, caller)
-        ident = await asyncio.to_thread(lambda: mailbox.add(name, text, caller=caller, sender=sender,
-                                                            needs_reply=needs_reply))
+        grant = await jobs.external.return_grant(name, caller, request_id, chat_id) if chat_id else ""
+        try:
+            ident = await asyncio.to_thread(mailbox.add, name, text, caller=caller, sender=sender,
+                                            needs_reply=needs_reply, chat_id=chat_id, request_id=request_id,
+                                            grant_id=grant)
+        except bot_mailbox.Stale:
+            raise HTTPException(409, "External bot grant changed") from None
         if waiter is not None:
             mailbox_waiters[ident] = waiter
         signal_mailbox(name)
@@ -13063,6 +13072,9 @@ def create_app(
             mailbox_spawn(mailbox_flush())
         if bot and bot["webhook_url"]:
             event = {"id": ident, "bot": name, "from": sender, "text": text, "needs_reply": needs_reply}
+
+            if chat_id:
+                event.update(chat_id=chat_id, request_id=request_id)
 
             async def push():
                 try:
@@ -13138,13 +13150,13 @@ def create_app(
                 LOGGER.exception("bot mailbox: sending notices failed")
             await asyncio.sleep(mailbox_outbox_poll)
 
-    async def mailbox_reply(name, ident, text, token=None):
+    async def mailbox_reply(name, ident, text, token=None, chat_id=""):
         """Record a reply and hand it to whoever asked. Returns (duplicate, handoff).
 
         handoff: `returned` to an ask that was still waiting, `sent` to the asker's session as a message,
         `failed` when that message could not be sent, `none` when nobody is to be told.
         """
-        row = await asyncio.to_thread(mailbox.answer, name, ident, text, token)
+        row = await asyncio.to_thread(mailbox.answer, name, ident, text, token, chat_id)
         if row["duplicate"]:
             return True, row["handoff"]
         how = "none"
@@ -13303,6 +13315,9 @@ def create_app(
             mailbox_waiters.pop(ident, None)
         return {"removed": True}
 
+    def inbox_chat(request):
+        return bot_relay.inbox_chat(request.query_params)
+
     @app.get("/bot/{name}/api/inbox")
     async def external_bot_inbox(request: Request, name: str, wait: int = 0):
         """What agents here have asked this bot. With wait, holds until something arrives."""
@@ -13310,7 +13325,7 @@ def create_app(
         deadline = time.monotonic() + max(0, min(wait, 50))
         while True:
             news = mailbox_news.setdefault(name, asyncio.Event())
-            items = await asyncio.to_thread(mailbox.take, name)
+            items = await asyncio.to_thread(mailbox.take, name, inbox_chat(request))
             left = deadline - time.monotonic()
             if items or left <= 0:
                 return JSONResponse({"requests": items}, headers={"Cache-Control": "no-store"})
@@ -13328,13 +13343,16 @@ def create_app(
     async def external_bot_pending(request: Request, name: str, after: str = "0", limit: int = 20, wait: int = 0):
         """Requests nobody has claimed yet. Reading changes nothing; `next` continues the list."""
         row = bot_caller(request, name)
+        chat_id = inbox_chat(request)
         if wait:
-            result = await external_tool(row, "receive",
-                                         dict(after=after, limit=limit, wait=wait))
+            args = dict(after=after, limit=limit, wait=wait)
+            if chat_id:
+                args["chat_id"] = chat_id
+            result = await external_tool(row, "receive", args)
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         if not after.isdigit() or len(after) > 18:
             raise HTTPException(422, "after 须是上一页返回的 next")
-        items, following = await asyncio.to_thread(mailbox.pending, name, int(after), limit)
+        items, following = await asyncio.to_thread(mailbox.pending, name, int(after), limit, chat_id)
         return JSONResponse({"requests": items, "next": following}, headers={"Cache-Control": "no-store"})
 
     @app.get("/bot/{name}/api/requests/{ident}")
@@ -13342,7 +13360,7 @@ def create_app(
         """One request and its status, by the id a notice carried. Reading is not claiming."""
         bot_caller(request, name)
         try:
-            found = await asyncio.to_thread(mailbox.read, name, ident)
+            found = await asyncio.to_thread(mailbox.read, name, ident, inbox_chat(request))
         except KeyError as exc:
             raise HTTPException(404, "没有这条请求") from exc
         return JSONResponse(found, headers={"Cache-Control": "no-store"})
@@ -13352,7 +13370,8 @@ def create_app(
         """Take a pending request for processing. Only the first caller succeeds, for the length of its lease."""
         bot_caller(request, name)
         try:
-            found = await asyncio.to_thread(mailbox.claim, name, ident, payload.lease if payload else bot_mailbox.LEASE)
+            found = await asyncio.to_thread(mailbox.claim, name, ident,
+                                            payload.lease if payload else bot_mailbox.LEASE, inbox_chat(request))
         except KeyError as exc:
             raise HTTPException(404, "没有这条请求") from exc
         except bot_mailbox.Taken as exc:
@@ -13367,7 +13386,7 @@ def create_app(
         if not payload.text.strip():
             raise HTTPException(422, "答复不能为空")
         try:
-            repeated, handoff = await mailbox_reply(name, ident, payload.text.strip(), payload.claim_token)
+            repeated, handoff = await mailbox_reply(name, ident, payload.text.strip(), payload.claim_token, inbox_chat(request))
         except KeyError as exc:
             raise HTTPException(404, "没有这条请求") from exc
         except bot_mailbox.Stale:
@@ -13384,11 +13403,14 @@ def create_app(
             raise HTTPException(404, "没有这个外部机器人")
         item = {"type": "object", "properties": {
             "id": {"type": "string"}, "from": {"type": "string"}, "text": {"type": "string"},
+            "chat_id": {"type": "string"}, "request_id": {"type": "string"},
             "needs_reply": {"type": "boolean"}, "created": {"type": "number"},
             "status": {"type": "string", "enum": ["pending", "claimed", "replied"]},
             "claim_expires": {"type": ["number", "null"],
                               "description": "Unix time the claim on a request that needs a reply lapses; null otherwise."}}}
-        ident = [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}]
+        chat = {"name": "chat_id", "in": "query", "description": "Exact sidechat ID. Omit for unscoped mail only.",
+                "schema": {"type": "string", "pattern": bot_mailbox.CHAT_PATTERN}}
+        ident = [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}, chat]
         problem = {"401": {"description": "bot token missing or wrong"}, "404": {"description": "no such request"}}
 
         def body(schema, description):
@@ -13407,7 +13429,7 @@ def create_app(
                 "/requests": {"get": {
                     "operationId": "listRequests",
                     "summary": "List pending requests, oldest first. Reading changes nothing.",
-                    "parameters": [
+                    "parameters": [chat,
                         {"name": "wait", "in": "query", "schema": {"type": "integer", "minimum": 0, "maximum": 50}},
                         {"name": "after", "in": "query", "required": False, "schema": {"type": "string", "default": "0"},
                          "description": "The `next` value of the previous page."},
@@ -13464,7 +13486,7 @@ def create_app(
                     "summary": "First interface: unanswered requests, with long poll. Prefer listRequests.",
                     "description": "Requests with needs_reply=true stay listed until answered. "
                                    "Notices (needs_reply=false) are consumed by this call and listed once.",
-                    "parameters": [{"name": "wait", "in": "query", "required": False,
+                    "parameters": [chat, {"name": "wait", "in": "query", "required": False,
                                     "description": "Seconds to hold the call until a request arrives (0-50).",
                                     "schema": {"type": "integer", "minimum": 0, "maximum": 50, "default": 0}}],
                     "responses": {"200": body({"type": "object", "properties": {
@@ -13484,11 +13506,19 @@ def create_app(
         if chat_ref(target) and (payload.delegate or payload.return_result or not payload.submit):
             raise HTTPException(422, "%s 对话只支持直接发送；需要它的回复时请用 ask_agent"
                                 % target.split(":", 1)[0])
+        if payload.chat_id or payload.in_reply_to:
+            if not (payload.chat_id and payload.in_reply_to and parent and bot_mailbox.name_of(target)
+                    and not payload.return_result and not payload.delegate):
+                raise HTTPException(422, "Bot reports require caller, chat_id and in_reply_to, without delegation")
         if bot_mailbox.name_of(target):
             if not payload.submit:
                 raise HTTPException(422, "外部机器人没有输入框，只能直接发送")
             wanted = payload.return_result or payload.delegate
-            ident = await mailbox_post(actual, payload.text, caller=parent, needs_reply=wanted)
+            if (parent and not wanted and not payload.chat_id
+                    and await asyncio.to_thread(jobs.external.has_chat_task, actual, parent)):
+                raise HTTPException(422, "Use the original chat_id and in_reply_to for this bot report")
+            ident = await mailbox_post(actual, payload.text, caller=parent, needs_reply=wanted,
+                                       chat_id=payload.chat_id, request_id=payload.in_reply_to)
             relay_log.appendleft({"at": time.time(), "target": target, "source": "message",
                                   "status": "sent", "question": payload.text[:400], "elapsed": 0})
             return {"status": "sent", "target": payload.target, "pane": target, "host": host, "call": ident,

@@ -1,5 +1,6 @@
 """Black-box checks of the restricted bot credentials with an inert pane."""
 import base64
+import sqlite3
 import tempfile
 import threading
 import time
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 from fastapi.testclient import TestClient
 
+from tmuxweb import bot_mailbox, bot_relay
 from tests.test_federation import federation_app, memory_stores
 from tests.test_tmux_web import FakeTmux, FakeSSHRunner
 from remote_hosts import host_key_fingerprint
@@ -36,7 +38,7 @@ class BotRelayTests(unittest.TestCase):
         self.auth = self.register("demo")
         peers = self.owner.get("/api/relay/peers").json()["peers"]
         self.handle = next("#"+str(p["number"]) for p in peers if p["id"]=="%4")
-        self.task = dict(target=self.handle, text="build IPA", request_id="build-1234", return_result=True)
+        self.task = dict(target=self.handle, text="build IPA", chat_id="side:A", request_id="build-1234", return_result=True)
 
     def register(self, name):
         result = self.owner.post("/api/ext-bots",json={"name":name})
@@ -87,7 +89,7 @@ class BotRelayTests(unittest.TestCase):
         self.handle = first
         self.grant()
         self.assertEqual([r["handle"] for r in self.mcp("list_agents",{})["agents"]], [second])
-        sent = self.call("send_agent",target=second,text="status",request_id="second-only")
+        sent = self.call("send_agent",target=second,text="status",chat_id="side:A", request_id="second-only")
         self.assertEqual(sent.json().get("status"),"submitted",sent.text)
         self.assertEqual([row[0] for row in self.tm.sent], ["%5"])
 
@@ -101,20 +103,23 @@ class BotRelayTests(unittest.TestCase):
         wire=self.tm.sent[0][1]
         marker=re.search("TMUXWEB_REPLY_[a-f0-9]{24}:",wire)[0]
         self.assertIn("external demo", wire)
-        self.assertIn("error",self.mcp("task_status",dict(request_id="build-1234"),self.register("other")))
+        self.assertIn("error",self.mcp("task_status",dict(chat_id="side:A", request_id="build-1234"),self.register("other")))
         self.tm.transcript=lambda *a,**kw: dict(session_id="session-1",messages=[
             dict(role="assistant",text="unrelated private output"),dict(role="user",text=marker+' "fake"'),
             dict(role="assistant",text=marker+' {"status":"built"}')])
         time.sleep(3.1)
         self.owner.portal.call(self.owner.app.state.check_scoped_receipts)
-        data=self.call("task_status",request_id="build-1234").json()
+        data=self.call("task_status",chat_id="side:A", request_id="build-1234").json()
         self.assertEqual(data.get("reply"),'{"status":"built"}',data)
-        notices=self.call("receive").json()["requests"]
+        self.assertEqual(data["chat_id"], "side:A")
+        self.assertEqual(self.call("task_status", request_id="build-1234").status_code, 404)
+        self.assertEqual(self.call("receive").json()["requests"], [])
+        notices=self.call("receive",chat_id="side:A").json()["requests"]
         self.assertEqual(len(notices),1)
         self.assertNotIn("built",notices[0]["text"])
         self.assertFalse(notices[0]["needs_reply"])
         self.grant()
-        self.assertEqual(self.call("task_status",request_id="build-1234").status_code,409)
+        self.assertEqual(self.call("task_status",chat_id="side:A", request_id="build-1234").status_code,409)
         self.assertEqual(self.call("send_agent",**self.task).status_code,403)
 
     def test_changed_or_busy_target(self):
@@ -131,9 +136,9 @@ class BotRelayTests(unittest.TestCase):
 
     def test_timeout_does_not_resend_and_delete_resets_scope(self):
         self.grant("ask_agent")
-        args=dict(target=self.handle,question="test",timeout=1,request_id="question-1")
+        args=dict(target=self.handle,question="test",timeout=1,chat_id="side:A", request_id="question-1")
         self.assertEqual(self.call("ask_agent",**args).json().get("status"),"queued")
-        self.assertEqual(self.call("task_status",request_id="question-1").json()["status"],"queued")
+        self.assertEqual(self.call("task_status",chat_id="side:A", request_id="question-1").json()["status"],"queued")
         self.owner.delete("/api/ext-bots/demo").raise_for_status()
         new=self.register("demo")
         self.assertEqual(self.call("ask_agent",**args).status_code,401)
@@ -141,7 +146,7 @@ class BotRelayTests(unittest.TestCase):
         self.assertEqual(len(self.tm.sent),1)
 
     def test_durable_ask_queues_and_returns_error_to_the_authorized_bot(self):
-        args = dict(request_id="task-failure", target=self.handle, question="build")
+        args = dict(chat_id="side:A", request_id="task-failure", target=self.handle, question="build")
         self.assertEqual(self.call("task_create", **args).status_code, 403)
         self.grant("ask_agent")
         self.tm.output = "Thinking… (esc to interrupt)"
@@ -155,12 +160,21 @@ class BotRelayTests(unittest.TestCase):
         url = "/api/relay/tasks/task-failure/finish"
         self.owner.post(url,json=dict(receipt=key,status="failed",exit_code=2,error="raw log\n")).raise_for_status()
         self.assertEqual(self.mcp("task_create",args)["error"],"raw log\n")
-        notice, = self.call("receive",wait=6).json()["requests"]
+        self.assertIn("chat_id=side:A", self.tm.sent[0][1])
+        bare = dict(target="ext:demo", caller=self.handle, text="unrouted")
+        self.assertEqual(self.owner.post("/api/relay/message", json=bare).status_code, 422)
+        self.assertEqual(self.call("task_create", **dict(args, chat_id="side:B")).status_code, 409)
+        self.assertEqual(self.call("task_status", request_id=args["request_id"], chat_id="side:B").status_code, 404)
+        notice, = self.call("receive",chat_id="side:A",wait=6).json()["requests"]
         self.assertEqual(json.loads(notice["text"])["status"],"failed")
         self.assertNotIn("raw log",notice["text"])
+        self.assertEqual(notice["chat_id"], "side:A")
+        self.assertEqual(json.loads(notice["text"])["chat_id"], "side:A")
+        self.assertEqual(self.call("receive", chat_id="side:B").json()["requests"], [])
+        self.assertEqual(self.call("receive").json()["requests"], [])
         self.assertEqual(len(self.tm.sent),1)
         self.grant()
-        self.assertEqual(self.call("task_status",request_id="task-failure").status_code,403)
+        self.assertEqual(self.call("task_status",chat_id="side:A", request_id="task-failure").status_code,403)
 
     def test_upload_is_separate_silent_no_overwrite(self):
         args=dict(target=self.handle,name="hello.swift",content=base64.b64encode(b"hi").decode())
@@ -191,7 +205,7 @@ class BotRelayTests(unittest.TestCase):
                 self.assertEqual(denied.status_code, 409)
                 validate.assert_not_called()
             self.grant("send_agent")
-            args=dict(target=self.handle, request_id="notify-once", text="status")
+            args=dict(target=self.handle, chat_id="side:A", request_id="notify-once", text="status")
             # The fixture's first snapshot ends with an unanswered user turn.
             self.assertIn("409", self.mcp("send_agent",args)["error"])
             self.assertFalse(FakeSSHRunner.sent)
@@ -249,3 +263,87 @@ class BotRelayTests(unittest.TestCase):
         self.assertEqual(after["revision"], res.json()["revision"])
         self.assertEqual(self.mcp("list_agents",{})["agents"][0]["tools"],["ask_agent"])
         self.assertEqual(self.mcp("receive",{})["requests"][0]["text"],"notice")
+
+    def test_missing_or_invalid_chat_never_dispatches(self):
+        self.grant("send_agent", "ask_agent")
+        for tool in ("send_agent", "task_create", "ask_agent"):
+            args = dict(target=self.handle, request_id="build-1234")
+            args["text" if tool == "send_agent" else "question"] = "build"
+            self.assertIn("chat_id", self.mcp(tool, args)["error"])
+            for bad in ("", "a]\nb", "a b", 1234, None, "z"*129):
+                self.assertEqual(self.call(tool, **args, chat_id=bad).status_code, 422)
+        self.assertFalse(self.tm.sent)
+
+    def test_same_bot_reverse_reports_and_no_cross_claim(self):
+        self.grant("send_agent")
+        a = dict(self.task, return_result=False)
+        b = dict(a, chat_id="side:B", request_id="build-5678")
+        for args in (a, b):
+            self.assertEqual(self.mcp("send_agent", args)["chat_id"], args["chat_id"])
+            self.assertIn("chat_id="+args["chat_id"], self.tm.sent[-1][1])
+            self.assertIn("in_reply_to="+args["request_id"], self.tm.sent[-1][1])
+        self.assertEqual(self.call("send_agent", **dict(a, chat_id=b["chat_id"])).status_code, 409)
+        self.assertEqual(len(self.tm.sent), 2)
+        self.assertEqual(self.call("task_status", request_id=a["request_id"], chat_id=b["chat_id"]).status_code, 404)
+        def report(task, **overrides):
+            data = dict(target="ext:demo", caller=self.handle, chat_id=task["chat_id"],
+                        in_reply_to=task["request_id"], text="IPA "+task["chat_id"])
+            return self.owner.post("/api/relay/message", json=dict(data, **overrides))
+        bare = dict(target="ext:demo", caller=self.handle, text="unrouted")
+        self.assertEqual(self.owner.post("/api/relay/message", json=bare).status_code, 422)
+        self.assertEqual(report(b, chat_id=a["chat_id"]).status_code, 409)
+        self.assertEqual(report(b, caller="%99").status_code, 409)
+        self.assertEqual(report(b, target=self.handle).status_code, 422)
+        self.assertEqual(report(b, in_reply_to="wrong-task").status_code, 409)
+        report(b).raise_for_status()
+        with self.owner.websocket_connect(self.api+"/ws?chat_id=side:A", headers=self.auth) as ws:
+            self.assertFalse(ws.receive_json()["pending"])
+            report(a).raise_for_status()
+            self.assertTrue(ws.receive_json()["pending"])
+        self.assertEqual(self.client.get(self.api+"/inbox", headers=self.auth).json()["requests"], [])
+        self.assertEqual(self.mcp("receive", {})["requests"], [])
+        for task, other in ((a,b), (b,a)):
+            args = dict(chat_id=task["chat_id"])
+            row, = self.mcp("receive", dict(args, limit=1))["requests"]
+            self.assertEqual(row["chat_id"], task["chat_id"])
+            self.assertEqual(row["request_id"], task["request_id"])
+            self.assertEqual(row["text"], "IPA "+task["chat_id"])
+            url = self.api+"/requests/"+row["id"]
+            wrong = dict(chat_id=other["chat_id"])
+            self.assertEqual(self.client.get(url, headers=self.auth, params=wrong).status_code, 404)
+            self.assertEqual(self.client.post(url+"/claim", headers=self.auth, params=wrong).status_code, 404)
+            self.assertEqual(self.client.post(url+"/reply", headers=self.auth, json={"text":"bad"}).status_code, 404)
+            self.assertEqual(self.call("claim_request", id=row["id"], **wrong).status_code, 404)
+            self.assertEqual(self.client.get(url, headers=self.auth, params=args).json(), row)
+            self.assertEqual(self.mcp("claim_request", dict(args, id=row["id"]))["chat_id"], task["chat_id"])
+            self.assertEqual(self.mcp("receive", args)["requests"], [])
+        self.grant()
+        self.assertEqual(report(a).status_code, 409)
+
+    def test_migrate_and_reopen_mailbox_without_reassigning_old_notices(self):
+        path = self.root / "routing.db"
+        db = sqlite3.connect(path)
+        db.row_factory = sqlite3.Row
+        db.executescript(bot_mailbox.SCHEMA + bot_relay.SCHEMA)
+        db.execute("INSERT INTO ext_requests(id,bot,text,needs_reply,created) VALUES('old','demo','old',0,?)",
+                   (time.time(),))
+        db.commit()
+        mailbox = bot_mailbox.Mailbox(db, threading.Lock())
+        store = bot_relay.Store(mailbox)
+        self.assertIn("chat_id", [c[1] for c in db.execute("PRAGMA table_info(ext_tasks)")])
+        db.execute("INSERT INTO ext_routes VALUES('demo','#4','g','%4','100','/tmp','kimi','s','[]')")
+        with store.lock, db:
+            for i, chat in enumerate(["A", "B", "A"]):
+                store.notice(str(i), "demo", "build-000"+str(i), chat, "ready", "g")
+        db.close()
+        db = sqlite3.connect(path)
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        mailbox = bot_mailbox.Mailbox(db, threading.Lock())
+        bot_relay.Store(mailbox)
+        self.assertEqual([r["id"] for r in mailbox.take("demo")], ["old"])
+        first, cursor = mailbox.pending("demo", limit=1, chat_id="A")
+        second, end = mailbox.pending("demo", after=cursor, limit=1, chat_id="A")
+        self.assertIsNone(end)
+        self.assertEqual([r["id"] for r in first+second], ["0", "2"])
+        self.assertEqual([r["id"] for r in mailbox.take("demo", "B")], ["1"])

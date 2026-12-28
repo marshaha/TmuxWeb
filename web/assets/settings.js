@@ -1761,6 +1761,8 @@
       'MCP: ' + location.origin + '/mcp （使用下方 Bearer，仅可访问授权目标）',
       '认证: Authorization: Bearer ' + made.token,
       '先调用 list_agents 查看授权会话。',
+      '委派必传发起会话的 chat_id 和唯一 request_id。优先用 task_create，完成后用原两项调用 task_status。',
+      '每个会话按原 chat_id 调用 receive、claim_request。下面的 HTTP 信箱和 WebSocket 地址也需加查询参数 chat_id。不带时只收公共信箱，禁止转发到当前会话。',
       '长轮询: GET ' + made.base + '/requests?wait=45 （收到后再领取）',
       'WebSocket: ' + made.base.replace(/^http/, 'ws') + '/ws （在请求头带凭证）',
       '接口说明 (OpenAPI): ' + made.base + '/openapi.json',

@@ -11,6 +11,19 @@
 
 只向可信机器人授权。建议使用独立构建账号和专用 Agent，避免把用户密钥、签名证书或生产环境交给构建任务。机器人凭证不开放终端、任意主机命令或聊天历史。获准提问的 Agent 本身可能执行命令，权限取决于它的运行环境。
 
+## 多会话机器人接入（从 0.196.0 起）
+
+以 Muse 为例，`#584` 只能定位机器人。请让客户端从当前 sidechat 的会话对象取稳定 ID，调用工具前注入 `chat_id`，并持久保存它与每个 `request_id` 的对应关系。不要从消息文字、当前打开的窗口或最近一次轮询推断会话。ID 区分大小写，允许 1–128 位英文字母、数字、点、冒号、短横线和下划线。会话 ID 会给执行方看到，不要使用凭证或个人资料。升级后刷新 MCP 工具列表。
+
+以已经获得 `#614` 提问权限的机器人为例，建议按以下顺序调用。
+
+1. `task_create` 提交 `{"target":"#614","chat_id":"side:A","request_id":"ipa-20261228-01","question":"构建 IPA，完成后通过 task_finish 返回地址和 SHA-256。"}`。执行方收到两项标识，通过原任务的 receipt 完成任务，服务端用保存的绑定投递。结果正文不能改变收件会话。
+2. `receive` 使用 `{"chat_id":"side:A","wait":45}`。每个会话单独管理翻页游标。通知中 `id` 是信箱条目编号，`chat_id` 和 `request_id` 是原始路由。只处理与本地记录同时匹配的通知。未知会话或缺少映射时保留待处理，切勿转发到正在聊天的窗口。
+3. `task_status` 使用 `{"request_id":"ipa-20261228-01","chat_id":"side:A"}` 获取结果。先持久化待转发记录，再用 `claim_request` 传 `{"id":"信箱条目编号","chat_id":"side:A"}`。只有成功领取的一方可以投递，客户端按条目编号去重。任务结果也可以只按原两项标识轮询，适合会话很多的机器人。
+4. 如果执行方需要单独发通知，可用宿主 MCP 的 `send_agent` 传 `{"caller":"#614","target":"#584","chat_id":"side:A","in_reply_to":"ipa-20261228-01","text":"产物已上传"}`。服务端核对原任务、授权、发送窗格及原生会话。过去七天内与该机器人有会话任务的执行方发单向通知须带齐两项，防止误入公共信箱。单独通知不会替代 `task_finish`。
+
+外部 `send_agent`、`ask_agent`、`task_create` 均须传 `chat_id`。重试保持全部参数和原始编号不变。不同会话不能复用同一个任务编号。HTTP 的 `/requests`、按编号读取、领取、答复、旧 `/inbox` 和 `/ws` 均用查询参数 `?chat_id=side%3AA`，如 `/requests?wait=45&chat_id=side%3AA`。Webhook 对单独回报也带原两项标识。省略会话只访问公共信箱及升级前无绑定的任务。共享凭证的客户端可以主动指定其他会话 ID，因此不同信任域应分别注册机器人。
+
 ## 收件
 
 | 工具 | 参数及行为 |
@@ -27,11 +40,11 @@
 按 `list_agents` 返回的编号发送。示例假定管理员已把构建会话 #618 的发送与委派权限给了机器人。
 
 ```json
-{"target":"#618","text":"请在隔离目录检查指定提交能否构建 IPA，返回结果或缺失依赖。","return_result":true,"request_id":"build-20261222-01"}
+{"target":"#618","chat_id":"side:A","text":"请在隔离目录检查指定提交能否构建 IPA，返回结果或缺失依赖。","return_result":true,"request_id":"build-20261222-01"}
 ```
 
 - 用 `send_agent` 提交上面的参数。普通通知省略 `return_result`，提交结果为 `submitted`。需要回传的任务进入 `waiting`。如需短暂等待，改用 `ask_agent`，传 `question` 代替 `text`，不传 `return_result`，`timeout` 为 1–240 秒。
-- 用 `task_status` 传 `{"request_id":"build-20261222-01"}` 获取结果。只有原会话助手以任务专用标记开头的 JSON 答复才能产生 `ready` 和 `reply`。会话改变为 `target_changed`，答复超限为 `invalid_reply`。信箱收到的完成通知只含任务编号和状态，无须答复。
+- 用 `task_status` 传 `{"chat_id":"side:A","request_id":"build-20261222-01"}` 获取结果。使用 `send_agent` 时只有原会话助手以任务专用标记开头的 JSON 答复才能产生 `ready` 和 `reply`。会话改变为 `target_changed`，答复超限为 `invalid_reply`。信箱完成通知携带会话、任务编号和状态，无须答复。队列任务的终态见[任务协议](relay-tasks.md)。
 - 提交结果不明时状态为 `uncertain` 或 `dispatching`，请检查原任务。等待超时不取消任务。每次新操作使用唯一的 8–80 位字母、数字、下划线或短横线组成的编号。原样重试同一编号不会重新投递。每个机器人最多同时跟踪 16 条，记录保留 7 天。
 - `send_file` 接收 `target`、单个文件名 `name` 和标准 Base64 的 `content`，只写目标目录的 `upload_files`，不覆盖同名文件，不发送消息。它不提供主机文件下载。交付 IPA 时可在任务结果中返回受控下载链接与摘要。
 

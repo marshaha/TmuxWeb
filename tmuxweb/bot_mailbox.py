@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 
 NAME = re.compile(r"[a-z][a-z0-9-]{1,23}")
 REF = re.compile(r"ext:([a-z][a-z0-9-]{1,23})")
+CHAT_PATTERN = r"^[A-Za-z0-9_.:-]{1,128}$"
 TOKEN = re.compile(r"twbot_[a-f0-9]{48}")
 KEEP = 7 * 86400
 MAX_REPLY = 100_000
@@ -49,7 +50,8 @@ CREATE INDEX IF NOT EXISTS ext_requests_bot ON ext_requests (bot, created);
 CREATE TABLE IF NOT EXISTS ext_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 ADDED = {"ext_bots": {"notify_email": "TEXT NOT NULL DEFAULT ''"},
-         "ext_requests": {"claimed": "REAL NOT NULL DEFAULT 0", "claim_until": "REAL NOT NULL DEFAULT 0",
+         "ext_requests": {"chat_id": "TEXT NOT NULL DEFAULT ''", "request_id": "TEXT NOT NULL DEFAULT ''",
+                          "claimed": "REAL NOT NULL DEFAULT 0", "claim_until": "REAL NOT NULL DEFAULT 0",
                           "claim_token": "TEXT NOT NULL DEFAULT ''",
                           "handoff": "TEXT NOT NULL DEFAULT ''", "notification_id": "TEXT NOT NULL DEFAULT ''",
                           "notify_due": "REAL NOT NULL DEFAULT 0", "notify_tries": "INTEGER NOT NULL DEFAULT 0",
@@ -192,6 +194,7 @@ def status_of(row):
 def item(row):
     status = status_of(row)
     return {"id": row["id"], "from": row["sender"], "text": row["text"], "needs_reply": bool(row["needs_reply"]),
+            **({"chat_id": row["chat_id"], "request_id": row["request_id"]} if row["chat_id"] else {}),
             "created": row["created"], "status": status,
             "claim_expires": row["claim_until"] if status == "claimed" and row["needs_reply"] else None}
 
@@ -214,6 +217,7 @@ class Mailbox:
                 for column, kind in columns.items():
                     if column not in have:
                         connection.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, kind))
+            connection.execute("CREATE INDEX IF NOT EXISTS ext_inbox ON ext_requests(bot,chat_id) WHERE answered=0")
             connection.commit()
 
     # ---- settings
@@ -305,22 +309,24 @@ class Mailbox:
         return bot
 
     # ---- requests
-    def add(self, bot, text, *, caller="", sender="", needs_reply=True):
+    def add(self, bot, text, *, caller="", sender="", needs_reply=True, chat_id="", request_id="", grant_id=""):
         """Store a request. When the bot is woken by mail, its notice is queued in the same transaction."""
         ident = secrets.token_hex(8)
         now = time.time()
-        with self.lock:
+        with self.lock, self.db:
             self.db.execute("DELETE FROM ext_requests WHERE created<?", (now - KEEP,))
+            if chat_id and not self.db.execute("SELECT 1 FROM ext_routes WHERE bot=? AND grant_id=? AND target=?",
+                                               (bot, grant_id, caller)).fetchone():
+                raise Stale(request_id)
             mailed = self.db.execute("SELECT 1 FROM ext_bots WHERE name=? AND notify_email<>''", (bot,)).fetchone()
             self.db.execute(
-                "INSERT INTO ext_requests (id, bot, caller, sender, text, needs_reply, created, notification_id, notify_due) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
-                (ident, bot, caller, sender, text, int(needs_reply), now,
+                "INSERT INTO ext_requests (id, bot, caller, sender, text, needs_reply, created, "
+                "chat_id, request_id, notification_id, notify_due) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (ident, bot, caller, sender, text, int(needs_reply), now, chat_id, request_id,
                  secrets.token_hex(8) if mailed else "", now if mailed else 0))
-            self.db.commit()
         return ident
 
-    def take(self, bot):
+    def take(self, bot, chat_id=""):
         """The first interface, kept for bots that use it: unanswered requests, and notices not given yet.
 
         Reading a notice here consumes it; `pending` does not.
@@ -328,33 +334,34 @@ class Mailbox:
         now = time.time()
         with self.lock:
             rows = self.db.execute("""SELECT * FROM ext_requests
-                WHERE bot=? AND answered=0 AND (needs_reply=1 OR (delivered=0 AND claimed=0))
-                ORDER BY rowid LIMIT 20""", (bot,)).fetchall()
+                WHERE bot=? AND chat_id=? AND answered=0 AND (needs_reply=1 OR (delivered=0 AND claimed=0))
+                ORDER BY rowid LIMIT 20""", (bot, chat_id)).fetchall()
             self.db.executemany("UPDATE ext_requests SET delivered=? WHERE id=? AND delivered=0",
                                 [(now, row["id"]) for row in rows])
             self.db.commit()
         return [item(row) for row in rows]
 
-    def pending(self, bot, after=0, limit=20):
+    def pending(self, bot, after=0, limit=20, chat_id=""):
         """Requests nobody has claimed, oldest first, without changing them. Returns (items, next cursor or None)."""
         limit = max(1, min(int(limit), 50))
         with self.lock:
             rows = self.db.execute("""SELECT rowid AS position, * FROM ext_requests
-                WHERE bot=? AND answered=0 AND %s AND rowid>? ORDER BY rowid LIMIT ?""" % FREE,
-                                   (bot, time.time(), int(after), limit + 1)).fetchall()
+                WHERE bot=? AND chat_id=? AND answered=0 AND %s AND rowid>? ORDER BY rowid LIMIT ?""" % FREE,
+                                   (bot, chat_id, time.time(), int(after), limit + 1)).fetchall()
         more = len(rows) > limit
         rows = rows[:limit]
         return [item(row) for row in rows], (str(rows[-1]["position"]) if more else None)
 
-    def read(self, bot, ident):
+    def read(self, bot, ident, chat_id=""):
         """One request with its status. Reading changes nothing."""
         with self.lock:
-            row = self.db.execute("SELECT * FROM ext_requests WHERE id=? AND bot=?", (ident, bot)).fetchone()
+            row = self.db.execute("SELECT * FROM ext_requests WHERE id=? AND bot=? AND chat_id=?",
+                                  (ident, bot, chat_id)).fetchone()
         if row is None:
             raise KeyError(ident)
         return item(row)
 
-    def claim(self, bot, ident, lease=LEASE):
+    def claim(self, bot, ident, lease=LEASE, chat_id=""):
         """Take a pending request for processing. Exactly one caller gets it; the rest get Taken.
 
         The hold lasts `lease` seconds: a claimant that dies without answering does not keep the request for ever.
@@ -364,10 +371,11 @@ class Mailbox:
         token = secrets.token_hex(16)
         with self.lock:
             won = self.db.execute("UPDATE ext_requests SET claimed=?, claim_until=?, claim_token=? "
-                                  "WHERE id=? AND bot=? AND answered=0 AND " + FREE,
-                                  (now, now + lease, token, ident, bot, now)).rowcount
+                                  "WHERE id=? AND bot=? AND chat_id=? AND answered=0 AND " + FREE,
+                                  (now, now + lease, token, ident, bot, chat_id, now)).rowcount
             self.db.commit()
-            row = self.db.execute("SELECT * FROM ext_requests WHERE id=? AND bot=?", (ident, bot)).fetchone()
+            row = self.db.execute("SELECT * FROM ext_requests WHERE id=? AND bot=? AND chat_id=?",
+                                  (ident, bot, chat_id)).fetchone()
         if row is None:
             raise KeyError(ident)
         if not won:
@@ -392,7 +400,7 @@ class Mailbox:
             self.db.execute("UPDATE ext_requests SET handoff=? WHERE id=?", (how, ident))
             self.db.commit()
 
-    def answer(self, bot, ident, text, token=None):
+    def answer(self, bot, ident, text, token=None, chat_id=""):
         """Record the bot's reply once. Sending the same reply again is accepted and changes nothing.
 
         A request that was claimed takes its reply only with the token of its latest claim, so a claimant
@@ -401,9 +409,12 @@ class Mailbox:
         KeyError, Stale, or ValueError for a different second reply.
         """
         with self.lock:
-            row = self.db.execute("SELECT * FROM ext_requests WHERE id=? AND bot=?", (ident, bot)).fetchone()
+            row = self.db.execute("SELECT * FROM ext_requests WHERE id=? AND bot=? AND chat_id=?",
+                                  (ident, bot, chat_id)).fetchone()
             if row is None:
                 raise KeyError(ident)
+            if row["chat_id"] and not row["needs_reply"]:
+                raise ValueError("Scoped notifications only require a claim")
             if row["answered"]:
                 if row["reply"] == text:
                     return dict(row, duplicate=True)

@@ -111,6 +111,13 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(path, "/api/relay/message")
         self.assertEqual(payload, {"target": "abc~%3", "text": "run the tests", "caller": "#1", "require_caller": True, "submit": True})
 
+    def test_send_agent_forwards_external_chat_and_original_request(self):
+        recorder = Recorder({"/api/relay/message": {"pane": "ext:demo"}})
+        args = dict(target="#584", caller="#614", text="built", chat_id="side:A", in_reply_to="build-1234")
+        with patch.object(mcp_relay, "request", recorder):
+            mcp_relay.RelayTools().send_agent(args)
+        self.assertEqual(recorder.calls[0][1], dict(args, require_caller=True, submit=True))
+
     def test_send_agent_requests_a_bound_async_return(self):
         recorder = Recorder({"/api/relay/message":{"call":"job","submitted":True,"return_state":"waiting"}})
         args = {"target":"child#2","text":"verify","return_result":True}

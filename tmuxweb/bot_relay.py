@@ -56,16 +56,27 @@ class Access(Target):
     tools: list[Literal["send_agent", "ask_agent", "send_file"]] = Field(max_length=3)
 
 
-class Status(Params):
+CHAT_HELP = ("Stable originating sidechat/session ID. Use the same exact ID on retries, status and mailbox "
+             "calls. Never use the shared bot handle or guess the active chat.")
+
+
+class Inbox(Params):
+    chat_id: str = Field(default_factory=str, pattern=bot_mailbox.CHAT_PATTERN,
+                         description=CHAT_HELP + " Omit only for the unscoped inbox.")
+
+
+class Status(Inbox):
     request_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{8,80}$")
 
 
 class Send(Status, Target):
+    chat_id: str = Field(pattern=bot_mailbox.CHAT_PATTERN, description=CHAT_HELP)
     text: str = Field(min_length=1, max_length=20000)
     return_result: bool = False
 
 
 class Create(Status, Target):
+    chat_id: str = Field(pattern=bot_mailbox.CHAT_PATTERN, description=CHAT_HELP)
     question: str = Field(min_length=1, max_length=20000)
 
 
@@ -73,18 +84,18 @@ class Ask(Create):
     timeout: int = Field(default=45, ge=1, le=240)
 
 
-class Receive(Params):
+class Receive(Inbox):
     wait: int = Field(default=0, ge=0, le=50)
     limit: int = Field(default=20, ge=1, le=50)
     after: str = Field(default="0", pattern=r"^[0-9]{1,18}$")
 
 
-class Claim(Params):
+class Claim(Inbox):
     id: str = Field(pattern=r"^[0-9a-f]{16}$")
     lease: int = Field(default=1800, ge=60, le=86400)
 
 
-class Reply(Params):
+class Reply(Inbox):
     id: str = Field(pattern=r"^[0-9a-f]{16}$")
     claim_token: str = Field(pattern=r"^[0-9a-f]{32}$")
     text: str = Field(min_length=1, max_length=100000)
@@ -100,12 +111,21 @@ TOOLS = {
     "receive": (Receive, "Long poll pending requests without consuming them. Claim by id before processing."),
     "claim_request": (Claim, "Lease a request. Skip it on conflict. Keep claim_token for reply."),
     "reply": (Reply, "Reply to a claimed request. Reuse the same text for retries."),
-    "send_agent": (Send, "Send once. Use a unique request_id, reuse it on retry. Set return_result for an async result."),
+    "send_agent": (Send, "Use the originating chat_id and a unique request_id. Set return_result for a routed async result."),
     "ask_agent": (Ask, "Queue and wait briefly. Use task_status while still_running."),
     "task_create": (Create, "Queue without waiting. Requires an ask_agent grant."),
-    "task_status": (Status, "Get your request's status and its verified answer, never a terminal preview."),
+    "task_status": (Status, "Use the original chat_id and request_id to read a result. Omit chat_id only for pre-upgrade tasks."),
     "send_file": (File, "Deliver base64 bytes under upload_files without overwriting files or sending keys."),
 }
+
+
+def inbox_chat(params):
+    values = params.getlist("chat_id")
+    if not values:
+        return ""
+    if len(values) != 1 or not re.fullmatch(bot_mailbox.CHAT_PATTERN, values[0]):
+        raise HTTPException(422, "Invalid chat_id")
+    return values[0]
 
 
 def schemas():
@@ -128,6 +148,9 @@ class Store:
         self.db, self.lock = mailbox.db, mailbox.lock
         with self.lock:
             self.db.executescript(SCHEMA)
+            if not any(col[1] == "chat_id" for col in self.db.execute("PRAGMA table_info(ext_tasks)")):
+                self.db.execute("ALTER TABLE ext_tasks ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''")
+                self.db.commit()
 
     def authenticate(self, token):
         if not bot_mailbox.TOKEN.fullmatch(token):
@@ -181,7 +204,7 @@ class Store:
                 raise HTTPException(403, "Target or tool not granted")
             return dict(row)
 
-    def task(self, bot, rid, digest=None):
+    def task(self, bot, rid, chat_id, digest=None):
         with self.lock:
             self.check(bot)
             row = self.db.execute("""SELECT t.*,r.handle FROM ext_tasks t LEFT JOIN ext_routes r
@@ -189,12 +212,14 @@ class Store:
                 (bot["name"], rid, time.time()-bot_mailbox.KEEP)).fetchone()
         if not row:
             return None
+        if row["chat_id"] != chat_id:
+            raise HTTPException(409 if digest else 404, "Request unavailable for this chat_id")
         if not row["handle"] or (digest and row["digest"] != digest):
             raise HTTPException(409, "Request ID belongs to a different or revoked request")
-        return dict(request_id=rid, target=row["handle"], status=row["state"],
+        return dict(request_id=rid, chat_id=chat_id, target=row["handle"], status=row["state"],
                     **({"reply":row["result"]} if row["state"] == "ready" else {}))
 
-    def reserve(self, bot, route, rid, digest, wants_reply):
+    def reserve(self, bot, route, rid, chat_id, digest, wants_reply):
         now = time.time()
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -211,9 +236,9 @@ class Store:
             if count >= 4096 or pending >= relay_receipts.MAX_PENDING:
                 raise HTTPException(429, "Too many bot tasks")
             marker = secrets.token_hex(12)
-            self.db.execute("""INSERT INTO ext_tasks(bot,request_id,grant_id,digest,child,target_session,
-                marker,state,created,due) VALUES(?,?,?,?,?,?,?,'dispatching',?,?)""",
-                (bot["name"], rid, route["grant_id"], digest, route["target"], route["session"], marker, now, now+(3 if wants_reply else bot_mailbox.KEEP)))
+            self.db.execute("""INSERT INTO ext_tasks(bot,request_id,chat_id,grant_id,digest,child,target_session,
+                marker,state,created,due) VALUES(?,?,?,?,?,?,?,?,'dispatching',?,?)""",
+                (bot["name"], rid, chat_id, route["grant_id"], digest, route["target"], route["session"], marker, now, now+(3 if wants_reply else bot_mailbox.KEEP)))
             return marker
 
     def dispatched(self, marker, state):
@@ -239,6 +264,13 @@ class Store:
                                     (now+min(90, 5+(now-r["created"])/10), r["marker"]))
             return [dict(r) for r in rows if now-r["created"] < bot_mailbox.KEEP]
 
+    def notice(self, ident, bot, rid, chat_id, state, grant_id):
+        # Caller holds the mailbox transaction. Never infer the destination from reply text.
+        event = dict(event="task_status", request_id=rid, chat_id=chat_id, status=state)
+        self.db.execute("""INSERT OR IGNORE INTO ext_requests(id,bot,request_id,chat_id,text,needs_reply,created)
+            SELECT ?,bot,?,?,?,0,? FROM ext_routes WHERE bot=? AND grant_id=?""",
+            (ident, rid, chat_id, json.dumps(event), time.time(), bot, grant_id))
+
     def observe(self, row, transcript):
         match = relay_receipts.match_reply(row, transcript)
         if not match:
@@ -249,9 +281,7 @@ class Store:
                     AND state IN ('dispatching','waiting','uncertain')""", (state,result,row["marker"])).rowcount:
                 return False
             # A completion notice contains no answer. Revocation also revokes access to a ready answer.
-            self.db.execute("""INSERT INTO ext_requests(id,bot,text,needs_reply,created)
-                VALUES(?,?,?,0,?)""", (secrets.token_hex(8), row["bot"], json.dumps(
-                    dict(event="task_status", request_id=row["request_id"], status=state)), time.time()))
+            self.notice(secrets.token_hex(8), row["bot"], row["request_id"], row["chat_id"], state, row["grant_id"])
         return True
 
 
@@ -331,7 +361,7 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
         deadline = time.monotonic() + args.wait
         while True:
             event = news.setdefault(bot["name"], asyncio.Event())
-            items, following = await asyncio.to_thread(mailbox.pending, bot["name"], int(args.after), args.limit)
+            items, following = await asyncio.to_thread(mailbox.pending, bot["name"], int(args.after), args.limit, args.chat_id)
             store.validate(bot)  # Revalidate after a long wait, including deletion and re-registration.
             left = deadline-time.monotonic()
             if items or left <= 0:
@@ -341,8 +371,11 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
             except asyncio.TimeoutError:
                 pass
 
-    def task(bot, rid):
-        result = store.task(bot, rid)
+    def origin(name, args):
+        return f"external {name} chat_id={args.chat_id} request_id={args.request_id}"
+
+    def task(bot, args):
+        result = store.task(bot, args.request_id, args.chat_id)
         if not result:
             raise HTTPException(404, "Unknown request")
         return result
@@ -356,7 +389,7 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
             raise HTTPException(422, "Invalid message")
         digest = hashlib.sha256(json.dumps([tool, args.target, text, wants]).encode()).hexdigest()
         rid = args.request_id
-        result = store.task(bot, rid, digest)
+        result = store.task(bot, rid, args.chat_id, digest)
         if not result:
             lock = locks.setdefault(grant["target"], asyncio.Lock())
             if lock.locked():
@@ -365,10 +398,14 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
                 binding, pane, transport, actual = await inspect(args.target, sending=True)
                 if binding != tuple(grant[k] for k in ("target","pid","cwd","provider","session")):
                     raise HTTPException(409, "Target changed, renew permission")
-                marker = store.reserve(bot, grant, rid, digest, wants)
-                source = "external " + bot["name"]
+                # A queued task may have taken this ID while we inspected the pane.
+                if app.state.relay_jobs.store.lookup(rid, bot["name"]):
+                    raise HTTPException(409, "Request ID already used")
+                marker = store.reserve(bot, grant, rid, args.chat_id, digest, wants)
+                source = origin(bot["name"], args)
                 message = (relay.build_prompt(text, marker, source) if wants
-                           else f"[TMUXWEB_RELAY · {source}]\n{text}")
+                           else f"[TMUXWEB_RELAY · {source}]\n"
+                           f"如需手动回信，调用 send_agent 时带上原 chat_id 和 in_reply_to={rid}。\n{text}")
                 state = "uncertain"
                 try:
                     sent = await asyncio.to_thread(transport.send, actual, message, True, pane=pane)
@@ -380,19 +417,19 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
                     store.dispatched(marker, state)
                     log.appendleft(dict(at=time.time(), target=grant["target"], source=source, status=state,
                                         question=rid, elapsed=0))
-                result = task(bot, rid)
+                result = task(bot, args)
         if asking:
             deadline = time.monotonic()+args.timeout
             while result["status"] in ("dispatching","waiting","uncertain"):
                 event = news.setdefault(bot["name"], asyncio.Event())
-                result = task(bot, rid)
+                result = task(bot, args)
                 left = deadline-time.monotonic()
                 if left <= 0 or result["status"] not in ("dispatching","waiting","uncertain"):
                     break
                 try:
                     await asyncio.wait_for(event.wait(), left)
                 except asyncio.TimeoutError:
-                    result = task(bot, rid)
+                    result = task(bot, args)
                     break
         return result
 
@@ -423,6 +460,41 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
                 raise HTTPException(403, "Grant changed")
             return route
 
+        def has_chat_task(self, name, parent):
+            # A report missing both IDs must not fall through to an old bot-wide poller.
+            with store.lock:
+                grant = store.db.execute("SELECT grant_id FROM ext_routes WHERE bot=? AND target=?",
+                                         (name, parent)).fetchone()
+                if not grant:
+                    return False
+                cutoff = time.time() - bot_mailbox.KEEP
+                if store.db.execute("""SELECT 1 FROM ext_tasks WHERE bot=? AND grant_id=? AND chat_id!=''
+                        AND created>=? LIMIT 1""", (name, grant[0], cutoff)).fetchone():
+                    return True
+            return app.state.relay_jobs.store.has_chat_task(name, parent, grant[0], cutoff)
+
+        async def return_grant(self, name, parent, rid, chat_id):
+            # A separate builder message must refer to a real task on the same live grant.
+            job = app.state.relay_jobs.store.lookup(rid, name)
+            if job:
+                binding = json.loads(job["binding"])
+                grant_id, expected = binding["grant_id"], binding.get("chat_id")
+            else:
+                with store.lock:
+                    task = store.db.execute("""SELECT grant_id,chat_id FROM ext_tasks
+                        WHERE bot=? AND request_id=? AND created>=?""",
+                        (name, rid, time.time()-bot_mailbox.KEEP)).fetchone()
+                grant_id, expected = (task["grant_id"], task["chat_id"]) if task else (None, None)
+            with store.lock:
+                route = store.db.execute("SELECT * FROM ext_routes WHERE bot=? AND grant_id=? AND target=?",
+                                         (name, grant_id, parent)).fetchone()
+            if not route or not chat_id or expected != chat_id:
+                raise HTTPException(409, "Unknown or mismatched originating task, chat_id or caller")
+            current, *_ = await inspect(route["handle"], sending=False)
+            if current != tuple(route[k] for k in ("target","pid","cwd","provider","session")):
+                raise HTTPException(409, "Original agent session changed")
+            return grant_id
+
         async def prepare(self, row):
             self.check(row)
             binding, pane, transport, actual = await inspect(row["target"], sending=True)
@@ -438,14 +510,12 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
             return await transcript(row["child"], pane, 16, True, target=(transport, actual))
 
         def notify(self, row):
-            event = dict(event="task_status", request_id=row["request_id"], status=row["status"])
+            binding = json.loads(row["binding"])
             ident = hashlib.sha256(row["receipt"].encode()).hexdigest()[:16]
-            # Same non-reentrant lock as mailbox.get(). Check the pinned grant in the insert.
             with store.lock, store.db:
-                store.db.execute("""INSERT OR IGNORE INTO ext_requests(id,bot,text,needs_reply,created)
-                    SELECT ?,bot,?,0,? FROM ext_routes WHERE bot=? AND grant_id=?""",
-                    (ident, json.dumps(event), time.time(), row["owner"], json.loads(row["binding"])["grant_id"]))
-            signal = news.get(row["owner"])
+                store.notice(ident, row["owner"], row["request_id"], binding.get("chat_id", ""),
+                             row["status"], binding["grant_id"])
+            signal = news.pop(row["owner"], None)
             if signal:
                 signal.set()
 
@@ -456,7 +526,9 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
             raise HTTPException(403, "Tool not available to external bots")
         try:
             args = TOOLS[tool][0].model_validate(values)
-        except ValidationError:
+        except ValidationError as exc:
+            if any(e["loc"] == ("chat_id",) for e in exc.errors()):
+                raise HTTPException(422, "Supply the originating chat_id (1-128 letters, digits, _ . : -)") from None
             raise HTTPException(422, "Invalid tool arguments") from None
         name = bot["name"]
         store.validate(bot)
@@ -471,20 +543,23 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
             jobs = app.state.relay_jobs
             row = jobs.store.lookup(args.request_id, name)
             if row:
+                if json.loads(row["binding"]).get("chat_id", "") != args.chat_id:
+                    raise HTTPException(404 if tool == "task_status" else 409, "Request unavailable for this chat_id")
                 jobs.external.check(row)
                 if tool == "send_agent":
                     raise HTTPException(409, "Request ID already used")
                 if tool == "task_status":
                     return relay_jobs.public(row)
             elif tool == "task_status":
-                return task(bot, args.request_id)
-            if tool == "ask_agent" and not store.task(bot, args.request_id):
+                return task(bot, args)
+            if tool == "ask_agent" and not store.task(bot, args.request_id, args.chat_id):
                 grant = store.route(bot, args.target, tool)
                 question = args.question.strip()
                 if not question or any(ord(c)<32 and c not in "\n\t" or ord(c)==127 for c in question):
                     raise HTTPException(422, "Invalid message")
-                result = await jobs.submit(args.request_id, args.target, question, "external "+name,
-                    "", "", relay_jobs.digest(grant["grant_id"], question), 0 if create_only else args.timeout, grant=grant)
+                result = await jobs.submit(args.request_id, args.target, question, origin(name, args),
+                    "", "", relay_jobs.digest(grant["grant_id"], args.chat_id, question),
+                    0 if create_only else args.timeout, grant=dict(grant, chat_id=args.chat_id))
                 store.validate(bot)
                 return result
         if create_only:
@@ -500,10 +575,10 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
                 raise
         try:
             if tool == "claim_request":
-                return mailbox.claim(name, args.id, args.lease)
+                return mailbox.claim(name, args.id, args.lease, args.chat_id)
             if not args.text.strip():
                 raise HTTPException(422, "Empty reply")
-            duplicate, how = await reply(name, args.id, args.text.strip(), args.claim_token)
+            duplicate, how = await reply(name, args.id, args.text.strip(), args.claim_token, args.chat_id)
             return dict(status="recorded", handoff=how, duplicate=duplicate)
         except KeyError:
             raise HTTPException(404, "Unknown request") from None
@@ -534,13 +609,18 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
         except HTTPException:
             await socket.close(code=4401)
             return
+        try:
+            chat_id = inbox_chat(socket.query_params)
+        except HTTPException:
+            await socket.close(code=4400)
+            return
         await socket.accept()
         closed = asyncio.create_task(socket.receive())
         try:
             while True:
                 event = news.setdefault(name, asyncio.Event())
                 store.validate(bot)
-                items, _ = mailbox.pending(name, 0, 1)
+                items, _ = mailbox.pending(name, 0, 1, chat_id)
                 await socket.send_json({"event":"mailbox", "pending":bool(items)})
                 tick = asyncio.create_task(event.wait())
                 try:

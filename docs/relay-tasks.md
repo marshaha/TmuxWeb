@@ -10,7 +10,7 @@
 | task_heartbeat | POST /api/relay/tasks/{request_id}/heartbeat | 执行方凭 receipt 接单转 running，建议每 60 秒续报 |
 | task_finish | POST /api/relay/tasks/{request_id}/finish | 执行方凭 receipt 回写终态和 exit_code。完全相同的重试安全 |
 
-HTTP 使用管理员认证。路径里已有编号时请求体不再传编号。MCP 回写同时传 request_id 和 receipt。编号允许 1 至 80 位英文、数字、下划线、短横线。外部机器人保留 8 位下限，使用原有 Bot 凭据、已获 ask_agent 授权的直属目标和 /bot/{name}/api/relay/{tool} POST 接口。Bot 只能读自己的任务，撤权后无法继续读取。主机签名授权、只读分享、无窗格的插件对话和外部机器人作为收件方的信箱仍按各自的专用协议工作。
+HTTP 使用管理员认证。路径里已有编号时请求体不再传编号。MCP 回写同时传 request_id 和 receipt。编号允许 1 至 80 位英文、数字、下划线、短横线。外部机器人须同时传原始 `chat_id`（见[多会话接入](bot-http.md)），任务编号保留 8 位下限，使用原有 Bot 凭据、已获 ask_agent 授权的直属目标和 /bot/{name}/api/relay/{tool} POST 接口。Bot 只能读自己的任务，撤权后无法继续读取。主机签名授权、只读分享、无窗格的插件对话和外部机器人作为收件方的信箱仍按各自的专用协议工作。
 
 ## 发起方
 
