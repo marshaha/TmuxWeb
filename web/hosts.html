@@ -34,10 +34,49 @@
 .manual-install[hidden]{display:none}
 .manual-install textarea{width:100%;min-height:64px;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);font:12px ui-monospace,monospace}
   .source-icon{width:18px;height:18px;vertical-align:-3px;margin-inline-end:5px;flex:none}
-.import-form{display:flex;align-items:end;gap:8px;flex-wrap:wrap}.import-form label{display:grid;gap:4px;min-width:0;max-width:100%;flex:1 1 170px}.import-form input{width:100%;min-width:0;box-sizing:border-box}
-.import-row{display:flex;align-items:center;gap:8px;margin-block:6px;min-width:0}.import-row a{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}.import-row small,.import-row button{flex:none}.import-row button{max-width:35%;overflow-wrap:anywhere}
-.import-actions{display:flex;gap:6px;flex-wrap:wrap;max-width:100%}
-.import-actions button{min-height:38px;max-width:100%;white-space:normal;overflow-wrap:anywhere}
+/* Imported chats use the same inset rows in Settings and standalone management. */
+#imported-panel{--import-accent:var(--accent,#5d54b4);overflow-wrap:anywhere}
+html[data-settings-view="imported"] body{background:color-mix(in srgb,var(--surface2,var(--bg)) 50%,var(--card))}
+html[data-settings-view="imported"] #imported-panel{background:transparent;border:0}
+html[data-settings-view="imported"] #imported-panel .panel-body{padding:8px 12px}
+.import-fields,#import-chat-list:not(:empty){background:var(--card);border:1px solid var(--line);border-radius:15px;padding:0 16px}
+.import-fields label{display:grid;grid-template-columns:18px 5em minmax(0,1fr);align-items:center;gap:10px;
+  min-height:56px;font-weight:500;line-height:1.4;cursor:text}
+.import-fields label+label,.import-row+.import-row{border-top:1px solid var(--line)}
+.import-fields svg,.import-actions svg,.import-empty svg{width:18px;height:18px;flex:none;
+  fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.import-fields svg{color:var(--import-accent)}
+.import-fields input{width:100%;min-width:0;padding:8px 6px;background:transparent;color:var(--ink);
+  border:0;border-radius:8px;font:inherit;font-weight:400;line-height:1.5}
+.import-fields input::placeholder{color:var(--muted);opacity:.85}
+.import-fields input:focus{outline:2px solid var(--import-accent);outline-offset:1px}
+.import-actions{display:flex;align-items:center;gap:16px;margin:14px 0 0}
+.import-actions .hint{flex:1;margin:0 2px;line-height:1.6}
+.import-actions button,.import-row button{display:inline-flex;gap:6px;align-items:center;justify-content:center;
+  font:inherit;font-weight:600;line-height:1.4;border:0;border-radius:11px;cursor:pointer;max-width:100%}
+#import-chat-form button{min-height:40px;padding:8px 20px;background:color-mix(in srgb,var(--import-accent) 85%,#1d1235);color:white}
+[data-theme="night"] #import-chat-form button,[data-theme="claude-code"] #import-chat-form button{color:var(--bg);background:var(--import-accent)}
+#import-chat-form button:disabled{opacity:.6;cursor:wait}
+#import-chat-status{color:var(--muted);font-size:13px}
+#import-chat-status:not(:empty){margin-top:12px}
+.import-caption{display:flex;align-items:center;gap:8px;margin:26px 2px 10px;font-size:13px;font-weight:600;color:var(--muted)}
+.import-caption span{font-variant-numeric:tabular-nums}
+.import-row{display:flex;align-items:center;gap:10px;min-width:0;min-height:64px;padding:8px 0}
+.import-row a{min-width:0;flex:1;font-weight:550}
+.import-row a span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.import-row a small{font-size:12px;font-weight:400;color:var(--import-accent)}
+.import-row>small{flex:none;color:var(--muted);font-size:12px}
+.import-row button{flex:none;padding:6px 10px;color:var(--danger,var(--red));font-size:13px;
+  background:color-mix(in srgb,currentColor 8%,transparent)}
+.import-empty{display:flex;align-items:center;justify-content:center;gap:8px;min-height:78px;color:var(--muted);font-size:13px}
+@media(max-width:480px){
+  html[data-settings-view="imported"] #imported-panel .panel-body{padding:0}
+  .import-fields,#import-chat-list:not(:empty){padding:0 12px}
+  .import-fields label{gap:8px;grid-template-columns:18px 4.5em minmax(0,1fr)}
+  .import-fields input{font-size:16px}
+  .import-actions{flex-direction:column;gap:12px;align-items:stretch}
+  #import-chat-form button,.import-row button{min-height:44px}
+}
 /* Give the identity and the toolbar separate rows on a narrow card. */
 @media(max-width:760px){
   article.host,article.child-card{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;padding:12px}
@@ -139,10 +178,21 @@ html[data-settings-view] .grid .full{grid-column:1/-1}
 <details class="panel" id="imported-panel">
 <summary><svg class="source-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-2 2M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l2-2"/></svg><span>导入分享 Chat</span><span class="section-count" id="import-count"></span></summary>
 <div class="panel-body">
-<form class="import-form" id="import-chat-form"><label>分享链接<input type="password" id="import-chat-url" required maxlength="2048" autocomplete="off" placeholder="https://…/share/…"></label>
-<label>显示名称（可选）<input id="import-chat-name" maxlength="80"></label><div class="import-actions"><button type="submit">导入</button></div></form>
-<p class="hint">分享设置了密码时，导入会打开原分享页验证。需要 MCP 对话时，可复制原页的 Relay 导入链接。</p>
-<div role="status" id="import-chat-status"></div><div id="import-chat-list"></div></div>
+<form class="import-form" id="import-chat-form">
+  <div class="import-fields">
+    <label><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-2 2M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l2-2"/></svg>
+      分享链接<input type="password" id="import-chat-url" required maxlength="2048" autocomplete="off" placeholder="粘贴分享链接" aria-describedby="import-hint"></label>
+    <label><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5 4 4M4 16 17 3a2.8 2.8 0 0 1 4 4L8 20l-5 1z"/></svg>
+      显示名称<input id="import-chat-name" maxlength="80" placeholder="选填"></label>
+  </div>
+  <div class="import-actions">
+    <p class="hint" id="import-hint">如需密码，请在分享方页面验证。使用 Relay 导入链接可同时授权 MCP 对话。</p>
+    <button type="submit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>导入</button>
+  </div>
+</form>
+<div role="status" id="import-chat-status"></div>
+<h3 class="import-caption">已导入<span id="import-total"></span></h3>
+<div id="import-chat-list"></div></div>
 </details>
 <details class="panel" id="snapshot-panel">
 <summary><svg class="source-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l3 2"/></svg><span>对话快照与恢复</span><span class="section-count" id="snap-count"></span></summary>
@@ -230,7 +280,7 @@ html[data-settings-view] .grid .full{grid-column:1/-1}
       };
     }
     if(view==='imported'){
-      $('import-chat-form').nextElementSibling.textContent='提交后会在当前标签页前往分享方验证。完成或取消后回到设置。';
+      $('import-hint').textContent='将在当前标签页向分享方验证，完成或取消后返回设置。';
     }
   }
   // 从设置进来的，返回就该回设置（而不是把人扔回对话）
@@ -302,8 +352,14 @@ async function editChildAddresses(id){
 }
 
 function renderImported(data){
-  $('import-count').textContent=(data.chats||[]).length;
-  $('import-chat-list').innerHTML=(data.chats||[]).map(c=>`<div class="import-row"><a href="${esc(c.url)}" referrerpolicy="no-referrer">${esc(c.name)}${view ? " · 复制链接" : ""}</a><small>${c.scope==='w'?'Relay 可发言':c.scope==='r'?'Relay 只读':'浏览器'}</small><button type="button" data-drop-chat="${esc(c.id)}" aria-label="移除 ${esc(c.name)}">移除</button></div>`).join('');
+  const chats=data.chats||[];
+  $('import-count').textContent=chats.length;
+  $('import-total').textContent=chats.length ? String(chats.length) : '';
+  $('import-chat-list').innerHTML=chats.length ? chats.map(c=>`<div class="import-row">
+    <a href="${esc(c.url)}" referrerpolicy="no-referrer"><span>${esc(c.name)}</span>${view ? '<small>复制链接</small>' : ''}</a>
+    <small>${c.scope==='w'?'Relay 可发言':c.scope==='r'?'Relay 只读':'浏览器'}</small>
+    <button type="button" data-drop-chat="${esc(c.id)}" aria-label="移除 ${esc(c.name)}">移除</button>
+  </div>`).join('') : `<div class="import-empty"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H9l-6 4V5a1 1 0 0 1 1-1ZM8 9h8m-8 4h5"/></svg>暂无导入的对话</div>`;
 }
 if(view==='imported')$('import-chat-list').addEventListener('click',async event=>{
   const link=event.target.closest('a');

@@ -36,8 +36,38 @@
     const style = document.createElement('style');
     style.id = 'tmux-muse-accounts-style';
     style.textContent = `
-      .tma-headless{border:1px solid var(--accent,#c96442);border-radius:12px;
-        padding:12px;margin:0 0 14px;background:var(--surface2,transparent)}
+      /* A boolean uses the Settings switch geometry, independent of text field sizing. */
+      .tma-toggle{display:flex;align-items:center;justify-content:space-between;gap:14px;min-height:44px;
+        width:100%;font-size:14px;line-height:1.45;color:var(--ink);cursor:pointer;overflow-wrap:anywhere}
+      .tma-toggle input[role=switch]{appearance:none;-webkit-appearance:none;flex:none;box-sizing:border-box;
+        position:relative;margin:0;width:42px;height:24px;border:1px solid var(--line,#dddcd5);border-radius:99px;
+        background:color-mix(in srgb,var(--ink) 28%,var(--card));cursor:pointer}
+      .tma-toggle input::after{content:"";position:absolute;inset:2px auto auto 2px;width:18px;height:18px;
+        border-radius:50%;background:var(--switch-thumb,#fff);box-shadow:0 1px 3px #0003}
+      .tma-toggle input:checked{background:#4f9a65;border-color:#4f9a65}
+      .tma-toggle input:checked::after{transform:translateX(18px)}
+      .tma-toggle input:focus-visible{outline:2px solid var(--accent,#c96442);outline-offset:3px}
+      @media(prefers-reduced-motion:no-preference){
+        .tma-toggle input,.tma-toggle input::after{transition:background .15s,border-color .15s,transform .15s}}
+      @media(forced-colors:active){
+        .tma-toggle input[role=switch]{appearance:auto}
+        .tma-toggle input::after{display:none}}
+      .tma-backend{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:4px 14px 12px}
+      .tma-backend .ts-hint{margin:0;line-height:1.6}
+      [data-accounts] .ts-plugin[data-account]{flex-wrap:wrap;align-items:center;margin-bottom:8px}
+      [data-accounts] .ts-plugin-main{flex-basis:100%}
+      [data-accounts] .tma-toggle{width:auto;gap:8px;margin-inline-end:auto;font-size:13px}
+      [data-accounts] .ts-btn{max-width:100%;white-space:normal;height:auto;min-height:36px}
+      @media(max-width:600px){
+        [data-accounts] .tma-toggle{width:100%}
+        [data-accounts] .ts-btn{flex:auto;min-height:44px}}
+      .tma-headless{border:1px solid var(--line,#dddcd5);border-radius:14px;
+        padding:14px;margin:0 0 14px;background:var(--card,#fff)}
+      .tma-headless .ts-field input,.tma-headless .ts-field select{min-width:0;max-width:100%}
+      .tma-headless .ts-btn.primary{border:none;background:var(--accent,#62419e);color:white;min-height:38px}
+      .tma-headless .ts-state:empty{display:none}
+      @media(max-width:600px){.tma-headless .ts-btns .ts-btn{flex:auto;min-height:44px}}
+
       .tma-headless [hidden]{display:none!important}
       .tma-headless .tma-otp input{letter-spacing:.35em;font-size:16px;text-align:center}
       .tma-alt{border:1px solid var(--line,#dddcd5);border-radius:12px;
@@ -390,12 +420,13 @@
       const accountOptions = state.accounts.map(row =>
         `<option value="${esc(row.id)}">${esc(row.name)}</option>`).join('');
       root.innerHTML = `
-        <p class="ts-hint">Headless 后端：daemon 用 Noise 直连 side chat，
-          发送前失败回退 hook，发送后不回退（防重复发送）。默认关闭，
-          全局开关与每账号开关都打开才生效。ingress 白名单 hatch.metaaivm.com。</p>
-        <label class="ts-field"><span>启用 headless 后端</span>
-          <input type="checkbox" data-setting="headless_enabled"
-            ${s.headless_enabled ? 'checked' : ''}></label>
+        <div class="tma-backend">
+          <label class="tma-toggle"><span>启用 headless 后端</span>
+            <input type="checkbox" role="switch" data-setting="headless_enabled"
+              ${s.headless_enabled ? 'checked' : ''}></label>
+          <p class="ts-hint">默认关闭。启用后，还需为下方的账号单独开启 headless。<br>
+            通过 Noise 直连 side chat，仅在发送前失败时回退到 hook，避免重复发送。允许的入口为 hatch.metaaivm.com。</p>
+        </div>
         <h3>添加 / 重新登录账号</h3>
         ${headlessHtml(`
           <label class="ts-field">名字（新建时可选，留空用手机号/邮箱）
@@ -417,8 +448,8 @@
                 ${row.last_probe ? `· 连接状态 ${esc(row.last_probe.state)}` : ''}
                 ${row.proxy ? `· 代理 ${esc(row.proxy)}` : ''}</p>
             </div>
-            <label class="ts-hint">headless
-              <input type="checkbox" data-headless ${row.headless_enabled ? 'checked' : ''}></label>
+            <label class="tma-toggle">headless
+              <input type="checkbox" role="switch" aria-label="${esc(row.name)} 的 headless 后端" data-headless ${row.headless_enabled ? 'checked' : ''}></label>
             <button type="button" class="ts-btn" data-edit>编辑</button>
             <button type="button" class="ts-btn" data-probe title="检测该账号当前能否连上 Muse（凭据是否有效）">检测连接状态</button>
             <button type="button" class="ts-btn" data-delete>删除</button>
@@ -438,9 +469,9 @@
           <p class="ts-hint">在一次性登录容器（经宿主机 7890 代理）里亲自登录 Muse，完成后点导出，
             会话进加密账号库，容器与 profile 随即销毁，下个账号新容器。密码只进 Muse 登录页，服务器不存密码。
             仅 tailnet 可用，会话 15 分钟过期。</p>
-          <label class="ts-field"><span>启用服务器浏览器登录（headful Chrome + noVNC，
+          <label class="tma-toggle"><span>启用服务器浏览器登录（headful Chrome + noVNC，
             仅 tailnet，一次性容器，导出后销毁）</span>
-            <input type="checkbox" data-setting="browser_login_enabled"
+            <input type="checkbox" role="switch" data-setting="browser_login_enabled"
               ${s.browser_login_enabled ? 'checked' : ''}></label>
           ${browser.available === false
             ? `<p class="ts-hint">服务器缺少组件：${esc((browser.missing || []).join('、'))}</p>` : ''}
@@ -640,11 +671,11 @@
         <label class="ts-field">绑定 muse_id（可选）
           <input data-f="muse_id" value="${esc(row.muse_id || '')}"
             autocomplete="off"></label>
-        <label class="ts-field"><span>启用账号</span>
-          <input type="checkbox" data-f="enabled"
+        <label class="tma-toggle"><span>启用账号</span>
+          <input type="checkbox" role="switch" data-f="enabled"
             ${row.enabled ? 'checked' : ''}></label>
-        <label class="ts-field"><span>headless 后端</span>
-          <input type="checkbox" data-f="headless_enabled"
+        <label class="tma-toggle"><span>headless 后端</span>
+          <input type="checkbox" role="switch" data-f="headless_enabled"
             ${row.headless_enabled ? 'checked' : ''}></label>
         <label class="ts-field">代理（留空用服务器默认）
           <input data-f="proxy" value="${esc(row.proxy || '')}"

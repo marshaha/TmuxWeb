@@ -18,14 +18,24 @@ def main():
     share = dict(id="share1", slug="sample", title="HTML "*32, status="active", pane_id="%1",
                  url="/share/sample", expires_at=2300000000, session_id="test")
 
+    has_muse = (Path(__file__).resolve().parents[2] / 'web/assets/muse-accounts.js').exists()
+    plugins = [dict(name="muse", display_name="Muse", version="1", enabled=True)] if has_muse else []
+    account = dict(id="fixture", name="Example Studio "*5, enabled=True, headless_enabled=False,
+                   cookie_count=1, source="test", fingerprint="sample")
+
     def route(r):
         url = urlsplit(r.request.url)
         if url.path in ("/home", "/hosts", "/shares") or url.path.startswith("/assets/"):
             res = client.get(url.path, params=url.query)
             return r.fulfill(status=res.status_code, body=res.content, content_type=res.headers["content-type"])
-        data = {"/api/ext-bots": {"bots": bots}, "/api/shares": {"shares": [share]},
+        if r.request.method=="PATCH" and url.path=="/api/muse/headless/settings":
+            updates.append(r.request.post_data_json)
+            settings.update(updates[-1])
+        data = {"/api/muse/accounts": {"items":[account]}, "/api/muse/accounts/fixture":account,
+                "/api/muse/headless/settings": {"settings":settings},
+                "/api/ext-bots": {"bots": bots}, "/api/shares": {"shares": [share]},
                 "/api/remote-hosts": {"hosts": [host]}, "/api/fed/nodes": {"nodes": []},
-                "/api/imported-chats": {"chats": []}, "/api/plugins": {"plugins": []}}
+                "/api/imported-chats": {"chats": []}, "/api/plugins": {"plugins": plugins}}
         r.fulfill(json=data.get(url.path, dict(hosts=[], items=[], panes=[], prefs={}, cards=[], recent=[])))
 
     with sync_playwright() as pw:
@@ -33,7 +43,8 @@ def main():
         for width in (1440,1180,1024,900,834,768,390):
             page = browser.new_page(viewport={"width":width,"height":844},has_touch=width==390,service_workers="block")
             page.set_default_timeout(4500)
-            errors = []
+            errors, updates = [], []
+            settings = {"headless_enabled":True}
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.route("**/*",route)
             page.route_web_socket("**/*",lambda _:None)
@@ -72,6 +83,18 @@ def main():
                 expect(frame.locator('html')).to_have_attribute("data-settings-view",name)
                 expect(frame.locator(".top")).to_be_hidden()
                 expect(frame.locator("#list" if name=="shares" else f"#{name}-panel[open]")).to_be_visible()
+                if name=="imported":
+                    expect(frame.locator(".import-empty")).to_be_visible()
+                    link=frame.locator("#import-chat-url")
+                    expect(link).to_have_attribute("type","password")
+                    # Compare both fields in the same animation frame, relative to the iframe.
+                    assert link.evaluate("""el=>{
+                        const other=document.getElementById('import-chat-name');
+                        return el.offsetLeft===other.offsetLeft && el.offsetWidth===other.offsetWidth
+                    }""")
+                    assert frame.locator("#import-chat-form button").evaluate("""b=>
+                        b.offsetHeight>=40 && b.scrollWidth<=b.clientWidth+1 &&
+                        b.scrollHeight<=b.clientHeight+1 && parseFloat(getComputedStyle(b).borderRadius)>=8""")
                 if name=="shares":
                     frame.locator("[data-permissions]").click()
                     expect(frame.locator("#permissions-dialog")).to_be_visible()
@@ -92,6 +115,37 @@ def main():
                 back.click()
                 expect(button).to_be_focused()
                 expect(page.locator(".ts-manager iframe")).to_have_count(0)
+
+            if has_muse:
+                section("plugin")
+                page.locator('[data-configure="muse"]').click()
+                view=page.locator("#ts-plugin-view")
+                switch=view.locator('[data-setting="headless_enabled"]')
+                expect(switch).to_be_checked()
+                def switches(root, count):
+                    root.evaluate("el=>Promise.allSettled(el.getAnimations().map(a=>a.finished))")
+                    controls=root.locator('.tma-toggle input[role="switch"]:visible')
+                    expect(controls).to_have_count(count)
+                    assert controls.evaluate_all("""els => els.every(el=>{
+                      const r=el.getBoundingClientRect(), row=el.closest("label").getBoundingClientRect();
+                      return el.offsetWidth===42 && el.offsetHeight===24 && el.closest("label").offsetHeight>=44 &&
+                        Math.abs(r.right-row.right)<1 && Math.abs(r.top+r.height/2-row.top-row.height/2)<1
+                    })"""),width
+                switches(view,2)
+                contained()
+                with page.expect_response(lambda r:r.url.endswith("/headless/settings") and
+                                          r.request.method=="PATCH"):
+                    switch.tap() if width==390 else switch.press("Space")
+                expect(view.locator(".ts-state").last).to_have_text("设置已保存")
+                expect(switch).not_to_be_checked()
+                assert updates==[{"headless_enabled":False}]
+                view.locator("[data-alt] summary").click()
+                switches(view,3)
+                view.locator("[data-edit]").click()
+                edit=page.locator("dialog.tma-dialog")
+                switches(edit,2)
+                edit.locator("[data-close]").click()
+                back.click()
 
             section("bots")
             rows=page.locator("[data-open-bot]")
