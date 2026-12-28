@@ -290,6 +290,59 @@ class BotRelayTests(unittest.TestCase):
                 self.assertEqual(self.call(tool, **args, chat_id=bad).status_code, 422)
         self.assertFalse(self.tm.sent)
 
+    def test_bot_openapi_and_mcp_executor_use_distinct_send_agent_contracts(self):
+        def schema(client, headers=None):
+            listing = client.post("/mcp", headers=headers, json={
+                "jsonrpc":"2.0", "id":1, "method":"tools/list"}).json()["result"]["tools"]
+            return next(item["inputSchema"] for item in listing if item["name"] == "send_agent")
+
+        def executor(name, **args):
+            result = self.owner.post("/mcp", json={"jsonrpc":"2.0", "id":2, "method":"tools/call",
+                "params":{"name":name, "arguments":args}}).json()["result"]
+            return json.loads(result["content"][0]["text"])
+
+        spec = self.client.get(self.api+"/openapi.json").json()
+        send = spec["paths"]["/relay/send_agent"]["post"]
+        bot = send["requestBody"]["content"]["application/json"]["schema"]
+        self.assertEqual(bot, schema(self.client, self.auth))
+        self.assertFalse(bot["additionalProperties"])
+        self.assertNotIn("in_reply_to", bot["properties"])
+        self.assertIn("request_id", bot["required"])
+        self.assertIn("in_reply_to", schema(self.owner)["properties"])
+        self.assertIn("in_reply_to", send["summary"])
+        self.grant("send_agent", "ask_agent")
+        key = dict(chat_id="side:A", request_id="build-001")
+        invalid = dict(target=self.handle, text="test", in_reply_to="build-002", **key)
+        self.assertEqual(self.call("send_agent", **invalid).status_code, 422)
+        self.assertIn("in_reply_to", self.mcp("send_agent", invalid)["error"])
+        self.assertFalse(self.tm.sent)
+
+        task = self.mcp("task_create", dict(target=self.handle, question="build", **key))
+        self.assertEqual(task["request_id"], key["request_id"])
+        deadline = time.monotonic()+10
+        while not self.tm.sent and time.monotonic() < deadline:
+            time.sleep(.1)
+        self.assertEqual(len(self.tm.sent), 1)
+        receipt = re.search(r"receipt=([0-9a-f]+)", self.tm.sent[0][1])[1]
+        bot_number = self.owner.get("/api/ext-bots").json()["bots"][0]["number"]
+        route = dict(caller=self.handle, target=f"#{bot_number}")
+        self.assertIn("error", executor("send_agent", **route, text="request_id=build-001"))
+        sent = executor("send_agent", **route, chat_id="side:A", in_reply_to="build-001", text="progress")
+        self.assertTrue(sent.get("sent"), sent)
+        notice, = self.mcp("receive", {"chat_id":"side:A"})["requests"]
+        self.assertEqual(notice["id"], sent["call"])
+        self.assertEqual(notice["request_id"], "build-001")
+        self.assertEqual(notice["text"], "progress")
+        self.assertIn("claim_token", self.mcp("claim_request", dict(chat_id="side:A", id=notice["id"])))
+        done = executor("task_finish", request_id="build-001", receipt=receipt,
+                        status="succeeded", exit_code=0, reply="artifact ready")
+        self.assertEqual(done.get("status"), "succeeded", done)
+        final, = self.mcp("receive", {"chat_id":"side:A", "wait":6})["requests"]
+        self.assertEqual(final["request_id"], "build-001")
+        self.assertEqual(self.mcp("task_status", key)["reply"], "artifact ready")
+        self.assertEqual(self.mcp("receive", {})["requests"], [])
+        self.assertEqual(self.mcp("receive", {"chat_id":"side:B"})["requests"], [])
+
     def test_same_bot_reverse_reports_and_no_cross_claim(self):
         self.grant("send_agent")
         a = dict(self.task, return_result=False)

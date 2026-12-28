@@ -114,7 +114,9 @@ TOOLS = {
                          "use their exact chat_id and verify request_id. Claim by id before processing."),
     "claim_request": (Claim, "Lease with the same chat_id as receive, omitting it for bot-wide mail. Skip conflicts. Keep claim_token for reply."),
     "reply": (Reply, "Use the claim's chat_id or omit it again for bot-wide mail. Reuse the same text for retries."),
-    "send_agent": (Send, "Use the originating chat_id and a unique request_id. Set return_result for a routed async result."),
+    "send_agent": (Send, "Bot to agent only. Supply chat_id and a unique request_id. Set return_result for an "
+                         "async result. Only the executor's host MCP accepts in_reply_to. For an incoming "
+                         "request needing an answer, claim it and use reply."),
     "ask_agent": (Ask, "Queue and wait briefly. Use task_status while still_running."),
     "task_create": (Create, "Queue without waiting. Requires an ask_agent grant."),
     "task_status": (Status, "Use the original chat_id and request_id to read a result. Omit chat_id only for pre-upgrade tasks."),
@@ -408,7 +410,7 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
                 source = origin(bot["name"], args)
                 message = (relay.build_prompt(text, marker, source) if wants
                            else f"[TMUXWEB_RELAY · {source}]\n"
-                           f"如需手动回信，调用 send_agent 时带上原 chat_id 和 in_reply_to={rid}。\n{text}")
+                           f"如需手动回信，用执行方宿主 MCP 的 send_agent，带上原 chat_id 和 in_reply_to={rid}。\n{text}")
                 state = "uncertain"
                 try:
                     sent = await asyncio.to_thread(transport.send, actual, message, True, pane=pane)
@@ -527,6 +529,9 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
     async def dispatch(bot, tool, values):
         if not isinstance(tool, str) or tool not in TOOLS:
             raise HTTPException(403, "Tool not available to external bots")
+        if tool == "send_agent" and isinstance(values, dict) and "in_reply_to" in values:
+            raise HTTPException(422, "in_reply_to is for executor host MCP only. Use chat_id and request_id "
+                                "to start work, or claim_request and reply to answer an incoming request.")
         try:
             args = TOOLS[tool][0].model_validate(values)
         except ValidationError as exc:

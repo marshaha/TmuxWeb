@@ -13436,7 +13436,9 @@ def create_app(
         return JSONResponse({
             "openapi": "3.1.0",
             "info": {"title": "TmuxWeb bot relay", "version": "3", "x-tmuxweb-release": RELEASE_VERSION,
-                     "description": "Requests that agents in TmuxWeb sent to this bot. Send the bot token as a Bearer "
+                     "description": "External bot credentials only. The executor's host MCP has separate tools. "
+                                    "Bot send_agent starts work with chat_id and request_id. Only the executor "
+                                    "uses in_reply_to for a separate report. Send the bot token as a Bearer "
                                     "token and a User-Agent of your own. A request is pending, then claimed, then replied. "
                                     "A notice mail carries only a request id: read the task here."},
             "servers": [{"url": request_origin(request) + "/bot/" + name + "/api"}],

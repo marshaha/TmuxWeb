@@ -1,4 +1,5 @@
 """Exercise the in-place Settings stack without a real host, pane or share."""
+import json
 from pathlib import Path
 import sys
 from urllib.parse import urlsplit
@@ -261,6 +262,15 @@ def main():
                                               "只发给 #619", "MCP 安装窗口", "未配置主聊", "不领取、不转发",
                                               'receive  {"wait":45}', 'receive  {"chat_id":"side:A","wait":45}',
                                               "分聊只读自己的信箱"))
+            bot_guide, executor = copied.split("仅供执行方参考")
+            def example(section):
+                line, = (line for line in section.splitlines() if line.startswith("send_agent  "))
+                return json.loads(line.split("  ", 1)[1])
+            outgoing, report = example(bot_guide), example(executor)
+            assert "禁止传 in_reply_to" in bot_guide and "仅在正文写编号无法路由" in executor
+            assert outgoing["request_id"] and "in_reply_to" not in outgoing
+            assert report["in_reply_to"] == "build-001" and report["target"] == "#619"
+            assert report["caller"] == outgoing["target"] and report["chat_id"] == outgoing["chat_id"]
             assert "twbot_" not in copied and "private" not in copied
             assert guide.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
             contained()
