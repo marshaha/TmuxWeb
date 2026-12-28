@@ -61,10 +61,24 @@ download/upload_*), correlated by ``request_id`` futures, with file
 bytes riding ``file.chunk`` frames of at most 256 KiB. Only daemons
 whose hello declares ``chat_capabilities.files`` serve them; an old
 daemon answers 501 and an offline Muse 503, never a hang.
+
+Account sessions serve the same session-files surface read-only from
+the account VM's workspace (worker files_list/files_stat/files_read
+over fs.list/fs.stat/fs.read, wire shapes verified live 2026-12-28):
+the session root is the side chat's generated-files directory
+``workspace/side-chats/<remote_chat_id>`` (falling back to the
+workspace root, path ``.``, when the session generated nothing),
+paths in listings are workspace-relative, and writes answer 501.
+The account-level gateway is ``GET /api/muse/accounts/{id}/files``
+(list; ``session_id`` defaults the directory to that side chat's
+generated dir, ``directory`` overrides), ``.../files/stat``,
+``.../files/show`` (inline) and ``.../files/download`` (attachment),
+all jailed to ``workspace/`` and capped at 64 MiB per file.
 """
 
 import asyncio
-from base64 import b64encode
+from base64 import b64decode, b64encode
+import binascii
 from contextlib import suppress
 import hashlib
 import hmac
@@ -127,6 +141,11 @@ ACCOUNT_WORKER_TIMEOUT_S = 60.0
 ACCOUNT_SEND_TIMEOUT_S = 600.0
 ACCOUNT_MAX_WORKERS = 4
 ACCOUNT_MODEL = {"provider": "muse", "model": "Muse Spark"}
+# Account workspace file download cap (worker enforces the same bound
+# before bytes move; upstream readWorkspaceFile allows 512 MiB, the
+# HTTP gateway deliberately serves at most this much per file).
+ACCOUNT_FILE_MAX_BYTES = 64 * 1024 * 1024
+ACCOUNT_FILES_READONLY_DETAIL = "账号会话文件只读，不支持上传/改名/删除/新建"
 # Widget-click reply poll: the reply only exists in remote history,
 # and a long generation must not be abandoned after a couple of
 # minutes (0.177: 24x5s, then remote_running stuck on for 25m+).
@@ -739,6 +758,9 @@ class MuseLink(Plugin):
             owner(request)
             configured()
             row = session_or_404(sid)
+            if self._is_account(row):
+                return await self._account_session_files_list(
+                    row, path, hidden)
             path = clean_rel_path(path)
             data = await self._file_op(
                 row, "list", {"path": path, "hidden": hidden})
@@ -749,6 +771,8 @@ class MuseLink(Plugin):
             owner(request)
             configured()
             row = session_or_404(sid)
+            if self._is_account(row):
+                return await self._account_session_files_stat(row, path)
             path = clean_rel_path(path)
             data = await self._file_op(row, "stat", {"path": path})
             return clean_stat_data(data, path)
@@ -758,6 +782,11 @@ class MuseLink(Plugin):
             owner(request)
             configured()
             row = session_or_404(sid)
+            if self._is_account(row):
+                data, payload = await self._account_session_file_bytes(
+                    row, path)
+                return self._file_response(
+                    data, payload, data["path"], "attachment")
             path = clean_rel_path(path, allow_empty=False)
             data, payload = await self._file_download(row, path)
             return self._file_response(data, payload, path, "attachment")
@@ -767,6 +796,11 @@ class MuseLink(Plugin):
             owner(request)
             configured()
             row = session_or_404(sid)
+            if self._is_account(row):
+                data, payload = await self._account_session_file_bytes(
+                    row, path)
+                return self._file_response(
+                    data, payload, data["path"], "inline")
             path = clean_rel_path(path, allow_empty=False)
             data, payload = await self._file_download(row, path)
             return self._file_response(data, payload, path, "inline")
@@ -776,7 +810,9 @@ class MuseLink(Plugin):
                                offset: int, total: int, dir: str = ""):
             chat_write(request)
             configured()
-            session_or_404(sid)
+            if self._is_account(session_or_404(sid)):
+                raise HTTPException(
+                    501, ACCOUNT_FILES_READONLY_DETAIL)
             name = clean_name(name)
             directory = clean_rel_path(dir)
 
@@ -797,6 +833,9 @@ class MuseLink(Plugin):
             chat_write(request)
             configured()
             row = session_or_404(sid)
+            if self._is_account(row):
+                raise HTTPException(
+                    501, ACCOUNT_FILES_READONLY_DETAIL)
             path = clean_rel_path(body.path, allow_empty=False)
             name = clean_name(body.name)
             data = await self._file_op(
@@ -813,6 +852,9 @@ class MuseLink(Plugin):
             chat_write(request)
             configured()
             row = session_or_404(sid)
+            if self._is_account(row):
+                raise HTTPException(
+                    501, ACCOUNT_FILES_READONLY_DETAIL)
             paths = []
             for raw in body.paths:
                 path = clean_rel_path(raw, allow_empty=False)
@@ -856,6 +898,9 @@ class MuseLink(Plugin):
             chat_write(request)
             configured()
             row = session_or_404(sid)
+            if self._is_account(row):
+                raise HTTPException(
+                    501, ACCOUNT_FILES_READONLY_DETAIL)
             path = clean_rel_path(body.path, allow_empty=False)
             parent, name = split_rel(path)
             data = await self._file_op(
@@ -1304,6 +1349,57 @@ class MuseLink(Plugin):
                                     result["history_imported"]})
             await self.save_now()
             return result
+
+        # -- account workspace files (read-only gateway) ----------------
+        # list/show/download over the headless worker's fs.* ops;
+        # owner auth like the other account reads, paths jailed to
+        # workspace/ in _clean_workspace_path.  session_id defaults
+        # the listing to that side chat's generated-files directory;
+        # an explicit directory (workspace/...) wins.
+        @ctx.app.get("/api/muse/accounts/{account_id}/files")
+        async def account_files_list(request: Request, account_id: str,
+                                     session_id: str = "",
+                                     directory: str = ""):
+            owner(request)
+            account_or_404(account_id)
+            if session_id and not SID.fullmatch(session_id):
+                raise HTTPException(422, "无效的 session_id")
+            result = await self._account_files_list(
+                account_id,
+                directory=self._clean_workspace_path(directory)
+                if directory else None,
+                session_id=session_id or None)
+            return {"account_id": account_id, "readonly": True,
+                    **result}
+
+        @ctx.app.get("/api/muse/accounts/{account_id}/files/stat")
+        async def account_files_stat(request: Request, account_id: str,
+                                     path: str):
+            owner(request)
+            account_or_404(account_id)
+            return await self._account_file_stat(
+                account_id, self._clean_workspace_path(path))
+
+        @ctx.app.get("/api/muse/accounts/{account_id}/files/show")
+        async def account_files_show(request: Request, account_id: str,
+                                     path: str):
+            owner(request)
+            account_or_404(account_id)
+            remote = self._clean_workspace_path(path)
+            data, payload = await self._account_file_bytes(
+                account_id, remote)
+            return self._file_response(data, payload, remote, "inline")
+
+        @ctx.app.get("/api/muse/accounts/{account_id}/files/download")
+        async def account_files_download(request: Request,
+                                         account_id: str, path: str):
+            owner(request)
+            account_or_404(account_id)
+            remote = self._clean_workspace_path(path)
+            data, payload = await self._account_file_bytes(
+                account_id, remote)
+            return self._file_response(
+                data, payload, remote, "attachment")
 
         # -- optional server browser login (default off, tailnet) -------
         @ctx.app.post("/api/muse/browser-login/start", status_code=201)
@@ -1842,12 +1938,14 @@ class MuseLink(Plugin):
             # Server worker surface: interrupt kills the worker,
             # queue/cancel ride the pending store; attachments ride
             # the worker send (staged store files, inline or
-            # file_ref in the vendored core); session files have no
-            # worker path and stay hidden.
+            # file_ref in the vendored core); session files are the
+            # account workspace read-only (worker fs.* ops; the
+            # listing carries readonly=true so clients hide writes).
             caps = chat_capabilities(None)
             caps["interrupt"] = True
             caps["model_label"] = True
             caps["attachments"] = True
+            caps["files"] = True
             return caps
         return self._caps_for(row["muse_id"])
 
@@ -2003,6 +2101,16 @@ class MuseLink(Plugin):
                 "muse: worker error code=%s detail=%s", code, raw)
         if code in ("core_missing", "worker_missing"):
             status = 503
+        elif code == "not_found":
+            status = 404
+        elif code == "invalid_params":
+            status = 400
+        elif code == "too_large":
+            status = 413
+        elif code == "files_unsupported":
+            status = 501
+        elif code in ("MUSE_FILE_PATH_INVALID", "MUSE_FILE_NOT_FILE"):
+            status = 422
         elif code in ("reauth_required", "credential_incomplete",
                       "credential_invalid", "MUSE_CHAT_READ_ONLY"):
             status = 403
@@ -2029,10 +2137,11 @@ class MuseLink(Plugin):
             status = 502
         raise HTTPException(status, detail)
 
-    async def _worker_call(self, request, timeout):
+    async def _worker_call(self, request, timeout, on_event=None):
         """One list/history round trip; the result event or raise."""
         try:
-            events = await self._worker_events(request, timeout)
+            events = await self._worker_events(
+                request, timeout, on_event=on_event)
         except TimeoutError:
             raise HTTPException(
                 504, "headless worker 超时（%.0fs）" % timeout)
@@ -2040,6 +2149,258 @@ class MuseLink(Plugin):
         if error is not None:
             self._raise_worker_error(error)
         return events
+
+    # -- account workspace files --------------------------------------
+    @staticmethod
+    def _clean_workspace_path(value):
+        """A remote account path jailed to workspace/, or 422.
+
+        Accepts ``workspace``, ``workspace/...`` and the
+        ``/workspace/...`` spelling fs.stat returns; a bare relative
+        path is read as workspace-relative.  Absolute paths outside
+        /workspace, ``..``/``.`` segments, backslashes and control
+        characters never reach the worker (the VM re-jails anyway).
+        """
+        if not isinstance(value, str) or not value.strip() \
+                or len(value) > 4096 \
+                or any(ord(c) < 32 or ord(c) == 127 for c in value) \
+                or "\\" in value:
+            raise HTTPException(422, "无效的路径")
+        text = value.strip()
+        if text.startswith("/"):
+            if text != "/workspace" \
+                    and not text.startswith("/workspace/"):
+                raise HTTPException(
+                    422, "路径必须在 workspace/ 下")
+            text = text[1:]
+        text = text.rstrip("/")
+        if text != "workspace" and not text.startswith("workspace/"):
+            text = "workspace/" + text
+        parts = text.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise HTTPException(422, "路径不能包含 . 或 .. 段")
+        return "/".join(parts)
+
+    def _account_files_request(self, account_id, fields):
+        return {**fields,
+                "credential": self._account_credential(account_id),
+                "ingress_host": INGRESS_HOST,
+                "proxy": self._headless_proxy(account_id)}
+
+    def _account_files_timeout(self, transfer=False):
+        if transfer:
+            return self._config_float(
+                "headless_files_timeout", 300.0, 10, 3600)
+        return self._config_float(
+            "headless_worker_timeout", ACCOUNT_WORKER_TIMEOUT_S,
+            1, 3600)
+
+    async def _account_files_list(self, account_id, directory=None,
+                                  session_id=None):
+        """Cleaned fs.list result: {directory, missing, entries}.
+
+        Entry paths are full workspace/... paths; anything the
+        worker returns that does not sit directly under the listed
+        directory is dropped rather than trusted.
+        """
+        fields = {"type": "files_list"}
+        if directory:
+            fields["directory"] = directory
+        if session_id:
+            fields["session_id"] = session_id
+        started = time.monotonic()
+        events = await self._worker_call(
+            self._account_files_request(account_id, fields),
+            self._account_files_timeout())
+        result = next(
+            (e for e in events if e.get("type") == "files_list_result"),
+            None)
+        if result is None or not isinstance(result.get("entries"), list) \
+                or not isinstance(result.get("directory"), str):
+            raise HTTPException(502, "headless worker 无文件列表结果")
+        listed = self._clean_workspace_path(result["directory"])
+        entries = []
+        truncated = False
+        for raw in result["entries"]:
+            if len(entries) >= 2000:
+                truncated = True
+                break
+            if not isinstance(raw, dict):
+                continue
+            name, path = raw.get("name"), raw.get("path")
+            try:
+                name = clean_name(name)
+            except HTTPException:
+                continue
+            if path != listed + "/" + name:
+                continue
+            size = raw.get("size")
+            entries.append({
+                "name": name, "path": path,
+                "type": "dir" if raw.get("type") == "dir" else "file",
+                "size": size if isinstance(size, int)
+                        and not isinstance(size, bool) and size >= 0
+                        else 0,
+                "mtime": self._stamp_value(raw.get("modified_at"))
+                         or 0.0,
+                "mode": "",
+                "read_only": bool(raw.get("read_only")),
+            })
+        self.log.info(
+            "muse: account files list account=%s directory=%s "
+            "entries=%d missing=%s ms=%d", account_id, listed,
+            len(entries), bool(result.get("missing")),
+            int((time.monotonic() - started) * 1000))
+        return {"directory": listed,
+                "missing": bool(result.get("missing")),
+                "entries": entries, "truncated": truncated}
+
+    async def _account_file_stat(self, account_id, remote):
+        events = await self._worker_call(
+            self._account_files_request(
+                account_id, {"type": "files_stat", "path": remote}),
+            self._account_files_timeout())
+        result = next(
+            (e for e in events if e.get("type") == "files_stat_result"),
+            None)
+        if result is None:
+            raise HTTPException(502, "headless worker 无文件 stat 结果")
+        size = result.get("size")
+        modified_ms = result.get("modified_ms")
+        return {
+            "name": split_rel(remote)[1] or "workspace",
+            "path": remote,
+            "type": "dir" if result.get("kind") == "dir" else "file",
+            "size": size if isinstance(size, int)
+                    and not isinstance(size, bool) and size >= 0 else 0,
+            "mtime": modified_ms / 1000.0
+                     if isinstance(modified_ms, (int, float))
+                     and not isinstance(modified_ms, bool) else 0.0,
+            "mode": "", "exists": True, "readonly": True,
+        }
+
+    async def _account_file_bytes(self, account_id, remote):
+        """(meta, payload) for one account file, chunks verified.
+
+        Chunks decode as they stream in (the stored event's base64
+        is dropped immediately, so a 64 MiB file never sits in the
+        event list twice); offsets must be sequential and the
+        final size must match the worker's claim.
+        """
+        spool = bytearray()
+        state = {"offset": 0, "error": None}
+
+        def on_event(event):
+            if event.get("type") != "files_read_chunk":
+                return
+            data = event.pop("data_base64", None)
+            if state["error"] is not None:
+                return
+            if event.get("offset") != state["offset"] \
+                    or not isinstance(data, str):
+                state["error"] = "offset 不连续"
+                return
+            try:
+                raw = b64decode(data, validate=True)
+            except (binascii.Error, ValueError):
+                state["error"] = "base64 无效"
+                return
+            if len(spool) + len(raw) > ACCOUNT_FILE_MAX_BYTES:
+                state["error"] = "超过大小上限"
+                return
+            spool.extend(raw)
+            state["offset"] += len(raw)
+
+        started = time.monotonic()
+        events = await self._worker_call(
+            self._account_files_request(account_id, {
+                "type": "files_read", "path": remote,
+                "max_bytes": ACCOUNT_FILE_MAX_BYTES}),
+            self._account_files_timeout(transfer=True),
+            on_event=on_event)
+        result = next(
+            (e for e in events if e.get("type") == "files_read_result"),
+            None)
+        if result is None or state["error"] is not None \
+                or result.get("size") != len(spool):
+            raise HTTPException(
+                502, "Muse 账号文件读取校验失败（%s）"
+                % (state["error"] or "大小不一致"))
+        self.log.info(
+            "muse: account file read account=%s path=%s size=%d ms=%d",
+            account_id, remote, len(spool),
+            int((time.monotonic() - started) * 1000))
+        meta = {"name": split_rel(remote)[1], "path": remote,
+                "size": len(spool)}
+        return meta, bytes(spool)
+
+    # Session-surface mapping: listings carry workspace-relative
+    # paths, "" is the side chat's generated dir (workspace root
+    # "." when it generated nothing), "." is the workspace root.
+    async def _account_session_files_list(self, row, path, hidden):
+        account_id = row["account_id"]
+        raw = (path or "").strip()
+        if raw in ("", "/"):
+            remote = row.get("remote_chat_id") or ""
+            result = await self._account_files_list(
+                account_id, session_id=remote or None)
+            if result["missing"]:
+                result = await self._account_files_list(
+                    account_id, directory="workspace")
+                shown, parent = ".", None
+            elif not remote:
+                shown, parent = ".", None
+            else:
+                shown = result["directory"][len("workspace/"):]
+                parent = split_rel(shown)[0] or "."
+        elif raw == ".":
+            result = await self._account_files_list(
+                account_id, directory="workspace")
+            shown, parent = ".", None
+        else:
+            rel = clean_rel_path(
+                raw[len("workspace/"):]
+                if raw.startswith("workspace/") else raw,
+                allow_empty=False)
+            result = await self._account_files_list(
+                account_id, directory="workspace/" + rel)
+            shown = rel
+            parent = split_rel(rel)[0] or "."
+        entries = []
+        for entry in result["entries"]:
+            if not hidden and entry["name"].startswith("."):
+                continue
+            entries.append({
+                **entry,
+                "path": entry["path"][len("workspace/"):],
+            })
+        return {"path": shown, "parent": parent, "entries": entries,
+                "truncated": result["truncated"], "readonly": True,
+                "session": row["id"]}
+
+    async def _account_session_files_stat(self, row, path):
+        raw = (path or "").strip()
+        if raw in ("", "/", "."):
+            remote = "workspace"
+            shown = "."
+        else:
+            rel = clean_rel_path(
+                raw[len("workspace/"):]
+                if raw.startswith("workspace/") else raw,
+                allow_empty=False)
+            remote, shown = "workspace/" + rel, rel
+        stat = await self._account_file_stat(row["account_id"], remote)
+        return {**stat, "path": shown}
+
+    async def _account_session_file_bytes(self, row, path):
+        raw = (path or "").strip()
+        rel = clean_rel_path(
+            raw[len("workspace/"):]
+            if raw.startswith("workspace/") else raw,
+            allow_empty=False)
+        data, payload = await self._account_file_bytes(
+            row["account_id"], "workspace/" + rel)
+        return {**data, "path": rel}, payload
 
     @staticmethod
     def _stamp_value(value):
@@ -3123,7 +3484,9 @@ class MuseLink(Plugin):
         actionable answer either way.
         """
         if self._is_account(row):
-            raise HTTPException(501, "账号会话不支持文件浏览")
+            # Account rows never reach the daemon frame path; reads
+            # branch to the worker in the endpoints, writes land here.
+            raise HTTPException(501, ACCOUNT_FILES_READONLY_DETAIL)
         if not self._scopes_for(row["muse_id"])["files"]:
             raise self._scope_denied(row["muse_id"], "files")
         websocket = self.connections.get(row["muse_id"])

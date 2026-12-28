@@ -223,6 +223,38 @@ daemon `error.code` → HTTP：`not_found→404`、`forbidden→403`（越界）
 同 io）。delete 的逐路径错误不走此映射，而是进 `failed` 列表（但离线/
 未声明在发帧前先行检查，仍回 `503`/`501`）。
 
+### 账号会话文件（只读，0.186.0）
+
+账号（headless side/main chat）会话走同一会话文件面，只读：服务端
+spawn worker 的 `files_list/files_stat/files_read`，经 Noise 网关
+`fs.list/fs.stat/fs.read`（POST `/fs/*`，形状 2026-12-28 实测：
+`fs.list{path}`→`{path,entries:[{name,type:"directory"|"file",
+size?,modifiedAt,read_only}]}`；`fs.read{path,offset,len}`→
+`{path,offset,len,eof,data_base64,read_only}`，单次上限 2MiB 按
+offset 分段拼完整；`fs.stat{path}`→`{kind,size,modified_ms,path,
+read_only}`）。vendor 客户端对应 `listGeneratedFiles({sessionId,
+directory})` / `statWorkspaceFile(path)` /
+`readWorkspaceFile(path,{maxBytes,onChunk})`（默认上限 512MiB，
+HTTP 网关收紧到 64MiB）。
+
+- 会话面：`caps.files=true`，listing 带 `readonly:true`（Web/iOS
+  据此藏上传/新建/改名/删除/勾选）；根 `path=""` 是该 side chat 的
+  生成文件目录 `workspace/side-chats/<remote_chat_id>`（没生成过
+  文件时上游无此目录 → 回退 workspace 根 `path="."`），listing
+  路径为 workspace 相对路径，`path="."` 为 workspace 根；写操作
+  （upload/rename/delete/mkdir）回 `501 账号会话文件只读`。
+- 账号网关（owner 登录）：`GET /api/muse/accounts/{id}/files`
+  （`?session_id=` 默认该会话生成目录，`?directory=workspace/...`
+  覆盖；隐式会话目录不存在回空列表 + `missing:true`，显式目录
+  不存在回 404）、`.../files/stat?path=`、`.../files/show?path=`
+  （inline）、`.../files/download?path=`（attachment）。路径 jail：
+  只允许 `workspace/`（含 `/workspace/` 拼写与裸相对路径），
+  `..`/`.` 段、其它绝对路径、反斜杠、控制字符 → `422`。
+- 错误分型：不存在 `404`、目录当文件/参数无效 `400/422`、超
+  64MiB `413`、分段校验失败 `502`、连接失败走 worker 发送前
+  重试（6 次）后友好文案。list/read 均打服务端日志
+  （account/directory|path/条数|大小/耗时，不含凭据）。
+
 ## chat.* 协议面（HTTP）
 
 写操作需 owner 登录 + 请求头 `X-Tmuxweb-Muse: chat`（同源校验同 dsh）；

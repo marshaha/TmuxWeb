@@ -155,8 +155,14 @@ struct FileListing: Decodable {
     var entries: [FileEntry]
     var truncated: Bool
     var pane: String?
+    /// Account-session listings are read-only (worker fs.* ops);
+    /// views hide every write affordance when this is true and
+    /// the server answers writes 501 regardless.
+    var readonly: Bool = false
 
-    enum CodingKeys: String, CodingKey { case path, parent, entries, truncated, pane }
+    enum CodingKeys: String, CodingKey {
+        case path, parent, entries, truncated, pane, readonly
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -172,6 +178,7 @@ struct FileListing: Decodable {
             }
         truncated = (try? c.decode(Bool.self, forKey: .truncated)) ?? false
         pane = c.flexibleString(forKey: .pane)
+        readonly = (try? c.decode(Bool.self, forKey: .readonly)) ?? false
     }
 
     /// Already sorted at decode; kept as a name for call sites.

@@ -6,6 +6,9 @@
 //
 // createClient({credential, ingressHost, proxy}) -> {
 //   connect(), history(chatId),
+//   listGeneratedFiles({sessionId?, directory?}),
+//   statWorkspaceFile(path), readWorkspaceFile(path, {maxBytes?,
+//     onChunk?}) -- account workspace files via fs.list/read/stat,
 //   sendMessage(chatId, text, attachments?),
 //   respondInteraction(chatId, {widgetId, optionIndex,
 //     assistantMessageId?}) -- option widget two-step protocol,
@@ -333,6 +336,18 @@ function createClient({ credential, ingressHost, proxy } = {}) {
       await connect();
       await assertNotReadOnly(chatId);
       return sideChat.respondSideChatInteraction(chatId, response);
+    },
+    async listGeneratedFiles(options) {
+      await connect();
+      return sideChat.listGeneratedFiles(options || {});
+    },
+    async statWorkspaceFile(path) {
+      await connect();
+      return sideChat.statWorkspaceFile(path);
+    },
+    async readWorkspaceFile(path, options) {
+      await connect();
+      return sideChat.readWorkspaceFile(path, options || {});
     },
     async listApprovals() {
       await connect();

@@ -15,6 +15,8 @@ const DEFAULT_ROUTES = Object.freeze({
   "chat.stream": { httpMethod: "POST", path: "/chat/stream" },
   "widgets.state.set": { httpMethod: "POST", path: "/widgets/state" },
   "fs.write": { httpMethod: "POST", path: "/fs/write" },
+  "fs.list": { httpMethod: "POST", path: "/fs/list" },
+  "fs.read": { httpMethod: "POST", path: "/fs/read" },
   "fs.stat": { httpMethod: "POST", path: "/fs/stat" },
   "fs.rename": { httpMethod: "POST", path: "/fs/rename" },
   "fs.delete": { httpMethod: "POST", path: "/fs/delete" },

@@ -1838,6 +1838,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
   // 原样抛到文件状态行。
   function museFilesOn(id=state.selected){
     return musePane(id)&&capsOf(state.panes.find(x=>x.id===id)).files;}
+  // 账号会话文件只读：listing.readonly 为真时藏全部写入口
+  // （上传/新建/改名/删除/勾选），服务端写端点同样 501 兜底。
+  function filesReadonly(){
+    return state.filesPane===state.selected&&!!state.filesData?.readonly;}
   function filesEndpoint(id){
     return musePane(id)?harnessEndpoint(id)+'/files'
       :`/api/panes/${encodeURIComponent(id)}/files`;}
@@ -1893,13 +1897,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
         $('file-host').textContent=owner?owner.name:pane.includes('~')?'remote':'localhost';}
       $('file-host').hidden=false;
       renderFiles();syncFileSelection();
-      setFileStatus(`${(d.entries||[]).length} 项${d.truncated?'（已截断）':''} · 拖拽文件可上传`);
+      setFileStatus(`${(d.entries||[]).length} 项${d.truncated?'（已截断）':''} · ${d.readonly?'账号文件 · 只读':'拖拽文件可上传'}`);
     }catch(e){setFileStatus(e.message);}
   }
   function showPath(path){const field=$('file-path');field.value=path||'';field.title=path||'';field.scrollLeft=field.scrollWidth;}
   function togglePick(path){if(!path)return;if(state.filesPicked.has(path))state.filesPicked.delete(path);else state.filesPicked.add(path);state.filesAnchor=path;syncFileSelection();}
   function selectRange(path){const entries=(state.filesData&&state.filesData.entries)||[];const order=entries.map(entry=>entry.path);const anchor=order.indexOf(state.filesAnchor);const target=order.indexOf(path);if(anchor<0||target<0){togglePick(path);return;}const [from,to]=anchor<target?[anchor,target]:[target,anchor];for(let index=from;index<=to;index+=1)state.filesPicked.add(order[index]);state.filesAnchor=path;syncFileSelection();}
-  function syncFileSelection(){const picked=state.filesPicked;const download=$('file-download');if(download)download.title=picked.size?`打包下载选中的 ${picked.size} 项`:'打包下载当前目录';const total=((state.filesData&&state.filesData.entries)||[]).length;const all=total>0&&picked.size===total;$('file-pick-all').hidden=!picked.size;$('file-pick-all').textContent=all?'取消全选':'全选';$('file-pick-none').hidden=!picked.size||all;$('file-zip').hidden=!picked.size||museFilesOn();const mkdirBtn=$('file-mkdir');if(mkdirBtn)mkdirBtn.hidden=!museFilesOn();const renameBtn=$('file-rename');if(renameBtn)renameBtn.hidden=picked.size!==1;const deleteBtn=$('file-delete');if(deleteBtn)deleteBtn.hidden=!picked.size;const zip=$('file-zip');if(zip){zip.disabled=!picked.size;zip.textContent=picked.size?`下载 zip (${picked.size})`:'下载 zip';}document.querySelectorAll('.file-row[data-entry]').forEach(row=>{const on=picked.has(row.dataset.entry);row.classList.toggle('picked',on);const box=row.querySelector('.file-check');if(box)box.checked=on;});}
+  function syncFileSelection(){const picked=state.filesPicked;const download=$('file-download');if(download)download.title=picked.size?`打包下载选中的 ${picked.size} 项`:'打包下载当前目录';const total=((state.filesData&&state.filesData.entries)||[]).length;const all=total>0&&picked.size===total;const readonly=filesReadonly();$('file-pick-all').hidden=!picked.size||readonly;$('file-pick-all').textContent=all?'取消全选':'全选';$('file-pick-none').hidden=!picked.size||all||readonly;$('file-zip').hidden=!picked.size||museFilesOn();const mkdirBtn=$('file-mkdir');if(mkdirBtn)mkdirBtn.hidden=!museFilesOn()||readonly;const choose=$('file-choose');if(choose)choose.hidden=readonly;const renameBtn=$('file-rename');if(renameBtn)renameBtn.hidden=picked.size!==1||readonly;const deleteBtn=$('file-delete');if(deleteBtn)deleteBtn.hidden=!picked.size||readonly;const zip=$('file-zip');if(zip){zip.disabled=!picked.size;zip.textContent=picked.size?`下载 zip (${picked.size})`:'下载 zip';}document.querySelectorAll('.file-row[data-entry]').forEach(row=>{const on=picked.has(row.dataset.entry);row.classList.toggle('picked',on);const box=row.querySelector('.file-check');if(box){box.checked=on;box.style.display=readonly?'none':'';}});}
   function renderFiles(){const data=state.filesData;if(!data)return;$('file-list').innerHTML=(data.parent!=null?`<button class="file-row" data-dir="${esc(data.parent)}"><span class="file-icon dir"><svg class="ico"><use href="#i-parent"/></svg></span><span class="file-name dir">..</span></button>`:'')+data.entries.map(entry=>{const isDir=entry.type==='dir';return `<button class="file-row${state.filesPicked.has(entry.path)?' picked':''}" data-entry="${esc(entry.path)}" data-type="${esc(entry.type)}"><input class="file-check" type="checkbox" tabindex="-1" aria-label="选择 ${esc(entry.name)}"><span class="file-icon${isDir?' dir':''}"><svg class="ico"><use href="#i-${isDir?'folder':(entry.type==='link'?'link':'file')}"/></svg></span><span class="file-name${isDir?' dir':''}">${esc(entry.name)}</span><span class="file-meta">${isDir?'':formatSize(entry.size)}</span></button>`;}).join('');}
   function downloadFile(path){const href=`${filesEndpoint(state.selected)}/download?path=${encodeURIComponent(path)}`;
     const name=String(path||'').split('/').filter(Boolean).pop()||'文件';
@@ -1946,6 +1950,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   }
   async function uploadFiles(files,directory){
     if(!files.length||!state.selected)return;
+    if(filesReadonly()){setFileStatus('账号文件只读，不能上传');return;}
     const pane=state.selected,muse=musePane(pane);
     if(harnessPane(pane)&&!museFilesOn(pane))return;
     for(const file of files){
@@ -2122,6 +2127,9 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(previewBtn)previewBtn.hidden=!(museFilesOn()&&entry.type!=='dir');
     const downloadBtn=menu.querySelector('[data-fm="download"]');
     downloadBtn.hidden=musePane(state.selected)&&entry.type==='dir';
+    const readonly=filesReadonly();
+    menu.querySelector('[data-fm="rename"]').hidden=readonly;
+    menu.querySelector('[data-fm="delete"]').hidden=readonly;
     downloadBtn.textContent=entry.type==='dir'?'打包下载':'下载';
     menu.hidden=false;
     const width=menu.offsetWidth||140,height=menu.offsetHeight||132;
@@ -2187,6 +2195,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const row=event.target.closest('.file-row[data-entry]');
       const picked=[...state.filesPicked];
       const focused=row&&row.dataset.entry;
+      if(filesReadonly())return;
       if(event.key==='F2'){
         const path=picked.length===1?picked[0]:focused;
         if(path){event.preventDefault();renameFile(path);}

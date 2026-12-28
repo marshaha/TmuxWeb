@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.186.0
+
+- Muse 账号文件下载（list/show/download）：此前只有 daemon 虚拟会话有文件管理，账号（headless side/main chat）生成的文件在 TmuxWeb 里看不到下不了。先在 robo 用已配置账号实测协议（凭据只走 stdin、只看元数据）：Noise 网关 `POST /fs/list {path}`→`{path,entries:[{name,type:"directory"|"file",size?,modifiedAt,read_only}]}`、`POST /fs/read {path,offset,len}`→`{path,offset,len,eof,data_base64,read_only}`（单次上限 2MiB、offset 越界钳制、不存在 404、目录/穿越/绝对路径 400；GET /fs/list 被 ACL 拒 403），`workspace/side-chats/<sessionId>` 确有生成文件。实现：网关加 fs.list/fs.read 路由；vendor 客户端 `listGeneratedFiles({sessionId,directory})`（默认该会话生成目录、隐式目录不存在回空列表）/`statWorkspaceFile`/`readWorkspaceFile`（2MiB 分段拼完整、逐段校验 offset/len、默认上限 512MiB）；worker 加 files_list/files_stat/files_read（≤512KiB 分片 emit、错误分型 not_found/invalid_params/too_large、全 pre_send、连接重试 6 次）；服务端账号网关 `GET /api/muse/accounts/{id}/files?session_id=&directory=` + `.../files/stat|show|download?path=`（show inline、download attachment、路径 jail 只允许 workspace/、单文件上限 64MiB、list/read 打日志）；账号会话 caps.files 打开，复用既有会话文件 UI 只读浏览（根=该会话生成目录、无生成回退 workspace 根，listing 带 readonly，Web/iOS 藏上传/新建/改名/删除/勾选，服务端写端点 501 兜底），静态契约回归防漏面。
+
 ## 0.185.0
 
 - Muse TLS 抖动根因定位 + 发送重试加深（真机：重试 3 次仍失败、手动再发即通）：robo 实测 muse.ai/metaaivm.com 的 DOMAIN-SUFFIX→GPT 规则根本没命中——更早的 RuleSet(ProxyGFW) 把两者送进 PROXY[us_t0]，其 hysteria2 服务器拨号 ~65% 在恰好 5.03s 超时（curl muse.ai 2/10、ingress 4/10 成功；mihomo 日志 `dial PROXY ... context deadline exceeded`；CONNECT 立即回 200，客户端只看到 ClientHello 后 TLS EOF）。单次成功率 ~35% 时 3 次全败概率 ~27%，手动再发即通是概率不是时序。代理侧已把 PROXY/GPT 选择器切到健康节点 us_p1（store-selected 持久）：curl 16/16 成功，TLS 0.65s→0.24s、总耗时减半。代码侧防下个坏节点：用户发送/widget/授权决策的发送前连接与 history baseline 重试 3→6 次（全败 ~7.5%），退避 1s/2s 改 0.3/0.6/1.2/2.4/4s（失败本身已烧 ~5s 拨号超时）；后台 list/history/probe 保持 3 次防死节点堆积同步 worker。重试仍只在 sendMessage 前，耗尽仍 pre_send 不重复发送。
