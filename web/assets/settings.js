@@ -21,6 +21,29 @@
     height:min(90dvh,740px);max-height:none;padding:0;overflow:hidden;
     border:1px solid var(--line,#dddcd5);border-radius:22px;background:var(--card);color:var(--ink,#242421);
     box-shadow:0 22px 80px #0003;font:14px/1.5 system-ui,-apple-system,"Segoe UI","PingFang SC",sans-serif}
+  /* Keep the native menus aligned regardless of the longest option. */
+  #ts-interface-rows .ts-row{display:grid;grid-template-columns:minmax(0,1fr) min(46%,12rem);align-items:center}
+  #ts-interface-rows select{width:100%;font-size:13px}
+  #ts-page-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ts-shell :is(.ts-form,#ts-plugin-view,.ts-menu){min-height:0}
+  #ts-plugin-view:has(.ts-manager){padding:0;overflow:hidden}
+  .ts-manager,.ts-manager iframe{box-sizing:border-box;width:100%;height:100%;display:block;border:none}
+  .ts-manager{position:relative}
+  .ts-manager .ts-hint{position:absolute;inset:14px;pointer-events:none}
+  .ts-manager iframe{background:var(--card)}
+  .ts-card .ts-link{text-align:start;gap:10px;flex-wrap:nowrap;color:var(--ink);font:500 14px/1.5 system-ui}
+  .ts-card .ts-link:hover{color:var(--accent)}
+  .ts-bot-item{flex:1;min-width:0;display:grid;gap:3px}
+  .ts-bot-item strong,.ts-bot-item small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ts-bot-item small{font-size:12px;color:var(--muted);font-weight:400}
+  #ts-bot-search{margin:10px 0}
+  #ts-bots .ts-plugin[data-bot-main]{border:0;padding:0}
+  #ts-bots .ts-relay{border:0}
+  #ts-form .ts-bot-page .ts-field input{width:100%}
+  @media(max-width:699px){
+    #ts-interface-rows .ts-row{grid-template-columns:minmax(0,1fr) min(54%,12rem)}
+    .ts-card .ts-link{min-height:48px}
+  }
   .ts-dialog::backdrop{background:rgb(20 22 29 / .32)}
   .ts-shell{display:grid;height:100%;grid-template:66px minmax(0,1fr) / clamp(210px,26%,244px) minmax(0,1fr)}
   .ts-heading,.ts-menu{background:var(--ts-rail);border-right:1px solid var(--line)}
@@ -94,7 +117,7 @@
   .ts-row{display:flex;width:100%;align-items:center;justify-content:space-between;padding:10px 0 8px;
     border:0;border-bottom:1px solid var(--line,#dddcd5);background:none;color:inherit;font:600 13px/1.4 inherit;cursor:pointer}
   .ts-row:hover{color:var(--accent,#c96442)}
-  /* rows can be links (server / share management): same look, no underline, a chevron instead of a caret */
+  /* Disclosure rows share a right-facing chevron. */
   .ts-row.ts-link{text-decoration:none}
   .ts-select{height:26px;padding:0 6px;border:1px solid var(--line,#dddcd5);border-radius:8px;
     background:var(--card,#fff);color:var(--ink,#242421);font:12px inherit}
@@ -194,8 +217,8 @@
   @media (max-width:600px){.tr-options input:not([type=checkbox]),.tr-options .ts-select{font-size:16px}}
   .ts-plugin.off{background:var(--surface2)}
   .ts-plugin-main{flex:1;min-width:0}
-  .ts-plugin[data-bot]{flex-wrap:wrap}
-  .ts-plugin[data-bot] .ts-plugin-main{flex:1 1 100%}
+  .ts-plugin[data-bot-main]{flex-wrap:wrap}
+  .ts-plugin[data-bot-main] .ts-plugin-main{flex:1 1 100%}
   .ts-bot-credentials{flex:1 1 100%;min-width:0;display:flex;align-items:center;flex-wrap:wrap;gap:6px}
   .ts-bot-credentials .ts-hint{margin:0;flex:1 1 175px;overflow-wrap:anywhere}
   #ts-bot-access-box{border:1px solid var(--line);border-radius:12px;background:var(--surface2);padding:12px;scroll-margin-block:20px;overflow-wrap:anywhere}
@@ -205,7 +228,6 @@
   .ts-bot-mail{flex:1 1 170px;min-width:0;height:30px;padding:0 10px;border:1px solid var(--line,#dddcd5);border-radius:9px;
     background:var(--card);color:var(--ink);font:inherit;font-size:12.5px;outline:none}
   .ts-relay{flex:1 1 100%;min-width:0;font-size:12px;border-top:1px solid var(--line);padding-top:8px;overflow-wrap:anywhere}
-  .ts-relay summary{cursor:pointer;font-weight:600;padding:5px 0}
   .ts-relay fieldset{border:0;min-inline-size:0;padding:6px 0;margin:0}
   .ts-relay legend{padding:0;font-weight:600}
   .ts-relay .ts-choice{display:inline-flex;align-items:center;gap:5px;min-height:36px;margin-right:10px}
@@ -230,7 +252,7 @@
     border:1px solid var(--line);border-radius:12px;background:var(--card);min-height:38px;cursor:pointer;padding:0 10px}
   .ts-picked button span{color:var(--muted)}
   .ts-route span{flex:1 1 120px;min-width:0}
-  .ts-plugin[data-bot] .ts-btn{flex:none;white-space:nowrap;max-width:100%}
+  .ts-plugin[data-bot-main] .ts-btn{flex:none;white-space:nowrap;max-width:100%}
   .ts-bot-mail:focus{border-color:var(--accent,#c96442)}
   .ts-bot-mail.bad{border-color:var(--bad,#b3261e)}
   .ts-plugin-name{font-weight:650;font-size:13px}
@@ -382,15 +404,18 @@
         </div>
       </section>
       <section class="ts-panel ts-card" id="ts-session-panel" aria-labelledby="ts-session-toggle" hidden>
-      <a class="ts-row ts-link" href="/shares"><span>分享链接</span><span class="ts-go" aria-hidden="true"></span></a>
+        <button type="button" class="ts-row ts-link" data-manager="shares"><span>分享链接</span><span class="ts-go" aria-hidden="true"></span></button>
       <div class="ts-row ts-static"><span>默认会话界面</span></div>
       <p class="ts-hint">新建会话时仍可单独选择。Hermes 只切换普通消息的发送方式，斜杠命令始终走终端。</p>
       <div id="ts-interface-rows"></div>
       <p class="ts-state" id="ts-interface-state" role="status"></p>
       </section>
       <section class="ts-panel ts-card" id="ts-direct-panel" aria-labelledby="ts-direct-toggle" hidden>
-      <a class="ts-row ts-link" href="/hosts?from=settings"><span>主机列表</span><span class="ts-go" aria-hidden="true"></span></a>
-      <a class="ts-row ts-link" href="/hosts?from=settings#imported-panel"><span>导入的分享</span><span class="ts-go" aria-hidden="true"></span></a>
+        <button type="button" class="ts-row ts-link" data-manager="server"><span>主机列表</span><span class="ts-go" aria-hidden="true"></span></button>
+        <button type="button" class="ts-row ts-link" data-manager="node"><span>联邦子节点</span><span class="ts-go" aria-hidden="true"></span></button>
+        <button type="button" class="ts-row ts-link" data-manager="imported"><span>导入的分享</span><span class="ts-go" aria-hidden="true"></span></button>
+        <button type="button" class="ts-row ts-link" data-manager="snapshot"><span>对话快照与恢复</span><span class="ts-go" aria-hidden="true"></span></button>
+        <button type="button" class="ts-row ts-link" data-manager="sleep"><span>会话休眠</span><span class="ts-go" aria-hidden="true"></span></button>
         <h4>直连地址</h4>
         <p class="ts-hint" id="ts-direct-hint">同一局域网或 Tailscale 里可以直接连服务器，传输不经过 Cloudflare（没有 100MB / 125 秒限制）。</p>
         <div class="ts-row ts-static">
@@ -473,9 +498,19 @@
         <div class="ts-plugins" id="ts-plugins"><p class="ts-hint">读取中…</p></div>
       </section>
       <section class="ts-panel ts-card" id="ts-bots-panel" aria-labelledby="ts-bots-toggle" hidden>
-        <div class="ts-summary" id="ts-bots-count"></div>
-        <p class="ts-hint">机器人可通过 MCP 或 HTTP 收件和答复。邮件和 Webhook 可选。主动联系 Agent 需单独授权。</p>
-        <div class="ts-plugins" id="ts-bots"></div>
+        <div id="ts-bots">
+          <div id="ts-bot-directory">
+            <button type="button" class="ts-row ts-link" id="ts-bot-new">添加机器人<span class="ts-go" aria-hidden="true"></span></button>
+            <label class="ts-field" id="ts-bot-search" hidden>查找机器人
+              <input type="search" id="ts-bot-filter" placeholder="名称或编号" autocomplete="off">
+            </label>
+            <div class="ts-summary" id="ts-bots-count"></div>
+            <div id="ts-bot-list"></div>
+          </div>
+          <div class="ts-bot-page" id="ts-bot-detail" hidden></div>
+        </div>
+        <div class="ts-bot-page" id="ts-bot-create" hidden>
+        <p class="ts-hint">可通过 MCP 或 HTTP 收件和答复。主动联系 Agent 需单独授权。</p>
         <label class="ts-field">名字（小写字母、数字、连字符）
           <input id="ts-bot-name" type="text" maxlength="24" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="dot">
         </label>
@@ -486,10 +521,11 @@
           <input id="ts-bot-email" type="email" maxlength="200" autocomplete="off" placeholder="name@example.com">
         </label>
         <div class="ts-btns"><button class="ts-btn primary" type="button" id="ts-bot-add">添加</button></div>
+        </div>
         <p class="ts-state" id="ts-bot-state" role="status"></p>
         <div id="ts-bot-access-box" hidden>
           <strong id="ts-bot-key-label"></strong>
-          <p class="ts-hint">密钥只显示一次，请立即保存。关闭设置后无法再次查看。</p>
+          <p class="ts-hint">密钥只显示一次，请在返回前保存。</p>
           <textarea id="ts-bot-key" readonly rows="3" autocomplete="off" spellcheck="false" aria-label="Bearer 密钥"></textarea>
           <div class="ts-btns">
             <button type="button" class="ts-btn primary" id="ts-bot-key-copy" command="--copy-bot" commandfor="ts-bot-key">复制密钥</button>
@@ -780,7 +816,7 @@
     const heading = $('ts-page-title'), back = $('ts-back');
     const buttons = [...menu.querySelectorAll('[aria-controls]')];
     const harness = $('harness-panel');
-    let selected, pluginButton, pluginScroll;
+    let selected;
     const loaded = new Set();
 
     function showPage(button) {
@@ -805,62 +841,143 @@
       }
     }
 
-    function leavePlugin(restore) {
-      if (!pluginButton) return;
-      const opener = pluginButton;
-      pluginButton = null;
-      plugin.firstElementChild.dispatchEvent(new Event('settings-close'));
-      plugin.replaceChildren();
-      plugin.hidden = true;
-      form.hidden = false;
-      form.scrollTop = pluginScroll;
-      back.hidden = !narrow.matches;
-      heading.textContent = selected.textContent.trim();
-      if (restore) (opener.isConnected ? opener : heading).focus({preventScroll:true});
+    // All detail views share the same header, back button and scroll boundary.
+    // A refreshed list may replace the opener. Resolve it by id on return.
+    const stack = [];
+    function push(opener, title, leave) {
+      stack.push({opener, title:heading.textContent, scroll:form.scrollTop, leave});
+      heading.textContent = title;
+      back.hidden = false;
+      form.scrollTop = 0;
+      back.focus({preventScroll:true});
     }
-
-    function openPlugin(button, render) {
-      pluginButton = button;
-      pluginScroll = form.scrollTop;
-      heading.textContent = button.closest('.ts-plugin').querySelector('.ts-plugin-name').textContent;
+    function pop(restore = true) {
+      const entry = stack.pop();
+      if (!entry) return;
+      entry.leave();
+      heading.textContent = entry.title;
+      back.hidden = !stack.length && !narrow.matches;
+      if (!restore) return;
+      form.scrollTop = entry.scroll;
+      const opener = entry.opener;
+      const target = opener.isConnected ? opener : opener.id && $(opener.id);
+      if (target && target.getClientRects().length) {
+        target.focus({preventScroll:true});
+        if (!opener.isConnected) target.scrollIntoView({block:'nearest'});
+      } else heading.focus({preventScroll:true});
+    }
+    function resetStack() {
+      while (stack.length) pop(false);
+    }
+    function openView(button, title, render) {
+      const content = document.createElement('div');
+      push(button, title, () => {
+        content.dispatchEvent(new Event('settings-close'));
+        plugin.replaceChildren();
+        plugin.hidden = true;
+        form.hidden = false;
+      });
       form.hidden = true;
       plugin.hidden = false;
-      back.hidden = false;
-      const content = document.createElement('div');
       plugin.replaceChildren(content);
       plugin.scrollTop = 0;
-      back.focus({preventScroll:true});
       render(content);
     }
+    function openPlugin(button, render) {
+      openView(button, button.closest('.ts-plugin').querySelector('.ts-plugin-name').textContent, render);
+    }
 
+    // Reuse the authenticated management UIs. Only local, named pages can be
+    // mounted here. In particular never load a user-supplied share URL.
+    const pages = {
+      shares: '/shares?from=settings',
+      server: '/hosts?from=settings&view=server',
+      node: '/hosts?from=settings&view=node',
+      imported: '/hosts?from=settings&view=imported',
+      snapshot: '/hosts?from=settings&view=snapshot',
+      sleep: '/hosts?from=settings&view=sleep',
+    };
+    function openManager(button) {
+      const title = button.textContent.trim(), path = pages[button.dataset.manager];
+      if (!path) return;
+      openView(button, title, root => {
+        root.className = 'ts-manager';
+        const status = document.createElement('p');
+        status.className = 'ts-hint';
+        status.role = 'status';
+        status.textContent = '读取中…';
+        const frame = document.createElement('iframe');
+        frame.title = title;
+        frame.onload = () => {
+          const doc = frame.contentDocument;
+          if (!doc?.documentElement.hasAttribute('data-settings-view')) {
+            status.textContent = '无法加载，请检查登录状态后重试。';
+            frame.hidden = true;
+            return;
+          }
+          status.remove();
+          // Reuse this Settings window's palette, including an unsynced theme change.
+          for (const attr of ['data-theme','data-orca']) {
+            const value = document.documentElement.getAttribute(attr);
+            if (value === null) doc.documentElement.removeAttribute(attr);
+            else doc.documentElement.setAttribute(attr,value);
+          }
+          doc.addEventListener('keydown', event => {
+            if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && !doc.querySelector('dialog[open]')) {
+              event.preventDefault();
+              back.click();
+            }
+          });
+        };
+        frame.src = path;
+        root.append(status, frame);
+      });
+    }
+    form.addEventListener('click', event => {
+      const button = event.target.closest('[data-manager]');
+      if (button) openManager(button);
+    });
     for (const button of buttons) button.onclick = () => {
-      leavePlugin(false);
+      resetStack();
       showPage(button);
       heading.focus({preventScroll:true});
     };
-    back.onclick = () => {
-      if (pluginButton) return leavePlugin(true);
+    function goBack() {
+      const doc = plugin.querySelector('iframe')?.contentDocument;
+      const modal = doc?.querySelector('dialog[open]');
+      if (modal) {
+        if (modal.requestClose) modal.requestClose();
+        else modal.close();
+        return;
+      }
+      if (doc?.querySelector('[data-return-list]')) {
+        doc.querySelector('[data-return-list]').click();
+        return;
+      }
+      if (stack.length) return pop();
       const opener = selected;
       showPage(null);
       opener.focus({preventScroll:true});
-    };
+    }
+    back.onclick = goBack;
     dialog.addEventListener('cancel', event => {
-      if (pluginButton) {
+      if (stack.length) {
         event.preventDefault();
-        leavePlugin(true);
+        goBack();
       }
     });
-    dialog.addEventListener('close', () => leavePlugin(false));
+    dialog.addEventListener('close', resetStack);
     narrow.addEventListener('change', () => {
       if (!dialog.open) return;
       if (!narrow.matches && !selected) showPage(buttons[0]);
-      back.hidden = !pluginButton && (!narrow.matches || !selected);
+      back.hidden = !stack.length && (!narrow.matches || !selected);
       if (selected && (document.activeElement === document.body ||
           (narrow.matches && menu.contains(document.activeElement)))) heading.focus({preventScroll:true});
     });
     return {
-      openPlugin,
+      openPlugin, push, pop,
       reset() {
+        resetStack();
         loaded.clear();
         showPage(narrow.matches ? null : buttons[0]);
         menu.scrollTop = 0;
@@ -1412,11 +1529,74 @@
     }
   }
 
+  let botLoad = 0, bots = new Map(), activeBot = '';
+  function filterBots() {
+    const query = $('ts-bot-filter').value.toLowerCase().trim();
+    const rows = $('ts-bot-list').querySelectorAll('[data-open-bot]');
+    let shown = 0;
+    for (const row of rows) {
+      const match = !query || (window.TmuxSearch?.matches(row.dataset.search,query) ?? row.dataset.search.includes(query));
+      row.hidden = !match;
+      if (match) shown++;
+    }
+    $('ts-bots-count').textContent = !rows.length ? '' :
+      !shown ? '没有匹配的机器人' : query ? shown + ' / ' + rows.length : rows.length + ' 个机器人';
+  }
+
   function renderBots(list) {
-    const count = $('ts-bots-count');
-    if (count) count.textContent = list.length ? `${list.length} 个` : '';
-    $('ts-bots').innerHTML = list.length ? list.map(bot => `
-      <div class="ts-plugin" data-bot="${esc(bot.name)}">
+    bots = new Map(list.map(bot=>[bot.name,bot]));
+    $('ts-bot-search').hidden = !list.length;
+    $('ts-bot-list').innerHTML = list.length ? list.map(bot => `
+      <button type="button" class="ts-row ts-link" data-open-bot="${esc(bot.name)}"
+          id="ts-bot-item-${esc(bot.name)}" data-search="${esc(bot.name.toLowerCase())} #${esc(bot.number)}">
+        <span class="ts-bot-item"><strong>${esc(bot.name)} · #${esc(bot.number)}</strong>
+          <small>${bot.waiting ? esc(bot.waiting)+' 条待处理' : bot.seen ? '最近访问 '+new Date(bot.seen*1000).toLocaleString() : '尚未连接'}</small>
+        </span><span class="ts-go" aria-hidden="true"></span>
+      </button>`).join('') : '<p class="ts-hint">还没有登记外部机器人。</p>';
+    filterBots();
+    if (activeBot && bots.has(activeBot) && !$('ts-bot-detail').querySelector('.ts-relay:not([hidden])')) {
+      renderBotDetail(bots.get(activeBot));
+    }
+  }
+
+  function openBot(button) {
+    const bot = bots.get(button.dataset.openBot);
+    activeBot = bot?.name || '';
+    const view = $(bot ? 'ts-bot-detail' : 'ts-bot-create');
+    const directory = $('ts-bot-directory');
+    if (bot) renderBotDetail(bot);
+    note($('ts-bot-state'), '');
+    navigation.push(button, bot ? bot.name+' · #'+bot.number : '添加机器人', () => {
+      activeBot = '';
+      clearBotKey();
+      note($('ts-bot-state'), '');
+      view.hidden = true;
+      $('ts-bot-detail').replaceChildren();
+      directory.hidden = false;
+    });
+    directory.hidden = true;
+    view.hidden = false;
+  }
+
+  function openBotRelay(button) {
+    const main = button.closest('[data-bot-main]');
+    const panel = main.nextElementSibling;
+    navigation.push(button, activeBot + ' · Relay 权限', () => {
+      panel.hidden = true;
+      main.hidden = false;
+      $('ts-bot-state').hidden = false;
+    });
+    clearBotKey();
+    $('ts-bot-state').hidden = true;
+    main.hidden = true;
+    panel.hidden = false;
+    botRoutes(panel,false);
+  }
+
+  function renderBotDetail(bot) {
+    $('ts-bot-detail').innerHTML = `
+      <div data-bot="${esc(bot.name)}">
+        <div class="ts-plugin" data-bot-main>
         <div class="ts-plugin-main">
           <span class="ts-plugin-name">${esc(bot.name)}</span><span class="ts-plugin-ver">#${esc(bot.number ?? '')}</span>
           <p class="ts-hint">${bot.waiting ? `${bot.waiting} 条请求等它处理` : '信箱是空的'} · ${bot.seen ? '最近来取：' + new Date(bot.seen * 1000).toLocaleString() : '还没来取过'}${bot.webhook_url ? ' · Webhook：' + esc(bot.webhook_url) : ''}</p>
@@ -1434,8 +1614,9 @@
           <button type="button" class="ts-btn" data-bot-rotate="${esc(bot.name)}" data-revision="${esc(bot.revision || '')}" data-number="${esc(bot.number)}">重置密钥</button>
           <span role="status" hidden></span>
         </div>
-        <details class="ts-relay">
-          <summary>Relay 权限</summary>
+        <button class="ts-row ts-link" type="button" data-open-relay>Relay 权限<span class="ts-go" aria-hidden="true"></span></button>
+        </div>
+        <div class="ts-relay" hidden>
           <p class="ts-hint">MCP 地址 <code>${esc(location.origin)}/mcp</code>，使用此机器人的凭证。</p>
           <div data-routes></div>
           <fieldset><legend>目标会话</legend>
@@ -1455,18 +1636,21 @@
           <p class="ts-hint">仅授权可信机器人。目标 Agent 可能执行命令。重新授权或撤销后，原任务结果将不可查询。</p>
           <div class="ts-btns"><button type="button" class="ts-btn primary" data-route-add>授权所选</button></div>
           <p role="status" class="ts-state" data-route-note></p>
-        </details>
-      </div>`).join('') : '<p class="ts-hint">还没有登记外部机器人。</p>';
+        </div>
+      </div>`;
   }
 
   async function loadBots() {
     if (!$('ts-bots')) return;
+    const request = ++botLoad;
     try {
       const data = await api('/api/ext-bots');
+      if (request !== botLoad) return;
       renderBots(data.bots || []);
       paintMail(data.mail || {});
     } catch (error) {
-      $('ts-bots').innerHTML = `<p class="ts-state bad">读取失败：${esc(error.message)}</p>`;
+      if (request !== botLoad) return;
+      $('ts-bot-list').innerHTML = `<p class="ts-state bad">读取失败：${esc(error.message)}</p>`;
     }
   }
 
@@ -1645,7 +1829,17 @@
       $('ts-bot-name').value = $('ts-bot-webhook').value = $('ts-bot-email').value = '';
       note($('ts-bot-state'), `已添加。这里的 agent 可以向 #${made.number} 提问。`, 'ok');
       await loadBots();
-      if (generation === botGeneration && dialog.open) showBotKey(made);
+      if (generation === botGeneration && dialog.open) {
+        const opener = $('ts-bot-item-'+name);
+        if (opener) {
+          navigation.pop(false);
+          $('ts-bot-filter').value = '';
+          filterBots();
+          openBot(opener);
+          note($('ts-bot-state'), '已添加，请保存下方密钥。', 'ok');
+        }
+        showBotKey(made);
+      }
     } catch (error) {
       note($('ts-bot-state'), '添加失败：' + error.message, 'bad');
     } finally {
@@ -1657,7 +1851,7 @@
     if (!confirm(`移除外部机器人 ${name}？它的凭证会立刻失效，信箱里未处理的请求也会删除。`)) return;
     try {
       await api('/api/ext-bots/' + encodeURIComponent(name), {method: 'DELETE'});
-      clearBotKey();
+      if (activeBot === name) navigation.pop();
       note($('ts-bot-state'), '已移除 ' + name, 'ok');
       await loadBots();
     } catch (error) {
@@ -1930,6 +2124,7 @@
     loadPreviewPref(prefs);
     loadInterfaceDefaults(prefs);
     loadPlugins();
+    $('ts-bot-filter').value = '';
     loadBots();
     loadTransferPref(prefs);
     // Chrome/Firefox auto-focus the first control, Safari draws its blue ring on it: park the focus on
@@ -1995,7 +2190,7 @@
       if (!dialog.open) return;
       const hosts = window.TmuxSidebar.hosts;
       if (harness.open) maintenance?.setHosts(hosts);
-      for (const panel of dialog.querySelectorAll('.ts-relay[open]')) {
+      for (const panel of dialog.querySelectorAll('.ts-relay:not([hidden])')) {
         if (!panel.dataset.busy && hosts?.length) routeChoices(panel,hosts);
       }
     });
@@ -2097,6 +2292,12 @@
     });
     $('ts-layout').addEventListener('change', event => window.TmuxTheme?.setLayout?.(event.target.value));
     document.addEventListener('tmuxweb:layout', event => renderLayout(event.detail));
+    $('ts-bot-new').onclick = event => openBot(event.currentTarget);
+    $('ts-bot-filter').oninput = filterBots;
+    $('ts-bot-list').onclick = event => {
+      const item = event.target.closest('[data-open-bot]');
+      if (item) openBot(item);
+    };
     $('ts-bot-add').addEventListener('click', addBot);
     $('ts-mail-save').addEventListener('click', saveMail);
     $('ts-bots').addEventListener('input', event => {
@@ -2108,9 +2309,6 @@
         if (event.target.checked) continuePicking(panel, false);
       }
     });
-    $('ts-bots').addEventListener('toggle', event => {
-      if(event.target.matches('.ts-relay') && event.target.open) botRoutes(event.target,false);
-    },true);
     $('ts-bots').addEventListener('keydown', event => {
       if (event.key==='Enter' && !event.isComposing && event.target.matches('[data-route-number]')) {
         event.preventDefault();
@@ -2128,6 +2326,8 @@
       if (event.key === 'Enter' && event.target.matches('[data-bot-email]')) { event.preventDefault(); setBotEmail(event.target); }
     });
     $('ts-bots').addEventListener('click', event => {
+      const relay = event.target.closest('[data-open-relay]');
+      if (relay) return openBotRelay(relay);
       const more = event.target.closest('[data-route-more]');
       if (more) return continuePicking(more.closest('.ts-relay'), true);
       const remove = event.target.closest('[data-unpick]');
@@ -2221,6 +2421,23 @@
     });
 
     mounted = true;
+    // The share owner performs password verification in a top-level context.
+    // Restore only the local import view, never a URL supplied by the owner.
+    try {
+      const key = 'tmuxweb.settings-import';
+      const result = JSON.parse(sessionStorage.getItem(key) || 'null');
+      if (result?.path === location.pathname) {
+        sessionStorage.removeItem(key);
+        open();
+        $('ts-direct-toggle').click();
+        dialog.querySelector('[data-manager="imported"]').click();
+        const frame = dialog.querySelector('iframe');
+        frame.addEventListener('load', () => {
+          const out = frame.contentDocument?.getElementById('import-chat-status');
+          if (out) out.textContent = result.message;
+        }, {once:true});
+      }
+    } catch { /* Storage may be unavailable in private browsing. */ }
     return true;
   }
 

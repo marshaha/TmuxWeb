@@ -43,7 +43,7 @@ def main():
     setup=TmuxWebTests()
     setup.setUp()
     setup.tmux.panes[0].update(command="claude",provider="claude")
-    pane=dict(setup.tmux.panes[0],number=4,capabilities={"share":True})
+    pane=dict(setup.tmux.panes[0],number=4,capabilities={"share":True,"model_switch":True,"terminal":True,"transcript":True})
     messages=[{"id":str(n),"role":"assistant","text": "| A | B |\n|---|---|\n" + "| test | cell |\n"*30}
               for n in range(500)]
     setup.tmux.transcript=lambda pane_id,limit=300,refresh=False,pane=None: {"session_id":"s1","provider":"claude","mtime":1,"messages":messages[-limit:]}

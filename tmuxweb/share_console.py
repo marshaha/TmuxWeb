@@ -118,6 +118,12 @@ def present(pane: dict, held: frozenset, title: str = "") -> dict:
         shown["custom_name"] = title
     shown["capabilities"] = {"transcript": chat and bool((pane.get("capabilities") or {}).get("transcript", True)),
                              "terminal": "terminal" in held, "relay": False, "share": False}
+    # The console hides the picker unless both its label and grant are visible.
+    # Older hosts omit these flags. An explicit host restriction still wins.
+    caps = pane.get("capabilities") or {}
+    if chat and "models" in held and shown["provider"] and caps.get("model_label", True):
+        shown["capabilities"].update(model_label=True,
+                                     model_switch="model" in held and caps.get("model_switch", True) is True)
     return shown
 
 

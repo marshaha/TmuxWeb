@@ -275,6 +275,7 @@ def main():
             # An outside bot is registered here; its access details are shown once and it can be removed.
             navigate("bots")
             expect(page.locator("#ts-bots")).to_contain_text("还没有登记外部机器人")
+            page.locator("#ts-bot-new").click()
             page.locator("#ts-bot-name").fill("Bad Name")
             page.locator("#ts-bot-add").click()
             expect(page.locator("#ts-bot-state")).to_contain_text("添加失败")
@@ -422,7 +423,10 @@ def main():
             expect(row).to_contain_text("已撤销")
             assert set(grants)=={"#125","#61"}
             # A bot that is not always running is woken by mail: the sending account, then the bot's address.
+            back.click()
             expect(row).to_contain_text("未设邮件通知")
+            back.click()
+            expect(page.locator("#ts-bot-item-dot")).to_be_visible()
             navigate("mail")
             page.locator("#ts-mail-host").fill("smtp.163.com")
             page.locator("#ts-mail-user").fill("server@163.com")
@@ -434,6 +438,7 @@ def main():
             expect(page.locator("#ts-mail-password")).to_have_attribute("placeholder","已保存，留空则不改")
             assert all(page.locator(f"#ts-mail-{k}").evaluate("e=>e.getBoundingClientRect().right<=innerWidth") for k in ("host","port","user","password","save"))
             navigate("bots")
+            page.locator("#ts-bot-item-dot").click()
             # The address is typed in the row itself; Save stays off until it is a changed, well-formed address.
             field=row.get_by_label("dot 的通知邮箱"); save=row.get_by_role("button",name="保存")
             expect(field).to_have_value(""); expect(save).to_be_disabled()

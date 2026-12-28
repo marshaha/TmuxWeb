@@ -100,6 +100,27 @@ def main():
                 expect(page.locator("#back-link")).to_have_attribute("href","/?settings=1")
                 for chat in recipient.get("/api/imported-chats").json()["chats"]:
                     recipient.delete("/api/imported-chats/"+chat["id"]).raise_for_status()
+                # Imported shares use the owning site's top-level challenge. The
+                # original Settings view is restored in the same tab afterwards.
+                ctx.clear_cookies(domain="localhost")
+                page.goto(parent+"/home")
+                page.evaluate("window.TmuxSettings.open()")
+                page.locator("#ts-direct-toggle").click()
+                page.locator('[data-manager="imported"]').click()
+                nested=page.frame_locator(".ts-manager iframe")
+                nested.locator("#import-chat-url").fill(url)
+                nested.locator("#import-chat-name").fill("设置内导入")
+                nested.locator("#import-chat-form button").click()
+                page.locator("#password").fill(password)
+                page.get_by_role("button", name="验证并导入").click()
+                assert all(password not in body for body in local_posts)
+                expect(nested.get_by_role("link",name="设置内导入")).to_be_visible()
+                assert page.url==parent+"/home" and len(ctx.pages)==1
+                expect(page.locator("#ts-page-title")).to_have_text("导入的分享")
+                page.locator("#ts-back").click()
+                expect(page.locator("#ts-direct-panel")).to_be_visible()
+                for chat in recipient.get("/api/imported-chats").json()["chats"]:
+                    recipient.delete("/api/imported-chats/"+chat["id"]).raise_for_status()
                 ctx.close()
                 print(f"{width}px pass",flush=True)
             browser.close()

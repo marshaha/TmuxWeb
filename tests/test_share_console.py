@@ -147,6 +147,12 @@ class ShareConsoleTests(BotShareTests):
     def test_model_only_visitor_picks_a_listed_preset(self):
         self.backend.panes[0].update(command="claude", provider="claude")
         page = self.share("model-chat", allow_input=False, allow_model_switch=True)
+        pane, = self.guest.get(page + "/c/api/hosts").json()["hosts"][0]["panes"]
+        self.assertTrue(pane["capabilities"]["model_label"])
+        self.assertTrue(pane["capabilities"]["model_switch"])
+        restricted = share_console.present(dict(pane, capabilities={"model_switch": False}),
+                                           frozenset({"chat", "model", "models"}))
+        self.assertFalse(restricted["capabilities"]["model_switch"])
         listed = self.guest.get(page + "/c/api/panes/%254/models").json()
         choice = listed["presets"][0]
         # The console sends its own group label as the provider; a preset has none.

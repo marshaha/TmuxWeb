@@ -220,13 +220,10 @@ class SettingsPageWiringTests(unittest.TestCase):
 
     def test_the_panel_offers_server_and_share_management(self):
         script = self.client.get("/assets/settings.js").text
-        # 0.169 hierarchy: 主机与连接 (hosts + imported shares),
-        # 会话 (share links), grouped headings.
-        self.assertIn('主机与连接', script)
-        self.assertIn('href="/hosts?from=settings"><span>主机列表', script)
-        self.assertIn('href="/hosts?from=settings#imported-panel"><span>导入的分享</span>', script)
-        self.assertIn('<a class="ts-row ts-link" href="/shares"><span>分享链接</span>', script)
-        for group in ('插件与 Bot', '会话', '系统'):
+        for target in ("server", "node", "imported", "snapshot", "sleep", "shares"):
+            self.assertIn(f'data-manager="{target}"', script)
+        self.assertNotIn('<a class="ts-row ts-link"', script)
+        for group in ('主机与连接', '插件与 Bot', '会话', '系统'):
             self.assertIn(group, script)
         self.assertIn(".ts-row.ts-link{text-decoration:none}", script)
         # both target pages exist

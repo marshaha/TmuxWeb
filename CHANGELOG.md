@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.195.0
+
+- 设置内的默认会话界面下拉框等宽对齐。主机列表、联邦子节点、分享管理、快照与休眠都在详情区内切换。外部机器人支持按名称或编号筛选，逐级进入单个机器人和 Relay 权限，返回时恢复列表位置。
+- 修复已授权切换模型的分享访客看不到模型选择器的问题。
+
 ## 0.194.0
 
 - Muse side chat 排序 stamp 不再回滚（0.193 续）：排序 stamp 与历史导入水位共用 `remote_updated_at` 时，list-only 刷新/延后或失败的历史导入会把 stamp 回滚，刚用过的对话顺序不更新。分离为排序 stamp（永远推进）+ `remote_history_at` 导入水位（成功才推进、延后仍重试）；服务端 chat_sessions 下发 `remote_updated_at`，Web 两面与 iOS 组内按 stamp 降序（稳定排序）。
