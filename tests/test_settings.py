@@ -251,11 +251,11 @@ class SettingsPageWiringTests(unittest.TestCase):
                        "/api/settings/export", "encryptBundle", "decryptBundle", "PBKDF2", "AES-GCM",
                        "导出密码至少 6 位", "密码不对，或者文件被改过"):
             self.assertIn(marker, script)
-        # one section with two tabs, not two separate rows
-        # 子节点(让别人接入) / 添加子节点 / 修改密码 / 直连地址 / 导入导出 / 插件 / 主题
-        # —— every one of them starts collapsed
-        # 又多了「公网地址（零配置）」一行
-        self.assertEqual(script.count('class="ts-row"'), 8, '公网地址、外部机器人；「实验性」一节已移除')
+        # Each menu destination has a single corresponding detail page.
+        for name in ("theme", "session", "direct", "harness", "child", "tunnel",
+                     "plugin", "bots", "mail", "pw", "io"):
+            self.assertEqual(script.count(f'aria-controls="ts-{name}-panel"'), 1)
+            self.assertEqual(script.count(f'id="ts-{name}-panel"'), 1)
         self.assertIn("/api/system/addresses", script)
         self.assertIn('id="ts-direct-panel"', script)
         # Chat 的交互显示方式在控制台内选择

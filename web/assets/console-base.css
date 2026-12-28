@@ -793,7 +793,9 @@ color:var(--muted);font-size:11px;cursor:pointer;line-height:1}
   flex:0 0 auto;width:auto;overflow:visible;padding:0;gap:4px;background:transparent;box-shadow:none;
 }
 [data-console-layout="compact"][data-layout-tools] .main .topbar .top-actions > :not(.mode-switch,#layout-more){
-  display:none;
+  /* The compact menu checks display:none for unavailable actions.
+     Keep that distinction when moving available controls off the toolbar. */
+  position:absolute;visibility:hidden;pointer-events:none;inset:0 auto auto 0;
 }
 [data-console-layout="compact"][data-layout-tools] .main #layout-more{
   display:grid;place-items:center;padding:0;width:44px;height:44px;color:var(--ink);

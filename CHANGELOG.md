@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.191.0
+
+- 设置按通用、主机与连接、插件与 Bot、系统分组。桌面左右分栏，手机逐级进入并返回原位置，插件配置沿用同一导航。合并偏好读取，主机地址和子节点授权改为按需加载。
+- 修复极简布局中更多操作列表为空，以及缓存先显示时翻译权限到达后按钮仍缺失的问题。
+
 ## 0.190.0
 
 - Muse chat 附件呈现实际文件（真机：IPA/md 只显示文件名、没有文件）：根因是 muse 交付文件以 markdown sandbox 链接 `![name](sandbox://workspace/...)` 写在回复正文里，history 导入与 settle 只带 text/widgets，Web/iOS markdown 渲染只剩文件名。服务端提取 sandbox 链接为结构化 `remote_files [{name,path}]` 并剥除标记（路径 jail workspace/、穿越不提取、描述性标签保留为正文），存量消息下次 history sync 原地刷新补上；Web/iOS 渲染文件 chip 接会话文件网关（files/download 下载、files/raw 预览，图片缩略图+全屏，md/txt/pdf 预览链接），增量签名纳入 remote_files 防旧行不刷新。

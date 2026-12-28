@@ -15,17 +15,82 @@
   .ts-direct-row code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:11.5px ui-monospace,SFMono-Regular,Menlo,monospace}
   .ts-direct-kind{flex:none;padding:1px 5px;border-radius:5px;background:var(--accent);color:#fff;font-size:10px;letter-spacing:.04em}
   .ts-copy{flex:none;height:24px;padding:0 8px;font-size:11px}
-  .ts-dialog{width:min(calc(100vw - 24px),560px);max-width:560px;max-height:86dvh;overflow:auto;padding:0;
-    border:1px solid var(--line,#dddcd5);border-radius:18px;background:var(--card);color:var(--ink,#242421);
-    box-shadow:0 24px 80px #0003;font:14px/1.5 system-ui,-apple-system,"Segoe UI","PingFang SC",sans-serif}
-  .ts-dialog::backdrop{background:rgba(32,31,28,.28)}
-  .ts-form{padding:0 0 4px}
-  .ts-heading{display:flex;align-items:baseline;justify-content:space-between;gap:6px 12px;flex-wrap:wrap;padding:18px 20px 8px}
-  .ts-heading small{color:var(--muted,#73716b);font-size:12px;overflow-wrap:anywhere}
-  .ts-form h2{margin:0;font:500 18px/1.3 Georgia,serif}
-  .ts-block{padding:0 20px}
-  .ts-form{display:flex;flex-direction:column}
-  .ts-group{padding:18px 20px 2px;font-size:12px;font-weight:700;letter-spacing:.08em;color:var(--muted)}
+  .ts-dialog{--ts-rail:color-mix(in srgb,var(--surface2) 74%,var(--card));
+    --ts-tint:color-mix(in srgb,var(--accent) 15%,var(--card));
+    box-sizing:border-box;width:min(calc(100vw - 40px),900px);max-width:none;
+    height:min(90dvh,740px);max-height:none;padding:0;overflow:hidden;
+    border:1px solid var(--line,#dddcd5);border-radius:22px;background:var(--card);color:var(--ink,#242421);
+    box-shadow:0 22px 80px #0003;font:14px/1.5 system-ui,-apple-system,"Segoe UI","PingFang SC",sans-serif}
+  .ts-dialog::backdrop{background:rgb(20 22 29 / .32)}
+  .ts-shell{display:grid;height:100%;grid-template:66px minmax(0,1fr) / clamp(210px,26%,244px) minmax(0,1fr)}
+  .ts-heading,.ts-menu{background:var(--ts-rail);border-right:1px solid var(--line)}
+  .ts-heading{grid-area:1/1;display:flex;align-items:baseline;gap:8px;padding:18px 16px 0 20px}
+  .ts-heading h2{font:700 22px/1.35 system-ui;margin:0}
+  #ts-version{font-size:11px;color:var(--muted);overflow-wrap:anywhere}
+  .ts-menu,.ts-form,#ts-plugin-view{min-width:0;overflow:auto;overscroll-behavior:contain;scroll-padding:12px}
+  .ts-menu{grid-area:2/1;padding:0 11px 16px}
+  .ts-menu h3{margin:12px 10px 5px;font:600 12px/1.5 system-ui;color:var(--muted)}
+  .ts-menu h3:first-child{margin-top:0}
+  .ts-menu button{box-sizing:border-box;width:100%;min-height:40px;display:flex;align-items:center;gap:10px;
+    text-align:start;border:0;background:transparent;color:inherit;font:500 14px/1.4 system-ui;
+    cursor:pointer;border-radius:10px;padding:7px 10px;overflow-wrap:anywhere}
+  .ts-menu svg{flex:none;box-sizing:border-box;width:25px;height:25px;padding:4px;border-radius:7px;
+    fill:none;stroke:white;stroke-width:1.95;stroke-linecap:round;stroke-linejoin:round}
+  .ts-menu button[aria-current]{background:var(--ts-tint);font-weight:650}
+  .ts-menu button[aria-current]::after{content:"";width:6px;height:6px;margin-left:auto;border-radius:100%;background:var(--accent)}
+  @media(hover:hover){.ts-menu button:not([aria-current]):hover,#ts-close:hover{background:color-mix(in srgb,currentColor 8%,transparent)}}
+  #ts-logout{margin-top:16px;justify-content:center;color:var(--danger,#c33832)}
+  .ts-bar{grid-area:1/2;display:flex;gap:12px;align-items:center;padding:0 58px 0 24px;border-bottom:1px solid var(--line)}
+  #ts-page-title{font:650 18px/1.3 system-ui;margin:0;outline:none;overflow-wrap:anywhere}
+  #ts-close,#ts-back{color:inherit;font:inherit;border:none;cursor:pointer}
+  #ts-close{grid-area:1/2;align-self:center;justify-self:end;display:grid;place-items:center;background:var(--surface2);
+    width:34px;height:34px;padding:0;margin-right:14px;border-radius:50%;z-index:1}
+  #ts-back{color:var(--accent);white-space:nowrap;background:transparent;min-height:44px;padding:0 4px}
+  #ts-back span{display:inline-block;width:8px;height:8px;transform:rotate(-45deg);border:solid currentColor;border-width:2px 0 0 2px}
+  .ts-form,#ts-plugin-view{grid-area:2/2;padding:20px 24px 28px;background:color-mix(in srgb,var(--surface2) 50%,var(--card));overflow-wrap:anywhere}
+  .ts-shell [hidden]{display:none!important}
+  .ts-card,.ts-form .ts-plugin{background:var(--card);border:1px solid var(--line);border-radius:15px;padding:16px}
+  .ts-card+.ts-card{margin-top:14px}
+  .ts-card h4{margin:0;font:600 15px/1.5 system-ui}
+  .ts-card .ts-link+h4{margin:18px 0 6px}
+  #ts-theme-current{font-size:13px;font-weight:400;color:var(--muted);margin-left:6px}
+  .ts-summary{font-size:12px;color:var(--muted);margin-bottom:8px}
+  .ts-summary:empty{display:none}
+  .ts-card .ts-row{gap:10px;padding-block:12px;flex-wrap:wrap}
+  .ts-card .ts-tail,.ts-card select,.ts-card input{min-width:0;max-width:100%;box-sizing:border-box}
+  .ts-card .ts-hint{margin-block:6px}
+  .ts-card .ts-hint:last-child{margin-bottom:0}
+  .ts-card .ts-btn{height:auto;min-height:34px;max-width:100%;padding-block:6px;white-space:normal;overflow-wrap:anywhere}
+  .ts-card .ts-select{min-height:32px}
+  @media(pointer:coarse){.ts-menu button{min-height:44px}}
+  .ts-card .ts-go{margin-right:4px;color:var(--muted)}
+  #ts-themes{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(144px,100%),1fr));padding-bottom:12px}
+  #ts-themes button{height:auto;min-height:42px;padding-block:8px;text-align:start}
+  #ts-themes button[aria-pressed=true]{box-shadow:none;background:var(--ts-tint)}
+  #ts-themes button[aria-pressed=true]::after{content:"✓";margin-left:auto;color:var(--accent)}
+  @media(prefers-reduced-motion:no-preference){
+    .ts-panel:not([hidden]),#ts-plugin-view:not([hidden]){animation:ts-enter .15s ease-out}
+    @keyframes ts-enter{from{opacity:.55;transform:translateX(5px)}}
+  }
+  @media(max-width:699px){
+    .ts-dialog{width:calc(100vw - 12px);height:min(94dvh,850px);border-radius:20px}
+    .ts-shell{grid-template:58px minmax(0,1fr) / minmax(0,1fr)}
+    .ts-bar,#ts-close,.ts-heading{grid-area:1/1}
+    .ts-heading{padding:14px 60px 0 18px;border:0}
+    .ts-bar{padding-left:14px;gap:8px}
+    #ts-close{width:40px;height:40px;margin-right:10px}
+    .ts-menu,.ts-form,#ts-plugin-view{grid-area:2/1;border:0;padding:12px 12px max(20px,env(safe-area-inset-bottom))}
+    .ts-dialog[data-detail] :is(.ts-menu,.ts-heading),.ts-dialog:not([data-detail]) :is(.ts-form,.ts-bar){display:none}
+    .ts-menu{padding-top:0}
+    #ts-themes{grid-template-columns:repeat(auto-fit,minmax(min(126px,100%),1fr))}
+    .ts-menu .ts-links,#ts-logout{border-radius:15px;background:var(--card)}
+    .ts-menu button{min-height:48px;font-size:16px;padding:9px 14px;gap:12px}
+    .ts-links button+button{border-top:1px solid var(--line);border-radius:0}
+    .ts-links button::after{content:"";width:7px;height:7px;margin-left:auto;transform:rotate(45deg);
+      border:solid var(--muted);border-width:1.5px 1.5px 0 0}
+    .ts-card,.ts-form .ts-plugin{padding:12px}
+    .ts-card .ts-select{min-height:38px}
+  }
   .ts-row{display:flex;width:100%;align-items:center;justify-content:space-between;padding:10px 0 8px;
     border:0;border-bottom:1px solid var(--line,#dddcd5);background:none;color:inherit;font:600 13px/1.4 inherit;cursor:pointer}
   .ts-row:hover{color:var(--accent,#c96442)}
@@ -44,10 +109,6 @@
   .ts-dialog{outline:none}
   .ts-dialog:focus{outline:none}
   .ts-dialog button:focus-visible,.ts-dialog a:focus-visible{outline:2px solid var(--accent,#c96442);outline-offset:2px;border-radius:6px}
-  .ts-caret{width:7px;height:7px;border-right:1.6px solid currentColor;border-bottom:1.6px solid currentColor;
-    transform:rotate(45deg);transition:transform .15s}
-  .ts-row[aria-expanded="true"] .ts-caret{transform:rotate(-135deg)}
-  .ts-panel{padding:8px 0 4px}
   .ts-panel[hidden]{display:none}
   .ts-hint{margin:0 0 10px;color:var(--muted,#73716b);font-size:12px;line-height:1.6}
   .ts-field{display:flex;flex-direction:column;gap:5px;margin-bottom:10px;font-size:12px;color:var(--muted,#73716b)}
@@ -107,9 +168,6 @@
   .ts-plugin-config{display:grid;place-items:center;border:0;border-radius:10px;background:transparent;color:var(--muted);width:36px;min-height:36px;flex:none;padding:0;margin:-6px 0}
   .ts-plugin-config:hover,.ts-plugin-config:focus-visible{background:var(--surface2);color:var(--ink)}
   .ts-plugin-config:disabled{opacity:.4}
-  .ts-plugin-page{padding:0 18px 18px;overflow-wrap:anywhere}
-  .ts-plugin-page header{display:flex;gap:12px;align-items:center;padding:12px 0;position:sticky;top:0;background:var(--card);z-index:1}
-  .ts-plugin-page h2{font-size:16px;margin:0}
   .tr-options textarea{box-sizing:border-box;width:100%;min-width:0;resize:vertical;min-height:88px;font:inherit;font-size:16px;padding:8px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink)}
   .tr-options details{min-width:0}
   .tr-options details label{margin:10px 0}
@@ -124,14 +182,13 @@
   .tr-options [name=harness-choices] option{padding:6px 3px}
   .tr-options input[type=checkbox]{flex:none}
   .tr-options [data-model-full]{overflow-wrap:anywhere;color:var(--muted);font-size:13px}
-  .ts-plugin-page header .ts-btn{height:auto;min-height:36px;line-height:1.5;white-space:normal}
   .tr-options label:has(input[type=checkbox]){display:flex;align-items:center;min-height:30px}
   .tr-options input:not([type=checkbox]),.tr-options .ts-select{box-sizing:border-box;min-width:0;width:100%;height:auto;min-height:2.8em;line-height:1.5;padding:5px 8px;border:1px solid var(--line);border-radius:8px;color:var(--ink);background:var(--card);font-size:14px}
   .tr-pick{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
   .tr-pick select{flex:1 1 200px}
   .tr-options .ts-btn{min-height:36px;height:auto;white-space:normal;padding-block:6px}
   @media(pointer:coarse){
-    .tr-options :is(.ts-btn,.ts-select,label:has(input[type=checkbox])),.ts-plugin-page header .ts-btn{min-height:44px}
+    .tr-options :is(.ts-btn,.ts-select,label:has(input[type=checkbox])){min-height:44px}
   }
   .tr-options [hidden]{display:none}
   @media (max-width:600px){.tr-options input:not([type=checkbox]),.tr-options .ts-select{font-size:16px}}
@@ -181,13 +238,12 @@
   .ts-plugin .ts-hint{margin:3px 0 0;font-size:11.5px}
   .ts-plugin .ts-state{margin:3px 0 0;min-height:0;font-size:11.5px}
   .ts-switch{flex:none;position:relative;width:42px;height:24px;margin-top:2px;padding:0;border:1px solid var(--line,#dddcd5);
-    border-radius:999px;background:var(--surface2);cursor:pointer;transition:background .15s,border-color .15s}
+    border-radius:999px;background:color-mix(in srgb,var(--ink) 28%,var(--card));cursor:pointer;transition:background .15s,border-color .15s}
   .ts-switch::after{content:'';position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;
-    background:var(--card);box-shadow:0 1px 2px #0002;transition:transform .15s}
+    background:var(--switch-thumb,#fff);box-shadow:0 1px 3px #0003;transition:transform .15s}
   .ts-switch[aria-checked="true"]{background:#4f9a65;border-color:#4f9a65}
   .ts-switch[aria-checked="true"]::after{transform:translateX(18px)}
   .ts-switch:disabled{opacity:.5;cursor:default}
-  .ts-actions{display:flex;justify-content:space-between;gap:8px;padding:14px 20px 18px}
   /* fingers need bigger targets than a mouse pointer */
   @media (pointer:coarse){
     .ts-row{padding:13px 0 11px}
@@ -197,9 +253,7 @@
     .ts-key{padding:11px 12px}
     .ts-key .ts-btn{height:34px}
   }
-  #harness-panel{border-bottom:1px solid var(--line);padding-block:10px}
-  #harness-panel summary{display:block;list-style:none;cursor:pointer;font-weight:600;font-size:14px}
-  #harness-panel summary::-webkit-details-marker{display:none}
+  #harness-panel summary{display:none}
   #harness-preview[data-state]{--job-color:var(--accent);border-inline-start:3px solid var(--job-color);padding:5px 8px;background:var(--surface2);border-radius:5px}
   #harness-preview[data-state="done"]{--job-color:var(--green)}
   #harness-preview[data-state="failed"]{--job-color:var(--danger)}
@@ -218,37 +272,159 @@
   `;
 
   const MARKUP = `
-  <form class="ts-form" id="ts-form">
-    <div class="ts-heading" style="order:0"><h2>设置</h2><small id="ts-version"></small></div>
-
-    <div class="ts-group" style="order:1">主机与连接</div>
-    <section class="ts-block" style="order:2">
-      <a class="ts-row ts-link" href="/hosts?from=settings"><span>主机列表（排序 / 单服务器 agent·WS·harness·重启恢复）</span><span class="ts-go" aria-hidden="true"></span></a>
-      <a class="ts-row ts-link" href="/hosts?from=settings#imported-panel"><span>导入的分享</span><span class="ts-go" aria-hidden="true"></span></a>
-    </section>
-    <section class="ts-block" style="order:3">
-  <details id="harness-panel">
-    <summary>harness管理</summary>
-    <div class="harness-row"><select id="harness-host" aria-label="选择服务器"></select>
-      <button class="ts-btn" id="harness-refresh" type="button">刷新版本</button></div>
-    <div id="harness-status" role="status"></div>
-    <div id="harness-preview" hidden>
-      <span id="harness-job" role="status"></span> <span id="harness-elapsed"></span>
-      <pre id="harness-log" aria-label="升级命令输出" hidden></pre>
+  <div class="ts-shell">
+    <div class="ts-heading"><h2 id="ts-title">设置</h2><small id="ts-version"></small></div>
+    <nav class="ts-menu" id="ts-menu" aria-label="设置分类">
+      <h3>通用</h3>
+      <div class="ts-links">
+        <button type="button" id="ts-theme-toggle" aria-controls="ts-theme-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24" style="background:#8258da"><path d="M12 3a9 9 0 1 0 0 18h1a2 2 0 0 0 1-3.7c-2-1.4-1-4.3 1-4.3h3c5 0 3-10-6-10ZM7 11h.2M10 7.5h.2M15 8h.2"/></svg>
+          外观与侧栏
+        </button>
+        <button type="button" id="ts-session-toggle" aria-controls="ts-session-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24" style="background:#259e67"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-8l-6 3v-3a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM8 9h8M8 13h5"/></svg>
+          会话与分享
+        </button>
+      </div>
+      <h3>主机与连接</h3>
+      <div class="ts-links">
+        <button type="button" id="ts-direct-toggle" aria-controls="ts-direct-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24" style="background:#317be0"><path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM12 17v3m-5 0h10"/></svg>
+          主机与直连
+        </button>
+        <button type="button" id="ts-harness-toggle" aria-controls="ts-harness-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24" style="background:#475266"><path d="M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm3 5 3 3-3 3m6 0h4"/></svg>
+          Harness 管理
+        </button>
+        <button type="button" id="ts-child-toggle" aria-controls="ts-child-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24" style="background:#128d9c"><path d="M9 3h6v6H9zM3 15h6v6H3zM15 15h6v6h-6zM12 9v3m-6 3v-3h12v3"/></svg>
+          子节点接入
+        </button>
+        <button type="button" id="ts-tunnel-toggle" aria-controls="ts-tunnel-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24" style="background:#248cca"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM3 12h18M12 3q-7 9 0 18 7-9 0-18Z"/></svg>
+          公网地址
+        </button>
+      </div>
+      <h3>插件与 Bot</h3>
+      <div class="ts-links">
+        <button type="button" id="ts-plugin-toggle" aria-controls="ts-plugin-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24" style="background:#d47c1c"><path d="M8 7V3m8 4V3M5 8h14v3a7 7 0 0 1-14 0ZM12 18v3"/></svg>
+          插件
+        </button>
+        <button type="button" id="ts-bots-toggle" aria-controls="ts-bots-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24" style="background:#605ad8"><path d="M12 3v4M6 7h12a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3v-7a3 3 0 0 1 3-3ZM8 12v2m8-2v2"/></svg>
+          外部机器人
+        </button>
+        <button type="button" id="ts-mail-toggle" aria-controls="ts-mail-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24" style="background:#2785df"><path d="M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM4 7l8 6 8-6"/></svg>
+          邮件通知
+        </button>
+      </div>
+      <h3>系统</h3>
+      <div class="ts-links">
+        <button type="button" id="ts-pw-toggle" aria-controls="ts-pw-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24" style="background:#65768d"><path d="M7 10V8a5 5 0 1 1 10 0v2M6 10h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Zm6 4v3"/></svg>
+          修改密码
+        </button>
+        <button type="button" id="ts-io-toggle" aria-controls="ts-io-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24" style="background:#29956f"><path d="M7 3v13m-4-4 4 4 4-4m6 9V8m-4 4 4-4 4 4"/></svg>
+          导入 / 导出
+        </button>
+      </div>
+      <button type="button" id="ts-logout">退出登录</button>
+    </nav>
+    <div class="ts-bar">
+      <button id="ts-back" type="button" hidden><span aria-hidden="true"></span>返回</button>
+      <h3 id="ts-page-title" tabindex="-1"></h3>
     </div>
-    <div id="harness-batch" role="status"></div>
-    <progress id="harness-progress" aria-label="批量重启进度" hidden></progress>
-    <pre id="harness-results" hidden></pre><div id="harness-rows"></div>
-  </details>
-    </section>
-
-
-    <section class="ts-block" style="order:4">
-      <button class="ts-row" type="button" id="ts-child-toggle" aria-expanded="false" aria-controls="ts-child-panel">
-        <span>子节点：让别人接入</span>
-        <span class="ts-tail"><span class="ts-hint" id="ts-child-count"></span><span class="ts-caret" aria-hidden="true"></span></span>
-      </button>
-      <div class="ts-panel" id="ts-child-panel" hidden>
+    <button type="button" id="ts-close" aria-label="关闭" title="关闭">
+      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20"><path d="M5 5l10 10m0-10L5 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+    <form class="ts-form" id="ts-form" novalidate>
+      <section class="ts-panel" id="ts-theme-panel" aria-labelledby="ts-theme-toggle" hidden>
+        <div class="ts-card">
+          <h4>主题 <span id="ts-theme-current"></span></h4>
+          <div class="ts-themes" id="ts-themes"></div>
+          <p class="ts-hint">主题与布局随账号同步。</p>
+          <div id="ts-layout-settings" hidden>
+            <label class="ts-row ts-static" for="ts-layout">控制台布局
+              <select class="ts-select" id="ts-layout" aria-describedby="ts-layout-hint">
+                <option value="auto">随主题</option>
+                <option value="classic">经典</option>
+                <option value="compact">极简（窄屏）</option>
+                <option value="workbench">工作台（宽屏）</option>
+              </select>
+            </label>
+            <p class="ts-hint" id="ts-layout-hint" aria-live="polite"></p>
+          </div>
+        </div>
+        <div class="ts-card">
+          <div class="ts-row ts-static">
+            <span>悬停预览</span>
+            <span class="ts-tail">
+              <select class="ts-select" id="ts-preview-delay" aria-label="侧栏悬停预览延迟">
+                <option value="off">关闭</option>
+                <option value="1">1 秒</option>
+                <option value="2">2 秒</option>
+                <option value="3">3 秒</option>
+              </select>
+            </span>
+          </div>
+          <p class="ts-hint" id="ts-preview-hint">鼠标在侧栏的服务器或「最近」一行上停多久，才弹出最后一条消息。手机没有悬停，默认关闭。</p>
+          <div class="ts-row ts-static">
+            <span>记住侧栏视图</span>
+            <span class="ts-tail">
+              <button class="ts-switch" type="button" role="switch" id="ts-sidebar-memory" aria-checked="false"
+                title="按 pane 记住侧栏视图" aria-label="按 pane 记住侧栏视图"></button>
+            </span>
+          </div>
+          <p class="ts-hint" id="ts-sidebar-hint">关闭时每次进控制台都从会话列表开始；开启后每个 pane 记住自己上次是会话列表还是文件面板（含目录）。</p>
+        </div>
+      </section>
+      <section class="ts-panel ts-card" id="ts-session-panel" aria-labelledby="ts-session-toggle" hidden>
+      <a class="ts-row ts-link" href="/shares"><span>分享链接</span><span class="ts-go" aria-hidden="true"></span></a>
+      <div class="ts-row ts-static"><span>默认会话界面</span></div>
+      <p class="ts-hint">新建会话时仍可单独选择。Hermes 只切换普通消息的发送方式，斜杠命令始终走终端。</p>
+      <div id="ts-interface-rows"></div>
+      <p class="ts-state" id="ts-interface-state" role="status"></p>
+      </section>
+      <section class="ts-panel ts-card" id="ts-direct-panel" aria-labelledby="ts-direct-toggle" hidden>
+      <a class="ts-row ts-link" href="/hosts?from=settings"><span>主机列表</span><span class="ts-go" aria-hidden="true"></span></a>
+      <a class="ts-row ts-link" href="/hosts?from=settings#imported-panel"><span>导入的分享</span><span class="ts-go" aria-hidden="true"></span></a>
+        <h4>直连地址</h4>
+        <p class="ts-hint" id="ts-direct-hint">同一局域网或 Tailscale 里可以直接连服务器，传输不经过 Cloudflare（没有 100MB / 125 秒限制）。</p>
+        <div class="ts-row ts-static">
+          <span>文件下载走直连源站</span>
+          <span class="ts-tail">
+            <button class="ts-switch" type="button" role="switch" id="ts-transfer-direct" aria-checked="true"
+              title="下载文件时把字节改走局域网 / Tailscale 源站" aria-label="文件下载走直连源站"></button>
+          </span>
+        </div>
+        <p class="ts-hint" id="ts-transfer-hint">只管本机 / SSH 主机的下载：开着时下载会先探测一次直连地址，
+          把字节改走局域网 / Tailscale；关掉就一律走当前页面（通常是 Cloudflare）。
+          子节点的 pane 不受这个开关影响 —— 它按子节点自己的线路走（先域名，域名不通再试它的内网地址）。</p>
+        <div class="ts-btns"><button class="ts-btn" type="button" id="ts-direct-forget">清除记住的直连源站</button></div>
+        <p class="ts-state" id="ts-direct-state" role="status"></p>
+        <div id="ts-direct-list"></div>
+      </section>
+      <section class="ts-panel ts-card" id="ts-harness-panel" aria-labelledby="ts-harness-toggle" hidden>
+        <details id="harness-panel">
+          <summary hidden>harness管理</summary>
+          <div class="harness-row"><select id="harness-host" aria-label="选择服务器"></select>
+            <button class="ts-btn" id="harness-refresh" type="button">刷新版本</button></div>
+          <div id="harness-status" role="status"></div>
+          <div id="harness-preview" hidden>
+            <span id="harness-job" role="status"></span> <span id="harness-elapsed"></span>
+            <pre id="harness-log" aria-label="升级命令输出" hidden></pre>
+          </div>
+          <div id="harness-batch" role="status"></div>
+          <progress id="harness-progress" aria-label="批量重启进度" hidden></progress>
+          <pre id="harness-results" hidden></pre><div id="harness-rows"></div>
+        </details>
+      </section>
+      <section class="ts-panel ts-card" id="ts-child-panel" aria-labelledby="ts-child-toggle" hidden>
+        <div class="ts-summary" id="ts-child-count"></div>
+        <h4>允许其他主机接入</h4>
         <p class="ts-hint">把本机的窗格交给另一个控制台。生成一串 auth key 给它：能做什么、能看哪些窗格、多久失效，都由这里决定，随时可以吊销。
           「发消息」等于把你的键盘交给对方，「文件读写」等于把整台机器的文件给它看和改 —— 只给信得过的控制台。</p>
         <p class="ts-hint">本机允许外部做哪些事 —— 勾上就同时是「允许」和「签给这把 key 的权限」；取消勾选后，
@@ -281,51 +457,75 @@
         <p class="ts-state" id="ts-child-state" role="status"></p>
         <div id="ts-child-issued"></div>
         <div class="ts-keys" id="ts-child-keys"></div>
-      </div>
-    </section>
-
-        <div class="ts-group" style="order:30">系统</div>
-    <section class="ts-block" style="order:31">
-      <button class="ts-row" type="button" id="ts-pw-toggle" aria-expanded="false" aria-controls="ts-pw-panel">
-        <span>修改密码</span><span class="ts-caret" aria-hidden="true"></span>
-      </button>
-      <div class="ts-panel" id="ts-pw-panel" hidden>
+      </section>
+      <section class="ts-panel ts-card" id="ts-tunnel-panel" aria-labelledby="ts-tunnel-toggle" hidden>
+        <p class="ts-hint">通过 Cloudflare 快速隧道临时从公网访问控制台，用完请关闭。
+          <strong>只改变可达性，登录照旧要密码。</strong></p>
+        <div class="ts-tabs" role="group" aria-label="公网地址（零配置）">
+          <button type="button" id="ts-tunnel-start">开一个临时地址</button>
+          <button type="button" id="ts-tunnel-stop">关掉</button>
+        </div>
+        <p class="ts-state" id="ts-tunnel-state" role="status"></p>
+        <p class="ts-hint" id="ts-tunnel-tailnet"></p>
+      </section>
+      <section class="ts-panel" id="ts-plugin-panel" aria-labelledby="ts-plugin-toggle" hidden>
+        <div class="ts-summary" id="ts-plugins-count"></div>
+        <div class="ts-plugins" id="ts-plugins"><p class="ts-hint">读取中…</p></div>
+      </section>
+      <section class="ts-panel ts-card" id="ts-bots-panel" aria-labelledby="ts-bots-toggle" hidden>
+        <div class="ts-summary" id="ts-bots-count"></div>
+        <p class="ts-hint">机器人可通过 MCP 或 HTTP 收件和答复。邮件和 Webhook 可选。主动联系 Agent 需单独授权。</p>
+        <div class="ts-plugins" id="ts-bots"></div>
+        <label class="ts-field">名字（小写字母、数字、连字符）
+          <input id="ts-bot-name" type="text" maxlength="24" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="dot">
+        </label>
+        <label class="ts-field">Webhook 地址（可选；机器人有固定接收地址时填）
+          <input id="ts-bot-webhook" type="url" maxlength="500" autocomplete="off" placeholder="https://">
+        </label>
+        <label class="ts-field">通知邮箱（可选；机器人不常驻时，用一封邮件叫醒它）
+          <input id="ts-bot-email" type="email" maxlength="200" autocomplete="off" placeholder="name@example.com">
+        </label>
+        <div class="ts-btns"><button class="ts-btn primary" type="button" id="ts-bot-add">添加</button></div>
+        <p class="ts-state" id="ts-bot-state" role="status"></p>
+        <div id="ts-bot-access-box" hidden>
+          <strong id="ts-bot-key-label"></strong>
+          <p class="ts-hint">密钥只显示一次，请立即保存。关闭设置后无法再次查看。</p>
+          <textarea id="ts-bot-key" readonly rows="3" autocomplete="off" spellcheck="false" aria-label="Bearer 密钥"></textarea>
+          <div class="ts-btns">
+            <button type="button" class="ts-btn primary" id="ts-bot-key-copy" command="--copy-bot" commandfor="ts-bot-key">复制密钥</button>
+            <button type="button" class="ts-btn" id="ts-bot-copy" command="--copy-bot" commandfor="ts-bot-access">复制接入说明</button>
+            <button type="button" class="ts-btn" id="ts-bot-key-done">已保存</button>
+          </div>
+          <p id="ts-bot-copy-state" role="status" class="ts-state"></p>
+          <textarea id="ts-bot-access" readonly rows="5" spellcheck="false" autocomplete="off" aria-label="机器人接入说明"></textarea>
+        </div>
+      </section>
+      <section class="ts-panel ts-card" id="ts-mail-panel" aria-labelledby="ts-mail-toggle" hidden>
+        <p class="ts-hint">发信邮箱：通知邮件从这里发出，只含请求编号，不含任务内容。<span id="ts-mail-status"></span></p>
+        <label class="ts-field">SMTP 主机
+          <input id="ts-mail-host" type="text" maxlength="200" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="smtp.163.com">
+        </label>
+        <label class="ts-field">端口（465 或 587）
+          <input id="ts-mail-port" type="number" min="1" max="65535" value="465" inputmode="numeric">
+        </label>
+        <label class="ts-field">发件地址（也是登录账号）
+          <input id="ts-mail-user" type="email" maxlength="200" autocomplete="off" placeholder="name@163.com">
+        </label>
+        <label class="ts-field">授权码
+          <input id="ts-mail-password" type="password" maxlength="200" autocomplete="new-password" placeholder="">
+        </label>
+        <div class="ts-btns"><button class="ts-btn" type="button" id="ts-mail-save">保存发信邮箱</button></div>
+        <p class="ts-state" id="ts-mail-state" role="status"></p>
+      </section>
+      <section class="ts-panel ts-card" id="ts-pw-panel" aria-labelledby="ts-pw-toggle" hidden>
         <p class="ts-hint">当前来源：<span id="ts-pw-source">读取中…</span></p>
         <label class="ts-field">当前密码<input id="ts-pw-current" type="password" autocomplete="current-password"></label>
         <label class="ts-field">新密码<input id="ts-pw-new" type="password" autocomplete="new-password" minlength="6" placeholder="至少 6 位"></label>
         <label class="ts-field">确认新密码<input id="ts-pw-confirm" type="password" autocomplete="new-password" minlength="6"></label>
         <p class="ts-state" id="ts-pw-state" role="status"></p>
         <div class="ts-btns"><button class="ts-btn primary" id="ts-pw-submit" type="submit">修改密码</button></div>
-      </div>
-    </section>
-
-    <section class="ts-block" style="order:5">
-      <button class="ts-row" type="button" id="ts-direct-toggle" aria-expanded="false" aria-controls="ts-direct-panel">
-        <span>直连地址</span><span class="ts-caret" aria-hidden="true"></span>
-      </button>
-      <div class="ts-panel" id="ts-direct-panel" hidden>
-        <p class="ts-hint" id="ts-direct-hint">同一局域网或 Tailscale 里可以直接连服务器，传输不经过 Cloudflare（没有 100MB / 125 秒限制）。</p>
-        <div class="ts-row ts-static">
-          <span>文件下载走直连源站</span>
-          <span class="ts-tail">
-            <button class="ts-switch" type="button" role="switch" id="ts-transfer-direct" aria-checked="true"
-              title="下载文件时把字节改走局域网 / Tailscale 源站" aria-label="文件下载走直连源站"></button>
-          </span>
-        </div>
-        <p class="ts-hint" id="ts-transfer-hint">只管本机 / SSH 主机的下载：开着时下载会先探测一次直连地址，
-          把字节改走局域网 / Tailscale；关掉就一律走当前页面（通常是 Cloudflare）。
-          子节点的 pane 不受这个开关影响 —— 它按子节点自己的线路走（先域名，域名不通再试它的内网地址）。</p>
-        <div class="ts-btns"><button class="ts-btn" type="button" id="ts-direct-forget">清除记住的直连源站</button></div>
-        <p class="ts-state" id="ts-direct-state" role="status"></p>
-        <div id="ts-direct-list"></div>
-      </div>
-    </section>
-
-    <section class="ts-block" style="order:32">
-      <button class="ts-row" type="button" id="ts-io-toggle" aria-expanded="false" aria-controls="ts-io-panel">
-        <span>导入 / 导出</span><span class="ts-caret" aria-hidden="true"></span>
-      </button>
-      <div class="ts-panel" id="ts-io-panel" hidden>
+      </section>
+      <section class="ts-panel ts-card" id="ts-io-panel" aria-labelledby="ts-io-toggle" hidden>
         <div class="ts-tabs" role="group" aria-label="导入或导出">
           <button type="button" data-ts-tab="export" class="on">导出</button>
           <button type="button" data-ts-tab="import">导入</button>
@@ -353,154 +553,10 @@
           <div class="ts-btns"><button class="ts-btn primary" type="button" id="ts-import-run">导入</button></div>
           <p class="ts-state" id="ts-import-state" role="status"></p>
         </div>
-      </div>
-    </section>
-
-        <div class="ts-group" style="order:10">插件与 Bot</div>
-    <section class="ts-block" style="order:11">
-      <button class="ts-row" type="button" id="ts-plugin-toggle" aria-expanded="false" aria-controls="ts-plugin-panel">
-        <span>插件</span>
-        <span class="ts-tail"><span class="ts-hint" id="ts-plugins-count"></span><span class="ts-caret" aria-hidden="true"></span></span>
-      </button>
-      <div class="ts-panel" id="ts-plugin-panel" hidden>
-        <div class="ts-plugins" id="ts-plugins"><p class="ts-hint">读取中…</p></div>
-      </div>
-    </section>
-
-    <section class="ts-block" style="order:12">
-      <button class="ts-row" type="button" id="ts-bots-toggle" aria-expanded="false" aria-controls="ts-bots-panel">
-        <span>外部机器人</span>
-        <span class="ts-tail"><span class="ts-hint" id="ts-bots-count"></span><span class="ts-caret" aria-hidden="true"></span></span>
-      </button>
-      <div class="ts-panel" id="ts-bots-panel" hidden>
-        <p class="ts-hint">机器人可通过 MCP 或 HTTP 收件和答复。邮件和 Webhook 可选。主动联系 Agent 需单独授权。</p>
-        <div class="ts-plugins" id="ts-bots"></div>
-        <label class="ts-field">名字（小写字母、数字、连字符）
-          <input id="ts-bot-name" type="text" maxlength="24" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="dot">
-        </label>
-        <label class="ts-field">Webhook 地址（可选；机器人有固定接收地址时填）
-          <input id="ts-bot-webhook" type="url" maxlength="500" autocomplete="off" placeholder="https://">
-        </label>
-        <label class="ts-field">通知邮箱（可选；机器人不常驻时，用一封邮件叫醒它）
-          <input id="ts-bot-email" type="email" maxlength="200" autocomplete="off" placeholder="name@example.com">
-        </label>
-        <div class="ts-btns"><button class="ts-btn primary" type="button" id="ts-bot-add">添加</button></div>
-        <p class="ts-state" id="ts-bot-state" role="status"></p>
-        <div id="ts-bot-access-box" hidden>
-          <strong id="ts-bot-key-label"></strong>
-          <p class="ts-hint">密钥只显示一次，请立即保存。关闭设置后无法再次查看。</p>
-          <textarea id="ts-bot-key" readonly rows="3" autocomplete="off" spellcheck="false" aria-label="Bearer 密钥"></textarea>
-          <div class="ts-btns">
-            <button type="button" class="ts-btn primary" id="ts-bot-key-copy" command="--copy-bot" commandfor="ts-bot-key">复制密钥</button>
-            <button type="button" class="ts-btn" id="ts-bot-copy" command="--copy-bot" commandfor="ts-bot-access">复制接入说明</button>
-            <button type="button" class="ts-btn" id="ts-bot-key-done">已保存</button>
-          </div>
-          <p id="ts-bot-copy-state" role="status" class="ts-state"></p>
-          <textarea id="ts-bot-access" readonly rows="5" spellcheck="false" autocomplete="off" aria-label="机器人接入说明"></textarea>
-        </div>
-      </div>
-    </section>
-
-
-    <section class="ts-block" style="order:6">
-      <button class="ts-row" type="button" id="ts-tunnel-toggle" aria-expanded="false" aria-controls="ts-tunnel-panel">
-        <span>公网地址（零配置）</span><span class="ts-caret" aria-hidden="true"></span>
-      </button>
-      <div class="ts-panel" id="ts-tunnel-panel" hidden>
-        <p class="ts-hint">手机在别的网络里也能打开这个控制台：点一下开一个临时地址（cloudflared 快速隧道），用完关掉。
-          <strong>只改变可达性，登录照旧要密码。</strong></p>
-        <div class="ts-tabs" role="group" aria-label="公网地址">
-          <button type="button" id="ts-tunnel-start">开一个临时地址</button>
-          <button type="button" id="ts-tunnel-stop">关掉</button>
-        </div>
-        <p class="ts-state" id="ts-tunnel-state" role="status"></p>
-        <p class="ts-hint" id="ts-tunnel-tailnet"></p>
-      </div>
-    </section>
-
-        <div class="ts-group" style="order:18">会话</div>
-    <section class="ts-block" style="order:19">
-      <a class="ts-row ts-link" href="/shares"><span>分享链接</span><span class="ts-go" aria-hidden="true"></span></a>
-    </section>
-    <div class="ts-group" style="order:20">外观与默认界面</div>
-    <section class="ts-block" style="order:21">
-      <button class="ts-row" type="button" id="ts-theme-toggle" aria-expanded="false" aria-controls="ts-theme-panel">
-        <span>主题</span>
-        <span class="ts-tail"><span class="ts-hint" id="ts-theme-current"></span><span class="ts-caret" aria-hidden="true"></span></span>
-      </button>
-      <div class="ts-panel" id="ts-theme-panel" hidden>
-        <div class="ts-themes" id="ts-themes"></div>
-        <p class="ts-hint">主题和布局随账号保存；插件自己的页面也会跟着变。</p>
-        <div id="ts-layout-settings" hidden>
-          <label class="ts-row ts-static" for="ts-layout">控制台布局
-            <select class="ts-select" id="ts-layout" aria-describedby="ts-layout-hint">
-              <option value="auto">随主题</option>
-              <option value="classic">经典</option>
-              <option value="compact">极简（窄屏）</option>
-              <option value="workbench">工作台（宽屏）</option>
-            </select>
-          </label>
-          <p class="ts-hint" id="ts-layout-hint" aria-live="polite"></p>
-        </div>
-      </div>
-    </section>
-
-    <section class="ts-block" style="order:22">
-      <div class="ts-row ts-static">
-        <span>悬停预览</span>
-        <span class="ts-tail">
-          <select class="ts-select" id="ts-preview-delay" aria-label="侧栏悬停预览延迟">
-            <option value="off">关闭</option>
-            <option value="1">1 秒</option>
-            <option value="2">2 秒</option>
-            <option value="3">3 秒</option>
-          </select>
-        </span>
-      </div>
-      <p class="ts-hint" id="ts-preview-hint">鼠标在侧栏的服务器或「最近」一行上停多久，才弹出最后一条消息。手机没有悬停，默认关闭。</p>
-    </section>
-
-    <section class="ts-block" style="order:23">
-      <div class="ts-row ts-static">
-        <span>侧栏</span>
-        <span class="ts-tail">
-          <button class="ts-switch" type="button" role="switch" id="ts-sidebar-memory" aria-checked="false"
-            title="按 pane 记住侧栏视图" aria-label="按 pane 记住侧栏视图"></button>
-        </span>
-      </div>
-      <p class="ts-hint" id="ts-sidebar-hint">关闭时每次进控制台都从会话列表开始；开启后每个 pane 记住自己上次是会话列表还是文件面板（含目录）。</p>
-    </section>
-
-    <section class="ts-block" style="order:24">
-      <div class="ts-row ts-static"><span>默认会话界面</span></div>
-      <p class="ts-hint">新建会话时每个 harness 默认用哪种界面；新建时仍可单次覆盖。Hermes 两种都保留终端，只切换普通消息的发送方式（斜杠命令仍走终端）。</p>
-      <div id="ts-interface-rows"></div>
-      <p class="ts-state" id="ts-interface-state" role="status"></p>
-    </section>
-
-    <section class="ts-block" style="order:33">
-      <div class="ts-row ts-static"><span>邮件配置</span></div>
-        <p class="ts-hint" style="margin-top:14px">发信邮箱：通知邮件从这里发出，只含请求编号，不含任务内容。<span id="ts-mail-status"></span></p>
-        <label class="ts-field">SMTP 主机
-          <input id="ts-mail-host" type="text" maxlength="200" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="smtp.163.com">
-        </label>
-        <label class="ts-field">端口（465 或 587）
-          <input id="ts-mail-port" type="number" min="1" max="65535" value="465" inputmode="numeric">
-        </label>
-        <label class="ts-field">发件地址（也是登录账号）
-          <input id="ts-mail-user" type="email" maxlength="200" autocomplete="off" placeholder="name@163.com">
-        </label>
-        <label class="ts-field">授权码
-          <input id="ts-mail-password" type="password" maxlength="200" autocomplete="new-password" placeholder="">
-        </label>
-        <div class="ts-btns"><button class="ts-btn" type="button" id="ts-mail-save">保存发信邮箱</button></div>
-        <p class="ts-state" id="ts-mail-state" role="status"></p>
-    </section>
-    <div class="ts-actions" style="order:99">
-      <button class="ts-btn danger" type="button" id="ts-logout">退出登录</button>
-      <button class="ts-btn" type="button" id="ts-close">关闭</button>
-    </div>
-  </form>`;
+      </section>
+    </form>
+    <div id="ts-plugin-view" hidden></div>
+  </div>`;
 
   const EXPORT_FORMAT = 'tmuxweb-config-encrypted';
   const EXPORT_VERSION = 1;
@@ -509,7 +565,7 @@
   const decoder = new TextDecoder();
 
   let dialog = null;
-  let sections = [];
+  let navigation;
   let mounted = false;
 
   const $ = id => document.getElementById(id);
@@ -718,16 +774,98 @@
     }
   }
 
-  function toggleSection(toggleId, force) {
-    const pair = sections.find(([id]) => id === toggleId);
-    if (!pair) return;
-    const panel = $(pair[1]);
-    const open = force === undefined ? panel.hidden : force;
-    for (const [otherToggle, otherPanel] of sections) {
-      const mine = otherToggle === toggleId;
-      $(otherPanel).hidden = !(mine && open);
-      $(otherToggle).setAttribute('aria-expanded', String(mine && open));
+  function mountNavigation() {
+    const narrow = matchMedia('(max-width: 699px)');
+    const menu = $('ts-menu'), form = $('ts-form'), plugin = $('ts-plugin-view');
+    const heading = $('ts-page-title'), back = $('ts-back');
+    const buttons = [...menu.querySelectorAll('[aria-controls]')];
+    const harness = $('harness-panel');
+    let selected, pluginButton, pluginScroll;
+    const loaded = new Set();
+
+    function showPage(button) {
+      selected = button;
+      for (const item of buttons) {
+        const active = item === button;
+        $(item.getAttribute('aria-controls')).hidden = !active;
+        if (active) item.setAttribute('aria-current', 'page');
+        else item.removeAttribute('aria-current');
+      }
+      dialog.toggleAttribute('data-detail', !!button);
+      heading.textContent = button?.textContent.trim() || '';
+      back.hidden = !narrow.matches || !selected;
+      harness.open = button === $('ts-harness-toggle');
+      form.scrollTop = 0;
+      if (!button || loaded.has(button)) return;
+      loaded.add(button);
+      if (button === $('ts-direct-toggle')) loadDirectEntries();
+      if (button === $('ts-child-toggle')) {
+        loadChildKeys();
+        loadChildPolicy();
+      }
     }
+
+    function leavePlugin(restore) {
+      if (!pluginButton) return;
+      const opener = pluginButton;
+      pluginButton = null;
+      plugin.firstElementChild.dispatchEvent(new Event('settings-close'));
+      plugin.replaceChildren();
+      plugin.hidden = true;
+      form.hidden = false;
+      form.scrollTop = pluginScroll;
+      back.hidden = !narrow.matches;
+      heading.textContent = selected.textContent.trim();
+      if (restore) (opener.isConnected ? opener : heading).focus({preventScroll:true});
+    }
+
+    function openPlugin(button, render) {
+      pluginButton = button;
+      pluginScroll = form.scrollTop;
+      heading.textContent = button.closest('.ts-plugin').querySelector('.ts-plugin-name').textContent;
+      form.hidden = true;
+      plugin.hidden = false;
+      back.hidden = false;
+      const content = document.createElement('div');
+      plugin.replaceChildren(content);
+      plugin.scrollTop = 0;
+      back.focus({preventScroll:true});
+      render(content);
+    }
+
+    for (const button of buttons) button.onclick = () => {
+      leavePlugin(false);
+      showPage(button);
+      heading.focus({preventScroll:true});
+    };
+    back.onclick = () => {
+      if (pluginButton) return leavePlugin(true);
+      const opener = selected;
+      showPage(null);
+      opener.focus({preventScroll:true});
+    };
+    dialog.addEventListener('cancel', event => {
+      if (pluginButton) {
+        event.preventDefault();
+        leavePlugin(true);
+      }
+    });
+    dialog.addEventListener('close', () => leavePlugin(false));
+    narrow.addEventListener('change', () => {
+      if (!dialog.open) return;
+      if (!narrow.matches && !selected) showPage(buttons[0]);
+      back.hidden = !pluginButton && (!narrow.matches || !selected);
+      if (selected && (document.activeElement === document.body ||
+          (narrow.matches && menu.contains(document.activeElement)))) heading.focus({preventScroll:true});
+    });
+    return {
+      openPlugin,
+      reset() {
+        loaded.clear();
+        showPage(narrow.matches ? null : buttons[0]);
+        menu.scrollTop = 0;
+      },
+    };
   }
 
   function selectTab(name) {
@@ -826,7 +964,7 @@
     }
   }
 
-  async function loadTransferPref() {
+  async function loadTransferPref(prefs = api('/api/prefs')) {
     let on = true;
     try {
       const route = localStorage.getItem(ROUTE_KEY);
@@ -834,7 +972,7 @@
     } catch {}
     paintTransferDirect(on);
     try {
-      const data = await api('/api/prefs');
+      const data = await prefs;
       const stored = (data.prefs || {}).transfer;
       if (stored === 'on' || stored === 'off') {
         on = stored === 'on';
@@ -869,12 +1007,12 @@
     }
   }
 
-  async function loadPreviewPref() {
+  async function loadPreviewPref(prefs = api('/api/prefs')) {
     let stored = '2';
     try { stored = localStorage.getItem(PREVIEW_KEY) || '2'; } catch {}
     paintPreviewDelay(stored);
     try {
-      const data = await api('/api/prefs');
+      const data = await prefs;
       const server = (data.prefs || {}).preview;
       if (PREVIEW_VALUES.has(server)) {
         try { localStorage.setItem(PREVIEW_KEY, server); } catch {}
@@ -898,12 +1036,12 @@
     }
   }
 
-  async function loadSidebarPref() {
+  async function loadSidebarPref(prefs = api('/api/prefs')) {
     let enabled = false;
     try { enabled = localStorage.getItem(SIDEBAR_PREF_KEY) === 'pane'; } catch {}
     paintSidebarPref(enabled);
     try {
-      const data = await api('/api/prefs');
+      const data = await prefs;
       const stored = (data.prefs || {}).sidebar;
       if (stored === 'pane' || stored === 'none') {
         enabled = stored === 'pane';
@@ -977,11 +1115,11 @@
     }
   }
 
-  async function loadInterfaceDefaults() {
+  async function loadInterfaceDefaults(prefs = api('/api/prefs')) {
     const writes = interfaceWrites;
     paintInterfaceDefaults();
     try {
-      const data = await api('/api/prefs');
+      const data = await prefs;
       // 读取期间用户已经改过：别用旧响应盖掉他的选择
       if (writes !== interfaceWrites) return;
       if (Array.isArray(data.harness_catalog) && data.harness_catalog.length) {
@@ -1064,32 +1202,7 @@
   function openPluginSettings(button) {
     const render=pluginSettings(button.dataset.configure);
     if(!render)return;
-    const form=$('ts-form'), position=dialog.scrollTop;
-    const page=document.createElement('section');
-    page.className='ts-plugin-page';
-    page.innerHTML=`<header><button type="button" class="ts-btn">‹ 返回</button><h2></h2></header><div></div>`;
-    const back=page.querySelector('button'),title=page.querySelector('h2');
-    title.id='ts-plugin-title';
-    title.textContent=button.closest('.ts-plugin').querySelector('.ts-plugin-name').textContent;
-    dialog.setAttribute('aria-labelledby',title.id);
-    form.hidden=true;
-    dialog.append(page);
-    dialog.scrollTop=0;
-    back.focus({preventScroll:true});
-    function leave(){
-      dialog.removeEventListener('cancel',cancel);
-      dialog.removeEventListener('close',leave);
-      dialog.setAttribute('aria-labelledby','ts-title');
-      page.lastElementChild.dispatchEvent(new Event('settings-close'));
-      page.remove();
-      form.hidden=false;
-      if(dialog.open){dialog.scrollTop=position;button.focus({preventScroll:true});}
-    }
-    function cancel(event){event.preventDefault();leave();}
-    dialog.addEventListener('cancel',cancel);
-    dialog.addEventListener('close',leave);
-    back.onclick=leave;
-    render(page.lastElementChild);
+    navigation.openPlugin(button, render);
   }
   function renderPlugins(list) {
     window.TmuxTranslation?.plugins(list);
@@ -1802,25 +1915,23 @@
   }
 
   async function open() {
-    if (!dialog) return;
-    sections.forEach(([id]) => toggleSection(id, false));
+    if (!dialog || dialog.open) return;
     selectTab('export');
     $('ts-form').reset();
     for (const id of ['ts-pw-state', 'ts-export-state', 'ts-import-state']) note($(id), '');
     $('ts-import-name').textContent = '未选择文件';
     $('ts-import-name').classList.remove('picked');
     $('ts-pw-source').textContent = '读取中…';
+    navigation.reset();
     dialog.showModal();
     renderThemes();
-    loadSidebarPref();
-    loadPreviewPref();
-    loadInterfaceDefaults();
-    loadPlugins();          // fills the row's counter; the list itself stays collapsed
+    const prefs = api('/api/prefs');
+    loadSidebarPref(prefs);
+    loadPreviewPref(prefs);
+    loadInterfaceDefaults(prefs);
+    loadPlugins();
     loadBots();
-    loadDirectEntries();
-    loadTransferPref();
-    loadChildKeys();
-    loadChildPolicy();
+    loadTransferPref(prefs);
     // Chrome/Firefox auto-focus the first control, Safari draws its blue ring on it: park the focus on
     // the dialog instead, so opening 设置 never comes with a highlighted row
     for (const element of dialog.querySelectorAll('.ts-row, .ts-btn, a, button, input')) {
@@ -1888,17 +1999,7 @@
         if (!panel.dataset.busy && hosts?.length) routeChoices(panel,hosts);
       }
     });
-    dialog.querySelector('h2').id = 'ts-title';
-
-    sections = [['ts-child-toggle', 'ts-child-panel'],
-                ['ts-pw-toggle', 'ts-pw-panel'], ['ts-direct-toggle', 'ts-direct-panel'],
-                ['ts-io-toggle', 'ts-io-panel'],
-                ['ts-plugin-toggle', 'ts-plugin-panel'], ['ts-bots-toggle', 'ts-bots-panel'],
-                ['ts-theme-toggle', 'ts-theme-panel']];
-    for (const [toggleId] of sections) $(toggleId).onclick = () => {
-      toggleSection(toggleId);
-      // open() already loads the list. A second response would replace in-progress edits.
-    };
+    navigation = mountNavigation();
     for (const button of dialog.querySelectorAll('[data-ts-tab]')) {
       button.onclick = () => selectTab(button.dataset.tsTab);
     }
@@ -2091,6 +2192,10 @@
     $('ts-import-run').onclick = () => importConfig();
     $('ts-form').addEventListener('submit', async event => {
       event.preventDefault();
+      if ($('ts-pw-panel').hidden) return;
+      for (const input of $('ts-pw-panel').querySelectorAll('input')) {
+        if (!input.reportValidity()) return;
+      }
       const out = $('ts-pw-state');
       const current = $('ts-pw-current').value;
       const next = $('ts-pw-new').value;

@@ -896,7 +896,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const live=state.panes.find(p=>p.id===state.selected);
     if(!live){return;}
     paintPaneHeader(live);
+    const wasTranslatable=selectedCaps().translate;
     state.selectedCaps=capsOf(live);
+    // Cached hosts deliberately omit capabilities. A pending frame will
+    // pick up live permissions itself, without losing its scroll callback.
+    if(wasTranslatable!==state.selectedCaps.translate && state.mode==='chat' &&
+       state.transcriptMessages.length && !transcriptRenderPending){
+      scheduleTranscriptRender(state.selected,state.transcriptMessages);
+    }
     for(const key of CAP_KEYS)
       $('main').toggleAttribute('data-cap-'+key.replaceAll('_','-'),state.selectedCaps[key]);
     syncAttachTitle(state.selected);
@@ -5148,7 +5155,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const receipt=receipts.get(id)||'';
       const senderCall=message.senderCall || (message===relayView?.sender?relayView.call:null);
       const wire=wireTurns.get(source);
-      const revision=[message.role,message.timestamp,message.text,message.files,original,receipt,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.received_at,senderCall?.status,senderCall?.return_state,senderCall?.progress,JSON.stringify(message.widgets||null),message.relay_return?.id, message.relay_return?.body, message.relay_receipt?.id, message.relay_receipt?.task_stage, senderCall?.task_stage,
+      const revision=[message.role,message.timestamp,message.text,message.files,original,receipt,
+        message.role==='assistant' && selectedCaps().translate,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.received_at,senderCall?.status,senderCall?.return_state,senderCall?.progress,JSON.stringify(message.widgets||null),message.relay_return?.id, message.relay_return?.body, message.relay_receipt?.id, message.relay_receipt?.task_stage, senderCall?.task_stage,
         message.attachments?JSON.stringify(message.attachments):null,message.remote_files?JSON.stringify(message.remote_files):null,
         message.relay_receipt && relayPaneLabel(message.relay_receipt.parent),
         message.relay_receipt && relayPaneLabel(message.relay_receipt.child)];
