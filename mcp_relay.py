@@ -772,7 +772,8 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
         {
             "name": "ask_agent",
             "description": ("Ask another agent (on this or any other host) a question and return its answer. "
-                            "Busy targets queue. Poll task_status by request_id while still_running."),
+                            "Busy targets queue. Poll task_status by request_id while still_running. "
+                            "An external bot question goes to its bot-wide inbox. Its client selects the main chat."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -804,7 +805,11 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
         },
         {
             "name": "send_agent",
-            "description": "Send a notification or assign work asynchronously. For assignments that need a completion report, set return_result=true and identify the caller.",
+            "description": ("Send a notification or assign work asynchronously. For assignments that need a "
+                            "completion report, set return_result=true and identify the caller. New messages to "
+                            "an external bot go to its bot-wide inbox, with no automatic chat selection. "
+                            "For task reports supply the original chat_id and in_reply_to. Never retry an "
+                            "unmatched report as a new message."),
             "inputSchema": {
                 "type": "object",
                 "properties": {

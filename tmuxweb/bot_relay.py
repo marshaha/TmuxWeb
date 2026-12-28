@@ -108,9 +108,12 @@ class File(Target):
 
 TOOLS = {
     "list_agents": (Params, "List only the agent handles and tools authorized for this bot."),
-    "receive": (Receive, "Long poll pending requests without consuming them. Claim by id before processing."),
-    "claim_request": (Claim, "Lease a request. Skip it on conflict. Keep claim_token for reply."),
-    "reply": (Reply, "Reply to a claimed request. Reuse the same text for retries."),
+    "receive": (Receive, "Long poll without consuming. Omit chat_id for the bot-wide inbox only. "
+                         "Only the designated main chat dispatcher should poll it. No automatic routing to "
+                         "the installation or active window. If the main chat is unconfigured, leave mail pending. Side chats must "
+                         "use their exact chat_id and verify request_id. Claim by id before processing."),
+    "claim_request": (Claim, "Lease with the same chat_id as receive, omitting it for bot-wide mail. Skip conflicts. Keep claim_token for reply."),
+    "reply": (Reply, "Use the claim's chat_id or omit it again for bot-wide mail. Reuse the same text for retries."),
     "send_agent": (Send, "Use the originating chat_id and a unique request_id. Set return_result for a routed async result."),
     "ask_agent": (Ask, "Queue and wait briefly. Use task_status while still_running."),
     "task_create": (Create, "Queue without waiting. Requires an ask_agent grant."),

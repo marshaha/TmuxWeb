@@ -13424,7 +13424,9 @@ def create_app(
             "status": {"type": "string", "enum": ["pending", "claimed", "replied"]},
             "claim_expires": {"type": ["number", "null"],
                               "description": "Unix time the claim on a request that needs a reply lapses; null otherwise."}}}
-        chat = {"name": "chat_id", "in": "query", "description": "Exact sidechat ID. Omit for unscoped mail only.",
+        chat = {"name": "chat_id", "in": "query", "description": (
+                    "Exact chat ID. Omit for the bot-wide inbox only. The bot client must bind its main chat "
+                    "explicitly. The MCP installation window has no routing role."),
                 "schema": {"type": "string", "pattern": bot_mailbox.CHAT_PATTERN}}
         ident = [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}, chat]
         problem = {"401": {"description": "bot token missing or wrong"}, "404": {"description": "no such request"}}

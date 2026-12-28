@@ -218,6 +218,22 @@ class BotRelayTests(unittest.TestCase):
             self.assertEqual(FakeSSHRunner.sent[0][:2],(host["id"],"%9"))
             self.assertFalse(self.tm.sent)
 
+    def test_proactive_message_is_bot_wide_even_after_a_side_chat_polls(self):
+        self.assertEqual(self.mcp("receive", {"chat_id": "side:A"})["requests"], [])
+        response = self.owner.post("/api/relay/message", json={
+            "target": "ext:demo", "caller": self.handle, "text": "new message"})
+        response.raise_for_status()
+        ident = response.json()["call"]
+        for chat in ("main", "side:A", "side:B"):
+            self.assertEqual(self.mcp("receive", {"chat_id": chat})["requests"], [])
+            self.assertEqual(self.call("claim_request", id=ident, chat_id=chat).status_code, 404)
+        row, = self.mcp("receive", {})["requests"]
+        self.assertEqual(row["id"], ident)
+        self.assertNotIn("chat_id", row)
+        self.assertIn("claim_token", self.mcp("claim_request", {"id": ident}))
+        self.assertEqual(self.call("claim_request", id=ident).status_code, 409)
+        self.assertFalse(self.tm.sent)
+
     def test_ws_long_poll_and_claim(self):
         with self.owner.websocket_connect(self.api+"/ws",headers=self.auth) as ws:
             self.assertFalse(ws.receive_json()["pending"])

@@ -257,7 +257,10 @@ def main():
             copied = page.evaluate("window.copied")
             assert copied == guide.input_value()
             assert all(t in copied for t in ("test-external-bot-119", "#619", "chat_id", "request_id",
-                                              "in_reply_to", "task_create", "http://tmuxweb.test/mcp"))
+                                              "in_reply_to", "task_create", "http://tmuxweb.test/mcp",
+                                              "只发给 #619", "MCP 安装窗口", "未配置主聊", "不领取、不转发",
+                                              'receive  {"wait":45}', 'receive  {"chat_id":"side:A","wait":45}',
+                                              "分聊只读自己的信箱"))
             assert "twbot_" not in copied and "private" not in copied
             assert guide.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
             contained()
