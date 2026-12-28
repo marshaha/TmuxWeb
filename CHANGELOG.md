@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.192.0
+
+- Muse 文件交付真根因修复（0.190 只处理正文 sandbox 链接，真机 Gnoix IPA 仍只显示文件名）：live history 实证文件交付是独立 `delta.presentation` 事件，`payload.kind=file`、`data.file.path=sandbox://workspace/...`，display_text 只有裸文件名。worker 新增 extractFiles 提取结构化 files（history 行 + send done 帧，fallback_text 兜底），服务端 sanitize 后合并进 remote_files 并清除裸文件名文本，存量消息下次 sync 原地补 chip。
+
 ## 0.191.0
 
 - 设置按通用、主机与连接、插件与 Bot、系统分组。桌面左右分栏，手机逐级进入并返回原位置，插件配置沿用同一导航。合并偏好读取，主机地址和子节点授权改为按需加载。

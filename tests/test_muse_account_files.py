@@ -458,3 +458,40 @@ class RemoteFileLinkTests(TestCase):
             "name": "pasted-20261228.png",
             "path": "workspace/user/media_library/image/"
                     "pasted-20261228.png"}])
+
+
+class FileWidgetRemoteFileTests(TestCase):
+    """delta.presentation file widget -> remote_files (2026-12-28).
+
+    Live shape: payload.kind=file, data.file.path sandbox://...,
+    display_text is the bare filename.  The worker surfaces
+    files[]; the plugin sanitizes into remote_files.
+    """
+
+    def test_sanitize_worker_files(self):
+        from plugins.muse.plugin import sanitize_remote_files
+        files = sanitize_remote_files([{
+            "name": "Gnoix-1.3.41-sync10-unsigned.ipa",
+            "path": "workspace/your_files/"
+                    "Gnoix-1.3.41-sync10-unsigned.ipa",
+            "size": 34164909, "mime": "application/octet-stream"}])
+        self.assertEqual(files, [{
+            "name": "Gnoix-1.3.41-sync10-unsigned.ipa",
+            "path": "workspace/your_files/"
+                    "Gnoix-1.3.41-sync10-unsigned.ipa",
+            "size": 34164909, "mime": "application/octet-stream"}])
+
+    def test_sanitize_rejects_traversal_and_foreign(self):
+        from plugins.muse.plugin import sanitize_remote_files
+        self.assertEqual(sanitize_remote_files([
+            {"name": "x", "path": "workspace/../etc/passwd"},
+            {"name": "y", "path": "/etc/passwd"},
+            {"name": "z", "path": "https://evil.example/x"},
+        ]), [])
+
+    def test_worker_extracts_file_widget(self):
+        worker = (ROOT / "clients/muse-link/headless/worker.mjs"
+                  ).read_text(encoding="utf-8")
+        self.assertIn("export function extractFiles", worker)
+        self.assertIn("row.files = files", worker)
+        self.assertIn("payload?.kind === \"file\"", worker)

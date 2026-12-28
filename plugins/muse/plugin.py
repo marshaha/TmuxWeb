@@ -302,6 +302,56 @@ def extract_remote_files(text):
     return cleaned, files
 
 
+def sanitize_remote_files(raw):
+    """Worker files [{name,path,size?,mime?}] -> remote_files.
+
+    Only workspace/ paths survive (same jail as the files
+    gateway); traversal/absolute/sandbox-scheme leftovers drop.
+    """
+    if not isinstance(raw, list):
+        return []
+    files, seen = [], set()
+    for item in raw[:REMOTE_FILE_MAX]:
+        if not isinstance(item, dict):
+            continue
+        raw_path = item.get("path")
+        if not isinstance(raw_path, str):
+            continue
+        if raw_path.startswith("sandbox://"):
+            raw_path = raw_path[len("sandbox://"):]
+        if not raw_path.startswith("workspace/"):
+            continue
+        try:
+            rel = clean_rel_path(raw_path[len("workspace/"):],
+                                 allow_empty=False)
+        except Exception:
+            continue
+        path = "workspace/" + rel
+        if path in seen:
+            continue
+        seen.add(path)
+        entry = {"name": split_rel(rel)[1], "path": path}
+        size = item.get("size")
+        if isinstance(size, int) and size >= 0:
+            entry["size"] = size
+        mime = item.get("mime")
+        if isinstance(mime, str) and mime and len(mime) <= 128:
+            entry["mime"] = mime
+        files.append(entry)
+    return files
+
+
+def merge_remote_files(*groups):
+    merged, seen = [], set()
+    for group in groups:
+        for entry in group or []:
+            if entry["path"] not in seen \
+                    and len(merged) < REMOTE_FILE_MAX:
+                seen.add(entry["path"])
+                merged.append(entry)
+    return merged
+
+
 def sanitize_widgets(raw):
     """Worker widgets -> stored shape, or None.  Shape/caps only;
     option text is display data, the respond path re-validates the
@@ -2958,6 +3008,14 @@ class MuseLink(Plugin):
                     role = item.get("role")
                     text, remote_files = extract_remote_files(
                         strip_widget_tokens(item.get("text")))
+                    remote_files = merge_remote_files(
+                        remote_files,
+                        sanitize_remote_files(item.get("files")))
+                    if remote_files and text in (
+                            f["name"] for f in remote_files):
+                        # File-widget event: display_text is just
+                        # the filename; the chip carries it now.
+                        text = ""
                     widgets = sanitize_widgets(item.get("widgets"))
                     if role not in ("user", "assistant") \
                             or (not text and not widgets
@@ -3311,6 +3369,7 @@ class MuseLink(Plugin):
                 outcome["done"] = str(event.get("text") or "")
                 outcome["widgets"] = sanitize_widgets(
                     event.get("widgets"))
+                outcome["files"] = event.get("files")
                 remote_id = event.get("remote_id")
                 outcome["remote_id"] = (
                     str(remote_id)[:256]
@@ -3350,7 +3409,8 @@ class MuseLink(Plugin):
             await self._settle_entry(
                 entry, final_text=outcome["done"], notify=True,
                 widgets=outcome.get("widgets"),
-                remote_id=outcome.get("remote_id"))
+                remote_id=outcome.get("remote_id"),
+                files=outcome.get("files"))
         elif "error" in outcome:
             event = outcome["error"]
             detail, code, raw = self._friendly_worker_error(event)
@@ -4477,7 +4537,8 @@ class MuseLink(Plugin):
     async def _settle_entry(self, entry, final_text=None, error=None,
                             cancelled=False, notify=False,
                             attachments=None, save_now=True,
-                            widgets=None, remote_id=None):
+                            widgets=None, remote_id=None,
+                            files=None):
         """Settle one pending entry exactly once, whoever ends it.
 
         Daemon done/error frames, a local cancel and the account
@@ -4499,6 +4560,11 @@ class MuseLink(Plugin):
             remote_files = []
             if entry.get("account_id"):
                 raw_text, remote_files = extract_remote_files(raw_text)
+                remote_files = merge_remote_files(
+                    remote_files, sanitize_remote_files(files))
+                if remote_files and raw_text in (
+                        f["name"] for f in remote_files):
+                    raw_text = ""
             message = {"seq": entry["seq"], "role": "assistant",
                        "text": raw_text,
                        "at": time.time(), "id": entry["id"]}
