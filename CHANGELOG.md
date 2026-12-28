@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.190.0
+
+- Muse chat 附件呈现实际文件（真机：IPA/md 只显示文件名、没有文件）：根因是 muse 交付文件以 markdown sandbox 链接 `![name](sandbox://workspace/...)` 写在回复正文里，history 导入与 settle 只带 text/widgets，Web/iOS markdown 渲染只剩文件名。服务端提取 sandbox 链接为结构化 `remote_files [{name,path}]` 并剥除标记（路径 jail workspace/、穿越不提取、描述性标签保留为正文），存量消息下次 history sync 原地刷新补上；Web/iOS 渲染文件 chip 接会话文件网关（files/download 下载、files/raw 预览，图片缩略图+全屏，md/txt/pdf 预览链接），增量签名纳入 remote_files 防旧行不刷新。
+
 ## 0.189.1
 
 - 外部机器人授权选择器保留联邦别名，打开时刷新目录，目录更新后自动重筛并保留已选目标。完整别名精确匹配，授权仍使用直属编号。iOS 同步支持搜索别名。

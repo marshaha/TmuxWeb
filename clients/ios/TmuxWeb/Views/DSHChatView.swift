@@ -1618,6 +1618,7 @@ private struct DSHRowView: View, Equatable {
                                          onQuote: onQuote)
                         }
                         attachmentChips
+                        remoteFileChips
                     }
                     .foregroundStyle(Color.twLabel)
                     .padding(.horizontal, 14)
@@ -1649,6 +1650,7 @@ private struct DSHRowView: View, Equatable {
                                 onOptimisticFailure: onWidgetFailure)
                         }
                         attachmentChips
+                        remoteFileChips
                         fileChips
                     }
                     .foregroundStyle(Color.twLabel)
@@ -1713,6 +1715,18 @@ private struct DSHRowView: View, Equatable {
             ForEach(attachments) { attachment in
                 ChatAttachmentChip(api: api, provider: provider,
                                    sid: sid, attachment: attachment)
+            }
+        }
+    }
+
+    /// Muse generated files (sandbox links): download/share
+    /// via the session files gateway, images preview inline.
+    @ViewBuilder
+    private var remoteFileChips: some View {
+        if provider == .muse, let files = row.remoteFiles,
+           !files.isEmpty {
+            ForEach(files) { file in
+                MuseRemoteFileChip(api: api, sid: sid, file: file)
             }
         }
     }
@@ -1873,6 +1887,114 @@ private struct ChatAttachmentChip: View {
                     name.isEmpty ? "file" : name)
                 try data.write(to: url)
                 shareItem = ShareItem(url: url)
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+
+/// One Muse generated-file chip: tap downloads through
+/// files/download into the share sheet; images load files/raw
+/// for thumbnail + full-screen preview.
+private struct MuseRemoteFileChip: View {
+    let api: APIClient
+    let sid: String
+    let file: MuseRemoteFile
+    @State private var thumb: UIImage?
+    @State private var fullImage: UIImage?
+    @State private var shareItem: ShareItem?
+    @State private var showFull = false
+    @State private var loading = false
+    @State private var error: String?
+
+    private struct ShareItem: Identifiable {
+        let url: URL
+        var id: String { url.path }
+    }
+
+    var body: some View {
+        Button { Task { await open() } } label: {
+            HStack(spacing: 6) {
+                if let thumb {
+                    Image(uiImage: thumb).resizable().scaledToFill()
+                        .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                } else if loading {
+                    ProgressView().frame(width: 44, height: 44)
+                } else {
+                    Image(systemName: file.isImage ? "photo" : "doc")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(file.name).font(.caption).lineLimit(1)
+                    Text(file.isImage ? "点击预览" : "点击下载")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(.quaternary,
+                        in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("文件 \(file.name)，点击\(file.isImage ? "预览" : "下载")")
+        .task {
+            guard file.isImage, thumb == nil,
+                  let data = try? await api.museRawFileData(
+                    sid: sid, path: file.path),
+                  let image = ImageDecode.downsampled(
+                    data, maxPixel: 320) else { return }
+            thumb = image
+        }
+        .fullScreenCover(isPresented: $showFull) {
+            if let fullImage {
+                FullScreenImageView(image: fullImage, title: file.name)
+            }
+        }
+        .sheet(item: $shareItem) { item in
+            VStack(spacing: 16) {
+                Text(item.url.lastPathComponent).font(.headline)
+                ShareLink(item: item.url) {
+                    Label("分享 / 保存文件",
+                          systemImage: "square.and.arrow.up")
+                }
+            }
+            .padding()
+            .presentationDetents([.large])
+        }
+        .alert("无法打开", isPresented: Binding(
+            get: { error != nil },
+            set: { if !$0 { error = nil } })) {
+            Button("好") { error = nil }
+        } message: {
+            Text(error ?? "")
+        }
+    }
+
+    private func open() async {
+        loading = true
+        defer { loading = false }
+        do {
+            if file.isImage {
+                if fullImage == nil {
+                    let data = try await api.museRawFileData(
+                        sid: sid, path: file.path)
+                    guard let image = ImageDecode.downsampled(data)
+                    else {
+                        error = "图片无法解码：\(file.name)"
+                        return
+                    }
+                    fullImage = image
+                }
+                showFull = true
+            } else {
+                let entry = FileEntry(name: file.name, path: file.path)
+                shareItem = ShareItem(
+                    url: try await api.museDownloadFile(
+                        sid: sid, entry: entry))
             }
         } catch {
             self.error = error.localizedDescription

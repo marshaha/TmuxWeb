@@ -4931,7 +4931,38 @@ import {marked} from '/assets/marked.esm.js?v=1';
   // Muse app) send the chosen text via the widget protocol;
   // unknown kinds show a placeholder, never the raw token.
   function museCleanText(text){
-    return String(text||'').replace(/\[\[hatch_widget:[^\]]*\]\]/g,'').trim();
+    // Sandbox file links render as remote_files chips below; strip
+    // the markup so old stored rows never show a bare filename.
+    return String(text||'').replace(/\[\[hatch_widget:[^\]]*\]\]/g,'')
+      .replace(/!?\[([^\]]*)\]\(sandbox:\/\/workspace\/[^)\s]+\)/g,
+        (m,label)=>label && !/\.[a-z0-9]{1,8}$/i.test(label)?label:'')
+      .replace(/sandbox:\/\/workspace\/[^\s)\]]+/g,'')
+      .replace(/\[(?:image|file):[^\]\s]+\s+workspace\/[^\]\s]+\]/g,'')
+      .replace(/\n{3,}/g,'\n\n').trim();
+  }
+  // Muse generated files (remote_files from sandbox links):
+  // chips onto the session files gateway -- download for every
+  // file, inline preview (files/raw) for images/text/pdf.
+  const REMOTE_PREVIEW_EXT=/\.(png|jpe?g|gif|webp|avif|bmp|md|markdown|txt|log|json|csv|pdf)$/i;
+  const REMOTE_IMAGE_EXT=/\.(png|jpe?g|gif|webp|avif|bmp)$/i;
+  function museRemoteFilesHtml(message){
+    const list=Array.isArray(message.remote_files)?message.remote_files:[];
+    if(!list.length || !harnessPane(state.selected))return '';
+    const items=list.filter(f=>f && typeof f.path==='string'
+      && f.path.startsWith('workspace/')).map(f=>{
+      const name=String(f.name||f.path.split('/').pop()||'文件');
+      const base=harnessEndpoint(state.selected)+'/files/';
+      const q='?path='+encodeURIComponent(f.path);
+      if(REMOTE_IMAGE_EXT.test(name))
+        return `<a class="upload-thumb" href="${esc(base+'raw'+q)}" target="_blank" rel="noopener" title="${esc(name)}">`
+          +`<img src="${esc(base+'raw'+q)}" alt="${esc(name)}" loading="lazy" decoding="async"`
+          +` onerror="this.closest('.upload-thumb').classList.add('broken')"></a>`;
+      const preview=REMOTE_PREVIEW_EXT.test(name)
+        ? `<a href="${esc(base+'raw'+q)}" target="_blank" rel="noopener" style="flex:none">预览</a>`:'';
+      return `<span class="upload-file"><svg class="ico"><use href="#i-file"/></svg>`
+        +`<a href="${esc(base+'download'+q)}" download="${esc(name)}" title="下载 ${esc(name)}">${esc(name)}</a>${preview}</span>`;
+    }).join('');
+    return items?`<div class="upload-grid">${items}</div>`:'';
   }
   function museWidgetsHtml(message){
     const widgets=Array.isArray(message.widgets)?message.widgets:[];
@@ -4987,7 +5018,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       return `<article class="chat-message user" data-id="${esc(message.id)}"><div class="chat-user-wrap incoming-relay">${card}${copy}</div></article>`;
     }
     const text=plain?`<pre class="plain-message">${htmlEscape(String(message.text||''))}</pre>`:null;
-    const attachments=harnessAttachmentsHtml(message);
+    const attachments=harnessAttachmentsHtml(message)+museRemoteFilesHtml(message);
     return message.role==='user'
       ? `<article class="chat-message user" data-id="${esc(message.id)}"><div class="chat-user-wrap"><div class="chat-bubble">${text??userBubbleHtml(message)}${attachments}</div>${receipt?`<span class="message-delivery sent">${receipt}</span>`:''}${copy}</div></article>`
       : `<article class="chat-message assistant" data-id="${esc(message.id)}"><div class="assistant-body">${text??markdown(museCleanText(message.text))}${museWidgetsHtml(message)}${attachments}${copy}</div></article>`;
@@ -5118,7 +5149,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const senderCall=message.senderCall || (message===relayView?.sender?relayView.call:null);
       const wire=wireTurns.get(source);
       const revision=[message.role,message.timestamp,message.text,message.files,original,receipt,wire?.status,wire && relayPaneLabel(state.selected),wire?.call?.parent && relayPaneLabel(wire.call.parent),senderCall?.received_at,senderCall?.status,senderCall?.return_state,senderCall?.progress,JSON.stringify(message.widgets||null),message.relay_return?.id, message.relay_return?.body, message.relay_receipt?.id, message.relay_receipt?.task_stage, senderCall?.task_stage,
-        message.attachments?JSON.stringify(message.attachments):null,
+        message.attachments?JSON.stringify(message.attachments):null,message.remote_files?JSON.stringify(message.remote_files):null,
         message.relay_receipt && relayPaneLabel(message.relay_receipt.parent),
         message.relay_receipt && relayPaneLabel(message.relay_receipt.child)];
       // Avoid building a huge Markdown tree before the DOM budget can apply.
