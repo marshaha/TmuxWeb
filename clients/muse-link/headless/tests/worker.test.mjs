@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { isTransientConnectError, runFilesList, runFilesRead, runFilesStat, runHistory, runList, runProbe, runSend, runWidgetRespond, runApprovals, runApprovalDecide, stripWidgetTokens } from "../worker.mjs";
+import { isTransientConnectError, runFilesList, runFilesRead, runFilesStat, runHistory, runList, runProbe, runSend, runWidgetRespond, runApprovals, runApprovalDecide, stripWidgetTokens, extractFiles, normalizeHistory } from "../worker.mjs";
 
 function capture(fn) {
   const lines = [];
@@ -752,4 +752,25 @@ test("files_stat emits kind (type stays the event discriminator)",
   assert.equal(events[0].type, "files_stat_result");
   assert.equal(events[0].kind, "file");
   assert.equal(events[0].size, 3);
+});
+
+test("file widget event extracts structured file (Gnoix IPA shape)", () => {
+  const message = {
+    event_name: "delta.presentation", role: "assistant",
+    display_text: "Gnoix-1.3.41-sync10-unsigned.ipa",
+    id: "5b082d88-8a80-4397-b5fb-6420f0607003",
+    payload: { kind: "file", display_text: "Gnoix-1.3.41-sync10-unsigned.ipa",
+      fallback_text: "![Gnoix-1.3.41-sync10-unsigned.ipa](sandbox://workspace/your_files/Gnoix-1.3.41-sync10-unsigned.ipa)",
+      data: { file: { label: "Gnoix-1.3.41-sync10-unsigned.ipa",
+        path: "sandbox://workspace/your_files/Gnoix-1.3.41-sync10-unsigned.ipa",
+        byte_len: 34164909, mime: "application/octet-stream" } } },
+  };
+  assert.deepEqual(extractFiles(message), [{
+    name: "Gnoix-1.3.41-sync10-unsigned.ipa",
+    path: "workspace/your_files/Gnoix-1.3.41-sync10-unsigned.ipa",
+    size: 34164909, mime: "application/octet-stream" }]);
+  const rows = normalizeHistory([message]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].files[0].path,
+    "workspace/your_files/Gnoix-1.3.41-sync10-unsigned.ipa");
 });

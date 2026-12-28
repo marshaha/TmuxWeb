@@ -257,6 +257,53 @@ export function extractWidgets(message, rawText) {
   return widgets;
 }
 
+// Generated-file deliveries are their own history event:
+// event_name "delta.presentation", payload.kind "file",
+// payload.data.file {label, path:"sandbox://workspace/...",
+// byte_len, mime}, display_text is only the bare filename and
+// payload.fallback_text carries the markdown sandbox link
+// (live-verified robo 2026-12-28, Gnoix IPA).  Extract structured
+// files so clients render a download chip, not a filename bubble.
+export function extractFiles(message) {
+  const files = [];
+  const seen = new Set();
+  const add = (rawPath, label, size, mime) => {
+    if (typeof rawPath !== "string") return;
+    const match = rawPath.match(/^sandbox:\/\/(workspace\/[^\s)\]]+)$/);
+    if (!match || seen.has(match[1]) || files.length >= 8) return;
+    seen.add(match[1]);
+    const name = typeof label === "string" && label.trim()
+      ? label.trim() : match[1].split("/").pop();
+    files.push({ name, path: match[1],
+      ...(Number.isFinite(size) ? { size } : {}),
+      ...(typeof mime === "string" && mime ? { mime } : {}) });
+  };
+  const payload = message?.payload;
+  const candidates = [];
+  if (payload?.kind === "file") candidates.push(payload);
+  if (Array.isArray(payload?.widgets)) {
+    for (const w of payload.widgets) {
+      if (w?.kind === "file") candidates.push(w);
+    }
+  }
+  for (const c of candidates) {
+    const data = parseWidgetJson(c.data) || c.data || {};
+    const file = data.file || c.file || {};
+    add(file.path, file.label || file.name,
+        file.byte_len ?? file.size, file.mime);
+  }
+  if (!files.length) {
+    const fallback = payload?.fallback_text || message?.fallback_text;
+    if (typeof fallback === "string") {
+      for (const m of fallback.matchAll(
+          /!?\[([^\]]*)\]\(sandbox:\/\/(workspace\/[^)\s]+)\)/g)) {
+        add("sandbox://" + m[2], m[1]);
+      }
+    }
+  }
+  return files;
+}
+
 function rawMessageText(message) {
   if (!message || typeof message !== "object") return "";
   // chat.history events (live-verified 2026-12-26 via robo + host
@@ -436,6 +483,7 @@ export async function runSend(request, coreFactory, sleep = defaultSleep) {
       // option buttons until a later history sync (0.175 root
       // cause: buttons appeared minutes late, after sync+reopen).
       const widgets = extractWidgets(reply, rawMessageText(reply));
+      const files = extractFiles(reply);
       if (text.length > emitted.length
           && text.startsWith(emitted)) {
         emit({ type: "delta", text: text.slice(emitted.length) });
@@ -457,10 +505,11 @@ export async function runSend(request, coreFactory, sleep = defaultSleep) {
       }
       const widgetGrace = widgetPending
         && Date.now() - widgetWaitSince < widgetGraceMs;
-      if ((text || widgets.length) && !widgetGrace
+      if ((text || widgets.length || files.length) && !widgetGrace
           && (isComplete(reply) || stable >= stableNeeded)) {
         emit({ type: "done", text,
                ...(widgets.length ? { widgets } : {}),
+               ...(files.length ? { files } : {}),
                remote_id: String(reply.id ?? reply.message_id
                                  ?? reply.event_id ?? "") || undefined });
         await closeQuietly(client);
@@ -616,6 +665,7 @@ export function normalizeHistory(messages) {
     const role = messageRole(message);
     const text = messageText(message);
     const widgets = extractWidgets(message, rawMessageText(message));
+    const files = extractFiles(message);
     // Status wiring: an incomplete assistant message means a turn
     // is in flight remotely (thinking / tool running), even with
     // no text yet -- keep the row so the server can derive state.
@@ -624,7 +674,7 @@ export function normalizeHistory(messages) {
     const complete = isComplete(message);
     const tool = message.payload?.tool || message.payload?.tool_name
       || message.tool || null;
-    if (!role || (!text && !widgets.length
+    if (!role || (!text && !widgets.length && !files.length
                   && !(role === "assistant" && status && !complete))) {
       continue;
     }
@@ -634,6 +684,7 @@ export function normalizeHistory(messages) {
       role, text,
     };
     if (widgets.length) row.widgets = widgets;
+    if (files.length) row.files = files;
     if (status) row.status = status;
     row.complete = complete;
     if (typeof tool === "string" && tool) row.tool = tool.slice(0, 80);
