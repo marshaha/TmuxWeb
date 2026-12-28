@@ -3385,6 +3385,8 @@ class TmuxWebTests(unittest.TestCase):
         self.assertEqual(response.status_code, 504)
         self.assertIn("timed out", response.json()["detail"])
         self.assertIn("Ask Codex", response.json()["tail"])
+        self.assertEqual(response.json()["reason"], "timeout")
+        self.assertTrue(response.json()["call"])
 
     def test_relay_rejects_busy_panes_unless_forced(self):
         self.tmux.output = "⠋ Thinking…\n(esc to interrupt)\n"
@@ -3392,6 +3394,7 @@ class TmuxWebTests(unittest.TestCase):
         response = self.client.post("/api/relay/ask", json={"target": "%4", "question": "hi", "timeout": 5})
         self.assertEqual(response.status_code, 409)
         self.assertIn("busy", response.json()["detail"])
+        self.assertIn("Thinking", response.json()["tail"])
         self.assertEqual(self.tmux.sent, [])
 
     def test_relay_message_is_fire_and_forget(self):

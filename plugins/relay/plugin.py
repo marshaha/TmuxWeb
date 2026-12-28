@@ -44,7 +44,8 @@ class RelayPlugin(Plugin):
             try:
                 return await services.relay_ask(payload)
             except RelayTimeoutError as exc:
-                return JSONResponse({"detail": str(exc), "tail": exc.tail, "target": payload.target},
+                return JSONResponse({"detail": str(exc), "tail": exc.tail, "target": payload.target,
+                                     "call": exc.call, "reason": exc.reason},
                                     status_code=504)
 
         @app.post("/api/relay/message")
