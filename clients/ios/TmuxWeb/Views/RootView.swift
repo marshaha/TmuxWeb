@@ -1171,61 +1171,25 @@ struct GridPageView: View {
 
 struct ServerSetupView: View {
     @Environment(AppModel.self) private var model
-    @State private var urlText = "https://tmux.122990.xyz"
-    @State private var credential = ""
-    @State private var usesToken = true
-    @State private var error: String?
-    @State private var busy = false
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("服务器") {
-                    TextField("https://…", text: $urlText)
-                        .keyboardType(.URL)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                }
-                Section {
-                    Picker("凭据类型", selection: $usesToken) {
-                        Text("API token").tag(true)
-                        Text("登录密码").tag(false)
+            if model.profiles.isEmpty {
+                // First launch: straight into the login form.
+                AccountFormView()
+                    .navigationTitle("TmuxWeb")
+            } else {
+                Form {
+                    AccountsSection()
+                    Section("新账号登录") {
+                        NavigationLink("添加账号…") {
+                            AccountFormView()
+                                .navigationTitle("添加账号")
+                        }
                     }
-                    SecureField(usesToken ? "服务端 .env 里的 api_token" : "TmuxWeb 登录密码",
-                                text: $credential)
-                } footer: {
-                    Text(usesToken
-                         ? "推荐。token 长期有效，存入 Keychain；WebSocket 连接前自动换 session cookie。"
-                         : "兜底方案。cookie 7 天过期，过期后需重新输入密码。")
                 }
-                if let error {
-                    Section { Text(error).foregroundStyle(.red) }
-                }
-                Section {
-                    Button(busy ? "连接中…" : "连接") { connect() }
-                        .disabled(busy || credential.isEmpty)
-                }
+                .navigationTitle("TmuxWeb")
             }
-            .navigationTitle("TmuxWeb")
-        }
-    }
-
-    private func connect() {
-        guard let url = URL(string: urlText.trimmingCharacters(in: .whitespaces)),
-              url.host != nil else {
-            error = "服务器地址无效"
-            return
-        }
-        busy = true
-        error = nil
-        Task {
-            do {
-                try await model.configure(ServerConfig(
-                    baseURL: url, credential: credential, usesToken: usesToken))
-            } catch {
-                self.error = error.localizedDescription
-            }
-            busy = false
         }
     }
 }

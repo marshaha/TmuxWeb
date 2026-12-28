@@ -109,6 +109,8 @@ class FocusLogicTest(unittest.TestCase):
              str(ROOT / "clients/ios/TmuxWeb/DebugLogic.swift"),
              str(ROOT / "clients/ios/TmuxWeb/InterfaceDefaults.swift"),
              str(ROOT / "clients/ios/TmuxWeb/WidgetLogic.swift"),
+             str(ROOT / "clients/ios/TmuxWeb/Keychain.swift"),
+             str(ROOT / "clients/ios/TmuxWeb/AccountProfiles.swift"),
              str(CASES), "-o", "/tmp/focus_test"],
             capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0,
@@ -118,6 +120,28 @@ class FocusLogicTest(unittest.TestCase):
             capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("ALL PASS", proc.stdout)
+
+
+class MultiAccountTest(unittest.TestCase):
+    def test_accounts_wired_both_surfaces(self):
+        # Multi-account login/switch: shared AccountsSection on
+        # setup + settings, credentials Keychain-by-profile-id.
+        root = (ROOT / "clients/ios/TmuxWeb/Views/RootView.swift").read_text()
+        settings = (ROOT / "clients/ios/TmuxWeb/Views/SettingsView.swift").read_text()
+        accounts = (ROOT / "clients/ios/TmuxWeb/Views/AccountsView.swift").read_text()
+        profiles = (ROOT / "clients/ios/TmuxWeb/AccountProfiles.swift").read_text()
+        app = (ROOT / "clients/ios/TmuxWeb/App.swift").read_text()
+        cases = CASES.read_text()
+        self.assertIn("AccountsSection()", root)
+        self.assertIn("AccountsSection()", settings)
+        self.assertIn("AccountFormView()", root)
+        self.assertIn("func switchTo", app)
+        self.assertIn("func removeProfile", app)
+        self.assertIn("loadLegacy", profiles)  # migration kept
+        self.assertIn('"profile:\\(profileId)"', profiles)
+        self.assertNotIn("credential", profiles.split("struct AccountProfile")[1].split("}")[0])
+        self.assertIn("accounts: switch bumps to front", cases)
+        self.assertIn("添加账号", accounts)
 
 
 if __name__ == "__main__":

@@ -72,6 +72,7 @@ struct SettingsView: View {
             // 插件与 Bot / 会话 / Agent 调用 / 系统, one entry
             // per feature; 系统深度拆解 into these groups and
             // each server's detail page.
+            AccountsSection()
             Section("主机与连接") {
                 NavigationLink {
                     AdminView(api: api, group: .hosts)
@@ -471,7 +472,7 @@ struct SettingsView: View {
                 }
                 .disabled(busy)
             } footer: {
-                Text("退出会清除本机保存的服务器凭据（Keychain）。")
+                Text("退出会删除当前账号及其凭据；其他已保存账号保留，可在上方快速切换。")
             }
         }
         .navigationTitle("设置")

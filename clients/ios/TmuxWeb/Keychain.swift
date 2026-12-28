@@ -52,11 +52,17 @@ struct ServerConfig: Equatable {
     var baseURL: URL
     var credential: String
     var usesToken: Bool  // true: API token; false: login password
+    /// Saved-account identity (multi-account); empty for a
+    /// not-yet-saved candidate.
+    var profileId: String = ""
+    var profileName: String = ""
 
     private static let urlKey = "server.url"
     private static let kindKey = "server.usesToken"
 
-    static func load() -> ServerConfig? {
+    /// Legacy single-server config, migrated by
+    /// AccountProfileStore on first multi-account launch.
+    static func loadLegacy() -> ServerConfig? {
         guard let raw = UserDefaults.standard.string(forKey: urlKey),
               let url = URL(string: raw),
               let host = url.host,

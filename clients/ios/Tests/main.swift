@@ -1,6 +1,7 @@
 // Standalone regression tests for the pure focus/cover/
 // scene/canvas/log logic. Run with:
 //   swiftc clients/ios/TmuxWeb/FocusLogic.swift \
+//          clients/ios/TmuxWeb/AccountProfiles.swift \
 //          clients/ios/TmuxWeb/DebugLogic.swift \
 //          clients/ios/TmuxWeb/InterfaceDefaults.swift \
 //          clients/ios/Tests/main.swift -o /tmp/focus_test
@@ -526,6 +527,53 @@ check(WidgetLogic.mergeIncremental(
 check(WidgetLogic.mergeIncremental(
         current: mergeBase, incoming: mergeBase) == nil,
       "widget: incremental no-change is nil")
+
+// Multi-account profiles: save/switch ordering + dedupe.
+func prof(_ id: String, _ url: String, token: Bool = true,
+          used: Double, name: String = "") -> AccountProfile {
+    AccountProfile(id: id, name: name, url: url,
+                   usesToken: token, lastUsedAt: used)
+}
+var plist = [prof("a", "https://one.example", used: 100),
+             prof("b", "https://two.example", used: 200)]
+check(AccountProfileLogic.sorted(plist).map(\.id) == ["b", "a"],
+      "accounts: most-recently-used first")
+plist = AccountProfileLogic.upsert(
+    plist, prof("a", "https://one.example", used: 300))
+check(plist.map(\.id) == ["a", "b"] && plist.count == 2,
+      "accounts: switch bumps to front, no duplicate")
+plist = AccountProfileLogic.upsert(
+    plist, prof("c", "https://one.example", token: false, used: 400))
+check(plist.count == 3 && plist.first?.id == "c",
+      "accounts: same server, second account coexists")
+check(AccountProfileLogic.match(plist, url: "https://one.example",
+                                usesToken: true)?.id == "a",
+      "accounts: match same server+kind")
+check(AccountProfileLogic.match(plist, url: "https://one.example",
+                                usesToken: false)?.id == "c",
+      "accounts: match distinguishes credential kind")
+check(AccountProfileLogic.removing(plist, id: "c").count == 2,
+      "accounts: remove one keeps others")
+check(prof("x", "https://host.example", used: 0).displayName
+      == "host.example",
+      "accounts: display name falls back to host")
+check(prof("x", "https://host.example", used: 0,
+           name: " robo ").displayName == "robo",
+      "accounts: custom name wins, trimmed")
+check(AccountProfileLogic.normalizedURL("tmux.example/")
+      == "https://tmux.example",
+      "accounts: bare host gets https, slash trimmed")
+check(AccountProfileLogic.normalizedURL("http://192.168.1.2:8787/")
+      == "http://192.168.1.2:8787",
+      "accounts: http LAN kept")
+check(AccountProfileLogic.normalizedURL("ftp://x") == nil
+      && AccountProfileLogic.normalizedURL("  ") == nil,
+      "accounts: bad URL rejected")
+let encoded = try! JSONEncoder().encode(plist)
+check(try! JSONDecoder().decode([AccountProfile].self,
+                                from: encoded) == plist,
+      "accounts: profile list round-trips JSON")
+
 
 if failures > 0 {
     print("\(failures) FAILURES")
