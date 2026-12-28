@@ -100,6 +100,12 @@ struct FileEntry: Decodable, Identifiable, Hashable {
 
     enum CodingKeys: String, CodingKey { case name, path, type, size, mtime, mode }
 
+    init(name: String, path: String) {
+        self.name = name
+        self.path = path
+        self.type = "file"
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = c.flexibleString(forKey: .name) ?? ""

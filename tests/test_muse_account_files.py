@@ -402,3 +402,49 @@ class AccountFilesContractTest(TestCase):
         self.assertIn("if !isReadonly", view)
         caps = self.read("clients/ios/TmuxWeb/APIClient+DSH.swift")
         self.assertIn("caps.files = true", caps)
+
+
+class RemoteFileLinkTests(TestCase):
+    """Sandbox links in muse replies -> remote_files chips."""
+
+    def extract(self, text):
+        from plugins.muse.plugin import extract_remote_files
+        return extract_remote_files(text)
+
+    def test_ipa_image_link(self):
+        text, files = self.extract(
+            "新包在这。\n\n![TmuxWeb-0.187.0-unsigned.ipa]"
+            "(sandbox://workspace/your_files/"
+            "TmuxWeb-0.187.0-unsigned.ipa)")
+        self.assertEqual(text, "新包在这。")
+        self.assertEqual(files, [{
+            "name": "TmuxWeb-0.187.0-unsigned.ipa",
+            "path": "workspace/your_files/"
+                    "TmuxWeb-0.187.0-unsigned.ipa"}])
+
+    def test_md_label_kept_and_bare_link(self):
+        text, files = self.extract(
+            "看 [说明](sandbox://workspace/docs/a%20b.md) 和 "
+            "sandbox://workspace/x.zip")
+        self.assertIn("说明", text)
+        self.assertEqual([f["path"] for f in files],
+                         ["workspace/docs/a b.md", "workspace/x.zip"])
+
+    def test_traversal_not_extracted(self):
+        text, files = self.extract(
+            "[x](sandbox://workspace/../etc/passwd)")
+        self.assertEqual(files, [])
+
+    def test_surfaces_render_remote_files(self):
+        web = (ROOT / "web/assets/console-app.js").read_text(
+            encoding="utf-8")
+        self.assertIn("function museRemoteFilesHtml", web)
+        self.assertIn("/files/", web)
+        self.assertIn("remote_files", web)
+        model = (ROOT / "clients/ios/TmuxWeb/APIClient+DSH.swift"
+                 ).read_text(encoding="utf-8")
+        self.assertIn("remoteFiles", model)
+        view = (ROOT / "clients/ios/TmuxWeb/Views/DSHChatView.swift"
+                ).read_text(encoding="utf-8")
+        self.assertIn("MuseRemoteFileChip", view)
+        self.assertIn("museDownloadFile", view)

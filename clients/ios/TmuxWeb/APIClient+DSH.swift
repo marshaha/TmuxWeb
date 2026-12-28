@@ -410,6 +410,26 @@ struct ChatAttachment: Decodable, Identifiable, Hashable {
     }
 }
 
+/// Muse generated file from a sandbox link in the reply text:
+/// {name, path} with path workspace/... -- bytes ride the
+/// session files gateway (files/download, files/raw preview).
+struct MuseRemoteFile: Decodable, Identifiable, Hashable {
+    var name: String
+    var path: String
+    var id: String { path }
+    var isImage: Bool {
+        ["png","jpg","jpeg","gif","webp","avif","bmp","heic"]
+            .contains((name as NSString).pathExtension.lowercased())
+    }
+    enum CodingKeys: String, CodingKey { case name, path }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = c.flexibleString(forKey: .path) ?? ""
+        name = c.flexibleString(forKey: .name)
+            ?? (path as NSString).lastPathComponent
+    }
+}
+
 struct DSHRow: Decodable, Identifiable, Hashable {
     var seq: Int
     /// Server message id when the provider keys rows by id
@@ -424,6 +444,7 @@ struct DSHRow: Decodable, Identifiable, Hashable {
     /// them, so Muse sessions in this view never rendered the
     /// buttons the server snapshot already carried).
     var widgets: [MuseWidget]?
+    var remoteFiles: [MuseRemoteFile]?
     var remoteId: String?
     /// Server timestamp raw (epoch string for Muse `at`, ISO
     /// or epoch for dsh `time`); parsed once per render by
@@ -450,6 +471,7 @@ struct DSHRow: Decodable, Identifiable, Hashable {
     enum CodingKeys: String, CodingKey {
         case seq, id, role, text, content, files, attachments
         case failed, time, at, error, widgets
+        case remoteFiles = "remote_files"
         case remoteId = "remote_id"
     }
     init(from decoder: Decoder) throws {
@@ -472,6 +494,8 @@ struct DSHRow: Decodable, Identifiable, Hashable {
         attachments = try? c.decode([ChatAttachment].self,
                                      forKey: .attachments)
         widgets = try? c.decode([MuseWidget].self, forKey: .widgets)
+        remoteFiles = try? c.decode([MuseRemoteFile].self,
+                                     forKey: .remoteFiles)
         remoteId = c.flexibleString(forKey: .remoteId)
     }
 }

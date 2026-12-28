@@ -251,6 +251,52 @@ def strip_widget_tokens(text):
     return cleaned.strip()
 
 
+# Muse delivers generated files as markdown sandbox links in the
+# reply text: ![name](sandbox://workspace/your_files/x.ipa) or
+# [label](sandbox://workspace/docs/a.md).  Rendered raw they show
+# as a bare filename with no file behind it (2026-12-28 report).
+# Extract them structured as remote_files [{name, path}] and strip
+# the markup; clients render chips onto the session files gateway
+# (files/download + files/raw), which jails to workspace/.
+SANDBOX_FILE_RE = re.compile(
+    r"(!?)\[([^\]]*)\]\(sandbox://(workspace/[^)\s]+)\)"
+    r"|sandbox://(workspace/[^\s)\]]+)")
+REMOTE_FILE_MAX = 8
+
+
+def extract_remote_files(text):
+    """(clean_text, [{name, path}]) for sandbox file links."""
+    if not isinstance(text, str) or "sandbox://" not in text:
+        return text if isinstance(text, str) else "", []
+    files = []
+    seen = set()
+
+    def repl(match):
+        label = (match.group(2) or "").strip()
+        raw = match.group(3) or match.group(4) or ""
+        try:
+            from urllib.parse import unquote
+            rel = clean_rel_path(
+                unquote(raw)[len("workspace/"):], allow_empty=False)
+        except Exception:
+            return match.group(0)
+        path = "workspace/" + rel
+        name = split_rel(rel)[1]
+        if path not in seen and len(files) < REMOTE_FILE_MAX:
+            seen.add(path)
+            files.append({"name": name, "path": path})
+        # Image markup and filename labels are the chip's job now;
+        # a descriptive link label stays as prose.
+        if match.group(1) == "!" or not label or label == name:
+            return ""
+        return label
+
+    cleaned = SANDBOX_FILE_RE.sub(repl, text)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, files
+
+
 def sanitize_widgets(raw):
     """Worker widgets -> stored shape, or None.  Shape/caps only;
     option text is display data, the respond path re-validates the
@@ -2905,13 +2951,15 @@ class MuseLink(Plugin):
                     if not isinstance(item, dict):
                         continue
                     role = item.get("role")
-                    text = strip_widget_tokens(item.get("text"))
+                    text, remote_files = extract_remote_files(
+                        strip_widget_tokens(item.get("text")))
                     widgets = sanitize_widgets(item.get("widgets"))
                     if role not in ("user", "assistant") \
                             or (not text and not widgets
+                                and not remote_files
                                 and item.get("complete", True)):
                         continue
-                    if not text and not widgets:
+                    if not text and not widgets and not remote_files:
                         continue  # status-only marker row
                     remote_id = str(item.get("id") or "")[:256] or None
                     # Upstream placeholder: while generating, history
@@ -2943,12 +2991,18 @@ class MuseLink(Plugin):
                         # widget support still carry the raw token.
                         existing = by_remote[remote_id]
                         if existing.get("text") != text[:REPLY_MAX] \
-                                or existing.get("widgets") != widgets:
+                                or existing.get("widgets") != widgets \
+                                or existing.get("remote_files") \
+                                != (remote_files or None):
                             existing["text"] = text[:REPLY_MAX]
                             if widgets:
                                 existing["widgets"] = widgets
                             else:
                                 existing.pop("widgets", None)
+                            if remote_files:
+                                existing["remote_files"] = remote_files
+                            else:
+                                existing.pop("remote_files", None)
                             linked = True
                             self.publish(sid, {
                                 "type": "message",
@@ -2957,13 +3011,18 @@ class MuseLink(Plugin):
                     match = next(
                         (m for m in unlinked
                          if m.get("role") == role
-                         and strip_widget_tokens(m.get("text"))
-                         == text), None)
+                         and extract_remote_files(strip_widget_tokens(
+                             m.get("text")))[0] == text), None)
                     if match is not None:
                         unlinked.remove(match)
                         changed = False
                         if widgets and match.get("widgets") != widgets:
                             match["widgets"] = widgets
+                            changed = True
+                        if remote_files and match.get(
+                                "remote_files") != remote_files:
+                            match["remote_files"] = remote_files
+                            match["text"] = text[:REPLY_MAX]
                             changed = True
                         if remote_id:
                             match["remote_id"] = remote_id
@@ -2990,6 +3049,8 @@ class MuseLink(Plugin):
                               else str(uuid4())}
                     if widgets:
                         message["widgets"] = widgets
+                    if remote_files:
+                        message["remote_files"] = remote_files
                     if remote_id:
                         message["remote_id"] = remote_id
                         known.add(remote_id)
@@ -4407,11 +4468,17 @@ class MuseLink(Plugin):
         self.queue = [e for e in self.queue if e is not entry]
         row = self.sessions.get(sid) or {}
         if error is None:
+            raw_text = strip_widget_tokens(
+                final_text if isinstance(final_text, str)
+                else entry["accumulated"])
+            remote_files = []
+            if entry.get("account_id"):
+                raw_text, remote_files = extract_remote_files(raw_text)
             message = {"seq": entry["seq"], "role": "assistant",
-                       "text": strip_widget_tokens(
-                           final_text if isinstance(final_text, str)
-                           else entry["accumulated"]),
+                       "text": raw_text,
                        "at": time.time(), "id": entry["id"]}
+            if remote_files:
+                message["remote_files"] = remote_files
             if attachments:
                 message["attachments"] = attachments
             if widgets:
@@ -4744,7 +4811,9 @@ class MuseLink(Plugin):
                               **({"widgets": m["widgets"]}
                                  if m.get("widgets") else {}),
                               **({"attachments": m["attachments"]}
-                                 if m.get("attachments") else {})}
+                                 if m.get("attachments") else {}),
+                              **({"remote_files": m["remote_files"]}
+                                 if m.get("remote_files") else {})}
                              for m in rows],
                 "mtime": rows[-1]["at"] if rows else 0,
                 "waiting": self._session_state(sid)[0] in ("running", "waiting_approval"),
