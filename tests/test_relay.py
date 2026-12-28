@@ -217,3 +217,13 @@ class EarlyNoReplyTests(unittest.TestCase):
         result = relay.ask(transport, "%7", "编译", timeout=30, poll_interval=0.01,
                            idle_grace=0.05)
         self.assertEqual(result["reply"], "ok")
+
+
+class HermesBusyTests(unittest.TestCase):
+    def test_hermes_spinner_above_prompt_and_status_is_busy(self):
+        screen = (" Processes · 1 running\n"
+                  "── ⠦ 💻 sleep 180 · 2m ──────────────\n"
+                  "☤ ❯ type to redirect this turn\n"
+                  "────────────────────────────────\n"
+                  " ☤ deepseek-flash · 199K/1M · live 28m\n")
+        self.assertEqual(relay.classify(screen), "busy")

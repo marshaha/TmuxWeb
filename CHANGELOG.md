@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.188.1
+
+- Relay busy 判定补 hermes 布局：spinner 行在输入框+状态栏上方约倒数第 4 行，此前只查最后 3 行，忙碌的 #614 编译 pane 被判 unknown，relay ask 不回 409 而是把问题注入正在跑的 turn。spinner 检查扩到最后 6 行，回归用例覆盖 hermes 忙碌屏。
+
 ## 0.188.0
 
 - Relay 编译错误及时回传（用户问「#614 报了编译错误，有没有及时返回给 muse」）：查 robo agent_calls.db 实证此前没有——编译 relay ask 几乎全是 600s 超时、reply 为空（0.170–0.184 连续 timeout），agent 已报错/idle 或卡在等输入时也要等满超时，超时 tail 只有 60 行且 CLI 拿到 tail 却不打印，409 busy 不带 tail，超时后晚到的标记回复无人回收。修：relay.ask 新增提前 no-reply 判定（turn 跑过后 pane idle 且画面稳定 15s / 卡等输入 30s / 从未开始 90s，立即带 200 行 pane tail 原文返回，reason=idle/blocked/unstarted）；超时/提前返回后服务端后台盯标记 30 分钟，晚到回复落 call 记录可轮询 `GET /api/agents/calls/{id}`；504/409 响应带 tail+call+reason（HTTP 插件、MCP pane_tail、锁占用 409 均带 tail）；relay_client CLI 错误打印 tail 原文+call+reason，新增 `result <call> --wait N` 轮询晚到结果、`ask --wait-late N` 超时后自动轮询。回归：test_relay 提前返回四例（idle 错误原文/blocked/busy tail/画面变化不误触发）、test_relay_client 三例、test_tmux_web 504 call/reason 与 409 tail 断言。

@@ -90,7 +90,10 @@ def classify(text: str) -> str:
     joined = "\n".join(tail).lower()
     if any(hint in joined for hint in BUSY_HINTS):
         return "busy"
-    if any(char in line for line in tail[-3:] for char in SPINNER_CHARS):
+    # Hermes puts its spinner line above the prompt box and status bar, so it
+    # sits ~4 lines from the bottom; checking only the last 3 read a busy
+    # #614 compile pane as unknown and injected into its running turn.
+    if any(char in line for line in tail[-6:] for char in SPINNER_CHARS):
         return "busy"
     for line in tail[-3:]:
         lowered = line.strip().lower()
