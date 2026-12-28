@@ -83,7 +83,7 @@ window.TmuxWorkspaceJump = {
         const title = titleFor(p) || p.window_name || p.session || p.id;
         const meta = [p.host_name || p.host_id,p.session,p.provider].filter(Boolean).join(' · ');
         return {id:p.id,title,ref,meta,number:String(p.number ?? ''),
-          search:[ref,p.number,title,meta,p.prefix,p.host_id,p.target,p.id,p.window_name].filter(Boolean).join(' ').toLowerCase()};
+          search:[...(p.search_aliases||[]),ref,p.number,title,meta,p.prefix,p.host_id,p.target,p.id,p.window_name].filter(Boolean).join(' ').toLowerCase()};
       });
       index.sort((a,b) => (visits.get(a.id) ?? visits.size) - (visits.get(b.id) ?? visits.size));
       draw(true);

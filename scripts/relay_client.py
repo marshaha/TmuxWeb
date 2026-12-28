@@ -16,6 +16,9 @@ The pane reference is either ``%pane`` (localhost) or ``<host_id>~%pane``; use
 from __future__ import annotations
 
 import argparse
+import hashlib
+import secrets
+import re
 import json
 import os
 import sys
@@ -125,6 +128,20 @@ def main(argv: list[str] | None = None) -> int:
     ask = commands.add_parser("ask", help="ask one agent pane and wait for its answer")
     ask.add_argument("target")
     ask.add_argument("question")
+    ask.add_argument("--request-id")
+    ask.add_argument("--caller", default=os.environ.get("TMUXWEB_CALLER",""))
+    ask.add_argument("--max-wait", type=int)
+    for name in ("status", "wait", "heartbeat", "finish"):
+        sub = commands.add_parser(name)
+        sub.add_argument("request_id")
+        if name == "wait":
+            sub.add_argument("--max-wait", type=int)
+        if name == "finish":
+            sub.add_argument("status", choices=("succeeded","failed","cancelled"))
+            sub.add_argument("--exit-code", type=int, required=True)
+            sub.add_argument("--artifact")
+            sub.add_argument("--reply")
+            sub.add_argument("--error", help="use - to preserve raw stdin")
     ask.add_argument("--timeout", type=int, default=180)
     ask.add_argument("--force", action="store_true", help="send even if the pane looks busy")
     ask.add_argument("--source", default="", help="label shown to the target agent")
@@ -182,7 +199,75 @@ def _poll_result(call_id: str, wait: int) -> int:
         time.sleep(min(10, max(0.1, deadline - time.monotonic())))
 
 
+def _task_path(rid):
+    if not re.fullmatch("[a-zA-Z0-9_-]{1,80}", rid):
+        raise RelayError("Invalid request_id")
+    return "/api/relay/tasks/" + rid
+
+
+def _wait_job(rid, seconds, result=None):
+    deadline = None if seconds is None else time.monotonic() + max(0, seconds)
+    path = _task_path(rid)
+    warned = False
+    retry = 1
+    while True:
+        try:
+            left = None if deadline is None else max(0, deadline-time.monotonic())
+            result = result or call(path, timeout=30 if left is None else min(30, max(1, left)))
+            retry = 1
+        except (RelayError, TimeoutError, ConnectionError) as exc:
+            if isinstance(exc, RelayError) and exc.status not in (0, 408, 429, 502, 503, 504):
+                raise
+            # Only repeat reads. Outages cannot establish the task's terminal state.
+            left = None if deadline is None else deadline-time.monotonic()
+            if left is not None and left <= 0:
+                print(json.dumps(dict(request_id=rid, wait="still-running", status="unknown")))
+                return 3
+            print(f"{rid} status unavailable, retrying", file=sys.stderr)
+            time.sleep(retry if left is None else min(retry, left))
+            retry = min(20, retry * 2)
+            continue
+        if not result["still_running"]:
+            if result["status"] == "succeeded" and result.get("reply") and not result.get("artifact"):
+                print(result["reply"])
+            else:
+                print(json.dumps(result, ensure_ascii=False))
+            return 0 if result["status"] == "succeeded" else 1
+        if result.get("stale") and not warned:
+            print(f"{rid} stale heartbeat, still waiting", file=sys.stderr)
+            warned = True
+        if deadline is not None and time.monotonic() >= deadline:
+            print(json.dumps(dict(result, wait="still-running"), ensure_ascii=False))
+            return 3
+        time.sleep(3 if deadline is None else min(3, max(0, deadline-time.monotonic())))
+        result = None
+
+
 def _run_command(args) -> int:
+    if args.command in ("status", "wait", "heartbeat", "finish"):
+        path = _task_path(args.request_id)
+        if args.command == "wait":
+            return _wait_job(args.request_id, args.max_wait)
+        if args.command == "status":
+            print(json.dumps(call(path), ensure_ascii=False))
+            return 0
+        data = {"receipt": os.environ.get("TMUXWEB_TASK_RECEIPT", "")}
+        if not data["receipt"]:
+            raise RelayError("Set TMUXWEB_TASK_RECEIPT from the executor prompt")
+        if args.command == "finish":
+            data.update(status=args.status, exit_code=args.exit_code, reply=args.reply or "",
+                        error=sys.stdin.read() if args.error == "-" else args.error or "")
+            if args.artifact:
+                digest = hashlib.sha256()
+                try:
+                    with open(args.artifact, "rb") as stream:
+                        for chunk in iter(lambda: stream.read(1024*1024), b""):
+                            digest.update(chunk)
+                except OSError as exc:
+                    raise RelayError(str(exc)) from exc
+                data.update(artifact=args.artifact, sha256=digest.hexdigest())
+        print(json.dumps(call(path + "/" + args.command, data), ensure_ascii=False))
+        return 0
     if args.command == "peers":
         peers_data = call("/api/relay/peers")["peers"]
         if not args.all:
@@ -194,8 +279,14 @@ def _run_command(args) -> int:
                   f"{item['host_name']:<16} {item['target']:<24} {item['title']}")
         return 0
     if args.command == "ask":
+        rid = args.request_id or secrets.token_hex(16)
+        _task_path(rid)
+        print("request_id=" + rid, file=sys.stderr)
+        start = time.monotonic()
         try:
             result = call("/api/relay/ask", {"target": args.target, "question": args.question,
+                                             "request_id":rid, "caller":args.caller,
+                                             "max_wait":0,
                                              "timeout": args.timeout, "force": args.force,
                                              "source": args.source or "relay_cli"},
                           timeout=args.timeout + 30)
@@ -207,6 +298,9 @@ def _run_command(args) -> int:
             if exc.tail:
                 print("--- pane tail (original output) ---\n" + exc.tail.rstrip(), file=sys.stderr)
             return _poll_result(exc.call, args.wait_late)
+        if result.get("request_id"):
+            left = None if args.max_wait is None else args.max_wait - (time.monotonic()-start)
+            return _wait_job(result["request_id"], left, result)
         print(result["reply"])
         return 0
     if args.command == "result":

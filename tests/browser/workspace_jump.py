@@ -16,7 +16,7 @@ def main():
         with fixture.client as client, sync_playwright() as pw:
             fixture.login()
             first = dict(fixture.tmux.panes[0], number=4, title="实现会话索引", provider="codex")
-            second = dict(first, id="%5", number=5, title="跨节点同步 · " + "Long title " * 16)
+            second = dict(first, id="%5", number=5, search_aliases=["old#32"], title="跨节点同步 · " + "Long title " * 16)
             hosts = [{"id":"localhost","name":"开发服务器","panes":[first,second]},
                      {"id":"render","name":"渲染节点","panes":[
                          dict(first,id=f"render~%{n}",number=n,prefix="render",title=f"图形验证 {n}",session="graphics")
@@ -78,6 +78,9 @@ def main():
                 }""")
                 expect(rows).to_have_count(32)
                 before=field.bounding_box()["y"]
+                field.fill("old#32")
+                expect(rows).to_have_count(1)
+                expect(rows.first).to_contain_text("#5")
                 field.fill("渲染節點 1899")
                 expect(rows).to_have_count(1)
                 assert abs(before-field.bounding_box()["y"])<=1, (width,before,field.bounding_box())

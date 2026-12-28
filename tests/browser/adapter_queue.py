@@ -22,7 +22,8 @@ def main():
             browser = pw.chromium.launch()
             for i, width in enumerate((1440,1180,1024,900,834,768,390), 1):
                 pane = dict(fixture.tmux.panes[0], id="%"+str(i), provider="claude", command="claude", pane_pid="222",
-                            capabilities={"native_form": "owner"}, sleep_owner="claude")
+                            capabilities={"native_form":"owner", "model_label":True, "model_switch":True,
+                                          "terminal":True, "transcript":True}, sleep_owner="claude")
                 switches = []
                 fixture.tmux.panes = [pane]
                 owner, writes = Owner(), []
@@ -69,11 +70,12 @@ def main():
                     dialog = page.locator("#session-dialog")
                     dialog.locator("#session-agent").select_option("claude")
                     mode = dialog.locator("#session-kimi-chat")
-                    expect(mode).to_have_value("terminal")
-                    mode.select_option("acp")
+                    has_defaults = bool(page.locator("#interface-mode-dialog").count())
+                    expect(mode).to_have_value("" if has_defaults else "terminal")
+                    mode.select_option("structured" if has_defaults else "acp")
                     expect(dialog.locator("#session-args-field")).to_be_hidden()
                     dialog.locator("#session-agent").select_option("agy")
-                    mode.select_option("acp")
+                    mode.select_option("structured" if has_defaults else "acp")
                     expect(dialog.locator("#session-args")).to_be_visible()
                     assert dialog.locator("#session-agent-hint").evaluate("e=>e.scrollWidth<=e.clientWidth+1")
                     dialog.locator("#session-cancel").click()
@@ -97,16 +99,25 @@ def main():
                     expect(card.get_by_role("status")).to_have_text("已回答")
                     assert writes[-1]["response"]["response"]["updatedInput"]["answers"] == {"模型":"蓝, 绿"}
                     page.on("dialog", lambda d: d.accept())
+                    def switch_mode(button):
+                        switch_payload = {"session":"fixture-id","child":234,"mode":"structured"}
+                        button.tap() if width == 390 else button.click()
+                        if has_defaults:
+                            expect(page.locator("#interface-mode-dialog")).to_be_visible()
+                            assert not switches
+                            page.locator("#interface-mode-confirm").click()
+                            expect(page.locator("#interface-mode-dialog")).to_be_hidden()
+                            switch_payload.update(revision=None, on_busy="reject")
+                        expect(button).not_to_be_visible()
+                        assert switches == [switch_payload]
                     toggle = page.locator("#model-toggle")
                     toggle.click()
                     switch = page.locator("#claude-interface")
-                    expect(switch).to_have_text("切换到结构化 Chat")
+                    expect(switch).to_have_text("当前原生 TUI · 切换到结构化" if has_defaults else "切换到结构化 Chat")
                     assert switch.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth+1")
-                    switch.tap() if width == 390 else switch.click()
-                    expect(switch).to_have_count(0)
-                    assert switches == [{"session":"fixture-id","child":234,"mode":"structured"}]
+                    switch_mode(switch)
                     toggle.click()
-                    expect(switch).to_have_text("切换到原生终端")
+                    expect(switch).to_have_text("当前结构化 · 切换到原生 TUI" if has_defaults else "切换到原生终端")
                     assert switch.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().left>=-1")
                     for name in ("kimi", "hermes"):
                         switches.clear()
@@ -114,13 +125,11 @@ def main():
                         page.reload(wait_until="domcontentloaded")
                         toggle.click()
                         switch = page.locator("#"+name+"-interface")
-                        expect(switch).to_have_text("切换到网关发送" if name=="hermes" else "切换到结构化 Chat")
+                        expect(switch).to_have_text(("当前终端发送 · 切换到网关发送" if name=="hermes" else "当前原生 TUI · 切换到结构化") if has_defaults else ("切换到网关发送" if name=="hermes" else "切换到结构化 Chat"))
                         assert switch.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth+1")
-                        switch.tap() if width == 390 else switch.click()
-                        expect(switch).to_have_count(0)
-                        assert switches == [{"session":"fixture-id","child":234,"mode":"structured"}]
+                        switch_mode(switch)
                         toggle.click()
-                        expect(switch).to_have_text("切换到终端发送" if name=="hermes" else "切换到原生终端")
+                        expect(switch).to_have_text(("当前网关发送 · 切换到终端发送" if name=="hermes" else "当前结构化 · 切换到原生 TUI") if has_defaults else ("切换到终端发送" if name=="hermes" else "切换到原生终端"))
                         assert switch.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().left>=-1")
                     pane.update(provider="agy",command="python",sleep_owner="")
                     agy, answers = Antigravity(), []

@@ -900,6 +900,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
     for(const key of CAP_KEYS)
       $('main').toggleAttribute('data-cap-'+key.replaceAll('_','-'),state.selectedCaps[key]);
     syncAttachTitle(state.selected);
+    // A restored tab can be selected before its directory row and permissions arrive.
+    if($('model-toggle').disabled===state.selectedCaps.model_switch ||
+       $('model-pick-wrap').hidden===state.selectedCaps.model_label){
+      resetPaneModels(state.selected);
+    }
     if(!state.selectedCaps.model_switch&&state.selectedCaps.model_label){
       const m=live.model,label=[m?.provider,m?.model,m?.effort].filter(Boolean).join(' · ')||live.provider||'模型';
       if($('model-current').textContent!==label)resetPaneModels(state.selected);
@@ -2579,7 +2584,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
 
   function parsePaneSearchTerms(query){return window.TmuxSearch.tokens(query);}
   function paneSearchHaystack(pane,host,prompt){
-    const parts=[pane.custom_name,pane.title,pane.target,pane.command,pane.provider,pane.id,pane.path,
+    const parts=[...(pane.search_aliases||[]),pane.custom_name,pane.title,pane.target,pane.command,pane.provider,pane.id,pane.path,
       pane.workspace,pane.session,pane.window,pane.window_name,host&&host.name,host&&host.id,
       pane.muse_id,pane.muse_name,pane.host_name,pane.account_id,pane.mode,
       pane.group_kind,pane.group_label,
@@ -2594,7 +2599,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function paneMatchesSearch(pane,host,terms,prompt){
     if(!terms||!terms.length)return true;
     const hay=paneSearchHaystack(pane,host,prompt);
-    return terms.every(term=>/^#\d+$/.test(term)?term==='#'+pane.number:window.TmuxSearch.matches(hay,term));}
+    return terms.every(term=>/^#\d+$/.test(term)?term==='#'+pane.number||pane.search_aliases?.includes(term):window.TmuxSearch.matches(hay,term));}
   function filterHostsForSearch(hosts,terms,needsInput,hits){
     if(!terms||!terms.length)return {hosts:hosts,matched:0};
     let matched=0;const filtered=[];
@@ -2758,7 +2763,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const hay=paneSearchHaystack(pane,host)+' '+[alias,host.hostname,pane.index,pane.pane_id].filter(v=>v!=null).join(' ').toLowerCase();
       const title=paneDisplayName(pane)||pane.target||pane.id;
       const location=[host.name||host.id,pane.number?paneLabel(pane):pane.id,pane.target,live?'':'不在当前列表'].filter(Boolean).join(' · ');
-      rows.push({id:pane.id,title,location,number:pane.number,hay,live});
+      rows.push({id:pane.id,title,location,number:pane.number,aliases:pane.search_aliases,hay,live});
     }
     for(const host of state.hosts)for(const pane of host.panes||[])append(pane,host,true);
     for(const id of edit.members)if(!seen.has(id))append({id},{id:id.includes('~')?id.split('~')[0]:'localhost'},false);
@@ -2772,7 +2777,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     for(const row of edit.index){
       const member=edit.members.has(row.id);
       if(!member&&!row.live)continue;
-      if(terms.every(term=>/^#\d+$/.test(term)?term==='#'+row.number:window.TmuxSearch.matches(row.hay,term))){
+      if(terms.every(term=>/^#\d+$/.test(term)?term==='#'+row.number||row.aliases?.includes(term):window.TmuxSearch.matches(row.hay,term))){
         (member?members:candidates).push(row);
       }
     }
@@ -6703,7 +6708,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const eligible = p => p.id !== selected && capsOf(p).handoff_target;
     const matches=(panes||[]).filter(p => p?.id && (!addressing || eligible(p))).filter(p=>{
       if(!q)return true;
-      return window.TmuxSearch.contains([p.custom_name,p.title,p.target,p.command,p.session,p.host_name,p.host_id,p.muse_id,p.muse_name,p.prefix,p.id,paneLabel(p),p.number,...groups(p)]
+      return window.TmuxSearch.contains([p.custom_name,p.title,p.target,p.command,p.session,p.host_name,p.host_id,p.muse_id,p.muse_name,p.prefix,p.id,paneLabel(p),p.number,...(p.search_aliases||[]),...groups(p)]
         .filter(Boolean).join(' ').toLowerCase(),q);
     });
     const rank = p => (String(p.number)===q.replace(/^#/,'') ? 2 : 0) + Number(groups(p).some(name=>mine.includes(name)));
@@ -6941,7 +6946,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       for(const pane of host.panes||[]){
         if(harnessPane(pane.id))continue;
         const hay=paneSearchHaystack(pane,host,state.needsInput?.get(pane.id));
-        if(terms.some(term=>/^#\d+$/.test(term)&&term!=='#'+pane.number))continue;
+        if(terms.some(term=>/^#\d+$/.test(term)&&term!=='#'+pane.number&&!pane.search_aliases?.includes(term)))continue;
         const missing=terms.filter(term=>!window.TmuxSearch.matches(hay,term));
         if(!missing.length)continue;
         candidates.push({pane:pane.id,terms:missing,number:pane.number||0,pid:pane.pane_pid,host:host.name||host.id});

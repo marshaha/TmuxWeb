@@ -193,6 +193,7 @@ class RelayTools:
                 # 短编号：跨主机统一，人/agent 之间可以直接说 "#12"
                 "number": peer.get("number"),
                 # 服务端给的 handle 已经带联邦前缀（child#12）；没有就退回 #N
+                **({"search_aliases": peer["search_aliases"]} if peer.get("search_aliases") else {}),
                 "handle": peer.get("handle") or (f"#{peer['number']}" if peer.get("number") else peer["id"]),
                 "host": peer.get("host_name") or peer.get("host_id"),
                 "session": (peer.get("target") or "").split(":")[0],
@@ -262,6 +263,7 @@ class RelayTools:
         timeout = int(arguments.get("timeout") or DEFAULT_ASK_TIMEOUT)
         timeout = max(5, min(timeout, 600))
         result = request("/api/relay/ask", {
+            **{k: arguments[k] for k in ("request_id", "max_wait") if k in arguments},
             "target": target,
             "question": question,
             "timeout": timeout,
@@ -269,6 +271,8 @@ class RelayTools:
             "source": arguments.get("source") or "mcp",
             "caller": self.message_caller(arguments), "require_caller": True,
         }, timeout=timeout + 30)
+        if result.get("request_id"):
+            return result
         return {"target": target, "reply": result.get("reply", ""), "pane": result.get("pane")}
 
     def send_agent(self, arguments: dict) -> dict:
@@ -633,6 +637,16 @@ class RelayTools:
         return value
 
     def dispatch(self, name: str, arguments: dict) -> Any:
+        if name == "task_create":
+            return request("/api/relay/tasks", dict(arguments, caller=self.message_caller(arguments),
+                                                    require_caller=True, source="mcp"))
+        if name in ("task_status", "task_heartbeat", "task_finish"):
+            args = dict(arguments)
+            rid = args.pop("request_id", "")
+            if not re.fullmatch("[a-zA-Z0-9_-]{1,80}", rid):
+                raise ValueError("Invalid request_id")
+            path = "/api/relay/tasks/" + rid
+            return request(path) if name == "task_status" else request(path + "/" + name[5:], args)
         if name in HANDOFF_TOOLS:
             bound = os.getenv("TMUXWEB_CALLER") or (self.caller_pane() if local_relay_url() else "")
             if bound and arguments.get("caller", bound) != bound:
@@ -721,6 +735,25 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
                 fields["text"] = {"type": "string", "minLength": 1, "maxLength": 20000}
             projects.append({"name": name, "description": description, "inputSchema": {
                 "type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}})
+    request_id = {"type":"string", "pattern":"^[a-zA-Z0-9_-]{1,80}$"}
+    receipt = {"type":"string", "pattern":"^[0-9a-f]{24}$", "description":"Executor receipt in the task prompt"}
+    def job(name, description, fields, required):
+        return {"name":name, "description":description, "inputSchema":{
+            "type":"object", "properties":dict(request_id=request_id, **fields),
+            "required":required, "additionalProperties":False}}
+    projects.extend([
+        job("task_create", "Queue a durable agent pane task. Reuse request_id on retry.",
+            dict(target=target, caller=caller, question={"type":"string","minLength":1,"maxLength":20000}),
+            ["target","question"] + (["caller"] if require_relay_caller else [])),
+        job("task_status", "Read persisted result. Stale or still_running means keep polling the same ID.",
+            {}, ["request_id"]),
+        job("task_heartbeat", "Executor accepts or renews a task. Repeat every 60s.",
+            dict(receipt=receipt), ["request_id","receipt"]),
+        job("task_finish", "Executor writes immutable result. Include reply or artifact + sha256 for success, raw error otherwise.",
+            dict(receipt=receipt, status={"type":"string","enum":["succeeded","failed","cancelled"]},
+                 exit_code={"type":"integer"}, **{k:{"type":"string"} for k in ("reply","error","artifact","sha256")}),
+            ["request_id","receipt","status","exit_code"]),
+    ])
     return projects + [
         {
             "name": "list_agents",
@@ -736,13 +769,14 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
         {
             "name": "ask_agent",
             "description": ("Ask another agent (on this or any other host) a question and return its answer. "
-                            "Fails fast when the target is busy; use read_agent to inspect it first."),
+                            "Busy targets queue. Poll task_status by request_id while still_running."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": target,
                     "question": {"type": "string", "minLength": 1, "maxLength": 20000},
                     "caller": caller,
+                    "request_id": request_id, "max_wait": {"type":"integer","minimum":0,"maximum":600},
                     "timeout": {"type": "integer", "minimum": 5, "maximum": 600, "default": DEFAULT_ASK_TIMEOUT},
                     "force": {"type": "boolean", "default": False,
                               "description": "send even when the pane does not look idle"},

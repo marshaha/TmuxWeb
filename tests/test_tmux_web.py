@@ -3368,34 +3368,49 @@ class TmuxWebTests(unittest.TestCase):
             "auth_type": "password", "credential": "secret", "host_key": host_key,
             "fingerprint": fingerprint, "confirm_fingerprint": fingerprint,
         }).json()["id"]
+        original = FakeSSHRunner.transcript
+        def answered(*args, **kwargs):
+            result = original(*args, **kwargs)
+            result["messages"].append({"role":"assistant", "text":"ready"})
+            return result
+        FakeSSHRunner.transcript = answered
         FakeSSHRunner.auto_reply = "远端回答"
         try:
             response = self.client.post("/api/relay/ask", json={
                 "target": f"{host_id}~%9", "question": "远端请回答", "timeout": 10,
             })
         finally:
+            FakeSSHRunner.transcript = original
             FakeSSHRunner.auto_reply = None
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["reply"], "远端回答")
         self.assertEqual(response.json()["host"], "build-box")
 
-    def test_relay_ask_times_out_with_the_pane_tail(self):
+    def test_relay_wait_limit_keeps_the_request(self):
         self.login()
-        response = self.client.post("/api/relay/ask", json={"target": "%4", "question": "hi", "timeout": 5})
-        self.assertEqual(response.status_code, 504)
-        self.assertIn("timed out", response.json()["detail"])
-        self.assertIn("Ask Codex", response.json()["tail"])
-        self.assertEqual(response.json()["reason"], "timeout")
-        self.assertTrue(response.json()["call"])
+        response = self.client.post("/api/relay/ask", json={"target":"%4","question":"hi","max_wait":1})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["still_running"])
+        self.assertEqual(response.json()["delivery"], "submitted")
+        rid = response.json()["request_id"]
+        self.assertEqual(self.client.get("/api/relay/tasks/"+rid).json()["call"], response.json()["call"])
 
-    def test_relay_rejects_busy_panes_unless_forced(self):
+    def test_relay_queues_busy_panes(self):
         self.tmux.output = "⠋ Thinking…\n(esc to interrupt)\n"
         self.login()
-        response = self.client.post("/api/relay/ask", json={"target": "%4", "question": "hi", "timeout": 5})
-        self.assertEqual(response.status_code, 409)
-        self.assertIn("busy", response.json()["detail"])
-        self.assertIn("Thinking", response.json()["tail"])
+        args = {"target":"%4","question":"hi","request_id":"retry-busy"}
+        result = self.client.post("/api/relay/ask", json=args).json()
+        self.assertEqual((result["status"],result["delivery"]), ("queued","pending"))
         self.assertEqual(self.tmux.sent, [])
+        self.tmux.output = "› Ask Codex"
+        self.tmux.auto_reply = "done"
+        jobs = self.client.app.state.relay_jobs
+        with patch("tmuxweb.relay_jobs.time.time", return_value=time.time()+6):
+            import asyncio
+            for row in jobs.store.schedule():
+                asyncio.run(jobs.process(row))
+        self.assertEqual(self.client.post("/api/relay/ask",json=args).json()["reply"], "done")
+        self.assertEqual(len(self.tmux.sent), 1)
 
     def test_relay_message_is_fire_and_forget(self):
         self.login()
@@ -3691,7 +3706,7 @@ class TmuxWebTests(unittest.TestCase):
         listing = self.client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).json()
         self.assertEqual({tool["name"] for tool in listing["result"]["tools"]},
                          {"handoff_context", "handoff_read", "handoff_search", "list_shared_chats", "read_shared_chat", "send_shared_chat", "list_projects", "create_project", "join_project", "leave_project", "remove_project_member",
-                          "list_agents", "ask_agent", "send_agent", "request_file_review", "relay_tasks", "run_command",
+                          "list_agents", "ask_agent", "task_create", "task_status", "task_heartbeat", "task_finish", "send_agent", "request_file_review", "relay_tasks", "run_command",
                           "create_session", "kill_session", "send_file", "read_agent",
                           "publish_home_card", "list_home", "remove_home_card",
                           "list_remote_hosts", "add_remote_host", "remove_remote_host"})
@@ -3725,7 +3740,7 @@ class TmuxWebTests(unittest.TestCase):
             # the rest of the API keeps its token/cookie check
             still_protected = client.get("/api/hosts")
         self.assertEqual(open_mcp.status_code, 200)
-        self.assertEqual(len(open_mcp.json()["result"]["tools"]), 21)
+        self.assertEqual(len(open_mcp.json()["result"]["tools"]), 25)
         self.assertEqual(still_protected.status_code, 401)
 
     def test_mcp_endpoint_requires_the_api_token(self):
@@ -5121,7 +5136,7 @@ class TmuxWebTests(unittest.TestCase):
         listing = self.client.post("/mcp", json={
             "jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()
         names = [tool["name"] for tool in listing["result"]["tools"]]
-        self.assertEqual(len(names), 27)
+        self.assertEqual(len(names), 31)
         for name in names:
             call = self.client.post("/mcp", json={
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",

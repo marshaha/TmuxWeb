@@ -49,7 +49,7 @@ def main():
                     return req.fulfill(json={"hosts":[{"id":"test-node","name":"Test node",
                         "panes":[{"id":"test-node~%99","provider":"codex","number":61,"session":"test","title":"A"*100},
                                  {"id":"test-node~%100","provider":"codex","number":125,"session":"other","custom_name":"編譯服務"},
-                                 {"id":"test-node~%101","provider":"hermes","number":618,"session":"hermes"}]}]})
+                                 {"id":"test-node~%101","provider":"hermes","number":618,"search_aliases":["old#32"],"session":"hermes"}]}]})
                 if url.path == "/api/hosts/test-node/harnesses":
                     if req.request.method == "POST":
                         writes.append(req.request.post_data_json)
@@ -286,6 +286,9 @@ def main():
             search.press("Enter")
             expect(row.get_by_label("移除待选 #61",exact=True)).to_be_visible()
             row.get_by_label("移除待选 #61",exact=True).click()
+            search.fill("OLD#32")
+            expect(row.locator("[data-target]:visible")).to_have_count(1)
+            expect(row.locator("[data-target]:visible")).to_have_value("#618")
             search.fill("#618")
             found=row.locator("[data-target]:visible")
             expect(found).to_have_count(1)

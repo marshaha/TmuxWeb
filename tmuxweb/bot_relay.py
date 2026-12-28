@@ -1,6 +1,7 @@
 """Restricted external relay. Bot tokens never acquire a general MCP caller identity."""
 import asyncio
 import hashlib
+from tmuxweb import relay_jobs
 import json
 import os
 import re
@@ -64,8 +65,11 @@ class Send(Status, Target):
     return_result: bool = False
 
 
-class Ask(Status, Target):
+class Create(Status, Target):
     question: str = Field(min_length=1, max_length=20000)
+
+
+class Ask(Create):
     timeout: int = Field(default=45, ge=1, le=240)
 
 
@@ -97,7 +101,8 @@ TOOLS = {
     "claim_request": (Claim, "Lease a request. Skip it on conflict. Keep claim_token for reply."),
     "reply": (Reply, "Reply to a claimed request. Reuse the same text for retries."),
     "send_agent": (Send, "Send once. Use a unique request_id, reuse it on retry. Set return_result for an async result."),
-    "ask_agent": (Ask, "Ask and wait. On timeout use task_status with the same request_id, do not resubmit."),
+    "ask_agent": (Ask, "Queue and wait briefly. Use task_status while still_running."),
+    "task_create": (Create, "Queue without waiting. Requires an ask_agent grant."),
     "task_status": (Status, "Get your request's status and its verified answer, never a terminal preview."),
     "send_file": (File, "Deliver base64 bytes under upload_files without overwriting files or sending keys."),
 }
@@ -407,6 +412,45 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
         except (OSError, ValueError, RuntimeError):
             raise HTTPException(409, "Invalid file, unavailable receiver or duplicate name") from None
 
+    class ExternalJobs:
+        def check(self, row):
+            name = row["owner"]
+            entry = mailbox.get(name)
+            if not entry:
+                raise HTTPException(403, "Bot revoked")
+            route = store.route(dict(name=name, digest=entry["token_hash"]), row["target"], "ask_agent")
+            if route["grant_id"] != json.loads(row["binding"])["grant_id"]:
+                raise HTTPException(403, "Grant changed")
+            return route
+
+        async def prepare(self, row):
+            self.check(row)
+            binding, pane, transport, actual = await inspect(row["target"], sending=True)
+            grant = self.check(row)
+            if binding != tuple(grant[k] for k in ("target","pid","cwd","provider","session")):
+                raise HTTPException(409, "Target changed")
+            return transport, actual, pane
+
+        async def history(self, row):
+            binding, pane, transport, actual = await inspect(row["target"], sending=False)
+            if binding[0] != row["child"]:
+                raise HTTPException(409, "Target changed")
+            return await transcript(row["child"], pane, 16, True, target=(transport, actual))
+
+        def notify(self, row):
+            event = dict(event="task_status", request_id=row["request_id"], status=row["status"])
+            ident = hashlib.sha256(row["receipt"].encode()).hexdigest()[:16]
+            # Same non-reentrant lock as mailbox.get(). Check the pinned grant in the insert.
+            with store.lock, store.db:
+                store.db.execute("""INSERT OR IGNORE INTO ext_requests(id,bot,text,needs_reply,created)
+                    SELECT ?,bot,?,0,? FROM ext_routes WHERE bot=? AND grant_id=?""",
+                    (ident, json.dumps(event), time.time(), row["owner"], json.loads(row["binding"])["grant_id"]))
+            signal = news.get(row["owner"])
+            if signal:
+                signal.set()
+
+    app.state.external_jobs = ExternalJobs()
+
     async def dispatch(bot, tool, values):
         if not isinstance(tool, str) or tool not in TOOLS:
             raise HTTPException(403, "Tool not available to external bots")
@@ -420,8 +464,31 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
             return {"agents": store.routes(bot)}
         if tool == "receive":
             return await receive(bot, args)
-        if tool == "task_status":
-            return task(bot, args.request_id)
+        create_only = tool == "task_create"
+        if create_only:
+            tool = "ask_agent"
+        if tool in ("task_status", "ask_agent", "send_agent"):
+            jobs = app.state.relay_jobs
+            row = jobs.store.lookup(args.request_id, name)
+            if row:
+                jobs.external.check(row)
+                if tool == "send_agent":
+                    raise HTTPException(409, "Request ID already used")
+                if tool == "task_status":
+                    return relay_jobs.public(row)
+            elif tool == "task_status":
+                return task(bot, args.request_id)
+            if tool == "ask_agent" and not store.task(bot, args.request_id):
+                grant = store.route(bot, args.target, tool)
+                question = args.question.strip()
+                if not question or any(ord(c)<32 and c not in "\n\t" or ord(c)==127 for c in question):
+                    raise HTTPException(422, "Invalid message")
+                result = await jobs.submit(args.request_id, args.target, question, "external "+name,
+                    "", "", relay_jobs.digest(grant["grant_id"], question), 0 if create_only else args.timeout, grant=grant)
+                store.validate(bot)
+                return result
+        if create_only:
+            raise HTTPException(409, "Request ID belongs to a legacy task")
         if tool == "send_file":
             return await upload(bot, args)
         if tool in ("send_agent", "ask_agent"):

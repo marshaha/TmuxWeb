@@ -24,7 +24,8 @@ class BotRelayTests(unittest.TestCase):
         self.tm.panes[0].update(command="claude", pane_pid="4040404", path=tmp.name)
         self.tm.output = "ready\n❯ \n"
         self.tm.needs_input_many = lambda *a, **kw: {}
-        self.owner = TestClient(federation_app(self.tm, *memory_stores()))
+        with patch.dict("os.environ", TMUX_WEB_CALLS_DB=":memory:"):
+            self.owner = TestClient(federation_app(self.tm, *memory_stores()))
         self.owner.__enter__()
         self.addCleanup(self.owner.__exit__, None, None, None)
         self.owner.post("/login", data={"password":"unit-test-admin-password"})
@@ -131,13 +132,35 @@ class BotRelayTests(unittest.TestCase):
     def test_timeout_does_not_resend_and_delete_resets_scope(self):
         self.grant("ask_agent")
         args=dict(target=self.handle,question="test",timeout=1,request_id="question-1")
-        self.assertEqual(self.call("ask_agent",**args).json().get("status"),"waiting")
-        self.assertEqual(self.call("task_status",request_id="question-1").json()["status"],"waiting")
+        self.assertEqual(self.call("ask_agent",**args).json().get("status"),"queued")
+        self.assertEqual(self.call("task_status",request_id="question-1").json()["status"],"queued")
         self.owner.delete("/api/ext-bots/demo").raise_for_status()
         new=self.register("demo")
         self.assertEqual(self.call("ask_agent",**args).status_code,401)
         self.assertEqual(self.mcp("list_agents",{},new),{"agents":[]})
         self.assertEqual(len(self.tm.sent),1)
+
+    def test_durable_ask_queues_and_returns_error_to_the_authorized_bot(self):
+        args = dict(request_id="task-failure", target=self.handle, question="build")
+        self.assertEqual(self.call("task_create", **args).status_code, 403)
+        self.grant("ask_agent")
+        self.tm.output = "Thinking… (esc to interrupt)"
+        self.assertEqual(self.mcp("task_create", args)["status"], "queued")
+        self.assertFalse(self.tm.sent)
+        self.tm.output = "ready\n❯ "
+        deadline = time.monotonic()+10
+        while not self.tm.sent and time.monotonic() < deadline:
+            time.sleep(.1)
+        key = re.search(r"receipt=([0-9a-f]+)",self.tm.sent[0][1])[1]
+        url = "/api/relay/tasks/task-failure/finish"
+        self.owner.post(url,json=dict(receipt=key,status="failed",exit_code=2,error="raw log\n")).raise_for_status()
+        self.assertEqual(self.mcp("task_create",args)["error"],"raw log\n")
+        notice, = self.call("receive",wait=6).json()["requests"]
+        self.assertEqual(json.loads(notice["text"])["status"],"failed")
+        self.assertNotIn("raw log",notice["text"])
+        self.assertEqual(len(self.tm.sent),1)
+        self.grant()
+        self.assertEqual(self.call("task_status",request_id="task-failure").status_code,403)
 
     def test_upload_is_separate_silent_no_overwrite(self):
         args=dict(target=self.handle,name="hello.swift",content=base64.b64encode(b"hi").decode())

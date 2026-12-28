@@ -1,0 +1,369 @@
+"""Durable pane asks. Only the executor owns the terminal transition."""
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import secrets
+import time
+
+from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, Field
+
+import relay
+from tmuxweb import agent_calls, relay_receipts
+
+LOG = logging.getLogger(__name__)
+FINAL = ("succeeded", "failed", "cancelled")
+ID = r"^[A-Za-z0-9_-]{1,80}$"
+STALE = 300
+
+
+class Receipt(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    receipt: str = Field(pattern=r"^[a-f0-9]{24}$")
+
+
+class Result(Receipt):
+    status: str
+    exit_code: int = Field(ge=-2147483648, le=4294967295)
+    error: str = Field(default="", max_length=500000)
+    reply: str = Field(default="", max_length=100000)
+    artifact: str = Field(default="", max_length=4096)
+    sha256: str = Field(default="", max_length=64)
+
+    def payload(self):
+        if self.status not in FINAL:
+            raise HTTPException(422, "Expected succeeded, failed or cancelled")
+        if self.status == "succeeded":
+            if self.exit_code or self.error or not (self.artifact.strip() or self.reply.strip()):
+                raise HTTPException(422, "Success needs exit_code=0 and a reply or artifact")
+        elif not self.error.strip():
+            raise HTTPException(422, "Failure or cancellation requires the original error")
+        if self.artifact or self.sha256:
+            if not self.artifact.strip() or not re.fullmatch("[0-9a-fA-F]{64}", self.sha256):
+                raise HTTPException(422, "Provide artifact and its SHA-256 together")
+        return dict(self.model_dump(exclude={"receipt"}), sha256=self.sha256.lower())
+
+
+def envelope(question, rid, receipt, source):
+    return relay.build_prompt(question + (
+        f"\n\n[Relay task request_id={rid} receipt={receipt}]"
+        "\n接单调用 task_heartbeat，长任务每 60 秒续报。完成必须调用 task_finish，传上述两字段、"
+        "status、exit_code，成功附 reply 或 artifact 和 sha256，failed/cancelled 附 error 原文。"
+        "\n没有这些工具时才使用下面的标记，编译请返回含上述结果字段的 JSON 对象。"
+    ), receipt, source)
+
+
+class Store:
+    def __init__(self, calls):
+        self.lock, self.db = calls._lock, calls._connection
+        with self.lock, self.db:
+            self.db.executescript("""
+                CREATE TABLE IF NOT EXISTS relay_jobs(
+                  request_id TEXT PRIMARY KEY, digest TEXT NOT NULL, owner TEXT NOT NULL,
+                  call TEXT UNIQUE NOT NULL, target TEXT NOT NULL, child TEXT NOT NULL,
+                  binding TEXT NOT NULL, receipt TEXT NOT NULL, created REAL NOT NULL,
+                  status TEXT DEFAULT 'queued', delivery TEXT DEFAULT 'pending',
+                  heartbeat_at REAL, updated REAL NOT NULL, due REAL NOT NULL,
+                  note TEXT DEFAULT '', result TEXT DEFAULT '{}', notified INTEGER DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS jobs_due ON relay_jobs(due) WHERE status IN ('queued','running');
+                CREATE INDEX IF NOT EXISTS jobs_fifo ON relay_jobs(child) WHERE status IN ('queued','running');
+                CREATE INDEX IF NOT EXISTS jobs_notify ON relay_jobs(notified) WHERE owner!='' AND notified=0;
+            """)
+
+    def lookup(self, rid, owner="", digest=None):
+        with self.lock:
+            r = self.db.execute("""SELECT j.*,c.question,c.source,c.return_state FROM relay_jobs j
+                JOIN calls c ON j.call=c.id WHERE request_id=? AND owner=?""", (rid, owner)).fetchone()
+        if r and digest and digest != r["digest"]:
+            raise HTTPException(409, "request_id already bound to different arguments")
+        return dict(r) if r else None
+
+    def create(self, rid, owner, digest, target, child, binding, parent, session, question, source):
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.lookup(rid, owner, digest)
+            if row:
+                return row
+            if self.db.execute("SELECT 1 FROM relay_jobs WHERE request_id=?", (rid,)).fetchone():
+                raise HTTPException(409, "request_id unavailable")
+            if owner and self.db.execute("""SELECT count(*) FROM relay_jobs WHERE owner=?
+                    AND status IN ('queued','running')""", (owner,)).fetchone()[0] >= 16:
+                raise HTTPException(429, "Too many pending requests")
+            call, key, now = secrets.token_hex(6), secrets.token_hex(12), time.time()
+            wire = envelope(question, rid, key, source)
+            self.db.execute("""INSERT INTO calls(id,parent,child,question,source,created,wire_hash,
+                return_session,return_state) VALUES(?,?,?,?,?,?,?,?,?)""",
+                (call, parent, child, question, source, now, agent_calls.wire_hash(wire),
+                 session, "waiting" if session else ""))
+            self.db.execute("""INSERT INTO relay_jobs(request_id,owner,digest,call,target,child,binding,
+                    receipt,created,updated,due) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (rid, owner, digest, call, target, child, json.dumps(binding), key, now, now, now))
+            return self.lookup(rid, owner)
+
+    def schedule(self, rid=None):
+        # Lease inspection separately from the irreversible paste. Non-heads never consume slots.
+        now = time.time()
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            rows = self.db.execute("""SELECT j.request_id,j.owner FROM relay_jobs j
+                WHERE j.status IN ('queued','running') AND due<=? AND (? IS NULL OR request_id=?)
+                AND NOT EXISTS(SELECT 1 FROM relay_jobs x WHERE x.child=j.child AND x.rowid<j.rowid
+                    AND x.status IN ('queued','running') AND x.delivery!='revoked')
+                AND j.delivery!='revoked' ORDER BY j.due LIMIT 6""", (now, rid, rid)).fetchall()
+            self.db.executemany("UPDATE relay_jobs SET due=? WHERE request_id=?",
+                                [(now+90, r[0]) for r in rows])
+            return [self.lookup(*r) for r in rows]
+
+    def claim(self, row):
+        with self.lock, self.db:
+            return self.db.execute("""UPDATE relay_jobs SET delivery='dispatching',updated=?,note=''
+                WHERE call=? AND delivery='pending' AND status='queued'""",
+                (time.time(), row["call"])).rowcount
+
+    def defer(self, row, note="", delay=4, delivery=None):
+        with self.lock, self.db:
+            self.db.execute("""UPDATE relay_jobs SET note=?,due=?,delivery=coalesce(?,delivery)
+                WHERE call=? AND status IN ('queued','running')""",
+                (note, time.time()+delay, delivery, row["call"]))
+            if delivery == "submitted":
+                self.db.execute("UPDATE calls SET progress='submitted' WHERE id=?", (row["call"],))
+
+    def write(self, rid, payload):
+        now = time.time()
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            r = self.db.execute("SELECT * FROM relay_jobs WHERE request_id=?", (rid,)).fetchone()
+            if not r or not secrets.compare_digest(r["receipt"], payload.receipt):
+                raise HTTPException(403, "Invalid task receipt")
+            if r["delivery"] in ("pending", "revoked"):
+                raise HTTPException(409, "Task not dispatched")
+            result = payload.payload() if isinstance(payload, Result) else None
+            if r["status"] in FINAL:
+                if result == json.loads(r["result"]):
+                    return self.lookup(rid, r["owner"])
+                raise HTTPException(409, "Terminal result is immutable")
+            status = result["status"] if result else "running"
+            encoded = json.dumps(result or {}, ensure_ascii=False)
+            self.db.execute("""UPDATE relay_jobs SET status=?,delivery='submitted',heartbeat_at=?,
+                updated=?,note='',result=? WHERE request_id=?""", (status, now, now, encoded, rid))
+            if result:
+                ok = status == "succeeded"
+                summary = dict(request_id=rid, **result)
+                for k in ("error", "reply"):
+                    if len(summary[k]) > 5000:
+                        summary[k] = summary[k][:5000]
+                        summary["truncated"] = True
+                self.db.execute("""UPDATE calls SET status=?,reply=?,error=?,finished=?,progress='submitted',
+                    task_result=?,task_stage=?,return_state=CASE WHEN return_session!='' THEN 'ready' ELSE '' END
+                    WHERE id=?""", ("ok" if ok else "error", result["reply"][:20000],
+                    result["error"][:20000], now, json.dumps(summary, ensure_ascii=False),
+                    "delivered" if ok else "failed", r["call"]))
+            return self.lookup(rid, r["owner"])
+
+    def notices(self):
+        with self.lock:
+            return self.db.execute("""SELECT * FROM relay_jobs WHERE owner!='' AND notified=0
+                AND status IN ('succeeded','failed','cancelled') LIMIT 24""").fetchall()
+
+    def notified(self, row):
+        with self.lock, self.db:
+            self.db.execute("UPDATE relay_jobs SET notified=1 WHERE call=?", (row["call"],))
+
+
+def public(row):
+    if not row:
+        raise HTTPException(404, "Unknown request_id")
+    binding = json.loads(row["binding"])
+    status = row["status"]
+    stale = status not in FINAL and row["delivery"] != "pending" and (
+        time.time() - (row["heartbeat_at"] or row["updated"]) > STALE)
+    out = {k: row[k] for k in ("request_id","target","status","delivery","created","heartbeat_at","updated","note")}
+    out.update(stale=stale, still_running=status not in FINAL, **json.loads(row["result"]))
+    if not row["owner"]:
+        out.update(call=row["call"], source=row["source"], pane=row["child"], host=binding["host"],
+                   provider=binding["provider"], return_state=row["return_state"])
+    return out
+
+
+def digest(*fields):
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def marked_result(row, raw):
+    """Plain replies are Q&A only. Never infer a build result from terminal prose."""
+    try:
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
+        value = None
+    if isinstance(value, dict) and {"exit_code", "status"}.intersection(value):
+        if value.get("status") in ("queued", "running"):
+            raise ValueError("Nonterminal marker")
+        if value.get("status") in FINAL or "exit_code" in value:
+            if value.pop("request_id", row["request_id"]) != row["request_id"]:
+                raise ValueError("Wrong request_id")
+            return Result(**dict(value, receipt=row["receipt"]))
+    return Result(receipt=row["receipt"], status="succeeded", exit_code=0, reply=raw)
+
+
+class Jobs:
+    def __init__(self, calls, resolve, provider, transcript, locks, log, blocked):
+        self.store = Store(calls)
+        self.resolve, self.provider, self.transcript = resolve, provider, transcript
+        self.locks, self.log, self.blocked = locks, log, blocked
+        self.external = None
+
+    async def submit(self, rid, target, question, source, parent, session, fingerprint, wait,
+                     *, force=False, grant=None, resolved=None):
+        owner = grant["bot"] if grant else ""
+        row = self.store.lookup(rid, owner, fingerprint)
+        if not row:
+            if grant:
+                child = grant["target"]
+                binding = {"grant_id": grant["grant_id"], "session": grant["session"]}
+            else:
+                transport, actual, pane, host = resolved
+                child = pane["id"]
+                provider = self.provider(pane)
+                if not provider:
+                    raise HTTPException(409, "Target must be an agent pane")
+                binding = dict(host=host, provider=provider, pid=pane.get("pane_pid"), force=force)
+                try:
+                    data = await self.transcript(child, pane, 1, False, target=(transport, actual))
+                    binding["session"] = data.get("session_id")
+                except (OSError, RuntimeError, ValueError, HTTPException):
+                    pass  # A newly started pane may have no transcript yet.
+            row = self.store.create(rid, owner, fingerprint, target, child, binding, parent, session, question, source)
+        if wait and row["delivery"] == "pending":
+            for scheduled in self.store.schedule(rid):
+                await self.process(scheduled)
+        return await self.wait(rid, owner, wait)
+
+    async def wait(self, rid, owner, seconds):
+        until = time.monotonic() + min(seconds, 15)
+        while True:
+            row = self.store.lookup(rid, owner)
+            left = until - time.monotonic()
+            if not row or row["status"] in FINAL or row["delivery"] == "pending" or left <= 0:
+                if owner and row:
+                    self.external.check(row)
+                return public(row)
+            await asyncio.sleep(min(0.5, left))
+
+    async def worker(self):
+        while True:
+            try:
+                rows = await asyncio.to_thread(self.store.schedule)
+                await asyncio.gather(*(self.process(row) for row in rows))
+                for row in self.store.notices():
+                    self.external.notify(row)
+                    self.store.notified(row)
+            except Exception:
+                LOG.exception("Relay scheduler failed")
+            await asyncio.sleep(1)
+
+    async def process(self, row):
+        try:
+            if row["delivery"] == "pending":
+                lock = self.locks.setdefault(row["child"], asyncio.Lock())
+                if lock.locked():
+                    self.store.defer(row, "busy")
+                    return
+                async with lock:
+                    await self.dispatch(row)
+                if row["delivery"] == "pending":
+                    return
+            await self.observe(row)
+        except Exception as exc:
+            if row["owner"] and isinstance(exc, HTTPException) and exc.status_code in (401, 403):
+                self.store.defer(row, "grant revoked", delivery="revoked")
+                return
+            if row["owner"] and isinstance(exc, HTTPException) and exc.status_code == 409:
+                self.store.defer(row, "busy or binding unavailable", 5)
+                return
+            LOG.warning("Relay %s deferred (%s)", row["call"], type(exc).__name__)
+            self.store.defer(row, "verification unavailable", 15,
+                             "uncertain" if row["delivery"] == "dispatching" else None)
+
+    async def checked(self, row):
+        b = json.loads(row["binding"])
+        target = await asyncio.to_thread(self.resolve, row["child"])
+        pane = target[2]
+        if (pane["id"] != row["child"] or pane.get("pane_pid") != b["pid"]
+                or self.provider(pane) != b["provider"] or pane.get("sleep_session")):
+            raise HTTPException(409, "Target changed")
+        return target
+
+    async def dispatch(self, row):
+        b = json.loads(row["binding"])
+        if row["owner"]:
+            transport, actual, pane = await self.external.prepare(row)
+        else:
+            transport, actual, pane, _ = await self.checked(row)
+            screen = await asyncio.to_thread(transport.capture, actual, 80, pane=pane)
+            if (self.blocked(row["child"], screen) or not screen.strip()
+                    or relay.at_shell_prompt(pane.get("command"), screen)
+                    or (not b["force"] and relay.classify(screen) == "busy")):
+                self.store.defer(row, "busy")
+                return
+            if b.get("session"):
+                data = await self.transcript(row["child"], pane, 1, True, target=(transport, actual))
+                if data.get("session_id") != b["session"] or data.get("waiting"):
+                    self.store.defer(row, "session changed or waiting", 15)
+                    return
+        wire = envelope(row["question"], row["request_id"], row["receipt"], row["source"])
+        if not self.store.claim(row):
+            return
+        row["delivery"] = "dispatching"
+        sent = await asyncio.to_thread(transport.send, actual, wire, True, pane=pane)
+        row["delivery"] = "uncertain" if sent is False else "submitted"
+        self.store.defer(row, delivery=row["delivery"])
+
+    async def observe(self, row):
+        b = json.loads(row["binding"])
+        age = time.time() - row["created"]
+        raw = None
+        # Active tool clients write their own result. Avoid scraping the TUI while
+        # heartbeats are current (especially important on SSH and federated nodes).
+        if row["heartbeat_at"] and time.time() - row["heartbeat_at"] < STALE:
+            if row["owner"]:
+                self.external.check(row)
+            self.store.defer(row, delay=60)
+            return
+        if row["owner"]:
+            self.external.check(row)
+            data = await self.external.history(row)
+            match = relay_receipts.match_reply(dict(marker=row["receipt"], target_session=b["session"]), data)
+            if match and match[0] == "ready":
+                raw = match[1]
+        else:
+            transport, actual, pane, _ = await self.checked(row)
+            text = await asyncio.to_thread(transport.capture, actual, 120, pane=pane)
+            # Prefer an intact structured result, even if it also contains a reply field.
+            prefix = relay.marker(row["receipt"])
+            for line in reversed(relay.strip_ansi(text).splitlines()):
+                if prefix in line:
+                    body = line.partition(prefix)[2].strip().strip("`*_ ")
+                    if body.startswith("{") and body.endswith("}"):
+                        try:
+                            json.loads(body)
+                            raw = body
+                            break
+                        except (ValueError, RecursionError):
+                            continue
+            raw = raw or relay.extract_reply(text, row["receipt"])
+        if raw:
+            self.finish(row["request_id"], marked_result(row, raw))
+        else:
+            self.store.defer(row, delay=2 if age < 30 else 10 if age < 600 else 60,
+                             delivery="uncertain" if row["delivery"] == "dispatching" else None)
+
+    def finish(self, rid, payload):
+        row = self.store.write(rid, payload)
+        result = public(row)
+        if result["status"] in FINAL:
+            self.log.appendleft(dict(at=time.time(), target=row["target"], source=row["source"],
+                status="ok" if row["status"] == "succeeded" else "error", question=rid,
+                elapsed=round(row["updated"] - row["created"], 2)))
+        return result

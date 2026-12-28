@@ -1167,17 +1167,22 @@
     const list = panel.querySelector('.ts-targets');
     const rows = [];
     for (const host of hosts) {
-      if (host.kind === 'fed' || host.status === 'offline') continue;
+      if (host.kind === 'fed') continue;
       for (const p of host.panes || []) {
         if (p.prefix || !/^[1-9]\d{0,4}$/.test(p.number) || !['hermes','kimi','codex','claude'].includes(p.provider)) continue;
+        if (host.status === 'offline' && !p.search_aliases?.length) continue;
         const target = '#'+p.number;
         const title = window.TmuxRecents?.displayName?.(p) || p.custom_name || p.title || p.session || p.target;
-        const detail = [host.name || host.id,p.session,p.provider].filter(Boolean).join(' · ');
+        const detail = [...(p.search_aliases || []),host.name || host.id,p.session,p.provider].filter(Boolean).join(' · ');
         const row = document.createElement('label');
         row.dataset.number = p.number;
         row.searchText = [target,title,detail,p.custom_name,p.title,p.window_name,p.target,p.path].join(' ').toLowerCase();
         row.innerHTML = `<input type="checkbox" data-target value="${target}" ${selected.has(target)?'checked':''}>
           <span><b>${target} · ${esc(title || p.provider)}</b><small>${esc(detail)}</small></span><em hidden>已授权</em>`;
+        if (host.status === 'offline') {
+          row.querySelector('input').disabled = true;
+          row.querySelector('small').append(' · 直属连接离线');
+        }
         rows.push(row);
       }
     }
@@ -1964,7 +1969,7 @@
         event.preventDefault();
         const panel = event.target.closest('.ts-relay');
         const query = event.target.value.trim();
-        const visible = [...panel.querySelectorAll('label:not([hidden]) > [data-target]')];
+        const visible = [...panel.querySelectorAll('label:not([hidden]) > [data-target]:enabled')];
         const exact = visible.find(box=>box.value==='#'+query.replace(/^#/, ''));
         const box = /^#?\d+$/.test(query) ? exact : visible.length===1 && visible[0];
         if (query && box) {

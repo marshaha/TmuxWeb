@@ -177,11 +177,11 @@
     };
     const terms=window.TmuxSearch.tokens(query);
     const matches=(pane,host)=>{
-      const text=[host.id,host.name,pane.id,pane.session,pane.title,pane.custom_name,pane.provider,pane.target,
+      const text=[...(pane.search_aliases||[]),pane.prefix&&pane.prefix+'#'+pane.number,host.id,host.name,pane.id,pane.session,pane.title,pane.custom_name,pane.provider,pane.target,
         pane.muse_id,pane.muse_name,museIdOf(host),pane.account_id,pane.mode,host.account_id,
         pane.group_kind,pane.group_label,
         pane.window_name,pane.workspace,pane.path,pane.command,pane.number && '#'+pane.number].filter(Boolean).join(' ').toLowerCase();
-      return terms.every(term=>/^#\d+$/.test(term)?term==='#'+pane.number:window.TmuxSearch.matches(text,term));
+      return terms.every(term=>/^#\d+$/.test(term)?term==='#'+pane.number||pane.search_aliases?.includes(term):window.TmuxSearch.matches(text,term));
     };
     const hosts=query?state.hosts.map(host=>({...host,panes:(host.panes||[]).filter(p=>matches(p,host)),
       chat_sessions:(host.chat_sessions||[]).filter(p=>matches(p,host))})).filter(h=>h.panes.length||h.chat_sessions.length):state.hosts;

@@ -39,7 +39,7 @@ import kimi_acp
 import agy_acp
 from tmuxweb import kimi_presence
 from tmuxweb import bot_home, bot_workspace, share_console, shell_prompt
-from tmuxweb import agent_calls
+from tmuxweb import agent_calls, relay_jobs, pane_aliases
 from tmuxweb import chat_handoff, handoff_context
 from tmuxweb import event_log
 from tmuxweb import approvals
@@ -2333,6 +2333,8 @@ class HomeCardRequest(BaseModel):
 
 
 class RelayAskRequest(BaseModel):
+    request_id: str | None = Field(default=None, pattern=relay_jobs.ID)
+    max_wait: int | None = Field(default=None, ge=0, le=600)
     require_caller: bool = False
     target: str = Field(min_length=1, max_length=64)
     question: str = Field(min_length=1, max_length=100_000)
@@ -3805,6 +3807,8 @@ def create_app(
             if type(number) is int and 0 < number <= 99999:
                 state["number"] = number
                 state["handle"] = f"{transport.prefix if child else ''}#{number}"
+            if pane.get("search_aliases"):
+                state["search_aliases"] = list(pane["search_aliases"])
         return states
 
     # ``collect_pane_states`` inspects every pane on every host; the console polls
@@ -4697,6 +4701,7 @@ def create_app(
                     continue
                 found.append({
                     "id": pane_id, "number": None, "host": host_name,
+                    "pane_fingerprint": pane_aliases.fingerprint(pane),
                     "session": pane.get("session"), "window": pane.get("window_name") or "",
                     "index": pane.get("index"), "title": pane.get("title"), "custom_name": pane.get("custom_name"),
                     "window_index": pane.get("window"), "window_name": pane.get("window_name") or "",
@@ -6544,6 +6549,7 @@ def create_app(
                 number = numbers.get(pane.get("id"))
                 if number:
                     pane["number"] = number
+        pane_aliases.annotate(hosts)
         return payload
 
     def hosts_refresh() -> asyncio.Task:
@@ -6809,6 +6815,7 @@ def create_app(
                 {
                     "target": peer["id"],
                     "number": peer.get("number"),
+                    **({"search_aliases": peer["search_aliases"]} if peer.get("search_aliases") else {}),
                     "handle": peer.get("handle") or peer["id"],
                     "host": peer.get("host_name") or peer.get("host_id"),
                     "session": (peer.get("target") or "").split(":")[0],
@@ -6820,27 +6827,29 @@ def create_app(
                 }
                 for peer in peers
             ]}
-        if name == "ask_agent":
-            target = str(arguments.get("target") or "").strip()
-            question = str(arguments.get("question") or "").strip()
-            if not target or not question:
-                raise McpToolError("target and question are required")
-            timeout = max(5, min(int(arguments.get("timeout") or 240), 600))
+        if name in ("ask_agent", "task_create", "task_status", "task_heartbeat", "task_finish"):
             try:
-                result = await perform_relay_ask(RelayAskRequest(
-                    target=target, question=question[:20000], timeout=timeout,
-                    force=bool(arguments.get("force", False)),
-                    source=str(arguments.get("source") or "mcp"), caller=mcp_relay.checked_caller(arguments.get("caller")),
-                    require_caller=True,
-                ))
-            except ValueError as exc:
-                raise McpToolError(str(exc)) from exc
+                args = dict(arguments)
+                if name in ("ask_agent", "task_create"):
+                    args.update(caller=mcp_relay.checked_caller(args.get("caller")), require_caller=True)
+                    args.setdefault("source", "mcp")
+                    if name == "task_create":
+                        args["max_wait"] = 0
+                    return await durable_ask(RelayAskRequest(**args), jobs_only=name=="task_create")
+                rid = args.pop("request_id", "")
+                if not isinstance(rid, str) or not re.fullmatch(relay_jobs.ID, rid):
+                    raise McpToolError("Invalid request_id")
+                if name == "task_status":
+                    return relay_jobs.public(jobs.store.lookup(rid))
+                model = relay_jobs.Result if name == "task_finish" else relay_jobs.Receipt
+                return jobs.finish(rid, model(**args))
             except RelayTimeoutError as exc:
-                note = f" (reason={exc.reason}, call={exc.call}; late reply lands on GET /api/agents/calls/{exc.call})" if exc.call else ""
-                raise McpToolError(str(exc) + note, exc.tail) from exc
+                # Non-pane plugin chats and bot inboxes still use their own wait protocol.
+                raise McpToolError(str(exc), exc.tail) from exc
+            except (ValueError, TypeError) as exc:
+                raise McpToolError(str(exc)) from exc
             except HTTPException as exc:
                 raise mcp_http_error(exc) from exc
-            return {"target": target, "reply": result.get("reply", ""), "pane": result.get("pane"), "call": result.get("call")}
         if name == "request_file_review":
             try:
                 return await create_file_review(FileReviewRequest(**arguments))
@@ -13527,6 +13536,71 @@ def create_app(
                 "submitted": sent, "retrying": retrying, "return_result": payload.return_result,
                 **({"return_state": "waiting" if sent or retrying else "unsubmitted"} if payload.return_result else {})}
 
+    def job_blocked(child, screen):
+        if agent_prompts.codex_tool_menu(screen) or agent_prompts.codex_command_approval(screen):
+            return True
+        with pane_state_lock:
+            return time.time() - pane_state_cache["at"] < 30 and any(
+                item["id"] == child and item.get("needs_input") for item in pane_state_cache["states"])
+
+    jobs = app.state.relay_jobs = relay_jobs.Jobs(
+        calls_store, relay_target, pane_provider, read_pane_transcript, relay_locks, relay_log, job_blocked)
+    jobs.external = app.state.external_jobs
+
+    async def durable_ask(payload, *, jobs_only=False):
+        chat_loop()
+        rid = payload.request_id or secrets.token_hex(16)
+        question = payload.question.strip()
+        if not question:
+            raise HTTPException(422, "Empty question")
+        wait = payload.timeout if payload.max_wait is None else payload.max_wait
+        fingerprint = relay_jobs.digest(payload.target, question, payload.caller, payload.source, payload.force)
+        if jobs.store.lookup(rid, digest=fingerprint):
+            return await jobs.wait(rid, "", wait)
+        resolved = await asyncio.to_thread(relay_target, payload.target)
+        child = resolved[2]["id"]
+        if bot_mailbox.name_of(child) or chat_ref(child):
+            if jobs_only:
+                raise HTTPException(422, "Durable jobs require an agent pane")
+            return await perform_relay_ask(payload)
+        parent, session = payload.caller, ""
+        if payload.require_caller:
+            parent = await asyncio.to_thread(mcp_caller_ref, parent)
+        if parent:
+            try:
+                parent = await asyncio.to_thread(relay_ref, parent)
+                if parent != child:
+                    session = await task_parent_session(parent)
+            except HTTPException:
+                pass  # Unbound callers can still poll. Never guess a return session.
+        return await jobs.submit(rid, payload.target, question, payload.source, parent, session,
+                                 fingerprint, wait, force=payload.force, resolved=resolved)
+
+    def authorize_job(request):
+        require_auth(request)
+        if request.scope.get("tmuxweb.share") or request.headers.get("sec-fetch-site") == "cross-site":
+            raise HTTPException(403, "Owner authentication required")
+
+    @app.post("/api/relay/tasks")
+    async def create_job(request: Request, payload: RelayAskRequest):
+        authorize_job(request)
+        return await durable_ask(payload.model_copy(update={"max_wait":0}), jobs_only=True)
+
+    @app.get("/api/relay/tasks/{rid}")
+    async def read_job(request: Request, rid: str):
+        authorize_job(request)
+        return JSONResponse(relay_jobs.public(jobs.store.lookup(rid)), headers={"Cache-Control":"no-store"})
+
+    @app.post("/api/relay/tasks/{rid}/heartbeat")
+    async def beat_job(request: Request, rid: str, payload: relay_jobs.Receipt):
+        authorize_job(request)
+        return jobs.finish(rid, payload)
+
+    @app.post("/api/relay/tasks/{rid}/finish")
+    async def finish_job(request: Request, rid: str, payload: relay_jobs.Result):
+        authorize_job(request)
+        return jobs.finish(rid, payload)
+
     async def perform_relay_ask(payload: RelayAskRequest, *, bound_pane=None, translating=False) -> dict:
         """Ask a pane and wait for the answer: used by the HTTP route and the MCP endpoint."""
         chat_loop()
@@ -13997,7 +14071,7 @@ def create_app(
         home_store=home,
         share_store=None,          # shares are still core-only; expose one when a plugin needs it
         relay_log=relay_log,
-        relay_ask=perform_relay_ask, relay_message=perform_relay_message,
+        relay_ask=durable_ask, relay_message=perform_relay_message,
         relay_target=relay_target, translation_worker=translation_worker,
         collect_pane_states=lambda: collect_pane_states() + external_peers(),
         resend=resend_manager,
@@ -14214,6 +14288,7 @@ def create_app(
         app.state.queue_worker = asyncio.create_task(queue_worker_loop())
         app.state.receipt_worker = asyncio.create_task(receipt_worker())
         app.state.scoped_receipt_worker = asyncio.create_task(scoped_receipt_worker())
+        app.state.relay_scheduler = asyncio.create_task(jobs.worker())
         app.state.task_return_worker = asyncio.create_task(task_return_worker())
         app.state.mailbox_reminders = asyncio.create_task(mailbox_outbox_loop())
 
@@ -14234,6 +14309,10 @@ def create_app(
         if reminders:
             reminders.cancel()
             await asyncio.gather(reminders, return_exceptions=True)
+        scheduler = getattr(app.state, "relay_scheduler", None)
+        if scheduler:
+            scheduler.cancel()
+            await asyncio.gather(scheduler, return_exceptions=True)
         return_worker=getattr(app.state,"task_return_worker",None)
         if return_worker:
             return_worker.cancel()
