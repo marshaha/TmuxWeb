@@ -156,3 +156,64 @@ class AskTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EarlyNoReplyTests(unittest.TestCase):
+    """A finished-but-unmarked turn must return promptly, not at timeout."""
+
+    def test_idle_after_work_returns_error_tail_early(self):
+        screens = ["❯ ", "⠋ Thinking…\n(esc to interrupt)"]
+        screens += ["BUILD FAILED: ChatView.swift:12 error: cannot find 'x'\n❯ "] * 30
+        transport = FakeTransport(replies=screens)
+        import time
+        started = time.monotonic()
+        with self.assertRaises(relay.RelayNoReply) as caught:
+            relay.ask(transport, "%7", "编译", timeout=60, poll_interval=0.01,
+                      idle_grace=0.05)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(caught.exception.reason, "idle")
+        self.assertIn("BUILD FAILED", caught.exception.tail)
+
+    def test_blocked_pane_returns_early(self):
+        transport = FakeTransport(screen="❯ ",
+                                  replies=["❯ "] + ["approve? (esc to interrupt)"] * 30)
+        with self.assertRaises(relay.RelayNoReply) as caught:
+            relay.ask(transport, "%7", "编译", timeout=60, poll_interval=0.01,
+                      blocked_grace=0.05, waiting=lambda: bool(transport.sent))
+        self.assertEqual(caught.exception.reason, "blocked")
+
+    def test_busy_rejection_carries_tail(self):
+        busy = FakeTransport(screen="xcodebuild running\n⠋ Thinking…\n(esc to interrupt)")
+        with self.assertRaises(relay.RelayBusy) as caught:
+            relay.ask(busy, "%7", "编译", timeout=5)
+        self.assertIn("xcodebuild running", caught.exception.tail)
+
+    def test_changing_idle_screen_does_not_trigger_early_return(self):
+        # Screen keeps changing (agent still printing): no early exit, and a
+        # late marker still wins.
+        holder = {}
+
+        class Changing(FakeTransport):
+            def capture(self, pane_id, history=500, pane=None, visible_only=False):
+                self.captures += 1
+                if self.captures == 1:
+                    return "❯ "
+                if self.captures == 2:
+                    return "⠋ Thinking…\n(esc to interrupt)"
+                if self.captures < 12:
+                    return f"line {self.captures}\n❯ "
+                return "done\n" + holder["marker"] + ' "ok"\n❯ '
+
+        transport = Changing()
+        original_send = transport.send
+
+        def send(pane_id, text, submit=True):
+            original_send(pane_id, text, submit)
+            for word in text.split():
+                if word.startswith("TMUXWEB_REPLY_"):
+                    holder["marker"] = word
+
+        transport.send = send
+        result = relay.ask(transport, "%7", "编译", timeout=30, poll_interval=0.01,
+                           idle_grace=0.05)
+        self.assertEqual(result["reply"], "ok")

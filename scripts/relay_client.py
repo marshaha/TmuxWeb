@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,11 +35,13 @@ class RelayError(RuntimeError):
     """
 
     def __init__(self, message: str, status: int = 0, tail: str = "",
-                 offset: int | None = None):
+                 offset: int | None = None, call: str = "", reason: str = ""):
         super().__init__(message)
         self.status = status
         self.tail = tail
         self.offset = offset
+        self.call = call
+        self.reason = reason
 
 
 def base_url() -> str:
@@ -97,7 +100,9 @@ def request(path: str, payload: dict | None = None, *, timeout: float = 30.0,
             detail = {"detail": body.strip()}
         message = detail.get("detail") if isinstance(detail, dict) else body
         tail = detail.get("tail", "") if isinstance(detail, dict) else ""
-        raise RelayError(f"{message}", status=exc.code, tail=tail)
+        raise RelayError(f"{message}", status=exc.code, tail=tail,
+                         call=detail.get("call", "") if isinstance(detail, dict) else "",
+                         reason=detail.get("reason", "") if isinstance(detail, dict) else "")
     except urllib.error.URLError as exc:
         raise RelayError(f"cannot reach {base_url()}: {exc.reason}")
     return json.loads(body or "{}")
@@ -123,6 +128,12 @@ def main(argv: list[str] | None = None) -> int:
     ask.add_argument("--timeout", type=int, default=180)
     ask.add_argument("--force", action="store_true", help="send even if the pane looks busy")
     ask.add_argument("--source", default="", help="label shown to the target agent")
+    ask.add_argument("--wait-late", type=int, default=0,
+                     help="on no-reply, poll the call record this many seconds for a late reply")
+
+    result_cmd = commands.add_parser("result", help="poll a relay call record for its (late) reply")
+    result_cmd.add_argument("call_id")
+    result_cmd.add_argument("--wait", type=int, default=0, help="seconds to keep polling")
 
     send = commands.add_parser("send", help="send a message without waiting")
     send.add_argument("target")
@@ -146,7 +157,29 @@ def main(argv: list[str] | None = None) -> int:
         return _run_command(args)
     except RelayError as exc:
         detail = f" ({exc.status})" if exc.status else ""
-        raise SystemExit(f"error{detail}: {exc}") from None
+        lines = [f"error{detail}: {exc}"]
+        if exc.reason:
+            lines.append(f"reason: {exc.reason}")
+        if exc.call:
+            lines.append(f"call: {exc.call}  (late reply: relay_client.py result {exc.call} --wait 1800)")
+        if exc.tail:
+            lines.append("--- pane tail (original output) ---")
+            lines.append(exc.tail.rstrip())
+        raise SystemExit("\n".join(lines)) from None
+
+
+def _poll_result(call_id: str, wait: int) -> int:
+    deadline = time.monotonic() + max(0, wait)
+    while True:
+        record = call(f"/api/agents/calls/{urllib.parse.quote(call_id, safe='')}")
+        if record.get("reply"):
+            print(record["reply"])
+            return 0
+        if record.get("status") not in ("running", "timeout") or time.monotonic() >= deadline:
+            print(json.dumps({k: record.get(k) for k in ("id", "status", "error", "progress")},
+                             ensure_ascii=False), file=sys.stderr)
+            return 1
+        time.sleep(min(10, max(0.1, deadline - time.monotonic())))
 
 
 def _run_command(args) -> int:
@@ -161,12 +194,23 @@ def _run_command(args) -> int:
                   f"{item['host_name']:<16} {item['target']:<24} {item['title']}")
         return 0
     if args.command == "ask":
-        result = call("/api/relay/ask", {"target": args.target, "question": args.question,
-                                         "timeout": args.timeout, "force": args.force,
-                                         "source": args.source or "relay_cli"},
-                      timeout=args.timeout + 30)
+        try:
+            result = call("/api/relay/ask", {"target": args.target, "question": args.question,
+                                             "timeout": args.timeout, "force": args.force,
+                                             "source": args.source or "relay_cli"},
+                          timeout=args.timeout + 30)
+        except RelayError as exc:
+            if not (exc.call and args.wait_late > 0):
+                raise
+            print(f"no reply yet ({exc.reason or exc.status}); polling call {exc.call} "
+                  f"for up to {args.wait_late}s", file=sys.stderr)
+            if exc.tail:
+                print("--- pane tail (original output) ---\n" + exc.tail.rstrip(), file=sys.stderr)
+            return _poll_result(exc.call, args.wait_late)
         print(result["reply"])
         return 0
+    if args.command == "result":
+        return _poll_result(args.call_id, args.wait)
     if args.command == "send":
         print(json.dumps(call("/api/relay/message", {"target": args.target, "text": args.text}),
                          ensure_ascii=False))

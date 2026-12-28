@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.188.0
+
+- Relay 编译错误及时回传（用户问「#614 报了编译错误，有没有及时返回给 muse」）：查 robo agent_calls.db 实证此前没有——编译 relay ask 几乎全是 600s 超时、reply 为空（0.170–0.184 连续 timeout），agent 已报错/idle 或卡在等输入时也要等满超时，超时 tail 只有 60 行且 CLI 拿到 tail 却不打印，409 busy 不带 tail，超时后晚到的标记回复无人回收。修：relay.ask 新增提前 no-reply 判定（turn 跑过后 pane idle 且画面稳定 15s / 卡等输入 30s / 从未开始 90s，立即带 200 行 pane tail 原文返回，reason=idle/blocked/unstarted）；超时/提前返回后服务端后台盯标记 30 分钟，晚到回复落 call 记录可轮询 `GET /api/agents/calls/{id}`；504/409 响应带 tail+call+reason（HTTP 插件、MCP pane_tail、锁占用 409 均带 tail）；relay_client CLI 错误打印 tail 原文+call+reason，新增 `result <call> --wait N` 轮询晚到结果、`ask --wait-late N` 超时后自动轮询。回归：test_relay 提前返回四例（idle 错误原文/blocked/busy tail/画面变化不误触发）、test_relay_client 三例、test_tmux_web 504 call/reason 与 409 tail 断言。
+
 ## 0.187.0
 
 - 侧边栏 Muse 账号刷新按钮（真机：新 side chat 没 list 在上面）：根因是账号列表同步靠 60s 节流的后台 sync 驱动，Web 侧边栏 Muse 行只有编辑+新建、没有刷新按钮，iOS 刷新按钮只拉 /api/hosts 不强制同步。Web 两面（shell/console）Muse 账号行新增刷新按钮，iOS 刷新按钮对账号行先强制 list-sync 再拉 hosts（带转圈防重复点）；sync 端点新增 `?history=0` 快速模式只拉列表不导入历史（新对话立即上侧边栏，历史打开时/下轮后台同步补），按钮回报新增个数，失败明示。静态契约回归断言三面都接线防漏面。

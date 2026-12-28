@@ -2279,11 +2279,15 @@ class RemoteHostReorderRequest(BaseModel):
 
 
 class RelayTimeoutError(Exception):
-    """A relay question timed out; ``tail`` carries the pane's last lines."""
+    """A relay question got no marked reply; ``tail`` carries the pane's last
+    lines (the original error, when there is one), ``call`` the call record a
+    late reply will land on, ``reason`` timeout/idle/blocked/unstarted."""
 
-    def __init__(self, message: str, tail: str = ""):
+    def __init__(self, message: str, tail: str = "", call: str = "", reason: str = "timeout"):
         super().__init__(message)
         self.tail = tail
+        self.call = call
+        self.reason = reason
 
 
 class McpToolError(Exception):
@@ -3907,6 +3911,7 @@ def create_app(
                             "task": None}
     relay_log: deque[dict] = deque(maxlen=100)
     relay_locks: dict[str, asyncio.Lock] = {}
+    relay_late_watchers: set[asyncio.Task] = set()
 
     def get_share(slug: str, *, include_bot=False):
         with share_lock:
@@ -6642,7 +6647,8 @@ def create_app(
         JSON-RPC has no status channel, so a bare message would collapse the
         409/422/503 distinction the REST routes make; prefix it instead.
         """
-        return McpToolError("%s: %s" % (exc.status_code, exc.detail))
+        return McpToolError("%s: %s" % (exc.status_code, exc.detail),
+                            tail=getattr(exc, "tail", "") or "")
 
     async def mcp_send_file_chunked(target: str, file_name: str, directory: str,
                                     data: bytes, tag: str) -> dict:
@@ -6830,7 +6836,8 @@ def create_app(
             except ValueError as exc:
                 raise McpToolError(str(exc)) from exc
             except RelayTimeoutError as exc:
-                raise McpToolError(str(exc), exc.tail) from exc
+                note = f" (reason={exc.reason}, call={exc.call}; late reply lands on GET /api/agents/calls/{exc.call})" if exc.call else ""
+                raise McpToolError(str(exc) + note, exc.tail) from exc
             except HTTPException as exc:
                 raise mcp_http_error(exc) from exc
             return {"target": target, "reply": result.get("reply", ""), "pane": result.get("pane"), "call": result.get("call")}
@@ -13537,7 +13544,12 @@ def create_app(
         target = pane["id"]
         lock = relay_locks.setdefault(target, asyncio.Lock())
         if lock.locked():
-            raise HTTPException(status_code=409, detail="another relay request is already waiting on this pane")
+            busy = HTTPException(status_code=409, detail="another relay request is already waiting on this pane")
+            try:
+                busy.tail = relay.strip_ansi(await asyncio.to_thread(transport.capture, pane_id, 60))
+            except Exception:
+                busy.tail = ""
+            raise busy
         started = time.monotonic()
         parent = payload.caller or ""
         if payload.require_caller:
@@ -13559,7 +13571,7 @@ def create_app(
                 mailbox_waiters.pop(ident, None)
                 note = f"外部机器人 {pane_id} 在 {payload.timeout} 秒内没有答复。请求 {ident} 仍在它的信箱里，答复到达后会转发给提问方。"
                 calls_store.finish(call.id, status="timeout", error=note)
-                raise RelayTimeoutError(note, "") from exc
+                raise RelayTimeoutError(note, "", call=call.id) from exc
             elapsed = round(time.monotonic() - started, 2)
             logged_reply = "[翻译已完成]" if translating else reply
             calls_store.finish(call.id, reply=logged_reply, status="ok")
@@ -13579,7 +13591,7 @@ def create_app(
                         pane_id, f"[TMUXWEB_RELAY{origin}]\n{payload.question.strip()}", payload.timeout)
                 except TimeoutError as exc:
                     calls_store.finish(call.id, status="timeout", error=str(exc))
-                    raise RelayTimeoutError(str(exc), "") from exc
+                    raise RelayTimeoutError(str(exc), "", call=call.id) from exc
                 except HTTPException as exc:
                     calls_store.finish(call.id, status="error", error=str(exc.detail))
                     raise
@@ -13600,6 +13612,32 @@ def create_app(
                 return (time.time() - pane_state_cache["at"] < 30 and any(
                     item["id"] == target and item.get("needs_input") for item in pane_state_cache["states"]))
 
+        def watch_late_reply():
+            """After a no-reply return, keep watching for the marker: a build
+            that outlives the ask timeout still lands its result on the call
+            record, where the asker can poll GET /api/agents/calls/{id}."""
+            instruction = {line.strip() for line in envelope.splitlines() if line.strip()}
+            async def watch():
+                deadline = time.monotonic() + 1800
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(10)
+                    try:
+                        text = await asyncio.to_thread(transport.capture, pane_id, 1200)
+                    except Exception:
+                        return
+                    reply = relay.extract_reply(text, token, instruction)
+                    if reply is not None:
+                        calls_store.finish(call.id, reply=reply, status="ok")
+                        relay_log.appendleft({"at": time.time(), "target": payload.target,
+                                              "source": payload.source, "status": "ok_late",
+                                              "question": logged_question[:400],
+                                              "reply": reply[:400],
+                                              "elapsed": round(time.monotonic() - started, 2)})
+                        return
+            task = asyncio.create_task(watch())
+            relay_late_watchers.add(task)
+            task.add_done_callback(relay_late_watchers.discard)
+
         async def deliver():
             try:
                 result = await asyncio.to_thread(
@@ -13610,13 +13648,17 @@ def create_app(
                 )
             except relay.RelayBusy as exc:
                 calls_store.finish(call.id, status="error", error=str(exc))
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+                busy = HTTPException(status_code=409, detail=str(exc))
+                busy.tail = exc.tail
+                busy.call = call.id
+                raise busy from exc
             except relay.RelayTimeout as exc:
                 calls_store.finish(call.id, status="timeout", error=str(exc))
                 relay_log.appendleft({"at": time.time(), "target": payload.target, "source": payload.source,
-                                      "status": "timeout", "question": logged_question[:400],
+                                      "status": exc.reason, "question": logged_question[:400],
                                       "elapsed": round(time.monotonic() - started, 2)})
-                raise RelayTimeoutError(str(exc), exc.tail) from exc
+                watch_late_reply()
+                raise RelayTimeoutError(str(exc), exc.tail, call=call.id, reason=exc.reason) from exc
             except federation.FederationError as exc:
                 error = relay_federation_error(exc)
                 calls_store.finish(call.id, status="error", error=error.detail)
@@ -13921,8 +13963,11 @@ def create_app(
     async def http_error(request: Request, exc: HTTPException):
         headers = dict(exc.headers or {})
         headers[REQUEST_ID_HEADER] = request_id_for_scope(request.scope)
-        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
-                            headers=headers)
+        body = {"detail": exc.detail}
+        for field in ("tail", "call", "reason"):
+            if getattr(exc, field, ""):
+                body[field] = getattr(exc, field)
+        return JSONResponse(body, status_code=exc.status_code, headers=headers)
 
     @app.exception_handler(Exception)
     async def unhandled_error(request: Request, exc: Exception):

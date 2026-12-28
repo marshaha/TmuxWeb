@@ -44,13 +44,23 @@ class RelayError(RuntimeError):
 
 
 class RelayBusy(RelayError):
-    pass
-
-
-class RelayTimeout(RelayError):
     def __init__(self, message: str, tail: str = ""):
         super().__init__(message)
         self.tail = tail
+
+
+class RelayTimeout(RelayError):
+    def __init__(self, message: str, tail: str = "", reason: str = "timeout"):
+        super().__init__(message)
+        self.tail = tail
+        self.reason = reason
+
+
+class RelayNoReply(RelayTimeout):
+    """The agent finished (idle) or is stuck waiting for input, but never
+    printed the reply marker. Raised as soon as that is clear instead of
+    burning the whole timeout: a compile that errored out minutes ago must
+    reach the asker now, with the pane tail carrying the original error."""
 
 
 def strip_ansi(text: str) -> str:
@@ -155,14 +165,15 @@ def inspect(transport, pane_id: str, provider: str | None = None, lines: int = 6
 
 
 def ask(transport, pane_id: str, question: str, *, source: str = "", provider: str | None = None,
-        timeout: int = 180, poll_interval: float = 0.8, force: bool = False, progress=None, waiting=None, token: str | None = None) -> dict:
+        timeout: int = 180, poll_interval: float = 0.8, force: bool = False, progress=None, waiting=None, token: str | None = None,
+        idle_grace: float = 15.0, blocked_grace: float = 30.0, unstarted_grace: float = 90.0) -> dict:
     question = (question or "").strip()
     if not question:
         raise RelayError("question must not be empty")
     timeout = max(5, min(int(timeout), 600))
     state = inspect(transport, pane_id, provider)
     if state["status"] == "busy" and not force:
-        raise RelayBusy(f"{pane_id} is busy; pass force=true only after inspecting it")
+        raise RelayBusy(f"{pane_id} is busy; pass force=true only after inspecting it", tail=state["tail"])
     token = token or secrets.token_hex(12)
     started = time.monotonic()
     prompt = build_prompt(question, token, source)
@@ -173,7 +184,7 @@ def ask(transport, pane_id: str, question: str, *, source: str = "", provider: s
             progress(stage)
 
     if agent_prompts.codex_tool_menu(state["tail"]) or (waiting and waiting()):
-        raise RelayBusy(f"{pane_id} is waiting for user input")
+        raise RelayBusy(f"{pane_id} is waiting for user input", tail=state["tail"])
     if transport.send(pane_id, prompt, True) is False:
         report("unsubmitted")
         raise RelayError(f"{pane_id}: pasted but Enter submission was not confirmed")
@@ -181,8 +192,17 @@ def ask(transport, pane_id: str, question: str, *, source: str = "", provider: s
     report(phase)
     next_deep = started + 8
     delay = poll_interval
-    began = False
+    began = state["status"] == "busy"
     deadline = started + timeout
+    # Early no-reply detection: once the turn has run and the pane sits idle
+    # with an unchanged screen, the agent is done and simply did not print
+    # the marker (compile error reported in prose, crashed turn, ...).
+    # Waiting out the full timeout only delays that error reaching the
+    # asker. Same for a pane stuck on an approval/input prompt, and for a
+    # question that never started a turn at all.
+    stable_since = None
+    stable_digest = None
+    blocked_since = None
     while time.monotonic() < deadline:
         time.sleep(min(delay, max(0, deadline-time.monotonic())))
         now = time.monotonic()
@@ -193,7 +213,8 @@ def ask(transport, pane_id: str, question: str, *, source: str = "", provider: s
         blocked = bool((waiting and waiting()) or
                        (provider == "codex" and (agent_prompts.codex_tool_menu(text)
                                                 or agent_prompts.codex_command_approval(text))))
-        if not blocked and state["status"] == "idle" and classify(text) == "busy":
+        status = classify(text)
+        if not blocked and status == "busy":
             began = True
         stage = "blocked" if blocked else "working" if began else "submitted"
         if phase != stage:
@@ -204,7 +225,32 @@ def ask(transport, pane_id: str, question: str, *, source: str = "", provider: s
         if reply is not None:
             return {"reply": reply, "pane": pane_id, "token": token, "source": source,
                     "elapsed": round(time.monotonic() - started, 2)}
+        digest = hash("\n".join(strip_ansi(text).splitlines()[-40:]))
+        if blocked:
+            blocked_since = blocked_since if blocked_since is not None else now
+            stable_since = None
+            if now - blocked_since >= blocked_grace:
+                raise RelayNoReply(
+                    f"{pane_id} is waiting for user input and has not printed {marker(token)}; "
+                    "not waiting out the timeout",
+                    tail=strip_ansi(transport.capture(pane_id, 200)), reason="blocked")
+        elif status == "idle":
+            blocked_since = None
+            if digest != stable_digest:
+                stable_digest, stable_since = digest, now
+            grace = idle_grace if began else unstarted_grace
+            if stable_since is not None and now - stable_since >= grace:
+                why = ("finished without printing" if began
+                       else "never started a turn and did not print")
+                raise RelayNoReply(
+                    f"{pane_id} {why} {marker(token)}; pane tail carries its last output",
+                    tail=strip_ansi(transport.capture(pane_id, 200)),
+                    reason="idle" if began else "unstarted")
+        else:
+            blocked_since = None
+            stable_since = None
+            stable_digest = None
     raise RelayTimeout(
         f"timed out after {timeout}s waiting for {pane_id} to print {marker(token)}",
-        tail=strip_ansi(transport.capture(pane_id, 60)),
+        tail=strip_ansi(transport.capture(pane_id, 200)),
     )
