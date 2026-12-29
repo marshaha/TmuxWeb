@@ -88,7 +88,18 @@ extension APIClient {
     // MARK: - home
 
     func home() async throws -> HomeResponse {
-        try await twSend(try twRequest("/api/home"))
+        try await twSend(try twRequest("/api/home", query: [URLQueryItem(name: "activity", value: "true")]))
+    }
+
+    func readHomeCard(id: String) async throws -> HomeCard {
+        try await twSend(try twRequest("/api/home/cards/\(Self.encodePaneId(id))"))
+    }
+
+    func changeHomeCards(ids: [String], undo: String?) async throws -> HomeCardChange {
+        if let undo {
+            return try await twSend(try twRequest("/api/home/cards/undo", method: "POST", jsonBody: ["undo": undo]))
+        }
+        return try await twSend(try twRequest("/api/home/cards/clear", method: "POST", jsonBody: ["ids": ids]))
     }
 
     func addFavorite(pane: String, note: String = "", title: String = "") async throws {
@@ -148,6 +159,7 @@ struct HomeResponse: Decodable {
     var favorites: [HomeFavorite]?
     var recent: [HomeRecent]?
     var cards: [HomeCard]?
+    var activity: [HomeActivity]?
     var stats: HomeStats?
 }
 
@@ -246,7 +258,41 @@ struct HomeRecent: Decodable, Identifiable, Hashable {
     }
 }
 
+struct HomeCardChange: Decodable {
+    let undo: String?
+}
+
+struct HomeActivity: Decodable, Identifiable {
+    struct Member: Decodable, Identifiable {
+        let id, ref, status, title, host: String
+    }
+    let id: String
+    let name: String?
+    let ids: [String]
+    let members: [Member]?
+    let busy, needs, alerts: Int?
+
+    var caption: String {
+        guard let members else { return "\(ids.count) 次提醒" }
+        var parts = ["\(members.count) 个会话"]
+        if let needs, needs > 0 { parts.append("\(needs) 待回答") }
+        if let busy, busy > 0 { parts.append("\(busy) 运行中") }
+        if !ids.isEmpty { parts.append("\(ids.count) 条动态") }
+        if let alerts, alerts > 0 { parts.append("\(alerts) 提醒") }
+        return parts.joined(separator: " · ")
+    }
+}
+
 struct HomeCard: Decodable, Identifiable, Hashable {
+    struct Checklist: Decodable, Hashable {
+        let done, total: Int
+        let next: String?
+    }
+    var progress: Checklist?
+    var truncated: Bool?
+    var kindLabel: String {
+        ["result": "成果", "alert": "提醒", "link": "链接"][kind ?? ""] ?? "笔记"
+    }
     var id: String
     var title: String?
     var body: String?
@@ -256,7 +302,7 @@ struct HomeCard: Decodable, Identifiable, Hashable {
     var updatedAt: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, title, body, kind
+        case id, title, body, kind, truncated, progress
         case paneId = "pane_id"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
@@ -266,6 +312,8 @@ struct HomeCard: Decodable, Identifiable, Hashable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.flexibleString(forKey: .id) ?? UUID().uuidString
         title = c.flexibleString(forKey: .title)
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated)
+        progress = try c.decodeIfPresent(Checklist.self, forKey: .progress)
         body = c.flexibleString(forKey: .body)
         paneId = c.flexibleString(forKey: .paneId)
         kind = c.flexibleString(forKey: .kind)

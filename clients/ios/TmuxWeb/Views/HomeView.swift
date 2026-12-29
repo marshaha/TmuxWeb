@@ -52,9 +52,9 @@ struct HomeView: View {
                     .listRowBackground(Color.clear)
                 }
             }
+            cardsSection
             favoritesSection
             recentSection
-            cardsSection
         }
         .navigationTitle("主页")
         .navigationBarTitleDisplayMode(.inline)
@@ -70,6 +70,30 @@ struct HomeView: View {
         }
         .sheet(isPresented: $showingNewCard) {
             NewCardView(api: api) { await load() }
+        }
+        .sheet(item: $selectedCard) { card in
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(card.title ?? "动态").font(.title2.bold())
+                        cardProgress(card)
+                        MarkdownView(text: card.body ?? "")
+                        if let pane = card.paneId, !pane.isEmpty {
+                            Button("打开会话") {
+                                selectedCard = nil
+                                open(pane)
+                            }.buttonStyle(.bordered)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding()
+                }
+                .navigationTitle(card.kindLabel)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { selectedCard = nil }
+                    }
+                }
+            }
         }
         .listSectionSpacing(16)
         .contentMargins(.bottom, 96, for: .scrollContent)
@@ -106,7 +130,9 @@ struct HomeView: View {
         out = out.replacingOccurrences(
             of: "\\[([^\\]]+)\\]\\([^)]*\\)", with: "$1",
             options: .regularExpression)
-        return out
+        return out.replacingOccurrences(of: "[x] ", with: "✓ ")
+            .replacingOccurrences(of: "[X] ", with: "✓ ")
+            .replacingOccurrences(of: "[ ] ", with: "○ ")
     }
 
     @ViewBuilder
@@ -185,50 +211,163 @@ struct HomeView: View {
         }
     }
 
+    @State private var expandedGroups: Set<String> = []
+    @State private var selectedCard: HomeCard?
+    @State private var undoToken: String?
+    @State private var changingCards = false
+    @State private var loadID = UUID()
+
     @ViewBuilder
     private var cardsSection: some View {
         let cards = home?.cards ?? []
+        let index = Dictionary(cards.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         Section {
+            if let token = undoToken {
+                HStack {
+                    Text("已清空卡片").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("撤销") { Task { await changeCards(ids: [], undo: token) } }
+                        .disabled(changingCards)
+                }
+                .task(id: token) {
+                    try? await Task.sleep(for: .seconds(15))
+                    if !Task.isCancelled && undoToken == token { undoToken = nil }
+                }
+            }
             if cardsOpen {
-            if cards.isEmpty {
-                Text("暂无卡片").foregroundStyle(.secondary)
-            }
-            ForEach(cards) { card in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Text(card.title ?? "无标题")
-                            .font(.system(size: 15, weight: .medium))
-                            .lineLimit(1)
-                        if let kind = card.kind, !kind.isEmpty {
-                            Text(kind)
-                                .font(.caption2)
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(.quaternary, in: Capsule())
-                        }
-                        Spacer()
-                        if let paneId = card.paneId, !paneId.isEmpty {
-                            Button("打开") { open(paneId) }
-                                .font(.caption)
-                        }
+                if let groups = home?.activity, !groups.isEmpty {
+                    ForEach(groups) { group in
+                        activityGroup(group, index: index)
                     }
-                    if let body = card.body, !body.isEmpty {
-                        Text(Self.plainPreview(body)).font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(3)
-                    }
+                } else if cards.isEmpty {
+                    Text("暂无动态").foregroundStyle(.secondary)
+                } else {
+                    ForEach(cards) { card in cardRow(card) }
                 }
-                .swipeActions(edge: .trailing) {
-                    Button(role: .destructive) {
-                        Task { await deleteCard(card) }
-                    } label: {
-                        Label("删除", systemImage: "trash")
-                    }
-                }
-            }
             }
         } header: {
-            sectionHeader("卡片", count: cards.count, open: $cardsOpen)
+            HStack(spacing: 8) {
+                sectionHeader("动态", count: home?.activity?.count ?? cards.count, open: $cardsOpen)
+                if home?.activity != nil && !cards.isEmpty {
+                    Button {
+                        let ids = cards.map(\.id)
+                        Task { await changeCards(ids: ids, undo: nil) }
+                    } label: {
+                        Label("清空卡片", systemImage: "trash")
+                            .font(.footnote).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(changingCards)
+                    .layoutPriority(1)
+                }
+            }
         }
+    }
+
+    @ViewBuilder
+    private func activityGroup(_ group: HomeActivity, index: [String: HomeCard]) -> some View {
+        let posts = group.ids.compactMap { index[$0] }
+        if group.members == nil, posts.count == 1, let first = posts.first {
+            cardRow(first)
+        } else {
+            DisclosureGroup(isExpanded: Binding(
+                get: { expandedGroups.contains(group.id) },
+                set: { open in
+                    if open { expandedGroups.insert(group.id) }
+                    else { expandedGroups.remove(group.id) }
+                }
+            )) {
+                ForEach(group.members ?? []) { member in
+                    Button { open(member.id) } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(member.title).lineLimit(1)
+                                Text([member.host, member.ref].filter { !$0.isEmpty }.joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Spacer()
+                            Text(member.label).font(.caption).foregroundStyle(member.tint)
+                                .fixedSize()
+                        }
+                    }.buttonStyle(.plain)
+                }
+                ForEach(posts) { card in cardRow(card, compact: true) }
+            } label: {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: group.name == nil ? "bell" : "folder")
+                        .foregroundStyle(group.name == nil ? Color.orange : Color.accentColor)
+                        .frame(width: 34, height: 34)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 11))
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(group.name ?? posts.first?.title ?? "提醒").font(.headline).lineLimit(2)
+                        Text(group.caption).font(.caption).foregroundStyle(.secondary)
+                        if let first = posts.first {
+                            Text(group.name == nil ? Self.plainPreview(first.body ?? "") : (first.title ?? ""))
+                                .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                            cardProgress(first)
+                        } else if let active = group.members?.first, ["needs", "busy"].contains(active.status) {
+                            Text(active.title).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                }.padding(.vertical, 5)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func cardProgress(_ card: HomeCard) -> some View {
+        if let progress = card.progress, progress.total > 0 {
+            HStack {
+                ProgressView(value: Double(progress.done), total: Double(progress.total)).tint(.green)
+                Text("清单 \(progress.done)/\(progress.total)").font(.caption).foregroundStyle(.secondary)
+                    .fixedSize()
+            }
+            if let next = progress.next, !next.isEmpty {
+                Text("下一步 · \(Self.plainPreview(next))").font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+            }
+        }
+    }
+
+    private func cardRow(_ card: HomeCard, compact: Bool = false) -> some View {
+        Button {
+            Task {
+                do {
+                    if card.truncated == true { selectedCard = try await api.readHomeCard(id: card.id) }
+                    else { selectedCard = card }
+                } catch { self.error = error.localizedDescription }
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(card.kindLabel)
+                    if let stamp = card.createdAt.flatMap({ Double($0) }) {
+                        Text(Self.relativeTime(stamp))
+                    }
+                }.font(.caption).foregroundStyle(.secondary)
+                Text(card.title ?? "无标题").font(.body.weight(.medium)).lineLimit(2)
+                if !compact { cardProgress(card) }
+                if let body = card.body, !body.isEmpty {
+                    Text(Self.plainPreview(body)).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .swipeActions {
+            Button(role: .destructive) { Task { await deleteCard(card) } } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
+    }
+
+    private func changeCards(ids: [String], undo: String?) async {
+        guard !changingCards else { return }
+        changingCards = true
+        defer { changingCards = false }
+        do {
+            let result = try await api.changeHomeCards(ids: ids, undo: undo)
+            undoToken = result.undo
+            await load()
+        } catch { self.error = error.localizedDescription }
     }
 
     // MARK: - actions
@@ -241,7 +380,11 @@ struct HomeView: View {
 
     private func load() async {
         do {
-            home = try await api.home()
+            let id = UUID()
+            loadID = id
+            let result = try await api.home()
+            guard loadID == id else { return }
+            home = result
             error = nil
         } catch {
             self.error = error.localizedDescription
@@ -403,5 +546,17 @@ private struct NewCardView: View {
             }
             busy = false
         }
+    }
+}
+
+private extension HomeActivity.Member {
+    var label: String {
+        ["needs": "待回答", "busy": "运行中", "idle": "空闲", "offline": "离线"][status] ?? "未知"
+    }
+
+    var tint: Color {
+        if status == "needs" { return .orange }
+        if status == "busy" { return .green }
+        return .secondary
     }
 }

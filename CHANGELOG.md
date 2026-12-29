@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.218.0
+
+- Web 和 iOS 主页按项目展开会话与进度，重复提醒合并展示。支持一键清空全部已发布卡片并撤销，新到的动态不会被误删。
+
 ## 0.217.1
 
 - 修 CI：test_ios_debug_server 的 swiftc 编译清单漏 SplashQuoteLogic.swift（0.213.2 起 main.swift 引用），与 test_ios_focus_logic 清单对齐。

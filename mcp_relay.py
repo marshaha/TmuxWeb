@@ -991,7 +991,7 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
                     "title": {"type": "string", "minLength": 1, "maxLength": 200},
                     "body": {"type": "string", "maxLength": 20000,
                              "description": ("markdown - rendered on the card (bold, lists, code, links, "
-                                             "tables); the card shows about 6 lines and clicking it opens the "
+                                             "tables). Use - [x] and - [ ] for progress. Set pane to group updates by project. Clicking opens the "
                                              "full text, so lead with the conclusion")},
                     "pane": {"type": "string", "description": "optional pane target this card belongs to, e.g. \"%12\""},
                     "kind": {"type": "string", "enum": ["note", "result", "alert", "link"], "default": "note"},

@@ -181,7 +181,7 @@ class HomeBoardTests(unittest.TestCase):
 
     def test_the_board_is_painted_from_a_local_snapshot(self):
         page = self.client.get("/home").text
-        for marker in ("tmux-home-cache-v1", "readCache", "writeCache", "slimBoard",
+        for marker in ("tmux-home-cache-v2", "readCache", "writeCache", "slimBoard",
                        "stale-note", "skel", "显示缓存"):
             self.assertIn(marker, page)
 
@@ -952,6 +952,27 @@ class HomeBoardTests(unittest.TestCase):
         self.assertEqual(result["hosts"][0]["hostname"], "10.0.0.55")
 
     # ------------------------------------------------------------------ cards
+    def test_home_activity_snapshot_clear_and_undo(self):
+        path = "/api/home/cards"
+        body = "full text" * 300
+        first = self.client.post(path, json=dict(title="Task",body=body,kind="alert")).json()
+        latest = self.client.post(path, json=dict(title="Task",kind="alert")).json()
+        view = self.client.get("/api/home?activity=true").json()
+        self.assertTrue(view["cards"][1]["truncated"])
+        self.assertEqual(self.client.get(path+"/"+first["id"]).json()["body"],body)
+        ids = [latest["id"], first["id"]]
+        self.assertEqual(view["activity"][0]["ids"],ids)
+        self.assertEqual(self.client.post(path+"/clear",json={"ids":[]}).status_code,422)
+        with TestClient(self.client.app) as anonymous:
+            self.assertEqual(anonymous.post(path+"/clear",json={"ids":ids}).status_code,401)
+        cleared = self.client.post(path+"/clear",json={"ids":ids}).json()
+        self.assertEqual(cleared["removed"],2)
+        self.assertEqual(self.client.get(path).json()["cards"],[])
+        self.assertEqual(self.client.post(path+"/undo",json={"undo":"0"*32}).status_code,409)
+        restored = self.client.post(path+"/undo",json={"undo":cleared["undo"]}).json()
+        self.assertEqual(restored,{"restored":2})
+        self.assertEqual(self.client.get(path).json()["cards"],[latest,first])
+
     def test_cards_can_be_published_read_and_removed(self):
         created = self.client.post("/api/home/cards", json={
             "title": "构建完成", "body": "apk 已出包", "pane": "%4", "kind": "result",

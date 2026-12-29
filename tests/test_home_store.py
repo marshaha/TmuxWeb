@@ -100,5 +100,45 @@ class HomeStoreTests(unittest.TestCase):
         self.assertEqual(len(self.store.cards(limit=500)), 200)
 
 
+class HomeActivityTests(unittest.TestCase):
+    def test_project_groups_and_alerts(self):
+        from tmuxweb import home_activity
+        store = HomeStore(":memory:")
+        self.addCleanup(store.close)
+        for pane in ("%4", "child~%6"):
+            store.assign_project(pane, "A")
+        store.create_project("B")
+        store.update_memberships("%4", add=["B"], remove=[])
+        store.add_card("Notice", "first", "", "alert")
+        store.add_card("Notice", "second", "", "alert")
+        store.add_card("Notice", "", "%9", "alert")
+        post = store.add_card("Milestone", "- [x] done\n- [ ] next\n~~~\n- [x] sample\n~~~", "#24")
+        cards = store.cards()
+        states = {"%4":dict(handle="#24",status="busy"),
+                  "child~%6":dict(handle="old#6",status="busy",needs_input=True)}
+        groups = home_activity.build(cards, store.project_snapshot(), states, {}, [])
+        self.assertEqual(len(groups),4)
+        self.assertEqual([g["ids"] for g in groups[:2]], [[post["id"]]]*2)
+        self.assertEqual((groups[0]["busy"],groups[0]["needs"]),(1,1))
+        self.assertEqual(groups[0]["members"][0]["ref"],"old#6")
+        self.assertEqual(cards[0]["progress"], {"done":1,"total":2,"next":"next"})
+        self.assertEqual([len(g["ids"]) for g in groups[2:]], [1,2])
+
+    def test_bulk_clear_only_removes_displayed_snapshot(self):
+        store = HomeStore(":memory:")
+        self.addCleanup(store.close)
+        for i in range(200):
+            store.add_card("Reminder", str(i), kind="alert")
+        ids = [card["id"] for card in store.cards(200)]
+        fresh = store.add_card("New")
+        deleted = store.clear_cards(ids)
+        self.assertEqual(deleted["removed"],199)
+        self.assertEqual(store.cards(),[fresh])
+        self.assertEqual(store.undo_clear(deleted["undo"]),{"restored":199})
+        self.assertEqual(len(store.cards(200)),200)
+        with self.assertRaises(ValueError):
+            store.undo_clear(deleted["undo"])
+
+
 if __name__ == "__main__":
     unittest.main()

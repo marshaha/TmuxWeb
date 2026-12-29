@@ -66,7 +66,8 @@ import file_browser
 import relay_device
 from tmuxweb import host_relay, relay_receipts
 from tmuxweb import mcp_file_grants
-from tmuxweb.home_store import HomeStore
+from tmuxweb import home_activity
+from tmuxweb.home_store import HomeStore, MAX_CARDS
 import mcp_relay
 from tmuxweb import shared_chats
 from html import escape as html_escape
@@ -2330,6 +2331,14 @@ AGENT_PREVIEW_CHARS = 6000
 
 class HomeFavoriteTitleRequest(BaseModel):
     title: str = Field(default="", max_length=200)
+
+
+class HomeClearRequest(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=MAX_CARDS)
+
+
+class HomeUndoRequest(BaseModel):
+    undo: str = Field(pattern=r"^[a-f0-9]{32}$")
 
 
 class HomeCardRequest(BaseModel):
@@ -12334,7 +12343,7 @@ def create_app(
             merged["status"] = "offline"
         return merged
 
-    async def build_home_payload() -> dict:
+    async def build_home_payload(activity=False) -> dict:
         started = time.time()
         phases: dict[str, float] = {}
         favorites = await asyncio.to_thread(home.favorites)
@@ -12399,7 +12408,7 @@ def create_app(
                 slots[futures[future]] = with_cached_preview(row["pane_id"], home_entry_skeleton(row))
                 future.add_done_callback(lambda fut, pane=row["pane_id"]: collect_home_entry(fut, pane))
         phases["wait"] = time.time() - wait_t0
-        cards = await asyncio.to_thread(home.cards)
+        cards = await asyncio.to_thread(home.cards, MAX_CARDS if activity else 60)
         phases["cards"] = time.time() - started - sum(phases.values())
         # counters may lag a few seconds; the favourites above are always live
         states = await asyncio.to_thread(pane_states_cached, 0.4, 30.0)
@@ -12431,7 +12440,13 @@ def create_app(
                 "status": state.get("status") or ("unknown" if pane else "offline"),
                 "online": bool(state or pane),
             })
+        extra = {}
+        if activity:
+            projects = await asyncio.to_thread(home.project_snapshot)
+            extra["activity"] = await asyncio.to_thread(
+                home_activity.build, cards, projects, by_id, known, favorites)
         return {
+            **extra,
             "favorites": [entry for entry in slots if isinstance(entry, dict)],
             "recent": recent,
             "cards": cards,
@@ -12446,9 +12461,9 @@ def create_app(
         }
 
     @app.get("/api/home")
-    async def home_board(request: Request):
+    async def home_board(request: Request, activity: bool = False):
         require_auth(request)
-        return await build_home_payload()
+        return await build_home_payload(activity)
 
     @app.get("/api/home/recent")
     async def home_recent(request: Request, limit: int = 8):
@@ -12915,6 +12930,30 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return card
+
+    @app.get("/api/home/cards/{card_id}")
+    async def read_home_card(request: Request, card_id: str):
+        require_auth(request)
+        card = await asyncio.to_thread(home.card, card_id)
+        if not card:
+            raise HTTPException(404, "卡片已被删除")
+        return card
+
+    @app.post("/api/home/cards/clear")
+    async def clear_home_cards(request: Request, payload: HomeClearRequest):
+        require_auth(request)
+        result = await asyncio.to_thread(home.clear_cards, payload.ids)
+        if result.get("undo"):
+            asyncio.get_running_loop().call_later(20, home.forget_clear, result["undo"])
+        return result
+
+    @app.post("/api/home/cards/undo")
+    async def restore_home_cards(request: Request, payload: HomeUndoRequest):
+        require_auth(request)
+        try:
+            return await asyncio.to_thread(home.undo_clear, payload.undo)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.delete("/api/home/cards/{card_id}")
     async def delete_home_card(request: Request, card_id: str):

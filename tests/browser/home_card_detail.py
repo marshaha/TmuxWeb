@@ -24,7 +24,24 @@ def main():
                 page = browser.new_page(viewport={"width":width,"height":844},
                                         has_touch=width==390, service_workers="block")
                 writes = []
+                import time
+                stamp = int(time.time())-120
+                member = dict(id="%4",status="busy",host="Studio",title="打包与验证",ref="#24")
+                members = [member, dict(member,id="node~%2",ref="old#2",title="Update " + "a"*100,status="needs")]
+                project = dict(id="project:Client", name="移动客户端", members=members, needs=1, busy=1, alerts=0)
+                milestone = dict(card, id="progress", title="已完成构建，等待真机验收", pane_id="%4",
+                                 progress=dict(done=2,total=3,next="真机测试"),created_at=stamp,body="- [x] 编译\n- [x] 签名\n- [ ] 真机测试")
+                alerts = [dict(card, id=str(i), kind="alert", title="定时任务重试",created_at=stamp-i*300,
+                               body="等待构建节点恢复后重试。") for i in range(199)]
+                cards = [milestone, *alerts]
+                snapshot = {"stats":{"panes":24,"busy":3,"idle":21,"favorites":1,"cards":200},
+                            "favorites":[dict(pane="%4",title="构建与回归",provider="codex",status="busy",
+                                              preview=dict(text="正在运行回归测试",role="assistant"))],
+                            "recent":[dict(pane="%4",title="构建与回归",host="Studio",status="busy",visited_at=stamp)],
+                            "cards":cards, "activity":[dict(project,ids=["progress"]),dict(id="alert",ids=[a["id"] for a in alerts])]}
+                response_board = {"stats":{"panes":2},"cards":[card]}
                 def route(request):
+                    nonlocal response_board
                     path = urlsplit(request.request.url).path
                     if path == "/home" or path.startswith("/assets/"):
                         if path not in static:
@@ -35,7 +52,15 @@ def main():
                     if request.request.method != "GET":
                         writes.append((request.request.method, path))
                     if path == "/api/home":
-                        return request.fulfill(json={"stats":{"panes":0}, "cards":[card]})
+                        return request.fulfill(json=response_board)
+                    if path == "/api/home/cards/clear":
+                        assert request.request.post_data_json == {"ids":[item["id"] for item in cards]}
+                        response_board = dict(snapshot,cards=[],activity=[dict(project,ids=[])])
+                        return request.fulfill(json={"undo":"sample","removed":200})
+                    if path == "/api/home/cards/undo":
+                        assert request.request.post_data_json == {"undo":"sample"}
+                        response_board = snapshot
+                        return request.fulfill(json={"restored":200})
                     return request.fulfill(json={"hosts":[], "panes":[], "cards":[], "items":[], "prefs":{}})
 
                 page.route("**/*",route)
@@ -62,6 +87,32 @@ def main():
                 expect(drawer).to_be_hidden()
                 expect(page.locator("#pd-backdrop")).to_be_hidden()
                 assert not writes, writes
+                response_board = snapshot
+                page.reload()
+                project_el = page.locator('#cards details').first
+                expect(page.locator('#cards details')).to_have_count(2)
+                expect(project_el.locator("progress")).to_have_attribute("value","2")
+                expect(project_el.locator("summary")).to_contain_text("下一步 · 真机测试")
+                project_el.locator("summary").click()
+                expect(project_el.locator(".member")).to_have_count(2)
+                expect(project_el.locator(".member").last).to_have_attribute("href","/?pane=node~%252")
+                assert page.locator("#cards [data-card]").count()==1
+                assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+                assert page.locator("#board button:visible").evaluate_all(
+                    "buttons=>buttons.every(b=>b.scrollWidth<=b.clientWidth+1 && b.scrollHeight<=b.clientHeight+1)")
+                page.evaluate("load()")
+                expect(project_el.locator(".member").first).to_be_visible()
+                page.locator('#cards details').last.locator("summary").press("Enter")
+                expect(page.locator("#cards [data-card]")).to_have_count(9)
+                page.locator(".feed-more").click()
+                expect(page.locator("#cards [data-card]")).to_have_count(25)
+                page.locator("#clear-cards").click()
+                expect(page.locator("#clear-cards")).to_be_hidden()
+                expect(page.locator("#cards details")).to_have_count(1)
+                expect(page.locator("#favorites .card")).to_have_count(1)
+                page.locator("#undo-clear").click()
+                expect(page.locator("#cards details")).to_have_count(2)
+                assert writes == [("POST","/api/home/cards/clear"),("POST","/api/home/cards/undo")],writes
                 page.close()
                 print(f"{width}px pass", flush=True)
             browser.close()

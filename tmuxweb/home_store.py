@@ -46,6 +46,7 @@ class HomeStore:
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._undo = None
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -641,3 +642,38 @@ class HomeStore:
             cursor = self._conn.execute("DELETE FROM cards WHERE id = ?", (card_id,))
             self._conn.commit()
             return cursor.rowcount > 0
+
+    def clear_cards(self, ids):
+        """Delete only the snapshot the user saw, preserving concurrent publications."""
+        if not ids or len(ids) > MAX_CARDS:
+            raise ValueError("Invalid card selection")
+        marks = ",".join("?" for _ in ids)
+        with self._lock:
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                rows = self._conn.execute(
+                    f"SELECT * FROM cards WHERE id IN ({marks}) ORDER BY created_at DESC", ids).fetchall()
+                self._conn.execute(f"DELETE FROM cards WHERE id IN ({marks})", ids)
+            if not rows:
+                return {"removed": 0}
+            token = uuid.uuid4().hex
+            self._undo = (token, time.monotonic()+20, rows)
+            return {"removed": len(rows), "undo": token}
+
+    def forget_clear(self, token):
+        with self._lock:
+            if self._undo and self._undo[0] == token:
+                self._undo = None
+
+    def undo_clear(self, token):
+        with self._lock:
+            if not self._undo or self._undo[0] != token or self._undo[1] < time.monotonic():
+                raise ValueError("已无法撤销，请刷新动态")
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                available = MAX_CARDS - self._conn.execute("SELECT count(*) FROM cards").fetchone()[0]
+                rows = self._undo[2][:max(available, 0)]
+                self._conn.executemany("""INSERT INTO cards(id,title,body,pane_id,kind,created_at,updated_at)
+                    VALUES (:id,:title,:body,:pane_id,:kind,:created_at,:updated_at)""", rows)
+            self._undo = None
+            return {"restored": len(rows)}

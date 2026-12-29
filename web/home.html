@@ -230,6 +230,109 @@
     /* iOS zooms the page when a field under 16px takes focus and never zooms back out */
     @media(max-width:760px){input,textarea,select{font-size:16px!important}}
   .create-project-link{color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:5px 8px;font-size:12px;max-width:100%;overflow-wrap:anywhere;text-decoration:none}
+  /* Home uses the workspace width, including when the sidebar is resized. */
+  .content{container-type:inline-size}
+  header.top{background:color-mix(in srgb,var(--surface) 92%,transparent);gap:16px}
+  header.top .brand{display:flex;align-items:baseline;gap:9px}
+  header.top .brand b{font-size:16px;letter-spacing:-.025em}
+  header.top .brand span{font-size:12px;color:var(--muted)}
+  header.top .search{max-width:440px;margin-left:auto}
+  main{padding:clamp(12px,2.6cqi,34px);max-width:1160px}
+  .stats{gap:6px 18px;align-items:center;margin:0 0 18px;padding-bottom:14px;border-bottom:1px solid var(--line)}
+  .stat{background:none;border:0;padding:0;align-items:center;gap:5px}
+  .stat b{font-variant-numeric:tabular-nums;font-size:16px}
+  .stat.hot::before,.member i{content:"";width:7px;height:7px;flex:none;border-radius:50%;background:var(--green)}
+  #board{display:grid;gap:24px;grid-template-columns:minmax(0,1fr) minmax(245px,29%);align-items:start}
+  #board>*{min-width:0}
+  #board h2{margin:0;font-size:16px;letter-spacing:0;color:var(--ink)}
+  #board .count{border:none;background:var(--bubble);font:500 12px system-ui;color:var(--muted)}
+  .feed-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+  .quick h2{min-height:36px}
+  .quick .grid{display:flex;flex-direction:column;margin:12px 0 22px;gap:8px}
+  .quick .card{gap:5px;padding:11px 13px}
+  .quick .preview{-webkit-line-clamp:2}
+  .quick .card-foot{display:none}
+  .quick .card-top{flex-wrap:wrap}
+  .quick .empty{background:none;border:none;padding:6px 0;text-align:left;font-size:12px}
+  .quick .empty b{color:var(--muted)}
+  .quick .kind{max-width:100%;overflow-wrap:anywhere}
+  .quick .card-meta{color:var(--muted)}
+  #clear-cards,.feed-more,#undo-clear{display:inline-flex;align-items:center;justify-content:center;gap:5px;
+    font:inherit;font-size:13px;font-weight:500;color:var(--muted);background:transparent;cursor:pointer;
+    min-height:36px;border:0;border-radius:10px;padding:5px 9px;max-width:100%;overflow-wrap:anywhere}
+  #clear-cards:hover{background:color-mix(in srgb,var(--danger) 9%,transparent);color:var(--danger)}
+  #clear-cards:disabled{cursor:wait;opacity:.6}
+  #clear-cards[hidden],#clear-result[hidden]{display:none}
+  #clear-result{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 10px 5px 14px;
+    border:1px solid var(--line);background:var(--surface);border-radius:13px;margin-bottom:12px;font-size:13px}
+  #undo-clear{color:var(--accent);font-weight:650;flex:none}
+  #cards,.feed-body{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+  .feed-group,.activity-card{background:var(--card);border:1px solid var(--line);border-radius:16px;min-width:0}
+  .feed-group{overflow:clip}
+  .feed-group>summary{list-style:none;display:flex;gap:12px;align-items:flex-start;cursor:pointer;
+    border-radius:inherit;padding:16px;transition:background .15s}
+  .feed-group>summary::-webkit-details-marker{display:none}
+  .feed-group>summary:hover,.member:hover,.feed-more:hover{background:var(--card-hover)}
+  .feed-copy{min-width:0;display:flex;flex:1;flex-direction:column;gap:6px}
+  .feed-copy>strong{font-size:15px;line-height:1.35;overflow-wrap:anywhere}
+  .feed-caption{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+  .feed-caption .running{color:var(--green);font-weight:600}
+  .feed-caption .attention{color:var(--danger);font-weight:600}
+  .feed-desc{font-size:13px;line-height:1.5;color:var(--muted);overflow-wrap:anywhere;
+    display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .feed-icon{color:var(--accent);display:grid;place-items:center;flex:none;width:36px;height:36px;border-radius:12px;
+    background:color-mix(in srgb,currentColor 11%,transparent)}
+  .feed-icon.alert{color:var(--danger)}
+  .feed-icon.result{color:var(--green)}
+  .feed-icon.project{color:var(--ink);background:color-mix(in srgb,#648aed 18%,var(--card))}
+  .feed-icon .ico{width:20px;height:20px}
+  .feed-arrow{flex:none;color:var(--muted);margin-top:3px;transform:rotate(180deg)}
+  details[open]>summary .feed-arrow{transform:rotate(270deg)}
+  .feed-body{border-top:1px solid var(--line);padding:8px 14px 12px;gap:0}
+  .member{padding:9px 4px;display:flex;align-items:center;gap:10px;text-decoration:none;min-width:0;border-radius:9px}
+  .member i{background:var(--faint)}
+  .member i.busy{background:var(--green)}
+  .member i.needs{background:var(--danger)}
+  .member b{display:block;font-size:13px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .member small{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+  .member>small{flex:none}
+  .member .feed-copy{gap:2px}
+  .meter{display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+  .meter progress{flex:1;min-width:50px;max-width:100%;height:6px;border:0;appearance:none;border-radius:6px;
+    overflow:hidden;background:var(--bubble);accent-color:var(--green)}
+  .meter progress::-webkit-progress-bar{background:var(--bubble)}
+  .meter progress::-webkit-progress-value{background:var(--green);border-radius:6px}
+  .activity-card{padding:13px 16px;display:flex;align-items:flex-start;gap:12px;cursor:pointer}
+  .activity-card .card-title{display:block;cursor:pointer;border:0;text-align:left;background:none;color:inherit;
+    font:inherit;font-weight:600;overflow-wrap:anywhere;padding:0}
+  .activity-card .card-btn{width:34px;height:34px}
+  .activity-card .card-btn:hover{color:var(--danger)}
+  .activity-card .card-body{max-height:8em;overflow-wrap:anywhere}
+  .feed-body .activity-card{border:none;border-radius:0;padding:10px 0;gap:9px}
+  .feed-body .activity-card:not(:first-child){border-top:1px solid var(--line)}
+  .feed-body .feed-icon{width:26px;height:26px;border-radius:8px}
+  .feed-body .feed-icon .ico{width:15px;height:15px}
+  .feed-body .feed-desc{-webkit-line-clamp:1}
+  .feed-more{width:100%;color:var(--accent)}
+  #cards summary:focus-visible{outline-offset:-3px}
+  #cards :focus-visible,#clear-cards:focus-visible,#undo-clear:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  @container (max-width:760px){
+    #board{grid-template-columns:minmax(0,1fr);gap:18px}
+    .quick .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr))}
+  }
+  @container (max-width:500px){
+    header.top{gap:7px}
+    header.top .brand span{display:none}
+    header.top .search{max-width:none;flex-basis:100%}
+    .stats{justify-content:space-between;gap:7px;margin-bottom:10px;padding-bottom:10px}
+    .stat{flex-direction:column;gap:0;min-width:34px}
+    .stat.hot::before{display:none}
+    .activity-card,.feed-group>summary{gap:10px;padding:13px 12px}
+    .feed-icon{width:32px;height:32px;border-radius:10px}
+    .feed-body{padding:5px 10px 10px}
+    .feed-head{margin-bottom:8px}
+    #clear-cards,#undo-clear{min-height:42px}
+  }
   </style>
 <link rel="stylesheet" href="/assets/theme.css">
 <script src="/assets/theme.js"></script>
@@ -238,6 +341,8 @@
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
   <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v4M15 3v4M6.2 7h11.6v4.2a5.8 5.8 0 0 1-11.6 0Z"/><path d="M12 17.2V21"/></symbol>
   <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 4.6 2.4 5 5.5.8-4 3.9.9 5.5-4.8-2.6-4.8 2.6.9-5.5-4-3.9 5.5-.8z"/></symbol>
   <symbol id="i-home" viewBox="0 0 24 24"><path d="M4.5 10.6 12 4.4l7.5 6.2V19a1.4 1.4 0 0 1-1.4 1.4H6a1.4 1.4 0 0 1-1.5-1.4z"/><path d="M9.7 20.4v-6h4.6v6"/></symbol>
@@ -287,20 +392,28 @@
   <div class="content">
 <header class="top">
   <button class="icon-btn" id="side-open" title="显示会话列表" aria-label="显示会话列表" hidden><svg class="ico"><use href="#i-menu"/></svg></button>
-  <div class="brand"><b>TmuxWeb 主页</b><span>收藏的会话 · 看板 · 搜索</span></div>
-  <label class="search"><svg class="ico"><use href="#i-search"/></svg><input id="q" type="search" maxlength="256" placeholder="搜索会话和消息 · 空格分词、双引号精确、* 按顺序" title="空格分词，双引号精确，* 按顺序，re: 使用正则" spellcheck="false" autocomplete="off"></label>
+  <div class="brand"><b>TmuxWeb 主页</b><span>项目与会话</span></div>
+  <label class="search"><svg class="ico"><use href="#i-search"/></svg><input id="q" type="search" maxlength="256" placeholder="搜索会话、消息和动态" title="空格分词，双引号精确，* 按顺序，re: 使用正则" spellcheck="false" autocomplete="off"></label>
 </header>
 
 <main>
   <div class="stats" id="stats"></div>
 
   <div id="board">
+    <section aria-labelledby="feed-heading">
+      <div class="feed-head">
+        <h2 id="feed-heading">动态 <span class="count" id="card-count">0</span></h2>
+        <button id="clear-cards" type="button" hidden title="清空所有看板卡片，保留项目和会话"><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg>清空卡片</button>
+      </div>
+      <div id="clear-result" hidden><span id="clear-label" role="status"></span><button id="undo-clear" type="button">撤销</button></div>
+      <div id="cards"></div>
+    </section>
+    <div class="quick">
     <h2>收藏 <span class="count" id="fav-count">0</span></h2>
     <div class="grid" id="favorites"></div>
     <h2>最近访问 <span class="count" id="recent-count">0</span></h2>
     <div class="grid" id="recent"></div>
-    <h2>看板卡片 <span class="count" id="card-count">0</span></h2>
-    <div class="grid" id="cards"></div>
+    </div>
   </div>
   <div id="results"></div>
 </main>
@@ -360,10 +473,10 @@
 <script src="/assets/shell.js"></script>
 <script>
   const $=id=>document.getElementById(id);
-  const state={board:null,favorites:new Set(),query:'',timer:null,seq:0,hosts:[],states:new Map(),stale:false};
+  const state={board:null,favorites:new Set(),query:'',timer:null,seq:0,hosts:[],states:new Map(),stale:false,detailClick:0};
   // The board is painted from this snapshot on the way back from the console, so
   // navigation feels instant; the live answer replaces it a moment later.
-  const CACHE_KEY='tmux-home-cache-v1';
+  const CACHE_KEY='tmux-home-cache-v2';
   const CACHE_TEXT=length=>String(length||'').slice(0,600);
   function slimBoard(board){
     const slim=entry=>({...entry,
@@ -372,7 +485,7 @@
     return {...board,
       favorites:(board.favorites||[]).slice(0,40).map(slim),
       recent:(board.recent||[]).slice(0,4),
-      cards:(board.cards||[]).slice(0,40).map(card=>({...card,body:CACHE_TEXT(card.body)}))};
+      cards:(board.cards||[]).map(card=>({...card,body:CACHE_TEXT(card.body),truncated:card.truncated||card.body?.length>600}))};
   }
   function readCache(){
     try{
@@ -408,10 +521,10 @@
   function toast(text){const el=$('toast');el.textContent=text;el.classList.add('show');clearTimeout(state.toastTimer);state.toastTimer=setTimeout(()=>el.classList.remove('show'),2200);}
   async function api(url,opts={}){const r=await fetch(url,opts);if(r.status===401){location='/login';throw new Error('登录已失效');}if(!r.ok){let d={};try{d=await r.json()}catch{}throw new Error(d.detail||`HTTP ${r.status}`);}return r.json();}
   function ago(ts){if(!ts)return '';const seconds=(Date.now()/1000)-Number(ts);if(!isFinite(seconds)||seconds<0)return '';if(seconds<60)return '刚刚';if(seconds<3600)return `${Math.floor(seconds/60)} 分钟前`;if(seconds<86400)return `${Math.floor(seconds/3600)} 小时前`;return `${Math.floor(seconds/86400)} 天前`;}
-  const STATE_TEXT={busy:'busy',idle:'idle',unknown:'未知',offline:'离线'};
+  const STATE_TEXT={busy:'运行中',idle:'空闲',unknown:'未知',offline:'离线'};
   function stateBadge(status,waiting){
     const key=STATE_TEXT[status]?status:'unknown';
-    const label=waiting&&key==='busy'?'思考中…':STATE_TEXT[key]||key;
+    const label=waiting&&key==='busy'?'运行中':STATE_TEXT[key]||key;
     return `<span class="state ${key}"><i></i>${esc(label)}</span>`;
   }
   function consoleUrl(pane){return `/?pane=${encodeURIComponent(pane)}`;}
@@ -432,9 +545,12 @@
     });
   }
 
+  let loadVersion=0;
   async function load(){
+    const version=++loadVersion;
     try{
-      const board=await api('/api/home');
+      const board=await api('/api/home?activity=true');
+      if(version!==loadVersion)return;
       state.board=board;
       refreshPreviewEntries();
       state.favorites=new Set((board.favorites||[]).map(f=>f.pane));
@@ -457,9 +573,9 @@
     const known=(stats.panes||0)>0;
     const show=value=>known?`${value||0}`:'—';
     $('stats').innerHTML=[
-      [show(stats.panes),'panes'], [show(stats.busy),'busy'], [show(stats.idle),'idle'],
-      [`${stats.favorites||0}`,'收藏'], [`${stats.cards||0}`,'看板卡片'],
-    ].map(([value,label])=>`<div class="stat${label==='busy'&&value!=='0'&&value!=='—'?' hot':''}"><b>${esc(value)}</b><span>${esc(label)}</span></div>`).join('')
+      [show(stats.panes),'会话'], [show(stats.busy),'运行中'], [show(stats.idle),'空闲'],
+      [`${stats.favorites||0}`,'收藏'], [`${stats.cards||0}`,'卡片'],
+    ].map(([value,label])=>`<div class="stat${label==='运行中'&&value!=='0'&&value!=='—'?' hot':''}"><b>${esc(value)}</b><span>${esc(label)}</span></div>`).join('')
       +(state.stale?'<div class="stale-note">显示缓存，正在更新…</div>':'');
     if(!known&&!state.retryTimer){state.retryTimer=setTimeout(()=>{state.retryTimer=null;load();},4000);}
 
@@ -471,11 +587,7 @@
     $('recent-count').textContent=`${recent.length}`;
     $('recent').innerHTML=recent.length?recent.map(recentCard).join(''):'<div class="empty"><b>还没有访问记录</b>打开任意 pane 后，最近的 4 个会出现在这里。</div>';
 
-    const cards=board.cards||[];
-    $('card-count').textContent=`${cards.length}`;
-    $('cards').innerHTML=cards.length?cards.map(cardHtml).join(''):'<div class="empty"><b>看板是空的</b>在任意 agent pane 里让模型调用 MCP 工具 publish_home_card，就能把结论贴到这里。</div>';
-    // 卡片正文是 markdown：里面贴的视频链接也变成播放器（不点只取元信息）
-    if(window.TmuxVideo)window.TmuxVideo.enhance($('cards'));
+    renderFeed(board);
   }
 
   function card(favorite){
@@ -509,17 +621,154 @@
     </article>`;
   }
 
-  function cardHtml(card){
-    return `<article class="card" data-card="${esc(card.id)}" ${card.pane_id?`data-open="${esc(card.pane_id)}"`:''}>
-      <div class="card-top"><span class="kind ${esc(card.kind)}">${esc(card.kind)}</span>
-        <span class="card-meta" style="margin-left:auto">${esc(ago(card.created_at))}</span>
-        <button class="card-btn" data-del="${esc(card.id)}" title="删除卡片" aria-label="删除卡片"><svg class="ico"><use href="#i-trash"/></svg></button>
+  const activityIcon=(id,kind)=>`<span class="feed-icon ${kind}" aria-hidden="true"><svg class="ico"><use href="#i-${id}"/></svg></span>`;
+  const kindLabels={result:'成果',alert:'提醒',note:'笔记',link:'链接'};
+  const activityTime=ts=>ts?`<time data-time="${esc(ts)}" title="${esc(new Date(ts*1000).toLocaleString())}">${esc(ago(ts))}</time>`:'';
+  function meter(progress){
+    if(!progress?.total)return '';
+    return `<span class="meter"><progress aria-label="清单完成进度" value="${progress.done}" max="${progress.total}"></progress>清单 ${progress.done} / ${progress.total}</span>`;
+  }
+
+  function cardHtml(card,compact=false){
+    const kind=Object.hasOwn(kindLabels,card.kind)?card.kind:'note';
+    const rich=!compact&&!card.truncated&&window.mdCard;
+    const excerpt=plainText((card.body||'').slice(0,300)).replace(/\[[xX]\] /g,'✓ ').replace(/\[ \] /g,'○ ');
+    return `<article class="activity-card" data-card="${esc(card.id)}">
+      ${activityIcon(({result:'check',alert:'bell',link:'expand',note:'pencil'})[kind],kind)}
+      <div class="feed-copy">
+        <div class="feed-caption"><span>${kindLabels[kind]}</span>${activityTime(card.created_at)}
+          ${card.pane_id?`<span> ${esc(card.ref||card.pane_id)}</span>`:''}</div>
+        <button class="card-title" type="button">${esc(card.title)}</button>
+         ${compact?'':meter(card.progress)}
+        ${!card.body?'':rich?`<div class="card-body md">${window.mdCard(card.body)}</div>`
+          :`<div class="feed-desc">${esc(excerpt)}</div>`}
       </div>
-      <div class="card-title">${esc(card.title)}</div>
-      ${card.body?`<div class="card-body md">${window.mdCard(card.body)}</div>`:''}
-      <div class="card-foot"><span class="grow">${esc(card.pane_id||'来自 MCP')}</span></div>
+      <button class="card-btn" data-del="${esc(card.id)}" title="删除卡片" aria-label="删除卡片"><svg class="ico"><use href="#i-trash"/></svg></button>
     </article>`;
   }
+
+  function memberHtml(member){
+    const status=({needs:'待回答',busy:'运行中',idle:'空闲',offline:'离线'})[member.status]||'未知';
+    return `<a class="member" href="${esc(consoleUrl(member.id))}"><i class="${esc(member.status)}"></i>
+      <span class="feed-copy"><b>${esc(member.title)}</b><small>${esc([member.host,member.ref].filter(Boolean).join(' · '))}</small></span>
+      <small>${status}</small></a>`;
+  }
+
+  function groupHtml(group){
+    const first=state.posts.get(group.ids[0]);
+    const project=!!group.members;
+    if(!project&&group.ids.length===1)return first?cardHtml(first):'';
+    if(!project&&!first)return '';
+    const members=group.members||[];
+    const active=members.find(m=>m.status==='needs'||m.status==='busy');
+    const line=project?(first?.title||active?.title):plainText(first.body||'').slice(0,180);
+    const step=first?.progress?.next;
+    const meta=project?`<span>${members.length} 个会话</span>
+          ${group.needs?`<span class="attention">${group.needs} 待回答</span>`:''}
+          ${group.busy?`<span class="running">${group.busy} 运行中</span>`:''}
+          ${group.ids.length?`<span>${group.ids.length} 条动态</span>`:''}
+          ${group.alerts?`<span>${group.alerts} 提醒</span>`:''}`:
+          `<span class="attention">${group.ids.length} 次提醒</span>`;
+    return `<details class="feed-group" data-group="${esc(group.id)}">
+      <summary>${project?activityIcon('folder','project'):activityIcon('bell','alert')}
+        <span class="feed-copy"><strong>${esc(group.name||first.title)}</strong>
+          <span class="feed-caption">${meta}${activityTime(first?.created_at)}</span>
+          ${line?`<span class="feed-desc">${esc(line)}</span>`:''}
+          ${meter(first?.progress)}
+          ${step?`<span class="feed-desc">下一步 · ${esc(plainText(step))}</span>`:''}
+        </span><svg class="ico feed-arrow" aria-hidden="true"><use href="#i-collapse"/></svg>
+      </summary>
+      <div class="feed-body"></div>
+    </details>`;
+  }
+
+  function fillGroup(el,limit=8){
+    const group=state.groups.get(el.dataset.group);
+    if(!group)return;
+    const posts=group.ids.map(id=>state.posts.get(id)).filter(Boolean);
+    el.dataset.limit=limit;
+    el.querySelector('.feed-body').innerHTML=(group.members||[]).map(memberHtml).join('')
+      +posts.slice(0,limit).map(post=>cardHtml(post,true)).join('')
+      +(posts.length>limit?`<button class="feed-more" type="button">查看更早动态 · 还有 ${posts.length-limit} 条</button>`:'');
+  }
+  const feed=$('cards');
+  feed.addEventListener('toggle',event=>{
+    if(event.target.matches('details[data-group][open]')&&!event.target.dataset.limit)fillGroup(event.target);
+  },true);
+  feed.addEventListener('click',event=>{
+    if(event.target.closest('#older-posts')){
+      const index=state.feedLimit;
+      state.feedLimit+=16;
+      state.feedKey=null;
+      renderFeed(state.board);
+      feed.children[index]?.querySelector('summary,.card-title')?.focus({preventScroll:true});
+      return;
+    }
+    const more=event.target.closest('.feed-more');
+    if(more){
+      const el=more.closest('details'),limit=Number(el.dataset.limit);
+      fillGroup(el,limit+16);
+      el.querySelectorAll('.card-title')[limit]?.focus({preventScroll:true});
+    }
+  });
+
+  function renderFeed(board){
+    const cards=board.cards||[];
+
+    $('clear-cards').hidden=!cards.length||state.stale||!board.activity;
+    const groups=board.activity||cards.map(card=>({id:card.id,ids:[card.id]}));
+    $('card-count').textContent=groups.length;
+    state.feedLimit??=16;
+    const fingerprint=JSON.stringify([groups,cards.map(c=>[c.id,c.ref]),!!window.mdCard,!!state.stale]);
+    for(const stamp of feed.querySelectorAll('time[data-time]'))stamp.textContent=ago(stamp.dataset.time);
+    if(state.feedKey===fingerprint)return;
+    const opened=new Map([...feed.querySelectorAll('details[open]')].map(el=>[el.dataset.group,el.dataset.limit]));
+    const focused=document.activeElement?.closest('summary')?.parentElement.dataset.group;
+    state.posts=new Map(cards.map(card=>[card.id,card]));
+    state.groups=new Map(groups.map(group=>[group.id,group]));
+    feed.innerHTML=groups.length?groups.slice(0,state.feedLimit).map(groupHtml).join('')
+      +(groups.length>state.feedLimit?`<button type="button" class="feed-more" id="older-posts">更多动态 · 还有 ${groups.length-state.feedLimit} 条</button>`:''):
+      '<div class="empty"><b>暂无动态</b>加入项目，或通过 publish_home_card 发布进展。</div>';
+    for(const el of feed.querySelectorAll('details')){
+      const key=el.dataset.group;
+      if(opened.has(key)){el.open=true;fillGroup(el,Number(opened.get(key))||8);}
+      if(key===focused)el.querySelector('summary').focus({preventScroll:true});
+    }
+    state.feedKey=fingerprint;
+    if(window.TmuxVideo)window.TmuxVideo.enhance($('cards'));
+  }
+
+  async function changeCards(action,payload){
+    if(state.changing)return;
+    state.changing=true;
+    $('clear-cards').disabled=$('undo-clear').disabled=true;
+    try{
+      const result=await api('/api/home/cards/'+action,{method:'POST',
+        headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+      clearTimeout(state.undoTimer);
+      $('clear-result').hidden=!result.undo;
+      if(result.undo){
+        state.undo=result.undo;
+        $('clear-label').textContent=`已清空 ${result.removed} 张卡片`;
+        state.undoTimer=setTimeout(()=>{$('clear-result').hidden=true;state.undo=null;},15000);
+      }else if(action==='undo')toast(`已恢复 ${result.restored} 张卡片`);
+      if(action==='clear'){
+        const removed=new Set(payload.ids);
+        const board=state.board;
+        board.cards=board.cards.filter(card=>!removed.has(card.id));
+        board.stats={...board.stats,cards:board.cards.length};
+        board.activity=board.activity.map(group=>({...group,ids:group.ids.filter(id=>!removed.has(id)),
+          alerts:group.ids.filter(id=>!removed.has(id)&&state.posts.get(id)?.kind==='alert').length}))
+          .filter(group=>group.members||group.ids.length);
+        render();
+        writeCache();
+      }
+      await load();
+    }catch(err){toast(err.message);}
+    finally{state.changing=false;$('clear-cards').disabled=$('undo-clear').disabled=false;}
+  }
+  $('clear-cards').onclick=()=>changeCards('clear',{ids:[...state.posts.keys()]});
+  $('undo-clear').onclick=()=>changeCards('undo',{undo:state.undo});
 
   async function search(){
     const query=state.query.trim();
@@ -579,6 +828,7 @@
   }
 
   document.addEventListener('click',async event=>{
+    const click=++state.detailClick;
     const unfav=event.target.closest('[data-unfav]');
     if(unfav){
       event.preventDefault();event.stopPropagation();
@@ -609,12 +859,20 @@
     const detail=event.target.closest('[data-card]');
     if(detail){
       event.preventDefault();
-      const card=window.TmuxHomeCardDetail
+      let card=window.TmuxHomeCardDetail
         ?TmuxHomeCardDetail.findCard(state.board&&state.board.cards||[],detail.dataset.card)
         :null;
+      if(card?.truncated){
+        try{
+          const full=await api('/api/home/cards/'+encodeURIComponent(card.id));
+          if(click!==state.detailClick||!state.posts.has(card.id))return;
+          card={...card,body:full.body};
+        }catch(err){toast(err.message);return;}
+      }
       if(card){
         TmuxHomeCardDetail.openDetail(document,card,{
           mdCard:value=>window.mdCard(value),consoleUrl,formatTime:ago});
+        window.TmuxVideo?.enhance($('pd-text'));
       }
       return;
     }
