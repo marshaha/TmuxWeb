@@ -4078,16 +4078,31 @@ struct MessageRow: View, Equatable {
     private var isUser: Bool { message.role == "user" }
 }
 
+/// Pane Chat upload chip: tap opens the shared
+/// FilePreviewView (image/md/html/pdf/video/text preview +
+/// download in its toolbar, same as Files/RelatedFiles);
+/// long-press shares directly.
 struct AttachmentChip: View {
     let client: APIClient
     let pane: Pane
     let name: String
     @State private var thumb: UIImage?
-    @State private var fullImage: UIImage?
-    @State private var shareURL: URL?
-    @State private var showFull = false
+    @State private var sheetItem: SheetItem?
     @State private var loading = false
     @State private var error: String?
+
+    // One sheet only: two .sheet modifiers on one view
+    // conflict and one silently never presents.
+    private enum SheetItem: Identifiable {
+        case preview
+        case share(URL)
+        var id: String {
+            switch self {
+            case .preview: return "preview"
+            case .share(let url): return "share:" + url.path
+            }
+        }
+    }
 
     private var isImage: Bool {
         ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif"]
@@ -4096,7 +4111,7 @@ struct AttachmentChip: View {
 
     var body: some View {
         Button {
-            Task { await open() }
+            sheetItem = .preview
         } label: {
             HStack(spacing: 6) {
                 if let thumb {
@@ -4112,7 +4127,11 @@ struct AttachmentChip: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 44, height: 44)
                 }
-                Text(name).font(.caption).lineLimit(1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(name).font(.caption).lineLimit(1)
+                    Text("点击预览")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
@@ -4120,7 +4139,7 @@ struct AttachmentChip: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(isImage ? "图片 \(name)，点击放大" : "附件 \(name)，点击下载")
+        .accessibilityLabel("附件 \(name)，点击预览")
         .contextMenu {
             Button {
                 Task { await share() }
@@ -4133,14 +4152,22 @@ struct AttachmentChip: View {
                   let data = try? await client.uploadThumb(pane: pane, name: name) else { return }
             thumb = ImageDecode.downsampled(data)
         }
-        .fullScreenCover(isPresented: $showFull) {
-            if let fullImage {
-                FullScreenImageView(image: fullImage, title: name, shareURL: shareURL)
+        .sheet(item: $sheetItem) { item in
+            switch item {
+            case .preview:
+                FilePreviewView(
+                    client: client,
+                    entry: FileEntry(name: name, path: name),
+                    dataLoader: {
+                        try await client.uploadData(pane: pane, name: name)
+                    },
+                    downloadLoader: {
+                        try await client.downloadUpload(pane: pane, name: name)
+                    })
+            case .share(let url):
+                ShareSheet(url: url)
+                    .presentationDetents([.large])
             }
-        }
-        .sheet(item: $shareItem) { item in
-            ShareSheet(url: item.url)
-            .presentationDetents([.large])
         }
         .alert("无法打开", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("好") { error = nil }
@@ -4149,46 +4176,16 @@ struct AttachmentChip: View {
         }
     }
 
-    @State private var shareItem: ShareFileItem?
-
-    private func open() async {
-        if isImage {
-            if fullImage == nil {
-                loading = true
-                defer { loading = false }
-                do {
-                    let data = try await client.uploadData(pane: pane, name: name)
-                    guard let image = ImageDecode.downsampled(data) else {
-                        error = "图片无法解码：\(name)"
-                        return
-                    }
-                    fullImage = image
-                    shareURL = try? await client.downloadUpload(pane: pane, name: name)
-                } catch {
-                    self.error = error.localizedDescription
-                    return
-                }
-            }
-            showFull = true
-        } else {
-            await share()
-        }
-    }
-
     private func share() async {
         loading = true
         defer { loading = false }
         do {
-            shareItem = ShareFileItem(url: try await client.downloadUpload(pane: pane, name: name))
+            sheetItem = .share(
+                try await client.downloadUpload(pane: pane, name: name))
         } catch {
             self.error = error.localizedDescription
         }
     }
-}
-
-private struct ShareFileItem: Identifiable {
-    let url: URL
-    var id: String { url.path }
 }
 
 private struct ShareSheet: UIViewControllerRepresentable {
