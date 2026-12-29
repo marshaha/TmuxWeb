@@ -247,6 +247,7 @@ final class TranslationStore: ObservableObject {
                       url: String, key: String, model: String,
                       prompts: TranslatePrompts,
                       engine: String, harness: String,
+                      freeProvider: String,
                       preferences newPrefs: TranslatePrefs) async throws
         -> TranslateOptions {
         guard options.revision == revision else {
@@ -279,6 +280,7 @@ final class TranslationStore: ObservableObject {
             || trimmedPrompts != options.prompts
             || engine != options.engine
             || trimmedHarness != options.harness
+            || freeProvider != options.freeProvider
         if !changed && !options.ready
             && (newPrefs.incoming || newPrefs.outgoing) {
             throw TranslationError.message(engine == "harness"
@@ -291,7 +293,8 @@ final class TranslationStore: ObservableObject {
                     revision: options.revision, preferences: newPrefs,
                     custom: custom, url: trimmedURL, key: trimmedKey,
                     model: trimmedModel, prompts: trimmedPrompts,
-                    engine: engine, harness: trimmedHarness)
+                    engine: engine, harness: trimmedHarness,
+                    freeProvider: freeProvider)
                 try apply(revision: saved.revision,
                           configured: saved.configured,
                           preferences: saved.preferences,
