@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.213.4
+
+- 修 iOS 插件列表 WorkBuddy 名称错行（尾字母 y 被挤到第二行）：名称单行优先布局，齿轮行隐藏列表箭头。
+- 关闭/开启插件后主机列表立即刷新（iOS 侧边栏、Web shell/console），不再等 20 秒轮询或重启才消失/出现；WorkBuddy 账户添加/改名/删除/登录后主机行同步即时跟随。
+
 ## 0.213.3
 
 - 修 iOS 编译错误：chatAttachmentData 缺 return（#614 exit 65）。

@@ -72,7 +72,13 @@ struct WorkBuddySettingsView: View {
             ForEach(accounts) { account in
                 WorkBuddyAccountSection(
                     api: api, account: account,
-                    onChanged: { await load() })
+                    onChanged: {
+                        await load()
+                        // Account renamed/deleted/logged in:
+                        // its sidebar host row follows at once.
+                        NotificationCenter.default.post(
+                            name: .hostsChanged, object: nil)
+                    })
             }
             Section {
                 TextField("新账户名称（可空）", text: $newAccountName)
@@ -123,6 +129,8 @@ struct WorkBuddySettingsView: View {
             newAccountName = ""
             AppLog.log("workbuddy", "account added")
             await load()
+            NotificationCenter.default.post(
+                name: .hostsChanged, object: nil)
         } catch {
             self.error = error.localizedDescription
         }

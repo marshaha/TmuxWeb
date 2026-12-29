@@ -798,6 +798,9 @@
       }
       // 侧栏自己的星和"最近"里的星是同一份收藏，谁点了都要同步
       window.addEventListener('tmuxweb:favorites', () => loadFavorites().catch(() => {}));
+      // Plugin toggled in settings: its chat host rows must
+      // appear/vanish at once, not at the 20s sweep.
+      document.addEventListener('tmuxweb:plugins-changed', () => loadHosts());
       loadHosts();
       setInterval(() => { if (!document.hidden) loadHosts(); }, 20000);
       setInterval(() => { if (!document.hidden) refreshStates(); }, 10000);

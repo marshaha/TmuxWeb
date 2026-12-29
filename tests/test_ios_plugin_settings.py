@@ -84,6 +84,35 @@ class PluginNativeSettingsTest(unittest.TestCase):
         web = (ROOT / "web/assets/workbuddy-settings.js").read_text()
         self.assertIn("'X-Tmuxweb-Workbuddy': 'page'", web)
 
+    def test_plugin_name_never_wraps_mid_word(self):
+        # "WorkBuddy" broke its trailing "y" onto a second
+        # line beside version + 官方 + gear + toggle.
+        row = self.admin.split("Text(plugin.displayName", 1)[1]
+        row = row.split("Spacer", 1)[0]
+        self.assertIn(".lineLimit(1)", row)
+        self.assertIn(".layoutPriority(1)", row)
+        self.assertIn("navigationLinkIndicatorVisibility(.hidden)",
+                      self.admin)
+
+    def test_plugin_toggle_refreshes_host_list_immediately(self):
+        # Closing a chat plugin left its account rows in the
+        # sidebar until the 20s poll / an app restart.
+        self.assertIn("name: .hostsChanged", self.admin)
+        root = (IOS / "Views/RootView.swift").read_text()
+        self.assertIn("static let hostsChanged", root)
+        self.assertIn("for: .hostsChanged", root)
+        # Account add/rename/delete/login follow at once too.
+        self.assertIn("name: .hostsChanged", self.page)
+        # Web surfaces reload hosts on the same event.
+        shell = (ROOT / "web/assets/shell.js").read_text()
+        self.assertIn(
+            "addEventListener('tmuxweb:plugins-changed', () => loadHosts())",
+            shell)
+        console = (ROOT / "web/assets/console-app.js").read_text()
+        self.assertIn(
+            "addEventListener('tmuxweb:plugins-changed',()=>loadPanes())",
+            console)
+
     def test_plugin_row_decodes_settings(self):
         self.assertIn("PluginNativeSettings", self.api_admin)
         self.assertIn("var settings: PluginNativeSettings?",
