@@ -575,6 +575,20 @@ check(try! JSONDecoder().decode([AccountProfile].self,
       "accounts: profile list round-trips JSON")
 
 
+// Splash quote duration: default 3s, 0 = off, clamped so a
+// stored value can never trap the user; badge counts 3-2-1.
+check(SplashQuoteLogic.defaultSeconds == 3, "splash: default 3s")
+check(!SplashQuoteLogic.shouldShow(0), "splash: 0 disables")
+check(SplashQuoteLogic.shouldShow(3), "splash: 3 shows")
+check(SplashQuoteLogic.clamped(-5) == 0
+      && SplashQuoteLogic.clamped(999) == SplashQuoteLogic.maxSeconds,
+      "splash: clamped both ends")
+check(SplashQuoteLogic.badgeSeconds(remaining: 2.9) == 3
+      && SplashQuoteLogic.badgeSeconds(remaining: 2.0) == 2
+      && SplashQuoteLogic.badgeSeconds(remaining: 0.01) == 1,
+      "splash: badge rounds up, never 0")
+
+
 if failures > 0 {
     print("\(failures) FAILURES")
     exit(1)

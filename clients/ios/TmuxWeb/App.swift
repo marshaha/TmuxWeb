@@ -10,6 +10,9 @@ struct TmuxWebApp: App {
             RootView()
                 .environment(model)
                 .onOpenURL { model.handle(url: $0) }
+                // Launch quote splash: overlay only, the
+                // root loads underneath in parallel.
+                .overlay { SplashQuoteView() }
         }
     }
 }
