@@ -4,11 +4,11 @@
  *   TmuxRecents.setHosts(hosts) / setStates(map) / markActive(paneIds) / refresh()
  *
  * 三处侧栏只有「点了之后干什么」不一样：控制台切到那个会话，多窗口把它加成一格，
- * 主页跳到控制台。其余（清单、钉子、收藏、改名、高度、折叠）全在这里，别再各写一份。
+ * 主页跳到控制台。其余（清单、钉子、收藏、改名、筛选）全在这里，别再各写一份。
  */
 (() => {
-  const H_KEY = 'tmux-recent-h', FOLD_KEY = 'tmux-recent-fold';
-  const H_DEFAULT = 0.4, H_MIN = 0.15, H_MAX = 0.75, MAX_ROWS = 8;
+  const MAX_ROWS = 20;
+  const VIEW_KEY = 'tmuxweb.recentSidebar';
 
   const $ = id => document.getElementById(id);
   const esc = value => String(value ?? '').replace(/[&<>"']/g, ch =>
@@ -59,55 +59,28 @@
   }
 
   const state = {
-    entries: [], hosts: [], states: new Map(), favorites: new Set(),
-    hooks: {}, block: null, list: null, signature: '', lastAt: 0,
-    renaming: null, drag: null, suppressClickAt: 0, mounted: false,
+    entries: [], inventory: new Map(), projects: new Map(), states: new Map(), favorites: new Set(),
+    hooks: {}, block: null, list: null, signature: '', visible: false, loaded: false, error: false,
+    renaming: null, active: new Set(), suppressClickAt: 0, mounted: false,
   };
 
-  // ---------------------------------------------------------------- storage
-  const readNumber = (key, fallback, min, max) => {
-    try {
-      const value = Number(localStorage.getItem(key));
-      if (Number.isFinite(value) && value >= min && value <= max) return value;
-    } catch {}
-    return fallback;
-  };
+  function paneById(id) { return state.inventory.get(id); }
 
-  function applyRatio(ratio) {
-    if (!state.block) return;
-    const clamped = Math.min(H_MAX, Math.max(H_MIN, ratio));
-    state.block.style.setProperty('--recent-h', `${(clamped * 100).toFixed(2)}%`);
-  }
-
-  function folderState() {
-    try { return localStorage.getItem(FOLD_KEY) === '1'; } catch { return false; }
-  }
-
-  function setFolded(on, persist) {
-    if (!state.block) return;
-    const was = state.block.classList.contains('collapsed');
-    state.block.classList.toggle('collapsed', !!on);
-    // 折叠期间浏览器记着滚动位置，展开后会把固定区推出视野——看起来像"钉子没了"
-    if (!on && was && state.list) state.list.scrollTop = 0;
-    const button = $('recent-fold');
-    if (button) {
-      button.setAttribute('aria-expanded', on ? 'false' : 'true');
-      const title = on ? '展开最近' : '折叠最近';
-      button.title = title;
-      button.setAttribute('aria-label', title);
+  // Reuse the host-scoped Bot catalog and the project map used by the tree.
+  // A regular state sweep never starts a lookup.
+  const requested = new Map();
+  function loadBotNames() {
+    if (!state.visible || !window.TmuxBotSidebar?.chatNames) return;
+    const ids = new Set(), now = Date.now();
+    for (const entry of state.entries) {
+      const found = paneById(entry.pane);
+      if (!found?.pane.bot_chat || now - (requested.get(found.host.id) || 0) < 30000) continue;
+      ids.add(found.host.id);
+      requested.set(found.host.id, now);
     }
-    if (persist) { try { localStorage.setItem(FOLD_KEY, on ? '1' : '0'); } catch {} }
-  }
-
-  // ---------------------------------------------------------------- lookups
-  function paneById(id) {
-    for (const host of state.hosts) {
-      // native harness chats are listed beside the panes on pages that do not merge them
-      for (const pane of [...(host.panes || []), ...(host.chat_sessions || [])]) {
-        if (pane.id === id) return {pane, host};
-      }
-    }
-    return null;
+    if (ids.size) window.TmuxBotSidebar.chatNames([...ids]).then(render).catch(() => {
+      for (const id of ids) requested.delete(id);
+    });
   }
 
   // 一个 pane 的“人起的名字”：钉子上的 → 收藏处的（没有就空串）
@@ -177,32 +150,46 @@
     })();
 
   // ---------------------------------------------------------------- render
+  function recentRow(entry) {
+    const found = paneById(entry.pane);
+    const {host, pane} = found || {};
+    const chat = pane?.bot_chat;
+    const bot = chat && (window.TmuxBotSidebar?.cachedName?.(host.id,chat) || chat.split('/')[0]);
+    const projects = state.projects.get(entry.pane) || [];
+    const custom = (entry.label || '').trim();
+    const favorite_name = (entry.title || '').trim();
+    const fallback = (pane && displayName(pane, false)) ||
+      pane?.window_name || pane?.session || labelFor(entry.pane) || entry.pane;
+    const label = custom || favorite_name || fallback;
+    const ref = pane?.number ? (pane.prefix || '') + '#' + pane.number : entry.number ? '#' + entry.number : '';
+    const context = found ? [host.name || host.id, pane.session !== label && pane.session].filter(Boolean).join(' · ') : '未连接';
+    return {...entry, label, ref, context, bot, projects};
+  }
+
   function render() {
-    if (!state.block || !state.list) return;
+    if (!state.block) return;
+    state.block.hidden = !state.visible || filesOpen();
+    if (state.block.hidden || state.renaming) return;
+    const terms = window.TmuxSearch.tokens($('recent-search').value);
     const rows = [];
-    let recentCount = 0;
+    let count = 0;
     for (const entry of state.entries) {
-      const known = paneById(entry.pane);
-      if (!known && !entry.pinned) continue;      // 固定项即使主机不在也留着（有记下的名字）
-      if (!entry.pinned) {
-        if (recentCount >= MAX_ROWS) continue;
-        recentCount += 1;
+      const found = paneById(entry.pane);
+      if (!entry.pinned && (!found || ++count > MAX_ROWS)) continue;
+      const row = recentRow(entry);
+      if (terms.length) {
+        const text = [row.label, row.ref, row.context, row.bot, ...row.projects, row.pane,
+          found?.pane.window_name, found?.pane.provider, found?.pane.bot_chat].join(' ').toLowerCase();
+        if (!terms.every(term => window.TmuxSearch.matches(text,term))) continue;
       }
-      const kimi = known?.pane.provider === 'kimi' && !entry.label && !entry.title;
-      rows.push(kimi && /^greeting$/i.test((known.pane.title || '').trim())
-        ? {...entry, title: displayName(known.pane)} : entry);
+      rows.push(row);
     }
-    if (filesOpen() || !rows.length) {
-      state.block.hidden = true;
-      state.list.innerHTML = '';
-      state.signature = '';
-      return;
-    }
-    state.block.hidden = false;
-    const signature = rows.map(row =>
-      `${row.pane}|${row.pinned ? 'p' : ''}|${row.label || ''}|${row.title || ''}|${row.favorite ? 'f' : ''}|${row.label || row.title ? '' : labelFor(row.pane) || ''}`).join(',');
-    // 结构没变时只刷新高亮和圆点：重建会把编辑中的输入框冲掉，也会让双击的第二下打空
-    if (signature === state.signature && state.list.children.length && !state.renaming) {
+    $('recent-state').textContent = state.error ? '最近记录加载失败' : rows.length ? '' :
+      !state.loaded ? '载入中…' : terms.length ? '没有匹配的会话' : '访问过的会话会显示在这里';
+    $('recent-retry').hidden = !state.error;
+    $('recent-clear').disabled = !state.entries.some(row => !row.pinned);
+    const signature = JSON.stringify(rows);
+    if (signature === state.signature) {
       refreshLiveBits();
       return;
     }
@@ -215,17 +202,13 @@
     state.list.innerHTML = pinnedHtml + rest.map(rowHtml).join('');
     state.list.scrollTop = keepScroll;
     refreshLiveBits();
-    if (state.hooks.onNames) state.hooks.onNames();     // 顶栏标题跟着名字走
   }
 
   function refreshLiveBits() {
     for (const row of state.list.querySelectorAll('.recent-row')) {
       const found = paneById(row.dataset.row);
-      if (found?.pane.number) {
-        const ref = row.querySelector('.pane-num');
-        const number = (found.pane.prefix || '') + '#' + found.pane.number;
-        if (ref && ref.textContent !== number) ref.textContent = number;
-      }
+      const when = row.querySelector('.when');
+      if (when) when.textContent = relativeTime(when.dataset.stamp);
       row.querySelector('.dot').className = 'dot ' +
         (found ? (state.states.get(row.dataset.row) || '') : 'offline');
       const star = row.querySelector('[data-star]');
@@ -257,23 +240,22 @@
 
   function rowHtml(entry) {
     const found = paneById(entry.pane);
-    const fallback = found ? labelFor(entry.pane) : entry.pane;
-    // 名字优先级：钉子自己的名字 → 主页收藏处的名字 → 会话/窗口名
-    // （服务端已经把收藏的 title 一起带下来了，钉了但没单独改名的行不会退化成 claude · 0: main · oracle）
-    const custom = (entry.label || '').trim();
-    const favorite_name = (entry.title || '').trim();
-    const label = custom || favorite_name || fallback;
+    const {label, ref, context, bot, projects} = entry;
+    const groups = [
+      ...(bot ? [`<span class="recent-bot">Bot · ${esc(bot)}</span>`] : []),
+      ...projects.map(name => `<span>项目 · ${esc(name)}</span>`),
+    ].join('');
     const status = found ? (state.states.get(entry.pane) || '') : 'offline';
-    const active = entry.pane === state.block.dataset.active ? ' active' : '';
+    const active = state.active.has(entry.pane) ? ' active' : '';
     const on = !!entry.pinned;
     const starred = state.favorites.has(entry.pane);
-    const hint = on ? `${label} · ${entry.pane} · 双击改名` : `${fallback} · ${entry.pane}`;
+    const hint = [label,ref,context,bot,...projects,on && '双击改名'].filter(Boolean).join(' · ');
     return `<div class="recent-row${on ? ' pinned' : ''}${active}" data-row="${esc(entry.pane)}">
       <button class="recent-open" type="button" data-recent="${esc(entry.pane)}" title="${esc(hint)}">
-        <span class="pane-num">${esc(entry.number ? '#' + entry.number : '')}</span>
-        <span class="dot ${esc(status)}"></span>
-        <span class="label">${esc(label)}</span>
-        ${on ? '' : `<span class="when">${relativeTime(entry.visited_at)}</span>`}
+        <span class="recent-heading"><span class="dot ${esc(status)}"></span><span class="label">${esc(label)}</span></span>
+        <span class="recent-context"><span class="pane-num">${esc(ref)}</span><span>${esc(context)}</span>
+          ${on ? '' : `<span class="when" data-stamp="${entry.visited_at}">${relativeTime(entry.visited_at)}</span>`}</span>
+        ${groups ? `<span class="recent-groups">${groups}</span>` : ''}
       </button>
       <button class="recent-act${on ? ' on' : ''}" type="button" data-pin="${esc(entry.pane)}" aria-pressed="${on ? 'true' : 'false'}"
         title="${on ? '取消固定' : '固定到上面'}" aria-label="${on ? '取消固定' : '固定到上面'}">
@@ -293,12 +275,12 @@
   // ---------------------------------------------------------------- data
   let lastAt = 0;
   async function load() {
-    state.renaming = null;
+    if (state.renaming) return;
     lastAt = Date.now();
     const started = lastAt;
     try {
       const [recent, favorites] = await Promise.all([
-        api('/api/home/recent?limit=12'),
+        api('/api/home/recent?limit=' + MAX_ROWS),
         api('/api/home/favorites').catch(() => ({favorites: []})),
       ]);
       state.entries = (recent.recent || []).filter(entry => entry && entry.pane).map(entry => ({
@@ -314,8 +296,13 @@
         typeof item === 'string' ? item : item.pane).filter(Boolean));
       // A chat opened while this list was on its way is not in it yet: keep it on top.
       for (const visit of visits) if (visit.at >= started) placeVisit(visit.pane, visit.stamp);
+      state.loaded = true;
+      state.error = false;
+      loadBotNames();
       render();
+      state.hooks.onNames?.();
     } catch {
+      state.error = true;
       render();
     }
   }
@@ -331,7 +318,7 @@
         ...state.entries.filter(entry => entry.pinned),
         {...(existing || {pane}), pane, visited_at: stamp},
         ...state.entries.filter(entry => !entry.pinned && entry.pane !== pane),
-      ].slice(0, 24);
+      ].slice(0, MAX_ROWS + state.entries.filter(entry => entry.pinned).length);
     }
   }
   async function noteVisit(pane) {
@@ -429,6 +416,7 @@
       current.label = clean;
       if (current.favorite) current.title = clean;   // 只有"主动改名"会让两边同名
       render();
+      state.hooks.onNames?.();
       api(`/api/home/recent/pin/${encodeURIComponent(pane)}`, {
         method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({label: clean}),
       }).then(() => load()).catch(error => { toast(error.message); load(); });
@@ -514,40 +502,30 @@
       if (event.target.closest('.recent-row.pinned')) event.preventDefault();
     });
 
-    $('recent-fold')?.addEventListener('click', () => {
-      setFolded(!state.block.classList.contains('collapsed'), true);
+    $('recent-search').addEventListener('input', () => {
+      state.list.scrollTop = 0;
+      render();
     });
-
-    const grip = $('recent-grip');
-    grip?.addEventListener('pointerdown', event => {
-      if (state.block.hidden || state.block.classList.contains('collapsed')) return;
-      event.preventDefault();
-      const parent = state.block.parentElement;
-      const total = parent ? parent.getBoundingClientRect().height : window.innerHeight;
-      state.drag = {startY: event.clientY, startH: state.block.getBoundingClientRect().height, total};
-      grip.classList.add('dragging');
-      document.body.classList.add('recent-resizing');
-      if (grip.setPointerCapture) grip.setPointerCapture(event.pointerId);
-    });
-    window.addEventListener('pointermove', event => {
-      if (!state.drag) return;
-      const height = state.drag.startH - (event.clientY - state.drag.startY);   // 往上拖 = 变高
-      applyRatio(height / Math.max(1, state.drag.total));
-    });
-    const endDrag = () => {
-      if (!state.drag) return;
-      const ratio = state.block.getBoundingClientRect().height / Math.max(1, state.drag.total);
-      try { localStorage.setItem(H_KEY, String(Math.min(H_MAX, Math.max(H_MIN, ratio)))); } catch {}
-      state.drag = null;
-      grip.classList.remove('dragging');
-      document.body.classList.remove('recent-resizing');
+    $('recent-retry').onclick = load;
+    $('recent-view').onclick = () => {
+      if (filesOpen()) $('files-toggle')?.click();
+      state.visible = true;
+      $('sidebar').classList.add('browsing-recent');
+      $('recent-view').setAttribute('aria-pressed','true');
+      for (const id of ['host-view','project-view','bot-view']) $(id).setAttribute('aria-pressed','false');
+      try { sessionStorage.setItem(VIEW_KEY,'1'); } catch {}
+      render();
+      state.hooks.loadProjects?.();
+      loadBotNames();
     };
-    window.addEventListener('pointerup', endDrag);
-    window.addEventListener('pointercancel', endDrag);
-    grip?.addEventListener('dblclick', () => {
-      applyRatio(H_DEFAULT);
-      try { localStorage.removeItem(H_KEY); } catch {}
-    });
+    for (const id of ['host-view','project-view','bot-view']) $(id).addEventListener('click', () => {
+      if (!state.visible) return;
+      state.visible = false;
+      $('sidebar').classList.remove('browsing-recent');
+      $('recent-view').setAttribute('aria-pressed','false');
+      try { sessionStorage.removeItem(VIEW_KEY); } catch {}
+      render();
+    },true);
 
     $('recent-pin-selected')?.addEventListener('click', () => {
       const pane = state.block.dataset.active;
@@ -585,12 +563,8 @@
     section.hidden = true;
     section.setAttribute('aria-label', '最近的会话');
     section.innerHTML = `
-      <div class="recent-grip" id="recent-grip" role="separator" aria-label="拖动调整最近的高度"
-        title="拖动调整高度，双击恢复 2/5"></div>
       <div class="recent-head">
-        <button class="recent-fold" id="recent-fold" type="button" aria-expanded="true"
-          title="折叠最近" aria-label="折叠最近"><svg class="ico"><use href="#i-chevron"/></svg></button>
-        <span class="recent-title">最近</span>
+        <input type="search" id="recent-search" placeholder="搜索会话、项目或 Bot" aria-label="搜索最近会话、项目或 Bot">
         <span class="recent-tools">
           <button class="recent-clear" id="recent-pin-selected" type="button"
             title="固定当前会话" aria-label="固定当前会话" aria-pressed="false" disabled>
@@ -600,6 +574,8 @@
             <svg class="ico"><use href="#i-close"/></svg></button>
         </span>
       </div>
+      <div class="recent-notice"><span role="status" id="recent-state"></span>
+        <button class="chip-btn" type="button" id="recent-retry" hidden>重试</button></div>
       <div class="recent-list" id="recent-list"></div>`;
     return section;
   }
@@ -607,7 +583,7 @@
   function mount(hooks = {}) {
     if (state.mounted) return window.TmuxRecents;
     const sidebar = document.getElementById(hooks.container || 'sidebar');
-    if (!sidebar) return window.TmuxRecents;
+    if (!sidebar || !$('recent-view') || window.TmuxShare) return window.TmuxRecents;
     ensureIcons();
     state.hooks = hooks;
     const section = markup();
@@ -617,9 +593,10 @@
     sidebar.insertBefore(section, before && before.parentElement === sidebar ? before : null);
     state.block = section;
     state.list = $('recent-list');
-    applyRatio(readNumber(H_KEY, H_DEFAULT, H_MIN, H_MAX));
-    setFolded(folderState(), false);
     bind();
+    let restore = false;
+    try { restore = sessionStorage.getItem(VIEW_KEY) === '1'; } catch {}
+    if (restore && $('bot-panel').hidden) $('recent-view').click();
     load();
     state.mounted = true;
     return window.TmuxRecents;
@@ -638,7 +615,17 @@
         typeof item === 'string' ? item : item.pane).filter(Boolean));
       render();
     },
-    setHosts(hosts) { state.hosts = hosts || []; render(); },
+    setProjects(projects) { state.projects = projects; render(); },
+    setHosts(hosts) {
+      state.inventory.clear();
+      for (const host of hosts || []) {
+        for (const pane of [...(host.panes || []), ...(host.chat_sessions || [])]) {
+          if (!state.inventory.has(pane.id)) state.inventory.set(pane.id, {host, pane});
+        }
+      }
+      loadBotNames();
+      render();
+    },
     setStates(map) {
       state.states = map instanceof Map ? map : new Map(Object.entries(map || {}));
       render();
@@ -646,7 +633,9 @@
     markActive(panes) {
       const list = Array.isArray(panes) ? panes : (panes ? [panes] : []);
       if (!state.block) return;
+      state.active = new Set(list);
       state.block.dataset.active = list[0] || '';
+      if (state.block.hidden) { state.signature = ''; return; }
       for (const row of document.querySelectorAll('.recent-row')) {
         row.classList.toggle('active', list.includes(row.dataset.row));
       }

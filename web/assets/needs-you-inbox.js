@@ -79,7 +79,7 @@
     if (!item.read_at) classes.push('unread');
     if (!item.pane_alive) classes.push('closed');
     const status = !item.pane_alive ? '<span class="inbox-closed">该 pane 已关闭</span>'
-      : (item.resolved_at ? '<span class="inbox-resolved">已解决</span>' : '');
+      : (item.resolved_at ? '<span class="inbox-resolved">已解决</span>' : key ? '<span class="inbox-go">前往处理 ›</span>' : '');
     return '<button type="button" class="' + classes.join(' ') + '"'
       + (key ? ' data-inbox-key="' + esc(key) + '"' : '')
       + ' data-id="' + esc(item.id) + '" data-pane="' + esc(item.pane_id) + '"'
@@ -101,6 +101,8 @@
     const node = badge();
     if (!node) return;
     const n = Number(count) || 0;
+    const trigger = document.getElementById('inbox-button');
+    if (trigger) trigger.title = n ? '待处理 · ' + n + ' 项' : '待办与动态';
     node.hidden = n <= 0;
     node.textContent = n > 99 ? '99+' : String(n);
   }
@@ -394,6 +396,7 @@
     if (!node || opened) return;
     visit++;
     opened = true;
+    document.getElementById('inbox-button')?.setAttribute?.('aria-expanded','true');
     node.hidden = false;
     const shade = backdrop();
     if (shade) shade.hidden = false;
@@ -418,6 +421,7 @@
     if (!opened) return;
     visit++;
     opened = false;
+    document.getElementById('inbox-button')?.setAttribute?.('aria-expanded','false');
     clearTimeout(formRetry);
     pageController?.abort();
     pageController = null;

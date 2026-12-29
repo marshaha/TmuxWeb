@@ -4,7 +4,7 @@
   function mount({api, pane, label, close}) {
     const drawer = $('inbox-drawer'), report = $('task-report');
     const tasks = $('inbox-tasks'), results = $('inbox-results'), note = $('task-status');
-    const feed = new Map();
+    const delegated = $('inbox-delegated'), feed = new Map();
     let view = 'pending', cursor = null, epoch = 0, timer = 0, loading = false;
     let lastTasks = '', lastResults = '', reporting = null;
     const stages = {assigned:'已委派', working:'执行中', delivered:'已交付', failed:'执行失败',review:'待审阅',acknowledged:'已接手，待人工处理',declined:'已拒绝'};
@@ -75,12 +75,19 @@
       if(loading || drawer.hidden || document.hidden)return;
       const serial=epoch, id=pane(); loading=true;
       try {
-        if(view==='pending'){
+        if(view!=='results'){
           const data=await api('/api/relay/tasks');
           if(serial!==epoch || id!==pane())return;
           const rows=(data.items||[]).filter(c=>['assigned','working','review'].includes(c.task_stage) && !['error','timeout'].includes(c.status));
           const key=JSON.stringify([id,rows]);
-          if(key!==lastTasks){tasks.replaceChildren(...rows.map(c=>row(c,false)));lastTasks=key;}
+          if(key!==lastTasks){
+            const reviews = rows.filter(c=>c.task_stage==='review');
+            const active = rows.filter(c=>c.task_stage!=='review');
+            tasks.replaceChildren(...reviews.map(c=>row(c,false)));
+            delegated.replaceChildren(...active.map(c=>row(c,false)));
+            $('inbox-task-empty').hidden=!!active.length;
+            lastTasks=key;
+          }
         }else{
           const data=await api('/api/relay/results'+(cursor===null?'':'?after='+cursor));
           if(serial!==epoch)return;
@@ -97,6 +104,8 @@
     function tab(which){
       view=which; epoch++;loading=false;
       $('inbox-pending-section').hidden=which!=='pending';
+      $('inbox-task-section').hidden=which!=='tasks';
+      drawer.querySelector('.inbox-list').scrollTop=0;
       $('inbox-result-section').hidden=which!=='results';
       for(const btn of drawer.querySelectorAll('[data-inbox-tab]'))btn.setAttribute('aria-pressed',String(btn.dataset.inboxTab===which));
       note.textContent=''; refresh();
@@ -107,7 +116,7 @@
       if(reporting && output && e.submitter)update(reporting,e.submitter.value,output,e.submitter);
     };
     return {
-      open(){clearInterval(timer);tab(view);timer=setInterval(refresh,9000);},
+      open(){clearInterval(timer);tab('pending');timer=setInterval(refresh,9000);},
       close(){epoch++;loading=false;clearInterval(timer);report.hidden=true;reporting=null;},
       refresh
     };

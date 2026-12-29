@@ -451,7 +451,7 @@ class HomeBoardTests(unittest.TestCase):
         self.assertIn("addEventListener('dblclick'", page)
         self.assertIn("480", page)
         # 只更新高亮时不重建行，但正在改名时必须重建（否则输入框被留着或值被冲掉）
-        self.assertIn("&& state.list.children.length && !state.renaming", page)
+        self.assertIn("state.block.hidden || state.renaming", page)
         self.assertIn("state.signature = '';", page)
 
     def test_the_recent_rows_carry_a_pin_and_a_star(self):
@@ -531,28 +531,16 @@ class HomeBoardTests(unittest.TestCase):
         page = self.console_surface()
         self.assertIn(".side-foot{padding:10px 12px calc(10px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left))}", page)
 
-    def test_the_recent_block_has_an_adjustable_height_and_folds(self):
-        """最近这块默认占侧栏 2/5，上边缘可拖，双击回默认；标题行能整个折叠。"""
+    def test_recent_is_a_separate_sidebar_view(self):
         page = self.recent_script()
-        styles = self.recent_styles()
-        self.assertIn('id="recent-grip"', page)
-        self.assertIn('id="recent-fold"', page)
-        self.assertIn("height:var(--recent-h,40%)", styles)
-        self.assertIn("const H_DEFAULT = 0.4", page)      # 2/5
-        self.assertIn("H_MIN = 0.15", page)
-        self.assertIn("H_MAX = 0.75", page)
-        self.assertIn("localStorage.setItem(H_KEY", page)
-        self.assertIn("localStorage.setItem(FOLD_KEY", page)
-        self.assertIn(".recent.collapsed{height:auto", styles)
-        self.assertIn(".recent.collapsed .recent-list{display:none}", styles)
-        # 拖拽是 row-resize，向上拖变高；双击恢复默认
-        self.assertIn("cursor:row-resize", styles)
-        self.assertIn("state.drag.startH - (event.clientY - state.drag.startY)", page)
-        self.assertIn("removeItem(H_KEY)", page)
-        # 手机上把手更高一点，好按住
-        self.assertIn(".recent-grip{top:-8px;height:16px}", styles)
-        # 展开时把列表滚回顶部：折叠期间记住的滚动位置会把固定区推到视野外
-        self.assertIn("if (!on && was && state.list) state.list.scrollTop = 0;", page)
+        for path in ("/", "/home", "/grid"):
+            html = self.client.get(path).text
+            self.assertEqual(html.count('id="recent-view"'), 1)
+            self.assertIn('aria-controls="recent-block"', html)
+        self.assertIn("browsing-recent", page)
+        self.assertIn("recent-search", page)
+        self.assertNotIn("recent-grip", page)
+        self.assertNotIn("recent-fold", page)
         # 最近块会自己补数据（切回标签页/定时），重建时保住滚动位置
         self.assertIn("const keepScroll = state.list.scrollTop;", page)
         self.assertIn("state.list.scrollTop = keepScroll;", page)

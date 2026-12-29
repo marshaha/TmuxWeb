@@ -2684,6 +2684,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const result=await api('/api/pane-projects');
       if(version!==projectRead)return;
       projectMap=new Map(Object.entries(result.memberships||{}));
+      window.TmuxRecents?.setProjects?.(projectMap);
       projectNames=result.names||[];
       if(projectView && expandNewProjects){
         for(const name of ['',...projectNames])state.treeOpen.add('project:'+name);
@@ -2781,6 +2782,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   $('project-view').onclick=()=>setProjectView(true);
   $('host-view').onclick=()=>setProjectView(false);
   function syncProjectTools(){
+    if ($('sidebar').classList.contains('browsing-recent')) return;
     $('project-actions').hidden=!projectView;
     $('host-view').setAttribute('aria-pressed',String(!projectView && $('bot-panel').hidden));
     $('project-view').setAttribute('aria-pressed',String(projectView && $('bot-panel').hidden));
@@ -7421,6 +7423,7 @@ try{localStorage.removeItem('tmux-files-mode');}catch{}syncVisualViewport();if(l
   // 「最近」块现在是三个页面共用的一份实现（assets/recents.js）
   if(window.TmuxRecents){
     TmuxRecents.mount({
+      loadProjects: ensureMentionProjects,
       onPick: openSidebarPane,
       hideWhenFiles: true,
       // 名字先到的是「最近/收藏」，pane 标题后到：任一边更新都重画一次顶栏

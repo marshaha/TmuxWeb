@@ -338,13 +338,14 @@ def sidebar_page(filename, route):
     jump = ('<button type="button" id="workspace-open-jump" class="icon-btn" aria-label="快速切换会话" '
             'aria-haspopup="dialog" title="快速切换会话 (Ctrl+K / Cmd+K)"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24">'
             '<path d="M4 7h14m-4-4 4 4-4 4M20 17H6m4-4-4 4 4 4"/></svg></button>')
-    bell = '<svg class="ico"><use href="#i-bell"/></svg>'
-    inbox = ('<button class="icon-btn inbox-btn" id="inbox-button" aria-label="等你回答收件箱" title="等你回答">'
+    bell = '<svg class="ico" aria-hidden="true"><use href="#i-bell"/></svg><span>待办</span>'
+    inbox = ('<button class="inbox-btn" type="button" id="inbox-button" aria-haspopup="dialog" aria-controls="inbox-drawer" aria-expanded="false" aria-label="等你回答收件箱" title="等你回答">'
              + bell + '<span class="inbox-badge" id="inbox-badge" hidden></span></button>' if console else
-             '<a class="icon-btn" href="/?inbox=1" title="等你回答" aria-label="等你回答收件箱">'+bell+'</a>')
+             '<a class="inbox-btn" href="/?inbox=1" title="等你回答" aria-label="等你回答收件箱">'+bell+'</a>')
+    views = views.replace("<!--INBOX-->", inbox)
     nav = (nav.replace(f'href="{route}" title=', f'href="{route}" aria-current="page" title=', 1)
            .replace('title="多窗口"', 'title="多窗口（几个会话并排）"' if console else 'title="多窗口"')
-           .replace("<!--FILES-->", files if console else jump).replace("<!--INBOX-->", inbox)
+           .replace("<!--FILES-->", files if console else jump)
            .replace("__ACTIONS__", "brand-actions" if console else "side-actions")
            .replace("__REFRESH__", "refresh" if console else "reload")
            .replace("__COLLAPSE__", "sidebar-close" if console else "side-collapse")
@@ -1753,9 +1754,10 @@ class SleepAdoptionRequest(BaseModel):
 
 class SnapshotRequest(BaseModel):
     model_config = {"extra": "forbid", "strict": True}
-    action: Literal["list", "inspect", "save", "plan", "delete", "restore", "configure"]
+    action: Literal["list", "inspect", "save", "plan", "delete", "restore", "configure", "retention"]
     id: str = Field(default="", pattern=r"^(?:[0-9]{13}-[a-f0-9]{10})?$")
     label: str = Field(default="", max_length=64)
+    keep: int | None = Field(default=None, ge=1, le=1000)
     backup: bool = False
     sessions: list[str] = Field(default_factory=list, max_length=1024)
     confirm: bool = False
@@ -1764,6 +1766,10 @@ class SnapshotRequest(BaseModel):
 
     @model_validator(mode="after")
     def check_operation(self):
+        if self.action == "retention" and self.keep is None:
+            raise ValueError("请设置保留份数")
+        if self.keep is not None and self.action not in ("save", "retention"):
+            raise ValueError("该操作不支持保留份数")
         if self.action in ("plan", "restore", "delete") and not self.id:
             raise ValueError("请选择快照")
         if self.action in ("delete", "restore", "configure") and not self.confirm:
@@ -8348,7 +8354,7 @@ def create_app(
         transport, _ = host_transport(host)
         try:
             if isinstance(transport, federation.FedTransport):
-                return await asyncio.to_thread(transport.client.snapshots, payload.model_dump())
+                return await asyncio.to_thread(transport.client.snapshots, payload.model_dump(exclude_none=True))
             runner = None if transport is tmux else transport
             return await asyncio.to_thread(snapshot_transport.run, runner, payload.model_dump())
         except federation.FederationAccessError as exc:
@@ -12952,14 +12958,17 @@ def create_app(
                                                   "request_id": f["request_id"], "created_at": time.time()})
         return page
 
+    async def pending_inbox_count():
+        now = time.monotonic()
+        live = {key: len(result["forms"]) for key, (expires, result) in form_cache.items()
+                if expires > now and key.startswith("%") and result.get("forms")}
+        return await asyncio.to_thread(lambda: inbox_store.open_count(live) + calls_store.review_count())
+
     @app.get("/api/needs-you/inbox/count")
     async def needs_you_inbox_count(request: Request):
         """铃铛上的数字 = 还开着的（真的在等），不是"没点过的历史"。"""
         require_auth(request)
-        now = time.monotonic()
-        live = {key: len(result["forms"]) for key, (expires, result) in form_cache.items()
-                if expires > now and key.startswith("%") and result.get("forms")}
-        open_count = await asyncio.to_thread(lambda: inbox_store.open_count(live) + calls_store.review_count())
+        open_count = await pending_inbox_count()
         unread = await asyncio.to_thread(inbox_store.unread_count)
         return {"count": open_count, "open": open_count, "unread": unread}
 
@@ -12974,7 +12983,7 @@ def create_app(
         require_auth(request)
         marked = await asyncio.to_thread(inbox_store.mark_all_read)
         return {"acknowledged_count": marked,
-                "count": await asyncio.to_thread(lambda: inbox_store.open_count() + calls_store.review_count())}
+                "count": await pending_inbox_count()}
 
     @app.patch("/api/needs-you/inbox/{item_id}")
     async def needs_you_inbox_read(request: Request, item_id: int):

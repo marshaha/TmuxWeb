@@ -149,6 +149,7 @@ html[data-settings-view="imported"] #imported-panel .panel-body{padding:8px 12px
 .sleep-line button:disabled{opacity:.55}
 #snapshot-panel .panel-body,#snap-confirm{font-size:14px;line-height:1.55;overflow-wrap:anywhere}
 .snap-row{display:flex;flex-wrap:wrap;align-items:end;gap:8px;margin:0 0 10px}
+#snap-retention[hidden]{display:none}
 .snap-row>.field,.snap-copy{flex:1 1 155px;min-width:0}
 #snapshot-panel :is(input,select){min-width:0;max-width:100%}
 #snapshot-panel .hint,#snapshot-panel .toggle-line,#snap-log{font-size:13px;margin:8px 0;color:var(--muted)}
@@ -236,6 +237,11 @@ html[data-settings-view] .grid .full{grid-column:1/-1}
 <div class="snap-row"><label class="field">保存位置<select id="snap-host"></select></label><button id="snap-refresh">刷新</button></div>
 <div class="snap-row"><label class="field">快照名称<input id="snap-label" maxlength="64" placeholder="可选，例如系统升级前"></label><button id="snap-save" class="snap-primary">保存快照</button></div>
 <label class="toggle-line"><input type="checkbox" id="snap-backup">额外保存聊天记录副本（含 Hermes 整库）</label>
+<div class="snap-row" id="snap-retention" hidden>
+  <label class="field"><span id="snap-kind">仅快照 · 保留份数</span><input id="snap-keep" type="number" inputmode="numeric" min="1" max="1000" required aria-describedby="snap-keep-hint"></label>
+  <button id="snap-limit-apply" type="button">保存份数</button>
+</div>
+<p class="hint" id="snap-keep-hint"></p>
 <p class="hint">保存时自动核对最近对话，无需退出。若已手动退出 CLI，请保留退出提示再保存。<br>快照留在所选主机。续聊需要原目录和原记录，副本仅供手动找回，可能包含敏感内容。</p>
 <div id="snap-status" role="status"></div>
 <div id="snap-plan" hidden></div>
@@ -592,12 +598,27 @@ function checkedTime(ts){
 (function snapshots(){
   const panel=$('snapshot-panel'),host=$('snap-host'),status=$('snap-status'),list=$('snap-list');
   const plan=$('snap-plan'),interval=$('snap-interval'),recover=$('snap-recover'),dialog=$('snap-confirm');
+  const backup=$('snap-backup'),keep=$('snap-keep'),applyKeep=$('snap-limit-apply');
+  let limits=null, drafts={};
+  const kind=()=>backup.checked?'history':'layout';
+  function showLimit(){
+    $('snap-retention').hidden=!limits;
+    $('snap-kind').textContent=(backup.checked?'含聊天副本':'仅快照')+' · 保留份数';
+    keep.value=drafts[kind()]??'';
+    $('snap-keep-hint').textContent=limits?
+      '两类手动快照分别保留 1–1000 份。下次成功保存同类快照时，自动删除该类最早的超额快照及其副本。':
+      '此主机需更新 TmuxWeb 才能设置保留份数。';
+  }
+  keep.oninput=()=>{drafts[kind()]=keep.value;};
+  backup.onchange=showLimit;
   let busy=false,loaded=false;
   function lock(value){
     busy=value;
     panel.querySelectorAll('button,input,select').forEach(e=>e.disabled=value||e.hasAttribute('data-blocked'));
     recover.disabled=value||!loaded||interval.value==='0';
     $('snap-apply').disabled=value||!loaded;
+    $('snap-save').disabled=value||!loaded;
+    applyKeep.disabled=value||!loaded||!limits;
   }
   function request(action, data={}){
     return api('/api/hosts/'+encodeURIComponent(host.value)+'/snapshots',{
@@ -631,7 +652,13 @@ function checkedTime(ts){
     $('snap-log').textContent=$('snap-count').textContent='';
     interval.value='0';
     recover.checked=false;
-    const {items,policy:p}=await request('list');
+    limits=null;
+    $('snap-retention').hidden=true;
+    $('snap-keep-hint').textContent='';
+    const {items,policy:p,retention}=await request('list');
+    limits=retention;
+    drafts={...limits};
+    showLimit();
     interval.value=String(p.interval);
     recover.checked=p.recover;
     $('snap-log').textContent=[p.last_save&&'定时保存于 '+checkedTime(p.last_save),
@@ -660,13 +687,26 @@ ${esc(s.sessions)} 会话 · ${esc(s.panes)} 窗格 · ${esc(s.bound)} 个对话
   });
   host.onchange=()=>run(refresh);
   $('snap-refresh').onclick=()=>run(refresh);
-  $('snap-save').onclick=()=>run(async()=>{
-    const saved=await request('save',{label:$('snap-label').value.trim(),backup:$('snap-backup').checked});
-    $('snap-label').value='';
-    $('snap-backup').checked=false;
-    await refresh();
-    return '已保存 '+saved.panes+' 个窗格，识别到 '+saved.bound+' 个对话。请预览核对。';
-  });
+  applyKeep.onclick=()=>{
+    if(!keep.reportValidity())return;
+    run(async()=>{
+      const data=await request('retention',{backup:backup.checked,keep:keep.valueAsNumber});
+      limits=data.retention;
+      return '保留份数已保存，下次保存同类快照时生效。';
+    });
+  };
+  $('snap-save').onclick=()=>{
+    if(limits&&!keep.reportValidity())return;
+    run(async()=>{
+      const data={label:$('snap-label').value.trim(),backup:backup.checked};
+      if(limits&&keep.valueAsNumber!==limits[kind()])data.keep=keep.valueAsNumber;
+      const saved=await request('save',data);
+      $('snap-label').value='';
+      backup.checked=false;
+      await refresh();
+      return '已保存 '+saved.panes+' 个窗格，识别到 '+saved.bound+' 个对话。'+(saved.warning||'请预览核对。');
+    });
+  };
   interval.onchange=()=>{
     recover.disabled=interval.value==='0';
     if(recover.disabled)recover.checked=false;

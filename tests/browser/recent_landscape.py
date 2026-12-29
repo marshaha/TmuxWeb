@@ -44,14 +44,15 @@ def main():
                     page.wait_for_function("""() => document.querySelector('#sidebar').getBoundingClientRect().width >= 200 &&
                         !document.querySelector('.app').getAnimations().length""")
                 sidebar = page.locator("#sidebar")
+                sidebar.locator("#recent-view").click()
                 rows = sidebar.locator(".recent-row.pinned")
                 expect(rows).to_have_count(len(entries))
                 if width != 390:
                     expect(sidebar.locator("#recent-block")).to_have_css("padding-left","62px")
                     expect(sidebar.locator("#recent-block")).to_have_css("padding-right","6px")
-                head = sidebar.locator(".recent-title")
+                head = sidebar.locator("#recent-search")
                 expect(head).to_be_in_viewport()
-                assert head.evaluate("e => e.getBoundingClientRect().height < 22 && e.scrollWidth <= e.clientWidth + 1")
+                assert head.evaluate("e => e.getBoundingClientRect().width >= 80")
                 assert rows.first.evaluate("""e => {
                     const box=e.getBoundingClientRect(), label=e.querySelector('.label').getBoundingClientRect();
                     const buttons=[...e.querySelectorAll('button')].map(x=>x.getBoundingClientRect());

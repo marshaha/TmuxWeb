@@ -24,6 +24,51 @@ class Snapshots(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def test_manual_limits_rotate_independently_after_successful_publication(self):
+        row = dict(agent="hermes", sid="sid", evidence="screen")
+        with (
+            patch.object(snap, "inspect", return_value=[dict(name="work", panes=[row])]),
+            patch.object(snap, "boot", return_value="boot"),
+            patch.object(snap, "backup_files") as copy,
+            patch.object(snap, "scheduler"),
+        ):
+            def ids():
+                return {s["id"] for s in snap.documents()}
+
+            self.assertEqual(snap.action({"action": "list"})["retention"], {"layout": 10, "history": 5})
+            auto = snap.save(auto=True)["id"]
+            layouts = [snap.save()["id"] for _ in range(12)]
+            histories = [snap.save(backup=True)["id"] for _ in range(7)]
+            self.assertEqual(ids(), {auto, *layouts[-10:], *histories[-5:]})
+            snap.action(dict(action="retention", backup=True, keep=2))
+            snap.action(dict(action="configure", confirm=True, interval=0))
+            self.assertEqual(snap.retention(), {"layout": 10, "history": 2})
+            self.assertEqual(len(ids()), 16)
+            copy.side_effect = OSError("disk full")
+            with self.assertRaises(OSError):
+                snap.save(backup=True, keep=1)
+            self.assertEqual(snap.retention()["history"], 2)
+            self.assertEqual(ids(), {auto, *layouts[-10:], *histories[-5:]})
+            copy.side_effect = None
+            history = snap.save(backup=True)["id"]
+            self.assertEqual(ids(), {auto, *layouts[-10:], histories[-1], history})
+            with patch.object(snap.time, "time", return_value=1700000000):
+                layout = snap.action(dict(action="save", keep=1))["id"]
+            self.assertEqual(ids(), {auto, layout, histories[-1], history})
+            self.assertEqual(snap.retention(), {"layout": 1, "history": 2})
+
+    def test_snapshot_limits_reject_invalid_counts_before_any_save(self):
+        from tmux_web import SnapshotRequest
+
+        for value in (True, False, 1.5, 0, -1, 1001, "5"):
+            with self.assertRaises(ValueError):
+                SnapshotRequest(action="save", keep=value)
+            with self.assertRaises(ValueError):
+                snap.action(dict(action="retention", keep=value))
+        with self.assertRaises(ValueError):
+            SnapshotRequest(action="retention")
+        self.assertEqual(snap.retention(), {"layout": 10, "history": 5})
+
     def test_manual_retained_history_and_one_restore_per_boot(self):
         shell = dict(agent="shell", sid="", evidence="shell")
         with (

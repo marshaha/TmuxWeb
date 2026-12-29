@@ -629,7 +629,7 @@
   el('bot-new').onclick = () => edit(picker.value,null,'new');
   picker.onchange = () => { manageList(); load(picker.value); };
   el('bot-view').onclick = show;
-  for (const id of ['project-view','host-view']) el(id).addEventListener('click',hide,true);
+  for (const id of ['project-view','host-view','recent-view']) el(id)?.addEventListener('click',hide,true);
   window.addEventListener('tmuxweb:sidebar-hosts',() => { inventory = null; renderChats(); });
   try { if (sessionStorage.getItem('tmuxweb.botSidebar') === '1') show(); } catch {}
 })();

@@ -26,7 +26,7 @@ class Gateway:
                          **({"number": self.numbers[c["id"]]} if c["id"] in self.numbers else {}),
                          title=c["title"], workspace=titles.get(c["workspace"], "未指定工作区"),
                          workspace_id=c["workspace"] if c["workspace"] in titles else "loose",
-                         managed=c["workspace"] in titles, active=bool(c.get("running")), capabilities={"terminal": False})
+                         managed=c["workspace"] in titles, active=bool(c.get("running")), capabilities={"terminal": False, "transcript": True, "model_switch": True, "model_label": True, "attachments": True, "rename": True, "archive": True})
                     for c in self.chats if not c["blank"]]
         return {"hosts": [{"id": "localhost", "name": "Robo", "kind": "local",
                            "panes": [dict(id="%1", session="real", window=1, command="codex", provider="codex", title="Codex", path="/tmp", number=7)],
@@ -201,10 +201,12 @@ def main():
             root = tree.locator('details[data-tree="dsh-groups:localhost"]')
             group = lambda wid: root.locator(f'details[data-tree="dsh-groups:localhost/{wid}"]')
             # It is on the recent list, numbered in the tree, and found by name or by number.
+            page.locator("#recent-view").click()
             recent = page.locator('#recent-block [data-recent="dsh:s1"]')
             expect(recent).to_be_visible()
             expect(recent).to_contain_text("#41")
             expect(recent).to_contain_text("NEON 设计")
+            page.locator("#host-view").click()
             row = tree.locator('[data-pane="dsh:s1"]')
             expect(row.locator(".pane-num")).to_have_text("#41")
             assert row.evaluate("el=>el.scrollWidth<=el.clientWidth+1&&el.querySelector('.pane-num').getBoundingClientRect().width>10")

@@ -1,7 +1,7 @@
 /* 等你回答收件箱：抽屉 + 未读角标（借鉴清单第 7 项，Open WebUI B4）。
  * 跟 needs-you 卡片共用 --amber：未读是一盏灯，不是又一种颜色。 */
 .inbox-btn{position:relative}
-.inbox-badge{position:absolute;top:-4px;right:-4px;min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:var(--amber,#d97706);color:#fff;font-size:10px;font-weight:700;line-height:16px;text-align:center}
+.inbox-badge{position:absolute;top:0;right:0;min-width:16px;height:16px;padding:0 4px;border-radius:999px;box-sizing:border-box;background:#b43e24;color:#fff;font-size:10px;font-weight:700;line-height:16px;text-align:center}
 .inbox-drawer{position:fixed;top:0;right:0;bottom:0;width:min(420px,92vw);z-index:60;display:flex;flex-direction:column;background:var(--card);border-left:1px solid var(--line);box-shadow:-12px 0 32px rgba(0,0,0,.18)}
 /* [hidden] 干不过上面那行 display:flex —— close() 设 hidden 后抽屉必须真的消失。
    同款坑见 console-base.css:44（.share-btn），全库十几处同款补丁。 */
@@ -54,7 +54,7 @@ dialog.inbox-drawer::backdrop {background:transparent}
 .inbox-drawer .inbox-list {min-height:0;overscroll-behavior:contain;scrollbar-gutter:stable}
 .inbox-announcement {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .inbox-drawer .inbox-filters {
-  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px;margin:10px 12px 4px;padding:3px;
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px;margin:10px 12px 4px;padding:3px;
   border:1px solid var(--line);border-radius:10px;background:var(--bg);
 }
 .inbox-filters button {
@@ -86,3 +86,9 @@ dialog.inbox-drawer::backdrop {background:transparent}
   background:var(--card);color:var(--ink);font:inherit;font-size:12px;overflow-wrap:anywhere}
 .inbox-pages button:disabled {opacity:.45}
 @media (pointer:coarse) {.inbox-pages button,.inbox-filters button,#inbox-close {min-height:44px}#inbox-close {min-width:44px}}
+
+.inbox-hint{margin:6px 10px 10px;color:var(--muted);font-size:12px;line-height:1.55}
+.inbox-go{display:inline-block;color:var(--accent);font-weight:600;white-space:nowrap}
+.inbox-main{overflow-wrap:anywhere}
+.inbox-list .inbox-item[data-inbox-key]{border-color:var(--line);margin-bottom:6px}
+.inbox-drawer .inbox-filters button{padding-inline:3px;font-size:13px}

@@ -166,6 +166,7 @@
     try {
       const result = await api('/api/pane-projects');
       projects = {names: result.names || [], memberships: new Map(Object.entries(result.memberships || {}))};
+      window.TmuxRecents?.setProjects?.(projects.memberships);
       if (projectView && expandNewProjects) {
         for (const name of ['', ...projects.names]) state.open.add('project:'+name);
         saveOpen();
@@ -787,6 +788,7 @@
       // 「最近」块：三个页面同一份实现（assets/recents.js），点一行交给页面自己处理
       if (window.TmuxRecents) {
         TmuxRecents.mount({
+          loadProjects,
           onPick: pane => {
             TmuxRecents.touch(pane);
             if (state.hooks.onPane) state.hooks.onPane(pane);

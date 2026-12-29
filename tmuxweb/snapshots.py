@@ -231,14 +231,39 @@ def directory(key):
 
 
 def documents():
-    return [
-        json.loads((p / "info.json").read_text())
-        for p in sorted(ROOT.iterdir(), reverse=True)
-        if ID.fullmatch(p.name) and not p.is_symlink() and (p / "info.json").is_file()
-    ]
+    items = []
+    for path in ROOT.iterdir():
+        info = path / "info.json"
+        if not ID.fullmatch(path.name) or path.is_symlink() or not info.is_file():
+            continue
+        item = json.loads(info.read_text())
+        require(item["id"] == path.name, "快照编号不一致")
+        items.append(item)
+    return sorted(items, key=lambda s: (s["at"], s["id"]), reverse=True)
 
 
-def save(label="", backup=False, auto=False):
+def check_keep(value):
+    require(type(value) is int and 1 <= value <= 1000, "请填写 1 至 1000 的整数份数")
+    return value
+
+
+def retention():
+    # Separate from scheduler policy, which older installed timers may rewrite.
+    path = ROOT / "retention.json"
+    limits = json.loads(path.read_text()) if path.exists() else {"layout": 10, "history": 5}
+    return {kind: check_keep(limits[kind]) for kind in ("layout", "history")}
+
+
+def set_retention(backup, keep):
+    limits = retention()
+    limits["history" if backup else "layout"] = check_keep(keep)
+    write(ROOT / "retention.json", limits)
+    return limits
+
+
+def save(label="", backup=False, auto=False, keep=None):
+    kind = "history" if backup else "layout"
+    limit = 12 if auto else retention()[kind] if keep is None else check_keep(keep)
     sessions = inspect(auto)
     if auto and not sessions:
         return {"skipped": "没有可恢复的会话"}
@@ -258,10 +283,18 @@ def save(label="", backup=False, auto=False):
         write(stage / "snapshot.json", doc)
         write(stage / "info.json", info)
         os.rename(stage, ROOT / key)
-    if auto:
+    # Only rotate after publication. Always keep this save, even on clock rollback.
+    try:
+        if not auto and keep is not None:
+            set_retention(backup, keep)
         protected = policy().get("before_boot")
-        for old in [s for s in documents() if s["auto"] and s["id"] != protected][12:]:
+        older = [s for s in documents() if s["id"] not in (protected, key)
+                 and s["auto"] is auto and s["backup"] is backup]
+        for old in older[limit - 1:]:
             shutil.rmtree(directory(old["id"]))
+    except ERRORS:
+        # A published snapshot is usable even if cleanup could not complete.
+        info["warning"] = "保留设置或旧快照清理未完成，请刷新核对"
     return info
 
 
@@ -573,11 +606,13 @@ def action(payload):
         cfg = policy()
         cfg.pop("tmux", None)
         cfg.pop("boot", None)
-        return dict(items=documents(), policy=cfg, platform=sys.platform)
+        return dict(items=documents(), policy=cfg, platform=sys.platform, retention=retention())
+    if op == "retention":
+        return {"retention": set_retention(payload.get("backup", False), payload["keep"])}
     if op == "inspect":
         return {"groups": inspect()}
     if op == "save":
-        return save(payload.get("label", "")[:64], payload.get("backup", False))
+        return save(payload.get("label", "")[:64], payload.get("backup", False), keep=payload.get("keep"))
     if op == "plan":
         return {"groups": plan(load(payload["id"]))}
     if op == "tick":

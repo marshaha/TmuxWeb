@@ -70,6 +70,7 @@ def main():
             page = browser.new_page(viewport={"width":width, "height":850})
             requests = []
             actions = []
+            limits = dict(layout=10,history=5)
             adoption = []
             now = time.time()
             good = dict(at=now, last_success=now, stage="ok", status="online", route="ssh", auth="agent",
@@ -90,9 +91,14 @@ def main():
                     row=dict(id="1234567890123-aaaaaaaaaa",label="<img>"+"长标题"*19,at=now,
                              sessions=2,panes=2,bound=1,uncertain=1,backup=True)
                     if op=="list":
-                        return r.fulfill(json=dict(items=[row],policy=dict(interval=0,recover=False)))
+                        return r.fulfill(json=dict(items=[row],policy=dict(interval=0,recover=False),retention=limits))
+                    if op=="retention":
+                        assert data["backup"] and data["keep"]==3
+                        limits["history"]=data["keep"]
+                        return r.fulfill(json=dict(retention=limits))
                     if op=="save":
-                        assert data["label"]=="升级前"
+                        assert data["label"]=="升级前" and not data["backup"] and data["keep"]==8
+                        limits["layout"]=data["keep"]
                         return r.fulfill(json=row)
                     if op=="plan":
                         group=dict(name="test",review=True,panes=[dict(pane="%1",agent="kimi",evidence="screen",sid="session_"+"a"*36,cwd="/<img>/"+"x"*126)])
@@ -231,9 +237,25 @@ def main():
             panel.locator("summary").first.click()
             expect(page.locator("#snap-count")).to_have_text("1 份")
             page.select_option("#snap-host","m")
+            keep=page.locator("#snap-keep")
+            expect(keep).to_have_value("10")
+            keep.fill("8")
+            page.check("#snap-backup")
+            expect(keep).to_have_value("5")
+            keep.fill("0")
+            page.click("#snap-limit-apply")
+            assert "retention" not in actions
+            keep.fill("3")
+            page.click("#snap-limit-apply")
+            expect(page.locator("#snap-status")).to_contain_text("份数已保存")
+            page.uncheck("#snap-backup")
+            expect(keep).to_have_value("8")
             page.fill("#snap-label","升级前")
             page.click("#snap-save")
             expect(page.locator("#snap-status")).to_contain_text("已保存")
+            expect(keep).to_have_value("8")
+            page.check("#snap-backup")
+            expect(keep).to_have_value("3")
             page.click("[data-plan]")
             expect(page.locator("#snap-plan")).to_contain_text("已有同名会话")
             expect(page.locator("#snap-plan")).to_contain_text("最近对话匹配")
