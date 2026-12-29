@@ -327,7 +327,7 @@
       poll = true;
     }
     if (mode === 'terminal' || mode === 'view') {
-      if (signal) status(mode === 'view' ? '此联邦连接只读，请在所属节点作答' : '此连接仅支持终端作答');
+      if (signal) status(mode === 'view' ? '此子节点连接只读，请在所属节点作答' : '此连接仅支持终端作答');
       else box.hidden = true;
       return;
     }

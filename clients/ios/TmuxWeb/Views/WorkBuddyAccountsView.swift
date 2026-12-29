@@ -2,8 +2,9 @@ import SwiftUI
 
 /// WorkBuddy multi-account settings, shaped like the Muse
 /// account page (MuseAccountsView): one compact「账号」
-/// section of account rows (name + one footnote of state +
-/// 编辑/刷新状态/删除 small buttons), per-account operations
+/// section of account rows (bold name + enable Toggle +
+/// one footnote of state + 编辑/检测连接状态/删除 small
+/// buttons), per-account operations
 /// folded into an edit sheet, and an「添加账号」section
 /// where adding *is* logging in (name + prominent Headless
 /// login; cookie import is the folded fallback inside the
@@ -52,19 +53,23 @@ struct WorkBuddySettingsView: View {
                                                 in: Capsule())
                             }
                             Spacer()
-                            Text(account.loggedIn
-                                 ? "已登录" : "未登录")
-                                .font(.footnote)
-                                .foregroundStyle(account.loggedIn
-                                                 ? .green : .secondary)
+                            Toggle("启用", isOn: Binding(
+                                get: { account.enabled },
+                                set: { value in
+                                    Task {
+                                        await setEnabled(
+                                            account, value)
+                                    }
+                                }))
+                                .labelsHidden()
                         }
                         Text(detailLine(account))
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                         HStack {
                             Button("编辑") { editing = account }
-                            Button("刷新状态") {
-                                Task { await load() }
+                            Button("检测连接状态") {
+                                Task { await probe(account) }
                             }
                             Button("删除", role: .destructive) {
                                 pendingDelete = account
@@ -134,15 +139,23 @@ struct WorkBuddySettingsView: View {
     }
 
     private func detailLine(_ account: WorkBuddyAccount) -> String {
-        var parts: [String] = []
+        var parts: [String] = [account.id]
         if let mode = account.authMode {
             parts.append(mode == "token"
                          ? "Headless 授权（token）" : "Cookie 导入")
+        } else {
+            parts.append("未登录")
+        }
+        parts.append("任务 \(account.taskCount)")
+        parts.append("连接状态 "
+                     + (account.lastProbeState
+                        ?? (account.loggedIn ? "已登录" : "未登录")))
+        if !account.enabled {
+            parts.append("已停用")
         }
         if let model = account.model, !model.isEmpty {
             parts.append(model)
         }
-        parts.append("任务 \(account.taskCount)")
         if account.hasToken, let exp = account.tokenExpiresAt {
             parts.append("Token 过期 \(dateText(exp))")
         }
@@ -176,6 +189,35 @@ struct WorkBuddySettingsView: View {
         await load()
         NotificationCenter.default.post(
             name: .hostsChanged, object: nil)
+    }
+
+    /// Row Toggle: PATCH enabled, then reload + sidebar
+    /// host row follows at once (disabled = row gone).
+    private func setEnabled(_ account: WorkBuddyAccount,
+                            _ value: Bool) async {
+        do {
+            _ = try await api.workBuddySetAccountEnabled(
+                id: account.id, enabled: value)
+            AppLog.log("workbuddy",
+                       "account \(value ? "enabled" : "disabled")")
+            await changed(value ? "账号已启用" : "账号已停用")
+        } catch {
+            self.error = error.localizedDescription
+            await load()
+        }
+    }
+
+    /// 检测连接状态: server probes for real; notice shows
+    /// the verdict and the row's 连接状态 follows on reload.
+    private func probe(_ account: WorkBuddyAccount) async {
+        do {
+            notice = try await api.workBuddyProbeAccount(
+                id: account.id)
+            error = nil
+            await load()
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
 
     private func addOnly() async {

@@ -5,7 +5,7 @@
 ## 可以做什么
 
 - **Chat 和终端**。浏览 Codex、Claude Code、Hermes 和 Kimi 的聊天记录，发送消息、上传文件，或切到同一个 pane 的实时终端。支持的审批和选择题可直接在 Chat 作答。
-- **多主机与项目**。通过 SSH、WebSocket 连接器或联邦子节点集中查看会话，按项目分组、收藏和搜索。
+- **多主机与项目**。通过 SSH、WebSocket 连接器或子节点集中查看会话，按项目分组、收藏和搜索。
 - **分享与协作**。为单个会话生成可设密码的分享链接，分别授权输入、终端和模型切换。Agent 可通过 MCP relay 跨会话提问并接收回复。
 
 ## 安装与登录
@@ -47,4 +47,4 @@ PY
 
 ## 更多
 
-[使用手册](docs/guide-zh.md) · [扩展与主题](docs/extensions/README.md) · [Bot 与分 Chat](docs/bots.md) · [多主机与联邦授权](docs/federation.md) · [Chat 交互](docs/chat-interactions.md) · [更新记录](CHANGELOG.md) · [许可证](LICENSE)
+[使用手册](docs/guide-zh.md) · [扩展与主题](docs/extensions/README.md) · [Bot 与分 Chat](docs/bots.md) · [多主机与子节点授权](docs/federation.md) · [Chat 交互](docs/chat-interactions.md) · [更新记录](CHANGELOG.md) · [许可证](LICENSE)

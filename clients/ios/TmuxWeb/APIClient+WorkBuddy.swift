@@ -6,7 +6,10 @@ import Foundation
 //   GET    /api/workbuddy/accounts
 //            -> {accounts: [WorkBuddyAccount], default_account_id}
 //   POST   /api/workbuddy/accounts {name}          -> account
-//   PATCH  /api/workbuddy/accounts/{id} {name}     -> account
+//   PATCH  /api/workbuddy/accounts/{id} {name?, enabled?}
+//                                                  -> account
+//   POST   /api/workbuddy/accounts/{id}/probe
+//            -> {ok, state, detail, probe, account}
 //   DELETE /api/workbuddy/accounts/{id}            -> accounts
 //   GET    /api/workbuddy/accounts/{id}/status
 //            (legacy status shape + account_id/account_name/accounts)
@@ -29,6 +32,7 @@ struct WorkBuddyAccount: Decodable, Identifiable, Equatable,
                          Hashable {
     var id: String
     var name: String
+    var enabled: Bool              // row Toggle, like Muse
     var isDefault: Bool
     var loggedIn: Bool
     var authMode: String?          // token | cookie | nil
@@ -38,10 +42,13 @@ struct WorkBuddyAccount: Decodable, Identifiable, Equatable,
     var hasSession: Bool
     var tokenExpiresAt: Int?
     var sessionExpiresAt: Int?
+    var lastProbeState: String?    // 连接状态, from probe
+    var lastProbeDetail: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, model
+        case id, name, model, enabled
         case isDefault = "is_default"
+        case lastProbe = "last_probe"
         case loggedIn = "logged_in"
         case authMode = "auth_mode"
         case taskCount = "task_count"
@@ -55,6 +62,9 @@ struct WorkBuddyAccount: Decodable, Identifiable, Equatable,
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.flexibleString(forKey: .id) ?? ""
         name = c.flexibleString(forKey: .name) ?? id
+        // Old servers omit enabled: default on, like the
+        // registry's own compat rule.
+        enabled = c.flexibleBool(forKey: .enabled) ?? true
         isDefault = c.flexibleBool(forKey: .isDefault) ?? false
         loggedIn = c.flexibleBool(forKey: .loggedIn) ?? false
         authMode = c.flexibleString(forKey: .authMode)
@@ -64,6 +74,13 @@ struct WorkBuddyAccount: Decodable, Identifiable, Equatable,
         hasSession = c.flexibleBool(forKey: .hasSession) ?? false
         tokenExpiresAt = c.flexibleInt(forKey: .tokenExpiresAt)
         sessionExpiresAt = c.flexibleInt(forKey: .sessionExpiresAt)
+        struct Probe: Decodable {
+            var state: String?
+            var detail: String?
+        }
+        let probe = try? c.decode(Probe.self, forKey: .lastProbe)
+        lastProbeState = probe?.state
+        lastProbeDetail = probe?.detail
     }
 }
 
@@ -190,6 +207,31 @@ extension APIClient {
         try await twSend(wbWriteRequest(
             wbAccountPath(id), method: "PATCH",
             jsonBody: ["name": name]))
+    }
+
+    /// Row Toggle: PATCH {enabled}. A disabled account
+    /// leaves the host list and cannot create tasks
+    /// server-side; credentials/tasks stay.
+    func workBuddySetAccountEnabled(id: String, enabled: Bool)
+        async throws -> WorkBuddyAccount {
+        try await twSend(wbWriteRequest(
+            wbAccountPath(id), method: "PATCH",
+            jsonBody: ["enabled": enabled]))
+    }
+
+    /// 检测连接状态: real server-side probe (fresh model
+    /// list), same notice shape as probeMuseAccount.
+    func workBuddyProbeAccount(id: String) async throws
+        -> String {
+        struct Probe: Decodable {
+            var ok: Bool?
+            var state: String
+            var detail: String?
+        }
+        struct R: Decodable { var probe: Probe }
+        let result: R = try await twSend(wbWriteRequest(
+            wbAccountPath(id) + "/probe", jsonBody: [:]))
+        return "\(result.probe.state) — \(result.probe.detail ?? "")"
     }
 
     /// DELETE /accounts/{id}: drops the account's credentials

@@ -64,7 +64,7 @@ struct PaneContentProgress {
 
     var routeSummary: String {
         let labels = ["server_cache": "服务端缓存", "local": "本机",
-                      "agent": "WS", "federation": "联邦",
+                      "agent": "WS", "federation": "子节点",
                       "ssh": "SSH 回退", "shared": "复用读取",
                       "online": "在线"]
         return routes.sorted { $0.key < $1.key }
@@ -359,7 +359,7 @@ extension APIClient {
         }
 
         let routeLabels = ["local": "本机", "agent": "WS",
-                           "federation": "联邦", "online": "在线",
+                           "federation": "子节点", "online": "在线",
                            "ssh": "SSH 回退"]
         for route in ["local", "agent", "federation", "online", "ssh"] {
             let items = queues[route] ?? []

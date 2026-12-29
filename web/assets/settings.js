@@ -369,7 +369,7 @@
       <div class="ts-links">
         <button type="button" id="ts-direct-toggle" aria-controls="ts-direct-panel">
           <svg aria-hidden="true" viewBox="0 0 24 24" style="background:#317be0"><path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM12 17v3m-5 0h10"/></svg>
-          主机与直连
+          主机管理
         </button>
         <button type="button" id="ts-harness-toggle" aria-controls="ts-harness-panel">
           <svg aria-hidden="true" viewBox="0 0 24 24" style="background:#475266"><path d="M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm3 5 3 3-3 3m6 0h4"/></svg>
@@ -469,7 +469,7 @@
       </section>
       <section class="ts-panel ts-card" id="ts-direct-panel" aria-labelledby="ts-direct-toggle" hidden>
         <button type="button" class="ts-row ts-link" data-manager="server"><span>主机列表</span><span class="ts-go" aria-hidden="true"></span></button>
-        <button type="button" class="ts-row ts-link" data-manager="node"><span>联邦子节点</span><span class="ts-go" aria-hidden="true"></span></button>
+        <button type="button" class="ts-row ts-link" data-manager="node"><span>子节点</span><span class="ts-go" aria-hidden="true"></span></button>
         <button type="button" class="ts-row ts-link" data-manager="imported"><span>导入的分享</span><span class="ts-go" aria-hidden="true"></span></button>
         <button type="button" class="ts-row ts-link" data-manager="snapshot"><span>对话快照与恢复</span><span class="ts-go" aria-hidden="true"></span></button>
         <button type="button" class="ts-row ts-link" data-manager="sleep"><span>会话休眠</span><span class="ts-go" aria-hidden="true"></span></button>

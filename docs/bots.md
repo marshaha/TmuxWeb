@@ -21,13 +21,13 @@
 - Claude Code 通过 `CLAUDE_SECURESTORAGE_CONFIG_DIR` 选用节点现有的登录库，`CLAUDE_CONFIG_DIR` 继续指向 Bot。此方式需要支持该变量的 Claude Code 版本。
 - Kimi 继承选中的模型、provider 和 API key 配置。Kimi 把模型 OAuth 和 MCP OAuth 放在同一个 `credentials/` 目录。使用 OAuth 的新 Bot 默认共用该节点的整个原生凭证目录和刷新锁，包含 MCP 登录。仅用 API key 的 Bot 保留独立凭证目录。在某个节点设置 `TMUXWEB_KIMI_SHARE_CREDENTIALS=0` 可关闭该节点之后新建 Bot 的 OAuth 库共享。使用共享登录库时，在 CLI 中切换或退出共享账号会影响使用该登录的其他会话。
 
-模型配置在创建时写入权限为 `0600` 的文件，OAuth 由相应 CLI 的登录库维护。分 Chat 共用本 Bot 的配置。联邦父节点只接收 Bot 和窗格元数据。
+模型配置在创建时写入权限为 `0600` 的文件，OAuth 由相应 CLI 的登录库维护。分 Chat 共用本 Bot 的配置。父节点只接收 Bot 和窗格元数据。
 
 新 Bot 的 Soul 以 Bot 名称为标题，提示填写用途、说话方式和绝不能做的事，沿用 [Orca 的起始 Soul 结构](https://github.com/stablyai/orca/blob/aa7691f73aa8a758b11a862f4bfc41e8213ff783/src/shared/bot-soul.ts)。在 **Bot 管理 → Soul** 可将提示改成自己的约定。开新的分 Chat 沿用同一份 Soul。
 
 可直接在所属节点编辑人格和长期约定。Hermes 使用自己的记忆文件；其余工具的 Bot 指令会引导读取共享的 `MEMORY.md`，各工具仍按原生规则维护会话历史与自动记忆。需要同时编辑长期约定的多个 Chat 应协调写入。网页创建的分 Chat 分配新目录；在 harness 内执行 `/new` 沿用当前工作目录。
 
-本机和更新后的联邦 TmuxWeb 节点提供 Bot 创建入口。联邦操作需要子节点开放整机 admin 授权，目录和进程均属于子节点。仅通过 SSH 导入的主机继续使用普通 tmux 会话。
+本机和更新后的 TmuxWeb 子节点提供 Bot 创建入口。子节点操作需要子节点开放整机 admin 授权，目录和进程均属于子节点。仅通过 SSH 导入的主机继续使用普通 tmux 会话。
 
 新建 Hermes Bot 时可以分别勾选「继承主机 Skills」和「继承主机 MCP」，两项默认开启。主机技能目录通过 Hermes 的 external_dirs 引用，Bot 仍在自己的目录创建技能。MCP 定义和显式引用的环境变量在导入时复制。已有 Bot 可在「Bot 管理 → 导入工具」补齐缺少的条目，保留同名的 Bot 配置。新 Chat 会读取最新配置。
 

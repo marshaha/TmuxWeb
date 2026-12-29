@@ -153,7 +153,7 @@ struct SettingsView: View {
                               initialSection: .hosts)
                 } label: {
                     SettingsTileLabel(
-                        title: "主机与直连",
+                        title: "主机管理",
                         systemImage: "desktopcomputer",
                         color: SettingsTilePalette.host)
                 }

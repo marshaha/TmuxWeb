@@ -921,7 +921,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   }
 
   // 副标题只拼"真的有值"的字段。以前直接拼 p.target/p.command，缓存里少字段（或
-  // 联邦/新建 pane 来不及带全）就会在顶栏印出 "undefined · undefined · /path"。
+  // 子节点/新建 pane 来不及带全）就会在顶栏印出 "undefined · undefined · /path"。
   function paneHeaderParts(p){
     const parts=[];
     const push=value=>{const text=(value==null?'':String(value)).trim();if(text&&!parts.includes(text))parts.push(text);};
@@ -2401,7 +2401,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
 
   // ---- Git 面板：改动 / 检查点 / 回滚 / worktree -------------------------
   // 后端在 /api/panes/{pane}/git*（见 docs/git-workflow.md）。这里只负责显示和按钮，
-  // 所有判断都以服务端返回为准：联邦窗格没有 shell，服务端会回 501 并带一句人话。
+  // 所有判断都以服务端返回为准：子节点窗格没有 shell，服务端会回 501 并带一句人话。
   function gitTime(iso){const d=new Date(iso);if(Number.isNaN(d.getTime()))return iso||'';
     const pad=v=>String(v).padStart(2,'0');
     return `${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;}
@@ -3128,7 +3128,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   return treeDetails(host.id,host.name||host.id,museRows+chatRows+sessionHtml,'host',host.listing_state==='unavailable'?'待获取':String((host.panes||[]).length),
     (host.icon==='muse'||isMuseAccountHost(host)
       ?`<span class="host-icon muse-host-icon" role="img" aria-label="Muse 账号" title="Muse 账号">${MUSE_ICON_SVG}</span>`
-      :`<span class="host-icon" role="img" aria-label="${host.kind==='fed'?'联邦子节点':host.kind==='chat'?'对话':'服务器'}" title="${host.kind==='fed'?'联邦子节点':host.kind==='chat'?'对话':'服务器'}"><svg class="ico" aria-hidden="true"><use href="#i-${host.kind==='fed'?'node':host.kind==='chat'?'chat':'server'}"/></svg></span>`)
+      :`<span class="host-icon" role="img" aria-label="${host.kind==='fed'?'子节点':host.kind==='chat'?'对话':'服务器'}" title="${host.kind==='fed'?'子节点':host.kind==='chat'?'对话':'服务器'}"><svg class="ico" aria-hidden="true"><use href="#i-${host.kind==='fed'?'node':host.kind==='chat'?'chat':'server'}"/></svg></span>`)
     +`<span class="host-status" title="${esc(host.error || (host.status==='offline'?'连接不可达':'连接可达'))}"></span>`,
     isMuseHost(host)?(isMuseAccountHost(host)?`<button class="host-refresh muse-tool" type="button" data-muse-refresh-account="${esc(museAccountIdOf(host))}" title="刷新 ${esc(host.name||'')} 的 Side Chat 列表" aria-label="刷新 Side Chat 列表"><svg class="ico"><use href="#i-refresh"/></svg></button><button class="host-add muse-tool" type="button" data-muse-edit-account="${esc(museAccountIdOf(host))}" title="编辑账号 ${esc(host.name||'')}" aria-label="编辑账号"><svg class="ico" aria-hidden="true"><use href="#i-pencil"/></svg></button>`:'')+`<button class="host-add muse-tool" type="button" data-muse-new="${esc(host.id)}" data-muse-id="${esc(museIdOf(host))}" data-muse-account-id="${esc(museAccountIdOf(host))}" data-muse-name="${esc(host.name||'Muse')}" title="在 ${esc(host.name||'Muse')} 新建对话" aria-label="在 ${esc(host.name||'Muse')} 新建对话"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`
     :isWorkBuddyHost(host)?`<button class="host-add wb-tool" type="button" data-wb-rename-account="${esc(workbuddyAccountIdOf(host))}" data-wb-name="${esc(host.name||'')}" title="改账户名 ${esc(host.name||'')}" aria-label="改账户名"><svg class="ico" aria-hidden="true"><use href="#i-pencil"/></svg></button><button class="host-add wb-tool" type="button" data-wb-new-task="${esc(workbuddyAccountIdOf(host))}" data-wb-host="${esc(host.id)}" data-wb-name="${esc(host.name||'WorkBuddy')}" title="在 ${esc(host.name||'WorkBuddy')} 新建任务" aria-label="在 ${esc(host.name||'WorkBuddy')} 新建任务"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`
@@ -4918,7 +4918,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function pendingAnchorIndex(messages,pending){const baseline=pending.baselineIds||new Set();
     for(let index=messages.length-1;index>=0;index--){if(baseline.has(String(messages[index].id)))return index+1;}
     return 0;}
-  // 联邦 pane 的编号带节点前缀（child#12），本机仍是 #12；两边各自的 #N 会撞号
+  // 子节点 pane 的编号带节点前缀（child#12），本机仍是 #12；两边各自的 #N 会撞号
   function paneLabel(pane){if(!pane||!pane.number)return '—';return (pane.prefix?pane.prefix+'#':'#')+pane.number;}
   function userBubbleHtml(message){
     // 附件那一行只有一个文件名，看不出是什么：交给 upload-cards 换成预览图
@@ -7182,7 +7182,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }
     return candidates.sort((a,b)=>b.number-a.number);
   }
-  const searchRoutes={server_cache:'服务端缓存',local:'本机',agent:'WS',federation:'联邦',ssh:'SSH 回退',shared:'复用读取',online:'在线'};
+  const searchRoutes={server_cache:'服务端缓存',local:'本机',agent:'WS',federation:'子节点',ssh:'SSH 回退',shared:'复用读取',online:'在线'};
   function paintSearchProgress(run){
     const el=$('pane-search-progress');el.hidden=!run;
     if(!run)return;

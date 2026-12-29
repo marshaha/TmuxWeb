@@ -3137,7 +3137,7 @@ def create_app(
             return None
         node = fed_nodes.by_prefix(match.group(1))
         if node is None:
-            raise HTTPException(status_code=404, detail=f"没有叫 {match.group(1)} 的联邦节点")
+            raise HTTPException(status_code=404, detail=f"没有叫 {match.group(1)} 的子节点")
         wanted = int(match.group(2))
         # 只查已有的 hosts 快照：这里是同步函数，在事件循环里发 HTTP 去问自己会死锁
         # （对端如果是本进程，它要等同一个循环来回应）。快照由侧栏每 20 秒刷新。
@@ -3444,7 +3444,7 @@ def create_app(
         """Every reachable transport plus its panes, for relay/status discovery.
 
         ``include_fed=False`` 用在"对外共享"的地方：我们只再分享自己拥有的主机，
-        不把借来的联邦节点转手出去 —— 而且自指节点（把自己当节点加进来）会因此
+        不把借来的子节点转手出去 —— 而且自指节点（把自己当节点加进来）会因此
         变成无限递归。
         """
         found: list[tuple[str, str, object, list[dict]]] = []
@@ -8103,7 +8103,7 @@ def create_app(
         node = fed_node(host_id)
         if node:
             if not node["enabled"]:
-                raise HTTPException(403, "该联邦节点已停用")
+                raise HTTPException(403, "该子节点已停用")
             try:
                 data = await asyncio.to_thread(federation.FedTransport(node).client.bot_catalog, refresh)
                 return dict(data, host=host_id, structured_chat=[], allow_bot_create=node["allow_bot_create"])
@@ -8145,7 +8145,7 @@ def create_app(
         bot_request = bool(payload.bot_name or payload.bot_id)
         if isinstance(transport, federation.FedTransport) and (window_anchor or bot_request or payload.agent):
             if not transport.node["enabled"]:
-                raise HTTPException(403, "该联邦节点已停用")
+                raise HTTPException(403, "该子节点已停用")
             if payload.bot_name and not transport.node["allow_bot_create"]:
                 raise HTTPException(403, "这台子节点已关闭新建 Bot")
             args = payload.model_dump(exclude={"host"})
@@ -9519,9 +9519,9 @@ def create_app(
             try:
                 return await asyncio.to_thread(transport.client.skills, actual)
             except federation.FederationAccessError as exc:
-                raise HTTPException(403, "无权读取联邦窗格技能") from exc
+                raise HTTPException(403, "无权读取子节点窗格技能") from exc
             except federation.FederationError as exc:
-                raise HTTPException(503, "联邦节点暂时无法提供技能目录") from exc
+                raise HTTPException(503, "子节点暂时无法提供技能目录") from exc
         if provider not in agent_skills.PROVIDERS:
             return {"provider": provider, "skills": []}
         key = (split_pane_ref(pane_ref)[0], provider, cwd, profile_home)
@@ -10442,7 +10442,7 @@ def create_app(
             return "local", cwd
         if fed_node(host_id) is not None:
             raise HTTPException(status_code=501,
-                                detail="联邦窗格只有 HTTP 接口、没有 shell，git 功能在本地/SSH 主机上才可用")
+                                detail="子节点窗格只有 HTTP 接口、没有 shell，git 功能在本地/SSH 主机上才可用")
         return host_id, cwd
 
     async def run_git(pane_ref: str, command: str, timeout: int = 30) -> dict:

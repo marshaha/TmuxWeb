@@ -12,7 +12,7 @@ A 用 `send_agent` 给 B 安排任务时，用布尔字段 `return_result` 指�
 ```
 
 - 普通 HTTP MCP 和 stdio 下，`true` 自动登记委派并绑定 A 的原会话。工具立即返回 `call` 和 `return_state: "waiting"`。B 在原任务中提交最终结果后，服务将结果送回 A；用 `relay_tasks(pane="#7")` 查看状态。`received` 表示已在 A 的原会话记录中确认收到，`session_changed` 表示 A 已切换会话。
-- 普通 HTTP MCP（含共享 Hub）的 `ask_agent`、`send_agent` 需要传发送方的 `caller`，例如 `old#32`。用 `list_agents` 查询编号。连接本机服务的 stdio 可从进程树识别当前窗格；专属于一个窗格的 stdio 客户端也可以设置 `TMUXWEB_CALLER=old#32`。共享 Hub 不应设置固定发送方。绑定设备的联邦路线自动使用授权记录中的来源。仅粘贴（`submit: false`）不能请求回报。
+- 普通 HTTP MCP（含共享 Hub）的 `ask_agent`、`send_agent` 需要传发送方的 `caller`，例如 `old#32`。用 `list_agents` 查询编号。连接本机服务的 stdio 可从进程树识别当前窗格；专属于一个窗格的 stdio 客户端也可以设置 `TMUXWEB_CALLER=old#32`。共享 Hub 不应设置固定发送方。绑定设备的子节点路线自动使用授权记录中的来源。仅粘贴（`submit: false`）不能请求回报。
 - `false` 或省略表示单向通知。单独设置 `delegate: true` 仍可登记任务。已有调用保持原语义。
 - 受限设备路线的长任务可以同时传 `return_result: true` 和稳定的 `request_id`，由来源设备异步收取结果并投递给原会话。用 `relay_receipts` 查询签收情况。[配置与重连](federation.md#超过-240-秒的委派)
 - 受限路线省略 `request_id` 时，`true` 会等待 B 的带标记回复，并通过**本次 MCP 调用**返回 `reply` 和 `return_state: "inline"`，默认等待 240 秒。需要指定等待时间时可使用 `ask_agent`。

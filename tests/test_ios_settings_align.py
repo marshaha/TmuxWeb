@@ -114,7 +114,7 @@ class SettingsAlignTest(unittest.TestCase):
                         ".plugins", ".extBots", ".relay"):
             self.assertIn(f"initialSection: {section}",
                           self.settings)
-        for title in ("主机与直连", "Harness 管理", "子节点接入",
+        for title in ("主机管理", "Harness 管理", "子节点接入",
                       "公网地址", "插件", "外部机器人", "委派",
                       "邮件通知", "修改密码"):
             self.assertIn(f'title: "{title}"', self.settings)
