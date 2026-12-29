@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.212.1
+
+- 修 WorkBuddy 设置 403：iOS 齿轮与 Web 齿轮的写请求（Headless 登录/取消/cookie 导入）没带服务端 CSRF write_guard 要求的 `X-Tmuxweb-Workbuddy: page` 标记头，点登录即报「请从 WorkBuddy 插件页面或控制台 Chat 提交」。两面写请求统一带标记头（iOS 经 wbWriteRequest），服务端提示文案补「设置」，静态契约钉住两面标记头。
+
 ## 0.212.0
 
 - 插件系统支持嵌入原生设置：插件在 plugin.toml 声明 `[settings] native = "<id>"`（可选 title），`/api/plugins` 透出声明，iOS「插件」列表每行出现齿轮，点进原生设置页（未知 id 显示升级占位，不留死按钮）。WorkBuddy 登录入口进设置（状态/Headless 授权/cookie 导入兜底），Muse 账号从设置顶层挪进 muse 插件齿轮，智能翻译齿轮改为同一声明驱动（去掉特判）。Web 同步：WorkBuddy 注册进插件设置齿轮（此前只有 muse/translate 有），登录面板与 App 一致。
