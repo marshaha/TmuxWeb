@@ -68,6 +68,9 @@ export PATH PYTHONPATH="$d/pylib" PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-play
 cd "$d/src"
 status=0
 "$python" scripts/test_parallel.py --jobs "$JOBS" $FLAGS > "$d/last.log" 2>&1 || status=$?
+# Every regression also probes the free translation providers.
+echo "Free translation provider connectivity:"
+"$python" scripts/check_translate_free.py || status=1
 grep -v -e 'cloned an empty repository' -e DeprecationWarning -e 'import TestClient' "$d/last.log"
 logs=$(sed -n 's/^Logs: //p' "$d/last.log")
 for label in $(sed -n 's/^\([a-z0-9_-]*\): exit=[1-9][0-9]*,.*/\1/p' "$d/last.log"); do

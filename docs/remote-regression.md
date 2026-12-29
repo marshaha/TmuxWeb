@@ -21,6 +21,9 @@ HOME and tmux server under the host's temporary directory, so the host's own
 TmuxWeb installation, tmux sessions and configuration are neither read nor
 changed. The output ends with one line per group and, for a failing group, the
 last lines of its log. The exit status is non-zero when any group failed.
+Every run also probes the free translation providers
+(`scripts/check_translate_free.py`): one line per provider, and the run
+fails when the default fallback provider (google2) is unreachable.
 
 ## What the host needs
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.201.0
+
+- 翻译自动回退免费渠道：未定义模型/Harness/Bot 或主引擎异常时自动改用免费接口（默认 Google2，可指定其他免费渠道，也可只指定免费渠道）；每次回归探活五家免费节点连通性。
+
 ## 0.200.0
 
 - DeepL Free 改用官方扩展/iOS 的 oneshot 端点（匿名 Authorization: None），旧 JSON-RPC iOS 伪装已被服务端强制升级拦截；双向实测通。

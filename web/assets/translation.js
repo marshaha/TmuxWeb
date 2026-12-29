@@ -218,7 +218,7 @@
       route.value=info.custom?'custom':'default';
       get('[data-custom]').hidden=!custom();
       engine.value=['harness','free'].includes(info.engine)?info.engine:'model';
-      field('free-provider').value=info.freeProvider||'microsoft';
+      field('free-provider').value=info.freeProvider||'google2';
       harnessTarget.value=info.harness||'';
       field('allow-worker').checked=false;
       paintEngine();
@@ -365,13 +365,12 @@
           original:field('original').checked,incoming:field('incoming').checked,
           incomingOff:!!prefs.incomingOff&&!field('incoming').checked};
         const target=harnessTarget.value.trim();
-        if(harnessEngine()&&!target)throw Error('请选择翻译用的 Harness / Bot');
         const consent=field('allow-worker').checked;
         if(harnessEngine()&&(info.engine!=='harness'||target!==info.harness)&&!consent)
           throw Error('请确认允许所选会话接收翻译内容');
         const changed=(harnessEngine()&&consent)||engine.value!==(info.engine||'model')||target!==(info.harness||'')||
            (!harnessEngine()&&!freeEngine()&&(custom()!==info.custom||key.value||url.value||model.value.trim()!==info.model))||
-           (freeEngine()&&field('free-provider').value!==(info.freeProvider||'microsoft'))||
+           (freeEngine()&&field('free-provider').value!==(info.freeProvider||'google2'))||
            edits.en!==info.prompts.en||edits.zh!==info.prompts.zh;
         if(!changed&&!info.ready&&(next.incoming||next.outgoing))throw Error('请先配置翻译服务');
         const payload={revision:info.revision,preferences:next};

@@ -15,6 +15,7 @@ import uuid
 import httpx
 
 PROVIDERS = ("microsoft", "google", "google2", "yandexfree", "deeplfree")
+DEFAULT_PROVIDER = "google2"
 LABELS = {"microsoft": "Microsoft", "google": "Google", "google2": "Google2",
           "yandexfree": "Yandex Free", "deeplfree": "DeepL Free"}
 # target en/zh -> provider language code (KISS languageMappings)
@@ -107,3 +108,19 @@ async def translate(provider, text, target):
     if res.status_code != 200 or len(res.content) > 512_000:
         raise ValueError(f"{provider} {res.status_code}")
     return _parse(provider, res.json())
+
+
+async def probe_all():
+    """Connectivity of every free provider: {name: (ok, detail)}.
+
+    Used by the regression run so a dead free node is reported every time,
+    not discovered by a user. Detail is the translation or the error type.
+    """
+    import asyncio
+    async def one(name):
+        try:
+            text = await translate(name, "hello world", "zh")
+            return name, (bool(text.strip()), text.strip()[:40])
+        except Exception as exc:  # noqa: BLE001 - report, never raise
+            return name, (False, type(exc).__name__)
+    return dict(await asyncio.gather(*(one(n) for n in PROVIDERS)))
