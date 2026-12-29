@@ -87,14 +87,22 @@ def _parse(provider, data):
         return html.unescape(raw)
     if provider == "yandexfree":
         return data["text"][0]
-    return " ".join(t["text"] for t in data["result"]["texts"])
+    text = " ".join(t["text"] for t in data["result"]["texts"])
+    if "older version of DeepL" in text:  # forced-upgrade notice, not a translation
+        raise ValueError("deeplfree upgrade required")
+    return text
 
 
 async def translate(provider, text, target):
     if provider not in PROVIDERS:
         raise ValueError(provider)
     method, url, kwargs = _request(provider, text, target)
-    async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+    proxy = os.environ.get("TMUXWEB_TRANSLATE_PROXY") or os.environ.get("https_proxy") or None
+    try:
+        client = httpx.AsyncClient(timeout=20, follow_redirects=False, proxy=proxy)
+    except Exception:
+        client = httpx.AsyncClient(timeout=20, follow_redirects=False, trust_env=False)
+    async with client:
         res = await client.request(method, url, **kwargs)
     if res.status_code != 200 or len(res.content) > 512_000:
         raise ValueError(f"{provider} {res.status_code}")
