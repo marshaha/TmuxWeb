@@ -83,10 +83,12 @@ def main():
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 page.route("**/*", route)
                 page.route_web_socket("**/*", lambda ws: None)
-                page.goto("http://fixture.test/?pane=" + host + "~%254", wait_until="domcontentloaded")
+                page.goto("https://fixture.test/?pane=" + host + "~%254", wait_until="domcontentloaded")
                 page.wait_for_function("window.TmuxSettings && window.TmuxExtensions")
                 copy = page.locator("[data-msg-copy=m1]")
                 expect(copy).to_be_attached(timeout=10000)
+                cite = page.locator("[data-msg-quote=m1]")
+                expect(cite).to_have_count(0)
 
                 def click(root, label):
                     button = root.get_by_role("button", name=label, exact=True)
@@ -105,7 +107,7 @@ def main():
 
                 def fits():
                     bad = page.evaluate("""()=>[...document.querySelectorAll(
-                      '#ts-plugin-view button,#ts-plugin-view label,.message-menu button,.ts-ext-head,.ts-ext-tools,.ts-ext,.ts-ext-preview'
+                      '#ts-plugin-view button,#ts-plugin-view label,.message-menu button,.msg-actions button,.ts-ext-head,.ts-ext-tools,.ts-ext,.ts-ext-preview'
                     )].filter(b=>b.clientWidth && (b.scrollWidth>b.clientWidth+1 || b.scrollHeight>b.clientHeight+1 ||
                       b.getBoundingClientRect().right>innerWidth+1)).map(b=>[b.className,b.textContent.slice(0,32)])""")
                     assert not bad, (width, bad)
@@ -133,25 +135,36 @@ def main():
                 page.locator("#ts-close").click()
                 page.wait_for_function("!document.querySelector('#ts-dialog').open")
                 page.locator("#input").fill("draft")
-                copy.click()
-                menu = page.locator("dialog.message-menu")
-                expect(menu).to_be_visible()
+                expect(cite).to_be_visible()
+                assert cite.evaluate("b=>b.nextElementSibling.matches('[data-msg-copy]')")
+                page.evaluate("""()=>{
+                    window.copied=[];
+                    document.execCommand=()=>false;
+                    Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>copied.push(text)}});
+                }""")
+                assert page.evaluate("isSecureContext")
+                copy.tap() if width == 390 else copy.click()
+                expect(page.locator("#copy-status")).to_have_text("复制成功")
+                expect(page.locator("dialog.message-menu")).to_have_count(0)
+                assert page.evaluate("copied") == ["one\ntwo"]
+                expect(page.locator("#input")).to_have_value("draft")
                 fits()
                 if width in (1440, 390):
                     expect(page.locator("[data-msg-copy]")).to_have_count(500)
                     count = page.locator("*").count()
                     print(width, "nodes", count, flush=True)
                     assert count <= 12000, count
-                menu.get_by_text("引用到草稿", exact=False).click()
+                cite.tap() if width == 390 else cite.click()
                 expect(page.locator("#input")).to_have_value("draft\n\n> one\n> two\n")
-                copy.click()
-                page.keyboard.press("Escape")
-                expect(menu).to_have_count(0)
+                expect(page.locator("#input")).to_be_focused()
+                assert page.evaluate("copied.length") == 1
+                expect(page.locator("dialog.message-menu")).to_have_count(0)
                 panel()
                 for row in (pine, quote):
                     click(row, "卸载")
                     click(row, "确认卸载")
                     expect(row.get_by_text("预览安装", exact=True)).to_be_visible()
+                expect(cite).to_have_count(0)
                 page.wait_for_function("window.TmuxTheme.get()==='orca'")
                 click(area, "开发者")
                 click(area, "操作记录")

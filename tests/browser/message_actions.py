@@ -62,7 +62,11 @@ def main():
                 duplicate.press("Enter")
                 copied=assistant.get_by_role("button",name="已复制")
                 expect(copied).to_be_visible()
+                status=page.locator("#copy-status")
+                expect(status).to_have_text("复制成功")
+                expect(status).to_have_css("opacity", "1")
                 copied.press("Enter")
+                expect(status).to_have_text("复制成功")
                 expect(duplicate).to_be_visible(timeout=4000)
                 expect(duplicate).to_be_focused()
                 assert page.evaluate("copied.length===2 && copied.every(text=>text.includes('缓存命中时直接返回'))")
@@ -72,6 +76,15 @@ def main():
                     if width==390:
                         assert action.bounding_box()["height"]>=44
                 assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+                expect(status).to_be_empty()
+                page.evaluate("document.execCommand=()=>false")
+                duplicate.tap() if width==390 else duplicate.click()
+                manual=page.get_by_role("dialog",name="手动复制")
+                expect(manual).to_be_visible()
+                expect(status).to_have_text("复制失败")
+                assert "缓存命中时直接返回" in manual.locator("textarea").input_value()
+                manual.get_by_role("button",name="关闭").click()
+                expect(manual).to_have_count(0)
                 assert not writes
                 page.close()
                 print(f"{width}px pass", flush=True)

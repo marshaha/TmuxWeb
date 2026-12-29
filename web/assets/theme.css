@@ -352,8 +352,7 @@
 }
 :root[data-extension-theme] :focus-visible { outline-color:var(--focus); }
 
-/* Host-owned actions remain a single button per message. */
-:root[data-message-menu] [data-ext-menu]::after{content:" ▾"}
+/* Manual selection fallback when clipboard access fails. */
 dialog.message-menu{width:min(22rem,88vw);max-height:70dvh;padding:0;border:1px solid var(--line);
   border-radius:20px;box-shadow:0 14px 48px #0003;color:var(--ink);background:var(--surface)}
 dialog.message-menu::backdrop{background:#0005}
