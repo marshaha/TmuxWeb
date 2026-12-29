@@ -32,8 +32,9 @@
     const result=await request('',{revision,tone,target,text,...origin});
     if (stamp!==version || enabled===false) throw Error('翻译设置已变化');
     if (typeof result.text!=='string'||!result.text.trim()) throw Error('译文为空');
-    const label=providers.get(result.freeProvider);
-    if(label)onSource?.((result.fallback?'已回退至 ':'翻译来自 ')+label);
+    const label=providers.get(result.freeProvider)
+      ||({model:'模型',harness:'Harness/Bot'}[result.engine]);
+    if(label)onSource?.((result.fallback?'已回退至免费接口 ':'翻译来自 ')+label);
     return result.text;
   }
   function reset() {

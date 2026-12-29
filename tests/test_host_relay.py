@@ -270,6 +270,11 @@ class HostRelayTests(unittest.TestCase):
             self.assertEqual(restarted.inbox(grant["id"])[0]["state"],"target_changed")
             restarted.close(grant["id"],"stable-id")
             self.assertEqual(restarted.inbox(grant["id"]),[])
+            # Close is idempotent and preserves the terminal state.
+            self.assertEqual(restarted.close(grant["id"],"stable-id"), 0)
+            kept = restarted.lookup(grant["id"],"stable-id")
+            self.assertEqual((kept["state"], kept["delivery"]),
+                             ("target_changed", "closed"))
             self.assertFalse(restarted.reserve(*fields)[1])
 
     def test_grant_boundaries_and_revocation(self):

@@ -41,6 +41,8 @@ final class TranslationStore: ObservableObject {
     @Published private(set) var revision = "initial"
     @Published private(set) var prefs = TranslatePrefs()
     @Published private(set) var chats: [String: TranslateChatRow] = [:]
+    /// Visible engine label of the latest translation (fallback included).
+    @Published private(set) var lastSourceLabel: String?
 
     /// Bumped whenever the revision moves or the plugin turns off, so
     /// in-flight translations and open previews can tell their settings
@@ -333,9 +335,11 @@ final class TranslationStore: ObservableObject {
             throw TranslationError.message("单条翻译最多 16000 字")
         }
         let stamp = generation
-        let result = try await api.translateText(
+        let outcome = try await api.translateText(
             revision: revision, tone: prefs.tone, target: target,
             text: text)
+        let result = outcome.text
+        lastSourceLabel = outcome.sourceLabel
         guard stamp == generation, isEnabled else {
             throw TranslationError.message("翻译设置已变化")
         }

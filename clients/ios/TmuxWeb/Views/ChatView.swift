@@ -209,6 +209,7 @@ struct ChatView: View {
     @State private var showTranslateOptions = false
     @State private var translatePreview: TranslatePreviewItem?
     @State private var replyTranslations: [String: String] = [:]
+    @State private var replyTranslationSources: [String: String] = [:]
     @State private var replyTranslationHidden: Set<String> = []
     @State private var translatingReplies: Set<String> = []
     @State private var originalsByMessage: [String: String] = [:]
@@ -783,6 +784,7 @@ struct ChatView: View {
                                            onEdit: { draft = $0 },
                                            onQuote: { insertQuote($0) },
                                            translation: replyTranslations[message.id],
+                                           translationSource: replyTranslationSources[message.id],
                                            translationHidden: replyTranslationHidden.contains(message.id),
                                            translationBusy: translatingReplies.contains(message.id),
                                            translationView: translateEffective.view,
@@ -1226,7 +1228,7 @@ struct ChatView: View {
                                      onNotice: { error = $0 })
         }
         .sheet(item: $translatePreview) { item in
-            TranslatePreviewView(original: item.original, translated: item.translated,
+            TranslatePreviewView(original: item.original, sourceLabel: item.sourceLabel, translated: item.translated,
                                  onConfirm: { performSend(typed: item.original, content: $0) },
                                  onCancel: { error = "已取消，草稿已保留" })
         }
@@ -2380,6 +2382,7 @@ struct ChatView: View {
             do {
                 let result = try await translateStore.translateReply(messageId: message.id, text: text)
                 replyTranslations[message.id] = result
+                replyTranslationSources[message.id] = translateStore.lastSourceLabel
                 replyTranslationHidden.remove(message.id)
             } catch { self.error = error.localizedDescription }
             translatingReplies.remove(message.id)
@@ -2407,7 +2410,7 @@ struct ChatView: View {
                         guard draft == typed else { error = "内容或会话已变化，未发送"; sending = false; return }
                         if content != typed, translateEffective.previewBeforeSend {
                             sending = false
-                            translatePreview = TranslatePreviewItem(original: typed, translated: content)
+                            translatePreview = TranslatePreviewItem(original: typed, translated: content, sourceLabel: translateStore.lastSourceLabel)
                             return
                         }
                         sending = false
@@ -3711,6 +3714,7 @@ struct TranslatePreviewItem: Identifiable {
     let id = UUID()
     let original: String
     let translated: String
+    var sourceLabel: String? = nil
 }
 
 struct MessageRow: View, Equatable {
@@ -3729,6 +3733,7 @@ struct MessageRow: View, Equatable {
             && lhs.highlightStrong == rhs.highlightStrong
             && lhs.themeRaw == rhs.themeRaw
             && lhs.translation == rhs.translation
+            && lhs.translationSource == rhs.translationSource
             && lhs.translationHidden == rhs.translationHidden
             && lhs.translationBusy == rhs.translationBusy
             && lhs.translationView == rhs.translationView
@@ -3747,6 +3752,7 @@ struct MessageRow: View, Equatable {
     var onEdit: ((String) -> Void)?
     var onQuote: ((String) -> Void)?
     var translation: String?
+    var translationSource: String?
     var translationHidden = false
     var translationBusy = false
     var translationView = "both"
@@ -3974,6 +3980,11 @@ struct MessageRow: View, Equatable {
                 if let translation, !translationHidden {
                     Divider()
                     MarkdownView(text: translation, onQuote: onQuote)
+                    if let translationSource {
+                        Text(translationSource)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 museWidgets
                 RelatedFilesView(client: client, pane: pane,

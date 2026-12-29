@@ -453,20 +453,39 @@ extension APIClient {
 
     /// Translate one message. `target` is "en" or "zh"; the revision
     /// pins the provider configuration the user confirmed against.
+    struct TranslateResult {
+        var text: String
+        var sourceLabel: String?
+    }
+
     func translateText(revision: String, tone: String, target: String,
-                       text: String) async throws -> String {
+                       text: String) async throws -> TranslateResult {
         struct Body: Encodable {
             var revision: String
             var tone: String
             var target: String
             var text: String
         }
-        struct Response: Decodable { var text: String? }
+        struct Response: Decodable {
+            var text: String?
+            var engine: String?
+            var freeProvider: String?
+            var fallback: Bool?
+        }
         // Harness/Bot engine waits up to 90s server-side; leave time for an optional fallback.
         let response: Response = try await translateSend(try translateRequest(
             "/api/translate", method: "POST",
             body: Body(revision: revision, tone: tone, target: target,
                        text: text), timeout: 150))
-        return response.text ?? ""
+        let providers = ["microsoft": "Microsoft", "google": "Google",
+                         "google2": "Google2", "yandexfree": "Yandex Free",
+                         "deeplfree": "DeepL Free"]
+        let label = response.freeProvider.flatMap { providers[$0] }
+            ?? ["model": "模型", "harness": "Harness/Bot"][response.engine ?? ""]
+        return TranslateResult(
+            text: response.text ?? "",
+            sourceLabel: label.map {
+                (response.fallback == true ? "已回退至免费接口 " : "翻译来自 ") + $0
+            })
     }
 }

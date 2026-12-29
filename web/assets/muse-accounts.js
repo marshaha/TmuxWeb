@@ -460,6 +460,7 @@
                 · cookie ${row.cookie_count} · ${esc(row.source)}
                 · 指纹 ${esc(row.fingerprint)}
                 ${row.last_probe ? `· 连接状态 ${esc(row.last_probe.state)}` : ''}
+                ${row.sync_alert ? `· ⚠ 同步异常（连续失败 ${row.sync_fail_count || 0} 次${row.last_success_at ? '，上次成功 ' + new Date(row.last_success_at * 1000).toLocaleString() : '，从未成功'}）` : row.last_success_at ? `· 同步成功 ${new Date(row.last_success_at * 1000).toLocaleString()}` : ''}
                 ${row.proxy ? `· 代理 ${esc(row.proxy)}` : ''}</p>
             </div>
             <label class="tma-toggle">headless

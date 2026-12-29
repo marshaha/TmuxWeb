@@ -70,6 +70,24 @@ class JobTests(unittest.TestCase):
                 b.write("build-1", attempt)
             self.assertEqual(exc.exception.status_code, 409)
 
+    def test_terminal_replay_and_notice_claim_dedup(self):
+        store = self.store()
+        row = self.make(store)
+        store.claim(row)
+        jobs = relay_jobs.Jobs.__new__(relay_jobs.Jobs)
+        jobs.store = store
+        from collections import deque
+        jobs.log = deque()
+        result = relay_jobs.Result(receipt=row["receipt"], status="succeeded",
+                                   exit_code=0, reply="done")
+        jobs.finish("build-1", result)
+        jobs.finish("build-1", result)  # identical replay: no 2nd transition
+        self.assertEqual(len(jobs.log), 1)
+        notices = store.notices()
+        # owner='' rows are not external notices; claim still dedups by call.
+        self.assertEqual(store.notified(row), 1)
+        self.assertEqual(store.notified(row), 0)
+
     def test_http_mcp_roundtrip_and_sender_return(self):
         tm = FakeTmux()
         tm.panes[0].update(command="claude",pane_pid="400")

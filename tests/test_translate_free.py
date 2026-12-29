@@ -59,7 +59,7 @@ class FreeEngineTests(unittest.TestCase):
         result = self.client.post("/api/translate", headers=self.headers, json={
             "tone": "technical", "target": "en", "revision": saved.json()["revision"],
             "text": "检查 `foo.py`"})
-        self.assertEqual(result.json(), {"text": "Check `foo.py`.", "freeProvider": "google2", "fallback": False})
+        self.assertEqual(result.json(), {"text": "Check `foo.py`.", "engine": "free", "freeProvider": "google2", "fallback": False})
         self.assertEqual(self.fake.call_args.args[0], "google2")
         self.assertNotIn("foo.py", self.fake.call_args.args[1])
 
@@ -150,7 +150,7 @@ class FallbackTests(unittest.TestCase):
             saved = self.client.post("/api/translate/settings", headers=self.headers, json=cfg).json()
             result = self.translate(saved["revision"])
             self.assertEqual(self.translate(saved["revision"]).json(), result.json())
-        self.assertEqual(result.json(), {"text": "Check `foo.py`.", "freeProvider": "google2", "fallback": True})
+        self.assertEqual(result.json(), {"text": "Check `foo.py`.", "engine": "free", "freeProvider": "google2", "fallback": True})
         self.assertEqual(self.fake.call_args.args[0], "google2")
 
 
