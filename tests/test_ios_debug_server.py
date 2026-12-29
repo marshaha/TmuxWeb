@@ -158,6 +158,7 @@ class DebugServerTest(unittest.TestCase):
              str(IOS / "WidgetLogic.swift"),
              str(IOS / "Keychain.swift"),
              str(IOS / "AccountProfiles.swift"),
+             str(IOS / "SplashQuoteLogic.swift"),
              str(CASES), "-o", "/tmp/debug_test"],
             capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0,

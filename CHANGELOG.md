@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.217.1
+
+- 修 CI：test_ios_debug_server 的 swiftc 编译清单漏 SplashQuoteLogic.swift（0.213.2 起 main.swift 引用），与 test_ios_focus_logic 清单对齐。
+
 ## 0.217.0
 
 - iOS 远程调试允许局域网接入（用户 2026-12-29）：来源放行局域网（RFC1918、链路本地、ULA）与 tailnet，公网/loopback 仍拒绝，Bearer token、默认关、只读、限流不变；设置开关改名「远程调试服务（局域网 / tailnet）」并明示局域网明文风险；ios-debug-mcp 封装同步放行局域网地址（公网仍拒绝发 token）。
