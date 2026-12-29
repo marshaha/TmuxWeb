@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.210.1
+
+- WorkBuddy token 刷新查漏补缺（对照开源 workbuddy2api）：刷新三重单飞——进程内锁 + `token.json.lock` 跨进程文件锁（持锁做网络刷新）+ 回读采纳（TokenStore 按文件 stamp 察觉外部轮换、等待者醒来采纳新 token、刷新失败也回读），防旧 refresh token 并发轮换吊销整个家族；刷新提前量 5→10 分钟，响应缺 expiresIn 时保留旧过期时间防刷新风暴。auth 路径出站身份对齐官方桌面端：三段式 UA `WorkBuddy/<v> WorkBuddy AI/<v> CLI/<cli>`（版本环境变量可覆盖）+ Origin/Referer/X-CodeBuddy-Request + 按 uid 稳定派生的 X-Machine-ID/X-Session-ID 指纹；console 网页 REST 仍浏览器 UA 不变。
+
 ## 0.210.0
 
 - WorkBuddy Headless 登录（类 Muse）：官方客户端 state 轮询授权——插件页点「Headless 登录」生成授权链接，用户在自己浏览器用 Google/GitHub/X 等完成登录，服务端自动拿到 Bearer token（探活 /console/account 通过才落盘 token.json 0600，到期自动刷新、单飞轮换），不用再导出 cookie，也没有常驻浏览器。cookie 导入保留为兜底，token 失效自动回退 cookie。
