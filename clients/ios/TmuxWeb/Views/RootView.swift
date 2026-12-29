@@ -3716,9 +3716,14 @@ struct PaneListView: View {
                 < (order.firstIndex(of: $1) ?? 99, $1)
         }
         ForEach(labels, id: \.self) { label in
-            // Last-used first within the group, like the
-            // official client; stable for ties/absent stamps.
+            // Official list position first within the group,
+            // exactly as the web client shows it; last-used
+            // stamp breaks ties / orders rows without one.
             let rows = (groups[label] ?? []).enumerated().sorted {
+                let ao = $0.element.remoteOrder
+                let bo = $1.element.remoteOrder
+                if let ao, let bo, ao != bo { return ao < bo }
+                if (ao == nil) != (bo == nil) { return ao != nil }
                 let a = $0.element.remoteUpdatedAt ?? 0
                 let b = $1.element.remoteUpdatedAt ?? 0
                 return a != b ? a > b : $0.offset < $1.offset
