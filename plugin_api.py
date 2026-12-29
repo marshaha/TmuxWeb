@@ -107,6 +107,7 @@ class PluginServices:
     # needs_you(pane_id, title, kind, summary): record a finished turn
     # in the needs-you inbox history (unread, not open). Optional.
     needs_you: Callable[..., Any] | None = None
+    translation_ask: Callable[..., Any] | None = None
 
 
 @dataclass
@@ -458,11 +459,12 @@ class PluginManager:
                 return await JSONResponse({"detail": "plugin is disabled"}, 404)(scope, receive, send)
             if scope["type"] != "websocket":
                 return await delegate(scope, receive, send)
-            task = asyncio.current_task()
+            # Revoke only the plugin handler, never the server's ASGI connection task.
+            task = asyncio.create_task(delegate(scope, receive, send))
             active = self._connections.setdefault(name, set())
             active.add(task)
             try:
-                await delegate(scope, receive, send)
+                await task
             except asyncio.CancelledError:
                 if task in active:
                     raise

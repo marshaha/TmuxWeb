@@ -94,16 +94,42 @@ def _parse(provider, data):
     return text
 
 
+_BLOCK = re.compile(r"^([ \t]*(?:#{1,6}|[-*+>]|\d+[.)])[ \t]+)")
+
+
+def restore_blocks(source, translated):
+    """Keep source list/heading prefixes even when a service strips their spaces."""
+    before, after = source.splitlines(), translated.splitlines()
+    if not any(_BLOCK.match(line) for line in before):
+        return translated
+    original = [line for line in before if line.strip()]
+    output = [line for line in after if line.strip()]
+    if len(original) != len(output):
+        raise ValueError("Markdown layout changed")
+    lines = iter(output)
+    for i, line in enumerate(before):
+        if not line.strip():
+            continue
+        part = next(lines)
+        if match := _BLOCK.match(line):
+            prefix = match[1]
+            marker = prefix.strip()
+            part = part.lstrip()
+            if part.startswith(marker):
+                part = part[len(marker):].lstrip()
+            if not part:
+                raise ValueError("Missing list item")
+            part = prefix + part
+        before[i] = part
+    return "\n".join(before)
+
+
 async def translate(provider, text, target):
     if provider not in PROVIDERS:
         raise ValueError(provider)
     method, url, kwargs = _request(provider, text, target)
     proxy = os.environ.get("TMUXWEB_TRANSLATE_PROXY") or os.environ.get("https_proxy") or None
-    try:
-        client = httpx.AsyncClient(timeout=20, follow_redirects=False, proxy=proxy)
-    except Exception:
-        client = httpx.AsyncClient(timeout=20, follow_redirects=False, trust_env=False)
-    async with client:
+    async with httpx.AsyncClient(timeout=20, follow_redirects=False, proxy=proxy) as client:
         res = await client.request(method, url, **kwargs)
     if res.status_code != 200 or len(res.content) > 512_000:
         raise ValueError(f"{provider} {res.status_code}")

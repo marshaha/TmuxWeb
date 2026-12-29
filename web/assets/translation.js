@@ -13,7 +13,7 @@
   async function request(path, data) {
     // Leave room for the server's 90s relay timeout and queueing.
     const abort=new AbortController(), timeout=setTimeout(()=>abort.abort(),
-      path.startsWith('/preferences')?8000:path===''?115000:40000);
+      path.startsWith('/preferences')?8000:path===''?150000:40000);
     try {
       const r=await fetch('/api/translate'+path,{headers,cache:'no-store',signal:abort.signal,
         ...(data?{method:'POST',body:JSON.stringify(data)}:{})});
@@ -22,7 +22,9 @@
       return value;
     } finally { clearTimeout(timeout); }
   }
-  async function translate(text,target) {
+  const providers = new Map([['microsoft','Microsoft'],['google','Google'],['google2','Google2'],
+    ['yandexfree','Yandex Free'],['deeplfree','DeepL Free']]);
+  async function translate(text,target,onSource) {
     if (text.length>16000) throw Error('单条翻译最多 16000 字');
     const {revision,tone}=prefs, stamp=version;
     const chat=currentChat();
@@ -30,6 +32,8 @@
     const result=await request('',{revision,tone,target,text,...origin});
     if (stamp!==version || enabled===false) throw Error('翻译设置已变化');
     if (typeof result.text!=='string'||!result.text.trim()) throw Error('译文为空');
+    const label=providers.get(result.freeProvider);
+    if(label)onSource?.((result.fallback?'已回退至 ':'翻译来自 ')+label);
     return result.text;
   }
   function reset() {
@@ -141,26 +145,26 @@
         <div class="tr-pick"><button type="button" class="ts-btn" data-models>获取列表</button>
           <select class="ts-select" name="choices" aria-label="选择翻译模型" hidden></select></div>
         </div>
-        <details data-engine-free hidden>
-          <summary>免费翻译接口（KISS Translator）</summary>
-          <label>接口<select class="ts-select" name="free-provider">
-            <option value="microsoft">Microsoft</option><option value="google">Google</option>
-            <option value="google2">Google2</option><option value="yandexfree">Yandex Free</option>
-            <option value="deeplfree">DeepL Free</option>
-          </select></label>
-          <p class="ts-hint">无需密钥的公开接口，可能限流或失效；失败时换一个接口重试。单条正文会发给所选服务商。</p>
-        </details>
         <div data-engine-harness hidden>
           <label>翻译会话<input type="search" name="harness-search" placeholder="搜索编号、主机、Bot 或正文" autocomplete="off" aria-label="搜索翻译会话"></label>
           <select class="ts-select" name="harness-choices" size="6" aria-label="选择翻译会话"></select>
           <p class="ts-hint" data-harness-progress aria-live="polite" hidden></p>
           <p class="ts-hint" data-harness-current></p>
           <label>或手动填写目标<input name="harness-target" spellcheck="false" autocomplete="off" placeholder="#12、host~%12 或 ext:bot"></label>
-          <p class="ts-hint">翻译会把单条正文发给所选会话并等待回复（最长约 90 秒）。请选择空闲的专用会话；正忙或已关闭时会报错，不会改发其他会话。内容可能留在目标历史中，请使用可信、禁用工具的专用会话。</p>
+          <p class="ts-hint">翻译会把单条正文发给所选会话并等待回复（最长约 90 秒）。内容可能留在目标历史中，请使用可信、禁用工具的专用会话。</p>
           <label><input type="checkbox" name="allow-worker"> 允许此会话接收翻译内容并绑定当前目标</label>
         </div>
         <p class="ts-hint" data-summary></p>
-        <label>翻译风格<select class="ts-select" name="tone">
+        <label data-fallback><input type="checkbox" name="allow-free"> 主引擎失败时允许使用免费接口</label>
+        <div data-engine-free hidden>
+          <label>服务商<select class="ts-select" name="free-provider" aria-describedby="tr-privacy"></select></label>
+          <div class="tr-probe">
+            <span role="status" data-probe-state>未测试</span>
+            <button type="button" class="ts-btn" data-probe>测试连接</button>
+          </div>
+          <p class="ts-hint" id="tr-privacy"></p>
+        </div>
+        <label data-tone>翻译风格<select class="ts-select" name="tone">
           <option value="natural">自然流畅</option><option value="technical">技术 · 保留术语</option><option value="literal">忠实直译</option>
         </select></label>
         <label>发送展示<select class="ts-select" name="sentView">
@@ -174,14 +178,14 @@
         <label><input type="checkbox" name="original"> 在各设备本地缓存发送原文</label>
         <p class="ts-hint">每台设备最多保留 100 条原文，原文不会同步。关闭后各设备同步时会清空缓存。</p>
         <label><input type="checkbox" name="incoming"> 自动翻译最新完整回复</label>
-        <details>
+        <details data-prompts>
           <summary>翻译提示词</summary>
           <p class="ts-hint">两份提示词由此服务器共用。系统会保留目标语言和 Markdown 保护规则。</p>
           <label>发送 · 英文<textarea name="en" maxlength="2000" rows="4" spellcheck="false"></textarea></label>
           <label>回复 · 中文<textarea name="zh" maxlength="2000" rows="4" spellcheck="false"></textarea></label>
           <button type="button" class="ts-btn" data-defaults>恢复默认提示词</button>
         </details>
-        <p class="ts-hint">默认设置同步到此服务器的所有主控制台。翻译会把单条正文交给所选引擎（模型线路可能计费）。请勿发送敏感内容。</p>
+        <p class="ts-hint">这些设置在此服务器的主控制台间同步。请勿翻译敏感内容。</p>
         <button type="button" class="ts-btn primary" data-save>保存翻译设置</button>
         <p class="ts-state" role="status"></p>
       </fieldset>`;
@@ -189,6 +193,32 @@
     const model=field('translation-model'),key=field('translation-key'),url=field('translation-url');
     const route=field('route'),list=field('choices'),load=get('[data-models]'),save=get('[data-save]');
     const status=get('.ts-state');
+    const service=field('free-provider'),allowFree=field('allow-free');
+    const probe=get('[data-probe]'),health=get('[data-probe-state]');
+    for(const [id,label] of providers)service.add(new Option(label,id));
+    let probeId=0;
+    function clearProbe(){
+      ++probeId;
+      probe.disabled=false;
+      health.textContent='未测试';
+      delete health.dataset.result;
+    }
+    probe.onclick=async()=>{
+      const id=++probeId;
+      probe.disabled=true;
+      health.textContent='正在测试…';
+      delete health.dataset.result;
+      try{
+        const data=await request('/probe',{freeProvider:service.value});
+        if(id!==probeId||!root.isConnected||data.provider!==service.value)return;
+        health.textContent='可用 · '+data.latencyMs+' ms';
+        health.dataset.result='ok';
+      }catch(error){
+        if(id!==probeId)return;
+        health.textContent=error.message;
+        health.dataset.result='bad';
+      }finally{if(id===probeId)probe.disabled=false;}
+    };
     const custom=()=>route.value==='custom';
     const data=()=>({custom:custom(),url:url.value.trim(),key:key.value.trim()});
     for(const name of ['tone','view','sentView'])field(name).value=prefs[name];
@@ -218,14 +248,11 @@
       route.value=info.custom?'custom':'default';
       get('[data-custom]').hidden=!custom();
       engine.value=['harness','free'].includes(info.engine)?info.engine:'model';
-      field('free-provider').value=info.freeProvider||'google2';
+      service.value=info.freeProvider||'google2';
+      allowFree.checked=info.allowFreeFallback===true;
       harnessTarget.value=info.harness||'';
       field('allow-worker').checked=false;
       paintEngine();
-      get('[data-summary]').textContent=engine.value==='harness'
-        ?(info.ready?'已配置':'尚未选择翻译会话')+' · 引擎和目标由此服务器共用。模型线路配置会保留，切回即可用。'
-        :freeEngine()?'免费接口无需密钥 · 引擎和接口由此服务器共用。模型线路配置会保留，切回即可用。'
-        :(info.ready?'已配置':'尚未配置')+' · 线路和模型由此服务器共用。切回默认并保存将移除自定义配置。';
     }
     // Harness/Bot picker: lazy-loaded on first use, no polling. Pane rows and the
     // content search come from the console (same source as the handover pickers);
@@ -313,16 +340,31 @@
       if(harnessChoices.value){field('allow-worker').checked=false;harnessTarget.value=harnessChoices.value;paintHarnessCurrent();}
     };
     harnessTarget.oninput=()=>{field('allow-worker').checked=false;harnessChoices.value=harnessTarget.value.trim();paintHarnessCurrent();};
+    function paintRoute(){
+      const free=freeEngine(),show=free||allowFree.checked;
+      get('[data-engine-free]').hidden=!show;
+      get('[data-fallback]').hidden=free;
+      get('[data-tone]').hidden=get('[data-prompts]').hidden=free;
+      const summary=get('[data-summary]');
+      summary.hidden=free||harnessEngine();
+      summary.textContent=custom()
+        ?(info.custom?'已保存自定义线路。切回默认并保存将移除自定义配置。':'请填写自定义线路的地址和密钥。')
+        :(info.defaultReady?'服务器默认线路已配置，使用模型可能计费。':'服务器默认线路未配置。请选择其他引擎或配置自定义线路。');
+      get('#tr-privacy').textContent=(free?'待译正文将发送给':'主引擎不可用时，待译正文将发送给')+
+        providers.get(service.value)+'。测试仅发送固定样例，不读取对话。';
+    }
     function paintEngine(){
       get('[data-engine-model]').hidden=harnessEngine()||freeEngine();
       get('[data-engine-harness]').hidden=!harnessEngine();
-      const freeBox=get('[data-engine-free]');
-      freeBox.hidden=!freeEngine();
-      if(freeEngine())freeBox.open=true;
+      paintRoute();
       if(harnessEngine()){loadHarnessRows();if(harnessRows)searchHarness();}
       else{clearTimeout(harnessTimer);harnessRun?.cancel();}
     }
-    engine.onchange=paintEngine;
+    engine.onchange=()=>{
+      allowFree.checked=engine.value===info.engine&&info.allowFreeFallback===true;
+      clearProbe();paintEngine();status.textContent='';
+    };
+    service.onchange=allowFree.onchange=()=>{clearProbe();paintRoute();status.textContent='';};
     paint();
     let generation=0;
     function resetList(){generation++;list.hidden=true;status.textContent='';}
@@ -330,7 +372,7 @@
       key.value=url.value='';get('[data-custom]').hidden=!custom();
       model.value=custom()===info.custom?info.model:custom()?'':'deepseek-flash';
       showFullModel();
-      resetList();
+      paintRoute();resetList();
     };
     key.oninput=url.oninput=resetList;
     list.onchange=()=>{if(list.value){model.value=list.value;list.selectedIndex=0;showFullModel();}};
@@ -347,7 +389,7 @@
       finally{load.disabled=false;}
     };
     root.onkeydown=e=>{
-      if(e.key!=='Enter'||e.target.tagName!=='INPUT')return;
+      if(e.isComposing||e.key!=='Enter'||e.target.tagName!=='INPUT')return;
       e.preventDefault();
       if(e.target===harnessSearch)harnessChoices.focus();
       else save.click();
@@ -357,26 +399,29 @@
       group.disabled=true;
       resetList();status.textContent='保存中…';
       try{
-        const edits=prompts();
+        const edits=freeEngine()?info.prompts:prompts();
         if(!edits.en||!edits.zh)throw Error('请填写两份翻译提示词');
         if(info.revision!==prefs.revision)throw Error('设置已变化，请重新打开');
         const next={tone:field('tone').value,view:field('view').value,sentView:field('sentView').value,
           outgoing:field('outgoing').checked,preview:field('preview').checked,
           original:field('original').checked,incoming:field('incoming').checked,
           incomingOff:!!prefs.incomingOff&&!field('incoming').checked};
-        const target=harnessTarget.value.trim();
+        const target=harnessEngine()?harnessTarget.value.trim():(info.harness||'');
+        if(harnessEngine()&&!target)throw Error('请选择翻译用的 Harness / Bot');
+        const allowFreeFallback=!freeEngine()&&allowFree.checked;
+        const freeProvider=freeEngine()||allowFreeFallback?service.value:(info.freeProvider||'google2');
         const consent=field('allow-worker').checked;
         if(harnessEngine()&&(info.engine!=='harness'||target!==info.harness)&&!consent)
           throw Error('请确认允许所选会话接收翻译内容');
         const changed=(harnessEngine()&&consent)||engine.value!==(info.engine||'model')||target!==(info.harness||'')||
            (!harnessEngine()&&!freeEngine()&&(custom()!==info.custom||key.value||url.value||model.value.trim()!==info.model))||
-           (freeEngine()&&field('free-provider').value!==(info.freeProvider||'google2'))||
+           allowFreeFallback!==!!info.allowFreeFallback||freeProvider!==(info.freeProvider||'google2')||
            edits.en!==info.prompts.en||edits.zh!==info.prompts.zh;
         if(!changed&&!info.ready&&(next.incoming||next.outgoing))throw Error('请先配置翻译服务');
         const payload={revision:info.revision,preferences:next};
         if(changed){
-          info=await request('/settings',{...data(),...payload,engine:engine.value,harness:target,rebind:consent,
-            model:model.value.trim(),prompts:edits,freeProvider:field('free-provider').value});
+          info=await request('/settings',{...(engine.value==='model'?data():{}),...payload,engine:engine.value,harness:target,rebind:consent,
+            model:engine.value==='model'?model.value.trim():info.model,prompts:edits,freeProvider,allowFreeFallback});
           paint();
         }else Object.assign(info,await request('/preferences',payload));
         apply(info,true);
@@ -461,7 +506,7 @@
   }
   let previewDialog;
   function cancelPreview(){previewDialog?.close('cancel');}
-  function preview(original,translated){
+  function preview(original,translated,origin){
     if(original===translated||!effective().outgoing||effective().review==='direct')return translated;
     const stamp=version;
     const dialog=document.createElement('dialog');
@@ -475,6 +520,7 @@
         <button type="submit" value="send">确认发送</button></footer>
     </form>`;
     dialog.querySelector('details div').textContent=original;
+    if(origin)dialog.querySelector('h2').textContent+=' · '+origin;
     const area=dialog.querySelector('textarea'),submit=dialog.querySelector('[type=submit]');
     area.value=translated;
     area.oninput=()=>{submit.disabled=!area.value.trim()||area.value.length>16000;};
@@ -616,7 +662,8 @@
         const stamp=version;
         button.disabled=true;button.textContent='翻译中…';button.dataset.phase='working';
         try {
-          const result=await translate(text,'zh');
+          let origin;
+          const result=await translate(text,'zh',label=>origin=label);
           if(stamp!==version||!button.isConnected||text!==source(id))return;
           if(result===text){
             button.dataset.phase='skipped';
@@ -626,6 +673,12 @@
           output=document.createElement('div');
           output.className='chat-translation';output.lang='zh-Hans';
           render(output,result,text);
+          if(origin){
+            const sourceLabel=document.createElement('small');
+            sourceLabel.textContent=origin;
+            sourceLabel.className='tr-source';
+            output.append(sourceLabel);
+          }
           button.parentElement.before(output);
         }catch(e){
           if(stamp!==version||!button.isConnected)return;
@@ -676,7 +729,7 @@
     const stamp=version;
     for(let attempt=0;;attempt++){
       if(!active()||stamp!==version)throw Error('对话或翻译设置已变化');
-      try{return await translate(text,'en');}
+      try{return await translate(text,'en',label=>{if(active())controller?.notice(label);});}
       catch(error){
         if(error.status===409)await refresh().catch(()=>{});
         const transient=error.status>=500||[408,429].includes(error.status)||
@@ -689,12 +742,12 @@
       }
     }
   }
-  function outgoing(text) {
+  function outgoing(text,onSource) {
     if(!eligible(text))return null;
     const key=currentChat()?.key;
     return refresh().then(()=>{
       if(!loaded||!enabled||key!==currentChat()?.key)throw Error('对话或翻译设置已变化');
-      return effective().outgoing?translate(text,'en'):text;
+      return effective().outgoing?translate(text,'en',onSource):text;
     });
   }
   window.TmuxExtensions?.registerSettings?.('translate',settings);

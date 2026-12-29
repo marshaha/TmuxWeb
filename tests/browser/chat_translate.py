@@ -123,7 +123,7 @@ def main():
             if width==390:
                 expect(panel.locator("[name=tone]")).to_have_value("literal")
                 assert plugin.get(path,headers=headers).json()["chats"]['["%9","other"]']=={"incoming":"off"}
-            panel.locator("summary").click()
+            panel.locator("[data-prompts] summary").click()
             panel.locator("[name=en]").fill("Custom")
             panel.locator("[data-defaults]").click()
             expect(panel.locator("[name=en]")).to_have_value(plugin.get("/api/translate/options",headers=headers).json()["defaults"]["en"])
@@ -155,7 +155,7 @@ def main():
             assert panel.evaluate("""p=>[p,...p.querySelectorAll('label,input,button,select')].every(n=>
                 n.scrollWidth<=n.clientWidth+1 && n.getBoundingClientRect().right<=innerWidth+1)""")
             panel.locator('[data-save]').click()
-            expect(panel.locator('[role=status]')).to_have_text("已保存")
+            expect(panel.locator('.ts-state[role=status]')).to_have_text("已保存")
             options=plugin.get("/api/translate/options",headers=headers).json()
             assert options["prompts"]["zh"]=="保留术语"
             page.keyboard.press("Escape")

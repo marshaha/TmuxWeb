@@ -6748,7 +6748,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(state.mode==='chat'&&translatablePane(pane)){
       const directKey=window.TmuxTranslation?.directMode(typed);
       if(directKey)return startDirect(pane,typed,prompt,directKey);
-      const job=window.TmuxTranslation?.outgoing(typed);
+      let translationSource;
+      const job=window.TmuxTranslation?.outgoing(typed,label=>translationSource=label);
       if(job){
         const selection=paneSelection,session=state.transcriptSession;
         const files=composerFiles?.snapshot()||[];
@@ -6757,7 +6758,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
           content=await job;
           if(selection!==paneSelection||state.selected!==pane)return;
           if(input.value===typed&&state.mode==='chat'&&!passwordLock){
-            content=await window.TmuxTranslation.preview(typed,content);
+            content=await window.TmuxTranslation.preview(typed,content,translationSource);
             if(selection!==paneSelection||state.selected!==pane)return;
             if(content===null){setSendState('已取消，草稿已保留','ok');return;}
           }

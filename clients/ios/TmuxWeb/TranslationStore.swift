@@ -247,7 +247,7 @@ final class TranslationStore: ObservableObject {
                       url: String, key: String, model: String,
                       prompts: TranslatePrompts,
                       engine: String, harness: String,
-                      freeProvider: String,
+                      freeProvider: String, allowFreeFallback: Bool,
                       preferences newPrefs: TranslatePrefs) async throws
         -> TranslateOptions {
         guard options.revision == revision else {
@@ -277,6 +277,7 @@ final class TranslationStore: ObservableObject {
             || engine != options.engine
             || trimmedHarness != options.harness
             || freeProvider != options.freeProvider
+            || allowFreeFallback != (options.allowFreeFallback ?? false)
         if !changed && !options.ready
             && (newPrefs.incoming || newPrefs.outgoing) {
             throw TranslationError.message(engine == "harness"
@@ -290,7 +291,8 @@ final class TranslationStore: ObservableObject {
                     custom: custom, url: trimmedURL, key: trimmedKey,
                     model: trimmedModel, prompts: trimmedPrompts,
                     engine: engine, harness: trimmedHarness,
-                    freeProvider: freeProvider)
+                    freeProvider: freeProvider,
+                    allowFreeFallback: options.allowFreeFallback.map { _ in allowFreeFallback })
                 try apply(revision: saved.revision,
                           configured: saved.configured,
                           preferences: saved.preferences,

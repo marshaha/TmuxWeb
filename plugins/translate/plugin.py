@@ -1,12 +1,11 @@
 """Opt-in translation of a single Chat message.
 
-Two engines: a model route (no pane access or transcript reads), or a harness/Bot
+Choose a model, an explicitly permitted public service or a harness/Bot
 session the operator picked in settings, asked through the relay. The harness
 target only ever comes from saved settings, never from a translate request."""
 import asyncio
 from collections import OrderedDict
 import fcntl
-from functools import partial
 import hashlib
 import json
 import os
@@ -81,7 +80,7 @@ def config(data=None):
             route = provider.custom_route(data["url"], data["key"])
         return data, route
     except (ValueError, KeyError, OSError, TypeError):
-        # A broken or undefined model route falls back to the free channel.
+        # Only an explicitly permitted fallback may handle a missing route.
         return data, {}
 
 
@@ -95,6 +94,7 @@ CHAT_FIELDS = {"view": VIEWS, "sentView": VIEWS, "incoming": ("auto", "manual", 
 def preferences(data):
     return {"revision": data.get("revision", "initial"), "configured": "preferences" in data,
             "engine": engine_of(data), "harness": checked_target(data.get("harness")),
+            "allowFreeFallback": data.get("allow_free_fallback") is True,
             "freeProvider": free_provider_of(data), "freeProviders": list(free.PROVIDERS),
             "preferences": data.get("preferences", PREF_DEFAULTS), "chats": data.get("chats", {})}
 
@@ -136,10 +136,16 @@ def update_preferences(data, body):
 def options():
     data, route = config()
     engine, harness = engine_of(data), checked_target(data.get("harness"))
+    model_ready = bool(route.get("key") or route.get("ssh"))
+    try:
+        default = provider.default_route() if data.get("custom") else route
+    except (ValueError, KeyError, OSError, TypeError):
+        default = {}
+    primary_ready = {"model": model_ready, "free": True, "harness": bool(harness)}[engine]
     return {**preferences(data), "custom": bool(data.get("custom")), "model": data.get("model", provider.DEFAULT_MODEL),
             "prompts": data.get("prompts", PROMPTS), "defaults": PROMPTS,
-            # Always ready: undefined model/harness falls back to free.
-            "ready": True}
+            "defaultReady": bool(default.get("key") or default.get("ssh")),
+            "ready": primary_ready or data.get("allow_free_fallback") is True}
 
 
 def select_route(body, previous):
@@ -181,8 +187,14 @@ def save_locked(body, prefs_only, binding):
     harness = checked_target(harness_raw)
     if harness_raw and not harness:
         raise HTTPException(400, "翻译目标无效，请重新选择 Harness / Bot")
-    # Harness engine without a target is allowed: translation falls back
-    # to the free channel until one is picked.
+    if engine == "harness" and not harness:
+        raise HTTPException(400, "请选择翻译用的 Harness / Bot")
+    # Older clients cannot grant permission by merely sending a provider id.
+    allow = body.get("allowFreeFallback", data.get("allow_free_fallback", False)
+                     if engine == engine_of(data) else False)
+    if not isinstance(allow, bool):
+        raise HTTPException(400, "请检查免费接口回退设置")
+    data["allow_free_fallback"] = allow and engine != "free"
     free_provider = body.get("freeProvider", free_provider_of(data))
     if free_provider not in free.PROVIDERS:
         raise HTTPException(400, "请检查免费翻译接口")
@@ -202,6 +214,7 @@ def save_locked(body, prefs_only, binding):
             model = data.get("model", provider.DEFAULT_MODEL)
         settings = {"model": model, "prompts": prompts, "revision": os.urandom(12).hex(),
                     "engine": engine, "harness": harness, "free_provider": free_provider,
+                    "allow_free_fallback": data["allow_free_fallback"],
                     "binding": binding or (data.get("binding") if data.get("harness") == harness else None)}
         if data.get("custom"):
             settings.update(custom=True, **{k: data[k] for k in ("url", "key") if k in data})
@@ -219,7 +232,8 @@ def save_locked(body, prefs_only, binding):
         if not route.get("ssh") and (body.get("custom") is True or route.get("key")):
             provider.validate(route)
         settings = {"model": body["model"], "prompts": prompts, "revision": os.urandom(12).hex(),
-                    "engine": engine, "harness": harness, "free_provider": free_provider}
+                    "engine": engine, "harness": harness, "free_provider": free_provider,
+                    "allow_free_fallback": data["allow_free_fallback"]}
         if "preferences" in data:
             settings.update(preferences=data["preferences"], chats=data["chats"])
         if body.get("custom") is True:
@@ -324,7 +338,7 @@ async def translate_harness(target_ref, prepared, target, ask):
         if exc.status_code == 504:
             raise HTTPException(504, "翻译超时，请先检查翻译会话") from None
         # Never leak relay internals (pane tails, host errors) to the caller.
-        if exc.status_code == 409:
+        if exc.status_code in (400, 401, 403, 409, 422):
             raise HTTPException(409, "翻译会话正忙或已变化，请检查会话或重新绑定") from None
         if exc.status_code == 404:
             raise HTTPException(409, "翻译目标不存在，请在设置中重新选择") from None
@@ -343,7 +357,7 @@ class Translation(Plugin):
         global relay_ask, _RelayAskRequest, _RelayTimeoutError
         # Imported here, not at module level: tmux_web is what loads this plugin.
         from tmux_web import RelayAskRequest, RelayTimeoutError
-        relay_ask = partial(ctx.services.relay_ask, translating=True) if ctx.services.relay_ask else None
+        relay_ask = ctx.services.translation_ask
         _RelayAskRequest, _RelayTimeoutError = RelayAskRequest, RelayTimeoutError
         cache = OrderedDict()
         pending = {}
@@ -400,6 +414,29 @@ class Translation(Plugin):
             cache.clear()
             return result
 
+        probes = asyncio.Semaphore(2)
+        probe_times = {}
+
+        @ctx.app.post("/api/translate/probe")
+        async def probe(request: Request):
+            authorize(request)
+            body = await read_json(request, 512)
+            name = body.get("freeProvider")
+            if name not in free.PROVIDERS or set(body) != {"freeProvider"}:
+                raise HTTPException(400, "请选择免费翻译服务商")
+            start = time.monotonic()
+            if probes.locked() or start - probe_times.get(name, -10) < 3:
+                raise HTTPException(429, "请稍后再测")
+            probe_times[name] = start
+            try:
+                async with probes, asyncio.timeout(10):
+                    sample = await free.translate(name, "Hello world", "zh")
+                    if not isinstance(sample, str) or not re.search(r"[一-鿿]", sample):
+                        raise ValueError()
+            except (httpx.HTTPError, OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+                raise HTTPException(502, "连接失败或已限流") from None
+            return {"provider": name, "latencyMs": round((time.monotonic() - start) * 1000)}
+
         @ctx.app.post("/api/translate/models")
         async def available(request: Request):
             authorize(request)
@@ -436,27 +473,32 @@ class Translation(Plugin):
             engine = engine_of(settings)
             fallback = free_provider_of(settings)
 
+            allowed = settings.get("allow_free_fallback") is True
+
             async def free_work():
+                if read_settings().get("revision", "initial") != body.get("revision"):
+                    raise HTTPException(409, "翻译设置已变化")
                 _, masked, parts = prepared
                 try:
                     result = await free.translate(fallback, masked, target)
-                    return finish(result, masked, parts, target)
+                    result = free.restore_blocks(masked, result)
+                    return {"text": finish(result, masked, parts, target), "freeProvider": fallback,
+                            "fallback": engine != "free"}
                 except (httpx.HTTPError, OSError, ValueError, KeyError,
                         IndexError, TypeError, RecursionError):
                     raise HTTPException(502, "免费翻译接口异常，请重试或换一个接口") from None
 
             def with_fallback(primary, primary_timeout):
-                """Undefined/broken primary engine -> free channel (google2
-                unless another free provider was specified)."""
                 async def work():
                     try:
                         async with asyncio.timeout(primary_timeout):
-                            return await primary()
+                            return {"text": await primary()}
                     except HTTPException as exc:
-                        if exc.status_code == 400 or "设置已变化" in str(exc.detail):
+                        if not allowed or exc.status_code not in (502, 503, 504):
                             raise
                     except TimeoutError:
-                        pass
+                        if not allowed:
+                            raise
                     return await free_work()
                 return work
 
@@ -468,33 +510,35 @@ class Translation(Plugin):
                     raise HTTPException(400, "请检查来源会话")
                 usable = bool(target_ref) and relay_ask is not None and source != target_ref and (
                     target_ref.startswith(("ext:", "dsh:")) or settings.get("binding"))
-                if usable:
-                    token = hashlib.sha256(json.dumps(
-                        [engine, target_ref, fallback, settings.get("revision", "initial"),
-                         source, session, target, tone, text]).encode()).digest()
+                if not usable:
+                    raise HTTPException(409, "请重新选择有效且不同于来源的翻译会话")
+                token = hashlib.sha256(json.dumps(
+                    [engine, target_ref, fallback, settings.get("revision", "initial"),
+                     source, session, target, tone, text]).encode()).digest()
 
-                    async def ask(payload):
-                        if read_settings().get("revision", "initial") != body.get("revision"):
-                            raise HTTPException(409, "翻译设置已变化")
-                        if target_ref.startswith(("ext:", "dsh:")):
-                            return await relay_ask(payload)
-                        reply = await ctx.services.translation_worker(
-                            target_ref, binding=settings.get("binding"), source=source,
-                            session=session, question=payload.question)
-                        return {"reply": reply}
+                async def ask(payload):
+                    if read_settings().get("revision", "initial") != body.get("revision"):
+                        raise HTTPException(409, "翻译设置已变化")
+                    if target_ref.startswith(("ext:", "dsh:")):
+                        return await relay_ask(payload)
+                    reply = await ctx.services.translation_worker(
+                        target_ref, binding=settings.get("binding"), source=source,
+                        session=session, question=payload.question)
+                    return {"reply": reply}
 
-                    primary = lambda: translate_harness(target_ref, prepared, target, ask)
-                    work, timeout = with_fallback(primary, HARNESS_TIMEOUT + 15), HARNESS_TIMEOUT + 50
+                primary = lambda: translate_harness(target_ref, prepared, target, ask)
+                work, timeout = with_fallback(primary, HARNESS_TIMEOUT + 15), HARNESS_TIMEOUT + 50
             elif engine == "model":
                 _, route = config(settings)
                 item = dict(route, model=settings.get("model", provider.DEFAULT_MODEL), prompt=prompt)
                 if item.get("key") or item.get("ssh"):
                     token = hashlib.sha256(json.dumps(
-                        [engine, item, fallback, target, tone, text], sort_keys=True).encode()).digest()
+                        [engine, item, fallback, allowed, target, tone, text], sort_keys=True).encode()).digest()
                     primary = lambda: translate(item, prepared, target)
                     work, timeout = with_fallback(primary, 35), 70
-            if primary is None:  # free engine, or model/harness undefined
-                engine = "free"
+            if primary is None:
+                if engine != "free" and not allowed:
+                    raise HTTPException(409, "请配置模型线路或选择免费接口")
                 token = hashlib.sha256(json.dumps(
                     [engine, fallback, target, tone, text]).encode()).digest()
                 work, timeout = free_work, 30
@@ -502,7 +546,7 @@ class Translation(Plugin):
                 expires, result = cache.pop(token)
                 if expires > time.monotonic():
                     cache[token] = (expires, result)
-                    return {"text": result}
+                    return result
             if token not in pending:
                 if len(pending) >= 12:
                     raise HTTPException(429, "翻译繁忙，请稍后重试")
@@ -510,7 +554,7 @@ class Translation(Plugin):
                 task = asyncio.create_task(run(token, work, timeout, slot))
                 task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
                 pending[token] = task
-            return {"text": await asyncio.shield(pending[token])}
+            return await asyncio.shield(pending[token])
 
 
 async def read_json(request, limit):

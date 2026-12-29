@@ -14136,6 +14136,7 @@ def create_app(
         relay_log=relay_log,
         relay_ask=durable_ask, relay_message=perform_relay_message,
         relay_target=relay_target, translation_worker=translation_worker,
+        translation_ask=lambda payload: perform_relay_ask(payload, translating=True),
         collect_pane_states=lambda: collect_pane_states() + external_peers(),
         resend=resend_manager,
         needs_you=lambda pane_id, title, kind, summary: inbox_store.resolve_record(

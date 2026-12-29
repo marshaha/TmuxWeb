@@ -239,6 +239,12 @@
   @media(pointer:coarse){
     .tr-options :is(.ts-btn,.ts-select,label:has(input[type=checkbox])){min-height:44px}
   }
+  .tr-options [data-engine-free]{display:grid;gap:10px;min-width:0}
+  .tr-options .tr-probe{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;color:var(--muted)}
+  .tr-probe [data-probe-state]{display:flex;align-items:center;gap:7px;overflow-wrap:anywhere;min-width:0}
+  .tr-probe [data-probe-state]::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}
+  .tr-probe [data-result=ok]::before{background:#239965}
+  .tr-probe [data-result=bad]::before{background:var(--danger,#bc4141)}
   .tr-options [hidden]{display:none}
   @media (max-width:600px){.tr-options input:not([type=checkbox]),.tr-options .ts-select{font-size:16px}}
   .ts-plugin.off{background:var(--surface2)}

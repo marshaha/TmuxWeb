@@ -231,7 +231,7 @@ struct TranslateOptions: Decodable {
     var prompts: TranslatePrompts
     var defaults: TranslatePrompts
     var ready: Bool
-    /// "model" | "harness"; anything else (or a missing field
+    /// "model" | "harness" | "free"; anything else (or a missing field
     /// from an older server) reads as "model".
     var engine: String
     /// Harness pane ref or external bot "ext:<name>"; "" = unset.
@@ -240,11 +240,13 @@ struct TranslateOptions: Decodable {
     /// Free provider id when engine == "free" (microsoft/google/
     /// google2/yandexfree/deeplfree); kept in other modes too.
     var freeProvider: String
+    var allowFreeFallback: Bool?
+    var defaultReady: Bool?
 
     enum CodingKeys: String, CodingKey {
         case revision, configured, preferences, chats
         case custom, model, prompts, defaults, ready
-        case engine, harness, freeProvider
+        case engine, harness, freeProvider, allowFreeFallback, defaultReady
     }
 
     init(from decoder: Decoder) throws {
@@ -260,9 +262,11 @@ struct TranslateOptions: Decodable {
         defaults = (try? c.decode(TranslatePrompts.self, forKey: .defaults))
             ?? TranslatePrompts()
         ready = c.flexibleBool(forKey: .ready) ?? false
-        let rawEngine = c.flexibleString(forKey: .engine)
-        engine = ["harness", "free"].contains(rawEngine) ? rawEngine! : "model"
+        let rawEngine = c.flexibleString(forKey: .engine) ?? "model"
+        engine = ["harness", "free"].contains(rawEngine) ? rawEngine : "model"
         harness = c.flexibleString(forKey: .harness) ?? ""
+        allowFreeFallback = c.flexibleBool(forKey: .allowFreeFallback)
+        defaultReady = c.flexibleBool(forKey: .defaultReady)
         freeProvider = c.flexibleString(forKey: .freeProvider) ?? "google2"
     }
 
@@ -398,7 +402,7 @@ extension APIClient {
                                custom: Bool, url: String, key: String,
                                model: String, prompts: TranslatePrompts,
                                engine: String, harness: String,
-                               freeProvider: String)
+                               freeProvider: String, allowFreeFallback: Bool?)
         async throws -> TranslateOptions {
         struct Body: Encodable {
             var custom: Bool
@@ -411,6 +415,7 @@ extension APIClient {
             var engine: String
             var harness: String
             var freeProvider: String
+            var allowFreeFallback: Bool?
         }
         return try await translateSend(try translateRequest(
             "/api/translate/settings", method: "POST",
@@ -418,7 +423,16 @@ extension APIClient {
                        revision: revision, preferences: preferences,
                        model: model, prompts: prompts,
                        engine: engine, harness: harness,
-                       freeProvider: freeProvider)))
+                       freeProvider: freeProvider, allowFreeFallback: allowFreeFallback)))
+    }
+
+    func probeTranslation(_ provider: String) async throws -> Int {
+        struct Body: Encodable { var freeProvider: String }
+        struct Response: Decodable { var latencyMs: Int }
+        let response: Response = try await translateSend(try translateRequest(
+            "/api/translate/probe", method: "POST",
+            body: Body(freeProvider: provider), timeout: 15))
+        return response.latencyMs
     }
 
     /// Model list for the given route draft; empty url/key on a custom
@@ -448,11 +462,11 @@ extension APIClient {
             var text: String
         }
         struct Response: Decodable { var text: String? }
-        // Harness/Bot engine waits up to 90s server-side; match web's 100s.
+        // Harness/Bot engine waits up to 90s server-side; leave time for an optional fallback.
         let response: Response = try await translateSend(try translateRequest(
             "/api/translate", method: "POST",
             body: Body(revision: revision, tone: tone, target: target,
-                       text: text), timeout: 100))
+                       text: text), timeout: 150))
         return response.text ?? ""
     }
 }

@@ -874,6 +874,7 @@ html:not(.translation-enabled) [data-translate]{display:none}
 }
 .assistant-body.translation-only > :not(.chat-translation,.msg-actions){display:none}
 .assistant-body.translation-only > .chat-translation{margin:0;padding:0;border:0}
+.chat-translation .tr-source{display:block;margin-top:6px;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
 .chat-translation.tr-plain{white-space:pre-wrap}
 .chat-translation>:first-child{margin-top:0}
 .chat-translation>:last-child{margin-bottom:0}

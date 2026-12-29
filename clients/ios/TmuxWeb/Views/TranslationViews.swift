@@ -265,7 +265,9 @@ struct TranslateSettingsView: View {
     @State private var loadError: String?
     @State private var engine = "model"
     @State private var freeProvider = "google2"
-    @State private var freeExpanded = false
+    @State private var allowFreeFallback = false
+    @State private var probeStatus = "未测试"
+    @State private var probeID: UUID?
     @State private var harness = ""
     @State private var harnessSearch = ""
     @State private var harnessTargets: [TranslateHarnessTarget] = []
@@ -315,15 +317,19 @@ struct TranslateSettingsView: View {
                 engineSection
                 if engine == "harness" {
                     harnessSection
-                } else if engine == "free" {
-                    freeSection
-                } else {
+                } else if engine == "model" {
                     routeSection(options)
                     modelSection(options)
                 }
+                if engine != "free", options.allowFreeFallback != nil {
+                    Section {
+                        Toggle("主引擎失败时允许使用免费接口", isOn: $allowFreeFallback)
+                    }
+                }
+                if engine == "free" || allowFreeFallback { freeSection }
                 styleSection
                 toggleSection
-                promptSection(options)
+                if engine != "free" { promptSection(options) }
                 saveSection
             }
         }
@@ -349,7 +355,10 @@ struct TranslateSettingsView: View {
             model = choice
             modelChoice = ""
         }
+        .onChange(of: freeProvider) { _, _ in resetProbe() }
         .onChange(of: engine) { _, newEngine in
+            resetProbe()
+            allowFreeFallback = newEngine == options?.engine && options?.allowFreeFallback == true
             // Picker data loads only once the harness side is
             // first shown (fill() landing on a saved harness
             // engine counts); model mode never fetches it.
@@ -377,20 +386,49 @@ struct TranslateSettingsView: View {
         }
     }
 
-    /// Free providers, folded by default (KISS Translator set).
+    private func resetProbe() {
+        probeID = nil
+        probeStatus = "未测试"
+    }
+
     private var freeSection: some View {
         Section {
-            DisclosureGroup("免费翻译接口", isExpanded: $freeExpanded) {
-                Picker("接口", selection: $freeProvider) {
-                    Text("Microsoft").tag("microsoft")
-                    Text("Google").tag("google")
-                    Text("Google2").tag("google2")
-                    Text("Yandex Free").tag("yandexfree")
-                    Text("DeepL Free").tag("deeplfree")
-                }
-                Text("单条正文会发给所选服务商；失败时换一个接口重试。")
-                    .font(.footnote).foregroundStyle(.secondary)
+            Picker("服务商", selection: $freeProvider) {
+                Text("Microsoft").tag("microsoft")
+                Text("Google").tag("google")
+                Text("Google2").tag("google2")
+                Text("Yandex Free").tag("yandexfree")
+                Text("DeepL Free").tag("deeplfree")
             }
+            if options?.allowFreeFallback != nil {
+                HStack {
+                    Text(probeStatus).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("测试连接") {
+                        let id = UUID()
+                        let provider = freeProvider
+                        probeID = id
+                        probeStatus = "正在测试…"
+                        Task {
+                            let result: String
+                            do {
+                                let ms = try await store.api.probeTranslation(provider)
+                                result = "可用 · \(ms) ms"
+                            } catch {
+                                result = "连接失败或已限流"
+                            }
+                            guard probeID == id, provider == freeProvider else { return }
+                            probeStatus = result
+                            probeID = nil
+                        }
+                    }
+                    .disabled(probeID != nil)
+                }
+            }
+        } footer: {
+            Text(engine == "free"
+                ? "待译正文将发送给所选公开服务商。测试只发送固定样例。"
+                : "主引擎不可用时，待译正文将发送给所选公开服务商。测试只发送固定样例。")
         }
     }
 
@@ -645,7 +683,7 @@ struct TranslateSettingsView: View {
         } footer: {
             Text(custom
                  ? "仅支持公网 HTTPS。地址与密钥只写入服务器，更换时请同时填写。"
-                 : summaryText(options))
+                 : ((options.defaultReady ?? options.ready) ? "服务器默认线路已配置" : "服务器默认线路未配置"))
         }
     }
 
@@ -670,17 +708,17 @@ struct TranslateSettingsView: View {
                     .labelsHidden()
                 }
             }
-        } footer: {
-            Text(summaryText(options))
         }
     }
 
     private var styleSection: some View {
         Section {
-            Picker("翻译风格", selection: $tone) {
-                Text("自然流畅").tag("natural")
-                Text("技术 · 保留术语").tag("technical")
-                Text("忠实直译").tag("literal")
+            if engine != "free" {
+                Picker("翻译风格", selection: $tone) {
+                    Text("自然流畅").tag("natural")
+                    Text("技术 · 保留术语").tag("technical")
+                    Text("忠实直译").tag("literal")
+                }
             }
             Picker("发送展示", selection: $sentView) {
                 Text("双语 · 原文在上").tag("both")
@@ -752,15 +790,10 @@ struct TranslateSettingsView: View {
                 Text(error).foregroundStyle(.red)
             }
         } footer: {
-            Text(engine == "harness"
-                 ? "默认设置同步到此服务器的所有主控制台。翻译会把单条正文交给所选 Harness / Bot，可能计费。请勿发送敏感内容。"
-                 : "默认设置同步到此服务器的所有主控制台。翻译会把单条正文交给所选模型，可能计费。请勿发送敏感内容。")
+            Text(engine == "free"
+                ? "设置同步到此服务器。请勿翻译敏感内容。"
+                : "设置同步到此服务器。翻译可能计费，请勿翻译敏感内容。")
         }
-    }
-
-    private func summaryText(_ options: TranslateOptions) -> String {
-        (options.ready ? "已配置" : "尚未配置")
-            + " · 线路和模型由此服务器共用。切回默认并保存将移除自定义配置。"
     }
 
     private func resetModelList() {
@@ -789,6 +822,7 @@ struct TranslateSettingsView: View {
         harness = options.harness
         engine = options.engine
         freeProvider = options.freeProvider
+        allowFreeFallback = options.allowFreeFallback ?? false
         resetModelList()
     }
 
@@ -833,7 +867,7 @@ struct TranslateSettingsView: View {
 
     private func save() {
         guard let options else { return }
-        let prompts = TranslatePrompts(
+        let prompts = engine == "free" ? options.prompts : TranslatePrompts(
             en: promptEn.trimmingCharacters(in: .whitespacesAndNewlines),
             zh: promptZh.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !prompts.en.isEmpty, !prompts.zh.isEmpty,
@@ -866,10 +900,12 @@ struct TranslateSettingsView: View {
         Task {
             do {
                 let saved = try await store.saveSettings(
-                    options: options, custom: custom, url: url, key: key,
-                    model: model, prompts: prompts,
-                    engine: engine, harness: harness,
-                    freeProvider: freeProvider,
+                    options: options, custom: engine == "model" ? custom : options.custom,
+                    url: engine == "model" ? url : "", key: engine == "model" ? key : "",
+                    model: engine == "model" ? model : options.model, prompts: prompts,
+                    engine: engine, harness: engine == "harness" ? harness : options.harness,
+                    freeProvider: (engine == "free" || allowFreeFallback) ? freeProvider : options.freeProvider,
+                    allowFreeFallback: engine != "free" && allowFreeFallback,
                     preferences: prefs)
                 self.options = saved
                 fill(from: saved)

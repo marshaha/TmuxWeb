@@ -27,6 +27,7 @@ class TranslationTests(unittest.TestCase):
         self.client.post("/login", data={"password": PASSWORD})
         self.call = self.enterContext(patch.object(provider, "call"))
         self.call.return_value = "Check __TW1__."
+
         self.free = self.enterContext(patch.object(free, "translate"))
         async def free_fake(name, text, target):
             return "Check __TW1__." if "__TW1__" in text else "Translated."
@@ -108,8 +109,8 @@ class TranslationTests(unittest.TestCase):
         self.call.assert_not_called()
         for value in ["", "/reset __TW1__", "lost placeholder", "hello __TW1__\x1b"]:
             self.call.return_value = value
-            self.assertEqual(self.post().json(), {"text": "Check `foo.py`."})
-            self.assertEqual(self.free.call_args.args[0], "google2")
+            self.assertEqual(self.post().status_code, 502)
+            self.free.assert_not_called()
 
     def test_write_only_model_and_no_default_credential_reuse(self):
         self.call.return_value = ["sample"]
@@ -167,8 +168,8 @@ class TranslationTests(unittest.TestCase):
             self.assertNotIn("binding",saved.json())
             self.assertEqual(saved.json()["harness"],"%5")
             rev = saved.json()["revision"]
-            self.assertEqual(self.post(revision=rev,source="%5").json(),{"text":"Check `foo.py`."})
-            self.assertEqual(self.post(revision=rev,source="%4",session="hermes-session").json(),{"text":"Check `foo.py`."})
+            self.assertEqual(self.post(revision=rev,source="%5").status_code,409)
+            self.assertEqual(self.post(revision=rev,source="%4",session="hermes-session").status_code,409)
             self.assertEqual(self.post(revision=rev,source="%4",text="token=private").status_code,400)
             ask.assert_not_called()
             for _ in range(2):
@@ -185,7 +186,7 @@ class TranslationTests(unittest.TestCase):
             self.assertEqual(result.json(),{"text":"**你好**"})
             self.assertIn("Simplified Chinese",ask.call_args.args[2])
             owner.panes[-1]["pane_pid"]="9911"
-            self.assertEqual(self.post(revision=rev,source="%4",text="新问题").json(),{"text":"Translated."})
+            self.assertEqual(self.post(revision=rev,source="%4",text="新问题").status_code,409)
             self.assertEqual(self.save_harness("%5",revision=rev).status_code,409)
             rebound = self.save_harness("%5",revision=rev,rebind=True)
             self.assertEqual(rebound.status_code,200)
@@ -193,7 +194,7 @@ class TranslationTests(unittest.TestCase):
             self.call.assert_not_called()
             self.assertFalse(owner.sent)
 
-    def test_worker_busy_or_bad_reply_falls_back_to_free_and_custom_is_retained(self):
+    def test_worker_busy_or_bad_reply_does_not_fall_back_and_custom_is_retained(self):
         import relay
         self.worker_client()
         previous = self.post("/settings",custom=True,model="test",url="https://example.invalid",key="private-key")
@@ -201,10 +202,10 @@ class TranslationTests(unittest.TestCase):
         self.assertNotIn("private-key",saved.text)
         rev = saved.json()["revision"]
         with patch("relay.ask",side_effect=relay.RelayBusy("busy")) as ask:
-            self.assertEqual(self.post(revision=rev,source="%4").json(),{"text":"Check `foo.py`."})
+            self.assertEqual(self.post(revision=rev,source="%4").status_code,409)
             ask.side_effect=None
             ask.return_value={"reply":"missing placeholder","elapsed":1}
-            self.assertEqual(self.post(revision=rev,source="%4",text="再检查 `foo.py`").json(),{"text":"Check `foo.py`."})
+            self.assertEqual(self.post(revision=rev,source="%4").status_code,502)
             self.assertNotIn("private-key",str(ask.call_args))
             self.call.assert_not_called()
         restored = self.post("/settings",engine="model",revision=rev,custom=True,model="test")
@@ -275,7 +276,7 @@ class TranslationTests(unittest.TestCase):
 
     def test_harness_settings_validation_and_legacy_compat(self):
         self.assertEqual((self.options()["engine"], self.options()["harness"]), ("model", ""))
-        for bad in ["a b", "x"*65, "%12\n", "https://example.invalid", "ext:Muse", "host~%12"]:
+        for bad in ["", "a b", "x"*65, "%12\n", "https://example.invalid", "ext:Muse", "host~%12"]:
             self.assertEqual(self.save_harness(bad).status_code, 400, bad)
         self.assertEqual(self.post("/settings", engine="other", harness="ext:muse").status_code, 400)
         # Harness engine needs no valid model/custom route; the saved model is kept.
@@ -327,17 +328,36 @@ class TranslationTests(unittest.TestCase):
         self.assertIn("do not use tools", payload.question)
         self.call.assert_not_called()
 
+    def test_external_translation_uses_dedicated_ask_contract(self):
+        import inspect
+        module = sys.modules["tmuxweb_plugin_translate"]
+        inspect.signature(module.relay_ask).bind(object())
+        saved = self.save_harness(allowFreeFallback=True).json()
+        async def conflict(payload):
+            raise HTTPException(409, "target changed")
+        with patch.object(module, "relay_ask", conflict):
+            self.assertEqual(self.post(revision=saved["revision"]).status_code, 409)
+        self.free.assert_not_called()
+        async def temporary(payload):
+            raise HTTPException(504, "timeout")
+        with patch.object(module, "relay_ask", temporary):
+            self.assertTrue(self.post(revision=saved["revision"]).json()["fallback"])
+
     def test_harness_busy_timeout_missing_and_bad_reply(self):
         saved = self.save_harness().json()
         module = sys.modules["tmuxweb_plugin_translate"]
-        cases = [HTTPException(409, "pane tail secret"), RelayTimeoutError("tail secret", "tail"),
-                 HTTPException(404, "no such pane"), HTTPException(503, "host error detail")]
-        for i, error in enumerate(cases):
+        cases = [
+            (HTTPException(409, "pane tail secret"), 409),
+            (RelayTimeoutError("tail secret", "tail"), 504),
+            (HTTPException(404, "no such pane"), 409),
+            (HTTPException(503, "host error detail"), 502),
+        ]
+        for error, status in cases:
             async def fail(payload, error=error):
                 raise error
             with patch.object(module, "relay_ask", fail):
-                result = self.post(revision=saved["revision"], text=f"检查{i} `foo.py`")
-            self.assertEqual(result.json(), {"text": "Check `foo.py`."}, error)
+                result = self.post(revision=saved["revision"])
+            self.assertEqual(result.status_code, status, error)
             self.assertNotIn("secret", result.text)
             self.assertNotIn("host error detail", result.text)
 
@@ -345,8 +365,7 @@ class TranslationTests(unittest.TestCase):
             async def bad_reply(payload, reply=reply):
                 return {"reply": reply}
             with patch.object(module, "relay_ask", bad_reply):
-                self.assertEqual(self.post(revision=saved["revision"], text="检查 "+str(len(reply))+" `foo.py`").json(),
-                                 {"text": "Check `foo.py`."}, reply)
+                self.assertEqual(self.post(revision=saved["revision"]).status_code, 502, reply)
         self.call.assert_not_called()
 
     def test_harness_survives_preference_saves_and_bad_saved_target(self):
@@ -354,12 +373,12 @@ class TranslationTests(unittest.TestCase):
         prefs = dict(saved["preferences"], tone="literal")
         kept = self.post("/preferences", revision=saved["revision"], preferences=prefs).json()
         self.assertEqual(self.options()["engine"], "harness")
-        # A hand-edited invalid target is never relayed to; free fallback covers it.
+        # A hand-edited invalid target is reported unready, never relayed to.
         provider.write({"engine": "harness", "harness": "evil target; rm", "revision": "r2",
                         "preferences": prefs, "chats": {}})
         info = self.options()
-        self.assertEqual((info["harness"], info["ready"]), ("", True))
-        self.assertEqual(self.post(revision="r2").json(), {"text": "Check `foo.py`."})
+        self.assertEqual((info["harness"], info["ready"]), ("", False))
+        self.assertEqual(self.post(revision="r2").status_code, 409)
 
     def test_preference_validation_and_concurrent_edits(self):
         prefs = self.client.get("/api/translate/preferences", headers=self.headers).json()["preferences"]
