@@ -162,8 +162,15 @@ html[data-settings-view="imported"] #imported-panel .panel-body{padding:8px 12px
 #snap-plan label{display:flex;align-items:baseline;gap:8px;padding:8px 0}
 #snap-plan small,.snap-copy small{display:block;color:var(--muted);white-space:pre-line;font-size:12px}
 #snap-plan span{min-width:0}
-#snap-confirm{width:min(400px,90vw);max-height:85dvh;border:1px solid var(--line);border-radius:18px;background:var(--card);color:var(--ink);padding:20px;overscroll-behavior:contain}
-#snap-confirm h1{font-size:18px;margin:0}
+#snap-confirm{box-sizing:border-box;width:min(320px,calc(100% - 24px));height:fit-content;margin:auto;
+  max-height:calc(100dvh - 24px);overflow:auto;border:1px solid var(--line);border-radius:18px;background:var(--card);color:var(--ink);padding:16px;overscroll-behavior:contain}
+#snap-confirm h1{font-size:16px;margin:0}
+#snap-description{margin:6px 0 14px;color:var(--muted);font-size:13px}
+#snap-confirm button{min-width:66px;min-height:36px;padding:6px 12px}
+@media(pointer:coarse){#snap-confirm button{min-height:44px}}
+#snap-host{text-overflow:ellipsis}
+#snap-availability{color:var(--muted);font-size:13px;margin:0 0 10px}
+#snap-availability[data-state=offline],#snap-availability[data-state=disabled]{color:var(--danger,#bd5328)}
 #snap-confirm .snap-row{justify-content:flex-end;margin:0}
 #snap-confirm::backdrop{background:#0c152759;overflow:hidden;overscroll-behavior:contain}
 
@@ -175,7 +182,7 @@ html[data-settings-view] .dlg-actions button:not(.primary){color:var(--ink)}
   html[data-settings-view] :is(.manager-add,.row-actions button,.actions button,.dlg-actions button){min-height:44px}
 }
 html[data-settings-view] .wrap{max-width:100%;width:auto;margin:0;padding:12px;overflow-wrap:anywhere}
-html[data-settings-view] dialog[open]{box-sizing:border-box;inset:0;margin:0;width:100%;max-width:100%;height:100%;max-height:100%;border:0;border-radius:0;overflow:auto;color:var(--ink);background:var(--card)}
+html[data-settings-view] dialog[open]:not(#snap-confirm){box-sizing:border-box;inset:0;margin:0;width:100%;max-width:100%;height:100%;max-height:100%;border:0;border-radius:0;overflow:auto;color:var(--ink);background:var(--card)}
 html[data-settings-view] :is(button,a,input,select,textarea){max-width:100%;min-width:0}
 html[data-settings-view] button{height:auto;min-height:36px;white-space:normal;overflow-wrap:anywhere}
 html[data-settings-view] [hidden]{display:none!important}
@@ -235,6 +242,7 @@ html[data-settings-view] .grid .full{grid-column:1/-1}
 <summary><svg class="source-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l3 2"/></svg><span>对话快照与恢复</span><span class="section-count" id="snap-count"></span></summary>
 <div class="panel-body">
 <div class="snap-row"><label class="field">保存位置<select id="snap-host"></select></label><button id="snap-refresh">刷新</button></div>
+<div id="snap-availability" role="status" hidden></div>
 <div class="snap-row"><label class="field">快照名称<input id="snap-label" maxlength="64" placeholder="可选，例如系统升级前"></label><button id="snap-save" class="snap-primary">保存快照</button></div>
 <label class="toggle-line"><input type="checkbox" id="snap-backup">额外保存聊天记录副本（含 Hermes 整库）</label>
 <div class="snap-row" id="snap-retention" hidden>
@@ -611,16 +619,53 @@ function checkedTime(ts){
   }
   keep.oninput=()=>{drafts[kind()]=keep.value;};
   backup.onchange=showLimit;
+  const availability=$('snap-availability');
+  const states={online:'在线',offline:'离线',disabled:'已停用',unknown:'待检测',cached:'在线 · 列表缓存',error:'快照不可用'};
+  function mark(option,state){
+    option.dataset.state=state;
+    option.textContent=states[state]+' · '+option.dataset.name;
+  }
+  async function destinations(recheck=false){
+    const prev=host.value;
+    const query=recheck&&prev&&prev!=='localhost'?'&refresh=1&host='+encodeURIComponent(prev):'';
+    const [{nodes=[]},inventory]=await Promise.all([
+      api('/api/fed/nodes').catch(()=>({})),
+      api('/api/hosts?status_only=1'+query,{cache:'no-store'}).catch(()=>({})),
+    ]);
+    const current=new Map((inventory.hosts||[]).map(h=>[h.id,h]));
+    const options=[{name:'本机',id:'localhost'},...hosts,...nodes].map(h=>{
+      const option=new Option('',h.id);
+      option.dataset.name=h.label||h.name||h.prefix||h.id;
+      const live=current.get(h.id);
+      const observed=Date.now()/1000-h.connection?.at<90?h.connection:null;
+      let state=live?.status||observed?.status||(h.agent_online?'online':'unknown');
+      if(h.id==='localhost')state='online';
+      else if(h.enabled===false||h.enabled===0)state='disabled';
+      else if(state==='online'&&(live?.listing_state||observed?.listing)==='cached')state='cached';
+      mark(option,states[state]?state:'unknown');
+      return option;
+    });
+    // Losing a federation listing on refresh must never retarget a save to localhost.
+    if(prev&&!options.some(o=>o.value===prev)){
+      const old=host.selectedOptions[0];
+      mark(old,'disabled');
+      options.push(old);
+    }
+    host.replaceChildren(...options);
+    if(options.some(o=>o.value===prev))host.value=prev;
+  }
   let busy=false,loaded=false;
   function lock(value){
     busy=value;
     panel.querySelectorAll('button,input,select').forEach(e=>e.disabled=value||e.hasAttribute('data-blocked'));
+    for(const el of [interval,backup,$('snap-label')])el.disabled=value||!loaded;
     recover.disabled=value||!loaded||interval.value==='0';
     $('snap-apply').disabled=value||!loaded;
     $('snap-save').disabled=value||!loaded;
     applyKeep.disabled=value||!loaded||!limits;
   }
   function request(action, data={}){
+    if(action!=='list'&&!loaded)throw new Error('请刷新主机状态后再试');
     return api('/api/hosts/'+encodeURIComponent(host.value)+'/snapshots',{
       method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,...data})});
   }
@@ -634,7 +679,7 @@ function checkedTime(ts){
   }
   function confirmAction(title,message){
     $('snap-title').textContent=title;
-    $('snap-description').textContent=host.selectedOptions[0].textContent+' · '+message;
+    $('snap-description').textContent=host.selectedOptions[0].dataset.name+' · '+message;
     dialog.returnValue='';
     return new Promise(resolve=>{
       dialog.addEventListener('close',()=>resolve(dialog.returnValue==='ok'),{once:true});
@@ -655,7 +700,25 @@ function checkedTime(ts){
     limits=null;
     $('snap-retention').hidden=true;
     $('snap-keep-hint').textContent='';
-    const {items,policy:p,retention}=await request('list');
+    const selected=host.selectedOptions[0];
+    const state=selected.dataset.state;
+    availability.dataset.state=state;
+    availability.hidden=false;
+    if(state==='disabled'||state==='offline'){
+      availability.textContent=state==='disabled'?'主机已停用，无法保存快照。':'主机离线，无法保存快照。恢复连接后请点击刷新。';
+      return;
+    }
+    availability.textContent='正在检查快照服务…';
+    let catalog;
+    try{catalog=await request('list');}
+    catch(error){
+      mark(selected,'error');
+      availability.textContent='无法读取快照，请检查连接和权限后刷新。';
+      throw error;
+    }
+    if(state!=='cached')mark(selected,'online');
+    availability.hidden=true;
+    const {items,policy:p,retention}=catalog;
     limits=retention;
     drafts={...limits};
     showLimit();
@@ -677,16 +740,15 @@ ${esc(s.sessions)} 会话 · ${esc(s.panes)} 窗格 · ${esc(s.bound)} 个对话
   panel.addEventListener('toggle',()=>{
     if(!panel.open)return;
     run(async()=>{
-      const prev=host.value;
-      const {nodes=[]}=await api('/api/fed/nodes').catch(()=>({}));
-      host.replaceChildren(new Option('本机','localhost'),...hosts.map(h=>new Option(h.name,h.id)),
-        ...nodes.map(n=>new Option(n.label||n.id,n.id)));
-      if(prev&&Array.from(host.options).some(o=>o.value===prev))host.value=prev;
+      await destinations();
       await refresh();
     });
   });
   host.onchange=()=>run(refresh);
-  $('snap-refresh').onclick=()=>run(refresh);
+  $('snap-refresh').onclick=()=>run(async()=>{
+    await destinations(true);
+    await refresh();
+  });
   applyKeep.onclick=()=>{
     if(!keep.reportValidity())return;
     run(async()=>{

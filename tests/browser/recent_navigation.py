@@ -31,12 +31,13 @@ def main():
                         resp = client.get(path, params=url.query)
                         return r.fulfill(body=resp.content, status=resp.status_code, content_type=resp.headers["content-type"])
                     if path == "/api/hosts":
-                        return r.fulfill(json={"hosts":[{"id":"localhost","name":"Studio","panes":[pane]}]})
+                        return r.fulfill(json={"hosts":[{"id":"localhost","name":"Studio","panes":[pane,dict(pane,id="%88",number=88,
+                            title="未访问同组成员",bot_chat="",session="review")]}]})
                     if path == "/api/home/recent":
-                        return r.fulfill(json={"recent":[{"pane":pane["id"],"pinned":True,"label":"发布检查"},
+                        return r.fulfill(json={"recent":[{"pane":pane["id"],"pinned":True,"label":"发布检查","visited_at":1700001234},
                                                         {"pane":"%999","pinned":True,"title":"备用会话"}]})
                     if path == "/api/pane-projects":
-                        return r.fulfill(json={"memberships":{pane["id"]:["开发","回归 <b>"]}})
+                        return r.fulfill(json={"memberships":{pane["id"]:["开发","回归 <b>"],"%88":["开发","无关项目"]}})
                     if path == "/api/hosts/localhost/agents":
                         reads.append(path)
                         return r.fulfill(json={"bots":[{"id":"bot54","name":"助理","chats":[]}]})
@@ -60,10 +61,17 @@ def main():
                     assert not reads
                     trigger = sidebar.locator("#recent-view")
                     (trigger.tap if width == 390 else trigger.click)()
-                    row = sidebar.locator('[data-row="'+pane["id"]+'"]')
+                    group = sidebar.locator('[data-section="project/开发"]')
+                    row = group.locator('[data-row="'+pane["id"]+'"]')
                     expect(row).to_contain_text("Bot · 助理")
-                    for text in ("发布检查", "#54", "Studio", "项目 · 开发", "项目 · 回归 <b>"):
+                    for text in ("发布检查", "#54", "Studio", "最近访问"):
                         expect(row).to_contain_text(text)
+                    expect(sidebar.locator(".recent-section summary")).to_contain_text(["项目 · 开发","项目 · 回归 <b>"])
+                    expect(group.locator(".recent-row")).to_have_count(2)
+                    expect(group.locator(".latest")).to_contain_text("发布检查")
+                    expect(group.locator('[data-row="%88"]')).to_contain_text("未访问同组成员")
+                    expect(group.locator('[data-row="%88"] .when')).to_have_count(0)
+                    expect(sidebar.locator('[data-section="project/无关项目"]')).to_have_count(0)
                     expect(sidebar.locator("#pane-search")).to_be_hidden()
                     expect(sidebar.locator('.project-tools [aria-pressed=true]')).to_have_count(1)
                     assert sidebar.locator(".project-tools > *").evaluate_all("""els=>els.length===5 &&
@@ -76,6 +84,9 @@ def main():
                     search.fill("unmatched")
                     expect(sidebar.locator("#recent-state")).to_contain_text("没有匹配")
                     search.fill("")
+                    page.evaluate("TmuxRecents.touch('%88')")
+                    expect(group.locator(".latest")).to_contain_text("未访问同组成员")
+                    expect(group.locator(".recent-row").first).to_contain_text("#88")
                     page.evaluate("TmuxRecents.setStates({})")
                     expect(trigger).to_have_attribute("aria-pressed","true")
                     if path == "/":

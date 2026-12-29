@@ -101,6 +101,9 @@ class HomeStore:
                        created_at REAL NOT NULL
                    )"""
             )
+            self._conn.execute("""CREATE TABLE IF NOT EXISTS bot_chat_titles (
+                host TEXT NOT NULL, chat TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
+                topic TEXT NOT NULL DEFAULT '', PRIMARY KEY(host, chat))""")
             # small key/value bag for UI preferences that should follow the account, not the browser
             self._conn.execute(
                 """CREATE TABLE IF NOT EXISTS prefs (
@@ -116,6 +119,34 @@ class HomeStore:
                    )"""
             )
             self._conn.commit()
+
+    def remember_bot_title(self, host, chat, title, *, automatic=False):
+        """A pane number can change or be reused. Only the host and Bot/Chat token identify a chat."""
+        if not chat or (automatic and not title):
+            return
+        field = "topic" if automatic else "name"
+        with self._lock, self._conn:
+            self._conn.execute(f"""INSERT INTO bot_chat_titles(host,chat,{field}) VALUES(?,?,?)
+                ON CONFLICT(host,chat) DO UPDATE SET {field}=excluded.{field}
+                WHERE {field}!=excluded.{field}""", (host, chat, title))
+
+    def apply_bot_titles(self, host, panes):
+        chats = [p for p in panes if p.get("bot_chat")]
+        if not chats:
+            return
+        with self._lock:
+            saved = {r["chat"]: r for r in self._conn.execute(
+                "SELECT chat,name,topic FROM bot_chat_titles WHERE host=?", (host,))}
+            for pane in chats:
+                chat = pane["bot_chat"]
+                row = saved.get(chat)
+                if pane.get("custom_name"):
+                    if row is None or pane["custom_name"] != row["name"]:
+                        self.remember_bot_title(host, chat, pane["custom_name"])
+                elif row and row["name"]:
+                    pane["custom_name"] = row["name"]
+                if row and row["topic"]:
+                    pane["bot_topic"] = row["topic"]
 
     def close(self) -> None:
         with self._lock:

@@ -802,12 +802,12 @@ class TmuxBackend:
         pane_title 由里面的程序不停改写（bash 会填主机名、agent 会填任务摘要），
         窗口名又和侧栏共用，所以"这段对话叫什么"单独存一份；空名字即恢复默认。
         """
-        self.validate_pane(pane_id)
+        pane = self.validate_pane(pane_id)
         clean = (name or "").strip()
         if len(clean) > MAX_PANE_NAME:
             raise TmuxError(f"名字太长（最多 {MAX_PANE_NAME} 字）")
         self._run(*pane_name_args(pane_id, clean))
-        return {"pane": pane_id, "name": clean}
+        return {"pane": pane_id, "name": clean, **({"bot_chat": pane["bot_chat"]} if pane.get("bot_chat") else {})}
 
     def kill_pane(self, pane_id: str) -> dict:
         """Close one pane; the session survives if it has other panes."""
@@ -6520,6 +6520,10 @@ def create_app(
                 row["stale"] = True
         else:
             stage = "ok"
+            try:
+                home.apply_bot_titles(host_id, panes)
+            except sqlite3.Error:
+                LOGGER.warning("Could not read saved Bot chat names for %s", host_id, exc_info=True)
             row.update(status="online", panes=panes, listing_state="fresh", panes_observed_at=time.time())
         if kind == "ssh" and saved:
             used = getattr(runner, "used_transports", ())
@@ -6622,8 +6626,17 @@ def create_app(
         return payload
 
     @app.get("/api/hosts")
-    async def list_hosts(request: Request, refresh: int = 0, host: str = ""):
+    async def list_hosts(request: Request, refresh: int = 0, host: str = "", status_only: bool = False):
         require_auth(request)
+        if status_only:
+            # Reuse the sidebar probes without fetching harness catalogs or serializing panes.
+            data = hosts_snapshot["value"]
+            if data and refresh and host:
+                data = await refresh_one_host(host, data)
+            if data is None or (not (refresh and host) and time.time() - hosts_snapshot["at"] >= hosts_snapshot["ttl"]):
+                data = await asyncio.shield(hosts_refresh())
+            return {"hosts": [{k: h.get(k) for k in ("id", "status", "listing_state")}
+                              for h in data["hosts"]]}
         return await hosts_payload(refresh, host)
 
     async def hosts_payload(refresh=0, host=""):
@@ -8892,7 +8905,8 @@ def create_app(
         pane = await asyncio.to_thread(pane_or_404, pane_id)
         if not pane.get("bot_chat"):
             raise HTTPException(404, "不是 Bot 分 Chat")
-        key = (pane_id, pane["bot_chat"])
+        host, _ = split_pane_ref(pane_id)
+        key = (host, pane["bot_chat"])
         previous = bot_topics.get(key)
         if previous and previous[0] > time.monotonic():
             return {"title": previous[1]}
@@ -8905,6 +8919,8 @@ def create_app(
         title = bot_home.conversation_title(tx.get("messages") or [])
         if not title and previous and previous[2] == tx.get("session_id"):
             title = previous[1]
+        if title:
+            await asyncio.to_thread(home.remember_bot_title, host, pane["bot_chat"], title, automatic=True)
         bot_topics[key] = (time.monotonic() + 45, title, tx.get("session_id"))
         bot_topics.move_to_end(key)
         if len(bot_topics) > 512:
@@ -9378,13 +9394,17 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         name = (named.get("name") if isinstance(named, dict) else "") or clean
         host, _ = split_pane_ref(pane_id)
+        token = named.get("bot_chat") if isinstance(named, dict) else None
         snapshot = hosts_snapshot["value"] or {}
         for row in snapshot.get("hosts", []):
             if row["id"] == host:
                 changed = [dict(p, custom_name=name) for p in row.get("panes", []) if p["id"] == pane_id]
                 if changed:
+                    token = token or changed[0].get("bot_chat")
                     publish_created(host, changed)
                 break
+        if token:
+            await asyncio.to_thread(home.remember_bot_title, host, token, name)
         return {"pane": actual, "name": name, "custom_name": name}
 
     @app.post("/api/panes/{pane_id}/rename")
@@ -9835,6 +9855,7 @@ def create_app(
         return True
 
     form_cache = OrderedDict()
+    form_seen = OrderedDict()
     form_reads = {}
     form_slots = asyncio.Semaphore(6)
 
@@ -9908,6 +9929,12 @@ def create_app(
                     form_reads.pop(pane_id, None)
                     if (not done.cancelled() and done.exception() is None
                             and isinstance(done.result(), dict) and done.result().get("status") in ("open", "closed")):
+                        for form in done.result().get("forms") or ():
+                            token = (pane_id, form.get("request_id"), form.get("revision"))
+                            form_seen.setdefault(token, time.time())
+                            form_seen.move_to_end(token)
+                            if len(form_seen) > 1024:
+                                form_seen.popitem(last=False)
                         form_cache[pane_id] = (time.monotonic()+3, done.result())
                         form_cache.move_to_end(pane_id)
                         if len(form_cache) > 128:
@@ -12955,7 +12982,8 @@ def create_app(
                         if f.get("request_id"):
                             page["items"].append({"id": 0, "pane_id": key, "pane_alive": True,
                                                   "title": f["questions"][0]["title"], "revision": f["revision"],
-                                                  "request_id": f["request_id"], "created_at": time.time()})
+                                                  "request_id": f["request_id"], "observed": True,
+                                                  "created_at": form_seen.get((key, f["request_id"], f["revision"]))})
         return page
 
     async def pending_inbox_count():

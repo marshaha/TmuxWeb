@@ -35,6 +35,8 @@ def main():
         if url.path in ("/home", "/hosts", "/shares") or url.path.startswith("/assets/"):
             res = client.get(url.path, params=url.query)
             return r.fulfill(status=res.status_code, body=res.content, content_type=res.headers["content-type"])
+        if url.path.endswith("/snapshots"):
+            return r.fulfill(json=dict(items=[],policy=dict(interval=15,recover=False),retention=dict(layout=10,history=5)))
         if url.path.endswith("/activity"):
             q = r.request.post_data_json
             job = dict(key="job:build", kind="job", target="#614", request_id="build"+"0"*75,
@@ -126,6 +128,15 @@ def main():
                 expect(frame.locator('html')).to_have_attribute("data-settings-view",name)
                 expect(frame.locator(".top")).to_be_hidden()
                 expect(frame.locator("#list" if name=="shares" else f"#{name}-panel[open]")).to_be_visible()
+                if name=="snapshot":
+                    frame.locator("#snap-auto summary").click()
+                    frame.locator("#snap-apply").click()
+                    confirm=frame.locator("#snap-confirm")
+                    expect(confirm).to_be_visible()
+                    assert confirm.evaluate("""e=>e.offsetWidth<=320 && e.offsetHeight<230 &&
+                        e.offsetWidth<=innerWidth-20 && e.scrollWidth<=e.clientWidth+1""")
+                    expect(confirm.locator("button[value=cancel]")).to_be_focused()
+                    confirm.locator("button[value=cancel]").click()
                 if name=="imported":
                     expect(frame.locator(".import-empty")).to_be_visible()
                     link=frame.locator("#import-chat-url")

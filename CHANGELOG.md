@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.211.0
+
+- 最近按项目和 Bot 分组，列出项目的所有当前成员，标出每组最近访问的会话。Bot 手动名称与自动话题按主机和分 Chat 身份保存，恢复时识别自动编号。
+- 待办按当前分类搜索，支持简繁、组合词、会话编号和时间。双方往来合并为可折叠的组，时间显示到秒。
+- 快照主机选择器显示连接状态，离线时禁止保存，刷新后可重新检测。设置内的确认对话框改为紧凑布局。
+
 ## 0.210.1
 
 - WorkBuddy token 刷新查漏补缺（对照开源 workbuddy2api）：刷新三重单飞——进程内锁 + `token.json.lock` 跨进程文件锁（持锁做网络刷新）+ 回读采纳（TokenStore 按文件 stamp 察觉外部轮换、等待者醒来采纳新 token、刷新失败也回读），防旧 refresh token 并发轮换吊销整个家族；刷新提前量 5→10 分钟，响应缺 expiresIn 时保留旧过期时间防刷新风暴。auth 路径出站身份对齐官方桌面端：三段式 UA `WorkBuddy/<v> WorkBuddy AI/<v> CLI/<cli>`（版本环境变量可覆盖）+ Origin/Referer/X-CodeBuddy-Request + 按 uid 稳定派生的 X-Machine-ID/X-Session-ID 指纹；console 网页 REST 仍浏览器 UA 不变。

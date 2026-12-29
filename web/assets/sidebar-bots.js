@@ -50,13 +50,19 @@
   }
   const topicCache = new Map(), visibleTopics = new Set(), pendingTopics = new Set();
   let loadingTopics = 0;
+  function automaticTitle(pane) {
+    const name = (pane.window_name || '').trim().toLowerCase();
+    return !pane.custom_name && (/^bot[-_ ]?\d+$/.test(name) ||
+      ['', 'chat', pane.provider, 'hermes', 'kimi', 'claude', 'codex'].includes(name));
+  }
   function updateTopics() {
     for (const a of visibleTopics) {
       if (!a.isConnected) { visibleTopics.delete(a); continue; }
-      if (panel.hidden || list.hidden || a.closest('nav').hidden) continue;
+      const recent = a.closest('#recent-block');
+      if (recent ? recent.hidden : panel.hidden || list.hidden || a.closest('nav').hidden) continue;
       const key = a.dataset.topic;
       const cached = topicCache.get(key);
-      if (cached?.title) a.textContent = a.title = cached.title;
+      if (cached?.title && a.textContent !== cached.title) a.textContent = a.title = cached.title;
       if (cached?.until > Date.now() || pendingTopics.has(key) || loadingTopics >= 2) continue;
       pendingTopics.add(key);
       loadingTopics++;
@@ -90,6 +96,16 @@
     return row?.status === 'busy' || row?.status === 'idle' ? row.status : 'unknown';
   }
   window.TmuxBotSidebar = {
+    automaticTitle,
+    topic(host,pane) {
+      return topicCache.get(JSON.stringify([host,pane.id,pane.bot_chat]))?.title || pane.bot_topic;
+    },
+    observeRecent(root) {
+      for (const old of visibleTopics) {
+        if (!old.isConnected) { visibleTopics.delete(old); topicObserver.unobserve(old); }
+      }
+      for (const name of root.querySelectorAll('[data-topic]')) topicObserver.observe(name);
+    },
     cachedName(host,chat) {
       return cache.get(host)?.data?.bots?.find(bot=>bot.id===chat.split('/')[0])?.name;
     },
@@ -148,7 +164,7 @@
       activityPages.set(state,page);
       const rows = items.slice(page * activityPageSize,(page + 1) * activityPageSize).map(p => {
         const topic = topicCache.get(JSON.stringify([group.dataset.host,p.id,p.bot_chat]))?.title;
-        return {id:p.id,name:p.custom_name || topic || p.window_name || p.title || p.id,
+        return {id:p.id,name:p.custom_name || topic || p.bot_topic || p.window_name || p.title || p.id,
           question:state === 'needs' ? readings.get(p.id)?.prompt?.title || '' : ''};
       });
       visible.push({state,label,total:items.length,page,last,rows});
@@ -262,7 +278,7 @@
     // Keep the open chat and outstanding questions within reach even in large catalogs.
     const priority = p => p.id === activePane ? 0 : phase(p.id) === 'needs' ? 1 : phase(p.id) === 'busy' ? 2 : 3;
     const shown = panes.length > limit ? [...panes].sort((a,b) => priority(a)-priority(b)).slice(0,limit) : panes;
-    const signature = JSON.stringify([limit,panes.length,shown.map(p => [p.id,p.bot_chat,p.custom_name,p.window_name,
+    const signature = JSON.stringify([limit,panes.length,shown.map(p => [p.id,p.bot_chat,p.custom_name,p.bot_topic,p.window_name,
       p.title && !p.window_name ? p.title : '',p.provider,phase(p.id),p.id === activePane])]);
     if (signature === links.dataset.signature) return;
     links.dataset.signature = signature;
@@ -287,7 +303,7 @@
         row.append(link,rename);
       }
       const link = row.firstElementChild;
-      const automatic = !pane.custom_name && ['', 'chat', pane.provider, 'hermes', 'kimi', 'claude', 'codex'].includes((pane.window_name || '').toLowerCase());
+      const automatic = automaticTitle(pane);
       const key = automatic ? JSON.stringify([group.dataset.host,pane.id,pane.bot_chat]) : '';
       if ((link.dataset.topic || '') !== key) {
         topicObserver.unobserve(link);
@@ -298,7 +314,7 @@
           topicObserver.observe(link);
         } else { delete link.dataset.topic; delete link.dataset.pane; }
       }
-      const name = pane.custom_name || (key && topicCache.get(key)?.title) || pane.window_name || pane.title || pane.id;
+      const name = pane.custom_name || (key && (topicCache.get(key)?.title || pane.bot_topic)) || pane.window_name || pane.title || pane.id;
       if (link.textContent !== name) link.textContent = link.title = name;
       row.dataset.phase = phase(pane.id);
       link.setAttribute('aria-description',sections[row.dataset.phase]);

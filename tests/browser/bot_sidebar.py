@@ -68,7 +68,7 @@ def main():
                     {id:'test~%7',bot_chat:id+'/chat',custom_name:'很长的对话标题'.repeat(15)}]}])""",bot_id)
                 expect(remote.locator("a")).to_have_attribute("href","/?pane=test~%257")
                 page.evaluate("""id => window.TmuxSidebar.setHosts([{id:'test',panes:[
-                    {id:'test~%7',bot_chat:id+'/chat',window_name:'chat',provider:'hermes'}]}])""",bot_id)
+                    {id:'test~%7',bot_chat:id+'/chat',window_name:'bot-480',provider:'hermes'}]}])""",bot_id)
                 expect(remote.locator("a")).to_have_text("检查回归日志")
                 page.evaluate("""() => TmuxBotSidebar.setStates([{id:'test~%7',status:'busy',
                     needs_input:true,prompt:{title:'请选择发布目标'}}])""")

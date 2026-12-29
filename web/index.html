@@ -726,6 +726,10 @@
 <dialog class="inbox-drawer" id="inbox-drawer" hidden aria-labelledby="inbox-heading">
   <div class="inbox-head"><b id="inbox-heading">待办与动态</b><button class="prompt-x" id="inbox-close" type="button" title="关闭" aria-label="关闭"><svg class="ico"><use href="#i-close"/></svg></button></div>
   <div class="inbox-filters" role="group" aria-label="动态分类"><button type="button" data-inbox-tab="pending" aria-pressed="true">待处理</button><button type="button" data-inbox-tab="tasks" aria-pressed="false">委派任务</button><button type="button" data-inbox-tab="results" aria-pressed="false">会话动态</button></div>
+  <div class="inbox-find">
+    <input type="search" id="inbox-search" maxlength="160" autocomplete="off" placeholder="搜索内容、双方编号或时间" aria-label="搜索当前分类的内容、会话编号或时间">
+    <span id="inbox-matches" role="status" hidden></span>
+  </div>
   <div class="inbox-list">
     <section id="inbox-pending-section"><p class="inbox-hint">角标只统计待答问题和文件申请。打开问题即可前往对应会话。</p>
     <h3 id="inbox-pending-title" hidden>等你回答</h3><div id="inbox-list"></div>

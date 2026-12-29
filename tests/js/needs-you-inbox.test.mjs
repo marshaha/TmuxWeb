@@ -36,14 +36,15 @@ test('the drawer talks to the inbox endpoints Open WebUI defines', () => {
   assert.doesNotMatch(source, /socket\.io|PushManager|web-push|vapid/i);
 });
 
-test('relative times read like a human wrote them', () => {
-  const now = Date.now();
-  assert.equal(inbox.formatWhen(now - 1000), '刚刚');
-  assert.equal(inbox.formatWhen(now - 5 * 60000), '5 分钟前');
-  assert.equal(inbox.formatWhen(now - 3 * 3600000), '3 小时前');
-  assert.equal(inbox.formatWhen(now - 2 * 86400000), '2 天前');
-  assert.match(inbox.formatWhen(now - 40 * 86400000), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+test('exact local time includes seconds and has a machine-readable instant', () => {
+  const time = new Date(2026, 11, 29, 8, 4, 2);
+  assert.equal(inbox.formatWhen(time.getTime()), '2026-12-29 08:04:02');
   assert.equal(inbox.formatWhen(0), '');
+  assert.equal(inbox.formatWhen(Infinity), '');
+  const html = inbox.itemHtml({pane_id:'%4', created_at:time.getTime()/1000, observed:true});
+  assert.ok(html.includes(time.toISOString()));
+  assert.ok(html.includes('观测于 '));
+  assert.ok(html.includes('2026-12-29 08:04:02'));
 });
 
 test('the menu summary mirrors the server shape: title — options', () => {

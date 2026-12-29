@@ -40,16 +40,11 @@
   function formatWhen(tsMs) {
     const ms = Number(tsMs);
     if (!ms) return '';
-    const diff = Date.now() - ms;
-    if (diff < 0) return '刚刚';
-    if (diff < 60000) return '刚刚';
-    if (diff < 3600000) return Math.floor(diff / 60000) + ' 分钟前';
-    if (diff < 86400000) return Math.floor(diff / 3600000) + ' 小时前';
-    if (diff < 30 * 86400000) return Math.floor(diff / 86400000) + ' 天前';
     const date = new Date(ms);
+    if (!Number.isFinite(date.getTime())) return '';
     const pad = n => String(n).padStart(2, '0');
     return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate())
-      + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
+      + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds());
   }
 
   // 服务端 summary 为空时的兜底：标题 + 选项 label，和 needs_you_inbox.py
@@ -74,7 +69,7 @@
     const summary = full === title ? '' : full.startsWith(title + ' — ') ? full.slice(title.length + 3) : full;
     const date = new Date(Number(item.created_at) * 1000);
     const when = item.created_at && Number.isFinite(date.getTime()) ?
-      '<time datetime="' + date.toISOString() + '" title="' + esc(date.toLocaleString()) + '">' + esc(formatWhen(date.getTime())) + '</time>' : '';
+      (item.observed ? '观测于 ' : '') + '<time datetime="' + date.toISOString() + '" title="' + esc(date.toLocaleString()) + '">' + esc(formatWhen(date.getTime())) + '</time>' : '时间未知';
     const classes = ['inbox-item'];
     if (!item.read_at) classes.push('unread');
     if (!item.pane_alive) classes.push('closed');
@@ -168,7 +163,42 @@
     });
   }
 
-  let states = [];
+  let states = [], observedAt = 0, terms = [];
+  function matches(...fields) {
+    if (!terms.length) return true;
+    const text = fields.join(' ').toLowerCase();
+    return terms.every(term => window.TmuxSearch.matches(text, term));
+  }
+
+  // Search the current category in memory. Filter the fleet before paging,
+  // and keep live question buttons mounted across refreshes and filter edits.
+  function filterRows() {
+    if (!opened || !document.getElementById('inbox-search')) return;
+    let visible = 0;
+    for (const row of list().querySelectorAll('[data-inbox-key]')) {
+      row.hidden = !matches(row.dataset.pane, row.textContent, row.dataset.inboxKey);
+      if (!row.hidden) visible++;
+    }
+    document.getElementById('inbox-pending-title').hidden = !visible;
+    activity?.filter();
+    const section = drawer().querySelector('.inbox-list > section:not([hidden])');
+    const info = document.getElementById('inbox-matches');
+    info.hidden = !terms.length;
+    if (!terms.length || !section) return;
+    const total = section.querySelectorAll('.task-row:not([hidden]),[data-inbox-key]:not([hidden])').length +
+      [...section.querySelectorAll('[data-match-count]')].reduce((n,el)=>n+Number(el.dataset.matchCount),0);
+    const partial = section.id === 'inbox-pending-section' && cursor;
+    info.textContent = (total ? '匹配 ' + total + ' 条' : '没有匹配项') + (partial ? ' · 下方可加载更多' : '');
+  }
+
+  function search() {
+    const input = document.getElementById('inbox-search');
+    terms = window.TmuxSearch.tokens(input.value);
+    activityPages.clear();
+    drawer().querySelector('.inbox-list').scrollTop = 0;
+    renderActivity();
+  }
+
   let pendingPanes = new Set();
   let activityMarkup = '';
   const activityPages = new Map();
@@ -183,10 +213,15 @@
     const done = [], working = [];
     for (const pane of states) {
       if ((!pane.provider && pane.status_source !== 'script' && !pane.completion_id) || pane.needs_input || pendingPanes.has(pane.id)) continue;
-      if (pane.completion_id && acknowledged.get(pane.id) !== pane.completion_id) done.push(pane);
+      const completed = pane.completion_id && acknowledged.get(pane.id) !== pane.completion_id;
+      const stamp = completed ? pane.finished_at : observedAt;
+      if (terms.length && !matches(pane.id,paneLabel(pane.id),pane.title,pane.target,pane.provider,
+          completed ? '完成未读' : '工作中', formatWhen(stamp*1000))) continue;
+      if (completed) done.push(pane);
       else if (pane.status === 'busy' && ['session', 'script'].includes(pane.status_source)) working.push(pane);
     }
     done.sort((a,b) => b.finished_at - a.finished_at);
+    const collapsed = new Set([...box.querySelectorAll('details:not([open])')].map(el=>el.dataset.type));
     const sections = [['done','完成未读',done],['working','工作中',working]];
     const html = sections.filter(([, ,panes]) => panes.length).map(([type,name,panes]) => {
       const last = Math.ceil(panes.length / PAGE) - 1;
@@ -194,13 +229,15 @@
       activityPages.set(type,page);
       const rows = panes.slice(page * PAGE,(page + 1) * PAGE).map(pane => itemHtml({
         pane_id:pane.id, pane_alive:true, title:pane.title || pane.target || pane.id,
-        summary:pane.provider, created_at:type === 'done' ? pane.finished_at : 0,
+        summary:pane.provider, created_at:type === 'done' ? pane.finished_at : observedAt, observed:type === 'working',
         read_at:type === 'working' ? 1 : null
       })).join('');
       const controls = last ? '<nav class="inbox-pages" aria-label="' + name + '分页">' +
         resultPageButton(type,-1,name,'上一页',page === 0) + '<small>' + (page+1) + ' / ' + (last+1) + '</small>' +
         resultPageButton(type,1,name,'下一页',page === last) + '</nav>' : '';
-      return '<section><h3>' + name + ' <small>' + panes.length + '</small></h3>' + rows + controls + '</section>';
+      return '<details class="inbox-group" data-type="'+type+'" data-match-count="'+panes.length+'"'+
+        (collapsed.has(type) && !terms.length ? '' : ' open')+'><summary>'+name+' <small>'+panes.length+
+        '</small></summary>'+rows+controls+'</details>';
     }).join('');
     if (html !== activityMarkup) {
       const focus = box.contains(document.activeElement) ? document.activeElement : null;
@@ -215,7 +252,7 @@
         (next || drawer().querySelector('[data-inbox-tab="results"]')).focus({preventScroll:true});
       }
     }
-    document.getElementById('inbox-pending-title').hidden = !pendingPanes.size;
+    filterRows();
     if (!document.getElementById('inbox-state').hidden) return;
     document.getElementById('inbox-empty').hidden = !!pendingPanes.size;
   }
@@ -225,7 +262,8 @@
       '" aria-label="' + name + ' · ' + caption + '"' + (disabled ? ' disabled' : '') + '>' + caption + '</button>';
   }
 
-  function setStates(panes) {
+  function setStates(panes, observed = 0) {
+    observedAt = observed || Date.now()/1000;
     states = panes;
     const byId = new Map(panes.map(s => [s.id, s.completion_id]));
     for (const [pane, id] of acknowledged) {
@@ -403,6 +441,9 @@
     placeDrawer();
     // 标已读和拉列表并行：以前先 await 标已读再拉列表，手机网络一抖、
     // 标已读请求挂住，列表就永远不拉，抽屉只有静态标题栏。
+    const searchField = document.getElementById('inbox-search');
+    if (searchField) searchField.value = '';
+    terms = [];
     activity?.open();
     cursor = null;
     activityPages.clear();
@@ -456,7 +497,18 @@
     onJump = (options && options.onJump) || null;
     paneLabel = options?.label || (id => id);
     if(options?.api && document.getElementById('inbox-result-section')){
-      activity=window.TmuxRelayActivity?.mount({...options,close});
+      activity=window.TmuxRelayActivity?.mount({...options,close,formatWhen,matches,filterRows,searching:()=>terms.length>0});
+    }
+    const input = document.getElementById('inbox-search');
+    if (input) {
+      input.addEventListener('input',search);
+      input.addEventListener('keydown',event=>{
+        if (event.key !== 'Escape' || !input.value) return;
+        event.preventDefault();
+        event.stopPropagation();
+        input.value = '';
+        search();
+      });
     }
     const node = drawer();
     node?.addEventListener('cancel', event => { event.preventDefault(); close(); });

@@ -74,3 +74,14 @@
 @media (pointer:coarse) and (orientation:landscape){
   .recent{padding:6px 6px 4px max(6px,env(safe-area-inset-left))}
 }
+
+.recent-section{flex:none;min-width:0;padding:0 2px 4px}
+.recent-section>summary,.recent-more{padding:8px 4px;font-size:13px;line-height:1.4;color:var(--ink);
+  font-weight:600;overflow-wrap:anywhere;cursor:pointer}
+.recent-section>summary small{margin-left:6px;font-size:11px;color:var(--muted)}
+.recent-section>.pinned{background:color-mix(in srgb,var(--green) 13%,transparent)}
+.recent-row.latest{box-shadow:inset 3px 0 var(--accent);background:color-mix(in srgb,var(--accent) 10%,transparent)}
+.recent-row.latest .label{font-weight:700}
+.recent-groups .recent-last{font-weight:600;color:var(--ink);background:var(--card)}
+.recent-more{width:100%;white-space:normal;background:transparent;border:0;color:var(--muted)}
+@media(pointer:coarse){.recent-section>summary,.recent-more{min-height:42px;box-sizing:border-box}}

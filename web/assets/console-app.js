@@ -1739,7 +1739,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         [...needs].some(([id,prompt])=>!state.needsInput?.has(id) || state.needsInput.get(id).revision!==prompt.revision);
       state.needsInput=needs;
       state.nativeProbe=new Set(panes.filter(p=>p.native_probe).map(p=>p.id));
-      window.TmuxNeedsYouInbox?.setStates(panes);
+      window.TmuxNeedsYouInbox?.setStates(panes,observed_at);
       window.TmuxBotSidebar?.setStates(panes);
       syncNativeForm(true);
       if(state.mode==='chat')window.TmuxPrompt?.showStatus(currentInteraction());

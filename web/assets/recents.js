@@ -69,10 +69,10 @@
   // Reuse the host-scoped Bot catalog and the project map used by the tree.
   // A regular state sweep never starts a lookup.
   const requested = new Map();
-  function loadBotNames() {
+  function loadBotNames(entries) {
     if (!state.visible || !window.TmuxBotSidebar?.chatNames) return;
     const ids = new Set(), now = Date.now();
-    for (const entry of state.entries) {
+    for (const entry of entries) {
       const found = paneById(entry.pane);
       if (!found?.pane.bot_chat || now - (requested.get(found.host.id) || 0) < 30000) continue;
       ids.add(found.host.id);
@@ -106,6 +106,9 @@
       const win = pane.window_name;
       title = (win && !/^(greeting|kimi(-code)?|zsh|bash|sh|chat)$/i.test(win) && win)
         || pane.session || pane.target || pane.id;
+    }
+    if (!title && pane.bot_chat && window.TmuxBotSidebar?.automaticTitle?.(pane)) {
+      title = window.TmuxBotSidebar.topic(pane.host_id || 'localhost',pane) || '';
     }
     if (!title) title = pane.title || '';
     // Multi-Muse: a session title carries its Muse's name wherever
@@ -160,12 +163,80 @@
     const projects = state.projects.get(entry.pane) || [];
     const custom = (entry.label || '').trim();
     const favorite_name = (entry.title || '').trim();
-    const fallback = (pane && displayName(pane, false)) ||
+    const automatic = chat && !custom && !favorite_name && window.TmuxBotSidebar?.automaticTitle?.(pane);
+    const topicKey = automatic ? JSON.stringify([host.id,pane.id,chat]) : '';
+    const fallback = (automatic && window.TmuxBotSidebar.topic(host.id,pane)) || (pane && displayName(pane, false)) ||
       pane?.window_name || pane?.session || labelFor(entry.pane) || entry.pane;
     const label = custom || favorite_name || fallback;
     const ref = pane?.number ? (pane.prefix || '') + '#' + pane.number : entry.number ? '#' + entry.number : '';
     const context = found ? [host.name || host.id, pane.session !== label && pane.session].filter(Boolean).join(' · ') : '未连接';
-    return {...entry, label, ref, context, bot, projects};
+    const botKey = chat && host.id + '/' + chat.split('/')[0];
+    return {...entry, label, ref, context, bot, botKey, projects, topicKey};
+  }
+
+  // First choose projects from real visits. Joining their other members must
+  // never manufacture visits or recursively pull in an unrelated project.
+  function sections(terms) {
+    const visits = new Map(), projects = new Set();
+    let count = 0;
+    for (const entry of state.entries) {
+      if (!entry.pinned && (!paneById(entry.pane) || ++count > MAX_ROWS)) continue;
+      visits.set(entry.pane,entry);
+      for (const name of state.projects.get(entry.pane) || []) projects.add(name);
+    }
+    if (projects.size) {
+      for (const [pane,names] of state.projects) {
+        if (!visits.has(pane) && paneById(pane) && names.some(name=>projects.has(name))) {
+          visits.set(pane,{pane,visited_at:0});
+        }
+      }
+    }
+    loadBotNames(visits.values());
+    const groups = new Map();
+    function add(key,title,row) {
+      if (!groups.has(key)) groups.set(key,{key,title,rows:[],last:0});
+      const group=groups.get(key);
+      group.rows.push(row);
+      group.last=Math.max(group.last,row.visited_at || 0);
+    }
+    for (const entry of visits.values()) {
+      const row=recentRow(entry);
+      if (row.projects.length) {
+        for (const name of row.projects) if (projects.has(name)) add('project/'+name,'项目 · '+name,row);
+      } else if (row.botKey) add('bot/'+row.botKey,'Bot · '+row.bot,row);
+      else add('other','其他会话',row);
+    }
+    const result=[];
+    for (const group of groups.values()) {
+      group.rows.sort((a,b)=>b.visited_at-a.visited_at);
+      group.latest=group.last ? group.rows[0].pane : '';
+      if (terms.length) group.rows=group.rows.filter(row=>{
+        const found=paneById(row.pane);
+        const text=[group.title,row.label,row.ref,row.context,row.bot,row.pane,found?.pane.window_name,
+          found?.pane.provider,found?.pane.bot_chat,...(found?.pane.search_aliases||[])].join(' ').toLowerCase();
+        return terms.every(term=>window.TmuxSearch.matches(text,term));
+      });
+      if (group.rows.length) result.push(group);
+    }
+    return result.sort((a,b)=>Number(a.key==='other')-Number(b.key==='other') || b.last-a.last);
+  }
+
+  const collapsed = new Set(), limits = new Map();
+  function sectionHtml(group, single, filtering) {
+    const {key,title,rows,latest}=group;
+    const limit=limits.get(key)||60;
+    const shown=rows.slice(0,limit);
+    const renderRow=row=>rowHtml(row, row.pane===latest, key);
+    let html;
+    if (key==='other') {
+      const pinned=shown.filter(row=>row.pinned);
+      html=pinned.length ? `<div class="recent-pins" role="group" aria-label="已固定">${pinned.map(renderRow).join('')}</div>` : '';
+      html+=shown.filter(row=>!row.pinned).map(renderRow).join('');
+      if (single) return html;
+    } else html=shown.map(renderRow).join('');
+    const more=rows.length>limit ? `<button type="button" class="recent-more" data-more="${esc(key)}">显示更多 · 还有 ${rows.length-limit} 条</button>` : '';
+    return `<details class="recent-section" data-section="${esc(key)}"${filtering||!collapsed.has(key)?' open':''}>
+      <summary><span>${esc(title)}</span><small>${rows.length}</small></summary>${html}${more}</details>`;
   }
 
   function render() {
@@ -173,36 +244,21 @@
     state.block.hidden = !state.visible || filesOpen();
     if (state.block.hidden || state.renaming) return;
     const terms = window.TmuxSearch.tokens($('recent-search').value);
-    const rows = [];
-    let count = 0;
-    for (const entry of state.entries) {
-      const found = paneById(entry.pane);
-      if (!entry.pinned && (!found || ++count > MAX_ROWS)) continue;
-      const row = recentRow(entry);
-      if (terms.length) {
-        const text = [row.label, row.ref, row.context, row.bot, ...row.projects, row.pane,
-          found?.pane.window_name, found?.pane.provider, found?.pane.bot_chat].join(' ').toLowerCase();
-        if (!terms.every(term => window.TmuxSearch.matches(text,term))) continue;
-      }
-      rows.push(row);
-    }
-    $('recent-state').textContent = state.error ? '最近记录加载失败' : rows.length ? '' :
+    const groups = sections(terms);
+    $('recent-state').textContent = state.error ? '最近记录加载失败' : groups.length ? '' :
       !state.loaded ? '载入中…' : terms.length ? '没有匹配的会话' : '访问过的会话会显示在这里';
     $('recent-retry').hidden = !state.error;
     $('recent-clear').disabled = !state.entries.some(row => !row.pinned);
-    const signature = JSON.stringify(rows);
+    const signature = JSON.stringify([!!terms.length,groups]);
     if (signature === state.signature) {
       refreshLiveBits();
       return;
     }
     state.signature = signature;
     const keepScroll = state.list.scrollTop;
-    const pinned = rows.filter(row => row.pinned);
-    const rest = rows.filter(row => !row.pinned);
-    const pinnedHtml = pinned.length
-      ? `<div class="recent-pins" role="group" aria-label="已固定">${pinned.map(rowHtml).join('')}</div>` : '';
-    state.list.innerHTML = pinnedHtml + rest.map(rowHtml).join('');
+    state.list.innerHTML = groups.map(g=>sectionHtml(g,groups.length===1,terms.length)).join('');
     state.list.scrollTop = keepScroll;
+    window.TmuxBotSidebar?.observeRecent?.(state.list);
     refreshLiveBits();
   }
 
@@ -240,24 +296,25 @@
     }
   }
 
-  function rowHtml(entry) {
+  function rowHtml(entry, latest, section) {
     const found = paneById(entry.pane);
     const {label, ref, context, bot, projects} = entry;
-    const groups = [
-      ...(bot ? [`<span class="recent-bot">Bot · ${esc(bot)}</span>`] : []),
-      ...projects.map(name => `<span>项目 · ${esc(name)}</span>`),
+    const topic = entry.topicKey ? ` data-topic="${esc(entry.topicKey)}" data-pane="${esc(entry.pane)}"` : '';
+    const badges = [
+      latest ? '<span class="recent-last">最近访问</span>' : '',
+      bot && section.startsWith('project/') ? `<span class="recent-bot">Bot · ${esc(bot)}</span>` : '',
     ].join('');
     const status = found ? (state.states.get(entry.pane) || '') : 'offline';
     const active = state.active.has(entry.pane) ? ' active' : '';
     const on = !!entry.pinned;
     const starred = state.favorites.has(entry.pane);
     const hint = [label,ref,context,bot,...projects,on && '双击改名'].filter(Boolean).join(' · ');
-    return `<div class="recent-row${on ? ' pinned' : ''}${active}" data-row="${esc(entry.pane)}">
+    return `<div class="recent-row${on ? ' pinned' : ''}${active}${latest ? ' latest' : ''}" data-row="${esc(entry.pane)}">
       <button class="recent-open" type="button" data-recent="${esc(entry.pane)}" title="${esc(hint)}">
-        <span class="recent-heading"><span class="dot ${esc(status)}"></span><span class="label">${esc(label)}</span></span>
+        ${badges ? `<span class="recent-groups">${badges}</span>` : ''}
+        <span class="recent-heading"><span class="dot ${esc(status)}"></span><span class="label"${topic}>${esc(label)}</span></span>
         <span class="recent-context"><span class="pane-num">${esc(ref)}</span><span>${esc(context)}</span>
-          ${on ? '' : `<span class="when" data-stamp="${entry.visited_at}">${relativeTime(entry.visited_at)}</span>`}</span>
-        ${groups ? `<span class="recent-groups">${groups}</span>` : ''}
+          ${on || !entry.visited_at ? '' : `<span class="when" data-stamp="${entry.visited_at}">${relativeTime(entry.visited_at)}</span>`}</span>
       </button>
       <button class="recent-act${on ? ' on' : ''}" type="button" data-pin="${esc(entry.pane)}" aria-pressed="${on ? 'true' : 'false'}"
         title="${on ? '取消固定' : '固定到上面'}" aria-label="${on ? '取消固定' : '固定到上面'}">
@@ -300,7 +357,6 @@
       for (const visit of visits) if (visit.at >= started) placeVisit(visit.pane, visit.stamp);
       state.loaded = true;
       state.error = false;
-      loadBotNames();
       render();
       state.hooks.onNames?.();
     } catch {
@@ -325,7 +381,7 @@
   }
   async function noteVisit(pane) {
     if (!pane) return;
-    const stamp = Math.round(Date.now() / 1000);
+    const stamp = Date.now() / 1000;
     visits.push({pane, stamp, at: Date.now()});
     if (visits.length > 8) visits.shift();
     placeVisit(pane, stamp);
@@ -351,13 +407,13 @@
     } catch (error) { toast(error.message); return; }
     if (!on) {
       state.entries = [
-        {...(entry || {pane}), pane, pinned: true, visited_at: (entry && entry.visited_at) || Math.round(Date.now() / 1000)},
+        {...(entry || {pane}), pane, pinned: true, visited_at: entry?.visited_at || 0},
         ...state.entries.filter(item => item.pane !== pane),
       ];
     } else {
       state.entries = [
         ...state.entries.filter(item => item.pinned && item.pane !== pane),
-        {...(entry || {pane}), pane, pinned: false, label: '', visited_at: Math.round(Date.now() / 1000)},
+        {...(entry || {pane}), pane, pinned: false, label: '', visited_at: entry?.visited_at || 0},
         ...state.entries.filter(item => !item.pinned && item.pane !== pane),
       ];
     }
@@ -385,9 +441,9 @@
   }
 
   // ---- 改名：双击（桌面）/ 长按（触屏）/ 铅笔按钮
-  function startRename(pane) {
+  function startRename(pane,origin) {
     if (state.renaming) return;
-    const row = state.list.querySelector(`.recent-row[data-row="${CSS.escape(pane)}"]`);
+    const row = origin?.closest('.recent-row') || state.list.querySelector(`.recent-row[data-row="${CSS.escape(pane)}"]`);
     if (!row || !row.classList.contains('pinned')) return;
     const label = row.querySelector('.label');
     if (!label) return;
@@ -448,11 +504,25 @@
 
   // ---------------------------------------------------------------- wiring
   function bind() {
+    state.list.addEventListener('toggle', event => {
+      const group=event.target;
+      if (!group.dataset.section || $('recent-search').value.trim()) return;
+      if (group.open) collapsed.delete(group.dataset.section);
+      else collapsed.add(group.dataset.section);
+    },true);
     state.list.addEventListener('click', event => {
       if (Date.now() - state.suppressClickAt < 600) { event.preventDefault(); return; }
       if (state.renaming) return;
+      const more=event.target.closest('[data-more]');
+      if (more) {
+        const key=more.dataset.more;
+        limits.set(key,(limits.get(key)||60)+60);
+        state.signature='';
+        render();
+        return;
+      }
       const rename = event.target.closest('[data-rename]');
-      if (rename) { event.preventDefault(); startRename(rename.dataset.rename); return; }
+      if (rename) { event.preventDefault(); startRename(rename.dataset.rename,rename); return; }
       const pin = event.target.closest('[data-pin]');
       if (pin) { event.preventDefault(); togglePin(pin.dataset.pin); return; }
       const star = event.target.closest('[data-star]');
@@ -470,7 +540,7 @@
       const row = open && open.closest('.recent-row.pinned');
       if (!row) return;
       event.preventDefault();
-      startRename(row.dataset.row);
+      startRename(row.dataset.row,row);
     });
 
     // 钉子 / 改名 / 收藏：在 pointerdown 上就执行。
@@ -484,7 +554,7 @@
         const pending = state.renaming;
         if (pending && !pending.done && pending.commit) pending.commit(true);   // 先把上一个改名存掉
         state.suppressClickAt = Date.now();      // 紧随其后的 click 不要再触发一遍
-        if (act.dataset.rename) startRename(act.dataset.rename);
+        if (act.dataset.rename) startRename(act.dataset.rename,act);
         else if (act.dataset.pin) togglePin(act.dataset.pin);
         else if (act.dataset.star) toggleStar(act.dataset.star);
         return;
@@ -495,7 +565,7 @@
       if (!row) return;
       const pane = row.dataset.row;
       clearTimeout(pressTimer);
-      pressTimer = setTimeout(() => { state.suppressClickAt = Date.now(); startRename(pane); }, 480);
+      pressTimer = setTimeout(() => { state.suppressClickAt = Date.now(); startRename(pane,row); }, 480);
     });
     for (const type of ['pointerup', 'pointercancel', 'pointermove']) {
       state.list.addEventListener(type, () => clearTimeout(pressTimer), {passive: true});
@@ -518,7 +588,6 @@
       try { sessionStorage.setItem(VIEW_KEY,'1'); } catch {}
       render();
       state.hooks.loadProjects?.();
-      loadBotNames();
     };
     for (const id of ['host-view','project-view','bot-view']) $(id).addEventListener('click', () => {
       if (!state.visible) return;
@@ -625,12 +694,11 @@
           if (!state.inventory.has(pane.id)) state.inventory.set(pane.id, {host, pane});
         }
       }
-      loadBotNames();
       render();
     },
     setStates(map) {
       state.states = map instanceof Map ? map : new Map(Object.entries(map || {}));
-      render();
+      if (state.visible && !state.block?.hidden) refreshLiveBits();
     },
     markActive(panes) {
       const list = Array.isArray(panes) ? panes : (panes ? [panes] : []);

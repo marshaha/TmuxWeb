@@ -26,6 +26,30 @@ class BotHomeTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_titles_survive_pane_replacement_and_stay_scoped_to_the_bot_and_host(self):
+        from tmuxweb.home_store import HomeStore
+        path = self.work / "home.db"
+        db = HomeStore(path)
+        token = "a"*24 + "/" + "b"*24
+        db.apply_bot_titles("local", [{"id":"%4", "bot_chat":token, "custom_name":"手动标题"}])
+        db.remember_bot_title("local", token, "自动标题", automatic=True)
+        db.close()
+        db = HomeStore(path)
+        self.addCleanup(db.close)
+        current = {"id":"%22", "bot_chat":token, "window_name":"bot-22"}
+        unrelated = {"id":"%4", "bot_chat":"other/chat"}
+        remote = dict(current)
+        db.apply_bot_titles("local", [current, unrelated])
+        db.apply_bot_titles("remote", [remote])
+        self.assertEqual(current["custom_name"], "手动标题")
+        self.assertEqual(current["bot_topic"], "自动标题")
+        self.assertNotIn("custom_name", unrelated)
+        self.assertNotIn("bot_topic", remote)
+        db.remember_bot_title("local", token, "")
+        db.apply_bot_titles("local", [remote])
+        self.assertNotIn("custom_name", remote)
+        self.assertEqual(remote["bot_topic"], "自动标题")
+
     def test_topic_reads_are_cached_and_require_a_bound_chat(self):
         backend = FakeTmux()
         client = TestClient(federation_app(backend, *memory_stores()))

@@ -442,10 +442,15 @@ class HomeBoardTests(unittest.TestCase):
             store.rename_pin("", "b")
         store.close()
 
+    def test_snapshot_status_uses_sidebar_inventory_and_omits_panes(self):
+        rows = self.client.get('/api/hosts?status_only=1').json()['hosts']
+        self.assertEqual(rows[0],dict(id="localhost",status="online",listing_state="fresh"))
+        self.assertTrue(all(set(row)=={"id","status","listing_state"} for row in rows))
+
     def test_the_sidebar_renames_a_pinned_row_in_place(self):
         page = self.recent_script()
-        for marker in ('data-rename="', "#i-pencil", "recent-rename", "function startRename(pane)",
-                       "startRename(row.dataset.row)", "PATCH", "/api/home/recent/pin/", "双击改名"):
+        for marker in ('data-rename="', "#i-pencil", "recent-rename", "function startRename(pane,origin)",
+                       "startRename(row.dataset.row,row)", "PATCH", "/api/home/recent/pin/", "双击改名"):
             self.assertIn(marker, page)
         # 双击 / 触屏长按都能进编辑，Esc 放弃
         self.assertIn("addEventListener('dblclick'", page)

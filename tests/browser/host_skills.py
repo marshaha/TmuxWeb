@@ -70,6 +70,7 @@ def main():
             page = browser.new_page(viewport={"width":width, "height":850})
             requests = []
             actions = []
+            offline = True
             limits = dict(layout=10,history=5)
             adoption = []
             now = time.time()
@@ -82,7 +83,11 @@ def main():
                 path = urlsplit(r.request.url).path
                 if path == "/hosts":
                     return r.fulfill(content_type="text/html",body=HTML)
+                if path=="/api/hosts":
+                    return r.fulfill(json={"hosts":[{"id":"m","status":"online","listing_state":"cached"},
+                        {"id":"nas","status":"offline" if offline else "online"},{"id":"child","status":"offline"}]})
                 if path.endswith("/snapshots"):
+                    assert not (offline and path.endswith("/nas/snapshots"))
                     data=r.request.post_data_json
                     op=data["action"]
                     actions.append(op)
@@ -236,6 +241,17 @@ def main():
             panel=page.locator("#snapshot-panel")
             panel.locator("summary").first.click()
             expect(page.locator("#snap-count")).to_have_text("1 份")
+            expect(page.locator('#snap-host option[value="child"]')).to_contain_text("离线")
+            expect(page.locator('#snap-host option[value="m"]')).to_contain_text("在线 · 列表缓存")
+            page.select_option("#snap-host","nas")
+            expect(page.locator("#snap-availability")).to_contain_text("主机离线")
+            expect(page.locator("#snap-save")).to_be_disabled()
+            expect(page.locator("#snap-apply")).to_be_disabled()
+            expect(page.locator("#snap-list")).to_be_empty()
+            offline = False
+            page.click("#snap-refresh")
+            expect(page.locator("#snap-save")).to_be_enabled()
+            expect(page.locator('#snap-host option[value="nas"]')).to_contain_text("在线")
             page.select_option("#snap-host","m")
             keep=page.locator("#snap-keep")
             expect(keep).to_have_value("10")
