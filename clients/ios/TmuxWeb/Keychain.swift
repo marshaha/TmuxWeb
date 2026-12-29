@@ -1,9 +1,12 @@
 import Foundation
+#if canImport(Security)
 import Security
+#endif
 
 /// Minimal Keychain wrapper for the API token / password.
 /// Credentials never go in UserDefaults.
 enum Keychain {
+#if canImport(Security)
     private static let service = "xyz.122990.tmuxweb"
 
     @discardableResult
@@ -44,6 +47,27 @@ enum Keychain {
         ]
         SecItemDelete(query as CFDictionary)
     }
+#else
+    // Non-Apple platforms have no Security framework: this
+    // in-memory stand-in exists only so the pure-logic cases in
+    // clients/ios/Tests/main.swift compile and run on Linux CI.
+    // It is never compiled into the iOS app.
+    private static var memory: [String: String] = [:]
+
+    @discardableResult
+    static func set(_ value: String, for account: String) -> Bool {
+        memory[account] = value
+        return true
+    }
+
+    static func get(_ account: String) -> String? {
+        memory[account]
+    }
+
+    static func remove(_ account: String) {
+        memory[account] = nil
+    }
+#endif
 }
 
 /// One configured server. The URL is not secret (UserDefaults);

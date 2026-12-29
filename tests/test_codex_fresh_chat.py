@@ -3,8 +3,8 @@ import io
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -68,8 +68,14 @@ class FreshCodexTests(unittest.TestCase):
 
     @unittest.skipUnless(Path("/proc/self/fd").exists(), "Linux writer lock")
     def test_native_owner_and_ssh_before_and_after_first_message(self):
-        program = self.home/"codex"
-        shutil.copy(shutil.which("sleep"), program)
+        # A copied `sleep` named codex dies instantly where sleep is a
+        # multi-call coreutils binary ("unknown program 'codex'" on the
+        # GitHub runner). Rename via prctl instead: comm becomes codex
+        # on any Linux, and the inherited lock fd stays open.
+        program = [sys.executable, "-c",
+                   "import ctypes, time;"
+                   "ctypes.CDLL(None).prctl(15, b'codex', 0, 0, 0);"
+                   "time.sleep(40)"]
         tmux = self.home/"tmux"
         tmux.write_text("""#!/bin/sh
 case "$*" in
@@ -83,7 +89,7 @@ esac
                                     capture_output=True, timeout=10)
             return remote_hosts.parse_transcript_response(result.stdout)
         with (self.locks/(FRESH+".lock")).open("w") as lock:
-            child = subprocess.Popen([str(program),"40"], pass_fds=(lock.fileno(),))
+            child = subprocess.Popen(program, pass_fds=(lock.fileno(),))
         self.addCleanup(child.wait)
         self.addCleanup(child.terminate)
         pid = str(child.pid)
