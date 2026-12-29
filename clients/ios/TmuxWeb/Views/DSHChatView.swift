@@ -1719,8 +1719,9 @@ private struct DSHRowView: View, Equatable {
         }
     }
 
-    /// Muse generated files (sandbox links): download/share
-    /// via the session files gateway, images preview inline.
+    /// Muse generated files (sandbox links): tap previews
+    /// (shared FilePreviewView) via the session files gateway,
+    /// download/share from the preview toolbar or long-press.
     @ViewBuilder
     private var remoteFileChips: some View {
         if provider == .muse, let files = row.remoteFiles,
@@ -1750,23 +1751,30 @@ private struct DSHRowView: View, Equatable {
 /// One history attachment chip, mirroring pane Chat's
 /// AttachmentChip: authenticated bytes via the API client
 /// (cookie/Bearer plumbing), downsampled thumbnail cached by
-/// provider:sid:aid, tap an image to view full-screen, tap a
-/// file to download it into the share sheet.
+/// provider:sid:aid. Tap opens the shared FilePreviewView
+/// (image/md/html/pdf/video/text preview + download in its
+/// toolbar, same as Files/RelatedFiles); long-press shares.
 private struct ChatAttachmentChip: View {
     let api: APIClient
     let provider: ChatProvider
     let sid: String
     let attachment: ChatAttachment
     @State private var thumb: UIImage?
-    @State private var fullImage: UIImage?
-    @State private var shareItem: ShareItem?
-    @State private var showFull = false
+    @State private var sheetItem: SheetItem?
     @State private var loading = false
     @State private var error: String?
 
-    private struct ShareItem: Identifiable {
-        let url: URL
-        var id: String { url.path }
+    // One sheet only: two .sheet modifiers on one view
+    // conflict and one silently never presents.
+    private enum SheetItem: Identifiable {
+        case preview
+        case share(URL)
+        var id: String {
+            switch self {
+            case .preview: return "preview"
+            case .share(let url): return "share:" + url.path
+            }
+        }
     }
 
     private var cacheKey: String {
@@ -1775,7 +1783,7 @@ private struct ChatAttachmentChip: View {
 
     var body: some View {
         Button {
-            Task { await open() }
+            sheetItem = .preview
         } label: {
             HStack(spacing: 6) {
                 if let thumb {
@@ -1795,6 +1803,9 @@ private struct ChatAttachmentChip: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(attachment.displayName)
                         .font(.caption).lineLimit(1)
+                    Text("点击预览")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     if let size = attachment.size {
                         Text(SharedFormat.byteCount.string(
                             fromByteCount: size))
@@ -1810,9 +1821,16 @@ private struct ChatAttachmentChip: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(attachment.isImage
-            ? "图片 \(attachment.displayName)，点击放大"
-            : "附件 \(attachment.displayName)，点击下载")
+        .accessibilityLabel(
+            "附件 \(attachment.displayName)，点击预览")
+        .contextMenu {
+            Button {
+                Task { await share() }
+            } label: {
+                Label("分享 / 保存",
+                      systemImage: "square.and.arrow.up")
+            }
+        }
         .task {
             guard attachment.isImage, thumb == nil else { return }
             if let cached = ImageDecode.cached(key: cacheKey) {
@@ -1827,22 +1845,30 @@ private struct ChatAttachmentChip: View {
             ImageDecode.store(image, key: cacheKey)
             thumb = image
         }
-        .fullScreenCover(isPresented: $showFull) {
-            if let fullImage {
-                FullScreenImageView(image: fullImage,
-                                    title: attachment.displayName)
-            }
-        }
-        .sheet(item: $shareItem) { item in
-            VStack(spacing: 16) {
-                Text(item.url.lastPathComponent).font(.headline)
-                ShareLink(item: item.url) {
-                    Label("分享 / 保存文件",
-                          systemImage: "square.and.arrow.up")
+        .sheet(item: $sheetItem) { item in
+            switch item {
+            case .preview:
+                FilePreviewView(
+                    client: api,
+                    entry: FileEntry(name: attachment.displayName,
+                                     path: attachment.displayName),
+                    dataLoader: {
+                        try await api.chatAttachmentData(
+                            provider: provider, sid: sid,
+                            attachmentId: attachment.id)
+                    },
+                    downloadLoader: { try await downloadURL() })
+            case .share(let url):
+                VStack(spacing: 16) {
+                    Text(url.lastPathComponent).font(.headline)
+                    ShareLink(item: url) {
+                        Label("分享 / 保存文件",
+                              systemImage: "square.and.arrow.up")
+                    }
                 }
+                .padding()
+                .presentationDetents([.large])
             }
-            .padding()
-            .presentationDetents([.large])
         }
         .alert("无法打开", isPresented: Binding(
             get: { error != nil },
@@ -1853,41 +1879,30 @@ private struct ChatAttachmentChip: View {
         }
     }
 
-    private func open() async {
+    private func downloadURL() async throws -> URL {
+        let data = try await api.chatAttachmentData(
+            provider: provider, sid: sid,
+            attachmentId: attachment.id)
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tmuxweb-downloads",
+                                    isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        // Attachment names are server/peer supplied:
+        // keep only the last component inside the dir.
+        let name = (attachment.displayName as NSString)
+            .lastPathComponent
+        let url = dir.appendingPathComponent(
+            name.isEmpty ? "file" : name)
+        try data.write(to: url)
+        return url
+    }
+
+    private func share() async {
         loading = true
         defer { loading = false }
         do {
-            if attachment.isImage {
-                if fullImage == nil {
-                    let data = try await api.chatAttachmentData(
-                        provider: provider, sid: sid,
-                        attachmentId: attachment.id)
-                    guard let image = ImageDecode.downsampled(data)
-                    else {
-                        error = "图片无法解码：\(attachment.displayName)"
-                        return
-                    }
-                    fullImage = image
-                }
-                showFull = true
-            } else {
-                let data = try await api.chatAttachmentData(
-                    provider: provider, sid: sid,
-                    attachmentId: attachment.id)
-                let dir = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("tmuxweb-downloads",
-                                            isDirectory: true)
-                try FileManager.default.createDirectory(
-                    at: dir, withIntermediateDirectories: true)
-                // Attachment names are server/peer supplied:
-                // keep only the last component inside the dir.
-                let name = (attachment.displayName as NSString)
-                    .lastPathComponent
-                let url = dir.appendingPathComponent(
-                    name.isEmpty ? "file" : name)
-                try data.write(to: url)
-                shareItem = ShareItem(url: url)
-            }
+            sheetItem = .share(try await downloadURL())
         } catch {
             self.error = error.localizedDescription
         }
@@ -1895,27 +1910,35 @@ private struct ChatAttachmentChip: View {
 }
 
 
-/// One Muse generated-file chip: tap downloads through
-/// files/download into the share sheet; images load files/raw
-/// for thumbnail + full-screen preview.
+/// One Muse generated-file chip: tap opens the shared
+/// FilePreviewView on the session files gateway (image/md/
+/// html/pdf/video/text preview + download in its toolbar,
+/// same as Files/RelatedFiles); long-press downloads into
+/// the share sheet. Images load files/raw for the thumbnail.
 private struct MuseRemoteFileChip: View {
     let api: APIClient
     let sid: String
     let file: MuseRemoteFile
     @State private var thumb: UIImage?
-    @State private var fullImage: UIImage?
-    @State private var shareItem: ShareItem?
-    @State private var showFull = false
+    @State private var sheetItem: SheetItem?
     @State private var loading = false
     @State private var error: String?
 
-    private struct ShareItem: Identifiable {
-        let url: URL
-        var id: String { url.path }
+    // One sheet only: two .sheet modifiers on one view
+    // conflict and one silently never presents.
+    private enum SheetItem: Identifiable {
+        case preview
+        case share(URL)
+        var id: String {
+            switch self {
+            case .preview: return "preview"
+            case .share(let url): return "share:" + url.path
+            }
+        }
     }
 
     var body: some View {
-        Button { Task { await open() } } label: {
+        Button { sheetItem = .preview } label: {
             HStack(spacing: 6) {
                 if let thumb {
                     Image(uiImage: thumb).resizable().scaledToFill()
@@ -1930,7 +1953,7 @@ private struct MuseRemoteFileChip: View {
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(file.name).font(.caption).lineLimit(1)
-                    Text(file.isImage ? "点击预览" : "点击下载")
+                    Text("点击预览")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
             }
@@ -1940,7 +1963,15 @@ private struct MuseRemoteFileChip: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("文件 \(file.name)，点击\(file.isImage ? "预览" : "下载")")
+        .accessibilityLabel("文件 \(file.name)，点击预览")
+        .contextMenu {
+            Button {
+                Task { await share() }
+            } label: {
+                Label("分享 / 保存",
+                      systemImage: "square.and.arrow.up")
+            }
+        }
         .task {
             guard file.isImage, thumb == nil,
                   let data = try? await api.museRawFileData(
@@ -1949,21 +1980,23 @@ private struct MuseRemoteFileChip: View {
                     data, maxPixel: 320) else { return }
             thumb = image
         }
-        .fullScreenCover(isPresented: $showFull) {
-            if let fullImage {
-                FullScreenImageView(image: fullImage, title: file.name)
-            }
-        }
-        .sheet(item: $shareItem) { item in
-            VStack(spacing: 16) {
-                Text(item.url.lastPathComponent).font(.headline)
-                ShareLink(item: item.url) {
-                    Label("分享 / 保存文件",
-                          systemImage: "square.and.arrow.up")
+        .sheet(item: $sheetItem) { item in
+            switch item {
+            case .preview:
+                FilePreviewView(
+                    client: api, source: .museSession(sid: sid),
+                    entry: FileEntry(name: file.name, path: file.path))
+            case .share(let url):
+                VStack(spacing: 16) {
+                    Text(url.lastPathComponent).font(.headline)
+                    ShareLink(item: url) {
+                        Label("分享 / 保存文件",
+                              systemImage: "square.and.arrow.up")
+                    }
                 }
+                .padding()
+                .presentationDetents([.large])
             }
-            .padding()
-            .presentationDetents([.large])
         }
         .alert("无法打开", isPresented: Binding(
             get: { error != nil },
@@ -1974,28 +2007,14 @@ private struct MuseRemoteFileChip: View {
         }
     }
 
-    private func open() async {
+    private func share() async {
         loading = true
         defer { loading = false }
         do {
-            if file.isImage {
-                if fullImage == nil {
-                    let data = try await api.museRawFileData(
-                        sid: sid, path: file.path)
-                    guard let image = ImageDecode.downsampled(data)
-                    else {
-                        error = "图片无法解码：\(file.name)"
-                        return
-                    }
-                    fullImage = image
-                }
-                showFull = true
-            } else {
-                let entry = FileEntry(name: file.name, path: file.path)
-                shareItem = ShareItem(
-                    url: try await api.museDownloadFile(
-                        sid: sid, entry: entry))
-            }
+            let entry = FileEntry(name: file.name, path: file.path)
+            sheetItem = .share(
+                try await api.museDownloadFile(
+                    sid: sid, entry: entry))
         } catch {
             self.error = error.localizedDescription
         }
@@ -2169,9 +2188,15 @@ private struct DSHDeliveryView: View {
                             Text("仅预览前 128 KiB").font(.caption)
                                 .foregroundStyle(.orange)
                         }
-                        Text(preview.text ?? "")
-                            .font(.system(.callout, design: .monospaced))
-                            .textSelection(.enabled)
+                        if ["md", "markdown"].contains(
+                            ((file.name ?? "") as NSString)
+                                .pathExtension.lowercased()) {
+                            MarkdownView(text: preview.text ?? "")
+                        } else {
+                            Text(preview.text ?? "")
+                                .font(.system(.callout, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
                     case "media":
                         if let data = preview.data,
                            let bytes = Data(base64Encoded: data),

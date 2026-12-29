@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.212.7
+
+- 附件点击可预览下载（复用其他 Chat 的 FilePreviewView）：Muse 生成文件 chip（remote_files，md 此前只显示「点击下载」进分享页）、历史附件 chip、pane 上传附件 chip 点按统一进共享预览——图片/md 渲染与源码/html/pdf/视频/文本预览，预览页工具栏可下载分享，长按 chip 直接分享/保存；交付文件 md 改渲染显示。静态契约钉住三面接线。
+
 ## 0.212.5
 
 - 删除旧 WorkBuddy 浏览器方案残留：侧边栏插件页按钮与静态页、截图/输入转发与 worker 重启路由全部移除，登录只走设置齿轮（Headless/cookie），任务只在主机列表出现；robo 旧 Kasm Chrome 服务与浏览器 profile 一并清理。
