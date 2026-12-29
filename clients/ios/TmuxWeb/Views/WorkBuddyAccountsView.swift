@@ -274,7 +274,7 @@ struct WorkBuddyAccountEditView: View {
                             notice = "已登录，凭据已保存"
                             onChange()
                         })
-                    WorkBuddyCookieImport(
+                    WorkBuddyCookieImportRows(
                         api: api, accountId: account.id,
                         onDone: { message in
                             notice = message
@@ -490,7 +490,7 @@ private struct WorkBuddyHeadlessLogin: View {
 
 /// Cookie import fallback, folded like the Muse page's
 /// alternative login ways. Local state only.
-private struct WorkBuddyCookieImport: View {
+private struct WorkBuddyCookieImportRows: View {
     let api: APIClient
     let accountId: String
     let onDone: (String) -> Void

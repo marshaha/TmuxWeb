@@ -89,6 +89,11 @@ class PluginNativeSettingsTest(unittest.TestCase):
             self.assertIn(text, self.wb_page)
         # No per-account full section in the list any more.
         self.assertNotIn("WorkBuddyAccountSection", self.wb_page)
+        # View names must not collide with API model structs
+        # (WorkBuddyCookieImport is the Decodable result;
+        # redeclaring it as a View broke the 0.214.0 build).
+        self.assertIn("struct WorkBuddyCookieImportRows", self.wb_page)
+        self.assertNotIn("struct WorkBuddyCookieImport:", self.wb_page)
         self.assertNotIn("账户", self.wb_page)
         web = (ROOT / "web/assets/workbuddy-settings.js").read_text()
         for text in ("添加 / 重新登录账号",
