@@ -892,7 +892,7 @@ extension APIClient {
             ?? attachmentId
         // WorkBuddy has no attachments endpoint (its rows carry
         // no history attachments); callers gate on provider.
-        try await pluginMapped(provider: provider) {
+        return try await pluginMapped(provider: provider) {
             try await self.extSendData(try self.extRequest(
                 provider.sessionPath(sid) + "/attachments/\(aid)"))
         }
