@@ -59,6 +59,54 @@ class BotRelayTests(unittest.TestCase):
         self.assertEqual(result.status_code,200,result.text)
         return json.loads(result.json()["result"]["content"][0]["text"])
 
+    def activity(self, **query):
+        response = self.owner.post("/api/ext-bots/demo/activity", json=query)
+        response.raise_for_status()
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        return response.json()
+
+    def test_owner_activity_is_read_only_and_scoped(self):
+        url = "/api/ext-bots/demo/activity"
+        for headers in ({}, self.auth):
+            self.assertEqual(self.client.post(url, headers=headers, json={}).status_code, 401)
+        self.register("other")
+        self.grant("send_agent")
+        self.call("send_agent", **dict(self.task, return_result=False)).raise_for_status()
+        row, = self.activity(search="IPA")["items"]
+        self.assertEqual((row["kind"], row["status"], row["target"]), ("send", "submitted", self.handle))
+        self.assertEqual(self.activity(item=row["key"])["item"]["text"], self.task["text"])
+        self.assertEqual(self.activity(search="side:B")["items"], [])
+        self.assertEqual(self.owner.post(url.replace("demo","other"),json={"item":row["key"]}).status_code,404)
+        response = self.owner.post("/api/relay/message", json={
+            "target":"ext:demo", "caller":self.handle, "text":"check this",
+            "chat_id":"side:A", "in_reply_to":"build-1234"})
+        response.raise_for_status()
+        ident = response.json()["call"]
+        entry, = self.activity(state="pending")["items"]
+        self.assertEqual(entry["key"], "mail:"+ident)
+        self.assertEqual(self.activity(item=entry["key"])["item"]["text"],"check this")
+        # Neither list nor detail may take the notification.
+        self.assertEqual(self.mcp("receive", {"chat_id":"side:A"})["requests"][0]["id"],ident)
+        claim = self.mcp("claim_request", {"id":ident, "chat_id":"side:A"})
+        result = self.activity(state="claimed")
+        self.assertEqual(result["items"][0]["status"],"claimed")
+        self.assertNotIn(claim["claim_token"], json.dumps(result))
+        self.assertEqual(len(self.tm.sent),1)
+
+    def test_activity_pagination_and_keyword_beyond_preview(self):
+        for i in range(22):
+            self.owner.post("/api/relay/message", json={"target":"ext:demo","caller":self.handle,
+                "text":"prefix"*40+f" longword{i}"}).raise_for_status()
+        page = self.activity()
+        self.assertTrue(page["more"])
+        last = page["items"][-1]
+        tail = self.activity(before=last["created"], tie=last["key"])
+        self.assertFalse(tail["more"])
+        self.assertEqual(len({x["key"] for x in page["items"]+tail["items"]}),22)
+        first, = self.activity(search="LONGWORD0")["items"]
+        self.assertNotIn("longword",first["text"])
+        self.assertIn("longword0",self.activity(item=first["key"])["item"]["text"])
+
     def test_token_is_not_admin_even_on_unrestricted_mcp(self):
         self.assertEqual(self.client.get(self.admin,headers=self.auth).status_code,401)
         self.assertEqual(self.client.post("/mcp",headers={"Authorization":"Bearer twbot_fake"},json={}).status_code,401)
@@ -152,11 +200,20 @@ class BotRelayTests(unittest.TestCase):
         self.tm.output = "Thinking… (esc to interrupt)"
         self.assertEqual(self.mcp("task_create", args)["status"], "queued")
         self.assertFalse(self.tm.sent)
+        queued, = self.activity(state="queued")["items"]
+        self.assertEqual(queued["queue_position"],1)
         self.tm.output = "ready\n❯ "
         deadline = time.monotonic()+10
         while not self.tm.sent and time.monotonic() < deadline:
             time.sleep(.1)
         key = re.search(r"receipt=([0-9a-f]+)",self.tm.sent[0][1])[1]
+        self.owner.post("/api/relay/tasks/task-failure/heartbeat",json={"receipt":key}).raise_for_status()
+        active, = self.activity(state="running")["items"]
+        self.assertLessEqual(active["dispatched"], active["started"])
+        self.assertFalse(active["stale"])
+        with patch("tmuxweb.relay_jobs.STALE", -1):
+            late, = self.activity(state="stale")["items"]
+            self.assertEqual(late["status"],"running")
         url = "/api/relay/tasks/task-failure/finish"
         self.owner.post(url,json=dict(receipt=key,status="failed",exit_code=2,error="raw log\n")).raise_for_status()
         self.assertEqual(self.mcp("task_create",args)["error"],"raw log\n")
@@ -167,6 +224,12 @@ class BotRelayTests(unittest.TestCase):
         self.assertEqual(self.call("task_status", request_id=args["request_id"], chat_id="side:B").status_code, 404)
         notice, = self.call("receive",chat_id="side:A",wait=6).json()["requests"]
         self.assertEqual(json.loads(notice["text"])["status"],"failed")
+        failed, = self.activity(state="failed")["items"]
+        self.assertEqual(failed["notice"]["status"],"pending")
+        detail = self.activity(item=failed["key"])["item"]
+        self.assertEqual((detail["error"],detail["exit_code"]),("raw log\n",2))
+        self.assertNotIn(key,json.dumps(detail))
+        self.assertNotIn("binding",detail)
         self.assertNotIn("raw log",notice["text"])
         self.assertEqual(notice["chat_id"], "side:A")
         self.assertEqual(json.loads(notice["text"])["chat_id"], "side:A")
@@ -338,6 +401,13 @@ class BotRelayTests(unittest.TestCase):
                         status="succeeded", exit_code=0, reply="artifact ready")
         self.assertEqual(done.get("status"), "succeeded", done)
         final, = self.mcp("receive", {"chat_id":"side:A", "wait":6})["requests"]
+        records = self.activity(search="build-001")["items"]
+        self.assertEqual(len(records),2)
+        job = next(r for r in records if r["kind"]=="job")
+        self.assertEqual(job["notice"]["status"],"pending")
+        self.assertEqual(next(r for r in records if r["kind"]=="mail")["status"],"claimed")
+        self.mcp("claim_request", dict(chat_id="side:A",id=final["id"]))
+        self.assertEqual(self.activity(item=job["key"])["item"]["notice"]["status"],"claimed")
         self.assertEqual(final["request_id"], "build-001")
         self.assertEqual(self.mcp("task_status", key)["reply"], "artifact ready")
         self.assertEqual(self.mcp("receive", {})["requests"], [])

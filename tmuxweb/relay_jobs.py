@@ -95,6 +95,11 @@ class Store:
                 CREATE INDEX IF NOT EXISTS jobs_notify ON relay_jobs(notified) WHERE owner!='' AND notified=0;
             """)
 
+            columns = {col[1] for col in self.db.execute("PRAGMA table_info(relay_jobs)")}
+            for column in ("dispatched", "started"):
+                if column not in columns:
+                    self.db.execute(f"ALTER TABLE relay_jobs ADD COLUMN {column} REAL")
+
     def has_chat_task(self, owner, child, grant_id, cutoff):
         with self.lock:
             return self.db.execute("""SELECT 1 FROM relay_jobs WHERE owner!='' AND owner=? AND child=?
@@ -159,7 +164,7 @@ class Store:
 
     def claim(self, row):
         with self.lock, self.db:
-            return self.db.execute("""UPDATE relay_jobs SET delivery='dispatching',updated=?,note=''
+            return self.db.execute("""UPDATE relay_jobs SET delivery='dispatching',updated=?1,dispatched=?1,note=''
                 WHERE call=? AND delivery='pending' AND status='queued'""",
                 (time.time(), row["call"])).rowcount
 
@@ -187,7 +192,8 @@ class Store:
                 raise HTTPException(409, "Terminal result is immutable")
             status = result["status"] if result else "running"
             encoded = json.dumps(result or {}, ensure_ascii=False)
-            self.db.execute("""UPDATE relay_jobs SET status=?,delivery='submitted',heartbeat_at=?,
+            self.db.execute("""UPDATE relay_jobs SET status=?,delivery='submitted',heartbeat_at=?2,
+                started=CASE WHEN ?1='running' THEN coalesce(started,?2) ELSE started END,
                 updated=?,note='',result=? WHERE request_id=?""", (status, now, now, encoded, rid))
             if result:
                 ok = status == "succeeded"

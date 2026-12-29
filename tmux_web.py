@@ -81,7 +81,7 @@ from tmuxweb.request_id import (HEADER as REQUEST_ID_HEADER, RequestIdMiddleware
                                 install_logging as install_request_id_logging,
                                 request_id_context, request_id_for_scope)
 from tmuxweb import interface_modes
-from tmuxweb import bot_mailbox, bot_relay
+from tmuxweb import bot_activity, bot_mailbox, bot_relay
 import agent_prompts
 import terminal_selection
 from tmuxweb import host_history, needs_you_inbox
@@ -6344,6 +6344,11 @@ def create_app(
     async def muse_accounts_script() -> FileResponse:
         """Muse plugin settings (headless accounts); no-store like settings."""
         return FileResponse(WEB_DIR / "assets" / "muse-accounts.js", media_type="text/javascript",
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/assets/bot-activity.js")
+    async def bot_activity_asset() -> FileResponse:
+        return FileResponse(WEB_DIR / "assets" / "bot-activity.js", media_type="text/javascript",
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/assets/settings.js")
@@ -13299,6 +13304,14 @@ def create_app(
             return {"released": released}
         except KeyError as exc:
             raise HTTPException(404, "没有这条请求") from exc
+
+    @app.post("/api/ext-bots/{name}/activity")
+    async def external_bot_activity(request: Request, name: str, payload: bot_activity.Query):
+        require_auth(request)
+        if not owner_session(request):
+            raise HTTPException(403, "仅限宿主查看")
+        data = await asyncio.to_thread(bot_activity.activity, mailbox, jobs.store, name, payload)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/ext-bots/{name}/requests")
     async def external_bot_timeline(request: Request, name: str, limit: int = 20):

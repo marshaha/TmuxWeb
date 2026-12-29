@@ -153,7 +153,10 @@ class Store:
         self.db, self.lock = mailbox.db, mailbox.lock
         with self.lock:
             self.db.executescript(SCHEMA)
-            if not any(col[1] == "chat_id" for col in self.db.execute("PRAGMA table_info(ext_tasks)")):
+            columns = {col[1] for col in self.db.execute("PRAGMA table_info(ext_tasks)")}
+            if "message" not in columns:
+                self.db.execute("ALTER TABLE ext_tasks ADD COLUMN message TEXT NOT NULL DEFAULT ''")
+            if "chat_id" not in columns:
                 self.db.execute("ALTER TABLE ext_tasks ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''")
                 self.db.commit()
 
@@ -224,7 +227,7 @@ class Store:
         return dict(request_id=rid, chat_id=chat_id, target=row["handle"], status=row["state"],
                     **({"reply":row["result"]} if row["state"] == "ready" else {}))
 
-    def reserve(self, bot, route, rid, chat_id, digest, wants_reply):
+    def reserve(self, bot, route, rid, chat_id, digest, wants_reply, message=""):
         now = time.time()
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -242,8 +245,8 @@ class Store:
                 raise HTTPException(429, "Too many bot tasks")
             marker = secrets.token_hex(12)
             self.db.execute("""INSERT INTO ext_tasks(bot,request_id,chat_id,grant_id,digest,child,target_session,
-                marker,state,created,due) VALUES(?,?,?,?,?,?,?,?,'dispatching',?,?)""",
-                (bot["name"], rid, chat_id, route["grant_id"], digest, route["target"], route["session"], marker, now, now+(3 if wants_reply else bot_mailbox.KEEP)))
+                marker,state,created,due,message) VALUES(?,?,?,?,?,?,?,?,'dispatching',?,?,?)""",
+                (bot["name"], rid, chat_id, route["grant_id"], digest, route["target"], route["session"], marker, now, now+(3 if wants_reply else bot_mailbox.KEEP), message))
             return marker
 
     def dispatched(self, marker, state):
@@ -406,7 +409,7 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
                 # A queued task may have taken this ID while we inspected the pane.
                 if app.state.relay_jobs.store.lookup(rid, bot["name"]):
                     raise HTTPException(409, "Request ID already used")
-                marker = store.reserve(bot, grant, rid, args.chat_id, digest, wants)
+                marker = store.reserve(bot, grant, rid, args.chat_id, digest, wants, text)
                 source = origin(bot["name"], args)
                 message = (relay.build_prompt(text, marker, source) if wants
                            else f"[TMUXWEB_RELAY · {source}]\n"

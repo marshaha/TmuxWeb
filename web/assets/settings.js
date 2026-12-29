@@ -36,6 +36,27 @@
   .ts-bot-item{flex:1;min-width:0;display:grid;gap:3px}
   .ts-bot-item strong,.ts-bot-item small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .ts-bot-item small{font-size:12px;color:var(--muted);font-weight:400}
+  .ts-activity search{display:flex;flex-wrap:wrap;gap:8px}
+  .ts-activity search input{flex:1 1 210px;min-height:40px;border:1px solid var(--line);border-radius:10px;color:var(--ink);background:var(--card);font-size:16px;padding:0 10px}
+  .ts-activity search select{flex:1 0 145px;height:40px;font-size:14px}
+  .ts-activity details{border-top:1px solid var(--line);overflow-wrap:anywhere}
+  .ts-activity summary{cursor:pointer;position:relative;list-style:none;padding:14px 0 14px 18px}
+  .ts-activity summary::-webkit-details-marker{display:none}
+  .ts-activity summary::before{content:"";position:absolute;top:22px;left:2px;width:6px;height:6px;border:solid var(--muted);border-width:0 1.6px 1.6px 0;transform:rotate(-45deg)}
+  .ts-activity details[open] summary::before{transform:rotate(45deg)}
+  .ba-line{display:flex;flex-wrap:wrap;align-items:center;gap:5px;font-size:12px}
+  .ba-line strong{font-size:14px;margin-right:auto;min-width:0}
+  .ba-state{border-radius:8px;padding:3px 7px;color:var(--accent);background:var(--ts-tint);font-weight:600}
+  .ba-state:is([data-state=succeeded],[data-state=replied],[data-state=claimed]){color:color-mix(in srgb,#16a367 70%,var(--ink));background:color-mix(in srgb,#16a367 12%,var(--card))}
+  .ba-warning,.ba-state:is([data-state=failed],[data-state=cancelled]){color:color-mix(in srgb,#e0533b 70%,var(--ink));background:color-mix(in srgb,#e0533b 12%,var(--card))}
+  .ba-preview{display:block;margin:5px 0;line-height:1.5}
+  .ts-activity small,.ba-body dt,.ba-body ol{color:var(--muted);font-size:12px}
+  .ba-body{background:var(--ts-rail);border-radius:12px;padding:12px;margin-bottom:12px;font-size:13px}
+  .ba-body ol,.ba-body dl{margin:0;padding:0}
+  .ba-body li{margin-left:14px;line-height:1.8}
+  .ba-body li::marker{color:var(--accent)}
+  .ba-body dt{margin:10px 0 2px;font-weight:600}
+  .ba-body dd{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
   #ts-bot-search{margin:10px 0}
   #ts-bots .ts-plugin[data-bot-main]{border:0;padding:0}
   #ts-bots .ts-relay{border:0}
@@ -1844,6 +1865,10 @@
           <p class="ts-hint">${bot.waiting ? `${bot.waiting} 条请求等它处理` : '信箱是空的'} · ${bot.seen ? '最近来取：' + new Date(bot.seen * 1000).toLocaleString() : '还没来取过'}${bot.webhook_url ? ' · Webhook：' + esc(bot.webhook_url) : ''}</p>
           <p class="ts-hint">${bot.notify_email ? '邮件通知：' + esc(bot.notify_email) + (bot.notify_error ? ' · <span class="bad">' + esc(bot.notify_error) + '</span>' : bot.notified ? ' · 上次发出：' + new Date(bot.notified * 1000).toLocaleString() : '') : '未设邮件通知'}</p>
         </div>
+        <button class="ts-row ts-link" type="button" id="ts-open-bot-activity">
+          <span class="ts-bot-item"><strong>交互记录与任务</strong><small>往来消息、执行进度与领取状态</small></span>
+          <span class="ts-go" aria-hidden="true"></span>
+        </button>
         <button class="ts-row ts-link" type="button" id="ts-open-bot-guide">
           <span class="ts-bot-item"><strong>使用说明</strong><small>查看与复制 · 不含密钥</small></span>
           <span class="ts-go" aria-hidden="true"></span>
@@ -2635,6 +2660,17 @@
       if (event.key === 'Enter' && event.target.matches('[data-bot-email]')) { event.preventDefault(); setBotEmail(event.target); }
     });
     $('ts-bots').addEventListener('click', event => {
+      const activity = event.target.closest('#ts-open-bot-activity');
+      if (activity) {
+        const name = activeBot;
+        return navigation.openView(activity, '交互记录与任务 · '+name, async root => {
+          root.textContent = '读取中…';
+          try {
+            const module = await import('/assets/bot-activity.js');
+            if (root.isConnected) module.mount(root, name, api);
+          } catch (error) { root.textContent = '加载失败 · '+error.message; }
+        });
+      }
       const guide = event.target.closest('#ts-open-bot-guide');
       if (guide) return openBotGuide(guide);
       const relay = event.target.closest('[data-open-relay]');

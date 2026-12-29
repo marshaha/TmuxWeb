@@ -35,6 +35,18 @@ def main():
         if url.path in ("/home", "/hosts", "/shares") or url.path.startswith("/assets/"):
             res = client.get(url.path, params=url.query)
             return r.fulfill(status=res.status_code, body=res.content, content_type=res.headers["content-type"])
+        if url.path.endswith("/activity"):
+            q = r.request.post_data_json
+            job = dict(key="job:build", kind="job", target="#614", request_id="build"+"0"*75,
+                       chat_id="side:A", text="<img onerror=alert(1)>"+"命令"*50, status="succeeded",
+                       created=1750000000, updated=1750000001, notice=dict(status="pending",created=1750000002))
+            if "item" in q:
+                return r.fulfill(json={"item":dict(job,reply="收件箱测试",artifact="a"*512,exit_code=0)})
+            if q["state"]=="failed":
+                return r.fulfill(json={"items":[]})
+            if "before" in q:
+                return r.fulfill(json={"items":[dict(job,key="job:old",status="running",stale=True)]})
+            return r.fulfill(json={"items":[job],"more":True})
         if r.request.method=="PATCH" and url.path=="/api/muse/headless/settings":
             updates.append(r.request.post_data_json)
             settings.update(updates[-1])
@@ -246,6 +258,29 @@ def main():
             expect(page.locator("#ts-bot-directory")).to_be_hidden()
             page.evaluate("""() => Object.defineProperty(navigator, 'clipboard', {configurable:true,
                 value:{writeText: async text=>{ window.copied=text }}})""")
+            activity_open = page.locator("#ts-open-bot-activity")
+            activity_open.click()
+            panel = page.locator(".ts-activity")
+            expect(panel.locator("summary")).to_have_count(1)
+            expect(panel).to_contain_text("回执待领取")
+            panel.locator("summary").click()
+            expect(panel).to_contain_text("收件箱测试")
+            assert panel.locator("img").count()==0
+            assert panel.evaluate("""el=>[el,...el.querySelectorAll('summary,dd,input,select,small,strong')].every(
+                n=>!n.clientWidth || n.scrollWidth<=n.clientWidth+1)"""),width
+            fit_buttons(dialog)
+            contained()
+            panel.locator("[data-more]").click()
+            expect(panel.locator("summary")).to_have_count(2)
+            panel.locator("select").select_option("failed")
+            expect(panel).to_contain_text("没有匹配记录")
+            panel.locator("select").select_option("")
+            panel.locator("input").fill("side:A")
+            expect(panel.locator("summary")).to_have_count(1)
+            panel.locator("[data-refresh]").click()
+            back.click()
+            expect(activity_open).to_be_focused()
+            expect(panel).to_have_count(0)
             opener = page.locator("#ts-open-bot-guide")
             expect(opener).to_be_visible()
             fit_buttons(dialog)
