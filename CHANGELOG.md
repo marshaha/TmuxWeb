@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.200.0
+
+- DeepL Free 改用官方扩展/iOS 的 oneshot 端点（匿名 Authorization: None），旧 JSON-RPC iOS 伪装已被服务端强制升级拦截；双向实测通。
+
 ## 0.199.0
 
 - 翻译新增免费接口引擎（KISS Translator）：Microsoft / Google / Google2 / Yandex Free / DeepL Free，无需密钥，设置中折叠选择；Web/iOS 同步。
