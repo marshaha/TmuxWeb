@@ -188,16 +188,18 @@ struct TranslateChatOptionsView: View {
 /// callback; swipe-dismiss is disabled so the choice stays explicit.
 struct TranslatePreviewView: View {
     let original: String
+    var sourceLabel: String? = nil
     var onConfirm: (String) -> Void
     var onCancel: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var edited: String
 
-    init(original: String, translated: String,
+    init(original: String, sourceLabel: String? = nil, translated: String,
          onConfirm: @escaping (String) -> Void,
          onCancel: @escaping () -> Void) {
         self.original = original
+        self.sourceLabel = sourceLabel
         self.onConfirm = onConfirm
         self.onCancel = onCancel
         _edited = State(initialValue: translated)
@@ -223,6 +225,9 @@ struct TranslatePreviewView: View {
                 } header: {
                     Text("发送内容 · 可编辑")
                 } footer: {
+                    if let sourceLabel {
+                        Text(sourceLabel)
+                    }
                     Text("\(edited.count) / 16000")
                         .foregroundStyle(edited.count > 16000
                                          ? .red : .secondary)

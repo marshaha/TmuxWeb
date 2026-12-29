@@ -53,7 +53,7 @@ class TranslationTests(unittest.TestCase):
         self.call.side_effect = delay
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             results = list(pool.map(lambda _: self.post().json(), range(5)))
-        self.assertEqual(results, [{"text":"Check `foo.py`."}]*5)
+        self.assertEqual(results, [{"text":"Check `foo.py`.","engine":"model","fallback":False}]*5)
         self.call.assert_called_once()
         item, payload = self.call.call_args.args
         self.assertNotIn("foo.py", str(payload))
@@ -73,7 +73,7 @@ class TranslationTests(unittest.TestCase):
                     ("zh", "**通过**\n```js\nconsole.log('keep this in English');\n```"),
                     ("zh", "https://example.org/english 123 🫡"), ("en", "🎉 323.1")]:
                 with self.subTest(target=target, text=text):
-                    self.assertEqual(self.post(target=target, text=text).json(), {"text": text})
+                    self.assertEqual(self.post(target=target, text=text).json(), {"text": text, "engine": "none", "fallback": False})
             route.assert_not_called()
         self.call.assert_not_called()
 
@@ -84,7 +84,7 @@ class TranslationTests(unittest.TestCase):
                              ("en", "Привет!"), ("zh", "東京駅周辺です"),
                              ("en", "¡Buenos días!"), ("zh", "테스트")]:
             with self.subTest(target=target, text=text):
-                self.assertEqual(self.post(target=target, text=text).json(), {"text": "translated"})
+                self.assertEqual(self.post(target=target, text=text).json(), {"text": "translated", "engine": "model", "fallback": False})
         self.assertEqual(self.call.call_count, 8)
 
     def test_matching_language_does_not_contact_harness_or_bypass_checks(self):
@@ -93,8 +93,8 @@ class TranslationTests(unittest.TestCase):
         def send(text, target="en", revision=saved["revision"]):
             return self.post(revision=revision, source="%4", target=target, text=text)
         with patch("relay.ask") as ask:
-            self.assertEqual(send("All done.").json(), {"text": "All done."})
-            self.assertEqual(send("更新完成", "zh").json(), {"text": "更新完成"})
+            self.assertEqual(send("All done.").json(), {"text": "All done.", "engine": "none", "fallback": False})
+            self.assertEqual(send("更新完成", "zh").json(), {"text": "更新完成", "engine": "none", "fallback": False})
             self.assertEqual(send("All done.", revision="old").status_code, 409)
             for text in ("Please check token=private", "hello __TW1__", "/reset"):
                 self.assertEqual(send(text).status_code, 400)
@@ -105,7 +105,7 @@ class TranslationTests(unittest.TestCase):
         for text in ["token=abc", "/reset", "info sk-1234567890abcdefgh", "x"*16001, "\x1b", ""]:
             self.assertEqual(self.post(text=text).status_code, 400)
         code = "```python\nprint(1)\n```"
-        self.assertEqual(self.post(text=code).json(), {"text":code})
+        self.assertEqual(self.post(text=code).json(), {"text":code, "engine":"none", "fallback":False})
         self.call.assert_not_called()
         for value in ["", "/reset __TW1__", "lost placeholder", "hello __TW1__\x1b"]:
             self.call.return_value = value
@@ -174,7 +174,7 @@ class TranslationTests(unittest.TestCase):
             ask.assert_not_called()
             for _ in range(2):
                 result = self.post(revision=rev,source="%4",session="codex-session")
-                self.assertEqual(result.json(),{"text":"Check `foo.py`."},result.text)
+                self.assertEqual(result.json(),{"text":"Check `foo.py`.","engine":"harness","fallback":False},result.text)
             ask.assert_called_once()
             self.assertEqual(ask.call_args.args[1],"%5")
             self.assertFalse(ask.call_args.kwargs["force"])
@@ -183,7 +183,7 @@ class TranslationTests(unittest.TestCase):
             self.assertIn("__TW1__",ask.call_args.args[2])
             ask.return_value={"reply":"**你好**","elapsed":1}
             result=self.post(revision=rev,source="%4",target="zh",text="**Hello**")
-            self.assertEqual(result.json(),{"text":"**你好**"})
+            self.assertEqual(result.json(),{"text":"**你好**","engine":"harness","fallback":False})
             self.assertIn("Simplified Chinese",ask.call_args.args[2])
             owner.panes[-1]["pane_pid"]="9911"
             self.assertEqual(self.post(revision=rev,source="%4",text="新问题").status_code,409)
@@ -224,7 +224,7 @@ class TranslationTests(unittest.TestCase):
             def translate(n):
                 return self.post(revision=saved["revision"],source="%4",text="测试"+str(n % 2)).json()
             results = list(pool.map(translate,range(4)))
-            self.assertEqual(results,[{"text":"Translated."}]*4)
+            self.assertEqual(results,[{"text":"Translated.","engine":"harness","fallback":False}]*4)
             self.assertEqual(ask.call_count,2)
         self.call.assert_not_called()
 
@@ -317,7 +317,7 @@ class TranslationTests(unittest.TestCase):
             os.environ.pop("TMUXWEB_TRANSLATE_KEY", None)
             # A request body naming its own engine/target must be ignored.
             result = self.post(revision=saved["revision"], engine="model", harness="ext:evil")
-            self.assertEqual(result.json(), {"text": "Check `foo.py`."})
+            self.assertEqual(result.json(), {"text": "Check `foo.py`.", "engine": "harness", "fallback": False})
             self.post(revision=saved["revision"])  # cached, no second ask
             self.assertEqual(self.post(revision=saved["revision"], text="token=abc").status_code, 400)
         self.assertEqual(len(seen), 1)

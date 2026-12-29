@@ -467,7 +467,7 @@ class Translation(Plugin):
             prompt = settings.get("prompts", PROMPTS)[target]
             prepared = prepare(text, target, tone, prompt)
             if prepared is None:
-                return {"text": text}
+                return {"text": text, "engine": "none", "fallback": False}
             # Engine and harness target come only from saved settings. A request
             # body naming its own target would turn translation into an open relay.
             engine = engine_of(settings)
@@ -482,8 +482,8 @@ class Translation(Plugin):
                 try:
                     result = await free.translate(fallback, masked, target)
                     result = free.restore_blocks(masked, result)
-                    return {"text": finish(result, masked, parts, target), "freeProvider": fallback,
-                            "fallback": engine != "free"}
+                    return {"text": finish(result, masked, parts, target), "engine": "free",
+                            "freeProvider": fallback, "fallback": engine != "free"}
                 except (httpx.HTTPError, OSError, ValueError, KeyError,
                         IndexError, TypeError, RecursionError):
                     raise HTTPException(502, "免费翻译接口异常，请重试或换一个接口") from None
@@ -492,7 +492,7 @@ class Translation(Plugin):
                 async def work():
                     try:
                         async with asyncio.timeout(primary_timeout):
-                            return {"text": await primary()}
+                            return {"text": await primary(), "engine": engine, "fallback": False}
                     except HTTPException as exc:
                         if not allowed or exc.status_code not in (502, 503, 504):
                             raise

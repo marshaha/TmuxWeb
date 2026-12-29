@@ -136,6 +136,10 @@ QUEUED_LABEL = "已排队，等待 Muse 上线"
 # account_history_sync_interval_s / headless_worker_timeout /
 # headless_send_timeout / headless_max_workers).
 ACCOUNT_SYNC_INTERVAL_S = 60.0
+# Sync health: alert when no success for this long (while attempts
+# keep failing) or after this many consecutive failures.
+ACCOUNT_SYNC_STALE_S = 600.0
+ACCOUNT_SYNC_FAIL_ALERT = 3
 ACCOUNT_HISTORY_SYNC_INTERVAL_S = 60.0
 ACCOUNT_WORKER_TIMEOUT_S = 60.0
 ACCOUNT_SEND_TIMEOUT_S = 600.0
@@ -1347,7 +1351,15 @@ class MuseLink(Plugin):
         @ctx.app.get("/api/muse/accounts")
         async def accounts_list(request: Request):
             owner(request)
-            return {"items": self.accounts.list(),
+            health = {row["id"]: row for row in self._account_rows()}
+            items = [dict(item, **{k: health.get(item["id"], {}).get(k)
+                                    for k in ("last_success_at",
+                                              "last_attempt_at",
+                                              "sync_error",
+                                              "sync_fail_count",
+                                              "sync_alert")})
+                     for item in self.accounts.list()]
+            return {"items": items,
                     "settings": self.accounts.get_settings(),
                     "ingress_host": INGRESS_HOST}
 
@@ -2096,9 +2108,29 @@ class MuseLink(Plugin):
                 "headless_enabled": account["headless_enabled"],
                 "online": self._account_online(account["id"]),
                 "last_sync_at": state.get("last_ok"),
+                "last_success_at": state.get("last_ok"),
+                "last_attempt_at": state.get("last_attempt"),
                 "sync_error": state.get("error"),
+                "sync_fail_count": state.get("fail_count", 0),
+                "sync_alert": self._sync_alert(state),
             })
         return rows
+
+    def _sync_alert(self, state, now=None):
+        """Timeout/failure alert for one account's sync state.
+
+        Alert when consecutive failures reach the threshold, or the
+        last success is older than the stale bound while attempts
+        continue.  Never alert before the first attempt."""
+        if not state or not state.get("last_attempt"):
+            return False
+        if state.get("fail_count", 0) >= ACCOUNT_SYNC_FAIL_ALERT:
+            return True
+        last_ok = state.get("last_ok")
+        stale_after = self._config_float(
+            "account_sync_stale_s", ACCOUNT_SYNC_STALE_S, 60, 86400)
+        reference = last_ok or state.get("first_attempt") or state["last_attempt"]
+        return (now or time.time()) - reference > stale_after
 
     def _config_float(self, key, default, low, high):
         try:
@@ -2709,6 +2741,8 @@ class MuseLink(Plugin):
                     await self.save_now()
                 state["last_ok"] = time.time()
                 state["error"] = None
+                state["fail_count"] = 0
+                state["alerted"] = False
                 rows = [r for r in self._visible()
                         if self._is_account(r)
                         and r["account_id"] == account_id]
@@ -2722,9 +2756,20 @@ class MuseLink(Plugin):
                         "history_errors": history_errors,
                         "history_deferred": len(deferred),
                         "synced_at": state["last_ok"],
+                        "last_success_at": state["last_ok"],
+                        "sync_fail_count": 0, "sync_alert": False,
                         "items": [self._item(r) for r in rows]}
             except HTTPException as exc:
                 state["error"] = str(exc.detail)
+                state["fail_count"] = state.get("fail_count", 0) + 1
+                state.setdefault("first_attempt", state.get("last_attempt"))
+                if self._sync_alert(state) and not state.get("alerted"):
+                    state["alerted"] = True
+                    self.log.warning(
+                        "muse: account sync alert account=%s "
+                        "fail_count=%s last_success_at=%s error=%s",
+                        account_id, state["fail_count"],
+                        state.get("last_ok"), state["error"])
                 raise
 
     def _maybe_background_sync(self):

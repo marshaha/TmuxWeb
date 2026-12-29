@@ -216,9 +216,19 @@ class Store:
             return self.db.execute("""SELECT * FROM relay_jobs WHERE owner!='' AND notified=0
                 AND status IN ('succeeded','failed','cancelled') LIMIT 24""").fetchall()
 
+    def status_of(self, rid):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT status FROM relay_jobs WHERE request_id=?", (rid,)).fetchone()
+            return row[0] if row else None
+
     def notified(self, row):
+        # Atomic claim: only the caller that flips 0->1 may notify,
+        # so a restart/retry between notify and mark cannot duplicate.
         with self.lock, self.db:
-            self.db.execute("UPDATE relay_jobs SET notified=1 WHERE call=?", (row["call"],))
+            return self.db.execute(
+                "UPDATE relay_jobs SET notified=1 WHERE call=? AND notified=0",
+                (row["call"],)).rowcount
 
 
 def stale(row):
@@ -336,8 +346,8 @@ class Jobs:
                 rows = await asyncio.to_thread(self.store.schedule)
                 await asyncio.gather(*(self.process(row) for row in rows))
                 for row in self.store.notices():
-                    self.external.notify(row)
-                    self.store.notified(row)
+                    if self.store.notified(row):
+                        self.external.notify(row)
             except Exception:
                 LOG.exception("Relay scheduler failed")
             await asyncio.sleep(1)
@@ -458,9 +468,12 @@ class Jobs:
                              delivery="uncertain" if row["delivery"] == "dispatching" else None)
 
     def finish(self, rid, payload):
+        before = self.store.status_of(rid)
         row = self.store.write(rid, payload)
         result = public(row)
-        if result["status"] in FINAL:
+        # Dedup: an identical terminal replay returns the stored
+        # result without logging/notifying a second transition.
+        if result["status"] in FINAL and before not in FINAL:
             self.log.appendleft(dict(at=time.time(), target=row["target"], source=row["source"],
                 status="ok" if row["status"] == "succeeded" else "error", question=rid,
                 elapsed=round(row["updated"] - row["created"], 2)))

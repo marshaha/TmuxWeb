@@ -78,7 +78,7 @@ class RelayReceipts:
             if not self.nodes.active_relay_locked(grant["id"]):
                 raise ValueError("403: relay grant expired or revoked")
             count, pending = self.db.execute("""SELECT count(*),count(CASE WHEN state != 'closed' AND delivery NOT IN
-                ('received','session_changed') THEN 1 END) FROM host_receipts WHERE grant_id=?""",
+                ('received','session_changed','closed') THEN 1 END) FROM host_receipts WHERE grant_id=?""",
                 (grant["id"],)).fetchone()
             if count >= 4096 or pending >= MAX_PENDING:
                 raise ValueError("429: route receipt capacity reached")
@@ -128,19 +128,24 @@ class RelayReceipts:
     def inbox(self, grant):
         with self.lock:
             rows = self.db.execute("""SELECT * FROM host_receipts WHERE grant_id=? AND state IN
-                ('ready','target_changed','invalid_reply','denied') AND delivery NOT IN ('received','session_changed')
+                ('ready','target_changed','invalid_reply','denied') AND delivery NOT IN ('received','session_changed','closed')
                 ORDER BY created LIMIT ?""", (grant, MAX_PENDING)).fetchall()
             return [dict(row) for row in rows]
 
     def close(self, grant, request_id):
+        # Terminal states are immutable: closing tracking only marks
+        # delivery closed (leaves the inbox); it must not overwrite a
+        # ready/denied/etc. result or drop its reply. Idempotent.
         with self.lock, self.db:
-            self.db.execute("UPDATE host_receipts SET state='closed' WHERE grant_id=? AND request_id=?",
-                            (grant, request_id))
+            return self.db.execute(
+                "UPDATE host_receipts SET delivery='closed' WHERE grant_id=? AND request_id=? "
+                "AND delivery!='closed'",
+                (grant, request_id)).rowcount
 
     def ack(self, grant, request_id, delivery):
         with self.lock, self.db:
             self.db.execute("""UPDATE host_receipts SET delivery=? WHERE grant_id=? AND request_id=?
-                AND state IN ('ready','target_changed','invalid_reply','denied') AND delivery NOT IN ('received','session_changed')
+                AND state IN ('ready','target_changed','invalid_reply','denied') AND delivery NOT IN ('received','session_changed','closed')
                 AND (delivery='' OR ? IN ('received','session_changed','uncertain'))""",
                 (delivery, grant, request_id, delivery))
 

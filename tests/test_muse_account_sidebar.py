@@ -663,6 +663,29 @@ class AccountSidebarTest(TestCase):
             self.wait_reply(client, sid, "回复:取消后还能发")
             self.assertLess(time.monotonic() - started, 20)
 
+    def test_sync_health_alert_thresholds(self):
+        with self.app() as (client, _):
+            self.create_account(client)
+            plugin = self.enable(client, "personal")
+            now = time.time()
+            self.assertFalse(plugin._sync_alert({}, now))
+            self.assertFalse(plugin._sync_alert(
+                {"last_attempt": now, "last_ok": now, "fail_count": 1}, now))
+            self.assertTrue(plugin._sync_alert(
+                {"last_attempt": now, "last_ok": now, "fail_count": 3}, now))
+            self.assertTrue(plugin._sync_alert(
+                {"last_attempt": now, "last_ok": now - 601,
+                 "fail_count": 1}, now))
+            # Accounts list exposes the health fields.
+            plugin.account_sync["personal"] = {
+                "last_attempt": now, "last_ok": now - 601,
+                "fail_count": 2, "error": "boom"}
+            items = client.get("/api/muse/accounts").json()["items"]
+            row = next(r for r in items if r["id"] == "personal")
+            self.assertEqual(row["sync_fail_count"], 2)
+            self.assertTrue(row["sync_alert"])
+            self.assertEqual(row["last_success_at"], now - 601)
+
     # -- gates -----------------------------------------------------------
     def test_headless_gates_block_sync_and_send(self):
         with self.app() as (client, _):
