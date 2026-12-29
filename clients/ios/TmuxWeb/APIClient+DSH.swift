@@ -1,7 +1,15 @@
 import Foundation
 
 // Batch G: dsh structured chats (plugins/dsh/plugin.py), plus
-// Muse harness chats on the same provider-parameterized path.
+// Muse and WorkBuddy harness chats on the same
+// provider-parameterized path. WorkBuddy account rows are
+// {id:"workbuddy-account:<account_id>",name:<account name>,
+// icon:"workbuddy",provider:"workbuddy",account_id,
+// chat_sessions} and their task sessions are
+// {id:"workbuddy:<task_id>",provider:"workbuddy",account_id,
+// account_name}; the task surface is /api/workbuddy/tasks/<tid>
+// (messages/events/models/model/commands/stop, PATCH/DELETE,
+// chunked uploads), writes carry X-Tmuxweb-Workbuddy: chat.
 // Sessions ride along on GET /api/hosts as chat_sessions on the
 // owner host row (dsh) or their own chat_hosts row (Muse: one row
 // per Muse, {id:"muse:<muse_id>",name,kind:"chat",status,
@@ -16,17 +24,43 @@ import Foundation
 // offline. Writes require header X-Tmuxweb-Dsh / X-Tmuxweb-Muse: chat.
 
 /// Structured-chat provider. dsh-only surfaces (workspaces,
-/// models, commands, deliveries) stay dsh-gated at their call
-/// sites; uploads/attachments are shared (caps.attachments
-/// gates the entry); everything shared goes through here.
+/// deliveries) stay dsh-gated at their call sites; models /
+/// commands / stop dispatch per provider (WorkBuddy serves
+/// them under tasks/<tid>/...); uploads are shared
+/// (caps.attachments gates the entry); everything shared goes
+/// through here.
 enum ChatProvider: String, Hashable {
-    case dsh, muse
-    var displayName: String { self == .muse ? "Muse" : "dsh" }
-    var header: String {
-        self == .muse ? "X-Tmuxweb-Muse" : "X-Tmuxweb-Dsh"
+    case dsh, muse, workbuddy
+    var displayName: String {
+        switch self {
+        case .dsh: return "dsh"
+        case .muse: return "Muse"
+        case .workbuddy: return "WorkBuddy"
+        }
     }
+    var header: String {
+        switch self {
+        case .dsh: return "X-Tmuxweb-Dsh"
+        case .muse: return "X-Tmuxweb-Muse"
+        case .workbuddy: return "X-Tmuxweb-Workbuddy"
+        }
+    }
+    /// Plugin backing this provider, for the shared 404 /
+    /// availability judgement; Muse is not a plugin surface.
+    var pluginName: String? {
+        switch self {
+        case .dsh: return "dsh"
+        case .workbuddy: return "workbuddy"
+        case .muse: return nil
+        }
+    }
+    /// GET .../commands exists for dsh and WorkBuddy (the
+    /// latter answers an empty catalog); Muse has none.
+    var supportsCommands: Bool { self != .muse }
     func sessionPath(_ sid: String) -> String {
-        "/api/\(rawValue)/sessions/\(sid)"
+        self == .workbuddy
+            ? "/api/workbuddy/tasks/\(sid)"
+            : "/api/\(rawValue)/sessions/\(sid)"
     }
 }
 
@@ -107,6 +141,12 @@ struct ChatCapabilities: Decodable, Hashable {
             caps.modelSwitch = true
             caps.attachments = true
             caps.files = true
+        case .workbuddy:
+            // Mirror the server's declared WorkBuddy caps.
+            caps.modelLabel = true
+            caps.modelSwitch = true
+            caps.attachments = true
+            caps.interrupt = true
         case .muse:
             caps.share = true
             caps.handoffSource = true
@@ -182,11 +222,15 @@ struct DSHSession: Decodable, Identifiable, Hashable {
     }
 
     var chatProvider: ChatProvider {
+        if provider == "workbuddy" || id.hasPrefix("workbuddy:") {
+            return .workbuddy
+        }
         if provider == "muse" || id.hasPrefix("muse:") { return .muse }
         return .dsh
     }
     var sid: String {
-        for prefix in ["dsh:", "muse:"] where id.hasPrefix(prefix) {
+        for prefix in ["dsh:", "muse:", "workbuddy:"]
+        where id.hasPrefix(prefix) {
             return String(id.dropFirst(prefix.count))
         }
         return id
@@ -195,10 +239,18 @@ struct DSHSession: Decodable, Identifiable, Hashable {
     /// fields seed from this so the suffix is never written back.
     var baseTitle: String {
         if let title, !title.isEmpty { return title }
-        return chatProvider == .muse ? "Muse 对话" : "dsh 对话"
+        switch chatProvider {
+        case .muse: return "Muse 对话"
+        case .workbuddy: return "WorkBuddy 对话"
+        case .dsh: return "dsh 对话"
+        }
     }
+    /// Muse account-native session only: WorkBuddy tasks also
+    /// carry account_id, but that is plain ownership, not the
+    /// Muse 账号原生 mode.
     var isAccountSession: Bool {
-        mode == "account" || !(accountId ?? "").isEmpty
+        chatProvider == .muse
+            && (mode == "account" || !(accountId ?? "").isEmpty)
     }
     /// Title as shown: a Muse session carries its owner's name
     /// (account first, else its Muse) wherever it surfaces
@@ -206,7 +258,7 @@ struct DSHSession: Decodable, Identifiable, Hashable {
     var displayTitle: String {
         let base = baseTitle
         let owner = accountName ?? museName
-        guard chatProvider == .muse, let owner,
+        guard chatProvider != .dsh, let owner,
               !owner.isEmpty, owner != "Muse",
               !base.contains(owner) else { return base }
         return "\(base) · \(owner)"
@@ -304,11 +356,12 @@ struct DSHDirectory: Decodable {
         var id: String?
         var name: String?
         var icon: String?
+        var provider: String?
         var accountId: String?
         var chatSessions: [DSHSession]?
         var workspaces: [DSHWorkspace]?
         enum CodingKeys: String, CodingKey {
-            case id, name, icon
+            case id, name, icon, provider
             case accountId = "account_id"
             case chatSessions = "chat_sessions"
             case workspaces = "dsh_workspaces"
@@ -318,6 +371,7 @@ struct DSHDirectory: Decodable {
             id = c.flexibleString(forKey: .id)
             name = c.flexibleString(forKey: .name)
             icon = c.flexibleString(forKey: .icon)
+            provider = c.flexibleString(forKey: .provider)
             accountId = c.flexibleString(forKey: .accountId)
             chatSessions = try? c.decode([DSHSession].self, forKey: .chatSessions)
             workspaces = try? c.decode([DSHWorkspace].self, forKey: .workspaces)
@@ -350,6 +404,30 @@ struct DSHDirectory: Decodable {
                     }
                     if session.provider == nil {
                         session.provider = "muse"
+                    }
+                    return session
+                }
+            } else if let id,
+                      id.hasPrefix("workbuddy-account:")
+                        || (provider == "workbuddy"
+                            && !(accountId ?? "").isEmpty) {
+                // WorkBuddy account row: task sessions carry
+                // account_id / account_name already; fill from
+                // the owning row when a row omits them.
+                let ownerAccountId =
+                    (accountId?.isEmpty == false ? accountId : nil)
+                    ?? String(id.dropFirst(
+                        "workbuddy-account:".count))
+                chatSessions = chatSessions?.map { session in
+                    var session = session
+                    if session.accountId == nil {
+                        session.accountId = ownerAccountId
+                    }
+                    if session.accountName == nil {
+                        session.accountName = name
+                    }
+                    if session.provider == nil {
+                        session.provider = "workbuddy"
                     }
                     return session
                 }
@@ -602,15 +680,26 @@ extension APIClient {
         try await twSend(try twRequest("/api/hosts"))
     }
 
-    /// All dsh calls funnel plugin 404s through the shared
-    /// judgement: 未启用 only when /api/plugins agrees, load
-    /// errors keep their diagnostic, real 404s pass through.
-    private func dshMapped<T>(_ body: () async throws -> T) async throws -> T {
+    /// All plugin-backed chat calls funnel plugin 404s through
+    /// the shared judgement: 未启用 only when /api/plugins
+    /// agrees, load errors keep their diagnostic, real 404s
+    /// pass through. Muse is not a plugin surface.
+    private func pluginMapped<T>(provider: ChatProvider,
+                                 _ body: () async throws -> T)
+        async throws -> T {
+        guard let plugin = provider.pluginName else {
+            return try await body()
+        }
         do {
             return try await body()
         } catch {
-            throw await mapPluginError(name: "dsh", displayName: "dsh", error)
+            throw await mapPluginError(
+                name: plugin, displayName: provider.displayName, error)
         }
+    }
+
+    private func dshMapped<T>(_ body: () async throws -> T) async throws -> T {
+        try await pluginMapped(provider: .dsh, body)
     }
 
     private func dshWrite(_ path: String, method: String,
@@ -619,20 +708,16 @@ extension APIClient {
                             jsonBody: jsonBody)
     }
 
-    /// Shared write path: provider header, dsh plugin-404 mapping
-    /// only for dsh (Muse is not a plugin surface).
+    /// Shared write path: provider header (value "chat" for
+    /// every provider, WorkBuddy's write_guard included) plus
+    /// the plugin-404 mapping for plugin-backed providers.
     func chatWrite(provider: ChatProvider, path: String, method: String,
                    jsonBody: [String: Any]? = nil) async throws {
-        let send = {
+        try await pluginMapped(provider: provider) {
             var req = try self.twRequest(path, method: method,
                                          jsonBody: jsonBody)
             req.setValue("chat", forHTTPHeaderField: provider.header)
             try await self.twSendVoid(req)
-        }
-        if provider == .dsh {
-            try await dshMapped(send)
-        } else {
-            try await send()
         }
     }
 
@@ -654,35 +739,55 @@ extension APIClient {
     }
 
     /// GET .../commands -> {provider, commands, skills}; same
-    /// shape the pane composer already consumes.
-    func dshCommands(sid: String) async throws -> PaneSkills {
-        try await dshMapped {
+    /// shape the pane composer already consumes. WorkBuddy
+    /// serves the same shape (empty catalog) under tasks/<tid>.
+    func chatCommands(provider: ChatProvider, sid: String)
+        async throws -> PaneSkills {
+        try await pluginMapped(provider: provider) {
             try await twSend(try twRequest(
-                "/api/dsh/sessions/\(sid)/commands"))
+                provider.sessionPath(sid) + "/commands"))
         }
+    }
+
+    func dshCommands(sid: String) async throws -> PaneSkills {
+        try await chatCommands(provider: .dsh, sid: sid)
     }
 
     /// GET .../models -> ModelCatalog shape (groups/current/
     /// current_provider), same picker as panes.
-    func dshModels(sid: String) async throws -> ModelCatalog {
-        try await dshMapped {
+    func chatModels(provider: ChatProvider, sid: String)
+        async throws -> ModelCatalog {
+        try await pluginMapped(provider: provider) {
             try await twSend(try twRequest(
-                "/api/dsh/sessions/\(sid)/models"))
+                provider.sessionPath(sid) + "/models"))
         }
+    }
+
+    func dshModels(sid: String) async throws -> ModelCatalog {
+        try await chatModels(provider: .dsh, sid: sid)
     }
 
     /// POST .../model {provider, model}; returns the refreshed
     /// catalog. Applies from the chat's next step (web parity).
-    func dshChooseModel(sid: String, provider: String, model: String)
+    /// WorkBuddy reads `model` only (its catalog is one group)
+    /// and ignores the provider field.
+    func chatChooseModel(provider: ChatProvider, sid: String,
+                         modelProvider: String, model: String)
         async throws -> ModelCatalog {
-        try await dshMapped {
-            var req = try twRequest("/api/dsh/sessions/\(sid)/model",
+        try await pluginMapped(provider: provider) {
+            var req = try twRequest(provider.sessionPath(sid) + "/model",
                                     method: "POST",
-                                    jsonBody: ["provider": provider,
+                                    jsonBody: ["provider": modelProvider,
                                                "model": model])
-            req.setValue("chat", forHTTPHeaderField: "X-Tmuxweb-Dsh")
+            req.setValue("chat", forHTTPHeaderField: provider.header)
             return try await twSend(req)
         }
+    }
+
+    func dshChooseModel(sid: String, provider: String, model: String)
+        async throws -> ModelCatalog {
+        try await chatChooseModel(provider: .dsh, sid: sid,
+                                  modelProvider: provider, model: model)
     }
 
     func dshDeliveryPreview(sid: String, seq: Int, index: Int)
@@ -737,13 +842,9 @@ extension APIClient {
                 rawBody: slice)
             req.setValue("chat", forHTTPHeaderField: provider.header)
             do {
-                let result: Chunk
-                if provider == .dsh {
-                    result = try await dshMapped {
-                        try await extSend(req)
-                    }
-                } else {
-                    result = try await extSend(req)
+                let result: Chunk = try await pluginMapped(
+                    provider: provider) {
+                    try await extSend(req)
                 }
                 if let receipt = result.receipt, !receipt.isEmpty {
                     return receipt
@@ -789,14 +890,12 @@ extension APIClient {
                 charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
                     + "abcdefghijklmnopqrstuvwxyz0123456789-._~"))
             ?? attachmentId
-        let send = {
+        // WorkBuddy has no attachments endpoint (its rows carry
+        // no history attachments); callers gate on provider.
+        try await pluginMapped(provider: provider) {
             try await self.extSendData(try self.extRequest(
                 provider.sessionPath(sid) + "/attachments/\(aid)"))
         }
-        if provider == .dsh {
-            return try await dshMapped(send)
-        }
-        return try await send()
     }
 
     /// POST .../messages {id:uuid,text,receipts?}. The uuid is
@@ -817,7 +916,7 @@ extension APIClient {
         }
         var body: [String: Any] = ["id": id, "text": text]
         if !receipts.isEmpty { body["receipts"] = receipts }
-        let send = {
+        return try await pluginMapped(provider: provider) {
             var req = try self.twRequest(
                 provider.sessionPath(sid) + "/messages",
                 method: "POST", jsonBody: body)
@@ -825,10 +924,6 @@ extension APIClient {
             let sent: Sent = try await self.twSend(req)
             return sent.queued ?? false
         }
-        if provider == .dsh {
-            return try await dshMapped(send)
-        }
-        return try await send()
     }
 
     func dshSend(sid: String, text: String,
@@ -850,17 +945,36 @@ extension APIClient {
 
     func chatArchiveSession(provider: ChatProvider, sid: String,
                             stop: Bool = false) async throws {
-        let send = {
+        // Stop-first spelling differs: dsh ?stop=true,
+        // WorkBuddy ?stop=1 (its route checks exactly "1").
+        let stopValue = provider == .workbuddy ? "1" : "true"
+        try await pluginMapped(provider: provider) {
             var req = try self.twRequest(
                 provider.sessionPath(sid), method: "DELETE",
-                query: stop ? [URLQueryItem(name: "stop", value: "true")] : [])
+                query: stop
+                    ? [URLQueryItem(name: "stop", value: stopValue)]
+                    : [])
             req.setValue("chat", forHTTPHeaderField: provider.header)
             try await self.twSendVoid(req)
         }
-        if provider == .dsh {
-            try await dshMapped(send)
-        } else {
-            try await send()
+    }
+
+    /// Interrupt (cap interrupt), per provider: Muse cancels
+    /// the running queued prompt, WorkBuddy POSTs tasks/<tid>/stop.
+    /// dsh declares no interrupt surface; the entry is caps-gated
+    /// and never renders there.
+    func chatInterrupt(provider: ChatProvider, sid: String)
+        async throws {
+        switch provider {
+        case .muse:
+            try await museInterrupt(sid: sid)
+        case .workbuddy:
+            try await chatWrite(
+                provider: provider,
+                path: provider.sessionPath(sid) + "/stop",
+                method: "POST", jsonBody: [:])
+        case .dsh:
+            break
         }
     }
 

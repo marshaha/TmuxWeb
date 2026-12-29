@@ -4,7 +4,8 @@ import UniformTypeIdentifiers
 import UIKit
 
 /// Structured harness chats: dsh list (grouped by workspace)
-/// + provider-parameterized chat (dsh / Muse) over SSE.
+/// + provider-parameterized chat (dsh / Muse / WorkBuddy)
+/// over SSE. The dsh list itself stays dsh-only.
 struct DSHListView: View {
     let api: APIClient
     @State private var directory = DSHDirectory()
@@ -352,7 +353,8 @@ struct DSHListView: View {
     }
 }
 
-/// The one structured Chat (dsh + Muse), unified 0.130.0: every
+/// The one structured Chat (dsh + Muse + WorkBuddy),
+/// unified 0.130.0: every
 /// surface gates on ChatCapabilities computed once from the session
 /// row -- never on provider/id-prefix checks scattered per feature.
 /// Terminal-bound surfaces (terminal/Git/Diff/files panel without a
@@ -628,12 +630,14 @@ struct DSHChatView: View {
         }
         .sheet(isPresented: $showModels) {
             NavigationStack {
-                DSHModelPickerView(api: api, sid: session.sid)
+                DSHModelPickerView(api: api, provider: provider,
+                                   sid: session.sid)
             }
         }
         .sheet(isPresented: $showCommands) {
             NavigationStack {
-                DSHCommandsView(api: api, sid: session.sid) { command in
+                DSHCommandsView(api: api, provider: provider,
+                                sid: session.sid) { command in
                     draft = command.hasPrefix("/") ? command + " " : "/" + command + " "
                     showCommands = false
                     composer.requestFocus()
@@ -866,7 +870,7 @@ struct DSHChatView: View {
                     Label("发送翻译", systemImage: "character.bubble")
                 }
             }
-            if provider == .dsh {
+            if provider.supportsCommands {
                 Button { showCommands = true } label: {
                     Label("命令与技能", systemImage: "slash.circle")
                 }
@@ -937,13 +941,16 @@ struct DSHChatView: View {
         handoffPanes = panes
     }
 
-    /// Stop (cap interrupt): cancel the running prompt only.
+    /// Stop (cap interrupt): cancel the running prompt only,
+    /// dispatched per provider (Muse queue cancel vs
+    /// WorkBuddy tasks/<tid>/stop).
     private func interrupt() {
         guard caps.interrupt, !interrupting else { return }
         interrupting = true
         Task {
             do {
-                try await api.museInterrupt(sid: session.sid)
+                try await api.chatInterrupt(provider: provider,
+                                            sid: session.sid)
             } catch {
                 self.error = "中断失败：\(error.localizedDescription)"
             }
@@ -1027,7 +1034,7 @@ struct DSHChatView: View {
                 showTranslateOptions = true
             })
         }
-        if provider == .dsh {
+        if provider.supportsCommands {
             tools.append(ChatPlusRow(
                 title: "命令与技能", icon: "slash.circle") {
                 showCommands = true
@@ -1219,7 +1226,8 @@ struct DSHChatView: View {
             return
         }
         // Muse contract: <=8 receipts per message, <=32MiB per
-        // file. dsh keeps its wider 32-attachment composer cap.
+        // file. dsh / WorkBuddy keep the wider 32-receipt cap
+        // (WorkBuddy slices receipts at 32 server-side too).
         let limit = isMuse ? 8 : 32
         guard attachments.count < limit else {
             error = "每条消息最多 \(limit) 个附件，多余的已忽略"
@@ -1295,15 +1303,33 @@ struct DSHChatView: View {
                         let optimistic = rows.filter {
                             $0.streaming && $0.role == "user"
                         }
-                        let keep = MessageDedupeLogic.unEchoed(
-                            snapshot: next.map {
-                                ($0.messageId, $0.role, $0.text,
-                                 Double($0.timestampRaw ?? ""))
-                            },
-                            optimistic: optimistic.map {
-                                ($0.messageId, $0.text,
-                                 Double($0.timestampRaw ?? ""))
-                            })
+                        // WorkBuddy snapshot rows carry no id
+                        // and no timestamp, so neither unEchoed
+                        // signal can fire; judge its echoes by
+                        // user-text counts instead, or the
+                        // optimistic bubble duplicates forever.
+                        let keep = provider == .workbuddy
+                            ? MessageDedupeLogic.unEchoedByCount(
+                                snapshotUserTexts: next
+                                    .filter { $0.role == "user" }
+                                    .map { $0.text ?? "" },
+                                previousUserTexts: rows
+                                    .filter {
+                                        $0.role == "user"
+                                            && !$0.streaming
+                                    }
+                                    .map { $0.text ?? "" },
+                                optimisticTexts: optimistic
+                                    .map { $0.text ?? "" })
+                            : MessageDedupeLogic.unEchoed(
+                                snapshot: next.map {
+                                    ($0.messageId, $0.role, $0.text,
+                                     Double($0.timestampRaw ?? ""))
+                                },
+                                optimistic: optimistic.map {
+                                    ($0.messageId, $0.text,
+                                     Double($0.timestampRaw ?? ""))
+                                })
                         next += zip(optimistic, keep)
                             .filter(\.1).map(\.0)
                         if next != rows { rows = next }
@@ -1383,8 +1409,9 @@ struct DSHChatView: View {
                 // Plugin disabled/unloaded: degrade instead of
                 // retrying forever; scenePhase return restarts.
                 // Muse is not a plugin surface: just reconnect.
-                if !isMuse,
-                   await api.pluginAvailability(name: "dsh") != .available {
+                if let plugin = provider.pluginName,
+                   await api.pluginAvailability(name: plugin)
+                    != .available {
                     pluginDown = true
                     offline = false
                     running = false
@@ -1453,8 +1480,9 @@ struct DSHChatView: View {
             failedSends[pid] = text
             failedReceipts[pid] = receipts.isEmpty ? nil : receipts
             self.error = error.localizedDescription
-            if !isMuse,
-               await api.pluginAvailability(name: "dsh") != .available {
+            if let plugin = provider.pluginName,
+               await api.pluginAvailability(name: plugin)
+                != .available {
                 pluginDown = true
             }
         }
@@ -1711,7 +1739,10 @@ private struct DSHRowView: View, Equatable {
     /// the row list itself does no network or decode work.
     @ViewBuilder
     private var attachmentChips: some View {
-        if let attachments = row.attachments, !attachments.isEmpty {
+        // WorkBuddy rows carry no history attachments and the
+        // provider has no attachments endpoint to fetch from.
+        if provider != .workbuddy,
+           let attachments = row.attachments, !attachments.isEmpty {
             ForEach(attachments) { attachment in
                 ChatAttachmentChip(api: api, provider: provider,
                                    sid: sid, attachment: attachment)
@@ -1733,7 +1764,9 @@ private struct DSHRowView: View, Equatable {
 
     @ViewBuilder
     private var fileChips: some View {
-        if let files = row.files, !files.isEmpty {
+        // Delivery files ride the dsh deliveries endpoint only.
+        if provider == .dsh,
+           let files = row.files, !files.isEmpty {
             ForEach(Array(files.enumerated()), id: \.offset) { _, file in
                 Button { onFileTap(file) } label: {
                     Label(file.name ?? "文件", systemImage: "doc")
@@ -2006,6 +2039,7 @@ private struct MuseRemoteFileChip: View {
 /// Applies from the chat's next step (web parity).
 private struct DSHModelPickerView: View {
     let api: APIClient
+    let provider: ChatProvider
     let sid: String
     @Environment(\.dismiss) private var dismiss
     @State private var catalog: ModelCatalog?
@@ -2066,7 +2100,8 @@ private struct DSHModelPickerView: View {
 
     private func load() async {
         do {
-            catalog = try await api.dshModels(sid: sid)
+            catalog = try await api.chatModels(provider: provider,
+                                               sid: sid)
             error = nil
         } catch {
             self.error = error.localizedDescription
@@ -2077,8 +2112,9 @@ private struct DSHModelPickerView: View {
         switching = model
         defer { switching = nil }
         do {
-            catalog = try await api.dshChooseModel(
-                sid: sid, provider: provider, model: model)
+            catalog = try await api.chatChooseModel(
+                provider: self.provider, sid: sid,
+                modelProvider: provider, model: model)
             error = nil
             dismiss()
         } catch {
@@ -2087,10 +2123,12 @@ private struct DSHModelPickerView: View {
     }
 }
 
-/// DSH slash commands + skills: GET .../commands. Tapping one
-/// seeds the composer (web completes inline; same end state).
+/// Slash commands + skills: GET .../commands (dsh catalog;
+/// WorkBuddy answers empty). Tapping one seeds the composer
+/// (web completes inline; same end state).
 private struct DSHCommandsView: View {
     let api: APIClient
+    let provider: ChatProvider
     let sid: String
     var onPick: (String) -> Void
     @State private var skills: PaneSkills?
@@ -2129,7 +2167,8 @@ private struct DSHCommandsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task {
             do {
-                skills = try await api.dshCommands(sid: sid)
+                skills = try await api.chatCommands(
+                    provider: provider, sid: sid)
             } catch {
                 self.error = error.localizedDescription
             }

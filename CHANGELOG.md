@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.213.0
+
+- WorkBuddy 多账户：插件设置（Web/iOS）可添加更多账户、逐账户 Headless 登录/cookie 导入/改名/删除，凭据、模型、任务按账户隔离（默认账户沿用旧文件，新账户独立目录）。主机列表每账户一行（登录了即使零任务也显示，修此前刚登录不在主机 list 的问题），账户名即主机名可重命名，行上可新建该账户任务。iOS 补 WorkBuddy chat provider（此前回落 dsh 点开 404），任务按账户分组显示。
+
 ## 0.212.5
 
 - 删除旧 WorkBuddy 浏览器方案残留：侧边栏插件页按钮与静态页、截图/输入转发与 worker 重启路由全部移除，登录只走设置齿轮（Headless/cookie），任务只在主机列表出现；robo 旧 Kasm Chrome 服务与浏览器 profile 一并清理。
