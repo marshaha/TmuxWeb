@@ -56,6 +56,8 @@ struct SettingsView: View {
     @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
     @AppStorage("listDensity") private var densityRaw = ListDensity.compact.rawValue
     @AppStorage("sidebarWidthLandscape") private var sidebarWidthLandscape = 300.0
+    @AppStorage(SplashQuoteLogic.defaultsKey)
+    private var splashQuoteSeconds = SplashQuoteLogic.defaultSeconds
     @AppStorage(PerfProbe.defaultsKey) private var perfProbe = false
     @AppStorage(DebugLogic.enabledDefaultsKey)
     private var debugServerOn = false
@@ -341,6 +343,22 @@ struct SettingsView: View {
                 color: SettingsTilePalette.appearance, emphasized: true)
             themePicker
             Text("与 Web 控制台共用同一偏好，切换会同步到服务器（/api/prefs）。")
+                .font(.caption).foregroundStyle(.secondary)
+            SettingsTileLabel(
+                title: "启动页格言", systemImage: "quote.bubble.fill",
+                color: SettingsTilePalette.appearance, emphasized: true)
+            Stepper(value: $splashQuoteSeconds,
+                    in: 0...SplashQuoteLogic.maxSeconds) {
+                HStack {
+                    Text("停留时间")
+                    Spacer()
+                    Text(splashQuoteSeconds == 0
+                         ? "关闭"
+                         : "\(splashQuoteSeconds) 秒")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text("应用启动时显示每日名人格言，倒计时结束自动跳过，点击任意处强制跳过；设为关闭则不显示。内容在格言下并行加载，不拖慢启动。")
                 .font(.caption).foregroundStyle(.secondary)
             SettingsTileLabel(
                 title: "布局与偏好", systemImage: "rectangle.3.group.fill",
