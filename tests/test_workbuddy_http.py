@@ -162,7 +162,7 @@ class RequestCallbackTests(unittest.TestCase):
             seen["cookie_header"] = req.headers.get("Cookie")
             return FakeResp(b'{"code":0,"data":{}}')
 
-        with patch.object(wb_http.urllib.request, "urlopen", fake_urlopen):
+        with patch.object(wb_http._OPENER, "open", fake_urlopen):
             status, _ = wb_http.request(
                 "session=old", "/console/enterprises/personal/models",
                 on_set_cookie=lambda raw: seen.setdefault("set_cookie", raw),

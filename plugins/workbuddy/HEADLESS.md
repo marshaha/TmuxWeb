@@ -3,14 +3,22 @@
 浏览器里看到的“网页对话”，底层是 3 段纯 HTTP，不依赖任何页面 DOM。
 `wb_http.py` 是落地实现，插件进程内直接调用（零浏览器、零常驻子进程）。
 
-登录态不再靠浏览器保鲜：用户导入的 cookie 存 `cookies.json`（0600，
+登录态不再靠浏览器保鲜。首选 headless 授权（`auth.py`，官方客户端
+state 轮询）：`POST /v2/plugin/auth/state?platform=workbuddy-ai` 拿
+authUrl，用户在自己浏览器完成三方授权，服务端轮询
+`GET /v2/plugin/auth/token?state=`（pending code=11217）拿
+access/refresh token，探活 `/console/account`（Bearer）通过才存
+`token.json`（0600），到期经 `/v2/plugin/auth/token/refresh` 单飞
+轮换。兜底是用户导入的 cookie 存 `cookies.json`（0600，
 `cookies.py`），每次站内 REST 响应的 `Set-Cookie` 经
 `wb_http.request(on_set_cookie=...)` 回调合并回 store 并原子落盘；
-过期 cookie 自动剔除，没有未过期的 `session` cookie 就报未登录（409）。
+GET 请求手动跟随同域 302 续期链逐跳收 `Set-Cookie`（过期网关
+session 凭 Keycloak SSO cookie 静默换新），POST 重定向报 401。
 
 * `wb_http.py` — REST + ACP 客户端：新建/获取会话、SSE 事件 + 消息拼接、模型目录、附件上传。
 * `cookies.py` — cookie store：域名过滤、导入、Set-Cookie 保鲜合并、过期剔除。
-* `plugin.py` — 进程内 service：Conv 缓存、模型缓存、tasks.json 注册表、netlog 环形日志、18 条路由 + 3 个 MCP 工具。
+* `auth.py` — headless 登录：state 申请/token 轮询/刷新/探活、token store、登录会话管理。
+* `plugin.py` — 进程内 service：Conv 缓存、模型缓存、tasks.json 注册表、netlog 环形日志、21 条路由 + 3 个 MCP 工具。
 * `HEADLESS.md`（本文件）— 端点、请求头、事件字段的记录，防接口变形。
 
 ## 0. 附件上传（headless，已实测）

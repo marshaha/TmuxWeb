@@ -15,6 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from plugins.workbuddy import auth as wb_auth  # noqa: E402
 from plugins.workbuddy import wb_http  # noqa: E402
 from test_plugins import PASSWORD, make_app  # noqa: E402
 
@@ -167,6 +168,48 @@ class WorkBuddyPluginTests(unittest.TestCase):
         res = self.client.post("/api/workbuddy/login/cookies", headers=PAGE, json={
             "cookies": [{"name": "session", "value": "x", "domain": ".example.com"}]})
         self.assertEqual(res.status_code, 422)
+
+    def test_headless_login_routes_save_token_and_status(self):
+        polls = {"n": 0}
+
+        def fake_poll(self, state):
+            polls["n"] += 1
+            if polls["n"] < 2:
+                return None
+            return {"access_token": "AT-route", "refresh_token": "RT-route",
+                    "expires_at": time.time() + 3600, "domain": "", "user_id": "u1",
+                    "obtained_at": time.time()}
+
+        with patch.object(wb_auth.AuthClient, "create_state",
+                          lambda self: ("st-1", "https://www.workbuddy.ai/login?state=st-1")), \
+                patch.object(wb_auth.AuthClient, "poll_token", fake_poll), \
+                patch.object(wb_auth.AuthClient, "probe", lambda self, at: True):
+            res = self.client.post("/api/workbuddy/login/headless/start", headers=PAGE)
+            self.assertEqual(res.status_code, 200, res.text)
+            session = res.json()
+            self.assertEqual(session["state"], "waiting")
+            self.assertIn("workbuddy.ai/login", session["auth_url"])
+            self.assertNotIn("st-1", json.dumps(
+                {k: v for k, v in session.items() if k != "auth_url"}))
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                st = self.client.get(
+                    f"/api/workbuddy/login/headless/status?id={session['id']}").json()
+                if st["state"] == "done":
+                    break
+                time.sleep(0.1)
+            self.assertEqual(st["state"], "done", st)
+        saved = json.loads((self.data / "token.json").read_text())
+        self.assertEqual(saved["access_token"], "AT-route")
+        self.assertEqual(oct((self.data / "token.json").stat().st_mode & 0o777),
+                         "0o600")
+        status = self.client.get("/api/workbuddy/status")
+        self.assertTrue(status.json()["logged_in"], status.text)
+        self.assertEqual(status.json()["auth_mode"], "token")
+        self.assertNotIn("AT-route", status.text)
+        # 写接口无页面头被拒
+        self.assertEqual(self.client.post(
+            "/api/workbuddy/login/headless/start").status_code, 403)
 
     # ---------------------------------------------------------- 任务/对话
     def test_task_detail_and_create_with_upload(self):

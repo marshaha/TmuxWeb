@@ -37,7 +37,7 @@
   <b>WorkBuddy</b>
   <span id="state" class="mut">连接中…</span>
   <span style="flex:1"></span>
-  <button id="btn-login-view">登录（导入 cookie）</button>
+  <button id="btn-login-view">登录</button>
   <button id="btn-restart">重置连接</button>
   <a href="/" class="mut">← TmuxWeb</a>
 </header>
@@ -50,10 +50,14 @@
   <section id="pane">
     <div id="err"></div>
     <div id="login" hidden>
-      <p style="margin-top:0">纯 headless 模式没有服务器浏览器：登录靠导入 cookie，
-      之后每次请求的 Set-Cookie 会自动合并保鲜。</p>
+      <p style="margin-top:0"><b>推荐：Headless 登录。</b>和官方桌面端同款授权：
+      点下面按钮生成授权链接，在你自己的浏览器打开、用 Google/GitHub/X 等完成登录，
+      服务器自动拿到凭据并到期刷新——不用导出 cookie，也没有常驻浏览器。</p>
+      <div class="row"><button id="btn-headless" class="primary">Headless 登录</button>
+      <span id="headless-state" class="mut"></span></div>
+      <p id="headless-link" class="mut" hidden></p>
       <hr style="border:0;border-top:1px solid var(--bd)">
-      <p><b>推荐：导入 cookie 登录。</b>Google 登录在服务器浏览器里常被拦（passkey 也走不了）。
+      <p><b>兜底：导入 cookie 登录。</b>
       在你自己已登录的 Chrome 里装 Cookie-Editor 扩展，打开 workbuddy.ai → Export → 把 JSON 粘到下面。
       只接受 workbuddy 域名的 cookie，存进插件数据目录 cookies.json（0600），不落数据库、不记日志。</p>
       <textarea id="cookies" placeholder='[{"name":"...","value":"...","domain":".workbuddy.ai",...}]' style="min-height:64px"></textarea>
@@ -92,7 +96,7 @@ async function refreshStatus() {
     const s = await api("/api/workbuddy/status");
     $("state").innerHTML = s.logged_in
       ? `<span class="ok">● 已登录</span> ${s.model ? "· 模型 " + s.model : ""}`
-      : `<span class="bad">● 未登录</span> 点「登录（导入 cookie）」完成登录`;
+      : `<span class="bad">● 未登录</span> 点「登录」完成登录`;
     if (!s.logged_in) openLogin();
     return s;
   } catch (e) {
@@ -188,7 +192,35 @@ $("btn-restart").onclick = async () => {
   catch (e) { showErr(e); }
 };
 
-/* ---- 登录：cookie 导入（纯 headless，无截图/输入转发） ---- */
+/* ---- 登录：headless 授权（官方 state 轮询）+ cookie 导入兜底 ---- */
+let headlessTimer = null;
+$("btn-headless").onclick = async () => {
+  showErr(""); clearInterval(headlessTimer);
+  $("btn-headless").disabled = true;
+  try {
+    const s = await api("/api/workbuddy/login/headless/start", {method: "POST"});
+    const link = $("headless-link");
+    link.hidden = false; link.innerHTML = "";
+    const a = document.createElement("a");
+    a.href = s.auth_url; a.target = "_blank"; a.rel = "noopener";
+    a.textContent = "在浏览器打开授权链接完成登录 ↗";
+    link.append(a);
+    $("headless-state").textContent = s.detail;
+    window.open(s.auth_url, "_blank", "noopener");
+    headlessTimer = setInterval(async () => {
+      try {
+        const st = await api("/api/workbuddy/login/headless/status?id=" + encodeURIComponent(s.id));
+        $("headless-state").textContent = st.detail;
+        if (st.state !== "waiting") {
+          clearInterval(headlessTimer);
+          $("btn-headless").disabled = false;
+          if (st.state === "done") { closeLogin(); await refreshStatus(); await refreshTasks(); }
+          else if (st.error) showErr(new Error(st.error.message || st.detail));
+        }
+      } catch (e) { clearInterval(headlessTimer); $("btn-headless").disabled = false; showErr(e); }
+    }, 2500);
+  } catch (e) { $("btn-headless").disabled = false; showErr(e); }
+};
 function openLogin() { $("login").hidden = false; }
 function closeLogin() { $("login").hidden = true; }
 $("btn-login-view").onclick = () => $("login").hidden ? openLogin() : closeLogin();

@@ -27,6 +27,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from plugin_api import Plugin
+from plugins.workbuddy import auth as wb_auth
 from plugins.workbuddy import cookies as cookie_store
 from plugins.workbuddy import wb_http
 
@@ -35,7 +36,7 @@ ALLOWED_HOSTS = {"www.workbuddy.ai", "workbuddy.ai", "www.workbuddy.cn", "workbu
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 SAFE_NAME = re.compile(r"[^\w.\- ]+", re.UNICODE)
 HEADLESS_501 = ("纯 headless 模式没有浏览器画面/输入转发；"
-                "登录请在插件页面导入 cookie（Cookie-Editor 导出 workbuddy.ai 的 JSON）")
+                "登录请在插件页面点「Headless 登录」授权，或导入 cookie")
 
 # Unified Chat capabilities (15 keys, same shape as dsh/muse rows).
 CAPABILITIES = {"terminal": False, "transcript": True, "translate": True,
@@ -85,6 +86,10 @@ class Service:
             str(d).strip().lower().lstrip(".") for d in extra if str(d).strip())
         self.cookies = cookie_store.CookieStore(self.data_dir / "cookies.json",
                                                 allowed_domains=allowed)
+        self.auth_client = wb_auth.AuthClient(
+            wb_auth.TokenStore(self.data_dir / "token.json"))
+        self.login_manager = wb_auth.LoginManager(
+            self.auth_client, on_done=self.reset)
         self.convs = {}
         self._conv_locks = {}
         self._convs_lock = threading.Lock()
@@ -118,11 +123,40 @@ class Service:
             return ServiceError("not_logged_in", exc.message)
         return ServiceError("http_error", exc.message)
 
-    def cookie_header(self):
+    def auth_headers(self):
+        """登录凭据：headless 登录的 Bearer token 优先（到期自动刷新），
+        失效回退导入的 cookie；都没有才报未登录。"""
+        bearer = self.auth_client.bearer_headers()
+        if bearer:
+            return bearer
         try:
             return self.cookies.header()
         except cookie_store.NotLoggedIn as exc:
-            raise ServiceError("not_logged_in", exc.message) from exc
+            raise ServiceError(
+                "not_logged_in",
+                "WorkBuddy 未登录（或登录已过期），请在插件页面点"
+                "「Headless 登录」授权，或导入 cookie") from exc
+
+    # 旧名保留：内部变量仍叫 cookie，值可能是 Bearer 头 dict。
+    cookie_header = auth_headers
+
+    def start_headless_login(self):
+        try:
+            return self.login_manager.start()
+        except wb_auth.AuthError as exc:
+            raise ServiceError(exc.code, exc.message) from exc
+
+    def headless_login_status(self, session_id=None):
+        session = self.login_manager.status(session_id or None)
+        if session is None:
+            raise ServiceError("unknown_login", "没有进行中的 headless 登录")
+        return session
+
+    def cancel_headless_login(self, session_id=None):
+        session = self.login_manager.cancel(session_id or None)
+        if session is None:
+            raise ServiceError("unknown_login", "没有进行中的 headless 登录")
+        return session
 
     def reset(self):
         """清 Conv/模型缓存（旧「重启」路由的新语义）；cookie/任务/模型名不动。"""
@@ -350,21 +384,25 @@ class Service:
             raise ServiceError("bad_config",
                                f"base_url 只允许 WorkBuddy 域名（{sorted(ALLOWED_HOSTS)}），"
                                f"当前是 {base_url!r}")
-        info = self.cookies.status()
+        info = {**self.cookies.status(), **self.auth_client.store.status()}
         logged_in, note = False, ""
-        if info["has_session"]:
+        if info["has_session"] or info["has_token"]:
             try:
-                self.list_models(self.cookie_header())
+                self.list_models(self.auth_headers())
                 logged_in = True
             except ServiceError as exc:
                 note = exc.message
-                # 网络抖动不等于掉登录：session 还在就先报已登录+备注，
+                # 网络抖动不等于掉登录：凭据还在就先报已登录+备注，
                 # 只有明确 not_logged_in 才翻成未登录。
                 logged_in = exc.code != "not_logged_in"
         else:
-            note = "未导入 cookie，请在插件页面导入（Cookie-Editor 导出 workbuddy.ai）"
+            note = ("未登录：插件页面点「Headless 登录」在浏览器授权一次即可，"
+                    "或导入 cookie（Cookie-Editor 导出 workbuddy.ai）")
         return {"logged_in": logged_in, "url": base_url, "model": self.model_name,
-                "note": note, "base_url": base_url, "headless": True, **info}
+                "note": note, "base_url": base_url, "headless": True,
+                "auth_mode": "token" if info["has_token"] else
+                             "cookie" if info["has_session"] else None,
+                **info}
 
     def tasks(self):
         rows = sorted(self.registry(), key=lambda t: -t.get("updated_at", 0))
@@ -476,7 +514,7 @@ class WorkBuddy(Plugin):
                 return await asyncio.to_thread(fn, *args)
             except ServiceError as exc:
                 status = {"not_logged_in": 409, "bad_config": 500,
-                          "unknown_task": 404, "no_cookies": 422,
+                          "unknown_task": 404, "unknown_login": 404, "no_cookies": 422,
                           "model_switch_failed": 422,
                           "attach_failed": 422}.get(exc.code, 502)
                 raise HTTPException(status, exc.message) from exc
@@ -517,6 +555,24 @@ class WorkBuddy(Plugin):
         async def relay_input(request: Request):
             write_guard(request)
             raise HTTPException(501, HEADLESS_501)
+
+        @ctx.app.post("/api/workbuddy/login/headless/start")
+        async def headless_login_start(request: Request):
+            write_guard(request)
+            return await run(service.start_headless_login)
+
+        @ctx.app.get("/api/workbuddy/login/headless/status")
+        async def headless_login_status(request: Request):
+            owner(request)
+            return await run(service.headless_login_status,
+                             request.query_params.get("id") or "")
+
+        @ctx.app.post("/api/workbuddy/login/headless/cancel")
+        async def headless_login_cancel(request: Request):
+            write_guard(request)
+            body = await request.json() if await request.body() else {}
+            return await run(service.cancel_headless_login,
+                             (body or {}).get("id") or "")
 
         @ctx.app.post("/api/workbuddy/login/cookies")
         async def import_cookies(request: Request):

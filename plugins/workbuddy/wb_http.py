@@ -93,23 +93,43 @@ def upload_file(cookie, name, data, mime="application/octet-stream", **callbacks
     }
 
 
-def request(cookie, path, payload=None, headers=None, timeout=120,
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _auth_headers(auth):
+    """auth: cookie 头字符串，或 {authorization: Bearer ...} dict。"""
+    if isinstance(auth, dict):
+        return {str(k).lower(): v for k, v in auth.items() if v}
+    return {"cookie": auth} if auth else {}
+
+
+def request(auth, path, payload=None, headers=None, timeout=120,
             on_set_cookie=None, on_response=None):
-    """One REST call. ``on_set_cookie(list_of_raw_headers)`` fires for every
-    response that carries Set-Cookie (the login-freshness path: the caller
-    merges them back into its cookie store); ``on_response(method, path,
-    status)`` feeds the netlog. Neither callback ever sees the request
-    cookie header, and a callback failure must not break the call."""
-    h = {"cookie": cookie, "user-agent": UA, "accept": "application/json, text/plain, */*",
+    """One REST call. ``auth`` is a cookie header string or an auth-header
+    dict (Bearer from the headless login). ``on_set_cookie`` fires for
+    every response hop that carries Set-Cookie -- including each 302 in
+    the silent-renewal chain (expired gateway session + live Keycloak
+    SSO cookie bounces through authorize and comes back with a fresh
+    ``session``), which urllib's default redirect following used to
+    drop. GET redirects are followed manually (same host only); a POST
+    redirect or a landing on the login page is reported as 401.
+    ``on_response(method, path, status)`` feeds the netlog. Neither
+    callback ever sees the request auth header."""
+    h = {"user-agent": UA, "accept": "application/json, text/plain, */*",
          "accept-language": "zh-CN,zh;q=0.9,en;q=0.8", "origin": HOST,
          "referer": HOST + "/app?locale=zh-CN"}
+    h.update(_auth_headers(auth))
     h.update(headers or {})
     data = None
     if payload is not None:
         h["content-type"] = "application/json"
         data = json.dumps(payload).encode()
     method = "GET" if payload is None else "POST"
-    req = urllib.request.Request(HOST + path, data=data, headers=h, method=method)
 
     def note(status, response_headers):
         if on_response is not None:
@@ -128,16 +148,53 @@ def request(cookie, path, payload=None, headers=None, timeout=120,
                 except Exception:  # noqa: BLE001
                     pass
 
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            note(resp.status, resp.headers)
-            return resp.status, resp.read().decode(errors="ignore")
-    except urllib.error.HTTPError as exc:
-        note(exc.code, exc.headers)
-        return exc.code, exc.read().decode(errors="ignore")
-    except urllib.error.URLError as exc:
-        note(0, None)
-        raise HttpError(0, f"连不上 WorkBuddy：{exc}") from exc
+    url = HOST + path
+    for _hop in range(8):
+        req = urllib.request.Request(url, data=data, headers=h, method=method)
+        try:
+            with _OPENER.open(req, timeout=timeout) as resp:
+                status, resp_headers = resp.status, resp.headers
+                text = resp.read().decode(errors="ignore")
+        except urllib.error.HTTPError as exc:
+            status, resp_headers = exc.code, exc.headers
+            text = exc.read().decode(errors="ignore")
+        except urllib.error.URLError as exc:
+            note(0, None)
+            raise HttpError(0, f"连不上 WorkBuddy：{exc}") from exc
+        note(status, resp_headers)
+        # 续期链中间跳下发的新 session 必须带进下一跳，否则最后回到
+        # /console/* 时网关看到的还是旧的过期 cookie，又 302 一圈。
+        if resp_headers is not None and "cookie" in h:
+            jar = {}
+            for pair in h["cookie"].split(";"):
+                if "=" in pair:
+                    k, v = pair.split("=", 1)
+                    jar[k.strip()] = v.strip()
+            for raw in resp_headers.get_all("Set-Cookie") or []:
+                first = raw.split(";", 1)[0]
+                if "=" in first:
+                    k, v = first.split("=", 1)
+                    if v.strip():
+                        jar[k.strip()] = v.strip()
+                    else:
+                        jar.pop(k.strip(), None)
+            h["cookie"] = "; ".join(f"{k}={v}" for k, v in jar.items())
+        if status not in (301, 302, 303, 307, 308):
+            # 落到登录页 HTML = SSO 也死了，明说 401，别把页面当 JSON 解析。
+            landed = urllib.parse.urlsplit(url).path
+            if status == 200 and (landed.startswith("/auth/")
+                                  or landed.startswith("/login")):
+                return 401, text
+            return status, text
+        location = resp_headers.get("Location") if resp_headers else None
+        if not location or method != "GET":
+            return 401, text
+        nxt = urllib.parse.urljoin(url, location)
+        host = (urllib.parse.urlsplit(nxt).hostname or "").lower()
+        if not (host == "workbuddy.ai" or host.endswith(".workbuddy.ai")):
+            return 401, text
+        url = nxt
+    return 401, ""
 
 
 def _json(status, text, what):

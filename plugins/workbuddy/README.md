@@ -14,27 +14,37 @@ ACP 通道是更好的长期形态，这个插件的 API 形状（任务/消息/
 ## 安装
 
 无额外依赖（不需要 Playwright/Chromium）。插件是 first-party 且默认
-启用；没导入 cookie 时状态显示「未登录」，不报错、不影响其它功能。
+启用；没登录时状态显示「未登录」，不报错、不影响其它功能。
 可在设置 → 插件里关掉「WorkBuddy」。
 
-## 首次登录（导入 cookie）
+## 首次登录（Headless 授权，cookie 导入兜底）
 
-国际版登录是 Google/GitHub/X 三方授权（Keycloak），没有扫码；纯
-headless 也没有服务器浏览器可接管。登录靠导入你自己浏览器的 cookie：
+国际版登录是 Google/GitHub/X/Apple 三方授权（Keycloak），没有个人
+邮箱 OTP，自动化浏览器填 Google 密码会被拦、passkey 走不了。所以
+headless 登录走官方桌面端/CLI 同款的 state 轮询授权（和 Muse 的
+headless 登录同形：服务端发起、用户确认一次、凭据自动落盘）：
 
-1. 在你自己已登录的 Chrome 里装 Cookie-Editor 扩展，打开
-   workbuddy.ai → Export，复制 JSON。
-2. 插件页面 →「登录（导入 cookie）」→ 粘到输入框 → 导入。
+1. 插件页面 →「登录」→「Headless 登录」，生成授权链接；
+2. 在你自己的浏览器打开链接，用平常的方式（Google 等）完成登录；
+3. 服务端轮询拿到 Bearer token，先探活 `/console/account`，通过才
+   存进插件数据目录 `token.json`（0600、原子写），之后到期自动
+   刷新（单飞轮换，refresh token 只在本插件里用）。
 
-只接受 workbuddy.ai / workbuddy.cn 域名的 cookie，存进插件数据目录
-`cookies.json`（0600、原子写），不落数据库、不记日志、任何 API 响应
-都不回显 cookie 值。session cookie 无过期时间时补 30 天期限；之后
-每次站内 REST 响应的 `Set-Cookie` 都合并回 store 并落盘保鲜——服务端
-轮换/续期时登录态跟着续。过期 cookie 自动剔除；登录真失效时状态变
-未登录，重新导入一次即可。
+token 值绝不进日志/响应（status 只报过期时间与 auth_mode）。
+探活不过（token 调不通 console 接口）不会落盘、不会动已有 cookie
+登录，页面会明说原因。授权等待上限 10 分钟，可取消；state 值只存
+内存，authUrl 只认 workbuddy 域名。
 
-旧的截图/输入转发接口保留路由但返回 501 并说明改用 cookie 导入；
-旧「重启」路由保留，语义改为清连接/模型缓存（页面按钮叫「重置连接」）。
+兜底仍可导入 cookie：自己已登录的 Chrome 装 Cookie-Editor 扩展，
+打开 workbuddy.ai → Export → 插件页面粘贴导入。只接受
+workbuddy.ai / workbuddy.cn 域名的 cookie，存 `cookies.json`
+（0600）。每次站内 REST 响应的 `Set-Cookie` 合并落盘保鲜；网关
+session 过期但 Keycloak SSO cookie 还活着时，GET 请求会跟随 302
+续期链逐跳收集新 session 自动换新。有可用 token 时优先 token，
+失效自动回退 cookie。
+
+旧的截图/输入转发接口保留路由但返回 501；旧「重启」路由保留，
+语义改为清连接/模型缓存（页面按钮叫「重置连接」）。
 
 ## 配置（可选）
 
@@ -58,7 +68,7 @@ headless 也没有服务器浏览器可接管。登录靠导入你自己浏览�
 - `data_dir`：覆盖数据目录（默认插件数据目录；测试用）。
 - `cookie_domains`：额外允许的 cookie 域名（测试用，生产不要设）。
 
-数据目录里的运行期文件（都不进仓库）：`cookies.json`（0600）、
+数据目录里的运行期文件（都不进仓库）：`token.json`（0600）、`cookies.json`（0600）、
 `tasks.json`（任务注册表）、`model.txt`、`uploads/`（附件暂存，发送后删）。
 
 ## 能做什么 / 不能做什么
