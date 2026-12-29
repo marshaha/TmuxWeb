@@ -44,6 +44,14 @@ import {marked} from '/assets/marked.esm.js?v=1';
     || String(host?.id||'').startsWith('muse:') || isMuseAccountHost(host);
   const museIdOf = host => host?.muse_id
     || (String(host?.id||'').startsWith('muse:') ? String(host.id).slice(5) : '');
+  // A WorkBuddy account row is id "workbuddy-account:<account_id>"
+  // (name = account name, provider "workbuddy"); its tasks are
+  // workbuddy: chat_sessions grouped under that workspace_id.
+  const isWorkBuddyHost = host =>
+    String(host?.id||'').startsWith('workbuddy-account:');
+  const workbuddyAccountIdOf = host => host?.account_id
+    || (isWorkBuddyHost(host)
+      ? String(host.id).slice('workbuddy-account:'.length) : '');
   // Official Muse squiggle-M mark (#0082FB), inlined so every page that renders
   // the sidebar gets it without a sprite entry (same artwork as
   // the iOS MuseLogo asset).
@@ -1104,9 +1112,56 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const data=button.dataset;
     const call=(url,method,body,header='X-Tmuxweb-Dsh')=>api(url,{method,headers:{'Content-Type':'application/json',[header]:'chat'},
       ...(body?{body:JSON.stringify(body)}:{})});
-    const name=data.dshTitle||data.museTitle||'';
+    const name=data.dshTitle||data.museTitle||data.wbName||'';
     if(button.disabled)return;
     try{
+      if('wbRenameAccount' in data){
+        const answer=await fileDialog({title:'改 WorkBuddy 账户名',message:`${name} → 新名称（最长 60 字）`,
+          input:true,value:name,confirmLabel:'改名'});
+        if(!answer.ok||!answer.value||answer.value===name)return;
+        button.disabled=true;
+        await api('/api/workbuddy/accounts/'+encodeURIComponent(data.wbRenameAccount),
+          {method:'PATCH',headers:{'Content-Type':'application/json','X-Tmuxweb-Workbuddy':'page'},
+           body:JSON.stringify({name:answer.value})});
+        toast('账户已改名');
+      }else if('wbNewTask' in data){
+        const accountId=data.wbNewTask, hostId=data.wbHost||('workbuddy-account:'+accountId);
+        const answer=await fileDialog({title:'新建 WorkBuddy 任务',
+          message:`在「${name||'WorkBuddy'}」新建任务，输入首条消息`,
+          input:true,value:'',confirmLabel:'创建'});
+        if(!answer.ok||!answer.value)return;
+        button.disabled=true;
+        toast('正在创建 WorkBuddy 任务…',60000);
+        const form=new FormData();
+        form.append('prompt',answer.value);
+        form.append('account_id',accountId);
+        const made=await api('/api/workbuddy/tasks',{method:'POST',
+          headers:{'X-Tmuxweb-Workbuddy':'page'},body:form});
+        const paneId='workbuddy:'+made.id;
+        state.treeOpen.add(hostId);
+        state.treeOpen.add('dsh-groups:'+hostId);
+        state.treeOpen.add('dsh-groups:'+hostId+'/workbuddy-account:'+accountId);
+        saveTree();
+        state.wantedPane=paneId;
+        await loadPanes();
+        if(!state.panes.some(pane=>pane.id===paneId)){
+          // hosts may lag the create (or a directory read was
+          // already in flight); open the task anyway, the next
+          // refresh swaps in the server row.
+          const fresh={id:paneId,title:made.title||answer.value.slice(0,60),
+            provider:'workbuddy',workspace:'任务',
+            workspace_id:'workbuddy-account:'+accountId,
+            session:'workbuddy',command:'workbuddy',target:name,path:'',
+            host_id:hostId,host_name:name,account_id:accountId,
+            account_name:name,managed:true,
+            capabilities:{...CAP_TEMPLATES.workbuddy}};
+          state.panes.push(fresh);
+          state.hosts.find(h=>h.id===hostId)?.panes?.push(fresh);
+        }
+        toast('WorkBuddy 任务已创建');
+        if(state.selected!==paneId)selectPane(paneId,{mode:'chat'});
+        return;
+      }
       if('museEditAccount' in data){
         withMuseAccounts(accounts=>accounts?.editAccount(
           data.museEditAccount,()=>loadPanes()));
@@ -1261,7 +1316,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         toast('对话已归档');
       }
       await loadPanes();
-    }catch(error){toast(`${'museNew' in data||'museRenameChat' in data||'museArchiveChat' in data?'Muse':'dsh'} 操作失败：${error.message}`,4200);}
+    }catch(error){toast(`${'wbRenameAccount' in data||'wbNewTask' in data?'WorkBuddy':'museNew' in data||'museRenameChat' in data||'museArchiveChat' in data?'Muse':'dsh'} 操作失败：${error.message}`,4200);}
     finally{button.disabled=false;}
   }
   async function renameTmuxWindow(paneId,current){
@@ -3066,7 +3121,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     (key,label,count,children,dshRoot,tail)=>treeDetails(key,label,expanded(key)?children():'','session',count,'',tail||'',searching,'',dshRoot),
     p=>{const row=`<button type="button" class="pane dsh-row ${p.id===state.selected?'selected':''}" data-pane="${esc(p.id)}" ${p.id===state.selected?'aria-current="page"':''}>${p.number?`<span class="pane-num">${esc(paneLabel(p))}</span>`:''}<span class="dsh-name">${esc(p.title)}</span><span class="pane-star ${state.favorites.has(p.id)?'on':''}" data-star="${esc(p.id)}" role="button" tabindex="-1" title="${state.favorites.has(p.id)?'取消收藏':'收藏到主页'}"><svg class="ico"><use href="#i-${state.favorites.has(p.id)?'star-fill':'star'}"/></svg></span><span class="pane-state ${p.active?'busy':'idle'}"></span></button>`;
       return p.managed?`<div class="dsh-chat">${row}${dshTool('rename-chat',p.id,'改对话名','pencil',` data-dsh-title="${esc(p.title)}"`)}${dshTool('archive-chat',p.id,'归档对话','trash',` data-dsh-title="${esc(p.title)}"`)}</div>`:row;},
-    host.id==='workbuddy'?undefined:{root:()=>`<button class="host-add dsh-tool" type="button" data-dsh-new-workspace="${esc(host.id)}" title="添加 dsh 工作区" aria-label="添加 dsh 工作区"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`,
+    isWorkBuddyHost(host)||host.id==='workbuddy'?undefined:{root:()=>`<button class="host-add dsh-tool" type="button" data-dsh-new-workspace="${esc(host.id)}" title="添加 dsh 工作区" aria-label="添加 dsh 工作区"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`,
      group:group=>dshTool('rename-workspace',group.id,'改工作区名','pencil',` data-dsh-title="${esc(group.label)}"`)
        +dshTool('remove-workspace',group.id,'移除工作区','trash',` data-dsh-title="${esc(group.label)}" data-dsh-count="${group.chats.length}"`)
        +`<button class="host-add dsh-tool" type="button" data-dsh-new-chat="${esc(group.id)}" data-dsh-key="${esc(group.key)}" title="在此工作区新建对话" aria-label="新建对话"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`})||'':'';
@@ -3076,6 +3131,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       :`<span class="host-icon" role="img" aria-label="${host.kind==='fed'?'联邦子节点':host.kind==='chat'?'对话':'服务器'}" title="${host.kind==='fed'?'联邦子节点':host.kind==='chat'?'对话':'服务器'}"><svg class="ico" aria-hidden="true"><use href="#i-${host.kind==='fed'?'node':host.kind==='chat'?'chat':'server'}"/></svg></span>`)
     +`<span class="host-status" title="${esc(host.error || (host.status==='offline'?'连接不可达':'连接可达'))}"></span>`,
     isMuseHost(host)?(isMuseAccountHost(host)?`<button class="host-refresh muse-tool" type="button" data-muse-refresh-account="${esc(museAccountIdOf(host))}" title="刷新 ${esc(host.name||'')} 的 Side Chat 列表" aria-label="刷新 Side Chat 列表"><svg class="ico"><use href="#i-refresh"/></svg></button><button class="host-add muse-tool" type="button" data-muse-edit-account="${esc(museAccountIdOf(host))}" title="编辑账号 ${esc(host.name||'')}" aria-label="编辑账号"><svg class="ico" aria-hidden="true"><use href="#i-pencil"/></svg></button>`:'')+`<button class="host-add muse-tool" type="button" data-muse-new="${esc(host.id)}" data-muse-id="${esc(museIdOf(host))}" data-muse-account-id="${esc(museAccountIdOf(host))}" data-muse-name="${esc(host.name||'Muse')}" title="在 ${esc(host.name||'Muse')} 新建对话" aria-label="在 ${esc(host.name||'Muse')} 新建对话"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`
+    :isWorkBuddyHost(host)?`<button class="host-add wb-tool" type="button" data-wb-rename-account="${esc(workbuddyAccountIdOf(host))}" data-wb-name="${esc(host.name||'')}" title="改账户名 ${esc(host.name||'')}" aria-label="改账户名"><svg class="ico" aria-hidden="true"><use href="#i-pencil"/></svg></button><button class="host-add wb-tool" type="button" data-wb-new-task="${esc(workbuddyAccountIdOf(host))}" data-wb-host="${esc(host.id)}" data-wb-name="${esc(host.name||'WorkBuddy')}" title="在 ${esc(host.name||'WorkBuddy')} 新建任务" aria-label="在 ${esc(host.name||'WorkBuddy')} 新建任务"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`
     :host.kind==='chat'?'':`<button class="host-add" type="button" data-new-session="${esc(host.id)}" data-session-path="${esc(firstPath)}"`
     + ` title="在该主机新建 tmux 会话" aria-label="新建 tmux 会话"><svg class="ico"><use href="#i-plus"/></svg></button>`
     + `<button class="host-refresh" type="button" data-refresh-host="${esc(host.id)}"`
@@ -7099,7 +7155,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       openProjectEditor(manage.dataset.editPane||null,manage.dataset.editGroup||null,manage);
       return;
     }
-    const dshTool=e.target.closest('.dsh-tool,.muse-tool');
+    const dshTool=e.target.closest('.dsh-tool,.muse-tool,.wb-tool');
     if(dshTool){e.preventDefault();e.stopPropagation();harnessManage(dshTool);return;}
     const renameSession=e.target.closest('[data-rename-session]');
     if(renameSession){e.preventDefault();e.stopPropagation();

@@ -358,4 +358,33 @@ enum MessageDedupeLogic {
             return false
         }
     }
+
+    /// Count-based echo judgement for providers whose snapshot
+    /// rows carry neither message id nor timestamp (WorkBuddy
+    /// tasks): an optimistic bubble is echoed when the snapshot
+    /// holds more user rows with its text than the previous
+    /// row set did. Each surplus echo retires one bubble, so
+    /// sending the same text twice still needs two echoes.
+    /// Returns keep-flags aligned with `optimisticTexts`.
+    static func unEchoedByCount(snapshotUserTexts: [String],
+                                previousUserTexts: [String],
+                                optimisticTexts: [String]) -> [Bool] {
+        var snapshotCounts: [String: Int] = [:]
+        for text in snapshotUserTexts {
+            snapshotCounts[text, default: 0] += 1
+        }
+        var previousCounts: [String: Int] = [:]
+        for text in previousUserTexts {
+            previousCounts[text, default: 0] += 1
+        }
+        return optimisticTexts.map { text in
+            guard !text.isEmpty,
+                  (snapshotCounts[text] ?? 0)
+                    > (previousCounts[text] ?? 0) else {
+                return true
+            }
+            previousCounts[text, default: 0] += 1
+            return false
+        }
+    }
 }
