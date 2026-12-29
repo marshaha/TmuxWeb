@@ -234,19 +234,10 @@ struct SettingsView: View {
                         title: "Bots", systemImage: "person.2.fill",
                         color: SettingsTilePalette.extBot)
                 }
-                NavigationLink {
-                    MuseAccountsView(api: api)
-                } label: {
-                    HStack(spacing: 12) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(SettingsTilePalette.plugin)
-                            MuseLogoIcon(size: 16).equatable()
-                        }
-                        .frame(width: 25, height: 25)
-                        Text("Muse 账号").foregroundStyle(.primary)
-                    }
-                }
+                // Muse 账号 / WorkBuddy 登录等插件自有设置不在
+                // 顶层单开入口：插件在 plugin.toml 声明
+                // [settings] native，入口在「插件」列表每行的
+                // 齿轮里（PluginSettingsView）。
             }
             Section("Agent 调用") {
                 NavigationLink {

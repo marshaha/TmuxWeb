@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from plugin_api import API_VERSION, PluginManager, PluginServices, parse_enabled  # noqa: E402
+from plugin_api import API_VERSION, PluginManager, PluginServices, parse_enabled, read_manifest  # noqa: E402
 from test_tmux_web import FakeRemoteStore, FakeSSHRunner, FakeTerminalFactory, FakeTmux  # noqa: E402
 from tmux_web import create_app  # noqa: E402
 
@@ -404,6 +404,86 @@ class PluginLoadingTests(unittest.TestCase):
         Two().setup(context)
         context.run_shutdown()
         self.assertEqual(calls, ["second registrated, runs first", "first registrated, runs last"])
+
+
+class NativeSettingsTests(unittest.TestCase):
+    """[settings] in plugin.toml: clients embed the named native screen."""
+
+    def write_plugin(self, root, name, extra=""):
+        plugin = Path(root) / name
+        plugin.mkdir()
+        (plugin / "plugin.toml").write_text(
+            f'name = "{name}"\nversion = "1"\napi = 1\n{extra}', encoding="utf-8")
+        (plugin / "plugin.py").write_text(
+            "from plugin_api import Plugin\nclass P(Plugin):\n"
+            "    def setup(self, ctx): pass\n", encoding="utf-8")
+        return plugin
+
+    def test_settings_declaration_is_parsed_and_reported_in_the_row(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        plugin = self.write_plugin(
+            folder.name, "setty",
+            '[settings]\nnative = "my-settings"\ntitle = "我的设置"\n')
+        spec = read_manifest(plugin)
+        self.assertEqual(spec.error, "")
+        self.assertEqual(spec.settings, {"native": "my-settings", "title": "我的设置"})
+
+        client = make_app(plugins_dir=folder.name, plugins="all")
+        client.post("/login", data={"password": PASSWORD}, follow_redirects=False)
+        row = client.get("/api/plugins").json()["plugins"][0]
+        self.assertTrue(row["enabled"])
+        self.assertEqual(row["settings"], {"native": "my-settings", "title": "我的设置"})
+
+    def test_title_is_optional_and_absent_settings_report_none(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        bare = self.write_plugin(folder.name, "bare", '[settings]\nnative = "bare"\n')
+        self.assertEqual(read_manifest(bare).settings, {"native": "bare", "title": ""})
+        plain = self.write_plugin(folder.name, "plain")
+        self.assertIsNone(read_manifest(plain).settings)
+
+        client = make_app(plugins_dir=folder.name, plugins="all")
+        client.post("/login", data={"password": PASSWORD}, follow_redirects=False)
+        rows = {row["name"]: row for row in client.get("/api/plugins").json()["plugins"]}
+        self.assertEqual(rows["bare"]["settings"], {"native": "bare", "title": ""})
+        self.assertIsNone(rows["plain"]["settings"])
+
+    def test_first_party_plugins_declare_their_native_settings(self):
+        client = make_app()
+        client.post("/login", data={"password": PASSWORD}, follow_redirects=False)
+        rows = {row["name"]: row for row in client.get("/api/plugins").json()["plugins"]}
+        self.assertEqual(rows["workbuddy"]["settings"],
+                         {"native": "workbuddy", "title": "WorkBuddy 设置"})
+        self.assertEqual(rows["muse"]["settings"],
+                         {"native": "muse-accounts", "title": "Muse 账号"})
+        self.assertEqual(rows["translate"]["settings"],
+                         {"native": "translate", "title": "智能翻译"})
+        self.assertIsNone(rows["relay"]["settings"])
+
+    def test_an_invalid_native_id_is_ignored_not_fatal(self):
+        # Same tolerance as [harness]: a malformed table drops the
+        # embedded screen, never the plugin (no spec.error).
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for index, native in enumerate(
+                ('"WorkBuddy"', '"-leading"', '"has space"', '"under_score"', '""', "123")):
+            with self.subTest(native=native):
+                plugin = self.write_plugin(
+                    folder.name, f"bad{index}",
+                    f'[settings]\nnative = {native}\ntitle = "x"\n')
+                spec = read_manifest(plugin)
+                self.assertIsNone(spec.settings)
+                self.assertEqual(spec.error, "")
+        not_a_table = self.write_plugin(folder.name, "loose", 'settings = "workbuddy"\n')
+        self.assertIsNone(read_manifest(not_a_table).settings)
+        self.assertEqual(read_manifest(not_a_table).error, "")
+
+        client = make_app(plugins_dir=folder.name, plugins="all")
+        client.post("/login", data={"password": PASSWORD}, follow_redirects=False)
+        rows = client.get("/api/plugins").json()["plugins"]
+        self.assertTrue(all(row["enabled"] for row in rows))      # every one still loads
+        self.assertTrue(all(row["settings"] is None for row in rows))
 
 
 if __name__ == "__main__":

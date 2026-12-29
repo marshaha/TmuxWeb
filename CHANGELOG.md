@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.212.0
+
+- 插件系统支持嵌入原生设置：插件在 plugin.toml 声明 `[settings] native = "<id>"`（可选 title），`/api/plugins` 透出声明，iOS「插件」列表每行出现齿轮，点进原生设置页（未知 id 显示升级占位，不留死按钮）。WorkBuddy 登录入口进设置（状态/Headless 授权/cookie 导入兜底），Muse 账号从设置顶层挪进 muse 插件齿轮，智能翻译齿轮改为同一声明驱动（去掉特判）。Web 同步：WorkBuddy 注册进插件设置齿轮（此前只有 muse/translate 有），登录面板与 App 一致。
+
 ## 0.211.1
 
 - Chat 直接复制原文并显示「复制成功」，失败时可手动复制。启用引用扩展后，独立「引用」按钮可一键追加到草稿。

@@ -6,3 +6,7 @@ entry = "plugin.py"
 description = "可选模型、Harness / Bot 或免费接口。Chat 发出前译为英文，回复可手动或自动译为中文。"
 default_enabled = true
 permissions = []
+
+[settings]
+native = "translate"
+title = "智能翻译"
