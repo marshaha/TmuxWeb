@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.210.0
+
+- WorkBuddy Headless 登录（类 Muse）：官方客户端 state 轮询授权——插件页点「Headless 登录」生成授权链接，用户在自己浏览器用 Google/GitHub/X 等完成登录，服务端自动拿到 Bearer token（探活 /console/account 通过才落盘 token.json 0600，到期自动刷新、单飞轮换），不用再导出 cookie，也没有常驻浏览器。cookie 导入保留为兜底，token 失效自动回退 cookie。
+- WorkBuddy cookie 静默续期：REST 请求手动跟随同域 302 链并逐跳收集 Set-Cookie（此前 urllib 默认跟随会丢中间跳的新 session），过期网关 session 可凭 Keycloak SSO cookie 自动换新；POST 重定向/落登录页明确报 401。
+
 ## 0.209.0
 
 - WorkBuddy 插件纯 headless 落地：零浏览器、零常驻子进程，任务/对话/模型/附件走站内 REST + ACP（进程内执行）。登录改 cookie 导入（0600 落盘、Set-Cookie 合并保鲜、过期自动剔除），无 cookie 时默认启用但显示未登录；截图/输入转发接口返回 501 说明改用 cookie 导入，旧重启路由改为清连接/模型缓存。
