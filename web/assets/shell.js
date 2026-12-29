@@ -124,7 +124,7 @@
   }
   function treeDetails(key, label, children, count, pad, tail, dshRoot=false, icon='', forceOpen=false) {
     const open = query || forceOpen || state.open.has(key) ? ' open' : '';
-    return `<details data-tree="${esc(key)}"${open}${dshRoot?' data-dsh-root':''}><summary${dshRoot?' title="dsh"':''}><span class="caret">▶</span>`
+    return `<details data-tree="${esc(key)}"${open}${dshRoot?' data-dsh-root':''}><summary${dshRoot?` title="${esc(label)}"`:''}><span class="caret">▶</span>`
       + icon
       + `<span class="tree-label" style="padding-left:${pad}px">${esc(label)}</span>`
       + `<span class="tree-count">${count}</span>${tail || ''}</summary>`

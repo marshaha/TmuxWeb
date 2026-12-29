@@ -85,3 +85,11 @@ muse-accounts*.json
 muse-session*.json
 *session-export*.json
 plugins/muse/config.json
+
+# WorkBuddy headless runtime (data_dir is the plugin dir): login cookies
+# and the task registry must never enter the repo
+plugins/workbuddy/cookies.json
+plugins/workbuddy/tasks.json
+plugins/workbuddy/model.txt
+plugins/workbuddy/uploads/
+plugins/workbuddy/profile/

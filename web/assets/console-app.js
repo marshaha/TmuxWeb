@@ -14,17 +14,20 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const meta=(state.panes||[]).find(item=>item.id===pane);
     return (meta&&meta.path)||'';
   }
-  // Structured harness chats (dsh, Muse) share one path: no terminal,
-  // rows over SSE, sends are idempotent POSTs. Provider specifics
-  // (dsh workspaces/uploads/models/deliveries) stay dsh-only below.
+  // Structured harness chats (dsh, Muse, WorkBuddy) share one path: no
+  // terminal, rows over SSE, sends are idempotent POSTs. Provider
+  // specifics (dsh workspaces/deliveries) stay dsh-only below.
   function harnessOf(id){
     return typeof id==='string' ? (id.startsWith('dsh:') ? 'dsh'
-      : id.startsWith('muse:') ? 'muse' : null) : null;
+      : id.startsWith('muse:') ? 'muse'
+      : id.startsWith('workbuddy:') ? 'workbuddy' : null) : null;
   }
   function dshPane(id){return typeof id==='string' && id.startsWith('dsh:');}
   function musePane(id){return typeof id==='string' && id.startsWith('muse:');}
-  function harnessPane(id){return dshPane(id) || musePane(id);}
-  const harnessLabel = id => harnessOf(id)==='muse' ? 'Muse' : 'dsh';
+  function workbuddyPane(id){return typeof id==='string' && id.startsWith('workbuddy:');}
+  function harnessPane(id){return dshPane(id) || musePane(id) || workbuddyPane(id);}
+  const harnessLabel = id => harnessOf(id)==='muse' ? 'Muse'
+    : harnessOf(id)==='workbuddy' ? 'WorkBuddy' : 'dsh';
   // A Muse host row is id "muse" (legacy single) or "muse:<muse_id>"
   // (multi-Muse); each such row is its own sidebar group. An account
   // row is id "muse-account:<account_id>" with icon "muse" and an
@@ -104,9 +107,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function saveMuseClosed(){
     try{localStorage.setItem('tmux-muse-group-closed',
       JSON.stringify([...museClosed]));}catch{}}
-  const harnessHeader = id => harnessOf(id)==='muse' ? 'X-Tmuxweb-Muse' : 'X-Tmuxweb-Dsh';
-  const harnessEndpoint = id => '/api/' + harnessOf(id) + '/sessions/'
-    + encodeURIComponent(id.slice(id.indexOf(':')+1));
+  const harnessHeader = id => harnessOf(id)==='muse' ? 'X-Tmuxweb-Muse'
+    : harnessOf(id)==='workbuddy' ? 'X-Tmuxweb-Workbuddy' : 'X-Tmuxweb-Dsh';
+  // WorkBuddy tasks keep their own REST shape (/tasks/, not /sessions/).
+  const harnessEndpoint = id => workbuddyPane(id)
+    ? '/api/workbuddy/tasks/' + encodeURIComponent(id.slice('workbuddy:'.length))
+    : '/api/' + harnessOf(id) + '/sessions/'
+      + encodeURIComponent(id.slice(id.indexOf(':')+1));
   const dshEndpoint = harnessEndpoint;
   const harnessAttempts = new Map();
   // Unified Chat capabilities (0.130.0): computed once per selection
@@ -142,7 +149,12 @@ import {marked} from '/assets/marked.esm.js?v=1';
     dsh:{terminal:false,transcript:true,translate:true,share:false,
       handoff_source:false,handoff_target:false,model_label:true,
       model_switch:true,attachments:true,files:false,queue:false,
-      interrupt:false,prompt_card:false,rename:true,archive:true}};
+      interrupt:false,prompt_card:false,rename:true,archive:true},
+    // Mirrors plugins/workbuddy CAPABILITIES (stop via /tasks/<id>/stop).
+    workbuddy:{terminal:false,transcript:true,translate:true,share:false,
+      handoff_source:false,handoff_target:false,model_label:true,
+      model_switch:true,attachments:true,files:false,queue:false,
+      interrupt:true,prompt_card:false,rename:true,archive:true}};
   // 每 harness 默认界面（设置页存 prefs interface_defaults 的 JSON 字符串）：
   // 新建会话默认沿用、可单次覆盖；这里只缓存一份，打开新建对话框时再读一次，
   // 设置页改完也会发 tmuxweb:interface-defaults 事件过来。不新增轮询。
@@ -327,7 +339,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       if(harnessStream!==source)return;
       harnessReady=false;
       $('status-text').textContent=musePane(id)
-        ? 'Muse 连接中断，消息将排队发送' : 'dsh 连接中断，正在重连…';
+        ? 'Muse 连接中断，消息将排队发送' : label+' 连接中断，正在重连…';
       syncSendButton();
     };
   }
@@ -341,7 +353,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const res=await api(harnessEndpoint(id)+'/messages',{method:'POST',
       headers:{'Content-Type':'application/json',[harnessHeader(id)]:'chat'},
       body:JSON.stringify({id:requestId,text,...(receipts.length?{receipts}:{})})});
-    if(dshPane(id) && res.accepted!==true)throw Error();
+    if((dshPane(id)||workbuddyPane(id)) && res.accepted!==true)throw Error();
     return res;
   }
   // Muse queues offline prompts server-side (the POST answers
@@ -1222,7 +1234,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
         if(!answer.ok||!answer.value||answer.value===name)return;
         button.disabled=true;
         await call(chat?dshEndpoint(data.dshRenameChat):'/api/dsh/workspaces/'+encodeURIComponent(data.dshRenameWorkspace),
-          'PATCH',{title:answer.value});
+          'PATCH',{title:answer.value},chat?harnessHeader(data.dshRenameChat):'X-Tmuxweb-Dsh');
         toast('已改名');
       }else if('dshRemoveWorkspace' in data){
         const count=Number(data.dshCount)||0;
@@ -1234,17 +1246,17 @@ import {marked} from '/assets/marked.esm.js?v=1';
         toast('工作区已移除');
       }else if('dshArchiveChat' in data){
         const id=data.dshArchiveChat;
-        const answer=await fileDialog({title:'归档 dsh 对话',names:[name],danger:true,confirmLabel:'归档',
-          warning:'对话从列表隐藏，记录保留，可在 dsh 里恢复。'});
+        const answer=await fileDialog({title:'归档对话',names:[name],danger:true,confirmLabel:'归档',
+          warning:workbuddyPane(id)?'对话从列表隐藏，WorkBuddy 上的记录保留。':'对话从列表隐藏，记录保留，可在 dsh 里恢复。'});
         if(!answer.ok)return;
         button.disabled=true;
-        try{await call(dshEndpoint(id),'DELETE');}
+        try{await call(dshEndpoint(id),'DELETE',null,harnessHeader(id));}
         catch(error){
           if(error.status!==423)throw error;
           const stop=await fileDialog({title:'对话还在运行',names:[name],danger:true,confirmLabel:'停止并归档',
             warning:'这个对话有正在进行的任务。归档会先停止它。'});
           if(!stop.ok)return;
-          await call(dshEndpoint(id)+'?stop=1','DELETE');
+          await call(dshEndpoint(id)+'?stop=1','DELETE',null,harnessHeader(id));
         }
         toast('对话已归档');
       }
@@ -3019,7 +3031,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
       return treeDetails(`${host.id}/${session}`,session,windowHtml,'session',`${windows.size} windows`,'',
       `<button class="tree-tool tree-rename" type="button" data-rename-session="${esc(session)}" data-rename-host="${esc(host.id)}" title="改会话名" aria-label="改会话名"><svg class="ico"><use href="#i-pencil"/></svg></button>`+addPane,searching);},hostBudget,'sessions',([name])=>searching || state.treeOpen.has(host.id+'/'+name));
       const firstPath=(host.panes&&host.panes[0]&&host.panes[0].path)||'';
-  const chats=hostOpen?(host.panes||[]).filter(p=>dshPane(p.id)):[];
+  const chats=hostOpen?(host.panes||[]).filter(p=>dshPane(p.id)||workbuddyPane(p.id)):[];
   const museChats=hostOpen?(host.panes||[]).filter(p=>musePane(p.id)):[];
   // a chat with no message yet is listed only while it is open, under the workspace it joined
   const freshChat=hostOpen&&host.dsh_new?.find(row=>row.id===state.selected);
@@ -3054,7 +3066,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     (key,label,count,children,dshRoot,tail)=>treeDetails(key,label,expanded(key)?children():'','session',count,'',tail||'',searching,'',dshRoot),
     p=>{const row=`<button type="button" class="pane dsh-row ${p.id===state.selected?'selected':''}" data-pane="${esc(p.id)}" ${p.id===state.selected?'aria-current="page"':''}>${p.number?`<span class="pane-num">${esc(paneLabel(p))}</span>`:''}<span class="dsh-name">${esc(p.title)}</span><span class="pane-star ${state.favorites.has(p.id)?'on':''}" data-star="${esc(p.id)}" role="button" tabindex="-1" title="${state.favorites.has(p.id)?'取消收藏':'收藏到主页'}"><svg class="ico"><use href="#i-${state.favorites.has(p.id)?'star-fill':'star'}"/></svg></span><span class="pane-state ${p.active?'busy':'idle'}"></span></button>`;
       return p.managed?`<div class="dsh-chat">${row}${dshTool('rename-chat',p.id,'改对话名','pencil',` data-dsh-title="${esc(p.title)}"`)}${dshTool('archive-chat',p.id,'归档对话','trash',` data-dsh-title="${esc(p.title)}"`)}</div>`:row;},
-    {root:()=>`<button class="host-add dsh-tool" type="button" data-dsh-new-workspace="${esc(host.id)}" title="添加 dsh 工作区" aria-label="添加 dsh 工作区"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`,
+    host.id==='workbuddy'?undefined:{root:()=>`<button class="host-add dsh-tool" type="button" data-dsh-new-workspace="${esc(host.id)}" title="添加 dsh 工作区" aria-label="添加 dsh 工作区"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`,
      group:group=>dshTool('rename-workspace',group.id,'改工作区名','pencil',` data-dsh-title="${esc(group.label)}"`)
        +dshTool('remove-workspace',group.id,'移除工作区','trash',` data-dsh-title="${esc(group.label)}" data-dsh-count="${group.chats.length}"`)
        +`<button class="host-add dsh-tool" type="button" data-dsh-new-chat="${esc(group.id)}" data-dsh-key="${esc(group.key)}" title="在此工作区新建对话" aria-label="新建对话"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>`})||'':'';
@@ -3630,7 +3642,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     else host.textContent='正在读取模型…';
     let pending=modelReads.get(key);
     if(!pending){
-      pending=api(dshPane(id)?dshEndpoint(id)+'/models':'/api/panes/'+encodeURIComponent(id)+'/models').finally(()=>modelReads.delete(key));
+      pending=api((dshPane(id)||workbuddyPane(id))?dshEndpoint(id)+'/models':'/api/panes/'+encodeURIComponent(id)+'/models').finally(()=>modelReads.delete(key));
       modelReads.set(key,pending);
     }
     try{
@@ -3654,15 +3666,15 @@ import {marked} from '/assets/marked.esm.js?v=1';
   async function switchModel(model,provider,effort=''){const id=state.selected;if(!id)return;
     openModelMenu(false);
     const body=model?{model,provider:provider||'',...(effort?{effort}:{})}:{};
-    if(dshPane(id)){
-      // dsh records the choice itself; it applies from the chat's next step
+    if(dshPane(id)||workbuddyPane(id)){
+      // the harness records the choice itself; it applies from the next step
       if(!model||!provider)return;
       try{const chosen=await api(dshEndpoint(id)+'/model',{method:'POST',
-          headers:{'Content-Type':'application/json','X-Tmuxweb-Dsh':'chat'},body:JSON.stringify({model,provider})});
+          headers:{'Content-Type':'application/json',[harnessHeader(id)]:'chat'},body:JSON.stringify({model,provider})});
         if(id!==state.selected)return;
         window.TmuxPaneCache?.saveModels(modelCacheKey(id),null);
         rememberModelGroupFold(provider,true);
-        applyModels({...chosen,provider:'dsh',catalog_source:'provider'});
+        applyModels({...chosen,provider:harnessOf(id),catalog_source:'provider'});
         toast(`已切换到 ${chosen.current_provider} · ${chosen.current}，从下一步开始生效`,2600);
       }catch(error){toast(`切换模型失败：${error.message}`,5200);}
       return;
@@ -4360,7 +4372,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const pane=state.selected;if(!pane||!selectedCaps().interrupt)return;
     const button=$('send');button.disabled=true;setSendState('正在停止…');
     try{
-      if(harnessPane(pane)){
+      if(workbuddyPane(pane)){
+        await api(harnessEndpoint(pane)+'/stop',
+          {method:'POST',headers:{[harnessHeader(pane)]:'chat'}});
+        setSendState('已停止','ok');
+      }else if(harnessPane(pane)){
         // Same Stop surface, caps-routed: cancel the running prompt
         // through the queue endpoint (daemon drops its bridge files).
         await loadQueue();
@@ -6866,7 +6882,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const q=String(query||'').trim().toLowerCase();
     return inputCommands().filter(c=>!q||window.TmuxSearch.contains(c.label.toLowerCase(),q)||c.key.includes(q));
   }
-  const skillPrefixes={codex:'$',hermes:'/skill ',claude:'/',kimi:'/skill:',dsh:'/'};
+  const skillPrefixes={codex:'$',hermes:'/skill ',claude:'/',kimi:'/skill:',dsh:'/',workbuddy:'/'};
   function installedSkills(data){
     const prefix=skillPrefixes[data?.provider];
     if(typeof prefix!=='string' || !Array.isArray(data?.skills))return null;
@@ -6879,13 +6895,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
   function showSkillCatalog(catalog,data){
     const prefix=skillPrefixes[data.provider];
     catalog.data=data;
-    catalog.inline=data.provider==='codex' || data.provider==='dsh';
+    catalog.inline=data.provider==='codex' || data.provider==='dsh' || data.provider==='workbuddy';
     catalog.items=data.skills.map(name=>({kind:'skill',label:name,text:prefix+name+' ',sub:'Skill · '+prefix+name}));
     catalog.commands=data.commands.map(name=>({kind:'native',label:'/'+name,text:'/'+name+' ',sub:data.provider+' 命令'}));
     catalog.hint=catalog.items.length || catalog.commands.length?'':'未发现已安装的技能';
   }
   async function readSkillSuggestions(pane,catalog){
-    const url=dshPane(pane.id)?dshEndpoint(pane.id)+'/commands':'/api/panes/'+encodeURIComponent(pane.id)+'/skills';
+    const url=(dshPane(pane.id)||workbuddyPane(pane.id))?dshEndpoint(pane.id)+'/commands':'/api/panes/'+encodeURIComponent(pane.id)+'/skills';
     try{return await api(url);}catch(error){
       if(error.status!==503 || catalog.data)throw error;
       await new Promise(resolve=>setTimeout(resolve,900));
@@ -6896,7 +6912,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   }
   function skillSuggestions(query,atStart){
     const pane=state.panes.find(p=>p.id===state.selected);
-    if(!pane || !(dshPane(pane.id) || isAgentPane(pane.id)))return {items:[],hint:''};
+    if(!pane || !(dshPane(pane.id) || workbuddyPane(pane.id) || isAgentPane(pane.id)))return {items:[],hint:''};
     const key=JSON.stringify([pane.id,pane.pane_pid||'',pane.path||'',pane.provider||'',pane.command||'']);
     let catalog=state.completionSkills;
     if(!catalog || catalog.key!==key){

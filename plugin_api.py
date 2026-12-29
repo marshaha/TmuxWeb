@@ -387,7 +387,7 @@ class PluginManager:
         return load_all or self.first_party(spec) and spec.default_enabled
 
     def first_party(self, spec):
-        return (not spec.error and spec.name in {"relay", "agent", "muse", "translate", "dsh"}
+        return (not spec.error and spec.name in {"relay", "agent", "muse", "translate", "dsh", "workbuddy"}
                 and spec.directory.resolve() == Path(__file__).resolve().parent / "plugins" / spec.name)
 
     def chat_providers(self):
