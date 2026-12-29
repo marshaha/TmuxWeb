@@ -18,7 +18,7 @@ from fastapi import HTTPException, Request
 import httpx
 
 from plugin_api import Plugin
-from plugins.translate import provider
+from plugins.translate import free, provider
 
 TONES = {"natural": "Natural and idiomatic", "literal": "Literal and precise",
          "technical": "Technical, retaining original specialist terms"}
@@ -36,7 +36,7 @@ PROTECTED = re.compile(r"~~~[\s\S]*?(?:~~~|\Z)|```[\s\S]*?(?:```|\Z)|`[^`\n]*`|"
                        r"https?://[^\s<>()，。！？]+|(?<!\w)(?:[A-Za-z]:\\|\.{0,2}/|~/)[\w./\\@+-]+|"
                        r"(?<!\w)[@#]\d+|(?<!\w)--[\w-]+")
 SLOT = re.compile(r"__TW\d+__")
-ENGINES = ("model", "harness")
+ENGINES = ("model", "harness", "free")
 # Relay target shapes only: a pane (%12, host~%12), a numbered handle (#12, fed
 # prefix#12), an external Bot mailbox (ext:name) or a harness chat (dsh:session).
 # Length-capped to RelayAskRequest's limit; no spaces or control characters.
@@ -49,6 +49,10 @@ HARNESS_TIMEOUT = 90
 relay_ask = None
 _RelayAskRequest = None
 _RelayTimeoutError = ()
+
+
+def free_provider_of(data):
+    return data.get("free_provider") if data.get("free_provider") in free.PROVIDERS else "microsoft"
 
 
 def engine_of(data):
@@ -78,7 +82,7 @@ def config(data=None):
         return data, route
     except (ValueError, KeyError, OSError, TypeError):
         # A broken model route must not block the harness engine, which never uses it.
-        if engine_of(data) == "harness":
+        if engine_of(data) in ("harness", "free"):
             return data, {}
         raise HTTPException(503, "翻译服务配置异常") from None
 
@@ -93,6 +97,7 @@ CHAT_FIELDS = {"view": VIEWS, "sentView": VIEWS, "incoming": ("auto", "manual", 
 def preferences(data):
     return {"revision": data.get("revision", "initial"), "configured": "preferences" in data,
             "engine": engine_of(data), "harness": checked_target(data.get("harness")),
+            "freeProvider": free_provider_of(data), "freeProviders": list(free.PROVIDERS),
             "preferences": data.get("preferences", PREF_DEFAULTS), "chats": data.get("chats", {})}
 
 
@@ -135,7 +140,8 @@ def options():
     engine, harness = engine_of(data), checked_target(data.get("harness"))
     return {**preferences(data), "custom": bool(data.get("custom")), "model": data.get("model", provider.DEFAULT_MODEL),
             "prompts": data.get("prompts", PROMPTS), "defaults": PROMPTS,
-            "ready": bool(harness) if engine == "harness" else bool(route.get("key") or route.get("ssh"))}
+            "ready": True if engine == "free" else bool(harness) if engine == "harness"
+            else bool(route.get("key") or route.get("ssh"))}
 
 
 def select_route(body, previous):
@@ -178,12 +184,15 @@ def save_locked(body, prefs_only, binding):
         raise HTTPException(400, "翻译目标无效，请重新选择 Harness / Bot")
     if engine == "harness" and not harness:
         raise HTTPException(400, "请选择翻译用的 Harness / Bot")
+    free_provider = body.get("freeProvider", free_provider_of(data))
+    if free_provider not in free.PROVIDERS:
+        raise HTTPException(400, "请检查免费翻译接口")
     prompts = body.get("prompts", data.get("prompts", PROMPTS))
     if not isinstance(prompts, dict) or set(prompts) != set(PROMPTS) or any(
             not isinstance(value, str) or not value.strip() or len(value) > 2000
             or SECRET.search(value) or CONTROL.search(value) for value in prompts.values()):
         raise HTTPException(400, "请填写两份翻译提示词，每份最多 2000 字，不要包含凭证")
-    if engine == "harness":
+    if engine in ("harness", "free"):
         if (binding and engine_of(data) == "harness" and harness == data.get("harness")
                 and data.get("binding") not in (None, binding) and body.get("rebind") is not True):
             raise HTTPException(409, "翻译会话已变化，请确认后重新绑定")
@@ -193,7 +202,7 @@ def save_locked(body, prefs_only, binding):
         if not isinstance(model, str) or not provider.MODEL.fullmatch(model):
             model = data.get("model", provider.DEFAULT_MODEL)
         settings = {"model": model, "prompts": prompts, "revision": os.urandom(12).hex(),
-                    "engine": engine, "harness": harness,
+                    "engine": engine, "harness": harness, "free_provider": free_provider,
                     "binding": binding or (data.get("binding") if data.get("harness") == harness else None)}
         if data.get("custom"):
             settings.update(custom=True, **{k: data[k] for k in ("url", "key") if k in data})
@@ -211,7 +220,7 @@ def save_locked(body, prefs_only, binding):
         if not route.get("ssh"):
             provider.validate(route)
         settings = {"model": body["model"], "prompts": prompts, "revision": os.urandom(12).hex(),
-                    "engine": engine, "harness": harness}
+                    "engine": engine, "harness": harness, "free_provider": free_provider}
         if "preferences" in data:
             settings.update(preferences=data["preferences"], chats=data["chats"])
         if body.get("custom") is True:
@@ -426,7 +435,22 @@ class Translation(Plugin):
             # Engine and harness target come only from saved settings. A request
             # body naming its own target would turn translation into an open relay.
             engine = engine_of(settings)
-            if engine == "harness":
+            if engine == "free":
+                name = free_provider_of(settings)
+                token = hashlib.sha256(json.dumps(
+                    [engine, name, target, tone, text]).encode()).digest()
+
+                async def work():
+                    _, masked, parts = prepared
+                    try:
+                        result = await free.translate(name, masked, target)
+                        return finish(result, masked, parts, target)
+                    except (httpx.HTTPError, OSError, ValueError, KeyError,
+                            IndexError, TypeError, RecursionError):
+                        raise HTTPException(502, "免费翻译接口异常，请重试或换一个接口") from None
+
+                timeout = 30
+            elif engine == "harness":
                 target_ref = checked_target(settings.get("harness"))
                 if not target_ref:
                     raise HTTPException(409, "请在设置的插件中选择翻译用的 Harness / Bot")

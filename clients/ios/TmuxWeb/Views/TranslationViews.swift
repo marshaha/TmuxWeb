@@ -264,6 +264,8 @@ struct TranslateSettingsView: View {
     @State private var loading = true
     @State private var loadError: String?
     @State private var engine = "model"
+    @State private var freeProvider = "microsoft"
+    @State private var freeExpanded = false
     @State private var harness = ""
     @State private var harnessSearch = ""
     @State private var harnessTargets: [TranslateHarnessTarget] = []
@@ -313,6 +315,8 @@ struct TranslateSettingsView: View {
                 engineSection
                 if engine == "harness" {
                     harnessSection
+                } else if engine == "free" {
+                    freeSection
                 } else {
                     routeSection(options)
                     modelSection(options)
@@ -358,6 +362,7 @@ struct TranslateSettingsView: View {
             Picker("翻译引擎", selection: $engine) {
                 Text("模型线路").tag("model")
                 Text("Harness·Bot").tag("harness")
+                Text("免费接口").tag("free")
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -366,7 +371,26 @@ struct TranslateSettingsView: View {
         } footer: {
             Text(engine == "harness"
                  ? "翻译请求发给所选 Harness / Bot 会话处理，可能占用其上下文。模型线路配置会保留，切回即恢复。"
+                 : engine == "free"
+                 ? "无需密钥的公开接口（KISS Translator），可能限流或失效。模型线路配置会保留，切回即恢复。"
                  : "通过服务器配置的模型线路翻译，也可改由某个 Harness / Bot 会话翻译。")
+        }
+    }
+
+    /// Free providers, folded by default (KISS Translator set).
+    private var freeSection: some View {
+        Section {
+            DisclosureGroup("免费翻译接口", isExpanded: $freeExpanded) {
+                Picker("接口", selection: $freeProvider) {
+                    Text("Microsoft").tag("microsoft")
+                    Text("Google").tag("google")
+                    Text("Google2").tag("google2")
+                    Text("Yandex Free").tag("yandexfree")
+                    Text("DeepL Free").tag("deeplfree")
+                }
+                Text("单条正文会发给所选服务商；失败时换一个接口重试。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -764,6 +788,7 @@ struct TranslateSettingsView: View {
         custom = options.custom
         harness = options.harness
         engine = options.engine
+        freeProvider = options.freeProvider
         resetModelList()
     }
 
@@ -821,7 +846,7 @@ struct TranslateSettingsView: View {
                 error = "请选择翻译用的 Harness / Bot"
                 return
             }
-        } else {
+        } else if engine == "model" {
             guard !model.trimmingCharacters(
                 in: .whitespacesAndNewlines).isEmpty else {
                 error = "请检查模型名称"
@@ -849,6 +874,7 @@ struct TranslateSettingsView: View {
                     options: options, custom: custom, url: url, key: key,
                     model: model, prompts: prompts,
                     engine: engine, harness: harness,
+                    freeProvider: freeProvider,
                     preferences: prefs)
                 self.options = saved
                 fill(from: saved)

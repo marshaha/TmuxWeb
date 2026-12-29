@@ -125,7 +125,7 @@
       <fieldset class="tr-options">
         <legend>智能翻译</legend>
         <label>翻译引擎<select class="ts-select" name="engine">
-          <option value="model">模型线路</option><option value="harness">Harness / Bot 会话</option>
+          <option value="model">模型线路</option><option value="harness">Harness / Bot 会话</option><option value="free">免费接口</option>
         </select></label>
         <div data-engine-model>
         <label>服务线路<select class="ts-select" name="route">
@@ -141,6 +141,15 @@
         <div class="tr-pick"><button type="button" class="ts-btn" data-models>获取列表</button>
           <select class="ts-select" name="choices" aria-label="选择翻译模型" hidden></select></div>
         </div>
+        <details data-engine-free hidden>
+          <summary>免费翻译接口（KISS Translator）</summary>
+          <label>接口<select class="ts-select" name="free-provider">
+            <option value="microsoft">Microsoft</option><option value="google">Google</option>
+            <option value="google2">Google2</option><option value="yandexfree">Yandex Free</option>
+            <option value="deeplfree">DeepL Free</option>
+          </select></label>
+          <p class="ts-hint">无需密钥的公开接口，可能限流或失效；失败时换一个接口重试。单条正文会发给所选服务商。</p>
+        </details>
         <div data-engine-harness hidden>
           <label>翻译会话<input type="search" name="harness-search" placeholder="搜索编号、主机、Bot 或正文" autocomplete="off" aria-label="搜索翻译会话"></label>
           <select class="ts-select" name="harness-choices" size="6" aria-label="选择翻译会话"></select>
@@ -208,12 +217,14 @@
       showFullModel();
       route.value=info.custom?'custom':'default';
       get('[data-custom]').hidden=!custom();
-      engine.value=info.engine==='harness'?'harness':'model';
+      engine.value=['harness','free'].includes(info.engine)?info.engine:'model';
+      field('free-provider').value=info.freeProvider||'microsoft';
       harnessTarget.value=info.harness||'';
       field('allow-worker').checked=false;
       paintEngine();
       get('[data-summary]').textContent=engine.value==='harness'
         ?(info.ready?'已配置':'尚未选择翻译会话')+' · 引擎和目标由此服务器共用。模型线路配置会保留，切回即可用。'
+        :freeEngine()?'免费接口无需密钥 · 引擎和接口由此服务器共用。模型线路配置会保留，切回即可用。'
         :(info.ready?'已配置':'尚未配置')+' · 线路和模型由此服务器共用。切回默认并保存将移除自定义配置。';
     }
     // Harness/Bot picker: lazy-loaded on first use, no polling. Pane rows and the
@@ -224,6 +235,7 @@
     let harnessRows=null,harnessLoading=false,harnessNames=new Map(),
       harnessRun=null,harnessTimer=null,harnessMatches=null;
     const harnessEngine=()=>engine.value==='harness';
+    const freeEngine=()=>engine.value==='free';
     function harnessLabel(row){
       const name=row.bot?'Bot · '+(harnessNames.get(row.bot)||row.bot.split('/')[1]):'';
       return [name,row.label].filter(Boolean).join(' · ');
@@ -302,8 +314,11 @@
     };
     harnessTarget.oninput=()=>{field('allow-worker').checked=false;harnessChoices.value=harnessTarget.value.trim();paintHarnessCurrent();};
     function paintEngine(){
-      get('[data-engine-model]').hidden=harnessEngine();
+      get('[data-engine-model]').hidden=harnessEngine()||freeEngine();
       get('[data-engine-harness]').hidden=!harnessEngine();
+      const freeBox=get('[data-engine-free]');
+      freeBox.hidden=!freeEngine();
+      if(freeEngine())freeBox.open=true;
       if(harnessEngine()){loadHarnessRows();if(harnessRows)searchHarness();}
       else{clearTimeout(harnessTimer);harnessRun?.cancel();}
     }
@@ -355,13 +370,14 @@
         if(harnessEngine()&&(info.engine!=='harness'||target!==info.harness)&&!consent)
           throw Error('请确认允许所选会话接收翻译内容');
         const changed=(harnessEngine()&&consent)||engine.value!==(info.engine||'model')||target!==(info.harness||'')||
-           (!harnessEngine()&&(custom()!==info.custom||key.value||url.value||model.value.trim()!==info.model))||
+           (!harnessEngine()&&!freeEngine()&&(custom()!==info.custom||key.value||url.value||model.value.trim()!==info.model))||
+           (freeEngine()&&field('free-provider').value!==(info.freeProvider||'microsoft'))||
            edits.en!==info.prompts.en||edits.zh!==info.prompts.zh;
         if(!changed&&!info.ready&&(next.incoming||next.outgoing))throw Error('请先配置翻译服务');
         const payload={revision:info.revision,preferences:next};
         if(changed){
           info=await request('/settings',{...data(),...payload,engine:engine.value,harness:target,rebind:consent,
-            model:model.value.trim(),prompts:edits});
+            model:model.value.trim(),prompts:edits,freeProvider:field('free-provider').value});
           paint();
         }else Object.assign(info,await request('/preferences',payload));
         apply(info,true);

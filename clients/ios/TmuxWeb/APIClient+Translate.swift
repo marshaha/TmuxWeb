@@ -237,11 +237,14 @@ struct TranslateOptions: Decodable {
     /// Harness pane ref or external bot "ext:<name>"; "" = unset.
     /// Kept even in model mode so switching back restores it.
     var harness: String
+    /// Free provider id when engine == "free" (microsoft/google/
+    /// google2/yandexfree/deeplfree); kept in other modes too.
+    var freeProvider: String
 
     enum CodingKeys: String, CodingKey {
         case revision, configured, preferences, chats
         case custom, model, prompts, defaults, ready
-        case engine, harness
+        case engine, harness, freeProvider
     }
 
     init(from decoder: Decoder) throws {
@@ -257,9 +260,10 @@ struct TranslateOptions: Decodable {
         defaults = (try? c.decode(TranslatePrompts.self, forKey: .defaults))
             ?? TranslatePrompts()
         ready = c.flexibleBool(forKey: .ready) ?? false
-        engine = c.flexibleString(forKey: .engine) == "harness"
-            ? "harness" : "model"
+        let rawEngine = c.flexibleString(forKey: .engine)
+        engine = ["harness", "free"].contains(rawEngine) ? rawEngine! : "model"
         harness = c.flexibleString(forKey: .harness) ?? ""
+        freeProvider = c.flexibleString(forKey: .freeProvider) ?? "microsoft"
     }
 
     /// Same options after a preferences-only save moved the revision.
@@ -393,7 +397,8 @@ extension APIClient {
                                preferences: TranslatePrefs,
                                custom: Bool, url: String, key: String,
                                model: String, prompts: TranslatePrompts,
-                               engine: String, harness: String)
+                               engine: String, harness: String,
+                               freeProvider: String)
         async throws -> TranslateOptions {
         struct Body: Encodable {
             var custom: Bool
@@ -405,13 +410,15 @@ extension APIClient {
             var prompts: TranslatePrompts
             var engine: String
             var harness: String
+            var freeProvider: String
         }
         return try await translateSend(try translateRequest(
             "/api/translate/settings", method: "POST",
             body: Body(custom: custom, url: url, key: key,
                        revision: revision, preferences: preferences,
                        model: model, prompts: prompts,
-                       engine: engine, harness: harness)))
+                       engine: engine, harness: harness,
+                       freeProvider: freeProvider)))
     }
 
     /// Model list for the given route draft; empty url/key on a custom

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.199.0
+
+- 翻译新增免费接口引擎（KISS Translator）：Microsoft / Google / Google2 / Yandex Free / DeepL Free，无需密钥，设置中折叠选择；Web/iOS 同步。
+
 ## 0.198.0
 
 - 修复 Codex 长记录、题目折行或窗格改名后待答卡片缺失。首读未匹配时自动复查一次，已中断或已回复的旧题不再提示去终端作答。
