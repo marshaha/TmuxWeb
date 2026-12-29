@@ -8,6 +8,9 @@ import Foundation
 //   POST /api/workbuddy/login/cookies {cookies: [...]}
 // No credential values ever come back: status reports shape
 // only (counts, expiry), login reports id + auth_url + state.
+// Writes need the X-Tmuxweb-Workbuddy: page marker (the
+// server's CSRF write_guard, same as the plugin page);
+// without it every settings write 403s.
 
 struct WorkBuddyStatus: Decodable {
     var loggedIn: Bool?
@@ -61,14 +64,22 @@ struct WorkBuddyCookieImport: Decodable {
 
 extension APIClient {
 
+    /// Settings writes carry the page marker the server's
+    /// write_guard requires (403 without it).
+    private func wbWriteRequest(
+        _ path: String, jsonBody: [String: Any]) throws -> URLRequest {
+        var req = try twRequest(path, method: "POST", jsonBody: jsonBody)
+        req.setValue("page", forHTTPHeaderField: "X-Tmuxweb-Workbuddy")
+        return req
+    }
+
     func workBuddyStatus() async throws -> WorkBuddyStatus {
         try await twSend(twRequest("/api/workbuddy/status"))
     }
 
     func workBuddyLoginStart() async throws -> WorkBuddyLoginSession {
-        try await twSend(twRequest(
-            "/api/workbuddy/login/headless/start",
-            method: "POST", jsonBody: [:]))
+        try await twSend(wbWriteRequest(
+            "/api/workbuddy/login/headless/start", jsonBody: [:]))
     }
 
     func workBuddyLoginStatus(
@@ -80,9 +91,9 @@ extension APIClient {
 
     func workBuddyLoginCancel(
         id: String) async throws -> WorkBuddyLoginSession {
-        try await twSend(twRequest(
+        try await twSend(wbWriteRequest(
             "/api/workbuddy/login/headless/cancel",
-            method: "POST", jsonBody: ["id": id]))
+            jsonBody: ["id": id]))
     }
 
     /// Cookie-Editor export (a JSON array) pasted by the user;
@@ -90,8 +101,8 @@ extension APIClient {
     func workBuddyImportCookies(
         _ cookies: [[String: Any]]) async throws
         -> WorkBuddyCookieImport {
-        try await twSend(twRequest(
+        try await twSend(wbWriteRequest(
             "/api/workbuddy/login/cookies",
-            method: "POST", jsonBody: ["cookies": cookies]))
+            jsonBody: ["cookies": cookies]))
     }
 }

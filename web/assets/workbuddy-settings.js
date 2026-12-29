@@ -13,7 +13,10 @@
   async function api(path, options = {}) {
     const response = await fetch(path, {
       credentials: 'same-origin',
-      headers: {'Content-Type': 'application/json'},
+      // 写接口要 X-Tmuxweb-Workbuddy 标记头（服务端 CSRF
+      // write_guard，与插件页一致），缺了设置里全 403。
+      headers: {'Content-Type': 'application/json',
+                'X-Tmuxweb-Workbuddy': 'page'},
       ...options,
     });
     const data = await response.json().catch(() => ({}));

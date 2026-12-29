@@ -506,7 +506,7 @@ class WorkBuddy(Plugin):
             if (request.headers.get("sec-fetch-site") == "cross-site"
                     or (origin and urlsplit(origin).netloc != request.headers.get("host"))
                     or not marked):
-                raise HTTPException(403, "请从 WorkBuddy 插件页面或控制台 Chat 提交")
+                raise HTTPException(403, "请从 WorkBuddy 设置、插件页面或控制台 Chat 提交")
 
         async def run(fn, *args):
             """同步 service 方法丢线程池；ServiceError 翻成 HTTP 状态。"""

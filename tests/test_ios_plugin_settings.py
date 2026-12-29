@@ -66,6 +66,19 @@ class PluginNativeSettingsTest(unittest.TestCase):
         self.assertIn("打开授权链接", self.page)
         self.assertIn("workBuddyLoginStatus", self.page)
 
+    def test_workbuddy_writes_carry_page_marker(self):
+        # Server write_guard 403s writes without the
+        # X-Tmuxweb-Workbuddy marker; both settings surfaces
+        # (iOS gear + Web gear) must send it on every write.
+        self.assertIn('"X-Tmuxweb-Workbuddy"', self.api_wb)
+        self.assertIn("wbWriteRequest", self.api_wb)
+        for fn in ("workBuddyLoginStart", "workBuddyLoginCancel",
+                   "workBuddyImportCookies"):
+            body = self.api_wb.split(f"func {fn}", 1)[1]
+            self.assertIn("wbWriteRequest", body.split("func ", 1)[0], fn)
+        web = (ROOT / "web/assets/workbuddy-settings.js").read_text()
+        self.assertIn("'X-Tmuxweb-Workbuddy': 'page'", web)
+
     def test_plugin_row_decodes_settings(self):
         self.assertIn("PluginNativeSettings", self.api_admin)
         self.assertIn("var settings: PluginNativeSettings?",
