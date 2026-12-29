@@ -636,7 +636,7 @@ struct SettingsView: View {
                 Text("默认关闭。开启后每 10 秒把帧率直方图、卡顿、输入延迟、body 次数和内存写入日志（不记消息内容），复现卡顿后到「日志反馈」一键上传。")
             }
             Section {
-                Toggle("远程调试服务（tailnet）",
+                Toggle("远程调试服务（局域网 / tailnet）",
                        isOn: $debugServerOn)
                     .onChange(of: debugServerOn) {
                         DebugServer.shared
@@ -726,7 +726,7 @@ struct SettingsView: View {
             } header: {
                 Text("系统 · MCP 调试")
             } footer: {
-                Text("默认关闭，每次启动 App 都回到关闭，需手动开启。开启后在本机所设端口（默认 8765，可改避冲突）提供只读调试接口（状态/日志/性能/网络/截图），仅接受 Tailscale tailnet 来源（100.64.0.0/10、fd7a:115c:a1e0::/48）且必须带上面的 Bearer token；局域网与公网来源一律拒绝。截图包含当前屏幕内容，只给可信的调试端。随时关闭开关即停监听、断开现有连接、终止在途请求，端口随即不可达。token 持久保存：优先 Keychain（首次解锁后可用）；侧载导致 Keychain 不可用时兜底 App 容器文件（CompleteUntilFirstUserAuthentication 保护等级、排除 iCloud/iTunes 备份，弱于 Keychain，上方「token 存储」明示当前实际位置）。开关/重启/升级都不刷新，只有主动轮换才换；轮换先清除旧兜底文件，旧 token 立即失效。MCP 客户端端口用 TMUXWEB_IOS_DEBUG_PORT 对齐。")
+                Text("默认关闭，每次启动 App 都回到关闭，需手动开启。开启后在本机所设端口（默认 8765，可改避冲突）提供只读调试接口（状态/日志/性能/网络/截图），接受局域网来源（10/8、172.16/12、192.168/16、链路本地、ULA）与 Tailscale tailnet 来源（100.64.0.0/10、fd7a:115c:a1e0::/48），且必须带上面的 Bearer token；公网来源一律拒绝。局域网是明文 HTTP，同网段设备能看到流量，只在可信网络开启。截图包含当前屏幕内容，只给可信的调试端。随时关闭开关即停监听、断开现有连接、终止在途请求，端口随即不可达。token 持久保存：优先 Keychain（首次解锁后可用）；侧载导致 Keychain 不可用时兜底 App 容器文件（CompleteUntilFirstUserAuthentication 保护等级、排除 iCloud/iTunes 备份，弱于 Keychain，上方「token 存储」明示当前实际位置）。开关/重启/升级都不刷新，只有主动轮换才换；轮换先清除旧兜底文件，旧 token 立即失效。MCP 客户端端口用 TMUXWEB_IOS_DEBUG_PORT 对齐。")
             }
         }
         .navigationTitle("系统诊断 / MCP 调试")

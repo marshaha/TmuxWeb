@@ -7,7 +7,8 @@ import { createServer } from "node:http";
 import test from "node:test";
 import {
   TOOLS, baseURL, callTool, classifyHttpError,
-  classifyNetworkError, isTailnetHost, loadConfig,
+  classifyNetworkError, isAllowedDebugHost, isLanHost,
+  isTailnetHost, loadConfig,
 } from "./lib.mjs";
 
 const CFG = {
@@ -27,16 +28,36 @@ test("tailnet host判定", () => {
   assert.equal(isTailnetHost("example.com"), false);
 });
 
-test("config refuses non-tailnet / missing token", () => {
+test("LAN host判定", () => {
+  assert.equal(isLanHost("192.168.1.5"), true);
+  assert.equal(isLanHost("10.0.0.5"), true);
+  assert.equal(isLanHost("172.31.0.1"), true);
+  assert.equal(isLanHost("172.32.0.1"), false);
+  assert.equal(isLanHost("169.254.1.1"), true);
+  assert.equal(isLanHost("fd00::1"), true);
+  assert.equal(isLanHost("fe80::1%en0"), true);
+  assert.equal(isLanHost("8.8.8.8"), false);
+  assert.equal(isLanHost("127.0.0.1"), false);
+  assert.equal(isAllowedDebugHost("192.168.1.5"), true);
+  assert.equal(isAllowedDebugHost("100.100.1.2"), true);
+  assert.equal(isAllowedDebugHost("8.8.8.8"), false);
+});
+
+test("config refuses public / missing token, allows LAN", () => {
   assert.throws(() => loadConfig({}), /HOST is required/);
   assert.throws(
     () => loadConfig({ TMUXWEB_IOS_DEBUG_HOST: "100.64.0.1" }),
     /TOKEN is required/);
   assert.throws(
     () => loadConfig({
-      TMUXWEB_IOS_DEBUG_HOST: "192.168.1.5",
+      TMUXWEB_IOS_DEBUG_HOST: "8.8.8.8",
       TMUXWEB_IOS_DEBUG_TOKEN: "x",
-    }), /not a tailnet/);
+    }), /not a LAN\/tailnet/);
+  const lan = loadConfig({
+    TMUXWEB_IOS_DEBUG_HOST: "192.168.1.5",
+    TMUXWEB_IOS_DEBUG_TOKEN: "x",
+  });
+  assert.equal(lan.host, "192.168.1.5");
   const ok = loadConfig({
     TMUXWEB_IOS_DEBUG_HOST: "100.64.0.1",
     TMUXWEB_IOS_DEBUG_TOKEN: "x",

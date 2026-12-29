@@ -1,5 +1,5 @@
 """Regression gate for the iOS remote-debug server
-(0.164.0): default-off, tailnet+token gate, close stops
+(0.164.0): default-off, LAN/tailnet+token gate, close stops
 everything, restart lands off.
 
 Swift pure logic lives in DebugLogic.swift with cases in
@@ -28,7 +28,9 @@ class DebugServerTest(unittest.TestCase):
         for banned in ("import UIKit", "import SwiftUI",
                        "import Network"):
             self.assertNotIn(banned, src)
-        for name in ("isTailnetAddress", "constantTimeEqual",
+        for name in ("isTailnetAddress", "isLANAddress",
+                     "isAllowedSourceAddress",
+                     "constantTimeEqual",
                      "authorize", "rotatedToken",
                      "shouldListenOnLaunch"):
             self.assertIn(name, src)
@@ -38,14 +40,16 @@ class DebugServerTest(unittest.TestCase):
 
     def test_cases_cover_gate(self):
         cases = CASES.read_text()
-        for marker in ("debug: LAN rejected",
+        for marker in ("debug: LAN RFC1918/link-local allowed",
+                       "debug: LAN+token GET allowed",
+                       "debug: public source 403 before auth",
                        "debug: wrong token 401",
                        "debug: POST 405",
                        "debug: default off",
                        "debug: restart lands off",
                        "debug: rotation replaces token",
                        "debug: connection cap admits below, rejects at max",
-                       "debug: over-cap tailnet gets 429, others no reply",
+                       "debug: over-cap allowed gets 429, others no reply",
                        "debug: rate limit blocks beyond limit",
                        "debug: screenshot limit tighter than general",
                        "debug: log redacted/sensitive fields disclosed",
@@ -72,7 +76,7 @@ class DebugServerTest(unittest.TestCase):
 
     def test_settings_toggle_and_token(self):
         settings = (IOS / "Views/SettingsView.swift").read_text()
-        self.assertIn("远程调试服务（tailnet）", settings)
+        self.assertIn("远程调试服务（局域网 / tailnet）", settings)
         self.assertIn("DebugServer.shared", settings)
         self.assertIn("rotateToken()", settings)
         # Port configurable + token persistent (0.181.0).
@@ -127,7 +131,7 @@ class DebugServerTest(unittest.TestCase):
                      "ios_debug_screenshot"):
             self.assertIn(tool, lib)
         readme = (MCP / "README.md").read_text()
-        for marker in ("默认关", "仅 tailnet", "截图敏感",
+        for marker in ("默认关", "局域网", "截图敏感",
                        "关闭即停", "限流", "连接数上限",
                        "脱敏字段", "轮换断旧连接",
                        "后台挂起", "排除 iCloud/iTunes 备份",
