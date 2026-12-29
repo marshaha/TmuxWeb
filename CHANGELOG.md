@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.214.0
+
+- WorkBuddy 多账号 UI 与 Muse 保持一致（iOS/Web 同步）：单个「账号」区紧凑行（名字+状态一行+编辑/刷新状态/删除），逐账号改名/登录/Cookie 导入/删除收进编辑 sheet/弹窗；添加区即登录区（名字+Headless 登录主按钮，添加即登录，只添加为备选），Cookie 导入折叠为备选登录方式；用词统一「账号」。iOS 设置页拆独立文件 WorkBuddyAccountsView.swift 与 MuseAccountsView.swift 对位，静态契约钉住两面形态。
+
 ## 0.213.4
 
 - 修 iOS 插件列表 WorkBuddy 名称错行（尾字母 y 被挤到第二行）：名称单行优先布局，齿轮行隐藏列表箭头。

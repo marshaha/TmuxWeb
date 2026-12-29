@@ -22,6 +22,8 @@ class PluginNativeSettingsTest(unittest.TestCase):
         cls.settings = (IOS / "Views/SettingsView.swift").read_text()
         cls.admin = (IOS / "Views/AdminView.swift").read_text()
         cls.page = (IOS / "Views/PluginSettingsView.swift").read_text()
+        cls.wb_page = (IOS / "Views/WorkBuddyAccountsView.swift"
+                       ).read_text()
         cls.api_admin = (IOS / "APIClient+Admin.swift").read_text()
         cls.api_wb = (IOS / "APIClient+WorkBuddy.swift").read_text()
 
@@ -67,9 +69,37 @@ class PluginNativeSettingsTest(unittest.TestCase):
                          "workBuddyRenameAccount",
                          "workBuddyDeleteAccount"):
             self.assertIn(endpoint, self.api_wb)
-        self.assertIn("Headless 登录", self.page)
-        self.assertIn("打开授权链接", self.page)
-        self.assertIn("workBuddyLoginStatus", self.page)
+        self.assertIn("Headless 登录", self.wb_page)
+        self.assertIn("打开授权链接", self.wb_page)
+        self.assertIn("workBuddyLoginStatus", self.wb_page)
+
+    def test_workbuddy_accounts_match_muse_shape(self):
+        # Same form as MuseAccountsView / muse-accounts.js:
+        # compact「账号」rows, per-account operations in an
+        # edit sheet/dialog, adding *is* logging in, cookie
+        # import folded as the alternative, 账号 wording.
+        for text in ('Section("账号")',
+                     'Section {',
+                     "WorkBuddyAccountEditView",
+                     "添加账号",
+                     "Headless 登录（推荐）",
+                     "只添加账号（稍后登录）",
+                     "Cookie 导入（兜底）",
+                     "编辑账号"):
+            self.assertIn(text, self.wb_page)
+        # No per-account full section in the list any more.
+        self.assertNotIn("WorkBuddyAccountSection", self.wb_page)
+        self.assertNotIn("账户", self.wb_page)
+        web = (ROOT / "web/assets/workbuddy-settings.js").read_text()
+        for text in ("添加 / 重新登录账号",
+                     "<h3>账号</h3>",
+                     "data-wb-edit",
+                     "编辑 WorkBuddy 账号",
+                     "备选登录方式（Cookie 导入）",
+                     "只添加账号（稍后登录）"):
+            self.assertIn(text, web)
+        self.assertNotIn("账户", web)
+        self.assertNotIn("fieldset", web)
 
     def test_workbuddy_writes_carry_page_marker(self):
         # Server write_guard 403s writes without the
@@ -102,7 +132,7 @@ class PluginNativeSettingsTest(unittest.TestCase):
         self.assertIn("static let hostsChanged", root)
         self.assertIn("for: .hostsChanged", root)
         # Account add/rename/delete/login follow at once too.
-        self.assertIn("name: .hostsChanged", self.page)
+        self.assertIn("name: .hostsChanged", self.wb_page)
         # Web surfaces reload hosts on the same event.
         shell = (ROOT / "web/assets/shell.js").read_text()
         self.assertIn(
