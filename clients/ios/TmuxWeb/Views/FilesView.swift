@@ -480,6 +480,12 @@ struct FilePreviewView: View {
     let entry: FileEntry
     /// Pushed inside FilesView's NavigationStack (no own stack/close).
     var embedded = false
+    /// Chat-attachment bytes have no file-browser source (history
+    /// attachment id / pane upload name); callers inject loaders
+    /// and reuse this same preview + download rendering instead
+    /// of a share-only chip.
+    var dataLoader: (() async throws -> Data)?
+    var downloadLoader: (() async throws -> URL)?
 
     init(client: APIClient, pane: Pane, entry: FileEntry,
          embedded: Bool = false) {
@@ -495,6 +501,18 @@ struct FilePreviewView: View {
         self.source = source
         self.entry = entry
         self.embedded = embedded
+    }
+
+    init(client: APIClient, entry: FileEntry,
+         dataLoader: @escaping () async throws -> Data,
+         downloadLoader: @escaping () async throws -> URL) {
+        self.client = client
+        // Placeholder source; loaders above take precedence in
+        // every fetch below and hide the route menu.
+        self.source = .museSession(sid: "")
+        self.entry = entry
+        self.dataLoader = dataLoader
+        self.downloadLoader = downloadLoader
     }
 
     @Environment(\.dismiss) private var dismiss
@@ -654,6 +672,8 @@ struct FilePreviewView: View {
     /// Markdown relative image: resolve against the md file's
     /// directory, fetch bytes authenticated.
     private func resolveMarkdownImage(_ path: String) async -> UIImage? {
+        // Loader-backed attachments have no sibling files to resolve.
+        if dataLoader != nil { return nil }
         let resolved: String
         if path.hasPrefix("/") && !source.isMuse {
             resolved = path
@@ -683,6 +703,10 @@ struct FilePreviewView: View {
     /// Raw preview bytes: pane keeps direct-route preference,
     /// Muse reads .../files/raw on the main route.
     private func previewRawData() async throws -> Data {
+        if let dataLoader {
+            usedRoute = .main
+            return try await dataLoader()
+        }
         switch source {
         case .pane(let pane):
             let (data, route) = try await client.rawFileDataRouted(
@@ -696,6 +720,10 @@ struct FilePreviewView: View {
     }
 
     private func previewDownloadURL() async throws -> URL {
+        if let downloadLoader {
+            usedRoute = .main
+            return try await downloadLoader()
+        }
         switch source {
         case .pane(let pane):
             let (url, route) = try await client.downloadFileRouted(
@@ -736,7 +764,12 @@ struct FilePreviewView: View {
             if entry.isTextLike || isHTML || entry.isImage {
                 let data: Data
                 let cut: Bool
-                if case .pane(let pane) = source, !forceMain,
+                if let dataLoader {
+                    let full = try await dataLoader()
+                    data = Data(full.prefix(Self.textLimit))
+                    cut = full.count > Self.textLimit
+                    usedRoute = .main
+                } else if case .pane(let pane) = source, !forceMain,
                    (entry.size ?? 0) <= 2 * 1024 * 1024,
                    let routed = try? await client.rawFileDataRouted(
                        pane: pane, path: entry.path) {
