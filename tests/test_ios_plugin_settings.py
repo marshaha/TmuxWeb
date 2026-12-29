@@ -56,11 +56,16 @@ class PluginNativeSettingsTest(unittest.TestCase):
         self.assertNotIn("WorkBuddySettingsView", self.settings)
 
     def test_workbuddy_login_wiring(self):
-        for endpoint in ("/api/workbuddy/status",
-                         "/api/workbuddy/login/headless/start",
-                         "/api/workbuddy/login/headless/status",
-                         "/api/workbuddy/login/headless/cancel",
-                         "/api/workbuddy/login/cookies"):
+        # Multi-account: every login surface is per-account
+        # under /accounts/{id}/..., accounts CRUD included.
+        for endpoint in ("/api/workbuddy/accounts",
+                         "/login/headless/start",
+                         "/login/headless/status",
+                         "/login/headless/cancel",
+                         "/login/cookies",
+                         "workBuddyAddAccount",
+                         "workBuddyRenameAccount",
+                         "workBuddyDeleteAccount"):
             self.assertIn(endpoint, self.api_wb)
         self.assertIn("Headless 登录", self.page)
         self.assertIn("打开授权链接", self.page)
