@@ -62,6 +62,8 @@ class SettingsAlignTest(unittest.TestCase):
             self.assertIn(f"#{hexv}", self.web.lower())
             self.assertIn(f"0x{hexv.upper()}", self.settings)
         self.assertIn("struct SettingsTileLabel", self.settings)
+        self.assertIn("struct SettingsView: View", self.settings)
+        self.assertIn("HStack(spacing: 12)", self.settings)
         self.assertIn(".frame(width: 25, height: 25)", self.settings)
         self.assertIn("RoundedRectangle(cornerRadius: 6)",
                       self.settings)
@@ -79,7 +81,8 @@ class SettingsAlignTest(unittest.TestCase):
         accounts = self.settings.index('Section("账号")')
         self.assertLess(general, accounts)
         top = self.settings[
-            self.settings.index("var body: some View"):
+            self.settings.index("var body: some View",
+                                self.settings.index("struct SettingsView")):
             self.settings.index("// MARK: - folded sub-pages")]
         for page in ("appearancePage", "sessionPage",
                      "exportPage", "serverInfoPage",
