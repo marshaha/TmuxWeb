@@ -24,6 +24,15 @@ update needed); disabling the plugin removes the row again:
     native_label = "原生 TUI"        # optional
     structured_label = "结构化 Chat"  # optional
 
+A plugin whose settings live in a native client screen (rather than a
+web page) may declare it so clients can embed that screen under the
+plugin's settings row; ``native`` is the client-side screen id and
+``title`` an optional display title:
+
+    [settings]
+    native = "my-thing"     # ^[a-z0-9][a-z0-9-]*$
+    title = "My Thing 设置"  # optional
+
 and the module exposes a class (``PLUGIN`` or ``Plugin``) derived from :class:`Plugin`:
 
     from plugin_api import Plugin
@@ -208,6 +217,10 @@ class PluginSpec:
     # structured_label}. When present the plugin's harness joins the
     # default-interface catalog (settings rows on every face).
     harness: dict = None
+    # Optional [settings] table: {native, title}. When present clients
+    # embed the native settings screen named by ``native`` under this
+    # plugin's settings row; ``title`` is its display title ("" if unset).
+    settings: dict = None
 
     @property
     def path(self) -> Path:
@@ -238,6 +251,16 @@ def read_manifest(directory: Path) -> PluginSpec:
     harness = data.get("harness")
     if isinstance(harness, dict) and harness.get("id"):
         spec.harness = {str(k): str(v) for k, v in harness.items()}
+    # Like [harness], a malformed [settings] table is ignored rather
+    # than fatal: the plugin still loads, it just gets no embedded
+    # native settings screen (settings stays None, no spec.error).
+    settings = data.get("settings")
+    if isinstance(settings, dict):
+        native = settings.get("native")
+        if isinstance(native, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]*", native):
+            title = settings.get("title")
+            spec.settings = {"native": native,
+                             "title": title if isinstance(title, str) else ""}
     spec.default_enabled = data.get("default_enabled") is True
     declared = data.get("permissions") or []
     spec.permissions = tuple(str(item) for item in declared) if isinstance(declared, list) else ()
@@ -744,6 +767,7 @@ class PluginManager:
             "permissions": list(spec.permissions),
             "tools": [name for name, tool in self.tools.items() if tool["owner"] == spec.name],
             "buttons": [item["href"] for item in self.buttons if item["owner"] == spec.name],
+            "settings": dict(spec.settings) if spec.settings else None,
         }
 
     def status(self) -> list[dict]:

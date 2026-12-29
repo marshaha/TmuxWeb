@@ -1051,13 +1051,17 @@ private struct PluginsAdminView: View {
                                 .background(.quaternary, in: Capsule())
                         }
                         Spacer()
-                        if plugin.name == "translate" {
+                        // Embedded native settings: the plugin
+                        // declares [settings] native in its
+                        // manifest; the gear pushes that page.
+                        if plugin.settings?.native != nil {
                             NavigationLink {
-                                TranslateSettingsView(store: TranslationStore(api: api))
-                                    .navigationTitle("智能翻译")
+                                PluginSettingsView(api: api,
+                                                   plugin: plugin)
                             } label: { Image(systemName: "gearshape") }
                             .disabled(plugin.enabled != true)
-                            .accessibilityLabel("智能翻译设置")
+                            .accessibilityLabel(
+                                "\(plugin.settings?.title ?? plugin.displayName ?? plugin.name)设置")
                         }
                         Toggle("", isOn: Binding(
                             get: { plugin.enabled == true },

@@ -312,6 +312,7 @@ CONSOLE_BUNDLE_SOURCES = (
     ("assets", "plugins-ui.js"),
     ("assets", "recents.js"),
     ("assets", "muse-accounts.js"),
+    ("assets", "workbuddy-settings.js"),
     ("assets", "settings.js"),
 )
 
@@ -6350,6 +6351,12 @@ def create_app(
     async def muse_accounts_script() -> FileResponse:
         """Muse plugin settings (headless accounts); no-store like settings."""
         return FileResponse(WEB_DIR / "assets" / "muse-accounts.js", media_type="text/javascript",
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/assets/workbuddy-settings.js")
+    async def workbuddy_settings_script() -> FileResponse:
+        """WorkBuddy plugin settings (headless login); no-store like settings."""
+        return FileResponse(WEB_DIR / "assets" / "workbuddy-settings.js", media_type="text/javascript",
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/assets/bot-activity.js")

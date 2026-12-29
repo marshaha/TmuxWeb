@@ -1,0 +1,76 @@
+"""Static contract for embedded native plugin settings.
+
+A plugin declares `[settings] native = "<id>"` in plugin.toml;
+the iOS plugins list shows a gear per declaring plugin and
+pushes PluginSettingsView, which routes the id to its native
+page (WorkBuddy login, Muse accounts, translate). Plugin-owned
+settings must not reappear as top-level Settings rows, and the
+gear must stay declaration-driven — no per-plugin special
+cases in the list. SwiftUI cannot run on the Linux regression
+host, so this pins the wiring textually.
+"""
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+IOS = ROOT / "clients/ios/TmuxWeb"
+
+
+class PluginNativeSettingsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.settings = (IOS / "Views/SettingsView.swift").read_text()
+        cls.admin = (IOS / "Views/AdminView.swift").read_text()
+        cls.page = (IOS / "Views/PluginSettingsView.swift").read_text()
+        cls.api_admin = (IOS / "APIClient+Admin.swift").read_text()
+        cls.api_wb = (IOS / "APIClient+WorkBuddy.swift").read_text()
+
+    def test_manifests_declare_native_settings(self):
+        for plugin, native in (("workbuddy", "workbuddy"),
+                               ("muse", "muse-accounts"),
+                               ("translate", "translate")):
+            toml = (ROOT / "plugins" / plugin
+                    / "plugin.toml").read_text()
+            self.assertIn("[settings]", toml, plugin)
+            self.assertIn(f'native = "{native}"', toml, plugin)
+
+    def test_gear_is_declaration_driven(self):
+        self.assertIn("plugin.settings?.native != nil", self.admin)
+        self.assertIn("PluginSettingsView(api: api", self.admin)
+        # The old translate-only special case is gone.
+        self.assertNotIn('plugin.name == "translate"', self.admin)
+
+    def test_router_covers_declared_ids(self):
+        for native, view in (("workbuddy", "WorkBuddySettingsView"),
+                             ("muse-accounts", "MuseAccountsView"),
+                             ("translate", "TranslateSettingsView")):
+            self.assertIn(f'case "{native}":', self.page)
+            self.assertIn(view, self.page)
+        # Unknown ids get an explicit placeholder, not a dead end.
+        self.assertIn("当前 App 版本还不支持", self.page)
+
+    def test_no_top_level_plugin_settings_rows(self):
+        # Muse accounts moved into the plugin gear; Settings
+        # top level must not grow plugin-owned rows back.
+        self.assertNotIn("MuseAccountsView", self.settings)
+        self.assertNotIn("WorkBuddySettingsView", self.settings)
+
+    def test_workbuddy_login_wiring(self):
+        for endpoint in ("/api/workbuddy/status",
+                         "/api/workbuddy/login/headless/start",
+                         "/api/workbuddy/login/headless/status",
+                         "/api/workbuddy/login/headless/cancel",
+                         "/api/workbuddy/login/cookies"):
+            self.assertIn(endpoint, self.api_wb)
+        self.assertIn("Headless 登录", self.page)
+        self.assertIn("打开授权链接", self.page)
+        self.assertIn("workBuddyLoginStatus", self.page)
+
+    def test_plugin_row_decodes_settings(self):
+        self.assertIn("PluginNativeSettings", self.api_admin)
+        self.assertIn("var settings: PluginNativeSettings?",
+                      self.api_admin)
+
+
+if __name__ == "__main__":
+    unittest.main()

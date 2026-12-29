@@ -390,6 +390,16 @@ private struct FedTokensResponse: Decodable { var tokens: [FedTokenRow]? }
 
 // MARK: - Plugins / tunnel / ext-bots / harness
 
+/// A plugin's embedded native-settings declaration
+/// (plugin.toml `[settings] native = "…"`), surfaced by
+/// /api/plugins. The id names a settings page this app
+/// knows how to render natively; unknown ids get an
+/// upgrade placeholder instead of a dead button.
+struct PluginNativeSettings: Decodable {
+    var native: String?
+    var title: String?
+}
+
 struct PluginRow: Decodable, Identifiable {
     var name: String
     var displayName: String?
@@ -401,11 +411,12 @@ struct PluginRow: Decodable, Identifiable {
     var error: String?
     var permissions: [String]?
     var tools: [String]?
+    var settings: PluginNativeSettings?
     var id: String { name }
 
     enum CodingKeys: String, CodingKey {
         case name, version, description, enabled, loaded, error
-        case permissions, tools
+        case permissions, tools, settings
         case displayName = "display_name"
         case firstParty = "first_party"
     }
@@ -422,6 +433,8 @@ struct PluginRow: Decodable, Identifiable {
         error = c.flexibleString(forKey: .error)
         permissions = try? c.decode([String].self, forKey: .permissions)
         tools = try? c.decode([String].self, forKey: .tools)
+        settings = try? c.decode(PluginNativeSettings.self,
+                                 forKey: .settings)
     }
 }
 
