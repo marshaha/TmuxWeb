@@ -44,6 +44,15 @@ def checks(directory, ui):
     return result
 
 
+def console_digest(base, entries):
+    """Health checks compare the asset served after applying this partial package."""
+    asset = "web/assets/console-app.js"
+    expected = entries[asset]["after"] if asset in entries else digest(base / asset)
+    if not expected:
+        raise ValueError("release would have no console asset")
+    return expected
+
+
 def prepare(args):
     tested = args.tested.resolve()
     base = args.baseline.resolve()
@@ -92,7 +101,7 @@ def prepare(args):
     head = git(base, "rev-parse", "HEAD")
     manifest = {"installer_sha": digest(ROOT / "scripts/release_node.py"), "release": release, "previous": previous, "head": head, "files": entries,
                 "version": release + "+" + git(base, "rev-parse", "--short", "HEAD"),
-                "console_sha": digest(ROOT / "web/assets/console-app.js")}
+                "console_sha": console_digest(base, entries)}
     build = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()[:16]
     manifest.update(build=build, checks=checks(args.checks, args.browser))
     stage = Path(tempfile.mkdtemp(prefix=f"tmuxweb-{release}-{build}-"))

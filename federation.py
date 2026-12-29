@@ -894,7 +894,11 @@ class FedTransport:
             if pane.get("window_index") is not None:
                 entry["window"] = pane["window_index"]
             # Older children publish pane metadata without a capabilities object.
-            entry["capabilities"] = {"share": True, **(entry.get("capabilities") or {})}
+            caps = entry["capabilities"] = {"share": True, **(entry.get("capabilities") or {})}
+            # Translation runs on the parent over an already visible transcript.
+            # Older children only advertise remote actions, even for known harnesses.
+            if entry.get("provider") and caps.get("transcript", True) is True:
+                caps.setdefault("translate", True)
             entry["host_id"] = self.host_id
             entry["prefix"] = self.prefix
             # 上游的编号显示成 `child#12`；id 仍然是本地的 `<node>~%12`

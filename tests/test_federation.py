@@ -244,6 +244,27 @@ class TransportTests(unittest.TestCase):
         with self.assertRaises(federation.FederationError):
             transport.ping()
 
+    def test_parent_translation_for_legacy_children_respects_explicit_capabilities(self):
+        from unittest.mock import Mock
+        host = "7135fdbd6ab00321"
+        transport = federation.FedTransport(dict(id=host, prefix="old", base_url="http://node", token="t"))
+        self.addCleanup(federation.FedTransport._panes_shared.pop, host, None)
+        rows = [
+            dict(id="%32", provider="codex", capabilities={"files": False, "native_form": "view"}),
+            dict(id="%33", provider="hermes"),
+            dict(id="%34", provider="kimi", capabilities={"translate": False}),
+            dict(id="%35", provider="claude", capabilities={"transcript": False}),
+            dict(id="%36", provider="", command="bash"),
+        ]
+        transport.client = Mock()
+        transport.client.panes.return_value = rows
+        for _ in range(2):
+            caps = [p["capabilities"] for p in transport.list_panes()]
+            self.assertEqual([c.get("translate", False) for c in caps], [True, True, False, False, False])
+            self.assertEqual(caps[0], dict(share=True, files=False, native_form="view", translate=True))
+        transport.client.panes.assert_called_once()
+        self.assertNotIn("translate", rows[0]["capabilities"])
+
     def test_remote_panes_get_a_host_scoped_id_and_their_prefix(self):
         node = {"id": "a1b2c3d4e5f60718", "prefix": "child", "base_url": "http://node", "token": "t"}
         transport = federation.FedTransport(node)

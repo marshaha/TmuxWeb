@@ -2,10 +2,12 @@
 
 from pathlib import Path
 import sys
+from unittest.mock import Mock
 from urllib.parse import urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from federation import FedTransport
 from tests.test_tmux_web import TmuxWebTests
 
 
@@ -18,15 +20,14 @@ def main():
             fixture.login()
             browser = pw.chromium.launch()
             host = "a1b2c3d4e5f60718"
-            pane = dict(
-                fixture.tmux.panes[0],
-                id=host + "~%4",
-                number=32,
-                provider="codex",
-                prefix="old",
-                host_id=host,
-                capabilities={"transcript": True},
-            )
+            # Same sparse capabilities as a child exposing old#32 through /api/fed/panes.
+            child = FedTransport(dict(id=host, prefix="old", base_url="http://node", token="t"))
+            child.client = Mock()
+            child.client.panes.return_value = [dict(
+                fixture.tmux.panes[0], id="%4", number=32, provider="codex",
+                capabilities={"files": True, "attachments": True, "native_form": "view"},
+            )]
+            pane, = child.list_panes()
             assets = {}
 
             def route(r):
@@ -51,6 +52,14 @@ def main():
                     return r.fulfill(
                         status=res.status_code, body=res.content, content_type="application/json"
                     )
+                if path == "/api/plugins":
+                    return r.fulfill(json={"plugins":[dict(name="translate", enabled=True, display_name="智能翻译")]})
+                if path == "/api/translate/preferences":
+                    return r.fulfill(json=dict(configured=True, revision="fixture", chats={},
+                                               preferences=dict(original=True, incoming=False, incomingOff=False)))
+                if path == "/api/translate":
+                    assert req.post_data_json["text"] == "one\ntwo"
+                    return r.fulfill(json={"text":"第一行和第二行"})
                 if path == "/api/hosts":
                     return r.fulfill(json={"hosts": [dict(id=host, kind="fed", prefix="old", panes=[pane])]})
                 if path.endswith("/transcript"):
@@ -89,6 +98,8 @@ def main():
                 expect(copy).to_be_attached(timeout=10000)
                 cite = page.locator("[data-msg-quote=m1]")
                 expect(cite).to_have_count(0)
+                translate = page.locator("[data-translate=m1]")
+                expect(translate).to_be_visible()
 
                 def click(root, label):
                     button = root.get_by_role("button", name=label, exact=True)
@@ -154,6 +165,11 @@ def main():
                     count = page.locator("*").count()
                     print(width, "nodes", count, flush=True)
                     assert count <= 12000, count
+                expect(translate).to_be_visible()
+                assert translate.evaluate("b=>b.previousElementSibling.matches('[data-msg-copy]')")
+                translate.tap() if width == 390 else translate.click()
+                expect(page.locator(".chat-translation")).to_contain_text("第一行和第二行")
+                fits()
                 cite.tap() if width == 390 else cite.click()
                 expect(page.locator("#input")).to_have_value("draft\n\n> one\n> two\n")
                 expect(page.locator("#input")).to_be_focused()
