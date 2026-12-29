@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.206.1
+
+- 修复 0.205.0 设置折叠改造误删 SettingsView 结构体头导致的编译失败（#614 exit 65），恢复彩色图标行与设置状态声明。
+
 ## 0.206.0
 
 - 修复 Muse side chat 顺序与官方网页不一致、main chat 丢失：服务 PATH 缺 ~/.local/bin 时 headless worker 找不到 node，账号同步静默停止，remote_kind/remote_order 永不落盘。node 发现增加 ~/.local/bin 等兜底位置。

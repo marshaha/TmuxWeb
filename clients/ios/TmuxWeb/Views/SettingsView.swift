@@ -27,6 +27,76 @@ struct SettingsTileLabel: View {
     var emphasized = false
 
     var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(color)
+                Image(systemName: systemImage)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 25, height: 25)
+            Text(title)
+                .font(emphasized ? .body.weight(.semibold) : .body)
+                .foregroundStyle(.primary)
+        }
+    }
+}
+
+/// Server info, theme/layout prefs (synced via /api/prefs),
+/// password change, settings export, version-update banner,
+/// sign out. Sign-out POSTs /logout (best effort) then calls
+/// `onSignOut` so the integrator clears local credentials
+/// (AppModel.signOut) even if the POST fails.
+struct SettingsView: View {
+    let api: APIClient
+    var onSignOut: () -> Void
+    var onOpenPane: ((String) -> Void)?
+
+    @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
+    @AppStorage("listDensity") private var densityRaw = ListDensity.compact.rawValue
+    @AppStorage("sidebarWidthLandscape") private var sidebarWidthLandscape = 300.0
+    @AppStorage(PerfProbe.defaultsKey) private var perfProbe = false
+    @AppStorage(DebugLogic.enabledDefaultsKey)
+    private var debugServerOn = false
+    @State private var debugToken: String?
+    @State private var debugCopied = false
+    @State private var debugPortText = String(
+        DebugServer.configuredPort)
+    @State private var debugPortError: String?
+    @State private var debugStatusTick = 0
+    @State private var confirmingDebugRotate = false
+    @State private var settings: ServerSettings?
+    @State private var version: String?
+    @State private var baselineVersion: String?
+    @State private var updateAvailable = false
+    @State private var prefs: [String: String] = [:]
+    @State private var prefsLoaded = false
+    /// Per-harness default interface (prefs interface_defaults,
+    /// a JSON string); native until the server copy loads.
+    @State private var interfaceDefaults = InterfaceDefaults()
+    @State private var error: String?
+    @State private var notice: String?
+    @State private var confirmingSignOut = false
+    @State private var exportText: String?
+    @State private var exporting = false
+    @State private var busy = false
+
+    private var theme: AppTheme {
+        AppTheme(rawValue: themeRaw) ?? .warm
+    }
+
+    /// Marketing version = release version (VERSION /
+    /// CHANGELOG), kept in sync in project.yml each release.
+    static var appVersion: String {
+        let v = Bundle.main.infoDictionary?[
+            "CFBundleShortVersionString"] as? String ?? "?"
+        let b = Bundle.main.infoDictionary?[
+            "CFBundleVersion"] as? String ?? "?"
+        return "\(v) (\(b))"
+    }
+
+    var body: some View {
         Form {
             if updateAvailable {
                 Section {
