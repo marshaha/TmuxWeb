@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.214.1
+
+- 修 0.214.0 iOS 编译错误：Cookie 导入视图与 API 模型同名 WorkBuddyCookieImport 重声明（#614 exit 65），视图改名 WorkBuddyCookieImportRows，静态契约钉住。
+
 ## 0.214.0
 
 - WorkBuddy 多账号 UI 与 Muse 保持一致（iOS/Web 同步）：单个「账号」区紧凑行（名字+状态一行+编辑/刷新状态/删除），逐账号改名/登录/Cookie 导入/删除收进编辑 sheet/弹窗；添加区即登录区（名字+Headless 登录主按钮，添加即登录，只添加为备选），Cookie 导入折叠为备选登录方式；用词统一「账号」。iOS 设置页拆独立文件 WorkBuddyAccountsView.swift 与 MuseAccountsView.swift 对位，静态契约钉住两面形态。
