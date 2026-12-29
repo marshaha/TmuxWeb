@@ -1466,6 +1466,7 @@ struct HarnessAdminView: View {
     /// Fixed server when opened from a host detail page.
     var fixedHost: String?
     @State private var host = "localhost"
+    @State private var hostOptions: [Host] = []
     @State private var rows: [HarnessRow] = []
     @State private var error: String?
     @State private var busy = false
@@ -1487,13 +1488,24 @@ struct HarnessAdminView: View {
                 if let fixedHost {
                     LabeledContent("服务器", value: fixedHost)
                 } else {
-                HStack {
-                    TextField("主机 id", text: $host)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    Button("查询") { Task { await load() } }
-                        .disabled(busy || host.isEmpty)
-                }
+                    // List picker like Web's harness-host select
+                    // (user 2026-12-29: 列表选择，不是手动输入).
+                    Picker("服务器", selection: $host) {
+                        ForEach(hostOptions) { option in
+                            Text(option.displayName)
+                                .tag(option.id)
+                        }
+                        if hostOptions.isEmpty {
+                            Text("localhost（本机）")
+                                .tag("localhost")
+                        }
+                    }
+                    .disabled(busy)
+                    .onChange(of: host) {
+                        // Programmatic fix-up inside load()
+                        // (busy) must not re-enter load.
+                        if !busy { Task { await load() } }
+                    }
                 }
             }
             if let error { AdminErrorRow(message: error) }
@@ -1562,11 +1574,26 @@ struct HarnessAdminView: View {
 
     private func load() async {
         busy = true
-        do { rows = try await api.harnesses(host: host); error = nil }
-        catch { self.error = error.localizedDescription }
+        // Host list for the picker: tmux hosts only (chat
+        // account rows have no harness to manage), same
+        // filter as the new-session host picker.
         if let hosts = try? await api.hosts(refresh: false) {
+            hostOptions = hosts.filter {
+                !$0.isMuseChatHost
+                    && !$0.isWorkBuddyAccountHost
+                    && $0.id != "dsh-gateway"
+            }
+            if fixedHost == nil,
+               !hostOptions.contains(where: { $0.id == host }),
+               let first = hostOptions.first(where: {
+                   $0.id == "localhost"
+               }) ?? hostOptions.first {
+                host = first.id
+            }
             panes = hosts.first(where: { $0.id == host })?.panes ?? []
         }
+        do { rows = try await api.harnesses(host: host); error = nil }
+        catch { self.error = error.localizedDescription }
         busy = false
     }
 

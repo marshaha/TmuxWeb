@@ -255,7 +255,8 @@ check(MessageDedupeLogic.unEchoed(
     "dedupe: repeat send consumed one-for-one")
 
 
-// 12. Remote-debug server gate (0.164.0): tailnet-only
+// 12. Remote-debug server gate (0.164.0; LAN allowed
+//     2026-12-29): LAN/tailnet source,
 //     source, Bearer auth, GET-only, default-off and
 //     restart-off, token rotation. Every rejection here
 //     is a security boundary, not a nicety.
@@ -270,9 +271,24 @@ check(!DebugLogic.isTailnetAddress("100.63.255.255"),
 check(!DebugLogic.isTailnetAddress("100.128.0.1"),
       "debug: above CGNAT rejected")
 check(!DebugLogic.isTailnetAddress("192.168.1.5"),
-      "debug: LAN rejected")
-check(!DebugLogic.isTailnetAddress("10.0.0.5"),
-      "debug: RFC1918 rejected")
+      "debug: LAN is not tailnet")
+check(DebugLogic.isLANAddress("192.168.1.5")
+      && DebugLogic.isLANAddress("10.0.0.5")
+      && DebugLogic.isLANAddress("172.16.0.1")
+      && DebugLogic.isLANAddress("172.31.255.254")
+      && DebugLogic.isLANAddress("169.254.1.1"),
+      "debug: LAN RFC1918/link-local allowed")
+check(!DebugLogic.isLANAddress("172.15.0.1")
+      && !DebugLogic.isLANAddress("172.32.0.1")
+      && !DebugLogic.isLANAddress("192.167.1.1")
+      && !DebugLogic.isLANAddress("8.8.8.8")
+      && !DebugLogic.isLANAddress("127.0.0.1"),
+      "debug: LAN edges/public/loopback rejected")
+check(DebugLogic.isAllowedSourceAddress("192.168.1.5")
+      && DebugLogic.isAllowedSourceAddress("100.100.1.2")
+      && !DebugLogic.isAllowedSourceAddress("8.8.8.8")
+      && !DebugLogic.isAllowedSourceAddress("127.0.0.1"),
+      "debug: allowed source is LAN or tailnet")
 check(!DebugLogic.isTailnetAddress("8.8.8.8"),
       "debug: public rejected")
 check(!DebugLogic.isTailnetAddress("127.0.0.1"),
@@ -291,13 +307,19 @@ check(DebugLogic.isTailnetAddress(
 check(!DebugLogic.isTailnetAddress("fd7a:115c:a1e1::1"),
       "debug: neighbouring ULA rejected")
 check(!DebugLogic.isTailnetAddress("fd00::1"),
-      "debug: generic ULA rejected")
-check(!DebugLogic.isTailnetAddress("fe80::1%en0"),
-      "debug: link-local rejected")
+      "debug: generic ULA is not tailnet")
+check(DebugLogic.isLANAddress("fd00::1")
+      && DebugLogic.isLANAddress("fc12:3456::1")
+      && DebugLogic.isLANAddress("fe80::1%en0"),
+      "debug: LAN ULA/link-local v6 allowed")
+check(!DebugLogic.isLANAddress("fec0::1")
+      && !DebugLogic.isLANAddress("2001:db8::1"),
+      "debug: public v6 rejected")
 check(DebugLogic.isTailnetAddress("::ffff:100.100.1.2"),
       "debug: v4-mapped tailnet allowed")
-check(!DebugLogic.isTailnetAddress("::ffff:192.168.1.5"),
-      "debug: v4-mapped LAN rejected")
+check(DebugLogic.isLANAddress("::ffff:192.168.1.5")
+      && !DebugLogic.isLANAddress("::ffff:8.8.8.8"),
+      "debug: v4-mapped LAN allowed, public rejected")
 check(!DebugLogic.isTailnetAddress("garbage"),
       "debug: garbage fails closed")
 check(!DebugLogic.isTailnetAddress(""),
@@ -322,8 +344,11 @@ check(dbgAuth(path: "/screenshot")
       "debug: screenshot same gate")
 check(dbgAuth(enabled: false) == .disabled,
       "debug: disabled rejects everything")
-check(dbgAuth(remote: "192.168.1.5") == .forbiddenSource,
-      "debug: LAN source 403 before auth")
+check(dbgAuth(remote: "192.168.1.5")
+        == .allow(route: "/state"),
+      "debug: LAN+token GET allowed")
+check(dbgAuth(remote: "8.8.8.8") == .forbiddenSource,
+      "debug: public source 403 before auth")
 check(dbgAuth(remote: nil) == .forbiddenSource,
       "debug: unknown source fails closed")
 check(dbgAuth(header: "Bearer wrong") == .unauthorized,
@@ -437,10 +462,12 @@ check(DebugLogic.excessConnectionStatus(
       && DebugLogic.excessConnectionStatus(
         remoteAddress: "fd7a:115c:a1e0::1") == 429
       && DebugLogic.excessConnectionStatus(
-        remoteAddress: "192.168.1.2") == nil
+        remoteAddress: "192.168.1.2") == 429
+      && DebugLogic.excessConnectionStatus(
+        remoteAddress: "8.8.8.8") == nil
       && DebugLogic.excessConnectionStatus(
         remoteAddress: nil) == nil,
-      "debug: over-cap tailnet gets 429, others no reply")
+      "debug: over-cap allowed gets 429, others no reply")
 var rate = DebugLogic.RateWindow()
 var rateOK = true
 for _ in 0..<DebugLogic.maxRequestsPerWindow {

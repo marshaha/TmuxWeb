@@ -1,13 +1,13 @@
 # TmuxWeb iOS 远程调试 MCP
 
-让放在 tailnet 可达环境里的 iOS 客户端可被远程直接分析调试：
+让放在局域网 / tailnet 可达环境里的 iOS 客户端可被远程直接分析调试：
 App 内置只读 debug server（默认关），本目录是它的 stdio MCP 封装。
 
 ## 启用（设备上）
 
-1. 打开 TmuxWeb → 设置 → 远程调试（MCP）→ 打开「远程调试服务（tailnet）」。
+1. 打开 TmuxWeb → 设置 → 远程调试（MCP）→ 打开「远程调试服务（局域网 / tailnet）」。
    首次开启自动生成 token（也可手动生成/复制/轮换）。
-2. 记下设备在 tailnet 里的地址（Tailscale App 里看，形如 `100.x.y.z`
+2. 记下设备在局域网 / tailnet 里的地址（如 `192.168.x.y`，或 Tailscale App 里看形如 `100.x.y.z`
    或 `*.ts.net`）和 token。
 3. 用完随时关开关：立即停监听、断开现有连接、终止在途请求，
    端口随即不可达。**每次启动 App 都回到关闭**，需手动重新开启
@@ -50,29 +50,32 @@ App 内置只读 debug server（默认关），本目录是它的 stdio MCP 封�
 
 - **默认关**：不开启就没有监听、没有键盘观察者、零热路径开销；
   重启 App 回到关。
-- **仅 tailnet 来源**：设备端逐连接校验来源地址，只放行
-  `100.64.0.0/10`（Tailscale CGNAT）与 `fd7a:115c:a1e0::/48`
-  （Tailscale ULA，含 `::ffff:` 映射形式）；局域网、公网、
-  loopback、无法解析的来源一律拒绝（fail-closed，403）。
-  iOS 无法稳定绑定 Tailscale 的 utun 接口，所以监听在所有
-  接口上、靠逐连接来源校验划界——**不要把 8765 端口转发到
-  tailnet 之外**。
+- **局域网 / tailnet 来源**（2026-12-29 用户放行局域网）：
+  设备端逐连接校验来源地址，放行局域网（RFC1918
+  `10/8`、`172.16/12`、`192.168/16`、IPv4/IPv6 链路本地、
+  IPv6 ULA）与 tailnet（`100.64.0.0/10` CGNAT、
+  `fd7a:115c:a1e0::/48` ULA，含 `::ffff:` 映射形式）；
+  公网、loopback、无法解析的来源一律拒绝
+  （fail-closed，403）。iOS 无法稳定绑定具体接口，所以
+  监听在所有接口上、靠逐连接来源校验划界——**不要把
+  8765 端口转发到公网**。
 - **Bearer token**：32 字节随机、优先存设备 Keychain（AfterFirstUnlock）、常量时间比较；侧载丢 Keychain 时兜底 App 容器文件（CompleteUntilFirstUserAuthentication、排除 iCloud/iTunes 备份，弱于 Keychain），设置页「token 存储」明示实际位置与保护等级，轮换先清除旧兜底文件；
   设置页可复制/轮换，轮换后旧 token 立即失效。token 不进仓库、
   不进日志、不进错误信息；MCP 侧只从环境变量读，且拒绝把
-  token 发往非 tailnet 地址（`TMUXWEB_IOS_DEBUG_ALLOW_NON_TAILNET=1`
+  token 发往非局域网/tailnet 地址（`TMUXWEB_IOS_DEBUG_ALLOW_NON_TAILNET=1`
   仅供本地 mock 测试，生产不要设）。
 - **只读**：非 GET 一律 405；没有写操作、没有输入注入、
   没有文件访问。
 - **截图敏感**：`/screenshot` 返回当前屏幕像素，含用户内容；
-  与其它路由同等门控（tailnet + token），但请只在需要定位
+  与其它路由同等门控（局域网/tailnet + token），但请只在需要定位
   视觉问题时调用，不要外传。
-- **明文 HTTP**：保密性来自 WireGuard（tailnet）+ token；
-  这也是为什么来源校验和 token 缺一不可。
+- **明文 HTTP**：tailnet 上保密性来自 WireGuard + token；
+  局域网是明文，同网段设备能看到流量（含截图），只在
+  可信网络开启，来源校验和 token 缺一不可。
 - **关闭即停**：关开关取消 listener、断开所有现有连接、
   在途请求不再回包（generation 失效）；关后端口不可达
   （连接拒绝）是验收项。
-- **限流与连接数上限**：并发连接上限 8，tailnet 来源超出回 429 `rate_limited`（不静默关闭），非 tailnet 仍无回复 fail-closed；
+- **限流与连接数上限**：并发连接上限 8，局域网/tailnet 来源超出回 429 `rate_limited`（不静默关闭），其它来源仍无回复 fail-closed；
   每来源固定窗口限流 120 请求/60s（含鉴权失败，防 token
   猜测），`/screenshot` 更严 20/60s。超限回 429
   `rate_limited` + `Retry-After`/`retry_after_s`；
@@ -101,7 +104,7 @@ App 内置只读 debug server（默认关），本目录是它的 stdio MCP 封�
 ## 限度（如实说明）
 
 - App 在后台时 iOS 可能挂起进程，debug server 随之无响应
-  （分型见上）；前台/锁屏未挂起时可用。真机 tailnet
+  （分型见上）；前台/锁屏未挂起时可用。真机局域网/tailnet
   实连需在用户环境验收。
 - `/network` 只记 REST 决策链（与 AppLog `[net]` 同源事实，
   但成功 GET 也记，环形保留最近 64 条）；WebSocket 帧不记。

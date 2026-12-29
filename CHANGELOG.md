@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.217.0
+
+- iOS 远程调试允许局域网接入（用户 2026-12-29）：来源放行局域网（RFC1918、链路本地、ULA）与 tailnet，公网/loopback 仍拒绝，Bearer token、默认关、只读、限流不变；设置开关改名「远程调试服务（局域网 / tailnet）」并明示局域网明文风险；ios-debug-mcp 封装同步放行局域网地址（公网仍拒绝发 token）。
+- iOS Harness 管理主机改列表选择（同 Web harness-host 下拉）：Picker 列 tmux 主机（排除 Muse/WorkBuddy 账号行），切换即重新查询，不再手动输入主机 id。
+- iOS 新建分享的分享对象改搜索筛选列表：复用侧边栏搜索语法（PaneContentSearch 多词 AND、#N 精确编号、短语/通配、简繁变体，同一 haystack），点选 pane，不再手动输入 pane id；已选有回显，列表截断 50 并提示总数。
+
 ## 0.216.0
 
 - 外部机器人可通过原会话与任务领取文件，宿主 send_file 支持回传，机器人用 get_file 或同源鉴权下载。支持 SHA-256、续传、撤权和过期清理。

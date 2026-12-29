@@ -1,6 +1,6 @@
 // TmuxWeb iOS remote-debug MCP client library.
 // Talks read-only HTTP to the in-app debug server
-// (Settings -> 远程调试, default off, tailnet + Bearer
+// (Settings -> 远程调试, default off, LAN/tailnet + Bearer
 // token only). The token comes from the environment and
 // is never logged, echoed, or put in an error message.
 
@@ -69,27 +69,55 @@ export const TOOLS = [
     description:
       "Current key-window screenshot (PNG). SENSITIVE: " +
       "contains whatever is on the user's screen. " +
-      "Gated by tailnet + token on the device.",
+      "Gated by LAN/tailnet + token on the device.",
     inputSchema: { type: "object", properties: {} },
     route: "/screenshot",
     image: true,
   },
 ];
 
+function ipv4Octets(h) {
+  const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!v4) return null;
+  const o = v4.slice(1).map(Number);
+  return o.some((n) => n > 255) ? null : o;
+}
+
 export function isTailnetHost(host) {
   const h = String(host || "").trim().toLowerCase()
     .replace(/^\[|\]$/g, "");
   if (h.endsWith(".ts.net")) return true;
-  const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (v4) {
-    const o = v4.slice(1).map(Number);
-    if (o.some((n) => n > 255)) return false;
-    return o[0] === 100 && o[1] >= 64 && o[1] <= 127;
-  }
+  const o = ipv4Octets(h);
+  if (o) return o[0] === 100 && o[1] >= 64 && o[1] <= 127;
   // Tailscale ULA fd7a:115c:a1e0::/48 (expanded or not,
   // the first three groups are never compressed away in
   // practice; require them literally, fail closed).
   return h.startsWith("fd7a:115c:a1e0:");
+}
+
+/// LAN host (user allowed LAN 2026-12-29): RFC1918,
+/// IPv4 link-local, IPv6 ULA / link-local. Public and
+/// loopback stay refused.
+export function isLanHost(host) {
+  const h = String(host || "").trim().toLowerCase()
+    .replace(/^\[|\]$/g, "").split("%")[0];
+  const o = ipv4Octets(h);
+  if (o) {
+    return o[0] === 10
+      || (o[0] === 172 && o[1] >= 16 && o[1] <= 31)
+      || (o[0] === 192 && o[1] === 168)
+      || (o[0] === 169 && o[1] === 254);
+  }
+  const first = h.split(":")[0];
+  if (!/^[0-9a-f]{1,4}$/.test(first) || !h.includes(":")) {
+    return false;
+  }
+  const v = parseInt(first, 16);
+  return (v & 0xfe00) === 0xfc00 || (v & 0xffc0) === 0xfe80;
+}
+
+export function isAllowedDebugHost(host) {
+  return isTailnetHost(host) || isLanHost(host);
 }
 
 export function loadConfig(env = process.env) {
@@ -101,7 +129,7 @@ export function loadConfig(env = process.env) {
   if (!host) {
     throw new Error(
       "TMUXWEB_IOS_DEBUG_HOST is required " +
-      "(device tailnet IP or *.ts.net name)");
+      "(device LAN/tailnet IP or *.ts.net name)");
   }
   if (!token) {
     throw new Error(
@@ -111,13 +139,14 @@ export function loadConfig(env = process.env) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("TMUXWEB_IOS_DEBUG_PORT is invalid");
   }
-  // Refuse to send the token anywhere but the tailnet.
+  // Refuse to send the token anywhere but LAN/tailnet.
   // The escape hatch exists only for local mock tests.
-  if (!isTailnetHost(host) &&
+  if (!isAllowedDebugHost(host) &&
       env.TMUXWEB_IOS_DEBUG_ALLOW_NON_TAILNET !== "1") {
     throw new Error(
-      "host is not a tailnet address " +
-      "(100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net); " +
+      "host is not a LAN/tailnet address " +
+      "(RFC1918/link-local/ULA, 100.64.0.0/10, " +
+      "fd7a:115c:a1e0::/48, *.ts.net); " +
       "refusing to send the debug token there");
   }
   return { host, token, port, timeoutMs };
@@ -154,7 +183,7 @@ export function classifyNetworkError(err) {
       code: "background_suspended_or_unreachable",
       hint: "timed out: app likely suspended in the " +
         "background (bring it to foreground) or the " +
-        "tailnet path is down",
+        "LAN/tailnet path is down",
     };
   }
   if (code === "ECONNRESET" || code === "EPIPE" ||
@@ -170,13 +199,13 @@ export function classifyNetworkError(err) {
     return {
       code: "host_unresolvable",
       hint: "host name did not resolve; check the " +
-        "tailnet name/IP and that Tailscale is up",
+        "LAN/tailnet name/IP and that the network is up",
     };
   }
   return {
     code: "network_error",
     hint: "is 远程调试 enabled on the device and the " +
-      "tailnet up?",
+      "LAN/tailnet up?",
   };
 }
 
@@ -204,7 +233,7 @@ export function classifyHttpError(status, code) {
   }
   if (status === 403) {
     return { code: "forbidden_source",
-             hint: "source not on tailnet" };
+             hint: "source not on LAN/tailnet" };
   }
   return { code: code || `http_${status}`, hint: "" };
 }

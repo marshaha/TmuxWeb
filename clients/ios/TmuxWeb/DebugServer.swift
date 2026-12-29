@@ -4,11 +4,12 @@ import Security
 import UIKit
 
 /// In-app remote-debug server (0.164.0): read-only HTTP on
-/// a configurable port (default 8765) for tailnet debugging from an MCP client
+/// a configurable port (default 8765) for LAN/tailnet debugging from an MCP client
 /// (clients/ios-debug-mcp). Default OFF — no listener, no
 /// observers, no cost until Settings → 诊断 turns it on.
 /// When on, every request passes DebugLogic.authorize:
-/// tailnet source (100.64.0.0/10, fd7a:115c:a1e0::/48)
+/// LAN or tailnet source (RFC1918/link-local/ULA,
+/// 100.64.0.0/10, fd7a:115c:a1e0::/48)
 /// plus a Keychain Bearer token, GET only. Turning the
 /// toggle off cancels the listener, disconnects every
 /// live connection and terminates in-flight requests;
@@ -18,8 +19,9 @@ import UIKit
 /// stable handle on the Tailscale utun interface; the
 /// per-connection source check is the boundary, and it
 /// fails closed on anything unparseable. HTTP is plain:
-/// confidentiality comes from WireGuard (tailnet) plus
-/// the token — never expose this port beyond the tailnet.
+/// confidentiality comes from the token (and WireGuard
+/// on tailnet; LAN is plaintext) — never expose this
+/// port to the public internet.
 final class DebugServer {
     static let shared = DebugServer()
 
@@ -365,10 +367,10 @@ final class DebugServer {
         lock.lock()
         let gen = generation
         let listening = listener != nil
-        // Connection cap: a tailnet caller over the cap
+        // Connection cap: an allowed caller over the cap
         // gets an explicit 429 rate_limited (peer
         // ruling, never a silent close) so the MCP
-        // client can type it and back off; non-tailnet
+        // client can type it and back off; disallowed
         // sources still fail closed with no reply.
         let admitted = listening
             && DebugLogic.admitConnection(
@@ -478,9 +480,9 @@ final class DebugServer {
             remoteAddress: remote,
             authorization: headers["authorization"],
             token: Self.token())
-        // Rate limit tailnet callers (including failed
+        // Rate limit allowed callers (including failed
         // auth, bounding token guessing). Disabled /
-        // non-tailnet callers get their plain rejection
+        // disallowed callers get their plain rejection
         // first and learn nothing about the limiter.
         if decision != .disabled
             && decision != .forbiddenSource {
@@ -755,7 +757,7 @@ final class DebugServer {
             "network_recent": DebugNetworkRing.recent(10),
             "screenshot_note": "GET /screenshot returns the "
                 + "key window as PNG; it contains user "
-                + "content and is gated by tailnet+token",
+                + "content and is gated by LAN/tailnet+token",
         ]
     }
 

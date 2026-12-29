@@ -238,6 +238,21 @@ func isValidShareSlug(_ slug: String) -> Bool {
                options: .regularExpression) != nil
 }
 
+/// One shareable pane with its precomputed search haystack
+/// (built once on load, not per keystroke — performance).
+private struct SharePaneEntry: Identifiable {
+    let pane: Pane
+    let hostName: String
+    let haystack: String
+    var id: String { pane.id }
+    var subtitle: String {
+        [hostName, pane.session, pane.path]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+    }
+}
+
 private struct NewShareView: View {
     let api: APIClient
     var onCreated: () async -> Void
@@ -253,6 +268,9 @@ private struct NewShareView: View {
     @State private var allowTerminal = false
     @State private var error: String?
     @State private var busy = false
+    @State private var paneQuery = ""
+    @State private var paneEntries: [SharePaneEntry] = []
+    @State private var panesLoaded = false
     @State private var created: CreatedShare?
     @State private var copied = false
 
@@ -300,9 +318,59 @@ private struct NewShareView: View {
                     }
                 } else {
                     Section("分享对象") {
-                        TextField("pane id（如 %12）", text: $paneId)
+                        // Search-filter picker reusing the
+                        // sidebar search syntax (user
+                        // 2026-12-29: 复用搜索筛选功能):
+                        // multi-word AND, #N exact number,
+                        // phrase/wildcard, 简繁 variants —
+                        // PaneContentSearch terms/matches over
+                        // the same haystack as the sidebar.
+                        TextField("搜索 pane（编号 / 标题 / 路径 / 主机）",
+                                  text: $paneQuery)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
+                        if !paneId.isEmpty {
+                            LabeledContent("已选", value: selectedLabel)
+                                .font(.footnote)
+                        }
+                        ForEach(filteredEntries.prefix(50)) { entry in
+                            Button {
+                                paneId = entry.pane.id
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if let n = entry.pane.number {
+                                        Text("#\(n)")
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    VStack(alignment: .leading,
+                                           spacing: 1) {
+                                        Text(entry.pane.displayTitle)
+                                            .lineLimit(1)
+                                        Text(entry.subtitle)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    if paneId == entry.pane.id {
+                                        Image(systemName: "checkmark")
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if panesLoaded && filteredEntries.isEmpty {
+                            Text("无匹配 pane")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        if filteredEntries.count > 50 {
+                            Text("共 \(filteredEntries.count) 个，只显示前 50 个，继续输入缩小范围")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         HStack {
                             TextField("slug", text: $slug)
                                 .autocorrectionDisabled()
@@ -336,6 +404,7 @@ private struct NewShareView: View {
                     Section { Text(error).foregroundStyle(.red) }
                 }
             }
+            .task { await loadPanes() }
             .navigationTitle("新建分享")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -352,6 +421,47 @@ private struct NewShareView: View {
                 }
             }
         }
+    }
+
+    private var filteredEntries: [SharePaneEntry] {
+        let terms = PaneContentSearch.terms(from: paneQuery)
+        guard !terms.isEmpty else { return paneEntries }
+        return paneEntries.filter { entry in
+            terms.allSatisfy { term in
+                PaneContentSearch.isNumberTerm(term)
+                    ? entry.pane.number.map {
+                        term == "#\($0)"
+                    } ?? false
+                    : PaneContentSearch.matches(
+                        entry.haystack, terms: [term])
+            }
+        }
+    }
+
+    private var selectedLabel: String {
+        if let entry = paneEntries.first(where: {
+            $0.pane.id == paneId
+        }) {
+            let number = entry.pane.number.map { "#\($0) " } ?? ""
+            return number + entry.pane.displayTitle
+        }
+        return paneId
+    }
+
+    private func loadPanes() async {
+        guard let hosts = try? await api.hosts(refresh: false)
+        else { return }
+        paneEntries = hosts.flatMap { host in
+            (host.panes ?? [])
+                .filter { !$0.id.hasPrefix("dsh:") }
+                .map { pane in
+                    SharePaneEntry(
+                        pane: pane, hostName: host.displayName,
+                        haystack: PaneContentSearch.haystack(
+                            pane: pane, host: host))
+                }
+        }
+        panesLoaded = true
     }
 
     private func create() {
