@@ -264,7 +264,7 @@ struct TranslateSettingsView: View {
     @State private var loading = true
     @State private var loadError: String?
     @State private var engine = "model"
-    @State private var freeProvider = "microsoft"
+    @State private var freeProvider = "google2"
     @State private var freeExpanded = false
     @State private var harness = ""
     @State private var harnessSearch = ""
@@ -841,12 +841,7 @@ struct TranslateSettingsView: View {
             error = "请填写两份翻译提示词，每份最多 2000 字"
             return
         }
-        if engine == "harness" {
-            guard !harness.isEmpty else {
-                error = "请选择翻译用的 Harness / Bot"
-                return
-            }
-        } else if engine == "model" {
+        if engine == "model" {
             guard !model.trimmingCharacters(
                 in: .whitespacesAndNewlines).isEmpty else {
                 error = "请检查模型名称"

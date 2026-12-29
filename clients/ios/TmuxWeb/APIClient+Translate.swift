@@ -263,7 +263,7 @@ struct TranslateOptions: Decodable {
         let rawEngine = c.flexibleString(forKey: .engine)
         engine = ["harness", "free"].contains(rawEngine) ? rawEngine! : "model"
         harness = c.flexibleString(forKey: .harness) ?? ""
-        freeProvider = c.flexibleString(forKey: .freeProvider) ?? "microsoft"
+        freeProvider = c.flexibleString(forKey: .freeProvider) ?? "google2"
     }
 
     /// Same options after a preferences-only save moved the revision.

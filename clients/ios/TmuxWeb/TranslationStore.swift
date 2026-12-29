@@ -270,10 +270,6 @@ final class TranslationStore: ObservableObject {
         }
         let trimmedHarness = harness.trimmingCharacters(
             in: .whitespacesAndNewlines)
-        if engine == "harness" && trimmedHarness.isEmpty {
-            throw TranslationError.message(
-                "请选择翻译用的 Harness / Bot")
-        }
         let changed = custom != options.custom
             || !trimmedKey.isEmpty || !trimmedURL.isEmpty
             || trimmedModel != options.model

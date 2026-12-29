@@ -52,7 +52,7 @@ _RelayTimeoutError = ()
 
 
 def free_provider_of(data):
-    return data.get("free_provider") if data.get("free_provider") in free.PROVIDERS else "microsoft"
+    return data.get("free_provider") if data.get("free_provider") in free.PROVIDERS else free.DEFAULT_PROVIDER
 
 
 def engine_of(data):
@@ -81,10 +81,8 @@ def config(data=None):
             route = provider.custom_route(data["url"], data["key"])
         return data, route
     except (ValueError, KeyError, OSError, TypeError):
-        # A broken model route must not block the harness engine, which never uses it.
-        if engine_of(data) in ("harness", "free"):
-            return data, {}
-        raise HTTPException(503, "翻译服务配置异常") from None
+        # A broken or undefined model route falls back to the free channel.
+        return data, {}
 
 
 PREF_DEFAULTS = {"tone": "natural", "view": "both", "sentView": "both", "outgoing": False,
@@ -140,8 +138,8 @@ def options():
     engine, harness = engine_of(data), checked_target(data.get("harness"))
     return {**preferences(data), "custom": bool(data.get("custom")), "model": data.get("model", provider.DEFAULT_MODEL),
             "prompts": data.get("prompts", PROMPTS), "defaults": PROMPTS,
-            "ready": True if engine == "free" else bool(harness) if engine == "harness"
-            else bool(route.get("key") or route.get("ssh"))}
+            # Always ready: undefined model/harness falls back to free.
+            "ready": True}
 
 
 def select_route(body, previous):
@@ -175,15 +173,16 @@ def save_locked(body, prefs_only, binding):
         provider.write(data)
         return preferences(data)
     # Older clients omit engine/harness; keep the saved choice instead of resetting it.
-    engine = body.get("engine", engine_of(data))
+    # Specifying only a free channel selects the free engine.
+    engine = body.get("engine", "free" if "freeProvider" in body else engine_of(data))
     if engine not in ENGINES:
         raise HTTPException(400, "请检查翻译引擎")
     harness_raw = body.get("harness", data.get("harness", ""))
     harness = checked_target(harness_raw)
     if harness_raw and not harness:
         raise HTTPException(400, "翻译目标无效，请重新选择 Harness / Bot")
-    if engine == "harness" and not harness:
-        raise HTTPException(400, "请选择翻译用的 Harness / Bot")
+    # Harness engine without a target is allowed: translation falls back
+    # to the free channel until one is picked.
     free_provider = body.get("freeProvider", free_provider_of(data))
     if free_provider not in free.PROVIDERS:
         raise HTTPException(400, "请检查免费翻译接口")
@@ -217,7 +216,7 @@ def save_locked(body, prefs_only, binding):
         raise HTTPException(400, "请检查模型名称")
     try:
         route = select_route(body, data)
-        if not route.get("ssh"):
+        if not route.get("ssh") and (body.get("custom") is True or route.get("key")):
             provider.validate(route)
         settings = {"model": body["model"], "prompts": prompts, "revision": os.urandom(12).hex(),
                     "engine": engine, "harness": harness, "free_provider": free_provider}
@@ -435,60 +434,70 @@ class Translation(Plugin):
             # Engine and harness target come only from saved settings. A request
             # body naming its own target would turn translation into an open relay.
             engine = engine_of(settings)
-            if engine == "free":
-                name = free_provider_of(settings)
-                token = hashlib.sha256(json.dumps(
-                    [engine, name, target, tone, text]).encode()).digest()
+            fallback = free_provider_of(settings)
 
+            async def free_work():
+                _, masked, parts = prepared
+                try:
+                    result = await free.translate(fallback, masked, target)
+                    return finish(result, masked, parts, target)
+                except (httpx.HTTPError, OSError, ValueError, KeyError,
+                        IndexError, TypeError, RecursionError):
+                    raise HTTPException(502, "免费翻译接口异常，请重试或换一个接口") from None
+
+            def with_fallback(primary, primary_timeout):
+                """Undefined/broken primary engine -> free channel (google2
+                unless another free provider was specified)."""
                 async def work():
-                    _, masked, parts = prepared
                     try:
-                        result = await free.translate(name, masked, target)
-                        return finish(result, masked, parts, target)
-                    except (httpx.HTTPError, OSError, ValueError, KeyError,
-                            IndexError, TypeError, RecursionError):
-                        raise HTTPException(502, "免费翻译接口异常，请重试或换一个接口") from None
+                        async with asyncio.timeout(primary_timeout):
+                            return await primary()
+                    except HTTPException as exc:
+                        if exc.status_code == 400 or "设置已变化" in str(exc.detail):
+                            raise
+                    except TimeoutError:
+                        pass
+                    return await free_work()
+                return work
 
-                timeout = 30
-            elif engine == "harness":
+            primary = None
+            if engine == "harness":
                 target_ref = checked_target(settings.get("harness"))
-                if not target_ref:
-                    raise HTTPException(409, "请在设置的插件中选择翻译用的 Harness / Bot")
-                if relay_ask is None:
-                    raise HTTPException(503, "翻译服务不可用")
                 source, session = body.get("source", ""), body.get("session", "")
                 if not isinstance(source, str) or not isinstance(session, str):
                     raise HTTPException(400, "请检查来源会话")
-                if source == target_ref:
-                    raise HTTPException(409, "翻译会话不能翻译自身")
-                if not target_ref.startswith(("ext:", "dsh:")) and not settings.get("binding"):
-                    raise HTTPException(409, "请在翻译设置中确认并绑定当前会话")
-                token = hashlib.sha256(json.dumps(
-                    [engine, target_ref, settings.get("revision", "initial"), source, session, target, tone, text]).encode()).digest()
+                usable = bool(target_ref) and relay_ask is not None and source != target_ref and (
+                    target_ref.startswith(("ext:", "dsh:")) or settings.get("binding"))
+                if usable:
+                    token = hashlib.sha256(json.dumps(
+                        [engine, target_ref, fallback, settings.get("revision", "initial"),
+                         source, session, target, tone, text]).encode()).digest()
 
-                async def ask(payload):
-                    if read_settings().get("revision", "initial") != body.get("revision"):
-                        raise HTTPException(409, "翻译设置已变化")
-                    if target_ref.startswith(("ext:", "dsh:")):
-                        return await relay_ask(payload)
-                    reply = await ctx.services.translation_worker(
-                        target_ref, binding=settings.get("binding"), source=source,
-                        session=session, question=payload.question)
-                    return {"reply": reply}
+                    async def ask(payload):
+                        if read_settings().get("revision", "initial") != body.get("revision"):
+                            raise HTTPException(409, "翻译设置已变化")
+                        if target_ref.startswith(("ext:", "dsh:")):
+                            return await relay_ask(payload)
+                        reply = await ctx.services.translation_worker(
+                            target_ref, binding=settings.get("binding"), source=source,
+                            session=session, question=payload.question)
+                        return {"reply": reply}
 
-                async def work():
-                    return await translate_harness(target_ref, prepared, target, ask)
-
-                timeout = HARNESS_TIMEOUT + 15
-            else:
+                    primary = lambda: translate_harness(target_ref, prepared, target, ask)
+                    work, timeout = with_fallback(primary, HARNESS_TIMEOUT + 15), HARNESS_TIMEOUT + 50
+            elif engine == "model":
                 _, route = config(settings)
                 item = dict(route, model=settings.get("model", provider.DEFAULT_MODEL), prompt=prompt)
-                if not item.get("key") and not item.get("ssh"):
-                    raise HTTPException(409, "请在设置的插件中配置智能翻译密钥")
+                if item.get("key") or item.get("ssh"):
+                    token = hashlib.sha256(json.dumps(
+                        [engine, item, fallback, target, tone, text], sort_keys=True).encode()).digest()
+                    primary = lambda: translate(item, prepared, target)
+                    work, timeout = with_fallback(primary, 35), 70
+            if primary is None:  # free engine, or model/harness undefined
+                engine = "free"
                 token = hashlib.sha256(json.dumps(
-                    [engine, item, target, tone, text], sort_keys=True).encode()).digest()
-                work = lambda: translate(item, prepared, target)
-                timeout = 35
+                    [engine, fallback, target, tone, text]).encode()).digest()
+                work, timeout = free_work, 30
             if token in cache:
                 expires, result = cache.pop(token)
                 if expires > time.monotonic():
