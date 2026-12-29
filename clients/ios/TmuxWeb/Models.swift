@@ -42,10 +42,15 @@ struct Host: Decodable, Identifiable, Hashable {
     let id: String
     var name: String?
     var kind: String?
-    /// Chat-host glyph hint ("muse" on Muse account rows).
+    /// Chat-host glyph hint ("muse" on Muse account rows,
+    /// "workbuddy" on WorkBuddy account rows).
     var icon: String?
-    /// Muse account id on account chat-host rows
-    /// (id "muse-account:<account_id>"); nil elsewhere.
+    /// Chat provider on chat-host rows ("workbuddy" on
+    /// WorkBuddy account rows); nil on tmux hosts.
+    var provider: String?
+    /// Account id on account chat-host rows
+    /// (id "muse-account:<account_id>" /
+    /// "workbuddy-account:<account_id>"); nil elsewhere.
     var accountId: String?
     /// Reachability only; pane-list freshness is listingState.
     /// An SSH host with no WS client still reports online here.
@@ -86,10 +91,29 @@ struct Host: Decodable, Identifiable, Hashable {
         return id.hasPrefix("muse-account:")
             ? String(id.dropFirst("muse-account:".count)) : nil
     }
+    /// WorkBuddy account chat-host row: one sidebar group per
+    /// account, holding its task sessions. The id prefix is
+    /// authoritative; provider/icon + account_id are the
+    /// tolerant fallback, mirroring the Muse account row.
+    var isWorkBuddyAccountHost: Bool {
+        id.hasPrefix("workbuddy-account:")
+            || ((provider == "workbuddy" || icon == "workbuddy")
+                && !(accountId ?? "").isEmpty)
+    }
+    var workBuddyAccountId: String? {
+        if let accountId, !accountId.isEmpty { return accountId }
+        return id.hasPrefix("workbuddy-account:")
+            ? String(id.dropFirst("workbuddy-account:".count))
+            : nil
+    }
     /// Sidebar badge separating connectivity from listing state:
     /// nil when online with a fresh list (the quiet common case).
     var statusBadge: String? {
         if isMuseChatHost { return isOnline ? nil : "离线" }
+        // WorkBuddy status is login state, not reachability.
+        if isWorkBuddyAccountHost {
+            return isOnline ? nil : "未登录"
+        }
         switch (isOnline, listingState) {
         case (true, "cached"): return "列表缓存"
         case (true, "unavailable"): return "列表不可用"
@@ -100,7 +124,8 @@ struct Host: Decodable, Identifiable, Hashable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, kind, icon, status, stale, error, panes
+        case id, name, kind, icon, provider, status, stale, error
+        case panes
         case accountId = "account_id"
         case listingState = "listing_state"
         case chatSessions = "chat_sessions"
@@ -113,6 +138,7 @@ struct Host: Decodable, Identifiable, Hashable {
         name = c.flexibleString(forKey: .name)
         kind = c.flexibleString(forKey: .kind)
         icon = c.flexibleString(forKey: .icon)
+        provider = c.flexibleString(forKey: .provider)
         accountId = c.flexibleString(forKey: .accountId)
         status = c.flexibleString(forKey: .status)
         listingState = c.flexibleString(forKey: .listingState)
@@ -143,6 +169,23 @@ struct Host: Decodable, Identifiable, Hashable {
                     session.accountName = name
                 }
                 if session.provider == nil { session.provider = "muse" }
+                return session
+            }
+        } else if isWorkBuddyAccountHost {
+            // Task rows carry provider/account_id/account_name;
+            // fill attribution from the owning account row when
+            // a row omits it (same rule as Muse accounts).
+            chatSessions = chatSessions?.map { session in
+                var session = session
+                if session.accountId == nil {
+                    session.accountId = workBuddyAccountId
+                }
+                if session.accountName == nil {
+                    session.accountName = name
+                }
+                if session.provider == nil {
+                    session.provider = "workbuddy"
+                }
                 return session
             }
         }

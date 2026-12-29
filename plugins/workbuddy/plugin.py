@@ -1,9 +1,14 @@
 """WorkBuddy（在线版 workbuddy.ai）插件：纯 headless，进程内运行。
 
 零浏览器、零常驻子进程。任务/对话/模型/附件全部走站内 REST + ACP
-（wb_http）；登录态是用户导入的 cookie（cookies.CookieStore，数据目录
-cookies.json 0600），靠每次 REST 响应的 Set-Cookie 合并落盘保鲜。
-没导入 cookie 时插件照常加载，status 显示未登录，不报错。
+（wb_http）；登录态是 headless 授权 token 或用户导入的 cookie，靠
+Set-Cookie 合并落盘保鲜。没登录时插件照常加载，status 显示未登录。
+
+多账户：accounts.json 注册表（id/名称/默认账户），每账户独立
+token/cookie/模型/Conv/登录会话（默认账户沿用数据目录根部旧文件，
+新增账户在 accounts/<id>/），任务注册表全局一份、每行带 account_id
+反查归属。主机列表每账户一行 chat host（登录了即使零任务也显示，
+同 Muse 账号行），账户名可重命名。
 
 并发形状：同步 HTTP 一律 asyncio.to_thread 丢线程池，不再一把锁串行
 全部命令；Conv.prompt 本来就在后台线程；tasks.json 读写加锁+原子写。
@@ -68,15 +73,17 @@ def _atomic_write(path, payload):
         raise
 
 
-class Service:
-    """进程内 WorkBuddy 服务：cookie store + Conv 缓存 + 模型缓存 +
-    tasks.json 注册表 + model.txt + netlog 环形日志。同步方法，调用方
-    一律 to_thread；内部各自加锁，不串行全部命令。"""
+class AccountService:
+    """单个 WorkBuddy 账户：独立 cookie/token/模型/Conv/登录会话。
+    同步方法，调用方一律 to_thread；内部各自加锁。凭据回调绑本账户
+    的 cookie store，A 账户响应下发的 Set-Cookie 绝不合并进 B。"""
 
-    def __init__(self, ctx):
+    def __init__(self, ctx, manager, account_id, name, data_dir):
         self.ctx = ctx
-        configured = ctx.config.get("data_dir")
-        self.data_dir = Path(configured) if configured else ctx.data_dir
+        self.manager = manager
+        self.account_id = account_id
+        self.name = name
+        self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         with suppress(OSError):
             os.chmod(self.data_dir, 0o700)
@@ -95,10 +102,6 @@ class Service:
         self._models = None
         self._models_at = 0.0
         self._models_lock = threading.Lock()
-        self._registry_lock = threading.Lock()
-        self._registry = self._load_registry()
-        self._netlog = deque(maxlen=300)
-        self._netlog_lock = threading.Lock()
         self.model_name = self._load_model()
 
     # ---------------------------------------------------------- 基础件
@@ -107,14 +110,15 @@ class Service:
                 "on_response": self._log}
 
     def _log(self, method, path, status):
-        with self._netlog_lock:
-            self._netlog.append({"method": method, "host": "www.workbuddy.ai",
-                                 "path": urlsplit(path).path, "status": status,
-                                 "at": int(time.time())})
+        self.manager._log(self.account_id, method, path, status)
 
-    def netlog(self):
-        with self._netlog_lock:
-            return {"entries": list(self._netlog)[-200:]}
+    def credential_info(self):
+        """廉价本地凭据形状（不联网）：主机列表显隐/status 聚合用。"""
+        return {**self.cookies.status(), **self.auth_client.store.status()}
+
+    def has_credential(self):
+        info = self.credential_info()
+        return bool(info.get("has_session") or info.get("has_token"))
 
     @staticmethod
     def _fail(exc):
@@ -225,71 +229,6 @@ class Service:
         self._save_model(want)
         return {"current": want, "previous": before, "model": want}
 
-    # ---------------------------------------------------------- 任务注册表
-    def _load_registry(self):
-        try:
-            rows = json.loads((self.data_dir / "tasks.json").read_text())
-            return rows if isinstance(rows, list) else []
-        except (OSError, ValueError):
-            return []
-
-    def _save_registry_locked(self):
-        _atomic_write(self.data_dir / "tasks.json",
-                      json.dumps(self._registry, ensure_ascii=False).encode())
-
-    def registry(self):
-        with self._registry_lock:
-            return [dict(row) for row in self._registry]
-
-    def register(self, cid, title):
-        now = int(time.time())
-        url = f"https://www.workbuddy.ai/app/conversation/{cid}"
-        with self._registry_lock:
-            for task in self._registry:
-                if str(task.get("id")) == cid:
-                    task.update({"url": url, "updated_at": now})
-                    if title:
-                        task["title"] = title
-                    self._save_registry_locked()
-                    return dict(task)
-            task = {"id": cid, "url": url, "title": title or cid,
-                    "created_at": now, "updated_at": now}
-            self._registry.append(task)
-            self._save_registry_locked()
-            return dict(task)
-
-    def find_task(self, task_id):
-        with self._registry_lock:
-            for task in self._registry:
-                if str(task.get("id")) == task_id:
-                    return dict(task)
-        raise ServiceError("unknown_task",
-                           f"未知任务 {task_id}（只认经 TmuxWeb 创建/打开过的任务）")
-
-    def rename_task(self, task_id, title):
-        with self._registry_lock:
-            for row in self._registry:
-                if str(row.get("id")) == task_id:
-                    row["title"] = title
-                    row["updated_at"] = int(time.time())
-            self._save_registry_locked()
-        return {"id": task_id, "title": title}
-
-    def archive_task(self, task_id):
-        with self._registry_lock:
-            self._registry = [r for r in self._registry if str(r.get("id")) != task_id]
-            self._save_registry_locked()
-        with self._convs_lock:
-            self.convs.pop(task_id, None)
-        return {"id": task_id, "archived": True}
-
-    def touch_task(self, task_id):
-        with self._registry_lock:
-            for row in self._registry:
-                if str(row.get("id")) == task_id:
-                    row["updated_at"] = int(time.time())
-            self._save_registry_locked()
-
     # ---------------------------------------------------------- Conv 缓存
     def _conv_lock(self, cid):
         with self._convs_lock:
@@ -330,13 +269,14 @@ class Service:
         with suppress(Exception):
             conv.warmup(self.model_id(cookie))
 
-    @staticmethod
-    def conv_state(conv, task):
+    def conv_state(self, conv, task):
         messages, running = conv.state()
         for row in messages:
             row.pop("id", None)
         raw = "\n\n".join(m["text"] for m in messages)[-60000:]
-        return {**task, "messages": messages, "raw_text": raw,
+        return {**task, "account_id": self.account_id,
+                "account_name": self.name,
+                "messages": messages, "raw_text": raw,
                 "running": running, "logged_in": True,
                 "send_error": getattr(conv, "send_error", "")}
 
@@ -399,15 +339,12 @@ class Service:
                     "或导入 cookie（Cookie-Editor 导出 workbuddy.ai）")
         return {"logged_in": logged_in, "url": base_url, "model": self.model_name,
                 "note": note, "base_url": base_url, "headless": True,
+                "account_id": self.account_id, "account_name": self.name,
                 "auth_mode": "token" if info["has_token"] else
                              "cookie" if info["has_session"] else None,
                 **info}
 
-    def tasks(self):
-        rows = sorted(self.registry(), key=lambda t: -t.get("updated_at", 0))
-        return {"tasks": rows}
-
-    def create(self, args):
+    def create(self, args, register):
         files = args.get("files") or []
         prompt = args.get("prompt") or ""
         try:
@@ -425,16 +362,14 @@ class Service:
         threading.Thread(target=self._warm, args=(conv, cookie), daemon=True).start()
         conv.prompt(prompt, model_id, blocks=blocks, wait=False)
         title = (title_src or "附件任务").strip().splitlines()[0][:60]
-        task = self.register(cid, title)
+        task = register(cid, title, self.account_id)
         return {**self.conv_state(conv, task), "model": self.model_name}
 
-    def task(self, task_id):
-        task = self.find_task(task_id)
-        conv = self.cached_conv(task_id) or self.conv_for(task)
+    def task(self, task):
+        conv = self.cached_conv(task["id"]) or self.conv_for(task)
         return self.conv_state(conv, task)
 
-    def send(self, args):
-        task = self.find_task(args["task_id"])
+    def send(self, args, task):
         try:
             cookie = self.cookie_header()
             blocks = self.blocks_for(cookie, args)
@@ -443,12 +378,11 @@ class Service:
                         blocks=blocks, wait=False)
         except wb_http.HttpError as exc:
             raise self._fail(exc) from exc
-        self.touch_task(task["id"])
+        self.manager.touch_task(task["id"])
         return {**self.conv_state(conv, task), "model": self.model_name}
 
-    def stop(self, task_id):
-        task = self.find_task(task_id)
-        conv = self.cached_conv(task_id) or self.conv_for(task)
+    def stop(self, task):
+        conv = self.cached_conv(task["id"]) or self.conv_for(task)
         try:
             return {"stopped": bool(conv.cancel())}
         except wb_http.HttpError as exc:
@@ -463,6 +397,356 @@ class Service:
         status = self.status()
         return {"imported": accepted, "logged_in": status["logged_in"],
                 "url": status["url"], "note": status["note"]}
+
+
+ACCOUNT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+
+class Service:
+    """多账户管理器：accounts.json 注册表 + 全局任务注册表 + netlog。
+    路由面旧方法保留（缺省默认账户），任务面按注册表 account_id 路由
+    到所属账户，凭据/模型/Conv 永不跨账户。"""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        configured = ctx.config.get("data_dir")
+        self.data_dir = Path(configured) if configured else ctx.data_dir
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        with suppress(OSError):
+            os.chmod(self.data_dir, 0o700)
+        self._accounts_lock = threading.Lock()
+        self._registry_lock = threading.Lock()
+        self._registry = self._load_registry()
+        self._netlog = deque(maxlen=300)
+        self._netlog_lock = threading.Lock()
+        self._account_rows, self._default_id = self._load_accounts()
+        self._services = {}
+        for row in self._account_rows:
+            self._services[row["id"]] = self._make_service(row)
+
+    # ---------------------------------------------------------- 账户注册表
+    def _account_dir(self, account_id):
+        # 默认账户沿用根部旧文件（token/cookies/tasks/model 原地不动，
+        # 利于回滚）；新增账户独立子目录。
+        if account_id == "default":
+            return self.data_dir
+        return self.data_dir / "accounts" / account_id
+
+    def _make_service(self, row):
+        return AccountService(self.ctx, self, row["id"], row["name"],
+                              self._account_dir(row["id"]))
+
+    def _load_accounts(self):
+        try:
+            data = json.loads((self.data_dir / "accounts.json").read_text())
+            rows = [r for r in data.get("accounts") or []
+                    if isinstance(r, dict) and ACCOUNT_ID.fullmatch(str(r.get("id") or ""))]
+            default = str(data.get("default_account_id") or "")
+        except (OSError, ValueError, AttributeError):
+            rows, default = [], ""
+        if not rows:
+            rows = [{"id": "default", "name": "WorkBuddy",
+                     "created_at": int(time.time()), "explicit": False}]
+            default = "default"
+        for row in rows:
+            row.setdefault("name", "WorkBuddy")
+            row.setdefault("created_at", 0)
+            row.setdefault("explicit", row["id"] != "default")
+        if default not in {r["id"] for r in rows}:
+            default = rows[0]["id"]
+        return rows, default
+
+    def _save_accounts_locked(self):
+        _atomic_write(self.data_dir / "accounts.json", json.dumps(
+            {"default_account_id": self._default_id,
+             "accounts": self._account_rows}, ensure_ascii=False).encode())
+
+    def account_rows(self):
+        with self._accounts_lock:
+            return [dict(r) for r in self._account_rows]
+
+    @property
+    def default_account_id(self):
+        return self._default_id
+
+    def account(self, account_id=None):
+        """AccountService；None/空 = 默认账户，未知 id 报错不静默串号。"""
+        aid = str(account_id or self._default_id)
+        svc = self._services.get(aid)
+        if svc is None:
+            raise ServiceError("unknown_account", f"未知 WorkBuddy 账户 {aid}")
+        return svc
+
+    def account_name(self, account_id):
+        svc = self._services.get(str(account_id or "default"))
+        return svc.name if svc else "WorkBuddy"
+
+    def add_account(self, name=None):
+        with self._accounts_lock:
+            name = str(name or "").strip()[:60]
+            if not name:
+                name = f"WorkBuddy {len(self._account_rows) + 1}"
+            row = {"id": uuid4().hex[:12], "name": name,
+                   "created_at": int(time.time()), "explicit": True}
+            self._account_rows.append(row)
+            self._services[row["id"]] = self._make_service(row)
+            self._save_accounts_locked()
+            return self._account_summary(row)
+
+    def rename_account(self, account_id, name):
+        name = str(name or "").strip()[:60]
+        if not name:
+            raise ServiceError("bad_name", "账户名不能为空")
+        with self._accounts_lock:
+            row = next((r for r in self._account_rows
+                        if r["id"] == str(account_id)), None)
+            if row is None:
+                raise ServiceError("unknown_account",
+                                   f"未知 WorkBuddy 账户 {account_id}")
+            row["name"] = name
+            row["explicit"] = True
+            self._services[row["id"]].name = name
+            self._save_accounts_locked()
+            return self._account_summary(row)
+
+    def delete_account(self, account_id):
+        aid = str(account_id)
+        with self._accounts_lock:
+            row = next((r for r in self._account_rows if r["id"] == aid), None)
+            if row is None:
+                raise ServiceError("unknown_account",
+                                   f"未知 WorkBuddy 账户 {account_id}")
+            svc = self._services.pop(aid)
+            self._account_rows = [r for r in self._account_rows
+                                  if r["id"] != aid]
+            if self._default_id == aid:
+                self._default_id = (self._account_rows[0]["id"]
+                                    if self._account_rows else "default")
+            if not self._account_rows:
+                fresh = {"id": "default", "name": "WorkBuddy",
+                         "created_at": int(time.time()), "explicit": False}
+                self._account_rows = [fresh]
+                self._default_id = "default"
+                self._services["default"] = self._make_service(fresh)
+            self._save_accounts_locked()
+        with suppress(Exception):
+            svc.cancel_headless_login()
+        svc.reset()
+        with self._registry_lock:
+            self._registry = [t for t in self._registry
+                              if str(t.get("account_id") or "default") != aid]
+            self._save_registry_locked()
+        # 凭据文件删除：默认账户只删根部凭据（accounts/tasks 注册表保留），
+        # 新增账户整目录删。
+        if aid == "default":
+            for name in ("token.json", "token.json.lock", "cookies.json",
+                         "model.txt"):
+                with suppress(OSError):
+                    (self.data_dir / name).unlink()
+        else:
+            shutil.rmtree(self._account_dir(aid), ignore_errors=True)
+        return {"deleted": aid, **self.accounts()}
+
+    def _account_summary(self, row):
+        svc = self._services[row["id"]]
+        info = svc.credential_info()
+        tasks = [t for t in self.registry()
+                 if str(t.get("account_id") or "default") == row["id"]]
+        return {"id": row["id"], "name": row["name"],
+                "created_at": row.get("created_at") or 0,
+                "is_default": row["id"] == self._default_id,
+                "explicit": bool(row.get("explicit")),
+                "logged_in": bool(info.get("has_session")
+                                  or info.get("has_token")),
+                "auth_mode": "token" if info.get("has_token") else
+                             "cookie" if info.get("has_session") else None,
+                "model": svc.model_name, "task_count": len(tasks),
+                **info}
+
+    def accounts(self):
+        return {"accounts": [self._account_summary(r)
+                             for r in self.account_rows()],
+                "default_account_id": self._default_id}
+
+    def visible_accounts(self):
+        """主机列表可见账户：显式添加/改过名、已登录、或有任务。
+        从未用过的默认账户不占一行（同 Muse 未配置不发行）。"""
+        out = []
+        for row in self.account_rows():
+            summary = self._account_summary(row)
+            if summary["explicit"] or summary["logged_in"] \
+                    or summary["task_count"]:
+                out.append(summary)
+        return out
+
+    # ---------------------------------------------------------- 任务注册表
+    def _load_registry(self):
+        try:
+            rows = json.loads((self.data_dir / "tasks.json").read_text())
+            return rows if isinstance(rows, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def _save_registry_locked(self):
+        _atomic_write(self.data_dir / "tasks.json",
+                      json.dumps(self._registry, ensure_ascii=False).encode())
+
+    def registry(self):
+        with self._registry_lock:
+            return [dict(row) for row in self._registry]
+
+    def register(self, cid, title, account_id="default"):
+        now = int(time.time())
+        url = f"https://www.workbuddy.ai/app/conversation/{cid}"
+        with self._registry_lock:
+            for task in self._registry:
+                if str(task.get("id")) == cid:
+                    task.update({"url": url, "updated_at": now,
+                                 "account_id": account_id})
+                    if title:
+                        task["title"] = title
+                    self._save_registry_locked()
+                    return dict(task)
+            task = {"id": cid, "url": url, "title": title or cid,
+                    "account_id": account_id,
+                    "created_at": now, "updated_at": now}
+            self._registry.append(task)
+            self._save_registry_locked()
+            return dict(task)
+
+    def find_task(self, task_id):
+        with self._registry_lock:
+            for task in self._registry:
+                if str(task.get("id")) == task_id:
+                    return dict(task)
+        raise ServiceError("unknown_task",
+                           f"未知任务 {task_id}（只认经 TmuxWeb 创建/打开过的任务）")
+
+    def rename_task(self, task_id, title):
+        with self._registry_lock:
+            for row in self._registry:
+                if str(row.get("id")) == task_id:
+                    row["title"] = title
+                    row["updated_at"] = int(time.time())
+            self._save_registry_locked()
+        return {"id": task_id, "title": title}
+
+    def archive_task(self, task_id):
+        task = None
+        with self._registry_lock:
+            for row in self._registry:
+                if str(row.get("id")) == task_id:
+                    task = dict(row)
+            self._registry = [r for r in self._registry
+                              if str(r.get("id")) != task_id]
+            self._save_registry_locked()
+        if task is not None:
+            svc = self._services.get(
+                str(task.get("account_id") or "default"))
+            if svc is not None:
+                with svc._convs_lock:
+                    svc.convs.pop(task_id, None)
+        return {"id": task_id, "archived": True}
+
+    def touch_task(self, task_id):
+        with self._registry_lock:
+            for row in self._registry:
+                if str(row.get("id")) == task_id:
+                    row["updated_at"] = int(time.time())
+            self._save_registry_locked()
+
+    # ---------------------------------------------------------- 路由面
+    def _log(self, account_id, method, path, status):
+        with self._netlog_lock:
+            self._netlog.append({"method": method, "host": "www.workbuddy.ai",
+                                 "account_id": account_id,
+                                 "path": urlsplit(path).path, "status": status,
+                                 "at": int(time.time())})
+
+    def netlog(self):
+        with self._netlog_lock:
+            return {"entries": list(self._netlog)[-200:]}
+
+    def status(self, account_id=None):
+        svc = self.account(account_id)
+        return {**svc.status(), **self.accounts()}
+
+    def reset(self, account_id=None):
+        if account_id:
+            self.account(account_id).reset()
+        else:
+            for svc in list(self._services.values()):
+                svc.reset()
+
+    def start_headless_login(self, account_id=None):
+        svc = self.account(account_id)
+        return {**svc.start_headless_login(), "account_id": svc.account_id}
+
+    def headless_login_status(self, session_id=None, account_id=None):
+        return self.account(account_id).headless_login_status(session_id)
+
+    def cancel_headless_login(self, session_id=None, account_id=None):
+        return self.account(account_id).cancel_headless_login(session_id)
+
+    def import_cookies(self, cookies, account_id=None):
+        svc = self.account(account_id)
+        return {**svc.import_cookies(cookies), "account_id": svc.account_id,
+                "account_name": svc.name}
+
+    def cookie_header(self, account_id=None):
+        return self.account(account_id).cookie_header()
+
+    def tasks(self, account_id=None):
+        rows = sorted(self.registry(), key=lambda t: -t.get("updated_at", 0))
+        if account_id:
+            self.account(account_id)          # 未知账户报错不静默空表
+            rows = [t for t in rows
+                    if str(t.get("account_id") or "default") == str(account_id)]
+        for row in rows:
+            row.setdefault("account_id", "default")
+            row["account_name"] = self.account_name(row["account_id"])
+        return {"tasks": rows}
+
+    def create(self, args):
+        svc = self.account(args.get("account_id"))
+        return svc.create(args, self.register)
+
+    def _task_service(self, task_id):
+        task = self.find_task(task_id)
+        return self.account(task.get("account_id") or "default"), task
+
+    def task(self, task_id):
+        svc, task = self._task_service(task_id)
+        return svc.task(task)
+
+    def send(self, args):
+        svc, task = self._task_service(args["task_id"])
+        return svc.send(args, task)
+
+    def stop(self, task_id):
+        svc, task = self._task_service(task_id)
+        return svc.stop(task)
+
+    def models(self, account_id=None):
+        return self.account(account_id).models()
+
+    def set_model(self, want, account_id=None):
+        return self.account(account_id).set_model(want)
+
+    def models_for_task(self, task_id):
+        svc, _task = self._task_service(task_id)
+        return svc.models()
+
+    def set_model_for_task(self, task_id, want):
+        svc, _task = self._task_service(task_id)
+        return svc.set_model(want)
+
+    def is_running(self, task_id):
+        try:
+            svc, _task = self._task_service(task_id)
+        except ServiceError:
+            return False
+        return svc.is_running(task_id)
 
 
 class Courier:
@@ -513,7 +797,9 @@ class WorkBuddy(Plugin):
                 return await asyncio.to_thread(fn, *args)
             except ServiceError as exc:
                 status = {"not_logged_in": 409, "bad_config": 500,
-                          "unknown_task": 404, "unknown_login": 404, "no_cookies": 422,
+                          "unknown_task": 404, "unknown_login": 404,
+                          "unknown_account": 404, "bad_name": 422,
+                          "no_cookies": 422,
                           "model_switch_failed": 422,
                           "attach_failed": 422}.get(exc.code, 502)
                 raise HTTPException(status, exc.message) from exc
@@ -521,40 +807,102 @@ class WorkBuddy(Plugin):
         self._run = run
         service = self.service
 
-        async def preupload(entry):
-            """收件即上传：附件落本地后后台传到 COS，发送只等 ACP prompt。"""
+        async def preupload(entry, account_id=None):
+            """收件即上传：附件落本地后后台传到 COS，发送只等 ACP prompt。
+            凭据按任务所属账户取，回调绑该账户 cookie store 防串号。"""
             try:
-                cookie = service.cookie_header()
+                svc = service.account(account_id)
+                cookie = svc.cookie_header()
                 data = await asyncio.to_thread(entry["path"].read_bytes)
                 mime = mimetypes.guess_type(entry["name"])[0] or "application/octet-stream"
                 entry["block"] = await asyncio.to_thread(
                     lambda: wb_http.upload_file(cookie, entry["name"], data, mime,
-                                                **service._callbacks()))
+                                                **svc._callbacks()))
             except Exception as exc:          # noqa: BLE001 —— 失败留给 send 同步重传
                 entry["error"] = str(getattr(exc, "message", exc))[:200]
 
         @ctx.app.get("/api/workbuddy/status")
         async def status(request: Request):
             owner(request)
-            return await run(service.status)
+            return await run(service.status,
+                             request.query_params.get("account_id") or None)
+
+        @ctx.app.get("/api/workbuddy/accounts")
+        async def accounts(request: Request):
+            owner(request)
+            return await run(service.accounts)
+
+        @ctx.app.post("/api/workbuddy/accounts", status_code=201)
+        async def add_account(request: Request):
+            write_guard(request)
+            body = await request.json() if await request.body() else {}
+            return await run(service.add_account, (body or {}).get("name"))
+
+        @ctx.app.patch("/api/workbuddy/accounts/{account_id}")
+        async def rename_account(request: Request, account_id: str):
+            write_guard(request)
+            body = await request.json()
+            return await run(service.rename_account, account_id,
+                             (body or {}).get("name"))
+
+        @ctx.app.delete("/api/workbuddy/accounts/{account_id}")
+        async def delete_account(request: Request, account_id: str):
+            write_guard(request)
+            return await run(service.delete_account, account_id)
+
+        @ctx.app.get("/api/workbuddy/accounts/{account_id}/status")
+        async def account_status(request: Request, account_id: str):
+            owner(request)
+            return await run(service.status, account_id)
+
+        @ctx.app.post("/api/workbuddy/accounts/{account_id}/login/headless/start")
+        async def account_login_start(request: Request, account_id: str):
+            write_guard(request)
+            return await run(service.start_headless_login, account_id)
+
+        @ctx.app.get("/api/workbuddy/accounts/{account_id}/login/headless/status")
+        async def account_login_status(request: Request, account_id: str):
+            owner(request)
+            return await run(service.headless_login_status,
+                             request.query_params.get("id") or "", account_id)
+
+        @ctx.app.post("/api/workbuddy/accounts/{account_id}/login/headless/cancel")
+        async def account_login_cancel(request: Request, account_id: str):
+            write_guard(request)
+            body = await request.json() if await request.body() else {}
+            return await run(service.cancel_headless_login,
+                             (body or {}).get("id") or "", account_id)
+
+        @ctx.app.post("/api/workbuddy/accounts/{account_id}/login/cookies")
+        async def account_import_cookies(request: Request, account_id: str):
+            write_guard(request)
+            body = await request.json()
+            cookies = body.get("cookies") if isinstance(body, dict) else body
+            if not isinstance(cookies, list) or not cookies or len(cookies) > 200:
+                raise HTTPException(422, "cookies 应为非空数组（Cookie-Editor 导出的 JSON）")
+            return await run(service.import_cookies, cookies, account_id)
 
         @ctx.app.post("/api/workbuddy/login/headless/start")
         async def headless_login_start(request: Request):
             write_guard(request)
-            return await run(service.start_headless_login)
+            body = await request.json() if await request.body() else {}
+            return await run(service.start_headless_login,
+                             (body or {}).get("account_id") or None)
 
         @ctx.app.get("/api/workbuddy/login/headless/status")
         async def headless_login_status(request: Request):
             owner(request)
             return await run(service.headless_login_status,
-                             request.query_params.get("id") or "")
+                             request.query_params.get("id") or "",
+                             request.query_params.get("account_id") or None)
 
         @ctx.app.post("/api/workbuddy/login/headless/cancel")
         async def headless_login_cancel(request: Request):
             write_guard(request)
             body = await request.json() if await request.body() else {}
             return await run(service.cancel_headless_login,
-                             (body or {}).get("id") or "")
+                             (body or {}).get("id") or "",
+                             (body or {}).get("account_id") or None)
 
         @ctx.app.post("/api/workbuddy/login/cookies")
         async def import_cookies(request: Request):
@@ -563,12 +911,15 @@ class WorkBuddy(Plugin):
             cookies = body.get("cookies") if isinstance(body, dict) else body
             if not isinstance(cookies, list) or not cookies or len(cookies) > 200:
                 raise HTTPException(422, "cookies 应为非空数组（Cookie-Editor 导出的 JSON）")
-            return await run(service.import_cookies, cookies)
+            return await run(service.import_cookies, cookies,
+                             body.get("account_id") if isinstance(body, dict)
+                             else None)
 
         @ctx.app.get("/api/workbuddy/tasks")
         async def tasks(request: Request):
             owner(request)
-            return await run(service.tasks)
+            return await run(service.tasks,
+                             request.query_params.get("account_id") or None)
 
         async def save_uploads(form):
             """multipart 文件暂存到插件数据目录；调用方负责清理。"""
@@ -606,6 +957,7 @@ class WorkBuddy(Plugin):
             write_guard(request)
             form = await request.form()
             prompt = str(form.get("prompt") or "").strip()
+            account_id = str(form.get("account_id") or "") or None
             paths, batch = await save_uploads(form)
             if not prompt and not paths:
                 if batch is not None:
@@ -616,7 +968,8 @@ class WorkBuddy(Plugin):
                 asyncio.create_task(deliver(extra["task_id"], prompt, [], paths, batch))
                 return {"accepted": True, "id": extra["task_id"]}
             try:
-                return await run(service.create, {"prompt": prompt, "files": paths})
+                return await run(service.create, {"prompt": prompt, "files": paths,
+                                                  "account_id": account_id})
             finally:
                 if batch is not None:
                     shutil.rmtree(batch, ignore_errors=True)
@@ -733,7 +1086,8 @@ class WorkBuddy(Plugin):
             target.write_bytes(bytes(entry["buf"]))
             uploads.pop(key, None)
             item = {"path": target, "name": entry["name"], "block": None, "error": ""}
-            item["future"] = asyncio.create_task(preupload(item))
+            item["future"] = asyncio.create_task(preupload(
+                item, service.find_task(task_id).get("account_id")))
             receipts[(task_id, token)] = item
             return {"receipt": token}
 
@@ -814,7 +1168,7 @@ class WorkBuddy(Plugin):
             owner(request)
             if not TASK_ID.fullmatch(task_id):
                 raise HTTPException(404, "WorkBuddy 任务不存在")
-            return model_payload(await run(service.models))
+            return model_payload(await run(service.models_for_task, task_id))
 
         @ctx.app.post("/api/workbuddy/tasks/{task_id}/model")
         async def task_model(request: Request, task_id: str):
@@ -822,8 +1176,9 @@ class WorkBuddy(Plugin):
             if not TASK_ID.fullmatch(task_id):
                 raise HTTPException(404, "WorkBuddy 任务不存在")
             body = await request.json()
-            found = await run(service.set_model, str(body.get("model") or ""))
-            return {**model_payload(await run(service.models)),
+            found = await run(service.set_model_for_task, task_id,
+                              str(body.get("model") or ""))
+            return {**model_payload(await run(service.models_for_task, task_id)),
                     "current": found.get("current") or ""}
 
         @ctx.app.get("/api/workbuddy/tasks/{task_id}/commands")
@@ -868,10 +1223,11 @@ class WorkBuddy(Plugin):
             prompt = str(args.get("prompt") or "").strip()
             if not prompt:
                 return {"error": "prompt 不能为空"}
-            return await run(service.create, {"prompt": prompt, "files": []})
+            return await run(service.create, {"prompt": prompt, "files": [],
+                                              "account_id": args.get("account_id")})
 
         async def mcp_tasks(args):
-            return await run(service.tasks)
+            return await run(service.tasks, args.get("account_id"))
 
         async def mcp_task(args):
             task_id = str(args.get("task_id") or "")
@@ -880,10 +1236,13 @@ class WorkBuddy(Plugin):
             return await run(service.task, task_id)
 
         ctx.add_mcp_tool("workbuddy_create_task", "在在线版 WorkBuddy 创建一个新任务并发送首条消息",
-                         {"type": "object", "properties": {"prompt": {"type": "string"}},
+                         {"type": "object", "properties": {
+                             "prompt": {"type": "string"},
+                             "account_id": {"type": "string"}},
                           "required": ["prompt"]}, mcp_create)
         ctx.add_mcp_tool("workbuddy_list_tasks", "列出通过 TmuxWeb 创建/打开过的 WorkBuddy 任务",
-                         {"type": "object", "properties": {}}, mcp_tasks)
+                         {"type": "object", "properties": {
+                             "account_id": {"type": "string"}}}, mcp_tasks)
         ctx.add_mcp_tool("workbuddy_task", "读取一个 WorkBuddy 任务的当前对话与运行状态",
                          {"type": "object", "properties": {"task_id": {"type": "string"}},
                           "required": ["task_id"]}, mcp_task)
@@ -893,44 +1252,68 @@ class WorkBuddy(Plugin):
         return self.service.registry()
 
     async def with_chat_sessions(self, snapshot):
-        """给 /api/hosts 追加一行 kind=chat 的 WorkBuddy 主机，任务当 chat_sessions。"""
+        """给 /api/hosts 每账户追加一行 kind=chat 主机（id
+        workbuddy-account:<id>，同 Muse 账号行），任务当 chat_sessions。
+        登录了即使零任务也显示——旧实现只在有任务时发行，刚登录的
+        账户在主机列表里根本不存在。凭据判定走廉价本地形状，不联网。"""
         if not self.enabled():
             return snapshot
-        tasks = self.task_registry()
-        if not tasks:
+        accounts = await asyncio.to_thread(self.service.visible_accounts)
+        if not accounts:
             return snapshot
+        tasks = self.task_registry()
         ids = ["workbuddy:" + str(t.get("id")) for t in tasks if t.get("id")]
-        numbers = await asyncio.to_thread(self.ctx.services.home_store.ensure_numbers, ids)
-        sessions = []
-        for t in tasks:
-            tid = str(t.get("id") or "")
-            if not tid:
-                continue
-            ref = "workbuddy:" + tid
-            sessions.append(dict(
-                id=ref, session="workbuddy", title=t.get("title") or tid,
-                command="workbuddy", provider="workbuddy", target="WorkBuddy", path="",
-                active=self.service.is_running(tid), managed=True,
-                workspace="任务", workspace_id="tasks",
-                capabilities=dict(CAPABILITIES),
-                **({"number": numbers[ref]} if numbers.get(ref) else {})))
-        host = dict(id="workbuddy", name="WorkBuddy", kind="chat", status="online",
-                    chat_label="WorkBuddy", panes=[], chat_sessions=sessions)
-        return dict(snapshot, chat_hosts=[host])
+        numbers = await asyncio.to_thread(
+            self.ctx.services.home_store.ensure_numbers, ids) if ids else {}
+        hosts = []
+        for account in accounts:
+            aid, name = account["id"], account["name"]
+            sessions = []
+            for t in tasks:
+                if str(t.get("account_id") or "default") != aid:
+                    continue
+                tid = str(t.get("id") or "")
+                if not tid:
+                    continue
+                ref = "workbuddy:" + tid
+                sessions.append(dict(
+                    id=ref, session="workbuddy", title=t.get("title") or tid,
+                    command="workbuddy", provider="workbuddy", target=name,
+                    path="", account_id=aid, account_name=name,
+                    active=self.service.is_running(tid), managed=True,
+                    workspace="任务",
+                    workspace_id="workbuddy-account:" + aid,
+                    capabilities=dict(CAPABILITIES),
+                    **({"number": numbers[ref]} if numbers.get(ref) else {})))
+            sessions.sort(key=lambda r: -next(
+                (t.get("updated_at") or 0 for t in tasks
+                 if "workbuddy:" + str(t.get("id")) == r["id"]), 0))
+            hosts.append(dict(
+                id="workbuddy-account:" + aid, name=name, kind="chat",
+                icon="workbuddy", provider="workbuddy", account_id=aid,
+                status="online" if account["logged_in"] else "offline",
+                chat_label="WorkBuddy", panes=[], chat_sessions=sessions))
+        existing = [h for h in (snapshot.get("chat_hosts") or [])
+                    if h.get("id") != "workbuddy"
+                    and not str(h.get("id", "")).startswith("workbuddy-account:")]
+        return dict(snapshot, chat_hosts=existing + hosts)
 
     # ---------------------------------------------------------- 中继（#编号）
     async def wb_call(self, cmd, args=None, timeout=120):
         """service 命令分发（relay/MCP 与 HTTP 路由共用同一实现）。"""
         args = args or {}
-        dispatch = {"status": lambda: self.service.status(),
-                    "tasks": lambda: self.service.tasks(),
+        dispatch = {"status": lambda: self.service.status(args.get("account_id")),
+                    "accounts": lambda: self.service.accounts(),
+                    "tasks": lambda: self.service.tasks(args.get("account_id")),
                     "create": lambda: self.service.create(args),
                     "task": lambda: self.service.task(args["task_id"]),
                     "send": lambda: self.service.send(args),
                     "stop": lambda: self.service.stop(args["task_id"]),
-                    "models": lambda: self.service.models(),
-                    "model": lambda: self.service.set_model(args.get("model")),
-                    "import_cookies": lambda: self.service.import_cookies(args.get("cookies")),
+                    "models": lambda: self.service.models(args.get("account_id")),
+                    "model": lambda: self.service.set_model(
+                        args.get("model"), args.get("account_id")),
+                    "import_cookies": lambda: self.service.import_cookies(
+                        args.get("cookies"), args.get("account_id")),
                     "netlog": lambda: self.service.netlog()}
         if cmd not in dispatch:
             raise HTTPException(501, UNSUPPORTED)
@@ -961,8 +1344,11 @@ class WorkBuddy(Plugin):
             number = numbers.get(ref)
             if not number:
                 continue
+            account_name = self.service.account_name(
+                t.get("account_id") or "default")
             rows.append(dict(id=ref, number=number, handle="#%d" % number,
-                             host_name="WorkBuddy", target="WorkBuddy",
+                             host_name=account_name, target=account_name,
+                             account_id=str(t.get("account_id") or "default"),
                              provider="workbuddy",
                              status="working" if self.service.is_running(str(t.get("id")))
                              else "idle",
@@ -976,8 +1362,10 @@ class WorkBuddy(Plugin):
         if row is None:
             raise HTTPException(404, "没有这个 WorkBuddy 任务（可能已归档）")
         pane = dict(id=ref, provider="workbuddy", command="workbuddy",
-                    title=row.get("title") or task_id, active=False)
-        return self.courier, task_id, pane, "WorkBuddy"
+                    title=row.get("title") or task_id, active=False,
+                    account_id=str(row.get("account_id") or "default"))
+        return self.courier, task_id, pane, self.service.account_name(
+            row.get("account_id") or "default")
 
     async def ask(self, task_id, text, timeout):
         """Send one message and return the assistant's reply once the turn ends."""
