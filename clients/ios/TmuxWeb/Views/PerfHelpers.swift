@@ -79,8 +79,8 @@ enum ImageDecode {
 }
 
 /// Loading / empty-state quote: static table, index derived from
-/// the clock bucket — zero timers, zero network, one Text node.
-/// Rotates every 20s of wall time across appearances.
+/// the calendar day — zero timers, zero network, one Text node.
+/// One quote per day (每日格言), stable across appearances.
 struct QuoteView: View {
     var label: String?
     var showSpinner = true
@@ -113,8 +113,10 @@ struct QuoteView: View {
     ]
 
     private var quote: (String, String) {
-        let bucket = Int(Date().timeIntervalSince1970) / 20
-        return Self.quotes[abs(bucket) % Self.quotes.count]
+        // Days since epoch in local time: same quote all day.
+        let day = Calendar.current.ordinality(
+            of: .day, in: .era, for: Date()) ?? 0
+        return Self.quotes[abs(day) % Self.quotes.count]
     }
 
     var body: some View {

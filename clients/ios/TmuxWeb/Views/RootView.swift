@@ -154,7 +154,15 @@ struct RootView: View {
     var body: some View {
         Group {
             if let client = model.client {
+                // Identity keyed by account: switching accounts
+                // must rebuild the whole shell (sidebar hosts,
+                // polls, current pane/chat, tabs). Without this
+                // SwiftUI reuses @State and the old client's
+                // poll task, so the server list never switches.
                 MainTabView(client: client)
+                    .id(client.config.profileId.isEmpty
+                        ? client.config.baseURL.absoluteString
+                        : client.config.profileId)
             } else {
                 ServerSetupView()
             }
@@ -734,13 +742,12 @@ struct MainTabView: View {
                 } else {
                 // No conversation yet: the sidebar is showing;
                 // behind it a quiet placeholder (Muse empty).
-                VStack(spacing: 10) {
-                    Image(systemName: "bubble.left.and.bubble.right")
-                        .font(.largeTitle).foregroundStyle(.tertiary)
-                    Text("从侧边栏选择一个会话")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Empty canvas (incl. the first seconds while
+                // cold-start restore runs): daily quote, not a
+                // "pick a chat" prompt.
+                QuoteView(showSpinner: false)
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity)
                 }
             }
         }

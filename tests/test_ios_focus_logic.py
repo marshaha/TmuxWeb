@@ -144,5 +144,19 @@ class MultiAccountTest(unittest.TestCase):
         self.assertIn("添加账号", accounts)
 
 
+    def test_switch_rebuilds_shell_and_daily_quote(self):
+        # Account switch must rebuild MainTabView identity or
+        # SwiftUI reuses @State + the old client's poll task and
+        # the server list never switches. Empty canvas shows the
+        # daily quote, not a pick-a-chat prompt.
+        root = (ROOT / "clients/ios/TmuxWeb/Views/RootView.swift").read_text()
+        perf = (ROOT / "clients/ios/TmuxWeb/Views/PerfHelpers.swift").read_text()
+        self.assertIn(".id(client.config.profileId.isEmpty", root)
+        self.assertIn("QuoteView(showSpinner: false)", root)
+        self.assertNotIn("从侧边栏选择一个会话", root)
+        self.assertIn("ordinality(", perf)  # one quote per day
+        self.assertNotIn("/ 20", perf)
+
+
 if __name__ == "__main__":
     unittest.main()
