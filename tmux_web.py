@@ -7017,6 +7017,19 @@ def create_app(
             limit = int(os.environ.get("TMUXWEB_SEND_FILE_MAX") or 64 * 1024 * 1024)
             if len(data) > limit:
                 raise McpToolError("file is %d bytes, over the %d limit" % (len(data), limit))
+            if "chat_id" in arguments or "in_reply_to" in arguments:
+                async def chunks():
+                    for start in range(0, len(data), 1024*1024):
+                        yield data[start:start+1024*1024]
+                try:
+                    return await app.state.publish_bot_file(
+                        target, mcp_relay.checked_caller(arguments.get("caller")),
+                        arguments.get("chat_id"), arguments.get("in_reply_to"),
+                        file_name, chunks(), arguments.get("notify", True))
+                except ValueError as exc:
+                    raise McpToolError(str(exc)) from exc
+                except HTTPException as exc:
+                    raise mcp_http_error(exc) from exc
             try:
                 _transport, _actual, pane = await file_target(target)
                 base = pane.get("path") or ""
@@ -7327,6 +7340,10 @@ def create_app(
                         raise McpToolError("invalid tool request")
                     if (params["name"] in mcp_relay.SHARE_TOOLS or params["name"] in manager.tools) and not authenticated(request):
                         raise McpToolError("authenticated relay required")
+                    if params["name"] == "send_file" and any(
+                            k in params.get("arguments", {}) for k in ("chat_id", "in_reply_to")):
+                        if request.scope.get("tmuxweb.share") or not authenticated(request):
+                            raise McpToolError("authenticated host required for bot files")
                     result = await perform_mcp_tool(str(params.get("name") or ""), params.get("arguments") or {})
             except McpToolError as exc:
                 detail: dict = {"error": str(exc)}
@@ -13511,6 +13528,7 @@ def create_app(
             "security": [{"botToken": []}],
             "paths": {
                 **bot_relay.paths(),
+                **bot_relay.bot_files.download_spec(),
                 "/requests": {"get": {
                     "operationId": "listRequests",
                     "summary": "List pending requests, oldest first. Reading changes nothing.",

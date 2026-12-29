@@ -462,6 +462,17 @@ class RelayTools:
             # .part 续传，换了内容（mtime 变了）就不会错续到旧文件上。
             tag = "mc" + hashlib.sha1(
                 ("%s:%d:%d" % (name, size, stat.st_mtime_ns)).encode()).hexdigest()[:16]
+        if "chat_id" in arguments or "in_reply_to" in arguments:
+            if not arguments.get("chat_id") or not arguments.get("in_reply_to"):
+                raise ValueError("Bot file replies require chat_id and in_reply_to")
+            query = urllib.parse.urlencode(dict(
+                target=target, caller=self.message_caller(arguments), chat_id=arguments["chat_id"],
+                in_reply_to=arguments["in_reply_to"], name=name, notify=arguments.get("notify", True)))
+            url = "/api/relay/bot-files?" + query
+            if data is not None:
+                return request_raw(url, data)
+            with open(source, "rb") as stream:
+                return request_raw(url, stream)
         directory = ""
         try:
             peers = request("/api/relay/peers").get("peers", [])
@@ -904,11 +915,16 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
                             "Supply the bytes as a local `path` (read by the stdio relay) or as "
                             "base64 `content` (accepted on both sides; the only form the "
                             "server-side /mcp endpoint accepts, since it cannot see the caller's "
-                            "disk). When both are given, `content` wins."),
+                            "disk). When both are given, `content` wins. For an external bot task, "
+                            "target ext:<bot> or its #number and supply caller, chat_id and in_reply_to "
+                            "(original request_id). Publishes a private artifact; never start a file server."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": target,
+                    "caller": {"type": "string", "pattern": CALLER_PATTERN},
+                    "chat_id": {"type": "string", "description": "Original bot chat ID for a task file."},
+                    "in_reply_to": {"type": "string", "description": "Original bot task request_id."},
                     "path": {"type": "string",
                              "description": "local file to send (absolute path, read by the stdio "
                                             "relay; rejected by the server-side /mcp)"},
@@ -917,7 +933,7 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
                     "name": {"type": "string", "description": "name at the destination (default: the same basename)"},
                     "note": {"type": "string", "description": "text to send along with the file"},
                     "notify": {"type": "boolean", "default": True,
-                               "description": "also type a one-line notice into the target's pane"},
+                               "description": "send a file_ready mailbox notice for a bot, or a one-line notice for a pane"},
                 },
                 "required": ["target"],
                 "anyOf": [{"required": ["path"]}, {"required": ["content"]}],

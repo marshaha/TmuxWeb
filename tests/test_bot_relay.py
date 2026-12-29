@@ -26,7 +26,7 @@ class BotRelayTests(unittest.TestCase):
         self.tm.panes[0].update(command="claude", pane_pid="4040404", path=tmp.name)
         self.tm.output = "ready\n❯ \n"
         self.tm.needs_input_many = lambda *a, **kw: {}
-        with patch.dict("os.environ", TMUX_WEB_CALLS_DB=":memory:"):
+        with patch.dict("os.environ", TMUX_WEB_CALLS_DB=":memory:", TMUXWEB_BOT_FILES=str(self.root/"files")):
             self.owner = TestClient(federation_app(self.tm, *memory_stores()))
         self.owner.__enter__()
         self.addCleanup(self.owner.__exit__, None, None, None)
@@ -64,6 +64,74 @@ class BotRelayTests(unittest.TestCase):
         response.raise_for_status()
         self.assertEqual(response.headers["cache-control"], "no-store")
         return response.json()
+
+    def test_file_return_scoped_and_resumable(self):
+        import hashlib
+        self.grant("send_agent")
+        self.mcp("send_agent", dict(self.task, return_result=False))
+        scope = dict(chat_id="side:A", request_id="build-1234")
+        args = dict(target="ext:demo", caller=self.handle, chat_id="side:A",
+                    in_reply_to="build-1234", name="测试.ipa")
+        path = "/api/relay/bot-files"
+        raw = bytes(range(256))*1024
+        for auth in ({}, self.auth):
+            self.assertEqual(self.client.put(path, params=args, content=raw, headers=auth).status_code, 401)
+        for invalid in (dict(chat_id="side:B"), dict(in_reply_to="unknown-id"), dict(caller="%5"),
+                        dict(name="../bad"), dict(name="bad\nname")):
+            with self.subTest(invalid=invalid):
+                response = self.owner.put(path, params=dict(args, **invalid), content=raw)
+                self.assertIn(response.status_code, (404,409,422), response.text)
+        self.assertEqual(self.mcp("get_file", scope), {"files":[]})
+        with patch.dict("os.environ", TMUXWEB_BOT_FILES_QUOTA="10"):
+            self.assertEqual(self.owner.put(path, params=args, content=raw).status_code, 413)
+        result = self.owner.put(path, params=args, content=raw)
+        self.assertEqual(result.status_code, 200, result.text)
+        file = result.json()
+        self.assertEqual(file["sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertTrue(self.owner.put(path, params=args, content=raw).json()["duplicate"])
+        self.assertEqual(self.owner.put(path, params=args, content=b"changed").status_code,409)
+        self.assertEqual(len(list((self.root/"files").iterdir())),1)
+        desc, = self.mcp("task_status", scope)["files"]
+        self.assertEqual(self.call("get_file", **scope).json(), {"files":[desc]})
+        notice, = self.mcp("receive", {"chat_id":"side:A"})["requests"]
+        self.assertEqual(json.loads(notice["text"]), dict(event="file_ready",file=desc,**scope))
+        self.assertEqual(self.mcp("receive", {"chat_id":"side:B"})["requests"], [])
+        url = file["download_path"]
+        for auth in ({}, self.register("other")):
+            self.assertIn(self.client.get(url, headers=auth).status_code, (401,403,404))
+        for bad in (url.replace("side%3AA","side%3AB"), url+"&chat_id=side:B", url.replace("build-1234","other-1234")):
+            self.assertIn(self.client.get(bad, headers=self.auth).status_code, (404,422))
+        full = self.client.get(url, headers=self.auth)
+        self.assertEqual(full.content, raw)
+        self.assertIn("no-store",full.headers["cache-control"])
+        part = self.client.get(url, headers=dict(self.auth, Range="bytes=17-29"))
+        self.assertEqual((part.status_code,part.content), (206,raw[17:30]))
+        self.assertEqual(self.client.get(url, headers=dict(self.auth, Range="bytes=0-1,5-6")).status_code,416)
+        data = b""
+        for _ in range(2):
+            block = self.mcp("get_file", dict(scope, file_id=file["file_id"], offset=len(data)))
+            data += base64.b64decode(block["content"])
+            self.assertEqual(block["next_offset"], len(data) if len(data)<len(raw) else None)
+        self.assertEqual(data,raw)
+        self.grant()
+        self.grant("send_agent")
+        self.assertEqual(self.client.get(url, headers=self.auth).status_code,404)
+        self.assertEqual(self.owner.put(path, params=args, content=raw).status_code,409)
+
+    def test_file_return_stdio(self):
+        import mcp_relay
+        from urllib.parse import parse_qs, urlsplit
+        source = self.root/"file.ipa"
+        source.write_bytes(b"test")
+        args = dict(target="ext:demo", caller=self.handle, chat_id="side:A", in_reply_to="build-1234")
+        def upload(url, stream):
+            self.assertEqual(urlsplit(url).path,"/api/relay/bot-files")
+            self.assertEqual(parse_qs(urlsplit(url).query),
+                             {k:[v] for k,v in dict(args, name="file.ipa", notify="True").items()})
+            self.assertEqual(stream.read(),b"test")
+            return {"file_id":"abc"}
+        with patch.object(mcp_relay, "request_raw", upload), patch.dict("os.environ", TMUXWEB_CALLER=self.handle):
+            self.assertEqual(mcp_relay.RelayTools().send_file(dict(args,path=str(source))),{"file_id":"abc"})
 
     def test_owner_activity_is_read_only_and_scoped(self):
         url = "/api/ext-bots/demo/activity"
@@ -359,9 +427,9 @@ class BotRelayTests(unittest.TestCase):
                 "jsonrpc":"2.0", "id":1, "method":"tools/list"}).json()["result"]["tools"]
             return next(item["inputSchema"] for item in listing if item["name"] == "send_agent")
 
-        def executor(name, **args):
+        def executor(tool, **args):
             result = self.owner.post("/mcp", json={"jsonrpc":"2.0", "id":2, "method":"tools/call",
-                "params":{"name":name, "arguments":args}}).json()["result"]
+                "params":{"name":tool, "arguments":args}}).json()["result"]
             return json.loads(result["content"][0]["text"])
 
         spec = self.client.get(self.api+"/openapi.json").json()
@@ -410,6 +478,12 @@ class BotRelayTests(unittest.TestCase):
         self.assertEqual(self.activity(item=job["key"])["item"]["notice"]["status"],"claimed")
         self.assertEqual(final["request_id"], "build-001")
         self.assertEqual(self.mcp("task_status", key)["reply"], "artifact ready")
+        upload = dict(**route, chat_id="side:A", in_reply_to="build-001", name="out.bin", notify=False)
+        self.assertIn("error", executor("send_file", **upload, path="/tmp/inaccessible"))
+        published = executor("send_file", **upload, content="SGk=")
+        self.assertIn("file_id", published, published)
+        self.assertEqual(self.mcp("get_file", key)["files"][0]["file_id"], published["file_id"])
+        self.assertEqual(self.mcp("task_status", key)["files"][0]["size"], 2)
         self.assertEqual(self.mcp("receive", {})["requests"], [])
         self.assertEqual(self.mcp("receive", {"chat_id":"side:B"})["requests"], [])
 

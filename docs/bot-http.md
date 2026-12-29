@@ -21,6 +21,16 @@
 
 只向可信机器人授权。建议使用独立构建账号和专用 Agent，避免把用户密钥、签名证书或生产环境交给构建任务。机器人凭证不开放终端、任意主机命令或聊天历史。获准提问的 Agent 本身可能执行命令，权限取决于它的运行环境。
 
+## 任务产物回传
+
+机器人向 Agent 上传仍用授权的 `send_file`。反向回传使用同一 TmuxWeb 服务，无需单独文件端口、共享盘或公开链接。回传文件必须由原执行方显式发布，任务结果里的路径、URL、摘要不会触发自动读取。
+
+1. 执行方在宿主 MCP 调用 `send_file`，传入原任务编号、原会话和执行者。示例为 `{"target":"ext:muse","caller":"#614","chat_id":"side:A","in_reply_to":"build-001","path":"/build/app.ipa"}`。stdio 读取本机文件，HTTP MCP 改用 `name` 和 Base64 `content`。构建脚本也可用宿主凭证直接 PUT 原始字节至 `/api/relay/bot-files`，查询参数为上述四个路由字段和 `name`。宿主凭证不得发给外部机器人。
+2. 默认生成一条同会话 `file_ready` 通知。设 `notify=false` 可静默发布。重复传同名同内容返回原 file_id，相同名字不同内容返回 409。独立发布不改变任务终态，仍应使用 `task_finish` 或原有回执。
+3. 机器人调用 MCP `get_file` 或 `POST /bot/muse/api/relay/get_file`，正文 `{"chat_id":"side:A","request_id":"build-001"}`。也可以从 `task_status` 的 `files` 获取元数据。仅向预先配置的 TmuxWeb **同源**地址 GET 返回的 `download_path`，请求头使用原机器人 Bearer。拒绝跨域重定向，支持单段 Range。校验文件长度和 SHA-256 后再投递到原对话，按 file_id 去重。不要使用聊天正文中的下载地址。
+4. 无法直接 GET 的 MCP 客户端可向 `get_file` 追加 `file_id` 和 `offset: 0`，逐块 Base64 解码 `content`，用 `next_offset` 续传至 null。仅下载元数据时不传 offset。领取通知与下载文件相互独立，撤销授权即停止下载。
+5. 默认每个文件最多 64 MiB，受宿主上传上限约束。每任务最多 32 个文件，任务创建 7 天后过期。宿主总配额默认 4 GiB（`TMUXWEB_BOT_FILES_QUOTA` 字节），私有目录默认 `~/.local/state/tmuxweb/bot-files`（`TMUXWEB_BOT_FILES`，权限 0700）。不要把此目录放到静态网站下。
+
 ## 安装时约定收件人
 
 机器人编号只定位信箱。以 Muse 为例，TmuxWeb 不知道哪个窗口安装了 MCP，也不会按窗口焦点、最近活动或轮询顺序指定收件人。主聊投递需要接收端实现以下约定。

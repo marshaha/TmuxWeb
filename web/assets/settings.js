@@ -2045,6 +2045,8 @@
       'send_agent  {"target":"#614","chat_id":"side:A","request_id":"notice-001","text":"请查看构建记录"}',
       'task_create  {"target":"#614","chat_id":"side:A","request_id":"build-001","question":"构建并返回产物地址和 SHA-256"}',
       'receive  {"chat_id":"side:A","wait":45}',
+      '产物下载只用 TmuxWeb 同源 Bearer 通道，不开临时端口。get_file 列出 files，用原机器人凭证 GET download_path，核对 size、sha256。只支持 MCP 时传 file_id 和 offset=0，逐块解码 content，直到 next_offset 为 null。',
+      'get_file  {"chat_id":"side:A","request_id":"build-001"}',
       'task_status  {"chat_id":"side:A","request_id":"build-001"}',
       'claim_request  {"chat_id":"side:A","id":"<信箱条目编号>"}',
       '',
