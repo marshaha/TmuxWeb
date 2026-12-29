@@ -83,9 +83,13 @@ window.TmuxSidebar = {
   // tools, when given, supplies the buttons of a page that can change the list:
   // tools.root(host) for the dsh row and tools.group(group, host) for a workspace row.
   dshTree(host, chats, budget, pages, expanded, branch, leaf, tools) {
-    // One chat tree per host: dsh hosts show dsh chats, the WorkBuddy
-    // host shows workbuddy tasks; muse groups separately. Never mix.
-    const own = host.id === 'workbuddy' ? 'workbuddy:' : 'dsh:';
+    // One chat tree per host: dsh hosts show dsh chats, a WorkBuddy
+    // account host (workbuddy-account:<id>; legacy cached rows were
+    // plain 'workbuddy') shows that account's tasks; muse groups
+    // separately. Never mix.
+    const own = host.id === 'workbuddy'
+      || String(host.id || '').startsWith('workbuddy-account:')
+      ? 'workbuddy:' : 'dsh:';
     chats = (chats || []).filter(chat => String(chat.id).startsWith(own));
     const workspaces = host.dsh_workspaces;
     if (!chats.length && !workspaces?.length) return '';

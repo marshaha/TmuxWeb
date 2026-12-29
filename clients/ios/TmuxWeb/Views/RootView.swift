@@ -1353,6 +1353,13 @@ struct PaneListView: View {
     /// session value itself (state isolation / perf).
     @State private var museNewChatHost: Host?
     @State private var creatingMuseChatHostIds: Set<String> = []
+    /// WorkBuddy new task: the account host awaiting its first
+    /// prompt (the server creates the task from that prompt --
+    /// no empty-task create) and hosts with a create in flight.
+    /// Read only by the alert / host + button, never by rows.
+    @State private var workBuddyNewChatHost: Host?
+    @State private var workBuddyNewChatPrompt = ""
+    @State private var creatingWorkBuddyChatHostIds: Set<String> = []
     @State private var refreshingHostIds: Set<String> = []
     @State private var museAccounts: [MuseAccount] = []
     @State private var museAccountsLoading = false
@@ -2213,7 +2220,13 @@ struct PaneListView: View {
                 }
                 Button("取消", role: .cancel) { dshArchiveChat = nil }
             } message: {
-                Text("「\(dshArchiveChat?.displayTitle ?? "")」从列表隐藏，记录保留，可在 \(dshArchiveChat?.chatProvider.displayName ?? "dsh") 里恢复。")
+                // WorkBuddy archive drops the task row
+                // server-side; dsh/Muse archive only hides it.
+                if dshArchiveChat?.chatProvider == .workbuddy {
+                    Text("「\(dshArchiveChat?.displayTitle ?? "")」将从列表移除，任务记录随之删除。")
+                } else {
+                    Text("「\(dshArchiveChat?.displayTitle ?? "")」从列表隐藏，记录保留，可在 \(dshArchiveChat?.chatProvider.displayName ?? "dsh") 里恢复。")
+                }
             }
             .confirmationDialog("对话还在运行",
                                 isPresented: Binding(
@@ -2229,6 +2242,31 @@ struct PaneListView: View {
                 Button("取消", role: .cancel) { dshStopArchiveChat = nil }
             } message: {
                 Text("这个对话有正在进行的任务。归档会先停止它。")
+            }
+            .alert("新建 WorkBuddy 对话", isPresented: Binding(
+                get: { workBuddyNewChatHost != nil },
+                set: { if !$0 { workBuddyNewChatHost = nil } })) {
+                TextField("首条消息", text: $workBuddyNewChatPrompt)
+                Button("取消", role: .cancel) {
+                    workBuddyNewChatHost = nil
+                }
+                Button("创建") {
+                    if let host = workBuddyNewChatHost {
+                        let prompt = workBuddyNewChatPrompt
+                            .trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                        workBuddyNewChatHost = nil
+                        if !prompt.isEmpty {
+                            workBuddyCreateChat(host: host,
+                                                prompt: prompt)
+                        }
+                    }
+                }
+                .disabled(workBuddyNewChatPrompt
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty)
+            } message: {
+                Text("在「\(workBuddyNewChatHost?.displayName ?? "")」账号下新建任务，首条消息即创建并发送。")
             }
             .confirmationDialog("新建 Muse 对话",
                                 isPresented: Binding(
@@ -2892,15 +2930,26 @@ struct PaneListView: View {
             let panes = filteredPanes(in: host)
             let dsh = filteredDSHSessions(host)
             let muse = filteredMuseSessions(host)
+            let workBuddy = filteredWorkBuddySessions(host)
             let hasDSH = !dsh.isEmpty
                 || (!isSearching && !(host.dshWorkspaces ?? []).isEmpty)
-            if !isSearching || !panes.isEmpty || hasDSH || !muse.isEmpty {
+            // A WorkBuddy account host lists even with zero
+            // tasks (outside search) so its group + new-task
+            // entry exist right after login.
+            let hasWorkBuddy = !workBuddy.isEmpty
+                || (!isSearching && host.isWorkBuddyAccountHost)
+            if !isSearching || !panes.isEmpty || hasDSH
+                || !muse.isEmpty || hasWorkBuddy {
                 Section {
                     if isExpanded("host:\(host.id)", default: false) {
                         // Muse sessions sit flat under their own
                         // host row; dsh chats render before the
                         // tmux sessions inside the host (web).
                         museGroups(host: host, sessions: muse)
+                        if hasWorkBuddy {
+                            workBuddyGroup(host: host,
+                                           sessions: workBuddy)
+                        }
                         if hasDSH {
                             dshGroup(host: host, sessions: dsh)
                         }
@@ -2922,6 +2971,10 @@ struct PaneListView: View {
                             } else if host.id == "dsh-gateway"
                                         || host.icon == "dsh" {
                                 DSHLogoIcon(size: 16).equatable()
+                            } else if host.isWorkBuddyAccountHost {
+                                Image(systemName: "briefcase")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
                             } else {
                                 Image(systemName: host.kind == "fed"
                                       ? "point.3.connected.trianglepath.dotted"
@@ -2960,6 +3013,8 @@ struct PaneListView: View {
                         Button {
                             if host.isMuseChatHost {
                                 museNewChat(host: host)
+                            } else if host.isWorkBuddyAccountHost {
+                                workBuddyNewChat(host: host)
                             } else {
                                 // Server-row +: new session on
                                 // this host, defaulting to its
@@ -2971,7 +3026,9 @@ struct PaneListView: View {
                             }
                         } label: {
                             Group {
-                                if creatingMuseChatHostIds.contains(host.id) {
+                                if creatingMuseChatHostIds.contains(host.id)
+                                    || creatingWorkBuddyChatHostIds
+                                        .contains(host.id) {
                                     ProgressView().controlSize(.small)
                                 } else {
                                     Image(systemName: "plus").font(.caption)
@@ -2981,10 +3038,14 @@ struct PaneListView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .disabled(creatingMuseChatHostIds.contains(host.id))
-                        .accessibilityLabel(host.isMuseChatHost
-                                            ? "在 \(host.displayName) 新建对话"
-                                            : "在 \(host.displayName) 新建会话")
+                        .disabled(creatingMuseChatHostIds.contains(host.id)
+                                  || creatingWorkBuddyChatHostIds
+                                      .contains(host.id))
+                        .accessibilityLabel(
+                            host.isMuseChatHost
+                                || host.isWorkBuddyAccountHost
+                                ? "在 \(host.displayName) 新建对话"
+                                : "在 \(host.displayName) 新建会话")
                         if host.isMuseAccountHost,
                            let accountId = host.museAccountId {
                             Button {
@@ -3437,6 +3498,11 @@ struct PaneListView: View {
         filteredChatSessions(host, provider: .muse)
     }
 
+    private func filteredWorkBuddySessions(_ host: Host)
+        -> [DSHSession] {
+        filteredChatSessions(host, provider: .workbuddy)
+    }
+
     private func filteredChatSessions(_ host: Host,
                                       provider: ChatProvider)
         -> [DSHSession] {
@@ -3631,6 +3697,8 @@ struct PaneListView: View {
                 parts.append(name)
             }
             if online == false { parts.append("离线") }
+        } else if session.chatProvider == .workbuddy {
+            if online == false { parts.append("未登录") }
         } else if let ws = session.workspace, !ws.isEmpty {
             parts.append(ws)
         }
@@ -3681,8 +3749,9 @@ struct PaneListView: View {
         .id("chat-row-" + session.id)
         .contextMenu {
             // dsh unmanaged rows are read-only in the tree
-            // even though the provider carries rename/archive.
-            let manageable = session.chatProvider == .muse
+            // even though the provider carries rename/archive;
+            // Muse / WorkBuddy rows are always manageable.
+            let manageable = session.chatProvider != .dsh
                 || session.managed == true
             if manageable, session.chatCapabilities.rename {
                 Button {
@@ -3763,6 +3832,124 @@ struct PaneListView: View {
     private func museChatRow(host: Host,
                              session: DSHSession) -> some View {
         chatRow(session, online: host.isOnline)
+    }
+
+    /// WorkBuddy account group: the account host's task
+    /// sessions flat under a group titled with the account
+    /// name (host name) -- never the dsh workspace tree, whose
+    /// hardcoded DSH node these tasks used to fall into. The
+    /// group + starts a new task under this account.
+    @ViewBuilder
+    private func workBuddyGroup(host: Host,
+                                sessions: [DSHSession]) -> some View {
+        let key = "workbuddy-group:\(host.id)"
+        HStack(spacing: 6) {
+            Button { toggle(key, default: true) } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded(key, default: true)
+                          ? "chevron.down" : "chevron.right")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    Image(systemName: "briefcase")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(host.displayName)
+                        .font(.system(size: 15, weight: .medium))
+                        .lineLimit(1)
+                    Spacer()
+                    Text("\(sessions.count)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                "\(host.displayName)，\(sessions.count) 个对话")
+            Button {
+                workBuddyNewChat(host: host)
+            } label: {
+                Group {
+                    if creatingWorkBuddyChatHostIds.contains(host.id) {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "plus").font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(creatingWorkBuddyChatHostIds.contains(host.id))
+            .accessibilityLabel("在 \(host.displayName) 新建对话")
+        }
+        .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                  bottom: 6, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
+        .contextMenu {
+            Button {
+                workBuddyNewChat(host: host)
+            } label: {
+                Label("新建对话", systemImage: "plus")
+            }
+        }
+        if isExpanded(key, default: true) {
+            if sessions.isEmpty {
+                Text(host.isOnline
+                     ? "暂无任务，点 + 新建对话"
+                     : "未登录，在插件设置里登录后新建任务")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .listRowInsets(EdgeInsets(
+                        top: 6, leading: 32, bottom: 6, trailing: 16))
+            }
+            let shown = cappedCount(key: key, total: sessions.count)
+            ForEach(Array(sessions.prefix(shown))) { session in
+                chatRow(session, online: host.isOnline,
+                        leadingInset: 32)
+            }
+            moreRowsButton(key: key, total: sessions.count,
+                           shown: shown, leading: 32)
+        }
+    }
+
+    /// WorkBuddy +: collect the first prompt first (the
+    /// create call sends it); cancel creates nothing.
+    private func workBuddyNewChat(host: Host) {
+        guard !creatingWorkBuddyChatHostIds.contains(host.id)
+        else { return }
+        workBuddyNewChatPrompt = ""
+        workBuddyNewChatHost = host
+    }
+
+    private func workBuddyCreateChat(host: Host, prompt: String) {
+        guard !creatingWorkBuddyChatHostIds.contains(host.id)
+        else { return }
+        creatingWorkBuddyChatHostIds.insert(host.id)
+        error = nil
+        Task {
+            defer { creatingWorkBuddyChatHostIds.remove(host.id) }
+            do {
+                let sid = try await client.workBuddyCreateTask(
+                    accountId: host.workBuddyAccountId,
+                    prompt: prompt)
+                await load(refresh: true)
+                if let sid, !sid.isEmpty {
+                    var fresh = DSHSession(
+                        id: "workbuddy:" + sid,
+                        title: String(prompt.prefix(60)),
+                        managed: true)
+                    fresh.provider = "workbuddy"
+                    fresh.accountId = host.workBuddyAccountId
+                    fresh.accountName = host.name
+                    openChat(fresh)
+                } else {
+                    self.error = "创建 WorkBuddy 任务失败：服务器未返回任务"
+                }
+            } catch {
+                self.error =
+                    "WorkBuddy 操作失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     /// Muse group +: pick the mode first (plugin virtual is
@@ -4250,6 +4437,9 @@ struct PaneListView: View {
                 // chat the DSH node and its workspace group,
                 // so the located row is actually rendered.
                 var keys = ["host:\(host.id)"]
+                if chat.chatProvider == .workbuddy {
+                    keys.append("workbuddy-group:\(host.id)")
+                }
                 if chat.chatProvider == .dsh {
                     keys.append("dsh-groups:\(host.id)")
                     for group in dshGroups(
@@ -4770,6 +4960,9 @@ struct PaneListView: View {
                               "project:__none", "imported-chats"]
         for host in hosts {
             keys.append("host:\(host.id)")
+            if host.isWorkBuddyAccountHost {
+                keys.append("workbuddy-group:\(host.id)")
+            }
             keys.append("dsh-groups:\(host.id)")
             for group in dshGroups(host: host,
                                    sessions: (host.chatSessions ?? []).filter {

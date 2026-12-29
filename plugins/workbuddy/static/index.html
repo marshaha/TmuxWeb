@@ -43,6 +43,9 @@
 </header>
 <main>
   <section id="side">
+    <label class="mut" style="display:block;margin-bottom:.6rem">账户（新建任务归属）
+      <select id="account" style="display:block;width:100%;margin-top:.3rem;font:inherit;padding:.35rem .6rem;border:1px solid var(--bd);border-radius:.5rem;background:transparent;color:inherit"></select>
+    </label>
     <button id="btn-new" class="primary" style="width:100%">＋ 新建任务</button>
     <div id="tasks" style="margin-top:.6rem"></div>
     <p class="mut">列表是经 TmuxWeb 创建/打开过的任务；在 WorkBuddy 网页里直接建的任务暂时不会出现在这里。</p>
@@ -50,10 +53,12 @@
   <section id="pane">
     <div id="err"></div>
     <div id="login" hidden>
-      <p style="margin-top:0"><b>推荐：Headless 登录。</b>和官方桌面端同款授权：
+      <p style="margin-top:0" class="mut">当前账户：<b id="login-account">—</b>（在左侧切换，登录只作用于所选账户）</p>
+      <p><b>推荐：Headless 登录。</b>和官方桌面端同款授权：
       点下面按钮生成授权链接，在你自己的浏览器打开、用 Google/GitHub/X 等完成登录，
       服务器自动拿到凭据并到期刷新——不用导出 cookie，也没有常驻浏览器。</p>
       <div class="row"><button id="btn-headless" class="primary">Headless 登录</button>
+      <button id="btn-headless-cancel" hidden>取消登录</button>
       <span id="headless-state" class="mut"></span></div>
       <p id="headless-link" class="mut" hidden></p>
       <hr style="border:0;border-top:1px solid var(--bd)">
@@ -82,6 +87,15 @@
 const $ = id => document.getElementById(id);
 let current = null;        // 当前任务 id，null = 新建
 let pollTimer = null;
+let accounts = [];         // GET /accounts 的账户摘要
+let accountId = "";        // 所选账户：新建任务归属 + 登录面板对象
+const esc = v => String(v ?? "").replace(/[&<>"']/g,
+  c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;",
+         '"': "&quot;", "'": "&#39;"}[c]));
+const accountPath = id =>
+  "/api/workbuddy/accounts/" + encodeURIComponent(id);
+const accountName = id =>
+  accounts.find(a => a.id === id)?.name || id || "—";
 
 async function api(path, opts = {}) {
   const res = await fetch(path, {headers: {"X-Tmuxweb-Workbuddy": "page"}, ...opts});
@@ -91,16 +105,48 @@ async function api(path, opts = {}) {
 }
 function showErr(e) { $("err").textContent = e ? String(e.message || e) : ""; }
 
+function paintAccounts(defaultId) {
+  const select = $("account");
+  if (!accounts.some(a => a.id === accountId))
+    accountId = (accounts.find(a => a.id === defaultId)
+      || accounts[0])?.id || "";
+  select.innerHTML = "";
+  for (const a of accounts) {
+    const option = document.createElement("option");
+    option.value = a.id;
+    option.textContent = a.name
+      + (a.is_default ? "（默认）" : "")
+      + (a.logged_in ? "" : " · 未登录");
+    select.append(option);
+  }
+  select.value = accountId;
+  $("login-account").textContent = accountName(accountId);
+}
+
+async function refreshAccounts() {
+  const data = await api("/api/workbuddy/accounts");
+  accounts = data.accounts || [];
+  paintAccounts(data.default_account_id);
+  return accounts;
+}
+
 async function refreshStatus() {
   try {
-    const s = await api("/api/workbuddy/status");
+    if (!accountId) await refreshAccounts();
+    if (!accountId) throw new Error("暂无 WorkBuddy 账户");
+    const s = await api(accountPath(accountId) + "/status");
+    // status 响应带全量 accounts，顺手同步选择器（改名/登录态）。
+    if (s.accounts?.length) {
+      accounts = s.accounts;
+      paintAccounts(s.default_account_id);
+    }
     $("state").innerHTML = s.logged_in
-      ? `<span class="ok">● 已登录</span> ${s.model ? "· 模型 " + s.model : ""}`
-      : `<span class="bad">● 未登录</span> 点「登录」完成登录`;
+      ? `<span class="ok">● 已登录</span> ${esc(accountName(accountId))}${s.model ? " · 模型 " + esc(s.model) : ""}`
+      : `<span class="bad">● 未登录</span> ${esc(accountName(accountId))} · 点「登录」完成登录`;
     if (!s.logged_in) openLogin();
     return s;
   } catch (e) {
-    $("state").innerHTML = `<span class="bad">● ${e.message}</span>`;
+    $("state").innerHTML = `<span class="bad">● ${esc(e.message)}</span>`;
     showErr(e);
   }
 }
@@ -115,7 +161,8 @@ async function refreshTasks() {
       b.innerHTML = "";
       b.append(document.createTextNode(t.title || t.id));
       const sm = document.createElement("small");
-      sm.textContent = new Date(t.updated_at * 1000).toLocaleString();
+      sm.textContent = (t.account_name ? t.account_name + " · " : "")
+        + new Date(t.updated_at * 1000).toLocaleString();
       b.append(sm);
       b.onclick = () => openTask(t.id);
       $("tasks").append(b);
@@ -161,7 +208,7 @@ async function openTask(id) {
 
 $("btn-new").onclick = () => {
   current = null; clearInterval(pollTimer);
-  $("log").textContent = "新任务：写下首条消息（可带附件），点发送。";
+  $("log").textContent = `新任务（账户：${accountName(accountId)}）：写下首条消息（可带附件），点发送。`;
   $("log").classList.add("mut"); $("runstate").textContent = ""; $("btn-stop").hidden = true;
   refreshTasks(); $("prompt").focus();
 };
@@ -170,6 +217,8 @@ $("composer").onsubmit = async ev => {
   ev.preventDefault(); showErr("");
   const fd = new FormData();
   fd.append("prompt", $("prompt").value);
+  // 新建任务归所选账户；已有任务服务端按任务本身路由。
+  if (!current && accountId) fd.append("account_id", accountId);
   for (const f of $("files").files) fd.append("files", f);
   $("btn-send").disabled = true;
   try {
@@ -194,11 +243,17 @@ $("btn-restart").onclick = async () => {
 
 /* ---- 登录：headless 授权（官方 state 轮询）+ cookie 导入兜底 ---- */
 let headlessTimer = null;
+let headlessLogin = null;  // {accountId, id}，轮询绑发起时的账户
 $("btn-headless").onclick = async () => {
   showErr(""); clearInterval(headlessTimer);
+  if (!accountId) { showErr(new Error("暂无 WorkBuddy 账户")); return; }
+  const target = accountId;
   $("btn-headless").disabled = true;
   try {
-    const s = await api("/api/workbuddy/login/headless/start", {method: "POST"});
+    const s = await api(accountPath(target) + "/login/headless/start",
+      {method: "POST"});
+    headlessLogin = {accountId: target, id: s.id};
+    $("btn-headless-cancel").hidden = false;
     const link = $("headless-link");
     link.hidden = false; link.innerHTML = "";
     const a = document.createElement("a");
@@ -209,17 +264,45 @@ $("btn-headless").onclick = async () => {
     window.open(s.auth_url, "_blank", "noopener");
     headlessTimer = setInterval(async () => {
       try {
-        const st = await api("/api/workbuddy/login/headless/status?id=" + encodeURIComponent(s.id));
-        $("headless-state").textContent = st.detail;
+        const st = await api(accountPath(target)
+          + "/login/headless/status?id=" + encodeURIComponent(s.id));
+        $("headless-state").textContent =
+          accountName(target) + "：" + st.detail;
         if (st.state !== "waiting") {
           clearInterval(headlessTimer);
+          headlessLogin = null;
           $("btn-headless").disabled = false;
-          if (st.state === "done") { closeLogin(); await refreshStatus(); await refreshTasks(); }
+          $("btn-headless-cancel").hidden = true;
+          if (st.state === "done") {
+            if (accountId === target) closeLogin();
+            await refreshStatus(); await refreshTasks();
+          }
           else if (st.error) showErr(new Error(st.error.message || st.detail));
         }
-      } catch (e) { clearInterval(headlessTimer); $("btn-headless").disabled = false; showErr(e); }
+      } catch (e) {
+        clearInterval(headlessTimer); headlessLogin = null;
+        $("btn-headless").disabled = false;
+        $("btn-headless-cancel").hidden = true;
+        showErr(e);
+      }
     }, 2500);
   } catch (e) { $("btn-headless").disabled = false; showErr(e); }
+};
+$("btn-headless-cancel").onclick = async () => {
+  if (!headlessLogin) return;
+  const {accountId: target, id} = headlessLogin;
+  clearInterval(headlessTimer);
+  headlessLogin = null;
+  $("btn-headless").disabled = false;
+  $("btn-headless-cancel").hidden = true;
+  $("headless-link").hidden = true;
+  $("headless-state").textContent = "已取消登录";
+  await api(accountPath(target) + "/login/headless/cancel", {
+    method: "POST",
+    headers: {"Content-Type": "application/json",
+              "X-Tmuxweb-Workbuddy": "page"},
+    body: JSON.stringify({id}),
+  }).catch(() => {});
 };
 function openLogin() { $("login").hidden = false; }
 function closeLogin() { $("login").hidden = true; }
@@ -231,17 +314,30 @@ $("btn-cookies").onclick = async () => {
   try { cookies = JSON.parse($("cookies").value); }
   catch (e) { showErr(new Error("cookie JSON 解析失败：" + e.message)); return; }
   if (!Array.isArray(cookies)) cookies = cookies.cookies;
+  if (!accountId) { showErr(new Error("暂无 WorkBuddy 账户")); return; }
   try {
-    const r = await api("/api/workbuddy/login/cookies", {method: "POST",
-      headers: {"Content-Type": "application/json", "X-Tmuxweb-Workbuddy": "page"},
-      body: JSON.stringify({cookies})});
-    $("cookie-state").textContent = `导入 ${r.imported} 个，登录状态：${r.logged_in ? "已登录 ✓" : "仍未登录（cookie 可能已过期或不全）"}`;
+    const r = await api(accountPath(accountId) + "/login/cookies",
+      {method: "POST",
+       headers: {"Content-Type": "application/json", "X-Tmuxweb-Workbuddy": "page"},
+       body: JSON.stringify({cookies})});
+    $("cookie-state").textContent = `${accountName(accountId)}：导入 ${r.imported} 个，登录状态：${r.logged_in ? "已登录 ✓" : "仍未登录（cookie 可能已过期或不全）"}`;
     $("cookies").value = "";
     await refreshStatus(); await refreshTasks();
   } catch (e) { showErr(e); }
 };
 
-refreshStatus().then(refreshTasks);
+$("account").onchange = async () => {
+  accountId = $("account").value;
+  $("login-account").textContent = accountName(accountId);
+  showErr("");
+  await refreshStatus();
+  await refreshTasks();
+};
+
+refreshAccounts()
+  .catch(e => showErr(e))
+  .then(refreshStatus)
+  .then(refreshTasks);
 </script>
 </body>
 </html>

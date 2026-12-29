@@ -351,8 +351,10 @@ class WorkBuddyPluginTests(unittest.TestCase):
         self.import_cookie()
         hosts = self.client.get("/api/hosts").json()
         chat_hosts = hosts.get("chat_hosts") or []
-        wb = [h for h in chat_hosts if h["id"] == "workbuddy"]
+        wb = [h for h in chat_hosts if h["id"] == "workbuddy-account:default"]
         self.assertEqual(len(wb), 1, chat_hosts)
+        self.assertEqual(wb[0]["name"], "WorkBuddy")
+        self.assertEqual(wb[0]["account_id"], "default")
         session = wb[0]["chat_sessions"][0]
         self.assertEqual(session["id"], "workbuddy:task-1")
         self.assertEqual(session["provider"], "workbuddy")
@@ -364,6 +366,80 @@ class WorkBuddyPluginTests(unittest.TestCase):
         wb_peers = [p for p in peers if p.get("provider") == "workbuddy"]
         self.assertEqual(len(wb_peers), 1, peers)
         self.assertEqual(wb_peers[0]["id"], "workbuddy:task-1")
+
+    def test_logged_in_account_shows_host_row_with_zero_tasks(self):
+        # 回归：旧实现只在有任务时发行，刚登录主机列表里没有 WorkBuddy。
+        self.client.delete("/api/workbuddy/tasks/task-1", headers=PAGE)
+        self.import_cookie()
+        hosts = self.client.get("/api/hosts").json()
+        wb = [h for h in hosts.get("chat_hosts") or []
+              if h["id"] == "workbuddy-account:default"]
+        self.assertEqual(len(wb), 1, hosts.get("chat_hosts"))
+        self.assertEqual(wb[0]["chat_sessions"], [])
+        self.assertEqual(wb[0]["status"], "online")
+
+    def test_multi_account_add_rename_login_isolation_and_delete(self):
+        # 添加 + 重命名
+        res = self.client.post("/api/workbuddy/accounts", headers=PAGE,
+                               json={"name": "工作号"})
+        self.assertEqual(res.status_code, 201, res.text)
+        second = res.json()
+        self.assertEqual(second["name"], "工作号")
+        self.assertFalse(second["logged_in"])
+        sid = second["id"]
+        res = self.client.patch(f"/api/workbuddy/accounts/{sid}",
+                                headers=PAGE, json={"name": "小号"})
+        self.assertEqual(res.json()["name"], "小号")
+        res = self.client.patch("/api/workbuddy/accounts/default",
+                                headers=PAGE, json={"name": "主号"})
+        self.assertEqual(res.json()["name"], "主号")
+        # 只给小号导入 cookie：主号仍未登录，凭据不串
+        res = self.client.post(
+            f"/api/workbuddy/accounts/{sid}/login/cookies", headers=PAGE,
+            json={"cookies": [{"name": "session", "value": "second-good",
+                               "domain": ".workbuddy.ai", "session": True}]})
+        self.assertEqual(res.status_code, 200, res.text)
+        accounts = self.client.get("/api/workbuddy/accounts").json()
+        by_id = {a["id"]: a for a in accounts["accounts"]}
+        self.assertTrue(by_id[sid]["logged_in"])
+        self.assertFalse(by_id["default"]["logged_in"])
+        self.assertEqual(accounts["default_account_id"], "default")
+        self.assertTrue((self.data / "accounts" / sid / "cookies.json").exists())
+        self.assertFalse((self.data / "cookies.json").exists())
+        # 在小号下建任务：归属/过滤/主机行都带账户
+        res = self.client.post("/api/workbuddy/tasks", headers=PAGE,
+                               data={"prompt": "小号任务", "account_id": sid})
+        self.assertEqual(res.status_code, 201, res.text)
+        self.assertEqual(res.json()["account_id"], sid)
+        self.assertEqual(res.json()["account_name"], "小号")
+        rows = self.client.get(
+            f"/api/workbuddy/tasks?account_id={sid}").json()["tasks"]
+        self.assertEqual([r["title"] for r in rows], ["小号任务"])
+        hosts = self.client.get("/api/hosts").json()
+        wb = {h["id"]: h for h in hosts.get("chat_hosts") or []
+              if h["id"].startswith("workbuddy-account:")}
+        self.assertEqual(wb[f"workbuddy-account:{sid}"]["name"], "小号")
+        self.assertEqual(
+            len(wb[f"workbuddy-account:{sid}"]["chat_sessions"]), 1)
+        self.assertEqual(wb["workbuddy-account:default"]["name"], "主号")
+        # 未知账户不静默串号
+        self.assertEqual(self.client.get(
+            "/api/workbuddy/tasks?account_id=nope").status_code, 404)
+        self.assertEqual(self.client.patch(
+            "/api/workbuddy/accounts/nope", headers=PAGE,
+            json={"name": "x"}).status_code, 404)
+        # 删除小号：行、任务、凭据目录一起走，主号不受影响
+        res = self.client.delete(f"/api/workbuddy/accounts/{sid}",
+                                 headers=PAGE)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertFalse((self.data / "accounts" / sid).exists())
+        hosts = self.client.get("/api/hosts").json()
+        ids = [h["id"] for h in hosts.get("chat_hosts") or []]
+        self.assertNotIn(f"workbuddy-account:{sid}", ids)
+        self.assertIn("workbuddy-account:default", ids)
+        titles = [t["title"] for t in
+                  self.client.get("/api/workbuddy/tasks").json()["tasks"]]
+        self.assertNotIn("小号任务", titles)
 
     def test_term_redirects_workbuddy_to_chat(self):
         res = self.client.get("/term?pane=workbuddy%3Atask-1",
