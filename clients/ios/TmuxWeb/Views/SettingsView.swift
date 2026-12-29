@@ -27,76 +27,6 @@ struct SettingsTileLabel: View {
     var emphasized = false
 
     var body: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(color)
-                Image(systemName: systemImage)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-            .frame(width: 25, height: 25)
-            Text(title)
-                .font(emphasized ? .body.weight(.semibold) : .body)
-                .foregroundStyle(.primary)
-        }
-    }
-}
-
-/// Server info, theme/layout prefs (synced via /api/prefs),
-/// password change, settings export, version-update banner,
-/// sign out. Sign-out POSTs /logout (best effort) then calls
-/// `onSignOut` so the integrator clears local credentials
-/// (AppModel.signOut) even if the POST fails.
-struct SettingsView: View {
-    let api: APIClient
-    var onSignOut: () -> Void
-    var onOpenPane: ((String) -> Void)?
-
-    @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
-    @AppStorage("listDensity") private var densityRaw = ListDensity.compact.rawValue
-    @AppStorage("sidebarWidthLandscape") private var sidebarWidthLandscape = 300.0
-    @AppStorage(PerfProbe.defaultsKey) private var perfProbe = false
-    @AppStorage(DebugLogic.enabledDefaultsKey)
-    private var debugServerOn = false
-    @State private var debugToken: String?
-    @State private var debugCopied = false
-    @State private var debugPortText = String(
-        DebugServer.configuredPort)
-    @State private var debugPortError: String?
-    @State private var debugStatusTick = 0
-    @State private var confirmingDebugRotate = false
-    @State private var settings: ServerSettings?
-    @State private var version: String?
-    @State private var baselineVersion: String?
-    @State private var updateAvailable = false
-    @State private var prefs: [String: String] = [:]
-    @State private var prefsLoaded = false
-    /// Per-harness default interface (prefs interface_defaults,
-    /// a JSON string); native until the server copy loads.
-    @State private var interfaceDefaults = InterfaceDefaults()
-    @State private var error: String?
-    @State private var notice: String?
-    @State private var confirmingSignOut = false
-    @State private var exportText: String?
-    @State private var exporting = false
-    @State private var busy = false
-
-    private var theme: AppTheme {
-        AppTheme(rawValue: themeRaw) ?? .warm
-    }
-
-    /// Marketing version = release version (VERSION /
-    /// CHANGELOG), kept in sync in project.yml each release.
-    static var appVersion: String {
-        let v = Bundle.main.infoDictionary?[
-            "CFBundleShortVersionString"] as? String ?? "?"
-        let b = Bundle.main.infoDictionary?[
-            "CFBundleVersion"] as? String ?? "?"
-        return "\(v) (\(b))"
-    }
-
-    var body: some View {
         Form {
             if updateAvailable {
                 Section {
@@ -109,172 +39,42 @@ struct SettingsView: View {
                     }
                 }
             }
-            // 通用 (Web settings top group): theme / layout /
-            // default interface / push, inline as before —
-            // regrouped, nothing removed.
+            // Web settings menu (web/assets/settings.js):
+            // groups of menu rows only — every panel is
+            // folded by default and a tap pushes the next
+            // level, exactly like the Web console. Nothing
+            // renders expanded inline on this top level.
             Section("通用") {
-                SettingsTileLabel(
-                    title: "外观与侧栏", systemImage: "paintpalette.fill",
-                    color: SettingsTilePalette.appearance, emphasized: true)
-                themePicker
-                Text("与 Web 控制台共用同一偏好，切换会同步到服务器（/api/prefs）。")
-                    .font(.caption).foregroundStyle(.secondary)
-                SettingsTileLabel(
-                    title: "布局与偏好", systemImage: "rectangle.3.group.fill",
-                    color: SettingsTilePalette.appearance, emphasized: true)
-                Picker("列表密度", selection: $densityRaw) {
-                    ForEach(ListDensity.allCases) { d in
-                        Text(d.rawValue).tag(d.rawValue)
-                    }
+                NavigationLink {
+                    appearancePage
+                } label: {
+                    SettingsTileLabel(
+                        title: "外观与侧栏",
+                        systemImage: "paintpalette.fill",
+                        color: SettingsTilePalette.appearance)
                 }
-                .pickerStyle(.segmented)
-                // Live preview: sample rows at the chosen density.
-                VStack(spacing: (ListDensity(rawValue: densityRaw)
-                                 ?? .compact).sectionSpacing) {
-                    ForEach(["#32 codex_tmuxweb", "#580 规划小托福评测",
-                             "#52 kimi"], id: \.self) { title in
-                        HStack(spacing: 10) {
-                            Circle().fill(.green)
-                                .frame(width: 8, height: 8)
-                            Text(title).font(.system(size: 15,
-                                                     weight: .medium))
-                                .lineLimit(1)
-                            Spacer()
-                            Text("localhost").font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
-                        .padding(.horizontal, 16)
-                        .frame(height: (ListDensity(rawValue: densityRaw)
-                                        ?? .compact).rowHeight)
-                        .background(Color.twSecondaryGroupedBackground,
-                                    in: RoundedRectangle(cornerRadius: 10))
-                    }
+                NavigationLink {
+                    sessionPage
+                } label: {
+                    SettingsTileLabel(
+                        title: "会话与分享",
+                        systemImage: "bubble.left.and.bubble.right.fill",
+                        color: SettingsTilePalette.session)
                 }
-                .animation(.spring(response: 0.3, dampingFraction: 0.85),
-                           value: densityRaw)
-                .listRowInsets(EdgeInsets(top: 6, leading: 16,
-                                          bottom: 6, trailing: 16))
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("横屏侧边栏宽度")
-                        Spacer()
-                        Text("\(Int(sidebarWidthLandscape)) pt")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    Slider(value: $sidebarWidthLandscape,
-                           in: 220...420, step: 10)
-                    // Live preview: sidebar/chat split at the
-                    // chosen width (scaled to the row).
-                    GeometryReader { geo in
-                        let scale = geo.size.width / 844
-                        HStack(spacing: 0) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("会话").font(.caption2.weight(.semibold))
-                                ForEach(["#32 codex", "#618 a100",
-                                         "#580 小托福"], id: \.self) { t in
-                                    Text(t).font(.caption2)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                            }
-                            .padding(6)
-                            .frame(width: CGFloat(sidebarWidthLandscape) * scale,
-                                   alignment: .leading)
-                            .background(Color.twTertiaryFill)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Chat").font(.caption2.weight(.semibold))
-                                Text("最后一条消息…")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                            }
-                            .padding(6)
-                            .frame(maxWidth: .infinity,
-                                   alignment: .leading)
-                        }
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                    }
-                    .frame(height: 72)
-                    .animation(.spring(response: 0.3,
-                                       dampingFraction: 0.85),
-                               value: sidebarWidthLandscape)
-                }
-                Picker("布局", selection: Binding(
-                    get: { prefs["layout"] ?? AppLayout.stored.rawValue },
-                    set: { value in
-                        prefs["layout"] = value
-                        AppLayout.stored = AppLayout(rawValue: value) ?? .auto
-                        syncPrefs(["layout": value])
-                    })) {
-                    ForEach(AppLayout.allCases) { layout in
-                        Text(layout.label).tag(layout.rawValue)
-                    }
-                }
-                .disabled(!prefsLoaded)
-                Text("自动跟随主题（绒紫→紧凑、松墨→工作台）。紧凑在窄屏收起主页/搜索入口；工作台在宽屏改侧栏分栏。窄屏专用布局在宽屏自动退回经典，反之亦然。")
-                    .font(.caption2).foregroundStyle(.secondary)
-                prefPicker("侧栏", key: "sidebar", choices: [
-                    ("pane", "显示"), ("none", "隐藏"),
-                ])
-                prefPicker("悬停预览延迟", key: "preview", choices: [
-                    ("off", "关闭"), ("1", "1 秒"),
-                    ("2", "2 秒"), ("3", "3 秒"),
-                ])
-                prefPicker("文件直连传输", key: "transfer", choices: [
-                    ("off", "关闭"), ("on", "开启"),
-                ])
-                prefPicker("手动检查提问", key: "manual_inspect", choices: [
-                    ("off", "关闭"), ("on", "开启"),
-                ])
-                if !prefsLoaded {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("偏好加载中…").foregroundStyle(.secondary)
-                    }
-                }
-                SettingsTileLabel(
-                    title: "默认会话界面",
-                    systemImage: "bubble.left.and.bubble.right.fill",
-                    color: SettingsTilePalette.session, emphasized: true)
-                ForEach(interfaceDefaults.catalog) { harness in
-                    InterfaceDefaultRow(
-                        harness: harness,
-                        mode: interfaceDefaults.mode(for: harness.id),
-                        disabled: !prefsLoaded
-                    ) { mode in
-                        interfaceDefaults = interfaceDefaults
-                            .setting(harness.id, to: mode)
-                        let json = interfaceDefaults.jsonString
-                        prefs["interface_defaults"] = json
-                        syncPrefs(["interface_defaults": json])
-                    }
-                    .equatable()
-                }
-                if !prefsLoaded {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("默认界面加载中…").foregroundStyle(.secondary)
-                    }
-                }
-                Text("新建会话默认使用的界面，与 Web 控制台共用同一偏好（/api/prefs 的 interface_defaults）。新建时可单次覆盖，不改变这里的默认。Hermes 的终端始终保留，只切换普通消息的发送方式。")
-                    .font(.caption).foregroundStyle(.secondary)
-                SettingsTileLabel(
-                    title: "推送通知", systemImage: "bell.fill",
-                    color: SettingsTilePalette.mail, emphasized: true)
-                Toggle("needs-you 推送", isOn: Binding(
-                    get: { PushManager.shared.isEnabled },
-                    set: { PushManager.shared.isEnabled = $0 }))
-                    .task { await PushManager.shared.refreshStatus() }
-                LabeledContent("状态", value: PushManager.shared.statusText)
-                Text("窗格等你回答时推送，点击通知直达该窗格。需要带推送权限的签名构建（TestFlight/开发者证书），侧载重签通常收不到。")
-                    .font(.caption).foregroundStyle(.secondary)
             }
-            // Settings hierarchy aligned with Web
-            // (web/assets/settings.js): 通用 / 主机与连接 /
-            // 插件与 Bot / 会话 / Agent 调用 / 系统, one entry
-            // per feature at Web granularity.
-            AccountsSection()
+            Section("账号") {
+                NavigationLink {
+                    Form { AccountsSection() }
+                        .navigationTitle("账号与服务器")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .appThemed()
+                } label: {
+                    SettingsTileLabel(
+                        title: "账号与服务器",
+                        systemImage: "person.crop.circle",
+                        color: SettingsTilePalette.host)
+                }
+            }
             Section("主机与连接") {
                 NavigationLink {
                     AdminView(api: api, group: .hosts,
@@ -378,6 +178,270 @@ struct SettingsView: View {
                     }
                 }
             }
+            Section("Agent 调用") {
+                NavigationLink {
+                    AgentsView(api: api, paneId: nil)
+                } label: {
+                    SettingsTileLabel(
+                        title: "Agent 调用",
+                        systemImage: "arrow.triangle.branch",
+                        color: SettingsTilePalette.harness)
+                }
+            }
+            Section("系统") {
+                NavigationLink {
+                    ChangePasswordView(api: api) {
+                        notice = "密码已修改，其他设备需重新登录"
+                    }
+                } label: {
+                    SettingsTileLabel(
+                        title: "修改密码", systemImage: "lock.fill",
+                        color: SettingsTilePalette.password)
+                }
+                NavigationLink {
+                    exportPage
+                } label: {
+                    SettingsTileLabel(
+                        title: "导入 / 导出",
+                        systemImage: "arrow.up.arrow.down",
+                        color: SettingsTilePalette.importExport)
+                }
+                NavigationLink {
+                    serverInfoPage
+                } label: {
+                    SettingsTileLabel(
+                        title: "服务器信息 / 版本",
+                        systemImage: "info.circle.fill",
+                        color: SettingsTilePalette.password)
+                }
+                NavigationLink {
+                    LogFeedbackView(api: api)
+                } label: {
+                    SettingsTileLabel(
+                        title: "日志反馈",
+                        systemImage: "doc.text.magnifyingglass",
+                        color: SettingsTilePalette.password)
+                }
+                NavigationLink {
+                    diagnosticsPage
+                } label: {
+                    SettingsTileLabel(
+                        title: "系统诊断 / MCP 调试",
+                        systemImage: "stethoscope",
+                        color: SettingsTilePalette.harness)
+                }
+            }
+            if let notice {
+                Section { Text(notice).foregroundStyle(.green) }
+            }
+            if let error {
+                Section { Text(error).foregroundStyle(.red) }
+            }
+            Section {
+                Button(role: .destructive) {
+                    confirmingSignOut = true
+                } label: {
+                    Text(busy ? "退出中…" : "退出登录")
+                        .frame(maxWidth: .infinity)
+                        .multilineTextAlignment(.center)
+                }
+                .disabled(busy)
+            } footer: {
+                Text("退出会删除当前账号及其凭据；其他已保存账号保留，可在「账号与服务器」快速切换。")
+            }
+        }
+        .navigationTitle("设置")
+        .appThemed()
+        .onAppear {
+            // Read-only load: opening Settings must
+            // never mint/refresh the token.
+            debugToken = DebugServer.token()
+            debugPortText = String(
+                DebugServer.configuredPort)
+        }
+        .confirmationDialog("退出登录？",
+                            isPresented: $confirmingSignOut,
+                            titleVisibility: .visible) {
+            Button("退出登录", role: .destructive) { signOut() }
+            Button("取消", role: .cancel) {}
+        }
+        .refreshable { await load() }
+        .task { await load() }
+        .task { await pollVersion() }
+    }
+
+    // MARK: - folded sub-pages (Web panels)
+
+    private var appearancePage: some View {
+        Form {
+            Section {
+            SettingsTileLabel(
+                title: "外观与侧栏", systemImage: "paintpalette.fill",
+                color: SettingsTilePalette.appearance, emphasized: true)
+            themePicker
+            Text("与 Web 控制台共用同一偏好，切换会同步到服务器（/api/prefs）。")
+                .font(.caption).foregroundStyle(.secondary)
+            SettingsTileLabel(
+                title: "布局与偏好", systemImage: "rectangle.3.group.fill",
+                color: SettingsTilePalette.appearance, emphasized: true)
+            Picker("列表密度", selection: $densityRaw) {
+                ForEach(ListDensity.allCases) { d in
+                    Text(d.rawValue).tag(d.rawValue)
+                }
+            }
+            .pickerStyle(.segmented)
+            // Live preview: sample rows at the chosen density.
+            VStack(spacing: (ListDensity(rawValue: densityRaw)
+                             ?? .compact).sectionSpacing) {
+                ForEach(["#32 codex_tmuxweb", "#580 规划小托福评测",
+                         "#52 kimi"], id: \.self) { title in
+                    HStack(spacing: 10) {
+                        Circle().fill(.green)
+                            .frame(width: 8, height: 8)
+                        Text(title).font(.system(size: 15,
+                                                 weight: .medium))
+                            .lineLimit(1)
+                        Spacer()
+                        Text("localhost").font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: (ListDensity(rawValue: densityRaw)
+                                    ?? .compact).rowHeight)
+                    .background(Color.twSecondaryGroupedBackground,
+                                in: RoundedRectangle(cornerRadius: 10))
+                }
+            }
+            .animation(.spring(response: 0.3, dampingFraction: 0.85),
+                       value: densityRaw)
+            .listRowInsets(EdgeInsets(top: 6, leading: 16,
+                                      bottom: 6, trailing: 16))
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("横屏侧边栏宽度")
+                    Spacer()
+                    Text("\(Int(sidebarWidthLandscape)) pt")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                Slider(value: $sidebarWidthLandscape,
+                       in: 220...420, step: 10)
+                // Live preview: sidebar/chat split at the
+                // chosen width (scaled to the row).
+                GeometryReader { geo in
+                    let scale = geo.size.width / 844
+                    HStack(spacing: 0) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("会话").font(.caption2.weight(.semibold))
+                            ForEach(["#32 codex", "#618 a100",
+                                     "#580 小托福"], id: \.self) { t in
+                                Text(t).font(.caption2)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                        }
+                        .padding(6)
+                        .frame(width: CGFloat(sidebarWidthLandscape) * scale,
+                               alignment: .leading)
+                        .background(Color.twTertiaryFill)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Chat").font(.caption2.weight(.semibold))
+                            Text("最后一条消息…")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(6)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                .frame(height: 72)
+                .animation(.spring(response: 0.3,
+                                   dampingFraction: 0.85),
+                           value: sidebarWidthLandscape)
+            }
+            Picker("布局", selection: Binding(
+                get: { prefs["layout"] ?? AppLayout.stored.rawValue },
+                set: { value in
+                    prefs["layout"] = value
+                    AppLayout.stored = AppLayout(rawValue: value) ?? .auto
+                    syncPrefs(["layout": value])
+                })) {
+                ForEach(AppLayout.allCases) { layout in
+                    Text(layout.label).tag(layout.rawValue)
+                }
+            }
+            .disabled(!prefsLoaded)
+            Text("自动跟随主题（绒紫→紧凑、松墨→工作台）。紧凑在窄屏收起主页/搜索入口；工作台在宽屏改侧栏分栏。窄屏专用布局在宽屏自动退回经典，反之亦然。")
+                .font(.caption2).foregroundStyle(.secondary)
+            prefPicker("侧栏", key: "sidebar", choices: [
+                ("pane", "显示"), ("none", "隐藏"),
+            ])
+            prefPicker("悬停预览延迟", key: "preview", choices: [
+                ("off", "关闭"), ("1", "1 秒"),
+                ("2", "2 秒"), ("3", "3 秒"),
+            ])
+            prefPicker("文件直连传输", key: "transfer", choices: [
+                ("off", "关闭"), ("on", "开启"),
+            ])
+            prefPicker("手动检查提问", key: "manual_inspect", choices: [
+                ("off", "关闭"), ("on", "开启"),
+            ])
+            if !prefsLoaded {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("偏好加载中…").foregroundStyle(.secondary)
+                }
+            }
+            }
+        }
+        .navigationTitle("外观与侧栏")
+        .navigationBarTitleDisplayMode(.inline)
+        .appThemed()
+    }
+
+    private var sessionPage: some View {
+        Form {
+            Section {
+            SettingsTileLabel(
+                title: "默认会话界面",
+                systemImage: "bubble.left.and.bubble.right.fill",
+                color: SettingsTilePalette.session, emphasized: true)
+            ForEach(interfaceDefaults.catalog) { harness in
+                InterfaceDefaultRow(
+                    harness: harness,
+                    mode: interfaceDefaults.mode(for: harness.id),
+                    disabled: !prefsLoaded
+                ) { mode in
+                    interfaceDefaults = interfaceDefaults
+                        .setting(harness.id, to: mode)
+                    let json = interfaceDefaults.jsonString
+                    prefs["interface_defaults"] = json
+                    syncPrefs(["interface_defaults": json])
+                }
+                .equatable()
+            }
+            if !prefsLoaded {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("默认界面加载中…").foregroundStyle(.secondary)
+                }
+            }
+            Text("新建会话默认使用的界面，与 Web 控制台共用同一偏好（/api/prefs 的 interface_defaults）。新建时可单次覆盖，不改变这里的默认。Hermes 的终端始终保留，只切换普通消息的发送方式。")
+                .font(.caption).foregroundStyle(.secondary)
+            SettingsTileLabel(
+                title: "推送通知", systemImage: "bell.fill",
+                color: SettingsTilePalette.mail, emphasized: true)
+            Toggle("needs-you 推送", isOn: Binding(
+                get: { PushManager.shared.isEnabled },
+                set: { PushManager.shared.isEnabled = $0 }))
+                .task { await PushManager.shared.refreshStatus() }
+            LabeledContent("状态", value: PushManager.shared.statusText)
+            Text("窗格等你回答时推送，点击通知直达该窗格。需要带推送权限的签名构建（TestFlight/开发者证书），侧载重签通常收不到。")
+                .font(.caption).foregroundStyle(.secondary)
+            }
             Section("会话") {
                 NavigationLink {
                     AdminView(api: api, group: .sessions)
@@ -403,95 +467,85 @@ struct SettingsView: View {
                         color: SettingsTilePalette.session)
                 }
             }
-            Section("Agent 调用") {
-                NavigationLink {
-                    AgentsView(api: api, paneId: nil)
-                } label: {
-                    SettingsTileLabel(
-                        title: "Agent 调用",
-                        systemImage: "arrow.triangle.branch",
-                        color: SettingsTilePalette.harness)
-                }
-            }
+        }
+        .navigationTitle("会话与分享")
+        .navigationBarTitleDisplayMode(.inline)
+        .appThemed()
+    }
+
+    private var exportPage: some View {
+        Form {
             Section {
-                NavigationLink {
-                    ChangePasswordView(api: api) {
-                        notice = "密码已修改，其他设备需重新登录"
-                    }
-                } label: {
-                    SettingsTileLabel(
-                        title: "修改密码", systemImage: "lock.fill",
-                        color: SettingsTilePalette.password)
+            Button {
+                exportSettings()
+            } label: {
+                SettingsTileLabel(
+                    title: exporting ? "导出中…" : "导出设置 JSON",
+                    systemImage: "arrow.up.arrow.down",
+                    color: SettingsTilePalette.importExport)
+            }
+            .disabled(exporting)
+            if let exportText {
+                Text(exportText)
+                    .font(.caption2.monospaced())
+                    .lineLimit(8)
+                    .textSelection(.enabled)
+                ShareLink(item: exportText) {
+                    Label("分享导出 JSON…",
+                          systemImage: "square.and.arrow.up")
                 }
                 Button {
-                    exportSettings()
+                    UIPasteboard.general.string = exportText
+                    notice = "导出 JSON 已复制"
                 } label: {
-                    SettingsTileLabel(
-                        title: exporting ? "导出中…" : "导出设置 JSON",
-                        systemImage: "arrow.up.arrow.down",
-                        color: SettingsTilePalette.importExport)
+                    Label("复制导出 JSON", systemImage: "doc.on.doc")
                 }
-                .disabled(exporting)
-                if let exportText {
-                    Text(exportText)
-                        .font(.caption2.monospaced())
-                        .lineLimit(8)
-                        .textSelection(.enabled)
-                    ShareLink(item: exportText) {
-                        Label("分享导出 JSON…",
-                              systemImage: "square.and.arrow.up")
-                    }
-                    Button {
-                        UIPasteboard.general.string = exportText
-                        notice = "导出 JSON 已复制"
-                    } label: {
-                        Label("复制导出 JSON", systemImage: "doc.on.doc")
-                    }
-                }
-                NavigationLink {
-                    LogFeedbackView(api: api)
-                } label: {
-                    SettingsTileLabel(
-                        title: "日志反馈",
-                        systemImage: "doc.text.magnifyingglass",
-                        color: SettingsTilePalette.password)
-                }
-                DisclosureGroup {
-                LabeledContent("地址", value: api.config.baseURL.absoluteString)
-                LabeledContent("凭据类型",
-                               value: api.config.usesToken ? "API token" : "登录密码")
-                LabeledContent("服务器版本", value: version ?? "…")
-                LabeledContent("App 版本", value: Self.appVersion)
-                if let release = settings?.release {
-                    LabeledContent("Release", value: release)
-                }
-                                if let hosts = settings?.hosts {
-                    LabeledContent("主机数", value: String(hosts))
-                }
-                if let source = settings?.passwordSource {
-                    LabeledContent("密码来源", value: source)
-                }
-                if let token = settings?.apiToken {
-                    LabeledContent("API token",
-                                   value: token ? "已配置" : "未配置")
-                }
-                if settings == nil && error == nil {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("加载中…").foregroundStyle(.secondary)
-                    }
-                }
-                } label: {
-                    SettingsTileLabel(
-                        title: "服务器信息 / 版本",
-                        systemImage: "info.circle.fill",
-                        color: SettingsTilePalette.password)
-                }
-            } header: {
-                Text("系统")
+            }
             } footer: {
                 Text("导出包含主机凭据明文，请妥善保管。Web 端导出时会先加密；加密导入在 iOS 上暂未实现，请在 Web 控制台导入。")
             }
+        }
+        .navigationTitle("导入 / 导出")
+        .navigationBarTitleDisplayMode(.inline)
+        .appThemed()
+    }
+
+    private var serverInfoPage: some View {
+        Form {
+            Section {
+        LabeledContent("地址", value: api.config.baseURL.absoluteString)
+        LabeledContent("凭据类型",
+                       value: api.config.usesToken ? "API token" : "登录密码")
+        LabeledContent("服务器版本", value: version ?? "…")
+        LabeledContent("App 版本", value: Self.appVersion)
+        if let release = settings?.release {
+            LabeledContent("Release", value: release)
+        }
+                        if let hosts = settings?.hosts {
+            LabeledContent("主机数", value: String(hosts))
+        }
+        if let source = settings?.passwordSource {
+            LabeledContent("密码来源", value: source)
+        }
+        if let token = settings?.apiToken {
+            LabeledContent("API token",
+                           value: token ? "已配置" : "未配置")
+        }
+        if settings == nil && error == nil {
+            HStack(spacing: 8) {
+                ProgressView()
+                Text("加载中…").foregroundStyle(.secondary)
+            }
+        }
+            }
+        }
+        .navigationTitle("服务器信息 / 版本")
+        .navigationBarTitleDisplayMode(.inline)
+        .appThemed()
+    }
+
+    private var diagnosticsPage: some View {
+        Form {
             Section {
                 Toggle("性能探针（PerfProbe）", isOn: $perfProbe)
                     .onChange(of: perfProbe) {
@@ -595,34 +649,10 @@ struct SettingsView: View {
             } footer: {
                 Text("默认关闭，每次启动 App 都回到关闭，需手动开启。开启后在本机所设端口（默认 8765，可改避冲突）提供只读调试接口（状态/日志/性能/网络/截图），仅接受 Tailscale tailnet 来源（100.64.0.0/10、fd7a:115c:a1e0::/48）且必须带上面的 Bearer token；局域网与公网来源一律拒绝。截图包含当前屏幕内容，只给可信的调试端。随时关闭开关即停监听、断开现有连接、终止在途请求，端口随即不可达。token 持久保存：优先 Keychain（首次解锁后可用）；侧载导致 Keychain 不可用时兜底 App 容器文件（CompleteUntilFirstUserAuthentication 保护等级、排除 iCloud/iTunes 备份，弱于 Keychain，上方「token 存储」明示当前实际位置）。开关/重启/升级都不刷新，只有主动轮换才换；轮换先清除旧兜底文件，旧 token 立即失效。MCP 客户端端口用 TMUXWEB_IOS_DEBUG_PORT 对齐。")
             }
-            if let notice {
-                Section { Text(notice).foregroundStyle(.green) }
-            }
-            if let error {
-                Section { Text(error).foregroundStyle(.red) }
-            }
-            Section {
-                Button(role: .destructive) {
-                    confirmingSignOut = true
-                } label: {
-                    Text(busy ? "退出中…" : "退出登录")
-                        .frame(maxWidth: .infinity)
-                        .multilineTextAlignment(.center)
-                }
-                .disabled(busy)
-            } footer: {
-                Text("退出会删除当前账号及其凭据；其他已保存账号保留，可在上方快速切换。")
-            }
         }
-        .navigationTitle("设置")
+        .navigationTitle("系统诊断 / MCP 调试")
+        .navigationBarTitleDisplayMode(.inline)
         .appThemed()
-        .onAppear {
-            // Read-only load: opening Settings must
-            // never mint/refresh the token.
-            debugToken = DebugServer.token()
-            debugPortText = String(
-                DebugServer.configuredPort)
-        }
         .confirmationDialog(
             "轮换 token？旧 token 立即失效，调试端需更新。",
             isPresented: $confirmingDebugRotate,
@@ -633,15 +663,6 @@ struct SettingsView: View {
             }
             Button("取消", role: .cancel) {}
         }
-        .confirmationDialog("退出登录？",
-                            isPresented: $confirmingSignOut,
-                            titleVisibility: .visible) {
-            Button("退出登录", role: .destructive) { signOut() }
-            Button("取消", role: .cancel) {}
-        }
-        .refreshable { await load() }
-        .task { await load() }
-        .task { await pollVersion() }
     }
 
     // MARK: - theme
