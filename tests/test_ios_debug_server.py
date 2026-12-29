@@ -151,6 +151,9 @@ class DebugServerTest(unittest.TestCase):
             [swiftc, str(IOS / "FocusLogic.swift"),
              str(LOGIC),
              str(IOS / "InterfaceDefaults.swift"),
+             str(IOS / "WidgetLogic.swift"),
+             str(IOS / "Keychain.swift"),
+             str(IOS / "AccountProfiles.swift"),
              str(CASES), "-o", "/tmp/debug_test"],
             capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0,

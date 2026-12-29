@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.212.4
+
+- 修 GitHub CI 7 例：python-multipart 进 requirements（WorkBuddy 附件上传 request.form() 缺它即崩）；iOS Keychain 用 canImport(Security) 平台门控、非 Apple 平台内存兜底，纯逻辑用例可在 Linux swiftc 编译运行，debug 用例编译清单补齐 WidgetLogic/Keychain/AccountProfiles；codex 新会话测试子进程改 prctl 改名（复制 sleep 在多调用 coreutils 上以 unknown program 'codex' 立即退出）。
+
 ## 0.212.3
 
 - 增量发布未更改控制台脚本时，按目标节点现有脚本校验。缺少脚本时在打包阶段停止。
