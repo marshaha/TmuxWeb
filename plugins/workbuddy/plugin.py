@@ -40,8 +40,7 @@ DEFAULT_BASE_URL = "https://www.workbuddy.ai/app?locale=zh-CN"
 ALLOWED_HOSTS = {"www.workbuddy.ai", "workbuddy.ai", "www.workbuddy.cn", "workbuddy.cn"}
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 SAFE_NAME = re.compile(r"[^\w.\- ]+", re.UNICODE)
-HEADLESS_501 = ("纯 headless 模式没有浏览器画面/输入转发；"
-                "登录请在插件页面点「Headless 登录」授权，或导入 cookie")
+UNSUPPORTED = "不支持的 WorkBuddy 命令"
 
 # Unified Chat capabilities (15 keys, same shape as dsh/muse rows).
 CAPABILITIES = {"terminal": False, "transcript": True, "translate": True,
@@ -138,7 +137,7 @@ class AccountService:
         except cookie_store.NotLoggedIn as exc:
             raise ServiceError(
                 "not_logged_in",
-                "WorkBuddy 未登录（或登录已过期），请在插件页面点"
+                "WorkBuddy 未登录（或登录已过期），请在设置里点"
                 "「Headless 登录」授权，或导入 cookie") from exc
 
     # 旧名保留：内部变量仍叫 cookie，值可能是 Bearer 头 dict。
@@ -336,7 +335,7 @@ class AccountService:
                 # 只有明确 not_logged_in 才翻成未登录。
                 logged_in = exc.code != "not_logged_in"
         else:
-            note = ("未登录：插件页面点「Headless 登录」在浏览器授权一次即可，"
+            note = ("未登录：设置里点「Headless 登录」在浏览器授权一次即可，"
                     "或导入 cookie（Cookie-Editor 导出 workbuddy.ai）")
         return {"logged_in": logged_in, "url": base_url, "model": self.model_name,
                 "note": note, "base_url": base_url, "headless": True,
@@ -790,7 +789,7 @@ class WorkBuddy(Plugin):
             if (request.headers.get("sec-fetch-site") == "cross-site"
                     or (origin and urlsplit(origin).netloc != request.headers.get("host"))
                     or not marked):
-                raise HTTPException(403, "请从 WorkBuddy 设置、插件页面或控制台 Chat 提交")
+                raise HTTPException(403, "请从 WorkBuddy 设置或控制台 Chat 提交")
 
         async def run(fn, *args):
             """同步 service 方法丢线程池；ServiceError 翻成 HTTP 状态。"""
@@ -882,23 +881,6 @@ class WorkBuddy(Plugin):
             if not isinstance(cookies, list) or not cookies or len(cookies) > 200:
                 raise HTTPException(422, "cookies 应为非空数组（Cookie-Editor 导出的 JSON）")
             return await run(service.import_cookies, cookies, account_id)
-
-        @ctx.app.post("/api/workbuddy/worker/restart")
-        async def restart(request: Request):
-            # 路由保留兼容旧页面/脚本；语义改为清 Conv/模型缓存（无子进程可重启）。
-            write_guard(request)
-            await asyncio.to_thread(service.reset)
-            return await run(service.status)
-
-        @ctx.app.get("/api/workbuddy/screen")
-        async def screen(request: Request):
-            owner(request)
-            raise HTTPException(501, HEADLESS_501)
-
-        @ctx.app.post("/api/workbuddy/input")
-        async def relay_input(request: Request):
-            write_guard(request)
-            raise HTTPException(501, HEADLESS_501)
 
         @ctx.app.post("/api/workbuddy/login/headless/start")
         async def headless_login_start(request: Request):
@@ -1237,9 +1219,6 @@ class WorkBuddy(Plugin):
             owner(request)
             return service.netlog()
 
-        ctx.add_sidebar_button("WorkBuddy", f"{ctx.static_url}/index.html",
-                               icon="plug", title="WorkBuddy 在线任务")
-
         async def mcp_create(args):
             prompt = str(args.get("prompt") or "").strip()
             if not prompt:
@@ -1337,7 +1316,7 @@ class WorkBuddy(Plugin):
                         args.get("cookies"), args.get("account_id")),
                     "netlog": lambda: self.service.netlog()}
         if cmd not in dispatch:
-            raise HTTPException(501, HEADLESS_501)
+            raise HTTPException(501, UNSUPPORTED)
         return await self._run(dispatch[cmd])
 
     def from_thread(self, coroutine, timeout):

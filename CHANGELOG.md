@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.213.0
+
+- WorkBuddy 多账户：插件设置（Web/iOS）可添加更多账户、逐账户 Headless 登录/cookie 导入/改名/删除，凭据、模型、任务按账户隔离（默认账户沿用旧文件，新账户独立目录）。主机列表每账户一行（登录了即使零任务也显示，修此前刚登录不在主机 list 的问题），账户名即主机名可重命名，行上可新建该账户任务。iOS 补 WorkBuddy chat provider（此前回落 dsh 点开 404），任务按账户分组显示。
+
+## 0.212.5
+
+- 删除旧 WorkBuddy 浏览器方案残留：侧边栏插件页按钮与静态页、截图/输入转发与 worker 重启路由全部移除，登录只走设置齿轮（Headless/cookie），任务只在主机列表出现；robo 旧 Kasm Chrome 服务与浏览器 profile 一并清理。
+
+## 0.212.4
+
+- 修 GitHub CI 7 例：python-multipart 进 requirements（WorkBuddy 附件上传 request.form() 缺它即崩）；iOS Keychain 用 canImport(Security) 平台门控、非 Apple 平台内存兜底，纯逻辑用例可在 Linux swiftc 编译运行，debug 用例编译清单补齐 WidgetLogic/Keychain/AccountProfiles；codex 新会话测试子进程改 prctl 改名（复制 sleep 在多调用 coreutils 上以 unknown program 'codex' 立即退出）。
+
 ## 0.212.3
 
 - 增量发布未更改控制台脚本时，按目标节点现有脚本校验。缺少脚本时在打包阶段停止。

@@ -241,8 +241,6 @@ class WorkBuddyPluginTests(unittest.TestCase):
     def test_writes_need_the_page_or_chat_header(self):
         self.assertEqual(self.client.post(
             "/api/workbuddy/tasks", data={"prompt": "hi"}).status_code, 403)
-        self.assertEqual(self.client.post(
-            "/api/workbuddy/input", json={"kind": "goto"}).status_code, 403)
 
     def test_empty_message_is_rejected(self):
         res = self.client.post("/api/workbuddy/tasks", headers=PAGE,
@@ -256,26 +254,19 @@ class WorkBuddyPluginTests(unittest.TestCase):
         self.assertEqual(res.status_code, 409)
         self.assertIn("失效", res.json()["detail"])
 
-    def test_screen_and_input_are_501_headless(self):
-        self.import_cookie()
-        res = self.client.get("/api/workbuddy/screen")
-        self.assertEqual(res.status_code, 501)
-        self.assertIn("cookie", res.json()["detail"])
-        res = self.client.post("/api/workbuddy/input", headers=PAGE,
-                               json={"kind": "click", "x": 1, "y": 2})
-        self.assertEqual(res.status_code, 501)
-
-    def test_restart_route_resets_caches(self):
-        self.import_cookie()
-        self.client.get("/api/workbuddy/tasks/task-1")
-        self.assertIn("task-1", FakeConv.registry)
-        res = self.client.post("/api/workbuddy/worker/restart", headers=PAGE)
-        self.assertEqual(res.status_code, 200, res.text)
-        self.assertTrue(res.json()["logged_in"])   # cookie 不动
-        # 缓存清了：再打开会新建 Conv
-        before = FakeConv.registry["task-1"]
-        self.client.get("/api/workbuddy/tasks/task-1")
-        self.assertIsNot(FakeConv.registry["task-1"], before)
+    def test_legacy_browser_surface_is_gone(self):
+        # 旧浏览器方案整面删除：截图/输入/worker 重启路由、侧边栏
+        # 插件页按钮与静态页都不再存在（登录只走设置齿轮）。
+        self.assertEqual(self.client.get("/api/workbuddy/screen").status_code, 404)
+        self.assertEqual(self.client.post(
+            "/api/workbuddy/input", headers=PAGE,
+            json={"kind": "click", "x": 1, "y": 2}).status_code, 404)
+        self.assertEqual(self.client.post(
+            "/api/workbuddy/worker/restart", headers=PAGE).status_code, 404)
+        buttons = self.client.get("/api/plugins").json()["buttons"]
+        self.assertNotIn("workbuddy", [b.get("plugin") for b in buttons])
+        self.assertEqual(self.client.get(
+            "/plugin-assets/workbuddy/index.html").status_code, 404)
 
     def test_task_id_traversal_is_rejected(self):
         res = self.client.get("/api/workbuddy/tasks/..%2F..%2Fetc")
@@ -448,13 +439,6 @@ class WorkBuddyPluginTests(unittest.TestCase):
         self.assertIn("pane=workbuddy%3Atask-1", res.headers["location"])
         self.assertIn("mode=chat", res.headers["location"])
 
-    def test_plugin_page_is_served_without_screen_relay(self):
-        res = self.client.get("/plugin-assets/workbuddy/index.html")
-        self.assertEqual(res.status_code, 200)
-        self.assertIn("WorkBuddy", res.text)
-        self.assertIn("重置连接", res.text)
-        self.assertNotIn("/api/workbuddy/screen", res.text)
-        self.assertNotIn("/api/workbuddy/input", res.text)
 
 
 class WorkBuddyDisabledTests(unittest.TestCase):
@@ -468,7 +452,7 @@ class WorkBuddyStaticContractTests(unittest.TestCase):
     def test_no_browser_or_subprocess_anywhere_in_plugin(self):
         plugin_dir = ROOT / "plugins" / "workbuddy"
         for gone in ("worker.py", "wb_headless.py", "config.json",
-                     "docker/compose.yaml"):
+                     "docker/compose.yaml", "static/index.html"):
             self.assertFalse((plugin_dir / gone).exists(), gone)
         for path in sorted(plugin_dir.rglob("*.py")):
             src = path.read_text()
