@@ -3709,7 +3709,8 @@ class TmuxWebTests(unittest.TestCase):
                           "list_agents", "ask_agent", "task_create", "task_status", "task_heartbeat", "task_finish", "send_agent", "request_file_review", "relay_tasks", "run_command",
                           "create_session", "kill_session", "send_file", "read_agent",
                           "publish_home_card", "list_home", "remove_home_card",
-                          "list_remote_hosts", "add_remote_host", "remove_remote_host"})
+                          "list_remote_hosts", "add_remote_host", "remove_remote_host",
+                          "workbuddy_create_task", "workbuddy_list_tasks", "workbuddy_task"})
 
         agents = self.client.post("/mcp", json={"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                                                 "params": {"name": "list_agents", "arguments": {}}}).json()
@@ -5136,7 +5137,7 @@ class TmuxWebTests(unittest.TestCase):
         listing = self.client.post("/mcp", json={
             "jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()
         names = [tool["name"] for tool in listing["result"]["tools"]]
-        self.assertEqual(len(names), 31)
+        self.assertEqual(len(names), 34)
         for name in names:
             call = self.client.post("/mcp", json={
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",

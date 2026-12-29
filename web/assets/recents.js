@@ -123,9 +123,11 @@
     if (!found) return null;
     const {pane, host} = found;
     // a harness chat has no window; its own title is what tells it apart
-    if (pane.provider === 'dsh' || pane.provider === 'muse') {
+    if (pane.provider === 'dsh' || pane.provider === 'muse'
+        || pane.provider === 'workbuddy') {
       const owner = pane.provider === 'muse'
-        ? (pane.muse_name || host.name || 'Muse') : 'dsh';
+        ? (pane.muse_name || host.name || 'Muse')
+        : pane.provider === 'workbuddy' ? 'WorkBuddy' : 'dsh';
       const title = displayName(pane, false) || pane.title || pane.id;
       return title.includes(owner) ? title : `${title} · ${owner}`;
     }

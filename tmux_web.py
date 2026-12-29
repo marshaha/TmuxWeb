@@ -4011,7 +4011,7 @@ def create_app(
         """One bare terminal (xterm + PTY), used as a /grid cell and on its own."""
         if not authenticated(request):
             return login_redirect(request)
-        if request.query_params.get("pane", "").startswith(("dsh:", "muse:")):
+        if request.query_params.get("pane", "").startswith(("dsh:", "muse:", "workbuddy:")):
             return RedirectResponse("/?pane=" + urllib.parse.quote(request.query_params["pane"], safe="") + "&mode=chat")
         return FileResponse(WEB_DIR / "term.html", media_type="text/html",
                             headers={"Cache-Control": "no-store"})

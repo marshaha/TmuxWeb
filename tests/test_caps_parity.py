@@ -100,7 +100,7 @@ def js_caps():
     keys = re.search(r"const CAP_KEYS=\[([^\]]+)\]", src).group(1)
     keys = tuple(re.findall(r"'([a-z_]+)'", keys))
     templates = {}
-    for name in ("muse", "dsh"):
+    for name in ("muse", "dsh", "workbuddy"):
         body = re.search(name + r":\{([^}]+)\}", src).group(1)
         templates[name] = {k: v == "true" for k, v in
                            re.findall(r"([a-z_]+):(true|false)", body)}
@@ -179,6 +179,12 @@ class CapsParityTests(unittest.TestCase):
         self.assertEqual(templates["dsh"],
                          find_capabilities_dict("plugins/dsh/plugin.py"),
                          "Web dsh template must mirror dsh caps")
+        workbuddy = dict_literal(module_assign(
+            "plugins/workbuddy/plugin.py", "CAPABILITIES"))
+        self.assertEqual(set(workbuddy), set(CANONICAL))
+        self.assertFalse(workbuddy["terminal"])
+        self.assertEqual(templates["workbuddy"], workbuddy,
+                         "Web workbuddy template must mirror plugin caps")
 
     def test_ios_decodes_every_canonical_cap(self):
         keys = swift_coding_keys("clients/ios/TmuxWeb/APIClient+DSH.swift",

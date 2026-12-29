@@ -1,0 +1,8 @@
+name = "workbuddy"
+display_name = "WorkBuddy"
+version = "1.0.0"
+api = 1
+entry = "plugin.py"
+description = "在线版 WorkBuddy（workbuddy.ai）：纯 headless（站内 REST + ACP），导入 cookie 登录，创建任务、对话、上传文件。无 cookie 时显示未登录。"
+default_enabled = true
+permissions = ["ui", "mcp", "assets"]

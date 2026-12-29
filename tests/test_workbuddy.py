@@ -1,0 +1,362 @@
+"""WorkBuddy 插件（纯 headless）：路由、鉴权、cookie 导入/保鲜、上传暂存、
+chat 会话行与 relay peers。假 wb_http（monkeypatch 包模块），不开浏览器、
+不起子进程、不联网。"""
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from plugins.workbuddy import wb_http  # noqa: E402
+from test_plugins import PASSWORD, make_app  # noqa: E402
+
+PAGE = {"X-Tmuxweb-Workbuddy": "page"}
+CHAT = {"X-Tmuxweb-Workbuddy": "chat"}
+ROOT = Path(__file__).resolve().parent.parent
+
+MODELS = [{"name": "Deepseek-V4.1-Flash", "credits": "0.00x", "badge": "Free",
+           "id": "deepseek-v4.1-flash"},
+          {"name": "Other-Model", "credits": "1.00x", "badge": "", "id": "other"}]
+
+
+class FakeConv:
+    """进程内假 Conv：prompt 立刻回一条 assistant，状态走 state()。"""
+
+    registry = {}
+    lock = threading.Lock()
+
+    def __init__(self, cid, link, token):
+        self.cid = cid
+        self.messages = [{"id": "u0", "role": "user", "text": "hi"},
+                         {"id": "a0", "role": "assistant", "text": "pineapple-42"}]
+        self.running = False
+        self.send_error = ""
+        self.closed = False
+        self.prompts = []
+        with FakeConv.lock:
+            FakeConv.registry[cid] = self
+
+    def load(self):
+        return self
+
+    def wait_loaded(self, timeout=20, quiet=1.2):
+        return True
+
+    def warmup(self, model_id):
+        pass
+
+    def prompt(self, text, model_id, blocks=None, wait=True):
+        self.prompts.append((text, model_id, list(blocks or [])))
+        self.messages.append({"id": "", "role": "user", "text": text})
+        self.messages.append({"id": "", "role": "assistant",
+                              "text": "reply:" + text})
+        self.running = False
+        return True
+
+    def cancel(self):
+        self.running = False
+        return True
+
+    def state(self):
+        return [dict(m) for m in self.messages], self.running
+
+    def alive(self):
+        return not self.closed
+
+
+class WorkBuddyPluginTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data = Path(self.tmp.name)
+        (self.data / "tasks.json").write_text(json.dumps([
+            {"id": "task-1", "url": "https://www.workbuddy.ai/app/conversation/task-1",
+             "title": "种子任务", "created_at": 1, "updated_at": 2}]))
+        FakeConv.registry = {}
+        self.uploads = []
+        self.created = []
+
+        def fake_list_models(cookie, **cb):
+            # 模拟服务端轮换 session：保鲜回调应把新值合并落盘
+            if cb.get("on_set_cookie"):
+                cb["on_set_cookie"](
+                    ["session=rotated; Domain=.workbuddy.ai; Path=/; Max-Age=86400"])
+            if cb.get("on_response"):
+                cb["on_response"]("GET", "/console/enterprises/personal/models", 200)
+            return [dict(m) for m in MODELS]
+
+        def fake_create(cookie, prompt, model_id, **cb):
+            if prompt == "FAIL":
+                raise wb_http.HttpError(401, "WorkBuddy 登录态已失效，请重新登录")
+            cid = f"task-new-{len(self.created) + 1}"
+            self.created.append((prompt, model_id))
+            return cid, "https://acp.example/acp", "tok"
+
+        def fake_session(cookie, cid, **cb):
+            return "https://acp.example/acp", "tok"
+
+        def fake_upload(cookie, name, data, mime="application/octet-stream", **cb):
+            self.uploads.append((name, data, mime))
+            return {"type": "resource_link", "uri": "https://cos.example/" + name,
+                    "name": name, "mimeType": mime}
+
+        patchers = [
+            patch.object(wb_http, "list_models", fake_list_models),
+            patch.object(wb_http, "create_conversation", fake_create),
+            patch.object(wb_http, "session_for", fake_session),
+            patch.object(wb_http, "upload_file", fake_upload),
+            patch.object(wb_http, "Conv", FakeConv),
+            patch.dict(os.environ, {"TMUX_WEB_PLUGIN_WORKBUDDY_CONFIG": json.dumps(
+                {"data_dir": str(self.data)})}),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.client = make_app(plugins="relay,workbuddy")
+        self.client.post("/login", data={"password": PASSWORD},
+                         follow_redirects=False)
+
+    def import_cookie(self):
+        res = self.client.post("/api/workbuddy/login/cookies", headers=PAGE, json={
+            "cookies": [{"name": "session", "value": "good",
+                         "domain": ".workbuddy.ai", "session": True},
+                        {"name": "evil", "value": "x", "domain": ".example.com"}]})
+        self.assertEqual(res.status_code, 200, res.text)
+        return res
+
+    # ---------------------------------------------------------- 登录态
+    def test_status_without_cookie_is_logged_out_not_an_error(self):
+        res = self.client.get("/api/workbuddy/status")
+        self.assertEqual(res.status_code, 200, res.text)
+        status = res.json()
+        self.assertFalse(status["logged_in"])
+        self.assertTrue(status["headless"])
+        self.assertFalse(status["has_session"])
+        # 任务列表照常可读；打开任务才报未登录
+        tasks = self.client.get("/api/workbuddy/tasks").json()["tasks"]
+        self.assertEqual(tasks[0]["id"], "task-1")
+        self.assertEqual(self.client.get("/api/workbuddy/tasks/task-1").status_code, 409)
+
+    def test_cookie_import_filters_and_set_cookie_refresh_persists(self):
+        res = self.import_cookie()
+        self.assertEqual(res.json()["imported"], 1)      # example.com 被过滤
+        self.assertTrue(res.json()["logged_in"])
+        # status 触发 list_models → Set-Cookie 轮换合并落盘；值不回显
+        status = self.client.get("/api/workbuddy/status")
+        self.assertTrue(status.json()["logged_in"])
+        self.assertNotIn("rotated", status.text)
+        self.assertNotIn("good", status.text)
+        saved = json.loads((self.data / "cookies.json").read_text())
+        values = {c["name"]: c["value"] for c in saved["cookies"]}
+        self.assertEqual(values, {"session": "rotated"})
+        self.assertEqual(oct((self.data / "cookies.json").stat().st_mode & 0o777),
+                         "0o600")
+
+    def test_cookie_import_rejects_empty_and_foreign(self):
+        res = self.client.post("/api/workbuddy/login/cookies", headers=PAGE,
+                               json={"cookies": []})
+        self.assertEqual(res.status_code, 422)
+        res = self.client.post("/api/workbuddy/login/cookies", headers=PAGE, json={
+            "cookies": [{"name": "session", "value": "x", "domain": ".example.com"}]})
+        self.assertEqual(res.status_code, 422)
+
+    # ---------------------------------------------------------- 任务/对话
+    def test_task_detail_and_create_with_upload(self):
+        self.import_cookie()
+        detail = self.client.get("/api/workbuddy/tasks/task-1").json()
+        self.assertEqual(detail["messages"][1]["text"], "pineapple-42")
+        res = self.client.post(
+            "/api/workbuddy/tasks", headers=PAGE, data={"prompt": "读附件"},
+            files=[("files", ("probe.txt", b"magic pineapple-42", "text/plain"))])
+        self.assertEqual(res.status_code, 201, res.text)
+        self.assertEqual(self.uploads, [("probe.txt", b"magic pineapple-42",
+                                         "text/plain")])
+        body = res.json()
+        self.assertEqual(body["title"], "读附件")
+        conv = FakeConv.registry[body["id"]]
+        self.assertEqual(conv.prompts[0][2][0]["name"], "probe.txt")
+        # 注册表落盘（原子写后的文件可读）
+        rows = json.loads((self.data / "tasks.json").read_text())
+        self.assertIn(body["id"], [r["id"] for r in rows])
+
+    def test_upload_filename_cannot_escape_the_staging_dir(self):
+        self.import_cookie()
+        res = self.client.post(
+            "/api/workbuddy/tasks", headers=PAGE, data={"prompt": "x"},
+            files=[("files", ("../../evil.txt", b"x", "text/plain"))])
+        self.assertEqual(res.status_code, 201, res.text)
+        self.assertEqual(self.uploads[0][0], "evil.txt")
+
+    def test_writes_need_the_page_or_chat_header(self):
+        self.assertEqual(self.client.post(
+            "/api/workbuddy/tasks", data={"prompt": "hi"}).status_code, 403)
+        self.assertEqual(self.client.post(
+            "/api/workbuddy/input", json={"kind": "goto"}).status_code, 403)
+
+    def test_empty_message_is_rejected(self):
+        res = self.client.post("/api/workbuddy/tasks", headers=PAGE,
+                               data={"prompt": "  "})
+        self.assertEqual(res.status_code, 422)
+
+    def test_upstream_401_maps_to_not_logged_in(self):
+        self.import_cookie()
+        res = self.client.post("/api/workbuddy/tasks", headers=PAGE,
+                               data={"prompt": "FAIL"})
+        self.assertEqual(res.status_code, 409)
+        self.assertIn("失效", res.json()["detail"])
+
+    def test_screen_and_input_are_501_headless(self):
+        self.import_cookie()
+        res = self.client.get("/api/workbuddy/screen")
+        self.assertEqual(res.status_code, 501)
+        self.assertIn("cookie", res.json()["detail"])
+        res = self.client.post("/api/workbuddy/input", headers=PAGE,
+                               json={"kind": "click", "x": 1, "y": 2})
+        self.assertEqual(res.status_code, 501)
+
+    def test_restart_route_resets_caches(self):
+        self.import_cookie()
+        self.client.get("/api/workbuddy/tasks/task-1")
+        self.assertIn("task-1", FakeConv.registry)
+        res = self.client.post("/api/workbuddy/worker/restart", headers=PAGE)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertTrue(res.json()["logged_in"])   # cookie 不动
+        # 缓存清了：再打开会新建 Conv
+        before = FakeConv.registry["task-1"]
+        self.client.get("/api/workbuddy/tasks/task-1")
+        self.assertIsNot(FakeConv.registry["task-1"], before)
+
+    def test_task_id_traversal_is_rejected(self):
+        res = self.client.get("/api/workbuddy/tasks/..%2F..%2Fetc")
+        self.assertIn(res.status_code, (404, 422))
+
+    def test_json_message_with_chunked_upload(self):
+        self.import_cookie()
+        self.client.get("/api/workbuddy/tasks/task-1")   # 建 Conv
+        token = "tok-12345678"
+        res = self.client.put(
+            f"/api/workbuddy/tasks/task-1/uploads/{token}"
+            "?name=probe.txt&total=18&offset=0",
+            headers={**CHAT, "Content-Type": "application/octet-stream"},
+            content=b"magic pineapple-42")
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["receipt"], token)
+        res = self.client.post(
+            "/api/workbuddy/tasks/task-1/messages",
+            headers={**CHAT, "Content-Type": "application/json"},
+            json={"id": "m-1", "text": "读附件", "receipts": [token]})
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json(), {"accepted": True, "id": "m-1"})
+        deadline = time.time() + 5
+        conv = FakeConv.registry["task-1"]
+        while time.time() < deadline and not conv.prompts:
+            time.sleep(0.05)
+        self.assertTrue(conv.prompts, "deliver 没有把消息送到 Conv")
+        self.assertEqual(conv.prompts[-1][0], "读附件")
+        self.assertEqual(conv.prompts[-1][2][0]["name"], "probe.txt")
+
+    def test_models_model_commands_stop_rename_archive_netlog(self):
+        self.import_cookie()
+        models = self.client.get("/api/workbuddy/tasks/task-1/models").json()
+        self.assertEqual(models["provider"], "workbuddy")
+        self.assertIn("Deepseek-V4.1-Flash · Free · 0.00x",
+                      models["groups"][0]["models"])
+        res = self.client.post("/api/workbuddy/tasks/task-1/model", headers=CHAT,
+                               json={"model": "Other-Model · 1.00x"})
+        self.assertEqual(res.json()["current"], "Other-Model")
+        self.assertEqual((self.data / "model.txt").read_text(), "Other-Model")
+        commands = self.client.get("/api/workbuddy/tasks/task-1/commands").json()
+        self.assertEqual(commands, {"provider": "workbuddy", "commands": [],
+                                    "skills": []})
+        stop = self.client.post("/api/workbuddy/tasks/task-1/stop", headers=CHAT)
+        self.assertEqual(stop.json(), {"stopped": True})
+        renamed = self.client.patch("/api/workbuddy/tasks/task-1", headers=CHAT,
+                                    json={"title": "新名字"})
+        self.assertEqual(renamed.json()["title"], "新名字")
+        netlog = self.client.get("/api/workbuddy/netlog").json()["entries"]
+        self.assertTrue(any(e["path"].endswith("/models") for e in netlog))
+        self.assertNotIn("rotated", json.dumps(netlog))
+        archived = self.client.delete("/api/workbuddy/tasks/task-1", headers=CHAT)
+        self.assertTrue(archived.json()["archived"])
+        self.assertEqual(self.client.get("/api/workbuddy/tasks").json()["tasks"], [])
+
+    def test_events_stream_snapshot_and_state(self):
+        self.import_cookie()
+        with self.client.stream("GET", "/api/workbuddy/tasks/task-1/events") as res:
+            self.assertEqual(res.status_code, 200)
+            frames = []
+            for line in res.iter_lines():
+                if line.startswith("data:"):
+                    frames.append(json.loads(line[5:]))
+                if len(frames) >= 2:
+                    break
+        self.assertEqual(frames[0]["type"], "snapshot")
+        self.assertEqual(frames[0]["messages"][1]["text"], "pineapple-42")
+        self.assertEqual(frames[1]["type"], "state")
+        self.assertFalse(frames[1]["running"])
+
+    # ---------------------------------------------------------- 主机行/中继
+    def test_hosts_chat_sessions_caps_and_relay_peers(self):
+        self.import_cookie()
+        hosts = self.client.get("/api/hosts").json()
+        chat_hosts = hosts.get("chat_hosts") or []
+        wb = [h for h in chat_hosts if h["id"] == "workbuddy"]
+        self.assertEqual(len(wb), 1, chat_hosts)
+        session = wb[0]["chat_sessions"][0]
+        self.assertEqual(session["id"], "workbuddy:task-1")
+        self.assertEqual(session["provider"], "workbuddy")
+        self.assertEqual(len(session["capabilities"]), 15)
+        self.assertFalse(session["capabilities"]["terminal"])
+        self.assertTrue(session["capabilities"]["interrupt"])
+        self.assertTrue(session.get("number"))
+        peers = self.client.get("/api/relay/peers").json()["peers"]
+        wb_peers = [p for p in peers if p.get("provider") == "workbuddy"]
+        self.assertEqual(len(wb_peers), 1, peers)
+        self.assertEqual(wb_peers[0]["id"], "workbuddy:task-1")
+
+    def test_term_redirects_workbuddy_to_chat(self):
+        res = self.client.get("/term?pane=workbuddy%3Atask-1",
+                              follow_redirects=False)
+        self.assertIn(res.status_code, (302, 307))
+        self.assertIn("pane=workbuddy%3Atask-1", res.headers["location"])
+        self.assertIn("mode=chat", res.headers["location"])
+
+    def test_plugin_page_is_served_without_screen_relay(self):
+        res = self.client.get("/plugin-assets/workbuddy/index.html")
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("WorkBuddy", res.text)
+        self.assertIn("重置连接", res.text)
+        self.assertNotIn("/api/workbuddy/screen", res.text)
+        self.assertNotIn("/api/workbuddy/input", res.text)
+
+
+class WorkBuddyDisabledTests(unittest.TestCase):
+    def test_endpoints_absent_when_plugin_off(self):
+        client = make_app(plugins="none")
+        client.post("/login", data={"password": PASSWORD}, follow_redirects=False)
+        self.assertEqual(client.get("/api/workbuddy/status").status_code, 404)
+
+
+class WorkBuddyStaticContractTests(unittest.TestCase):
+    def test_no_browser_or_subprocess_anywhere_in_plugin(self):
+        plugin_dir = ROOT / "plugins" / "workbuddy"
+        for gone in ("worker.py", "wb_headless.py", "config.json",
+                     "docker/compose.yaml"):
+            self.assertFalse((plugin_dir / gone).exists(), gone)
+        for path in sorted(plugin_dir.rglob("*.py")):
+            src = path.read_text()
+            for banned in ("playwright", "subprocess", "create_subprocess",
+                           "worker.py", "sys.path"):
+                self.assertNotIn(banned, src, f"{path.name}: {banned}")
+
+
+if __name__ == "__main__":
+    unittest.main()

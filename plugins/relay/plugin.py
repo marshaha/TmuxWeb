@@ -32,9 +32,8 @@ class RelayPlugin(Plugin):
             auth(request)
             peers = await asyncio.to_thread(services.collect_pane_states)
             # Harness chats have no pane, but they are addressed by the same #N.
-            for name in ("dsh", "muse"):
-                chats = ctx.manager.loaded.get(name) if ctx.manager.is_enabled(name) else None
-                if chats is not None:
+            for chats in ctx.manager.chat_providers().values():
+                if hasattr(chats, "peers"):
                     peers = peers + await chats.peers()
             return {"peers": peers}
 
