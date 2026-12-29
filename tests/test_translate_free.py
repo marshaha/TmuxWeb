@@ -13,7 +13,7 @@ RESPONSES = {
     "google": {"sentences": [{"trans": "你好"}, {"trans": "世界"}]},
     "google2": [["你好<br>世界"], ["en"]],
     "yandexfree": {"text": ["你好世界"], "lang": "en-zh"},
-    "deeplfree": {"result": {"texts": [{"text": "你好世界"}], "lang": "EN"}},
+    "deeplfree": {"translations": [{"detected_source_language": "en", "text": "你好世界"}]},
 }
 
 
@@ -25,9 +25,12 @@ class FreeShapeTests(unittest.TestCase):
             self.assertIn("你好", free._parse(name, RESPONSES[name]), name)
         # language codes per KISS mappings
         self.assertEqual(free._request("microsoft", "x", "zh")[2]["params"]["to"], "zh-Hans")
-        self.assertEqual(free._request("deeplfree", "x", "zh")[2]["json"]["params"]["lang"]["target_lang"], "ZH")
-        stamp = free._request("deeplfree", "iii", "en")[2]["json"]["params"]["timestamp"]
-        self.assertEqual(stamp % 4, 0)
+        method, url, kwargs = free._request("deeplfree", "x", "zh")
+        self.assertEqual(url, "https://oneshot-free.www.deepl.com/v1/translate")
+        self.assertEqual(kwargs["json"]["target_lang"], "zh-Hans")
+        self.assertEqual(kwargs["json"]["text"], ["x"])
+        self.assertEqual(kwargs["headers"]["Authorization"], "None")
+        self.assertEqual(free._request("deeplfree", "x", "en")[2]["json"]["target_lang"], "en-US")
 
 
 class FreeEngineTests(unittest.TestCase):
