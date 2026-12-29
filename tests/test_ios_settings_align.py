@@ -70,15 +70,41 @@ class SettingsAlignTest(unittest.TestCase):
         self.assertGreaterEqual(
             self.settings.count("SettingsTileLabel("), 18)
 
-    def test_general_group_on_top_holds_inline_prefs(self):
+    def test_top_level_is_folded_web_menu(self):
+        # Web menu: groups of rows only, panels hidden by
+        # default, tap pushes the next level. The iOS top
+        # level must not render prefs/accounts/diagnostics
+        # expanded inline; they live in pushed sub-pages.
         general = self.settings.index('Section("通用")')
-        accounts = self.settings.index("AccountsSection()")
+        accounts = self.settings.index('Section("账号")')
         self.assertLess(general, accounts)
-        body = self.settings[general:accounts]
+        top = self.settings[
+            self.settings.index("var body: some View"):
+            self.settings.index("// MARK: - folded sub-pages")]
+        for page in ("appearancePage", "sessionPage",
+                     "exportPage", "serverInfoPage",
+                     "diagnosticsPage"):
+            self.assertIn(page, top)
+        for title in ("外观与侧栏", "会话与分享", "账号与服务器",
+                      "导入 / 导出", "服务器信息 / 版本",
+                      "系统诊断 / MCP 调试"):
+            self.assertIn(f'title: "{title}"', top)
+        for inline in ("themePicker", "列表密度", "横屏侧边栏宽度",
+                       "interfaceDefaults.catalog",
+                       "needs-you 推送", "PerfProbe",
+                       "远程调试服务", "DisclosureGroup"):
+            self.assertNotIn(inline, top)
+        pages = self.settings[
+            self.settings.index("// MARK: - folded sub-pages"):]
         for marker in ("themePicker", "列表密度", "横屏侧边栏宽度",
                        "默认会话界面", "interfaceDefaults.catalog",
-                       "needs-you 推送", "PushManager.shared"):
-            self.assertIn(marker, body)
+                       "needs-you 推送", "PushManager.shared",
+                       "远程调试服务"):
+            self.assertIn(marker, pages)
+        # Rotate confirmation hangs off the diagnostics page
+        # that owns the button, not the folded top level.
+        self.assertLess(pages.index("diagnosticsPage"),
+                        pages.index("轮换 token？"))
 
     def test_entries_split_like_web(self):
         for section in (".hosts", ".federation", ".tunnel",
