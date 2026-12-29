@@ -78,10 +78,17 @@ import {marked} from '/assets/marked.esm.js?v=1';
       const key=kind+'\n'+label;
       if(!groups.has(key))groups.set(key,{kind,label,chats:[]});
       groups.get(key).chats.push(chat);}
+    // Official list position (remote_order) first, stamp for
+    // ties / rows without a position yet (mirrors shell.js).
     for(const group of groups.values())
       group.chats=group.chats.map((chat,i)=>[chat,i])
-        .sort((a,b)=>((b[0].remote_updated_at||0)
-          -(a[0].remote_updated_at||0))||a[1]-b[1])
+        .sort((a,b)=>{
+          const ao=Number.isInteger(a[0].remote_order)?a[0].remote_order:null;
+          const bo=Number.isInteger(b[0].remote_order)?b[0].remote_order:null;
+          if(ao!==null&&bo!==null&&ao!==bo)return ao-bo;
+          if((ao===null)!==(bo===null))return ao===null?1:-1;
+          return ((b[0].remote_updated_at||0)
+            -(a[0].remote_updated_at||0))||a[1]-b[1];})
         .map(pair=>pair[0]);
     return [...groups.values()].sort((a,b)=>
       (order[a.kind]??3)-(order[b.kind]??3));}

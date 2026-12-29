@@ -474,6 +474,61 @@ class AccountSidebarTest(TestCase):
                 [("main-1", "main", "主聊"),
                  ("side-1", "side", "Side Chat")])
 
+    def test_official_order_beats_stamp_and_main_survives(self):
+        # Upstream list position is the display truth (web
+        # client order); a stale local stamp must not reorder
+        # side chats, and the main chat stays pinned first.
+        with self.app() as (client, _):
+            self.create_account(client)
+            self.enable(client, "personal")
+            self.write_state({
+                "sessions": [
+                    {"session_id": "side-b", "title": "乙",
+                     "updated_at": 9000, "kind": "side", "order": 2},
+                    {"session_id": "main-1", "title": "主聊",
+                     "kind": "main", "order": 5},
+                    {"session_id": "side-a", "title": "甲",
+                     "updated_at": 1000, "kind": "side", "order": 1},
+                ], "histories": {}})
+            self.sync(client)
+            sessions = self.hosts(client)[
+                "muse-account:personal"]["chat_sessions"]
+            self.assertEqual(
+                [(s["remote_chat_id"], s["group_kind"],
+                  s["remote_order"]) for s in sessions],
+                [("main-1", "main", 5), ("side-a", "side", 1),
+                 ("side-b", "side", 2)])
+            # Static contract: both Web faces + iOS sort by the
+            # official position, not only the stamp.
+            root = Path(__file__).resolve().parent.parent
+            for rel in ("web/assets/shell.js",
+                        "web/assets/console-app.js"):
+                self.assertIn("remote_order",
+                              (root / rel).read_text(
+                                  encoding="utf-8"), rel)
+            ios = (root / "clients/ios/TmuxWeb/APIClient+DSH.swift"
+                   ).read_text(encoding="utf-8")
+            self.assertIn("remoteOrder", ios)
+            root_view = (root / "clients/ios/TmuxWeb/Views/RootView.swift"
+                         ).read_text(encoding="utf-8")
+            self.assertIn("remoteOrder", root_view)
+
+    def test_node_binary_falls_back_to_local_bin(self):
+        # Service PATH often lacks ~/.local/bin where node
+        # lives; without the fallback account sync silently
+        # stops and main/order never land.
+        import os
+        from unittest import mock
+        from plugins.muse.plugin import MuseLink
+        with tempfile.TemporaryDirectory() as home:
+            node = Path(home) / ".local" / "bin" / "node"
+            node.parent.mkdir(parents=True)
+            node.write_text("#!/bin/sh\n")
+            node.chmod(0o755)
+            with mock.patch.dict(os.environ, {"HOME": home,
+                                              "PATH": "/nonexistent"}):
+                self.assertEqual(MuseLink._node_binary(), str(node))
+
     def test_two_accounts_group_separately_same_remote_id(self):
         with self.app() as (client, _):
             self.create_account(client, "personal", "个人")

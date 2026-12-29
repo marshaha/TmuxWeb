@@ -1852,13 +1852,41 @@ class MuseLink(Plugin):
                    or os.environ.get("https_proxy")
                    or "http://127.0.0.1:7890")
 
+    @staticmethod
+    def _node_binary():
+        """Node for the headless worker, PATH-independent.
+
+        The service often runs under a supervisor/tmux with a bare
+        system PATH that lacks ~/.local/bin, where node actually
+        lives on the production host; shutil.which alone then
+        reports the worker missing and account sync silently
+        stops (no remote_kind/remote_order ever lands, so the
+        main chat group vanishes and side chats keep creation
+        order instead of the official client's).  Fall back to
+        the usual per-user install locations.
+        """
+        found = shutil.which("node")
+        if found:
+            return found
+        home = Path.home()
+        for candidate in (
+                home / ".local" / "bin" / "node",
+                home / "tools" / "bin" / "node",
+                home / ".hermes" / "node" / "bin" / "node",
+                Path("/opt/homebrew/bin/node"),
+                Path("/usr/local/bin/node"),
+                Path("/opt/local/bin/node")):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        return None
+
     def _headless_worker_cmd(self):
         configured = self.ctx.config.get("headless_worker")
         if isinstance(configured, (list, tuple)) and configured:
             return [str(part) for part in configured]
         if isinstance(configured, str) and configured:
             return configured.split()
-        node = shutil.which("node")
+        node = self._node_binary()
         worker = (Path(__file__).resolve().parents[2]
                   / "clients" / "muse-link" / "headless" / "worker.mjs")
         if node and worker.is_file():
@@ -1871,7 +1899,7 @@ class MuseLink(Plugin):
             return [str(part) for part in configured]
         if isinstance(configured, str) and configured:
             return configured.split()
-        node = shutil.which("node")
+        node = self._node_binary()
         worker = (Path(__file__).resolve().parents[2]
                   / "clients" / "muse-link" / "headless"
                   / "login-worker.mjs")
@@ -3302,6 +3330,11 @@ class MuseLink(Plugin):
             # before the next account sync brings a remote stamp.
             row["remote_updated_at"] = max(
                 float(row.get("remote_updated_at") or 0), time.time())
+            # remote_order (official list position) is the sort
+            # truth; a local send moves this chat to the front
+            # until the next sync rewrites every order.
+            if isinstance(row.get("remote_order"), int):
+                row["remote_order"] = -1
         try:
             lock = self.account_session_locks.setdefault(
                 sid, asyncio.Lock())
@@ -5050,6 +5083,10 @@ class MuseLink(Plugin):
                              remote_chat_id=r.get("remote_chat_id"),
                              remote_updated_at=r.get(
                                  "remote_updated_at"),
+                             remote_order=(r.get("remote_order")
+                                           if isinstance(
+                                               r.get("remote_order"),
+                                               int) else None),
                              read_only=bool(r.get("remote_read_only")),
                              read_only_reason=r.get(
                                  "remote_read_only_reason"),
@@ -5057,12 +5094,20 @@ class MuseLink(Plugin):
                              managed=True,
                              capabilities=self._caps_for_row(r),
                              model=self._model_for_row(r))
+                        # Official-client order is the truth:
+                        # main pinned, then the upstream list
+                        # position (remote_order) exactly as the
+                        # web client shows it; the last-used
+                        # stamp only breaks ties / orders rows
+                        # that have no upstream position yet.
                         for r in sorted(sessions_rows, key=lambda r: (
                             r.get("remote_kind") != "main",
-                            -(r.get("remote_updated_at") or 0),
+                            0 if isinstance(r.get("remote_order"),
+                                            int) else 1,
                             r.get("remote_order")
                             if isinstance(r.get("remote_order"), int)
-                            else 1 << 30,
+                            else 0,
+                            -(r.get("remote_updated_at") or 0),
                             -(r.get("created") or 0)))]
             bound_muse = (account or {}).get("muse_id")
             if bound_muse:

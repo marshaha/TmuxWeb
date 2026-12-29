@@ -167,6 +167,9 @@ struct DSHSession: Decodable, Identifiable, Hashable {
     var groupLabel: String?
     /// Last-used stamp for sidebar order (official client order).
     var remoteUpdatedAt: Double?
+    /// Official list position; the sidebar sort truth when
+    /// present (mirrors Web museGroups).
+    var remoteOrder: Int?
     var capabilities: ChatCapabilities?
     var model: ChatModelLabel?
 
@@ -220,6 +223,7 @@ struct DSHSession: Decodable, Identifiable, Hashable {
         case groupKind = "group_kind"
         case groupLabel = "group_label"
         case remoteUpdatedAt = "remote_updated_at"
+        case remoteOrder = "remote_order"
         case capabilities, model
     }
 
@@ -242,6 +246,7 @@ struct DSHSession: Decodable, Identifiable, Hashable {
         groupLabel = c.flexibleString(forKey: .groupLabel)
         remoteUpdatedAt = try? c.decodeIfPresent(Double.self,
                                          forKey: .remoteUpdatedAt)
+        remoteOrder = c.flexibleInt(forKey: .remoteOrder)
         capabilities = try? c.decode(ChatCapabilities.self,
                                      forKey: .capabilities)
         model = try? c.decode(ChatModelLabel.self, forKey: .model)
