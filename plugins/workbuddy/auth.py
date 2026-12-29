@@ -20,7 +20,19 @@
 
 cookie 导入仍保留为兜底；有可用 token 时优先 token（可自动刷新），
 token 失效/刷新失败时回退 cookie。
+
+并发模型（对照开源 workbuddy2api 的 refresh 做法补齐）：
+refresh token 轮换是家族式的——两个进程拿同一旧 RT 并发刷新，后到的
+会把整个家族吊销。所以刷新必须三重单飞：进程内锁 + token.json 旁
+.lock 文件的跨进程 flock（持锁期间做网络刷新，等待者醒来后回读
+磁盘采纳新 token，不再用旧 RT 二次刷新）+ 回读采纳（TokenStore
+按 mtime/size 察觉外部写入，缓存不盲信）。auth 路径出站身份对齐
+官方桌面端三段式 UA（国际版平台段 `WorkBuddy AI`）与稳定派生的
+X-Machine-ID/X-Session-ID；console 网页 REST（wb_http）仍是浏览器
+UA，两条面不混。
 """
+import contextlib
+import hashlib
 import json
 import os
 import secrets
@@ -31,20 +43,48 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:                      # 非 POSIX：退化为进程内锁
+    fcntl = None
+
 HOST = "https://www.workbuddy.ai"
-UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-      "Chrome/140.0.0.0 Safari/537.36")
+# 官方桌面端出站身份（workbuddy2api 对照：client 5.5.4 / CLI 2.137.1，
+# 国际版三段式 `WorkBuddy/<v> WorkBuddy AI/<v> CLI/<cli>`；上游会从
+# UA 解析客户端版本，浏览器 UA 打 auth 路径是异类指纹）。版本可用
+# 环境变量覆盖，官方升版后不用改代码。
+CLIENT_VERSION = os.environ.get("TMUXWEB_WORKBUDDY_CLIENT_VERSION", "5.5.4")
+CLI_VERSION = os.environ.get("TMUXWEB_WORKBUDDY_CLI_VERSION", "2.137.1")
+UA = (f"WorkBuddy/{CLIENT_VERSION} WorkBuddy AI/{CLIENT_VERSION} "
+      f"CLI/{CLI_VERSION}")
 PENDING_CODE = 11217
 LOGIN_TTL_S = 600
 POLL_INTERVAL_S = 2.5
-REFRESH_MARGIN_S = 300
+REFRESH_MARGIN_S = 600
 
-_CLIENT_HEADERS = {
-    "user-agent": UA,
-    "accept": "application/json, text/plain, */*",
-    "x-domain": "www.workbuddy.ai",
-    "x-custom-channel-id": "unknown",
-}
+
+def _stable_id(user_id, purpose):
+    """按 uid 稳定派生 36 hex 设备/会话标识（跨重启恒定、账号间互异）。"""
+    return hashlib.sha256(
+        f"wb2a:{purpose}:{user_id}".encode()).hexdigest()[:36]
+
+
+def _client_headers(user_id=""):
+    headers = {
+        "user-agent": UA,
+        "accept": "application/json, text/plain, */*",
+        "accept-language": "en-US",
+        "origin": HOST,
+        "referer": HOST + "/",
+        "x-requested-with": "XMLHttpRequest",
+        "x-codebuddy-request": "1",
+        "x-domain": "www.workbuddy.ai",
+        "x-custom-channel-id": "unknown",
+    }
+    if user_id:
+        headers["x-machine-id"] = _stable_id(user_id, "machine")
+        headers["x-session-id"] = _stable_id(user_id, "session")
+    return headers
 
 
 class AuthError(RuntimeError):
@@ -66,16 +106,37 @@ def _default_transport(method, url, headers, body, timeout=30):
 
 
 class TokenStore:
-    """data_dir/token.json：AT/RT + 过期时间，0600 原子写。"""
+    """data_dir/token.json：AT/RT + 过期时间，0600 原子写。
+
+    回读采纳：缓存带文件 stamp（mtime_ns+size），每次 get 先 stat，
+    外部进程轮换写入后立刻采纳新 token，不拿旧 RT 去刷新。
+    文件锁：locked() 是可重入的跨进程 flock（token.json.lock），
+    refresh 全程持锁，等待者醒来回读采纳，不二次刷新。
+    """
 
     def __init__(self, path):
         self.path = Path(path)
         self._lock = threading.Lock()
         self._token = None            # None = 还没读盘
+        self._stamp = None
+        self._flock_thread_lock = threading.Lock()
+        self._flock_mutex = threading.Lock()
+        self._flock_owner = None
+        self._flock_depth = 0
+        self._flock_fd = None
 
-    def _load_locked(self):
-        if self._token is not None:
+    def _stat_stamp(self):
+        try:
+            st = self.path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _load_locked(self, force=False):
+        stamp = self._stat_stamp()
+        if not force and self._token is not None and stamp == self._stamp:
             return self._token
+        self._stamp = stamp
         try:
             data = json.loads(self.path.read_text())
             self._token = data if isinstance(data, dict) and data.get("access_token") else {}
@@ -83,8 +144,55 @@ class TokenStore:
             self._token = {}
         return self._token
 
-    def save(self, token):
+    def reload(self):
+        """强制回读磁盘（持文件锁醒来后采纳外部轮换结果）。"""
         with self._lock:
+            token = self._load_locked(force=True)
+            return dict(token) if token else None
+
+    @contextlib.contextmanager
+    def locked(self):
+        ident = threading.get_ident()
+        with self._flock_mutex:
+            reentrant = self._flock_owner == ident
+            if reentrant:
+                self._flock_depth += 1
+        if not reentrant:
+            self._flock_thread_lock.acquire()
+            try:
+                fd = None
+                if fcntl is not None:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    fd = os.open(self.path.with_name(self.path.name + ".lock"),
+                                 os.O_WRONLY | os.O_CREAT, 0o600)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                with self._flock_mutex:
+                    self._flock_owner = ident
+                    self._flock_depth = 1
+                    self._flock_fd = fd
+            except BaseException:
+                self._flock_thread_lock.release()
+                raise
+        try:
+            yield
+        finally:
+            with self._flock_mutex:
+                self._flock_depth -= 1
+                last = self._flock_depth == 0
+                fd = self._flock_fd if last else None
+                if last:
+                    self._flock_owner = None
+                    self._flock_fd = None
+            if last:
+                if fd is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
+                self._flock_thread_lock.release()
+
+    def save(self, token):
+        with self.locked(), self._lock:
             self._token = dict(token)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             try:
@@ -102,6 +210,7 @@ class TokenStore:
                     os.fsync(out.fileno())
                 os.replace(tmp, self.path)
                 os.chmod(self.path, 0o600)
+                self._stamp = self._stat_stamp()
             except BaseException:
                 try:
                     tmp.unlink()
@@ -115,8 +224,9 @@ class TokenStore:
             return dict(token) if token else None
 
     def clear(self):
-        with self._lock:
+        with self.locked(), self._lock:
             self._token = {}
+            self._stamp = None
             try:
                 self.path.unlink()
             except OSError:
@@ -159,8 +269,8 @@ class AuthClient:
         self._now = now
         self._refresh_lock = threading.Lock()
 
-    def _call(self, method, path, headers=None, payload=None):
-        h = dict(_CLIENT_HEADERS)
+    def _call(self, method, path, headers=None, payload=None, user_id=""):
+        h = _client_headers(user_id)
         h.update(headers or {})
         body = None
         if payload is not None:
@@ -216,23 +326,32 @@ class AuthClient:
         if token.get("user_id"):
             headers["x-user-id"] = token["user_id"]
         status, body, _ = self._call(
-            "POST", "/v2/plugin/auth/token/refresh", headers=headers, payload={})
+            "POST", "/v2/plugin/auth/token/refresh", headers=headers, payload={},
+            user_id=token.get("user_id") or "")
         data = body.get("data") or {}
         fresh = _parse_token_payload(data, self._now()) if isinstance(data, dict) else None
         if not fresh:
             raise AuthError("refresh_failed",
                             f"刷新 token 失败（HTTP {status}，code={body.get('code')}）")
-        # 服务端没回新 RT 时保留旧的，别把刷新链弄断。
+        # 服务端没回新 RT 时保留旧的，别把刷新链弄断；没回 expiresIn
+        # 时保留旧过期时间（workbuddy2api preserveExpiry），避免每次
+        # 调用都触发刷新风暴；domain 同理保留。
         if not fresh["refresh_token"]:
             fresh["refresh_token"] = token.get("refresh_token") or ""
         if not fresh["user_id"]:
             fresh["user_id"] = token.get("user_id") or ""
+        if not fresh["expires_at"]:
+            fresh["expires_at"] = float(token.get("expires_at") or 0)
+        if not fresh["domain"]:
+            fresh["domain"] = token.get("domain") or ""
         return fresh
 
     def bearer_headers(self):
         """可用 Bearer 头；无 token / 过期且刷新失败 → None（回退 cookie）。
 
-        刷新单飞：多线程同时发现过期，只有一个真去刷新，其余等结果。
+        刷新三重单飞：进程内锁 + 跨进程文件锁（持锁做网络刷新）+
+        醒来回读采纳。等待者拿到锁后先 reload 磁盘——别的进程已
+        轮换好的新 token 直接采纳，绝不用旧 RT 二次刷新吊销家族。
         """
         token = self.store.get()
         if not token:
@@ -245,14 +364,24 @@ class AuthClient:
             if not expires_at or expires_at > self._now():
                 return {"authorization": "Bearer " + token["access_token"]}
             return None
-        with self._refresh_lock:
-            token = self.store.get() or token
+        with self._refresh_lock, self.store.locked():
+            token = self.store.reload() or token
             expires_at = float(token.get("expires_at") or 0)
             if expires_at and expires_at - self._now() > REFRESH_MARGIN_S:
                 return {"authorization": "Bearer " + token["access_token"]}
+            if not token.get("refresh_token"):
+                if not expires_at or expires_at > self._now():
+                    return {"authorization": "Bearer " + token["access_token"]}
+                return None
             try:
                 fresh = self.refresh(token)
             except AuthError:
+                # 刷新失败也回读一次：外部（旧版/手动）可能已写入
+                # 新 token，采纳它而不是直接判死回退 cookie。
+                adopted = self.store.reload()
+                if (adopted and adopted["access_token"] != token["access_token"]
+                        and float(adopted.get("expires_at") or 0) > self._now()):
+                    return {"authorization": "Bearer " + adopted["access_token"]}
                 if expires_at > self._now():
                     return {"authorization": "Bearer " + token["access_token"]}
                 return None

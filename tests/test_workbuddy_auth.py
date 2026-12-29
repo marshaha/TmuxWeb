@@ -107,6 +107,120 @@ class AuthClientTest(unittest.TestCase):
                               (400, {"code": 12153, "msg": "revoked"})})
         self.assertIsNone(client.bearer_headers())
 
+    def test_refresh_single_flight_concurrent(self):
+        """8 线程同时发现过期，只真刷新一次（RT 家族不能并发轮换）。"""
+        self.store.save({"access_token": "AT-old", "refresh_token": "RT-old",
+                         "expires_at": time.time() - 10, "user_id": "u1"})
+        calls = {"n": 0}
+        lock = threading.Lock()
+
+        def refresh_route(method, url, headers, body):
+            with lock:
+                calls["n"] += 1
+            time.sleep(0.05)
+            return 200, json.dumps({"code": 0, "data": {
+                "accessToken": "AT-new", "refreshToken": "RT-new",
+                "expiresIn": 7200}})
+
+        client = self.client({("POST", "/v2/plugin/auth/token/refresh"):
+                              refresh_route})
+        results = []
+        threads = [threading.Thread(
+            target=lambda: results.append(client.bearer_headers()))
+            for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(results, [{"authorization": "Bearer AT-new"}] * 8)
+
+    def test_readback_adopts_external_rotation(self):
+        """别的进程已轮换落盘：回读采纳新 token，不用旧 RT 再刷新。"""
+        self.store.save({"access_token": "AT-old", "refresh_token": "RT-old",
+                         "expires_at": time.time() - 10})
+        self.assertEqual(self.store.get()["access_token"], "AT-old")
+        other = wb_auth.TokenStore(self.store.path)
+        other.save({"access_token": "AT-ext", "refresh_token": "RT-ext",
+                    "expires_at": time.time() + 7200})
+        seen = []
+        client = self.client({}, seen)
+        self.assertEqual(client.bearer_headers(),
+                         {"authorization": "Bearer AT-ext"})
+        self.assertEqual(seen, [])          # 没有发出任何刷新请求
+
+    def test_file_lock_blocks_other_store(self):
+        """跨进程文件锁：第二个 store 的 locked() 必须等第一个释放。"""
+        other = wb_auth.TokenStore(self.store.path)
+        acquired = threading.Event()
+
+        def contender():
+            with other.locked():
+                acquired.set()
+
+        with self.store.locked():
+            t = threading.Thread(target=contender)
+            t.start()
+            self.assertFalse(acquired.wait(0.2))
+        t.join(timeout=5)
+        self.assertTrue(acquired.is_set())
+
+    def test_refresh_failure_adopts_disk_token(self):
+        self.store.save({"access_token": "AT-old", "refresh_token": "RT-old",
+                         "expires_at": time.time() - 10})
+
+        def refresh_route(method, url, headers, body):
+            # 外部写入者（不走文件锁的旧版）已把新 token 写进磁盘
+            self.store.path.write_text(json.dumps({
+                "access_token": "AT-ext", "refresh_token": "RT-ext",
+                "expires_at": time.time() + 7200}))
+            return 400, json.dumps({"code": 12153, "msg": "revoked"})
+
+        client = self.client({("POST", "/v2/plugin/auth/token/refresh"):
+                              refresh_route})
+        self.assertEqual(client.bearer_headers(),
+                         {"authorization": "Bearer AT-ext"})
+
+    def test_auth_ua_fingerprint(self):
+        """auth 路径桌面三段式 UA + 稳定 machine/session 指纹。"""
+        self.store.save({"access_token": "AT-old", "refresh_token": "RT-old",
+                         "expires_at": time.time() - 10, "user_id": "u1"})
+        seen = []
+        client = self.client({("POST", "/v2/plugin/auth/token/refresh"):
+                              (200, {"code": 0, "data": {
+                                  "accessToken": "AT-new",
+                                  "refreshToken": "RT-new",
+                                  "expiresIn": 7200}})}, seen)
+        client.bearer_headers()
+        headers = seen[0][2]
+        self.assertEqual(headers["user-agent"],
+                         f"WorkBuddy/{wb_auth.CLIENT_VERSION} "
+                         f"WorkBuddy AI/{wb_auth.CLIENT_VERSION} "
+                         f"CLI/{wb_auth.CLI_VERSION}")
+        self.assertEqual(headers["origin"], "https://www.workbuddy.ai")
+        self.assertEqual(headers["x-codebuddy-request"], "1")
+        self.assertEqual(headers["accept-language"], "en-US")
+        machine, session = headers["x-machine-id"], headers["x-session-id"]
+        self.assertEqual(len(machine), 36)
+        self.assertNotEqual(machine, session)
+        # 同 uid 跨调用恒定、不同 uid 不同
+        self.assertEqual(wb_auth._stable_id("u1", "machine"), machine)
+        self.assertNotEqual(wb_auth._stable_id("u2", "machine"), machine)
+
+    def test_refresh_preserves_expiry_when_missing(self):
+        old_expiry = time.time() + 120          # 已进刷新窗口
+        self.store.save({"access_token": "AT-old", "refresh_token": "RT-old",
+                         "expires_at": old_expiry, "domain": "www.workbuddy.ai"})
+        client = self.client({("POST", "/v2/plugin/auth/token/refresh"):
+                              (200, {"code": 0, "data": {
+                                  "accessToken": "AT-new"}})})
+        self.assertEqual(client.bearer_headers(),
+                         {"authorization": "Bearer AT-new"})
+        saved = self.store.get()
+        self.assertEqual(saved["expires_at"], old_expiry)
+        self.assertEqual(saved["refresh_token"], "RT-old")
+        self.assertEqual(saved["domain"], "www.workbuddy.ai")
+
     def test_token_store_0600_and_status_hides_values(self):
         self.store.save({"access_token": "AT-secret", "refresh_token": "RT-secret",
                          "expires_at": time.time() + 3600})

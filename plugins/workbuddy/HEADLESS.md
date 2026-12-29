@@ -9,7 +9,13 @@ authUrl，用户在自己浏览器完成三方授权，服务端轮询
 `GET /v2/plugin/auth/token?state=`（pending code=11217）拿
 access/refresh token，探活 `/console/account`（Bearer）通过才存
 `token.json`（0600），到期经 `/v2/plugin/auth/token/refresh` 单飞
-轮换。兜底是用户导入的 cookie 存 `cookies.json`（0600，
+轮换（进程内锁 + `token.json.lock` 跨进程 flock 持锁刷新 + 回读
+采纳外部轮换，防旧 RT 并发刷新吊销整个家族；对照开源
+workbuddy2api）。auth 路径出站身份是官方桌面端三段式 UA
+`WorkBuddy/<v> WorkBuddy AI/<v> CLI/<cli>`（版本可用
+`TMUXWEB_WORKBUDDY_CLIENT_VERSION`/`TMUXWEB_WORKBUDDY_CLI_VERSION`
+覆盖）+ 按 uid 稳定派生的 `X-Machine-ID`/`X-Session-ID`；console
+网页 REST 仍浏览器 UA。兜底是用户导入的 cookie 存 `cookies.json`（0600，
 `cookies.py`），每次站内 REST 响应的 `Set-Cookie` 经
 `wb_http.request(on_set_cookie=...)` 回调合并回 store 并原子落盘；
 GET 请求手动跟随同域 302 续期链逐跳收 `Set-Cookie`（过期网关
