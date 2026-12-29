@@ -119,7 +119,7 @@ def request_chat(row, text=None, *, trusted_origins=()):
         public = ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_loopback
                                        or ip.is_link_local or getattr(ip, "sixtofour", None))
         if not public and not (trusted and any(ip in net for net in private_ranges)):
-            raise PermissionError("内网 Relay 须先登记相同 HTTPS 地址的联邦子节点")
+            raise PermissionError("内网 Relay 须先登记相同 HTTPS 地址的子节点")
     if not addresses:
         raise ValueError("无法解析分享主机")
     family, socktype, proto, _, address = addresses[0]

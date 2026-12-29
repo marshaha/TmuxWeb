@@ -1,7 +1,7 @@
 # 检查点、回滚和 worktree
 
 agent 把代码改乱了以后，最需要的是"退回到一分钟前"。这三个接口就是干这个的，
-全部走 `run_exec`（本地 `bash -lc`，SSH 主机走同一个 runner），联邦子节点没有 shell，
+全部走 `run_exec`（本地 `bash -lc`，SSH 主机走同一个 runner），子节点没有 shell，
 会明确回 501。
 
 ## 接口

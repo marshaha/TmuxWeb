@@ -106,6 +106,36 @@ class PluginNativeSettingsTest(unittest.TestCase):
         self.assertNotIn("账户", web)
         self.assertNotIn("fieldset", web)
 
+    def test_workbuddy_row_toggle_and_probe_like_muse(self):
+        # 图3形态：名称粗体 + 右侧启停 Toggle + 灰色状态行
+        # （id/登录方式/任务数/连接状态）+ 编辑/检测连接状态/删除。
+        for text in ('Text(account.name).font(.headline)',
+                     'Toggle("启用", isOn: Binding(',
+                     "account.enabled",
+                     ".labelsHidden()",
+                     'Button("检测连接状态")',
+                     "workBuddySetAccountEnabled",
+                     "workBuddyProbeAccount",
+                     "连接状态",
+                     "account.lastProbeState"):
+            self.assertIn(text, self.wb_page)
+        self.assertNotIn("刷新状态", self.wb_page)
+        for endpoint in ("/probe", '"enabled": enabled',
+                         "workBuddySetAccountEnabled",
+                         "workBuddyProbeAccount"):
+            self.assertIn(endpoint, self.api_wb)
+        # Probe/enable writes carry the page marker too.
+        for fn in ("workBuddySetAccountEnabled",
+                   "workBuddyProbeAccount"):
+            body = self.api_wb.split(f"func {fn}", 1)[1]
+            self.assertIn("wbWriteRequest", body.split("func ", 1)[0], fn)
+        web = (ROOT / "web/assets/workbuddy-settings.js").read_text()
+        for text in ('role="switch"', "data-wb-enabled",
+                     "data-wb-probe", "检测连接状态",
+                     "'/probe'", "last_probe", "连接状态"):
+            self.assertIn(text, web)
+        self.assertNotIn("刷新状态", web)
+
     def test_workbuddy_writes_carry_page_marker(self):
         # Server write_guard 403s writes without the
         # X-Tmuxweb-Workbuddy marker; both settings surfaces

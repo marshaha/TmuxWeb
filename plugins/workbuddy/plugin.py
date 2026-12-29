@@ -344,6 +344,26 @@ class AccountService:
                              "cookie" if info["has_session"] else None,
                 **info}
 
+    def probe(self):
+        """真实探活（设置页「检测连接状态」）：清模型缓存后真拉一次
+        模型列表，凭据失效/网络错误如实报，不回显凭据。"""
+        info = self.credential_info()
+        if not (info.get("has_session") or info.get("has_token")):
+            return {"ok": False, "state": "未登录",
+                    "detail": "还没有登录凭据，请先 Headless 登录或导入 cookie"}
+        with self._models_lock:
+            self._models = None
+            self._models_at = 0.0
+        try:
+            rows = self.list_models(self.auth_headers())
+        except ServiceError as exc:
+            return {"ok": False,
+                    "state": "登录失效" if exc.code == "not_logged_in"
+                             else "连接失败",
+                    "detail": exc.message}
+        return {"ok": True, "state": "已连接",
+                "detail": f"模型 {len(rows)} 个 · 当前 {self.model_name}"}
+
     def create(self, args, register):
         files = args.get("files") or []
         prompt = args.get("prompt") or ""
@@ -446,9 +466,12 @@ class Service:
             rows, default = [], ""
         if not rows:
             rows = [{"id": "default", "name": "WorkBuddy",
-                     "created_at": int(time.time()), "explicit": False}]
+                     "created_at": int(time.time()), "explicit": False,
+                     "enabled": True}]
             default = "default"
         for row in rows:
+            # 旧注册表没有 enabled：缺省启用，只有显式 false 才停用。
+            row["enabled"] = row.get("enabled") is not False
             row.setdefault("name", "WorkBuddy")
             row.setdefault("created_at", 0)
             row.setdefault("explicit", row["id"] != "default")
@@ -487,27 +510,65 @@ class Service:
             if not name:
                 name = f"WorkBuddy {len(self._account_rows) + 1}"
             row = {"id": uuid4().hex[:12], "name": name,
-                   "created_at": int(time.time()), "explicit": True}
+                   "created_at": int(time.time()), "explicit": True,
+                   "enabled": True}
             self._account_rows.append(row)
             self._services[row["id"]] = self._make_service(row)
             self._save_accounts_locked()
             return self._account_summary(row)
 
-    def rename_account(self, account_id, name):
-        name = str(name or "").strip()[:60]
-        if not name:
-            raise ServiceError("bad_name", "账户名不能为空")
+    def patch_account(self, account_id, name=None, enabled=None):
+        """PATCH 账号：name 改名、enabled 启停（同 Muse 账号页
+        Toggle）。停用后主机列表不再发行、新建任务明确报错，
+        凭据与已有任务记录保留。"""
+        if name is None and enabled is None:
+            raise ServiceError("bad_request", "没有要修改的字段（name / enabled）")
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ServiceError("bad_request", "enabled 应为布尔值")
+        if name is not None:
+            name = str(name or "").strip()[:60]
+            if not name:
+                raise ServiceError("bad_name", "账户名不能为空")
         with self._accounts_lock:
             row = next((r for r in self._account_rows
                         if r["id"] == str(account_id)), None)
             if row is None:
                 raise ServiceError("unknown_account",
                                    f"未知 WorkBuddy 账户 {account_id}")
-            row["name"] = name
-            row["explicit"] = True
-            self._services[row["id"]].name = name
+            if name is not None:
+                row["name"] = name
+                row["explicit"] = True
+                self._services[row["id"]].name = name
+            if enabled is not None:
+                row["enabled"] = enabled
             self._save_accounts_locked()
             return self._account_summary(row)
+
+    def rename_account(self, account_id, name):
+        return self.patch_account(account_id, name=name)
+
+    def account_enabled(self, account_id):
+        with self._accounts_lock:
+            row = next((r for r in self._account_rows
+                        if r["id"] == str(account_id)), None)
+        return row is None or row.get("enabled") is not False
+
+    def probe_account(self, account_id):
+        svc = self.account(account_id)     # 未知账户 404，不静默
+        result = svc.probe()
+        probe = {**result, "at": int(time.time())}
+        with self._accounts_lock:
+            row = next((r for r in self._account_rows
+                        if r["id"] == svc.account_id), None)
+            if row is not None:
+                row["last_probe"] = probe
+                self._save_accounts_locked()
+                summary = self._account_summary(row)
+            else:
+                summary = None
+        return {**result, "account_id": svc.account_id,
+                "account_name": svc.name, "probe": probe,
+                "account": summary}
 
     def delete_account(self, account_id):
         aid = str(account_id)
@@ -524,7 +585,8 @@ class Service:
                                     if self._account_rows else "default")
             if not self._account_rows:
                 fresh = {"id": "default", "name": "WorkBuddy",
-                         "created_at": int(time.time()), "explicit": False}
+                         "created_at": int(time.time()), "explicit": False,
+                         "enabled": True}
                 self._account_rows = [fresh]
                 self._default_id = "default"
                 self._services["default"] = self._make_service(fresh)
@@ -560,6 +622,8 @@ class Service:
                                   or info.get("has_token")),
                 "auth_mode": "token" if info.get("has_token") else
                              "cookie" if info.get("has_session") else None,
+                "enabled": row.get("enabled") is not False,
+                "last_probe": row.get("last_probe"),
                 "model": svc.model_name, "task_count": len(tasks),
                 **info}
 
@@ -569,11 +633,14 @@ class Service:
                 "default_account_id": self._default_id}
 
     def visible_accounts(self):
-        """主机列表可见账户：显式添加/改过名、已登录、或有任务。
-        从未用过的默认账户不占一行（同 Muse 未配置不发行）。"""
+        """主机列表可见账户：已启用，且显式添加/改过名、已登录、
+        或有任务。从未用过的默认账户不占一行（同 Muse 未配置
+        不发行）；停用的账号整行消失（同 Muse 账号 Toggle）。"""
         out = []
         for row in self.account_rows():
             summary = self._account_summary(row)
+            if not summary["enabled"]:
+                continue
             if summary["explicit"] or summary["logged_in"] \
                     or summary["task_count"]:
                 out.append(summary)
@@ -709,6 +776,11 @@ class Service:
 
     def create(self, args):
         svc = self.account(args.get("account_id"))
+        if not self.account_enabled(svc.account_id):
+            raise ServiceError(
+                "account_disabled",
+                f"WorkBuddy 账号「{svc.name}」已停用，"
+                "请先在设置里启用再新建任务")
         return svc.create(args, self.register)
 
     def _task_service(self, task_id):
@@ -799,6 +871,7 @@ class WorkBuddy(Plugin):
                 status = {"not_logged_in": 409, "bad_config": 500,
                           "unknown_task": 404, "unknown_login": 404,
                           "unknown_account": 404, "bad_name": 422,
+                          "bad_request": 422, "account_disabled": 409,
                           "no_cookies": 422,
                           "model_switch_failed": 422,
                           "attach_failed": 422}.get(exc.code, 502)
@@ -839,11 +912,18 @@ class WorkBuddy(Plugin):
             return await run(service.add_account, (body or {}).get("name"))
 
         @ctx.app.patch("/api/workbuddy/accounts/{account_id}")
-        async def rename_account(request: Request, account_id: str):
+        async def patch_account(request: Request, account_id: str):
             write_guard(request)
-            body = await request.json()
-            return await run(service.rename_account, account_id,
-                             (body or {}).get("name"))
+            body = await request.json() or {}
+            return await run(
+                service.patch_account, account_id,
+                body.get("name") if "name" in body else None,
+                body.get("enabled") if "enabled" in body else None)
+
+        @ctx.app.post("/api/workbuddy/accounts/{account_id}/probe")
+        async def probe_account(request: Request, account_id: str):
+            write_guard(request)
+            return await run(service.probe_account, account_id)
 
         @ctx.app.delete("/api/workbuddy/accounts/{account_id}")
         async def delete_account(request: Request, account_id: str):

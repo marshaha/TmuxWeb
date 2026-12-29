@@ -50,7 +50,7 @@ python3 -m tmuxweb.extension_market --db /srv/market/market.db export /srv/marke
 
 ## 宿主 HTTP 接口
 
-统一前缀为 `/api/extensions/v1`。需要已登录宿主 Cookie。分享链接、外部 bot、联邦节点与通用 API token 无管理权。POST 使用同源 application/json。除 plan 外，修改操作带 `If-Match: "7"`（当前数字 revision）和 `Idempotency-Key`（8–80 位字母、数字、下划线或短横线）。同号同参数返回首次结果，重用编号改变参数为 409，版本冲突或过期计划为 412。出错后先刷新列表再生成计划。
+统一前缀为 `/api/extensions/v1`。需要已登录宿主 Cookie。分享链接、外部 bot、子节点与通用 API token 无管理权。POST 使用同源 application/json。除 plan 外，修改操作带 `If-Match: "7"`（当前数字 revision）和 `Idempotency-Key`（8–80 位字母、数字、下划线或短横线）。同号同参数返回首次结果，重用编号改变参数为 409，版本冲突或过期计划为 412。出错后先刷新列表再生成计划。
 
 | 接口 | 用法 |
 | --- | --- |

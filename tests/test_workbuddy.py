@@ -432,6 +432,111 @@ class WorkBuddyPluginTests(unittest.TestCase):
                   self.client.get("/api/workbuddy/tasks").json()["tasks"]]
         self.assertNotIn("小号任务", titles)
 
+    # ---------------------------------------------------------- 启停/探活
+    def test_account_enabled_toggle_hides_host_row_and_blocks_create(self):
+        self.import_cookie()
+        accounts = self.client.get("/api/workbuddy/accounts").json()
+        self.assertTrue(accounts["accounts"][0]["enabled"])
+        hosts = self.client.get("/api/hosts").json()
+        self.assertIn("workbuddy-account:default",
+                      [h["id"] for h in hosts.get("chat_hosts") or []])
+        # 停用：摘要/落盘 enabled=false，主机行消失，新建任务 409 明说
+        res = self.client.patch("/api/workbuddy/accounts/default",
+                                headers=PAGE, json={"enabled": False})
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertFalse(res.json()["enabled"])
+        saved = json.loads((self.data / "accounts.json").read_text())
+        self.assertFalse(saved["accounts"][0]["enabled"])
+        hosts = self.client.get("/api/hosts").json()
+        self.assertNotIn("workbuddy-account:default",
+                         [h["id"] for h in hosts.get("chat_hosts") or []])
+        res = self.client.post("/api/workbuddy/tasks", headers=PAGE,
+                               data={"prompt": "停用时建任务"})
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertIn("已停用", res.json()["detail"])
+        # 账号本身还在列表里（可重新启用），凭据/任务记录保留
+        accounts = self.client.get("/api/workbuddy/accounts").json()
+        self.assertFalse(accounts["accounts"][0]["enabled"])
+        self.assertTrue(accounts["accounts"][0]["logged_in"])
+        # 重新启用：主机行回来，新建任务恢复
+        res = self.client.patch("/api/workbuddy/accounts/default",
+                                headers=PAGE, json={"enabled": True})
+        self.assertTrue(res.json()["enabled"])
+        hosts = self.client.get("/api/hosts").json()
+        self.assertIn("workbuddy-account:default",
+                      [h["id"] for h in hosts.get("chat_hosts") or []])
+        res = self.client.post("/api/workbuddy/tasks", headers=PAGE,
+                               data={"prompt": "启用后建任务"})
+        self.assertEqual(res.status_code, 201, res.text)
+        # PATCH 校验：空体/非布尔 enabled/未知账号
+        self.assertEqual(self.client.patch(
+            "/api/workbuddy/accounts/default", headers=PAGE,
+            json={}).status_code, 422)
+        self.assertEqual(self.client.patch(
+            "/api/workbuddy/accounts/default", headers=PAGE,
+            json={"enabled": "yes"}).status_code, 422)
+        self.assertEqual(self.client.patch(
+            "/api/workbuddy/accounts/nope", headers=PAGE,
+            json={"enabled": False}).status_code, 404)
+        # 改名与启停可同请求
+        res = self.client.patch("/api/workbuddy/accounts/default",
+                                headers=PAGE,
+                                json={"name": "主号", "enabled": False})
+        self.assertEqual((res.json()["name"], res.json()["enabled"]),
+                         ("主号", False))
+
+    def test_old_registry_without_enabled_defaults_on(self):
+        # 旧 accounts.json 没有 enabled 字段：兼容为启用。
+        (self.data / "accounts.json").write_text(json.dumps({
+            "default_account_id": "default",
+            "accounts": [{"id": "default", "name": "旧号",
+                          "created_at": 1, "explicit": True}]}))
+        client = make_app(plugins="relay,workbuddy")
+        client.post("/login", data={"password": PASSWORD},
+                    follow_redirects=False)
+        accounts = client.get("/api/workbuddy/accounts").json()
+        self.assertTrue(accounts["accounts"][0]["enabled"])
+
+    def test_probe_shape_logged_in_out_and_failure(self):
+        # 未登录：ok=false/未登录，不联网也报得清
+        res = self.client.post("/api/workbuddy/accounts/default/probe",
+                               headers=PAGE)
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["state"], "未登录")
+        self.assertEqual(body["probe"]["state"], "未登录")
+        self.assertEqual(body["account_id"], "default")
+        # 已登录：真拉模型列表，ok/已连接，last_probe 落摘要
+        self.import_cookie()
+        res = self.client.post("/api/workbuddy/accounts/default/probe",
+                               headers=PAGE)
+        body = res.json()
+        self.assertTrue(body["ok"], body)
+        self.assertEqual(body["state"], "已连接")
+        self.assertIn("模型 2 个", body["detail"])
+        self.assertNotIn("good", res.text)      # 凭据不回显
+        self.assertNotIn("rotated", res.text)
+        accounts = self.client.get("/api/workbuddy/accounts").json()
+        self.assertEqual(accounts["accounts"][0]["last_probe"]["state"],
+                         "已连接")
+        # 上游 401：登录失效，如实报 detail
+        def dead(cookie, **cb):
+            raise wb_http.HttpError(401, "WorkBuddy 登录态已失效，请重新登录")
+        with patch.object(wb_http, "list_models", dead):
+            body = self.client.post(
+                "/api/workbuddy/accounts/default/probe",
+                headers=PAGE).json()
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["state"], "登录失效")
+        self.assertIn("失效", body["detail"])
+        # 未知账号 404；无页面头 403
+        self.assertEqual(self.client.post(
+            "/api/workbuddy/accounts/nope/probe",
+            headers=PAGE).status_code, 404)
+        self.assertEqual(self.client.post(
+            "/api/workbuddy/accounts/default/probe").status_code, 403)
+
     def test_term_redirects_workbuddy_to_chat(self):
         res = self.client.get("/term?pane=workbuddy%3Atask-1",
                               follow_redirects=False)

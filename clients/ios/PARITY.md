@@ -29,7 +29,7 @@ Grid、imported-chats、休眠、快照、统一搜索、离线缓存、深链�
 - 详情标题用最近别名（custom > recent alias > title，与 Web
   paneDisplayName 一致）；项目成员编辑器候选含 Bot pane（带 Bot 标记）。
 
-## 联邦端点结论（不直连）
+## 子节点端点结论（不直连）
 `/api/fed/*`（bot-chats、bot-workspaces/{ident}、harness-sessions、
 harnesses/restart-batch、panes/{id}/cursor-menu、terminal-input/key/screen）
 是子节点侧端点，full_fed_grant 把守，owner 客户端不应直连。用户面等价路径

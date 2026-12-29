@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.215.0
+
+- 改名用户可见文案：「主机与直连」→「主机管理」（iOS 设置入口、Web 设置菜单）；「联邦」→「子节点」（iOS 子节点 tab/子节点令牌、内容搜索路由标签、Web 子节点区/主机图标/搜索路由、子节点连接只读提示、服务端错误文案、README/docs）。内部标识符/文件名/协议字段（federation.py、fed_*、kind=fed）不变，改名契约测试钉住可见面。
+- WorkBuddy 多账号 UI 对齐 Muse 账号页（iOS/Web 同步）：账号行 = 名称粗体 + 右侧启停开关 + 灰色状态行（id/登录方式/任务数/连接状态）+「编辑 检测连接状态 删除」小按钮，下方「添加账号」区不变。后端 accounts 注册表加 enabled（默认启用、旧数据兼容），PATCH 支持 enabled；停用账号不出现在主机列表、不可新建任务（409 明说）；新增 POST /api/workbuddy/accounts/{id}/probe 真实探活（清缓存真拉模型列表，返回 ok/state/detail 并落 last_probe，不回显凭据）。
+
 ## 0.214.1
 
 - 修 0.214.0 iOS 编译错误：Cookie 导入视图与 API 模型同名 WorkBuddyCookieImport 重声明（#614 exit 65），视图改名 WorkBuddyCookieImportRows，静态契约钉住。

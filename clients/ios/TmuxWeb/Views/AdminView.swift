@@ -15,7 +15,7 @@ struct AdminView: View {
     /// has exactly one entry; 系统深度 is拆解 into these groups
     /// and the per-server detail page.
     enum Group {
-        case hosts       // 主机与连接: 主机/联邦/隧道 (+导入分享 in settings)
+        case hosts       // 主机与连接: 主机/子节点/隧道 (+导入分享 in settings)
         case plugins     // 插件与 Bot: 插件/外部机器人/委派
         case sessions    // 会话: 休眠/快照
 
@@ -37,7 +37,7 @@ struct AdminView: View {
 
     enum Section: String, CaseIterable, Identifiable {
         case hosts = "主机"
-        case federation = "联邦"
+        case federation = "子节点"
         case plugins = "插件"
         case tunnel = "隧道"
         case extBots = "外部机器人"
@@ -862,7 +862,7 @@ private struct FederationAdminView: View {
             FedTokenFormView(api: api) { issued in
                 creatingToken = false
                 if let issued, let plain = issued.token {
-                    secret = [(label: "联邦令牌（\(issued.label ?? "")）", value: plain)]
+                    secret = [(label: "子节点令牌（\(issued.label ?? "")）", value: plain)]
                 }
                 Task { await load() }
             }

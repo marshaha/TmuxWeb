@@ -3,8 +3,9 @@
  * same gear the muse/translate plugins use, and the same
  * shape as the Muse account page (muse-accounts.js):
  * 「添加 / 重新登录账号」first (adding *is* logging in),
- * then a compact「账号」list (name + one hint line +
- * 编辑/刷新状态/删除), per-account operations folded into
+ * then a compact「账号」list (bold name + enable switch +
+ * one hint line + 编辑/检测连接状态/删除), per-account
+ * operations folded into
  * an edit dialog, cookie import as the folded alternative
  * at the bottom. Credential values never come back to the
  * browser. */
@@ -57,6 +58,27 @@
       [data-wb-accounts] .ts-plugin-main{flex-basis:100%}
       [data-wb-accounts] .ts-btn{max-width:100%;
         white-space:normal;height:auto;min-height:36px}
+      .wb-toggle{display:flex;align-items:center;gap:8px;
+        width:auto;margin-inline-end:auto;font-size:13px;
+        min-height:44px;color:var(--ink);cursor:pointer}
+      .wb-toggle input[role=switch]{appearance:none;
+        -webkit-appearance:none;flex:none;box-sizing:border-box;
+        position:relative;margin:0;width:42px;height:24px;
+        border:1px solid var(--line,#dddcd5);border-radius:99px;
+        background:color-mix(in srgb,var(--ink) 28%,var(--card));
+        cursor:pointer}
+      .wb-toggle input::after{content:"";position:absolute;
+        inset:2px auto auto 2px;width:18px;height:18px;
+        border-radius:50%;background:var(--switch-thumb,#fff);
+        box-shadow:0 1px 3px #0003}
+      .wb-toggle input:checked{background:#4f9a65;
+        border-color:#4f9a65}
+      .wb-toggle input:checked::after{transform:translateX(18px)}
+      .wb-toggle input:focus-visible{outline:2px solid
+        var(--accent,#c96442);outline-offset:3px}
+      @media(forced-colors:active){
+        .wb-toggle input[role=switch]{appearance:auto}
+        .wb-toggle input::after{display:none}}
       @media(max-width:600px){
         [data-wb-accounts] .ts-btn{flex:auto;min-height:44px}}
       .wb-alt{border:1px solid var(--line,#dddcd5);
@@ -101,11 +123,13 @@
   function detailLine(account) {
     const mode = account.auth_mode === 'token'
       ? 'Headless 授权（token）'
-      : account.auth_mode === 'cookie' ? 'Cookie 导入' : '';
-    const parts = [account.logged_in ? '已登录' : '未登录'];
-    if (mode) parts.push(mode);
+      : account.auth_mode === 'cookie' ? 'Cookie 导入' : '未登录';
+    const parts = [account.id, mode,
+      `任务 ${account.task_count || 0}`,
+      '连接状态 ' + (account.last_probe?.state
+        || (account.logged_in ? '已登录' : '未登录'))];
+    if (account.enabled === false) parts.push('已停用');
     if (account.model) parts.push(account.model);
-    parts.push(`任务 ${account.task_count || 0}`);
     if (account.has_token && account.token_expires_at)
       parts.push(`Token 过期 ${when(account.token_expires_at)}`);
     if (account.has_session && account.session_expires_at)
@@ -176,8 +200,13 @@
                 ? '<span class="ts-hint">· 默认</span>' : ''}
               <p class="ts-hint">${esc(detailLine(account))}</p>
             </div>
+            <label class="wb-toggle">启用
+              <input type="checkbox" role="switch" data-wb-enabled
+                aria-label="${esc(account.name)} 启用"
+                ${account.enabled === false ? '' : 'checked'}></label>
             <button type="button" class="ts-btn" data-wb-edit>编辑</button>
-            <button type="button" class="ts-btn" data-wb-refresh>刷新状态</button>
+            <button type="button" class="ts-btn" data-wb-probe
+              title="检测该账号当前能否连上 WorkBuddy（凭据是否有效）">检测连接状态</button>
             <button type="button" class="ts-btn" data-wb-delete>删除</button>
           </div>`).join('')
           : '<p class="ts-hint">还没有账号，用上方 Headless 登录添加。</p>'}
@@ -512,8 +541,37 @@
         const account = accounts.find(item => item.id === id);
         row.querySelector('[data-wb-edit]').onclick =
           () => account && editAccount(account);
-        row.querySelector('[data-wb-refresh]').onclick =
-          () => reload().catch(error => note(error.message));
+        row.querySelector('[data-wb-enabled]').onchange =
+          async event => {
+            const enabled = event.currentTarget.checked;
+            event.currentTarget.disabled = true;
+            try {
+              await api(accountPath(id), {
+                method: 'PATCH',
+                body: JSON.stringify({enabled}),
+              });
+              hostsChanged();
+              await reload(enabled ? '账号已启用' : '账号已停用',
+                           true);
+            } catch (error) {
+              note(error.message);
+              await reload().catch(() => {});
+            }
+          };
+        row.querySelector('[data-wb-probe]').onclick =
+          async event => {
+            event.currentTarget.disabled = true;
+            try {
+              const result = await api(
+                accountPath(id) + '/probe', {method: 'POST'});
+              await reload(`${result.probe?.state || result.state}`
+                + ` — ${result.probe?.detail || result.detail || ''}`,
+                result.ok);
+            } catch (error) {
+              note(error.message);
+              event.currentTarget.disabled = false;
+            }
+          };
         row.querySelector('[data-wb-delete]').onclick =
           async event => {
             if (!confirm(`删除账号「${account?.name || id}」？`
