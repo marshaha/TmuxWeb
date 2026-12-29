@@ -7,7 +7,6 @@ struct AccountsSection: View {
     @Environment(AppModel.self) private var model
     @State private var busyId: String?
     @State private var error: String?
-    @State private var showingAdd = false
     @State private var removing: AccountProfile?
 
     var body: some View {
@@ -38,8 +37,36 @@ struct AccountsSection: View {
                     }
                 }
             }
-            Button { showingAdd = true } label: {
-                Label("添加账号", systemImage: "person.crop.circle.badge.plus")
+            // Push, never sheet: Settings itself lives in a
+            // fullScreenCover, and a sheet hung off a Form
+            // Section there dismissed the whole settings page
+            // instead of presenting (multi-account add bug).
+            // Both surfaces (Settings, login) are inside a
+            // NavigationStack, so a push always works and
+            // success pops back via dismiss in the form.
+            NavigationLink {
+                AccountFormView()
+                    .navigationTitle("添加账号")
+                    .navigationBarTitleDisplayMode(.inline)
+            } label: {
+                SettingsTileLabel(
+                    title: "添加账号",
+                    systemImage: "person.crop.circle.badge.plus",
+                    color: SettingsTilePalette.host)
+            }
+            // Delete confirmation anchored on this concrete
+            // row, not on the Section (same presentation
+            // hazard as the old add-account sheet).
+            .confirmationDialog(
+                "删除账号「\(removing?.displayName ?? "")」？凭据一并清除。",
+                isPresented: Binding(get: { removing != nil },
+                                     set: { if !$0 { removing = nil } }),
+                titleVisibility: .visible) {
+                Button("删除", role: .destructive) {
+                    if let removing { model.removeProfile(removing) }
+                    removing = nil
+                }
+                Button("取消", role: .cancel) { removing = nil }
             }
             if let error {
                 Text(error).foregroundStyle(.red).font(.footnote)
@@ -48,28 +75,6 @@ struct AccountsSection: View {
             Text("账号与服务器")
         } footer: {
             Text("点按快速切换；凭据存 Keychain，可保存多个服务器/账号。左滑删除。")
-        }
-        .sheet(isPresented: $showingAdd) {
-            NavigationStack {
-                AccountFormView { showingAdd = false }
-                    .navigationTitle("添加账号")
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("取消") { showingAdd = false }
-                        }
-                    }
-            }
-        }
-        .confirmationDialog(
-            "删除账号「\(removing?.displayName ?? "")」？凭据一并清除。",
-            isPresented: Binding(get: { removing != nil },
-                                 set: { if !$0 { removing = nil } }),
-            titleVisibility: .visible) {
-            Button("删除", role: .destructive) {
-                if let removing { model.removeProfile(removing) }
-                removing = nil
-            }
-            Button("取消", role: .cancel) { removing = nil }
         }
     }
 
@@ -89,6 +94,7 @@ struct AccountsSection: View {
 /// On success the account is saved and becomes active.
 struct AccountFormView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
     var onDone: (() -> Void)? = nil
     @State private var name = ""
     @State private var urlText = "https://tmux.122990.xyz"
@@ -143,7 +149,7 @@ struct AccountFormView: View {
                 try await model.configure(ServerConfig(
                     baseURL: url, credential: credential,
                     usesToken: usesToken, profileName: name))
-                onDone?()
+                if let onDone { onDone() } else { dismiss() }
             } catch {
                 self.error = error.localizedDescription
             }
