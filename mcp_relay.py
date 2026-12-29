@@ -748,13 +748,14 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
         job("task_create", "Queue a durable agent pane task. Reuse request_id on retry.",
             dict(target=target, caller=caller, question={"type":"string","minLength":1,"maxLength":20000}),
             ["target","question"] + (["caller"] if require_relay_caller else [])),
-        job("task_status", "Read persisted result. Stale or still_running means keep polling the same ID.",
+        job("task_status", "Read queue_position (1 is head), blocking_reason and result. Poll the same ID while still_running.",
             {}, ["request_id"]),
         job("task_heartbeat", "Executor accepts or renews a task. Repeat every 60s.",
             dict(receipt=receipt), ["request_id","receipt"]),
         job("task_finish", "Executor writes immutable result. Include reply or artifact + sha256 for success, raw error otherwise.",
             dict(receipt=receipt, status={"type":"string","enum":["succeeded","failed","cancelled"]},
-                 exit_code={"type":"integer"}, **{k:{"type":"string"} for k in ("reply","error","artifact","sha256")}),
+                 exit_code={"type":"integer"}, reply={"oneOf":[{"type":t} for t in ("string","object","array")]},
+                 **{k:{"type":"string"} for k in ("error","artifact","sha256","status_file","notes")}),
             ["request_id","receipt","status","exit_code"]),
     ])
     return projects + [

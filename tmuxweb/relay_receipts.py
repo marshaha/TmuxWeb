@@ -8,7 +8,7 @@ MAX_PENDING = 16
 MAX_REPLY = 20000
 
 
-def match_reply(row, transcript):
+def match_reply(row, transcript, *, limit=MAX_REPLY, newest=False):
     session = transcript.get("session_id")
     if not session:
         return
@@ -17,7 +17,8 @@ def match_reply(row, transcript):
         state = "target_changed"
     else:
         prefix = "TMUXWEB_REPLY_" + row["marker"] + ":"
-        for msg in transcript.get("messages") or []:
+        messages = transcript.get("messages") or []
+        for msg in reversed(messages) if newest else messages:
             body = msg.get("text")
             if msg.get("role") != "assistant" or not isinstance(body, str) or not body.strip().startswith(prefix):
                 continue
@@ -31,7 +32,7 @@ def match_reply(row, transcript):
             result = parsed.strip() if isinstance(parsed, str) else raw
             if not result:
                 continue
-            if len(result) > MAX_REPLY or any(ord(c)<32 and c not in "\n\t" or ord(c)==127 for c in result):
+            if len(result) > limit or any(ord(c)<32 and c not in "\n\t" or ord(c)==127 for c in result):
                 state, result = "invalid_reply", ""
             else:
                 state = "ready"

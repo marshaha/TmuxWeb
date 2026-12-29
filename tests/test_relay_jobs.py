@@ -129,6 +129,77 @@ class JobTests(unittest.TestCase):
         self.assertEqual((state["status"],state["exit_code"]),("cancelled",130))
         self.assertEqual(store.schedule(),[])
 
+    def test_queued_behind_unacknowledged_job_hides_other_chat(self):
+        store = self.store()
+        first = self.make(store, "private-id")
+        self.assertTrue(store.claim(first))
+        store.defer(first, "private worker note", delivery="submitted")
+        store.create("second", "bot", "digest", "#6", "%6", {"chat_id":"side:A"},
+                     "", "", "question", "external")
+        self.make(store, "third")
+        with patch.object(time, "time", return_value=time.time()+301):
+            status = relay_jobs.public(store.lookup("second", "bot"))
+            self.assertEqual(status["queue_position"], 2)
+            self.assertEqual(status["blocking_reason"], "earlier_task_stale")
+            self.assertFalse(status["stale"])
+            self.assertNotIn("private", json.dumps(status))
+            self.assertEqual(relay_jobs.public(store.lookup("third"))["queue_position"], 3)
+        store.write("private-id", relay_jobs.Result(receipt=first["receipt"], status="succeeded",
+                                                  exit_code=0, reply={"build": 1}))
+        self.assertEqual(relay_jobs.public(store.lookup("second", "bot"))["queue_position"], 1)
+        self.assertEqual(relay_jobs.public(store.lookup("private-id"))["queue_position"], 0)
+
+    def test_reconcile_older_structured_receipt_without_replay(self):
+        from unittest.mock import AsyncMock, Mock
+        client = agent_calls.AgentCallStore(str(self.path))
+        self.addCleanup(client.close)
+        transport = Mock()
+        transport.capture.return_value = "unrelated later activity"
+        pane = dict(id="%6", pane_pid="401")
+        transcript = AsyncMock()
+        jobs = relay_jobs.Jobs(client, lambda ref: (transport, ref, pane, "host"),
+                               lambda p: "hermes", transcript, {}, None, None)
+        store = jobs.store
+        row = store.create("build-1", "", "digest", "#6", "%6",
+                           dict(host="host", provider="hermes", pid="401", session="thread"),
+                           "", "", "compile", "relay_cli")
+        self.assertTrue(store.claim(row))
+        store.defer(row, delivery="submitted")
+        self.make(store, "next")
+        result = dict(request_id="build-1", receipt=row["receipt"], status="succeeded", exit_code=0,
+                      reply={"ipa": {"size": 1234}, "tests": ["passed"]}, artifact="pkg.ipa",
+                      sha256="c"*64, status_file="/tmp/status.json", notes="verified")
+        def observe(session="thread", role="assistant", **edits):
+            text = "TMUXWEB_REPLY_" + row["receipt"] + ":" + json.dumps({**result, **edits})
+            transcript.return_value = dict(session_id=session, messages=[
+                {"role": role, "text": text}, *[{"role":"assistant","text":"later"}]*120])
+            with patch.object(time, "time", return_value=time.time()+350):
+                asyncio.run(jobs.observe(store.lookup("build-1")))
+            return relay_jobs.public(store.lookup("build-1"))
+        self.assertEqual(observe(session="other")["status"], "queued")
+        self.assertEqual(observe(role="user")["status"], "queued")
+        for edit in (dict(request_id="wrong"), dict(receipt="a"*24), dict(status="unknown"),
+                     dict(sha256="bad"), dict(extra=True), dict(reply=row["receipt"])):
+            self.assertEqual(observe(**edit)["blocking_reason"], "invalid_receipt")
+        from collections import deque
+        jobs.log = deque()
+        state = observe()
+        self.assertEqual(transcript.call_args.args[2], 500)
+        self.assertEqual(state["status"], "succeeded")
+        self.assertEqual(json.loads(state["reply"]), result["reply"])
+        self.assertEqual(state["notes"], "verified")
+        self.assertNotIn(row["receipt"], json.dumps(state))
+        self.assertEqual([x["request_id"] for x in store.schedule()], ["next"])
+        transport.send.assert_not_called()
+
+    def test_structured_result_keeps_string_contract_and_limits(self):
+        data = dict(receipt="1"*24, status="succeeded", exit_code=0, notes="ok")
+        result = relay_jobs.Result(**data, reply=[{"item":"中文"}])
+        self.assertEqual(json.loads(result.payload()["reply"]), [{"item":"中文"}])
+        for reply in [{"oversized":"a"*100000}, {"illegal":float("nan")}, True]:
+            with self.assertRaises(ValueError):
+                relay_jobs.Result(**data, reply=reply)
+
     def test_cli_resume_and_hash(self):
         queued = dict(status="queued",still_running=True)
         with patch.object(relay_client, "call", return_value=queued), redirect_stdout(io.StringIO()) as output:

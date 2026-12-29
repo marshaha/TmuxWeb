@@ -119,7 +119,7 @@ TOOLS = {
                          "request needing an answer, claim it and use reply."),
     "ask_agent": (Ask, "Queue and wait briefly. Use task_status while still_running."),
     "task_create": (Create, "Queue without waiting. Requires an ask_agent grant."),
-    "task_status": (Status, "Use the original chat_id and request_id to read a result. Omit chat_id only for pre-upgrade tasks."),
+    "task_status": (Status, "Read queue_position, blocking_reason and result with the original chat_id and request_id. Omit chat_id only for pre-upgrade tasks."),
     "send_file": (File, "Deliver base64 bytes under upload_files without overwriting files or sending keys."),
 }
 
@@ -510,9 +510,11 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
 
         async def history(self, row):
             binding, pane, transport, actual = await inspect(row["target"], sending=False)
-            if binding[0] != row["child"]:
+            grant = self.check(row)
+            if binding != tuple(grant[k] for k in ("target","pid","cwd","provider","session")):
                 raise HTTPException(409, "Target changed")
-            return await transcript(row["child"], pane, 16, True, target=(transport, actual))
+            return await transcript(row["child"], pane, relay_jobs.history_limit(row), True,
+                                    target=(transport, actual))
 
         def notify(self, row):
             binding = json.loads(row["binding"])

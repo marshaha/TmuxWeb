@@ -8,7 +8,7 @@ import secrets
 import time
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import relay
 from tmuxweb import agent_calls, relay_receipts
@@ -28,7 +28,23 @@ class Result(Receipt):
     status: str
     exit_code: int = Field(ge=-2147483648, le=4294967295)
     error: str = Field(default="", max_length=500000)
-    reply: str = Field(default="", max_length=100000)
+    reply: str | dict | list = ""
+    status_file: str = Field(default="", max_length=4096)
+    notes: str = Field(default="", max_length=8192)
+
+    @field_validator("reply")
+    @classmethod
+    def canonical_reply(cls, value):
+        # Existing CLI, calls and notification consumers expect a string.
+        if not isinstance(value, str):
+            try:
+                value = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            except (ValueError, TypeError, RecursionError):
+                raise ValueError("Invalid structured reply") from None
+        if len(value) > 100000:
+            raise ValueError("Reply too long")
+        return value
+
     artifact: str = Field(default="", max_length=4096)
     sha256: str = Field(default="", max_length=64)
 
@@ -43,7 +59,13 @@ class Result(Receipt):
         if self.artifact or self.sha256:
             if not self.artifact.strip() or not re.fullmatch("[0-9a-fA-F]{64}", self.sha256):
                 raise HTTPException(422, "Provide artifact and its SHA-256 together")
-        return dict(self.model_dump(exclude={"receipt"}), sha256=self.sha256.lower())
+        result = dict(self.model_dump(exclude={"receipt"}), sha256=self.sha256.lower())
+        for key in ("status_file", "notes"):
+            if not result[key]:
+                del result[key]
+        if any(self.receipt in v for v in result.values() if isinstance(v, str)):
+            raise HTTPException(422, "Remove the receipt from the result")
+        return result
 
 
 def envelope(question, rid, receipt, source):
@@ -83,9 +105,21 @@ class Store:
         with self.lock:
             r = self.db.execute("""SELECT j.*,c.question,c.source,c.return_state FROM relay_jobs j
                 JOIN calls c ON j.call=c.id WHERE request_id=? AND owner=?""", (rid, owner)).fetchone()
+            if r:
+                r = dict(r)
+                if r["status"] not in FINAL and r["delivery"] != "revoked":
+                    head = self.db.execute("""SELECT status,delivery,heartbeat_at,updated,note,
+                        count(*) OVER () AS ahead FROM relay_jobs
+                        WHERE child=? AND status IN ('queued','running') AND delivery!='revoked'
+                        AND rowid<(SELECT rowid FROM relay_jobs WHERE request_id=?)
+                        ORDER BY rowid LIMIT 1""", (r["child"], rid)).fetchone()
+                    r["queue_position"] = 1 + (head["ahead"] if head else 0)
+                    if head:
+                        # Never reveal the request ID, notes or owner of another caller.
+                        r["blocking_reason"] = "earlier_task_stale" if stale(head) else "earlier_task"
         if r and digest and digest != r["digest"]:
             raise HTTPException(409, "request_id already bound to different arguments")
-        return dict(r) if r else None
+        return r
 
     def create(self, rid, owner, digest, target, child, binding, parent, session, question, source):
         with self.lock, self.db:
@@ -158,6 +192,8 @@ class Store:
             if result:
                 ok = status == "succeeded"
                 summary = dict(request_id=rid, **result)
+                for k in ("status_file", "notes"):
+                    summary.pop(k, None)
                 for k in ("error", "reply"):
                     if len(summary[k]) > 5000:
                         summary[k] = summary[k][:5000]
@@ -179,15 +215,35 @@ class Store:
             self.db.execute("UPDATE relay_jobs SET notified=1 WHERE call=?", (row["call"],))
 
 
+def stale(row):
+    return (row["status"] not in FINAL and row["delivery"] not in ("pending", "revoked")
+            and time.time() - (row["heartbeat_at"] or row["updated"]) > STALE)
+
+
+def blocking_reason(row):
+    if row["status"] in FINAL:
+        return ""
+    if row.get("blocking_reason"):
+        return row["blocking_reason"]
+    if row["note"]:
+        return row["note"]
+    if row["delivery"] == "pending":
+        return "awaiting_dispatch"
+    if row["delivery"] != "submitted":
+        return row["delivery"]
+    if stale(row):
+        return "stale_heartbeat" if row["heartbeat_at"] else "stale_receipt"
+    return "" if row["heartbeat_at"] else "awaiting_receipt"
+
+
 def public(row):
     if not row:
         raise HTTPException(404, "Unknown request_id")
     binding = json.loads(row["binding"])
     status = row["status"]
-    stale = status not in FINAL and row["delivery"] != "pending" and (
-        time.time() - (row["heartbeat_at"] or row["updated"]) > STALE)
     out = {k: row[k] for k in ("request_id","target","status","delivery","created","heartbeat_at","updated","note")}
-    out.update(stale=stale, still_running=status not in FINAL, **json.loads(row["result"]))
+    out.update(stale=stale(row), still_running=status not in FINAL, **json.loads(row["result"]),
+               queue_position=row.get("queue_position", 0), blocking_reason=blocking_reason(row))
     if binding.get("chat_id"):
         out["chat_id"] = binding["chat_id"]
     if not row["owner"]:
@@ -200,19 +256,26 @@ def digest(*fields):
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
+def history_limit(row):
+    # Small fresh reads while active, wider recovery after a service interruption.
+    age = time.time() - row["updated"]
+    return 500 if age >= STALE else 64 if age >= 30 else 16
+
+
 def marked_result(row, raw):
     """Plain replies are Q&A only. Never infer a build result from terminal prose."""
     try:
         value = json.loads(raw)
     except (ValueError, RecursionError):
         value = None
-    if isinstance(value, dict) and {"exit_code", "status"}.intersection(value):
-        if value.get("status") in ("queued", "running"):
+    if isinstance(value, dict) and {"exit_code", "status", "receipt", "request_id"}.intersection(value):
+        if value.pop("request_id", row["request_id"]) != row["request_id"]:
+            raise ValueError("Wrong request_id")
+        if value.pop("receipt", row["receipt"]) != row["receipt"]:
+            raise ValueError("Wrong task receipt")
+        if value.get("status") not in FINAL:
             raise ValueError("Nonterminal marker")
-        if value.get("status") in FINAL or "exit_code" in value:
-            if value.pop("request_id", row["request_id"]) != row["request_id"]:
-                raise ValueError("Wrong request_id")
-            return Result(**dict(value, receipt=row["receipt"]))
+        return Result(**dict(value, receipt=row["receipt"]))
     return Result(receipt=row["receipt"], status="succeeded", exit_code=0, reply=raw)
 
 
@@ -341,14 +404,28 @@ class Jobs:
                 self.external.check(row)
             self.store.defer(row, delay=60)
             return
+        data = None
         if row["owner"]:
             self.external.check(row)
             data = await self.external.history(row)
-            match = relay_receipts.match_reply(dict(marker=row["receipt"], target_session=b["session"]), data)
-            if match and match[0] == "ready":
-                raw = match[1]
+            self.external.check(row)
         else:
             transport, actual, pane, _ = await self.checked(row)
+            if b.get("session"):
+                data = await self.transcript(row["child"], pane, history_limit(row), True,
+                                             target=(transport, actual))
+        if data is not None:
+            if not b.get("session") or data.get("session_id") != b["session"]:
+                self.store.defer(row, "session changed", 30)
+                return
+            match = relay_receipts.match_reply(dict(marker=row["receipt"], target_session=b["session"]),
+                                                data, limit=650000, newest=True)
+            if match and match[0] == "ready":
+                raw = match[1]
+            elif match:
+                self.store.defer(row, "invalid_receipt", 30)
+                return
+        if not raw and not row["owner"]:
             text = await asyncio.to_thread(transport.capture, actual, 120, pane=pane)
             # Prefer an intact structured result, even if it also contains a reply field.
             prefix = relay.marker(row["receipt"])
@@ -364,7 +441,12 @@ class Jobs:
                             continue
             raw = raw or relay.extract_reply(text, row["receipt"])
         if raw:
-            self.finish(row["request_id"], marked_result(row, raw))
+            try:
+                self.finish(row["request_id"], marked_result(row, raw))
+            except (ValueError, RecursionError, HTTPException) as exc:
+                if isinstance(exc, HTTPException) and exc.status_code != 422:
+                    raise
+                self.store.defer(row, "invalid_receipt", 30)
         else:
             self.store.defer(row, delay=2 if age < 30 else 10 if age < 600 else 60,
                              delivery="uncertain" if row["delivery"] == "dispatching" else None)

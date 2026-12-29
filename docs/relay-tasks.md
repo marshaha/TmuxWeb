@@ -43,6 +43,12 @@ python3 relay_client.py finish "$rid" cancelled --exit-code 130 --error '执行�
 
 成功的普通问答用 reply 和 exit_code=0。兼容旧客户端在专用标记后写完整的 JSON 答案，纯文字标记只代表回答已收到。构建请使用结构化结果。错误原文最多 500000 个字符，超限请求拒绝写入。回传通知会截取过长正文，完整记录以 task_status 为准。
 
+## 队列与回执
+
+同一目标按创建顺序处理。通过 MCP 或 HTTP 查询时，`queue_position` 从 1 开始，0 表示已离队。排在后面的任务可见 `blocking_reason` 为 `earlier_task` 或 `earlier_task_stale`，不会获得前序请求的编号、内容或调用者信息。队首的 `awaiting_receipt` 表示已投递但未收到心跳或结果，`stale_receipt` 和 `stale_heartbeat` 表示等待过久。超时后继续查询原编号，避免重复构建。
+
+执行方可以在 `reply` 中传递字符串、对象或数组。服务端将结构化答复序列化为 JSON 字符串，保持原客户端兼容。可选的 `notes` 和 `status_file` 是文本元数据，服务端不会读取该路径。其余字段仍严格校验。若无法使用工具，在原对话发送以任务专属标记开头的单条 JSON 回复。过期后服务端最多回查最近 500 条消息，只认绑定会话的助手回复。标记内若附带 `request_id` 和 `receipt`，它们必须与任务匹配。格式无效时会提示 `invalid_receipt`，执行方可重新提交正确回执，无需重跑任务。
+
 ## 故障处理
 
 - queued 且 delivery=pending 表示等待投递。submitted 表示已发出，等待执行方接单。心跳超过 300 秒或投递后一直未接单会标 stale，不会自动失败或重新派发。
