@@ -33,36 +33,124 @@ def thread_for_title(home, title):
     return matches[0] if len(matches) == 1 else (None, None)
 
 
-def question_from_rollout(path, turn):
-    # Read only the recent tail, including the turn ID on the delivery event.
+# Large tool results and compaction records can push a question far out of
+# the tail. Only skip oversized records whose outer type we can identify.
+_LARGE_OUTPUT = re.compile(
+    rb'^\s*\{\s*(?:"timestamp"\s*:\s*"[^"]*"\s*,\s*)?"type"\s*:\s*'
+    rb'(?:"compacted"|"response_item"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*'
+    rb'"(?:function_call_output|custom_tool_call_output|reasoning)")'
+)
+
+
+def _recent_events(path):
+    """Walk backwards, retaining at most a block and one bounded line prefix."""
+    block = 256 * 1024
     with path.open("rb") as stream:
-        stream.seek(0, 2)
-        stream.seek(max(0, stream.tell() - 2_000_000))
-        if stream.tell():
-            stream.readline()
-        latest = None
-        for line in stream:
-            if b'"event_msg"' not in line and b'"user"' not in line:
-                continue
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(event, dict) or not isinstance(payload := event.get("payload"), dict):
-                continue
-            if event.get("type") == "response_item" and payload.get("role") == "user":
-                latest = None
-            if event.get("type") != "event_msg":
-                continue
-            item = payload.get("item") or {}
-            if payload.get("type") in ("task_started", "turn_aborted", "task_complete"):
-                latest = None
-            elif payload.get("type") == "item_completed" and isinstance(item, dict):
-                if item.get("type") == "UserMessage":
-                    latest = None
-                elif item.get("type") == "AgentMessage" and item.get("delivery") == "async":
-                    latest = item if payload.get("turn_id") == turn else None
-    return latest
+        end = stream.seek(0, 2)
+        floor = max(0, end - 16 * 1024 * 1024)
+        partial = b""
+        while end > floor:
+            start = max(floor, end - block)
+            stream.seek(start)
+            data = stream.read(end - start)
+            if len(data) != end - start:
+                return
+            lines = data.split(b"\n")
+            lines[-1] = (lines[-1] + partial)[:block + 1]
+            partial = lines[0]
+            for line in reversed(lines[1 if start else 0:]):
+                if not line.strip():
+                    continue
+                if len(line) > block:
+                    if _LARGE_OUTPUT.match(line):
+                        continue
+                    return
+                try:
+                    event = json.loads(line)
+                except (ValueError, RecursionError):
+                    # An incomplete event might be a reply, never look past it.
+                    return
+                if not isinstance(event, dict) or not isinstance(event.get("payload"), dict):
+                    return
+                yield event.get("type"), event["payload"]
+            end = start
+
+
+def question_state(path, turn, thread=None):
+    """Only the latest delivered question in this exact live turn can receive a reply."""
+    ended = False
+    started = False
+    for kind, payload in _recent_events(path):
+        if kind == "response_item" and payload.get("role") == "user":
+            ended = True
+        if kind != "event_msg":
+            continue
+        if payload.get("type") == "task_started":
+            if started:
+                break
+            started = True
+        if payload.get("type") in ("task_started", "turn_aborted", "task_complete", "user_message"):
+            ended = True
+        if payload.get("type") != "item_completed":
+            continue
+        item = payload.get("item")
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "UserMessage":
+            ended = True
+        elif item.get("type") == "AgentMessage" and item.get("delivery") == "async":
+            if thread and payload.get("thread_id", thread) != thread:
+                return None, False
+            if ended or payload.get("turn_id") != turn:
+                return None, True
+            return item, False
+    return None, False
+
+
+def question_from_rollout(path, turn):
+    return question_state(path, turn)[0]
+
+
+def _question_binding(home, pid, title):
+    # Native Codex writers can be bound even after a tmux rename, title truncation
+    # or when two sessions share a title. An ambiguous writer must not be guessed.
+    from transcript_reader import codex_live_thread
+    writer = codex_live_thread(home, pid)
+    if writer is not None:
+        return writer, None
+    return thread_for_title(home, title)
+
+
+def _question_visible(screen, fields):
+    """Only allow whitespace differences at terminal line breaks."""
+    rows = [line.strip() for line in screen.splitlines() if line.strip()]
+
+    def match(start, values):
+        pos = start
+        for value in values:
+            if pos >= len(rows) or not rows[pos].startswith(("• ", "- ")):
+                return None
+            remaining = value.strip()
+            part = rows[pos][2:].lstrip()
+            while remaining:
+                if not part or not remaining.startswith(part):
+                    return None
+                remaining = remaining[len(part):].lstrip()
+                pos += 1
+                part = rows[pos] if pos < len(rows) else ""
+        return pos
+
+    offset = 0
+    for field in fields:
+        values = (field["title"], *field["choices"])
+        for start in range(offset, len(rows)):
+            end = match(start, values)
+            if end is not None:
+                offset = end
+                break
+        else:
+            return False
+    return True
 
 
 def fields_for(item):
@@ -71,12 +159,12 @@ def fields_for(item):
         return []
     fields = []
     for n, question in enumerate(questions):
-        if not isinstance(question, dict):
+        if not isinstance(question, dict) or question.get("isSecret") or question.get("is_secret"):
             return []
         title = question.get("title")
         choices = question.get("options") or []
-        if (not isinstance(title, str) or not 0 < len(title) <= 640 or not isinstance(choices, list)
-                or len(choices) > 12 or any(not isinstance(c, str) or not 0 < len(c) <= 400 for c in choices)):
+        if (not isinstance(title, str) or not title.strip() or len(title) > 640 or not isinstance(choices, list)
+                or len(choices) > 12 or any(not isinstance(c, str) or not c.strip() or len(c) > 400 for c in choices)):
             return []
         fields.append({"id":str(n), "title":title, "choices":choices, "multi":False, "other":True})
     return fields
@@ -308,18 +396,25 @@ async def exchange(home, pane, pid, snapshot, submission, rpc, channel=None):
     command_menu = codex_command_approval(screen)
     if not (command_menu or tool_menu or codex_queued_questions(screen)):
         return {"status": "closed"}
-    thread, name = thread_for_title(home, title)
+    approval = tool_menu or command_menu
+    thread, name = thread_for_title(home, title) if approval else _question_binding(home, pid, title)
     if not thread:
         return {"status": "closed"}
     status = (await rpc("thread/read", {"threadId":thread, "includeTurns":False}))["thread"]
-    if (status.get("id") != thread or status.get("name") != name or status.get("cwd") != cwd
-            or (status.get("status") or {}).get("type") != "active" or not status.get("path")):
+    if status.get("id") != thread or (name is not None and status.get("name") != name) or status.get("cwd") != cwd:
+        return {"status": "closed"}
+    state = (status.get("status") or {}).get("type")
+    if state == "idle" and not approval:
+        return {"status": "closed", "reason": "stale_question"}
+    if state != "active" or not status.get("path"):
         return {"status": "closed"}
     path = Path(status["path"]).resolve()
     if not path.is_relative_to((home / ".codex/sessions").resolve()) or not path.stem.endswith(thread):
         return {"status": "closed"}
     turns = (await rpc("thread/turns/list", {"threadId":thread, "limit":1, "itemsView":"notLoaded"}))["data"]
     if not turns or turns[0].get("status") != "inProgress":
+        if not approval and turns and turns[0].get("status") in ("completed", "interrupted", "failed"):
+            return {"status": "closed", "reason": "stale_question"}
         return {"status": "closed"}
     turn = turns[0]["id"]
     if tool_menu or command_menu:
@@ -343,29 +438,37 @@ async def exchange(home, pane, pid, snapshot, submission, rpc, channel=None):
                                           turn, command_menu, pending[0], channel)
         return await tool_approval(home, pane, pid, snapshot, submission, thread, name, cwd,
                                    turn, tool_menu, pending[0], channel)
-    item = question_from_rollout(path, turn)
+    item, ended = await asyncio.to_thread(question_state, path, turn, thread)
+    if ended:
+        return {"status": "closed", "reason": "stale_question"}
     fields = fields_for(item)
-    # The TUI can scroll the question text away. Its own status line continues
-    # to identify the thread, independently of the tmux window title.
-    if not any(name in [part.strip() for part in row.split(" · ")] for row in screen.splitlines()[-8:]):
-        rows = [row.strip() for row in screen.splitlines() if row.strip()]
-        for field in fields:
-            block = ["• " + value for value in [field["title"], *field["choices"]]]
-            if not any(rows[i:i+len(block)] == block for i in range(len(rows)) if rows[i] == block[0]):
-                return {"status":"closed"}
     if not fields or len(fields) != codex_queued_questions(screen):
         return {"status": "closed"}
+
+    def matches(current, label):
+        return (label is None or any(label in [part.strip() for part in row.split(" · ")]
+                                     for row in current.splitlines()[-8:]) or _question_visible(current, fields))
+
+    if not matches(screen, name):
+        return {"status": "closed"}
+
     async def capture():
         current, now_title, now_cwd = snapshot()
-        return current if thread_for_title(home, now_title)[0] == thread and cwd == now_cwd else ""
+        if not current or now_cwd != cwd:
+            return ""
+        writer, label = _question_binding(home, pid, now_title)
+        return current if writer == thread and matches(current, label) else ""
+
     return await async_question(home, pane, pid, submission, rpc, thread, turn, path, capture, item)
 
 
-async def async_question(home, pane, pid, submission, rpc, thread, turn, path, capture, item=None):
+async def async_question(home, pane, pid, submission, rpc, thread, turn, path, capture, item=None, *, count=None):
     if item is None:
-        item = question_from_rollout(path, turn)
+        item, ended = await asyncio.to_thread(question_state, path, turn, thread)
+        if ended:
+            return {"status": "closed", "reason": "stale_question"}
     fields = fields_for(item)
-    if not fields:
+    if not fields or (count is not None and len(fields) != count):
         return {"status": "closed"}
     identity = [pane, pid, thread, turn, item["id"], fields]
     revision = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
@@ -383,7 +486,8 @@ async def async_question(home, pane, pid, submission, rpc, thread, turn, path, c
     if previous:
         return previous
     reply = "\n".join(q["title"] + "\n" + answers[q["id"]] for q in fields)
-    if not codex_queued_questions(await capture()) or question_from_rollout(path, turn) != item:
+    if (codex_queued_questions(await capture()) != len(fields)
+            or (await asyncio.to_thread(question_state, path, turn, thread))[0] != item):
         result = "closed"
     else:
         # The async tool delivers an agent message. Its answer is a user message,

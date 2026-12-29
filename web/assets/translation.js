@@ -682,5 +682,6 @@
       return effective().outgoing?translate(text,'en'):text;
     });
   }
+  window.TmuxExtensions?.registerSettings?.('translate',settings);
   window.TmuxTranslation={plugins,settings,attach,outgoing,directMode,translateDirect,preview,cancelPreview,remember,forget,match,clearOriginals};
 })();

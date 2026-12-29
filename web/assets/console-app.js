@@ -1492,7 +1492,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     return `<article class="relay-receipt" data-call-id="${esc(call.id||'')}" data-sent-at="${sentAt(call)}"><header class="receipt-head"><div class="receipt-route"><span>${esc(from)}</span> → <span>${esc(to)}</span></div>${clock}</header>
       ${content}<footer><span>${esc(delivery)}</span>${link}</footer></article>`;
   }
-  let relayView=null;
+  let relayView=null, messageMenu;
   function relayLocation(params){
     const id=params.get('relay'),side=params.get('side'),pane=params.get('pane');
     return pane && /^[a-f0-9]{12}$/.test(id||'') && ['sent','received'].includes(side)
@@ -3817,7 +3817,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const translate=event.target.closest('[data-translate]');
     if(translate){event.preventDefault();translation?.show(translate);return;}
     const messageCopy=event.target.closest('[data-msg-copy]');
-    if(messageCopy){const text=(state.messageText&&state.messageText.get(messageCopy.dataset.msgCopy))||'';copyText(text,messageCopy);return;}
+    if(messageCopy){const text=(state.messageText&&state.messageText.get(messageCopy.dataset.msgCopy))||'';if(!openMessageMenu(messageCopy,text))copyText(text,messageCopy);return;}
     // 再次发送（借自 Open WebUI 的 regenerate/edit）：只把原文填回输入框，
     // 不自动发送——用户可改完再回车，避免对 agent 重复执行同一条指令。
     const messageResend=event.target.closest('[data-msg-resend]');
@@ -4646,6 +4646,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   }
   function selectPane(id,{remember=true,mode,fromTab=false}={}){
     window.TmuxPanePreview?.hide();
+    messageMenu?.close();
     if (id !== state.selected) {restoreChatNavigation();closeMarkdownViewer(false);}
     senderLedger=null;outboundSnapshot=null;
     window.TmuxTranslation?.cancelPreview();
@@ -5039,7 +5040,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
     const clock=message.relay_return || wire || message.relay_receipt ? '' : clockTime(message.timestamp);
     const translate=message.role==='assistant'&&selectedCaps().translate&&!message.relay_return&&!wire&&!globalThis.TmuxShare&&message.text
       ? `<button class="msg-copy" type="button" data-translate="${esc(message.id)}" title="用翻译模型译为中文">翻译</button>`:'';
-    const copy=`<div class="msg-actions">${clock?`<span class="msg-time">${esc(clock)}</span>`:''}${msgResendButton(message)}<button class="msg-copy" type="button" data-msg-copy="${esc(message.id)}" title="复制整条消息（含代码/表格源码）">复制全部</button>${translate}</div>`;
+    const menu=(message.role==='assistant'||message.role==='user')&&!wire&&!message.relay_return&&!message.relay_receipt&&!globalThis.TmuxShare?' data-ext-menu':'';
+    const copy=`<div class="msg-actions">${clock?`<span class="msg-time">${esc(clock)}</span>`:''}${msgResendButton(message)}<button class="msg-copy" type="button" data-msg-copy="${esc(message.id)}"${menu} title="复制整条消息（含代码/表格源码）">复制全部</button>${translate}</div>`;
     if(message.relay_return){
       const route=message.relay_return,atChild=message.role==='assistant';
       const card=relayCard(route,message,atChild?'委派回复':'委派回复 · 本会话已接收',atChild,plain,{reply:true,body:route.body});
@@ -5229,6 +5231,73 @@ import {marked} from '/assets/marked.esm.js?v=1';
     locateRelay();
   }
   const CODE_LANG_RE=/language-([\w+#-]+)/;
+  // One menu for the active conversation. Packages only select host commands.
+
+  function menuActions(){
+    if(window.TmuxShare || relayView || !state.selected || state.mode!=='chat')return [];
+    return window.TmuxExtensions?.catalog()?.actions || [];
+  }
+  function syncMessageMenu(){
+    messageMenu?.close();
+    document.documentElement.toggleAttribute('data-message-menu',!!window.TmuxExtensions?.catalog().actions.length&&!window.TmuxShare);
+  }
+  document.addEventListener('tmuxweb:extensions',syncMessageMenu);
+  syncMessageMenu();
+  function openMessageMenu(button,text){
+    const actions=menuActions();
+    if(!actions.length || !text || !button.hasAttribute('data-ext-menu'))return false;
+    const pane=state.selected,session=state.transcriptSession,selection=paneSelection,key=button.dataset.msgCopy;
+    const dialog=document.createElement('dialog');
+    messageMenu=dialog;
+    dialog.className='message-menu';
+    dialog.setAttribute('aria-label','消息操作');
+    dialog.onclose=()=>{dialog.remove();if(messageMenu===dialog)messageMenu=null;};
+    dialog.onclick=e=>{if(e.target===dialog)dialog.close();};
+    const box=document.createElement('div');
+    dialog.append(box);
+    function entry(title,action){
+      const item=document.createElement('button');
+      item.type='button';item.textContent=title;item.onclick=action;
+      box.append(item);
+    }
+    function valid(){
+      return pane===state.selected && session===state.transcriptSession && selection===paneSelection &&
+        button.isConnected && state.messageText?.get(key)===text && menuActions()===actions && dialog.open;
+    }
+    const fresh=window.TmuxExtensions.refresh().then(()=>true,()=>false);
+    for(const a of actions){
+      if(a.command!=='composer.quote' && a.command!=='clipboard.copyMarkdown')continue;
+      const quote=a.command==='composer.quote';
+      if(quote && (input.disabled||input.readOnly))continue;
+      entry(a.title+(a.label!==a.title?' · '+a.label:'')+'  ('+a.owner+')',async()=>{
+        if(!valid()){dialog.close();toast('会话或消息已变化，请重新选择');return;}
+        if(quote){
+          if(!await fresh || !valid()){dialog.close();toast('扩展或会话已变化，请重新打开');return;}
+          if(input.disabled||input.readOnly)return dialog.close();
+          const next=input.value+(input.value?'\n\n':'')+text.replace(/\r\n?/g,'\n').split('\n').map(line=>'> '+line).join('\n')+'\n';
+          if(input.maxLength>=0 && next.length>input.maxLength){dialog.close();toast('引用超出草稿长度');return;}
+          dialog.close();
+          input.value=next;
+          input.dispatchEvent(new Event('input',{bubbles:true}));
+          input.focus({preventScroll:true});
+        }else await copy();
+      });
+    }
+    async function copy(){
+      if(!valid())return dialog.close();
+      if(await copyText(text,button))return dialog.close();
+      if(!valid())return dialog.close();
+      const area=document.createElement('textarea');
+      area.readOnly=true;area.value=text;area.setAttribute('aria-label','手动复制');
+      box.replaceChildren('请手动复制',area);entry('关闭',()=>dialog.close());
+      area.select();
+    }
+    if(!actions.some(a=>a.command==='clipboard.copyMarkdown'))entry('复制全部',copy);
+    entry('取消',()=>dialog.close());
+    document.body.append(dialog);
+    dialog.showModal();
+    return true;
+  }
   const copyFeedback=new WeakMap();
   async function copyText(text,button){const value=String(text==null?'':text);let ok=false;
     try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(value);ok=true;}}catch{}

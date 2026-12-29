@@ -2723,7 +2723,7 @@ class MuseLink(Plugin):
             if now - float(state.get("last_attempt") or 0) < interval:
                 continue
             state["last_attempt"] = now
-            state["task"] = asyncio.create_task(
+            state["task"] = self.ctx.spawn(
                 self._background_sync_one(account["id"]))
 
     async def _background_sync_one(self, account_id):
@@ -3239,7 +3239,7 @@ class MuseLink(Plugin):
             ACCOUNT_HISTORY_SYNC_INTERVAL_S, 0, 86400)
         if time.time() - float(state.get("last_attempt") or 0) < interval:
             return
-        state["task"] = asyncio.create_task(
+        state["task"] = self.ctx.spawn(
             self._background_history_one(row))
 
     async def _background_history_one(self, row):

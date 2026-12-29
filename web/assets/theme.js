@@ -56,13 +56,56 @@
   ];
   const known = new Set(THEMES.map(theme => theme.name));
 
+  const builtins = THEMES.slice();
+  const tokenNames = {
+    page:'page',surface:'surface',sidebar:'sidebar',ink:'ink',muted:'muted',accent:'accent',
+    onAccent:'on-accent',card:'card',cardHover:'card-hover',line:'line',lineStrong:'line-strong',
+    bubble:'bubble',success:'green',danger:'danger',warning:'warning',focus:'focus',
+  };
+  const cacheKey = 'tmux-extension-theme-v1';
+  let catalog = {revision:-1, actions:[], themes:[]}, choiceRevision=0;
+  function addPalette(entry) {
+    if(!entry || !/^[a-z][a-z0-9-]{0,39}\.[a-z][a-z0-9-]{0,39}$/.test(entry.name) ||
+       !['light','dark'].includes(entry.base) || known.has(entry.name) ||
+       !Object.keys(tokenNames).every(key=>/^#[a-f0-9]{6}$/i.test(entry.colors?.[key]))) return;
+    known.add(entry.name);
+    THEMES.push({label:entry.name,hint:'',...entry,page:entry.colors.page,accent:entry.colors.accent});
+  }
+  // Cache only the selected palette, never commands, grants, credentials or catalog metadata.
+  try {
+    if(!location.pathname.startsWith('/share')) addPalette(JSON.parse(localStorage.getItem(cacheKey)));
+  } catch {}
+  function updateCatalog(next) {
+    if(!next || !Array.isArray(next.themes) || !Array.isArray(next.actions) ||
+       !Number.isSafeInteger(next.revision) || next.revision<=catalog.revision || window.TmuxShare) return;
+    const previous=read();
+    catalog=next;
+    THEMES.length=builtins.length;
+    known.clear();
+    builtins.forEach(theme=>known.add(theme.name));
+    next.themes.forEach(addPalette);
+    if(!known.has(previous)){
+      writeCookie('orca');
+      try {localStorage.setItem(KEY,'orca');} catch {}
+    }
+    const current=read();
+    if(current!==previous || !builtins.some(theme=>theme.name===current))paint(current);
+    document.dispatchEvent(new CustomEvent('tmuxweb:extensions', {detail:{revision:catalog.revision}}));
+  }
+  async function refreshCatalog() {
+    if(window.TmuxShare || location.pathname.startsWith('/share') || location.pathname==='/login') return;
+    const response=await fetch('/api/extensions/v1/catalog',{cache:'no-cache'});
+    if(!response.ok)throw Error('无法验证扩展状态');
+    updateCatalog(await response.json());
+  }
+
   // The account's theme rides in a cookie the server sets (login + every save), so a second device paints in
   // the right palette immediately; localStorage stays as the fallback for the login page and for browsers
   // that never synced.
   function fromCookie() {
     const match = document.cookie.match(/(?:^|;\s*)tmux_theme=([^;]+)/);
     if (!match) return '';
-    const name = decodeURIComponent(match[1]);
+    let name; try { name = decodeURIComponent(match[1]); } catch { return ""; }
     return known.has(name) ? name : '';
   }
 
@@ -87,11 +130,13 @@
 
   // Reconcile with the account: a device that has not seen this console before picks up the stored theme.
   async function syncWithAccount() {
+    const revision=choiceRevision;
     try {
       const response = await fetch('/api/prefs', { credentials: 'same-origin', cache: 'no-store' });
       if (!response.ok) return;                       // logged out: nothing to reconcile
       const data = await response.json();
-      const stored = (data.prefs || {}).theme;
+      updateCatalog(data.extensions);
+      const stored = revision===choiceRevision && (data.prefs || {}).theme;
       if (stored && known.has(stored) && stored !== read()) {
         writeCookie(stored);
         try { localStorage.setItem(KEY, stored); } catch {}
@@ -125,14 +170,32 @@
   const systemDark = window.matchMedia?.('(prefers-color-scheme: dark)');
   function paint(name) {
     const root = document.documentElement;
+    const palette = THEMES.find(t=>t.name===name)?.colors;
+    if(palette || root.hasAttribute?.('data-extension-theme')){
+      const values = palette && {...palette, bg:palette.page, surface2:palette.cardHover, faint:palette.muted};
+      for(const [key,variable] of Object.entries({...tokenNames,bg:'bg',surface2:'surface2',faint:'faint'})){
+        if(values)root.style.setProperty('--'+variable,values[key]);
+        else root.style.removeProperty('--'+variable);
+      }
+      root.toggleAttribute('data-extension-theme', !!palette);
+      try {
+        if(palette){
+          const {version,sha256,base}=THEMES.find(t=>t.name===name);
+          localStorage.setItem(cacheKey,JSON.stringify({name,colors:palette,base,version,sha256}));
+        }
+        else localStorage.removeItem(cacheKey);
+      }catch{}
+    }
     root.toggleAttribute('data-orca', name === 'orca');
-    if (name === 'orca' || (name === 'warm' && systemDark?.matches)) root.setAttribute('data-theme', 'night');
+    if (palette) root.setAttribute('data-theme',THEMES.find(t=>t.name===name).base==='dark'?'night':'light');
+    else if (name === 'orca' || (name === 'warm' && systemDark?.matches)) root.setAttribute('data-theme', 'night');
     else if (name === 'warm') root.removeAttribute('data-theme');
     else root.setAttribute('data-theme', name);
     paintLayout(name);
   }
 
   function set(name) {
+    choiceRevision++;
     const wanted = known.has(name) ? name : 'warm';
     try { localStorage.setItem(KEY, wanted); } catch { /* private mode: still applies for this page */ }
     writeCookie(wanted);
@@ -145,9 +208,18 @@
   systemDark?.addEventListener?.('change', () => paint(read()));
   mobileLayout?.addEventListener?.('change', () => paintLayout());
   window.addEventListener('storage', event => {
+    if(event.key==='tmux-extension-changed') {refreshCatalog().catch(()=>{});return;}
+    if(event.key===KEY && known.has(event.newValue)){paint(event.newValue);return;}
     if(event.key !== LAYOUT_KEY && event.key !== null) return;
     layoutOverride = undefined;
     paintLayout();
+  });
+  const settingsPanels=new Map();
+  window.TmuxExtensions={registerSettings:(id,render)=>{
+    if(typeof render==='function' && !settingsPanels.has(id))settingsPanels.set(id,render);
+  },settings:id=>settingsPanels.get(id),catalog:()=>catalog,refresh:refreshCatalog,update:updateCatalog};
+  document.addEventListener('visibilitychange',()=>{
+    if(!document.hidden && catalog.revision>=0)refreshCatalog().catch(()=>{});
   });
   paint(read());
   syncWithAccount();

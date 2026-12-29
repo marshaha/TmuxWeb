@@ -2801,9 +2801,6 @@ def ensure_share_schema(connection) -> None:
                 connection.execute(f"ALTER TABLE shares ADD COLUMN {flag} INTEGER NOT NULL DEFAULT 0")
 
 
-PLUGIN_MANAGER: dict = {}     # filled near the end of create_app: the MCP endpoint needs it earlier
-
-
 def create_app(
     backend: TmuxBackend | None = None,
     *,
@@ -2828,11 +2825,10 @@ def create_app(
     plugins_dir: str | None = None,
     plugins: str | None = None,
     plugin_state: str | None = None,
+    extension_db: str | None = None,
     resend_manager: BackgroundResend | None = None,
 ) -> FastAPI:
     install_request_id_logging()
-    plugin_manager = PLUGIN_MANAGER
-    plugin_manager.clear()
     tmux = backend or TmuxBackend()
     # One background retry loop per pane, shared by the chat, share and relay
     # routes (and visible through the transcript polling channel).  Tests pass
@@ -3102,6 +3098,19 @@ def create_app(
         if not authenticated(request):
             raise HTTPException(status_code=401, detail="authentication required")
 
+    def owner_session(request):
+        return not request.scope.get("tmuxweb.share") and hmac.compare_digest(
+            request.cookies.get(COOKIE_NAME, ""), expected_token())
+
+    from tmuxweb import extensions
+    allowed_theme = extensions.install(
+        app, require_auth, home, trust_proxy=trust_proxy,
+        is_owner=owner_session,
+        path=extension_db or (":memory:" if password is not None else
+             os.environ.get("TMUX_WEB_EXTENSION_DB") or str(BASE_DIR / "extensions.db")),
+        market_url=os.environ.get("TMUX_WEB_MARKET_URL",""),
+        public_key=os.environ.get("TMUX_WEB_MARKET_PUBLIC_KEY",""))
+
     PANE_NUMBER_RE = re.compile(r"^[#@]?(\d{1,5})$")
 
     def pane_ref_for(number: int) -> str:
@@ -3348,16 +3357,13 @@ def create_app(
         while its plugin is on."""
         if not isinstance(value, str):
             return False
-        match = re.fullmatch(r"(dsh|muse):[A-Za-z0-9][A-Za-z0-9_-]{0,127}", value)
-        return (match is not None and manager.is_enabled(match[1])
-                and match[1] in manager.loaded)
+        match = re.fullmatch(r"([a-z0-9_-]+):[A-Za-z0-9][A-Za-z0-9_-]{0,127}", value)
+        return match is not None and match[1] in manager.chat_providers()
 
     def chat_loop():
         """Targets are resolved on worker threads; the chat plugins answer on this loop."""
-        for name in ("dsh", "muse"):
-            plugin = manager.loaded.get(name)
-            if plugin is not None:
-                plugin.loop = asyncio.get_running_loop()
+        for plugin in manager.chat_providers().values():
+            plugin.loop = asyncio.get_running_loop()
 
     def relay_ref(value):
         # Called on a worker. Headless clients do not keep a sidebar snapshot warm.
@@ -4049,7 +4055,7 @@ def create_app(
             path="/",
         )
         theme = home.get_prefs().get("theme", "")
-        if theme:
+        if theme and allowed_theme(theme):
             # the account's theme travels in a readable cookie so the next page paints in it immediately
             response.set_cookie(THEME_COOKIE, theme, samesite="lax", max_age=60 * 60 * 24 * 365, path="/")
         return response
@@ -4179,8 +4185,12 @@ def create_app(
         prefs = home.get_prefs()
         if "prompt_card" in prefs:
             prefs["prompt_card"] = "off"
-        return {"prefs": prefs,
-                "harness_catalog": interface_modes.catalog()}
+        if "theme" in prefs and not allowed_theme(prefs["theme"]):
+            prefs["theme"] = "orca"
+        result = {"prefs": prefs, "harness_catalog": interface_modes.catalog()}
+        if owner_session(request) and app.state.extensions is not None:
+            result["extensions"] = app.state.extensions.catalog()
+        return result
 
     @app.put("/api/prefs")
     async def write_prefs(request: Request):
@@ -4199,6 +4209,8 @@ def create_app(
         # layout = 控制台布局；窄屏/宽屏专用的布局在不适用的设备上由页面退回经典
         choices = {"layout": {"auto", "classic", "compact", "workbench"}, "sidebar": {"pane", "none"}, "preview": {"off", "1", "2", "3"},
                    "prompt_card": {"off", "on"}, "transfer": {"off", "on"}, "manual_inspect": {"off", "on"}}
+        if "theme" in payload and (not isinstance(payload["theme"],str) or not allowed_theme(payload["theme"])):
+            raise HTTPException(400, "未知或已停用的主题")
         saved = home.get_prefs()
         for key, value in payload.items():
             if key not in allowed:
@@ -6604,14 +6616,7 @@ def create_app(
         return await hosts_payload(refresh, host)
 
     async def hosts_payload(refresh=0, host=""):
-        async def with_chats(snapshot):
-            # Each harness chat plugin appends its own chat_hosts row; chaining
-            # dsh -> muse keeps both in the sidebar at once.
-            for name in ("dsh", "muse"):
-                if manager.is_enabled(name):
-                    snapshot = await manager.loaded[name].with_chat_sessions(snapshot)
-            return snapshot
-
+        with_chats = manager.with_chat_sessions
         cached = hosts_snapshot["value"]
         if host and refresh and cached is not None:
             refreshed = await refresh_one_host(host, cached)
@@ -6703,13 +6708,14 @@ def create_app(
     async def perform_mcp_tool(name: str, arguments: dict) -> dict:
         """Same semantics as mcp_relay.py, but executed in-process (no python3 on the client)."""
         arguments = arguments or {}
-        if plugin_manager.get("mgr") and name in plugin_manager["mgr"].tools:
+        if name in manager.tools:
             try:
-                result = await plugin_manager["mgr"].call_tool(name, arguments)
-            except KeyError:
-                pass
+                result = await manager.call_tool(name, arguments)
             except PluginError as exc:
                 raise McpToolError(str(exc)) from exc
+            except Exception as exc:
+                logger.exception("Plugin tool failed: %s", name)
+                raise McpToolError("Plugin tool failed") from exc
             else:
                 return result if isinstance(result, dict) else {"result": result}
         if name in mcp_relay.SHARE_TOOLS:
@@ -7252,7 +7258,7 @@ def create_app(
                 return reply({"tools": host_relay.schemas(f"{grant['target_prefix']}#{grant['target_number']}")})
             if grant is not None:
                 return reply({"tools": [mcp_file_grants.schema(grant)]})
-            plugin_tools = plugin_manager["mgr"].tool_schemas() if plugin_manager.get("mgr") else []
+            plugin_tools = manager.tool_schemas() if authenticated(request) else []
             return reply({"tools": mcp_relay.tool_schemas(require_project_caller=True, require_relay_caller=True, shared=authenticated(request)) + plugin_tools})
         if method == "tools/call":
             params = payload.get("params") or {}
@@ -7286,7 +7292,9 @@ def create_app(
                     except (HTTPException, ValueError, RuntimeError, OSError, federation.FederationError) as exc:
                         raise McpToolError("无法回查，请核对交接授权和接收会话") from exc
                 else:
-                    if params.get("name") in mcp_relay.SHARE_TOOLS and not authenticated(request):
+                    if not isinstance(params,dict) or not isinstance(params.get("name"),str) or not isinstance(params.get("arguments",{}),dict):
+                        raise McpToolError("invalid tool request")
+                    if (params["name"] in mcp_relay.SHARE_TOOLS or params["name"] in manager.tools) and not authenticated(request):
                         raise McpToolError("authenticated relay required")
                     result = await perform_mcp_tool(str(params.get("name") or ""), params.get("arguments") or {})
             except McpToolError as exc:
@@ -13960,7 +13968,12 @@ def create_app(
         finally:
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            # ASGI cancellation may arrive while the peer disconnect and frame
+            # pump are already unwinding. Drain both without cancelling gather
+            # a second time, then propagate any outer cancellation normally.
+            import anyio
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def publish_frames(websocket, pane_id, pane, transport, actual_pane_id):
         # Poll the cheap digest first and only transfer the pane text when it
@@ -14140,17 +14153,17 @@ def create_app(
     )
     manager = PluginManager(app, plugin_services, directory=plugins_dir, enabled=plugins,
                             state_path=plugin_state_path, logger=logging.getLogger("tmuxweb.plugins"))
-    plugin_manager["mgr"] = manager
+    manager.reserved_tools = {t["name"] for t in mcp_relay.tool_schemas(shared=True)}
     manager.load_all()
-    # A plugin may offer its own runner factory (the agent plugin does):
-    # it becomes make_remote_runner unless the caller passed an explicit
-    # remote_runner_factory — the tests do, so their fake is untouched.
-    # runner_for is a closure that reads make_remote_runner at call time,
-    # so reassigning it here, after load_all, is effective.
-    plugin_runner_factory = manager.runner_factory()
-    make_remote_runner = remote_runner_factory or plugin_runner_factory or SSHRunner
+    # Resolve at use time so enabling or disabling a transport takes effect immediately.
+    make_remote_runner = remote_runner_factory or (lambda host: (manager.runner_factory() or SSHRunner)(host))
     agent_status_provider = manager.host_status
-    install_routes(app, manager, require_auth)
+    def plugin_admin(request):
+        require_auth(request)
+        if request.method == "POST" and (not owner_session(request)
+                or request.headers.get("sec-fetch-site") not in (None, "same-origin", "none")):
+            raise HTTPException(403, "需要宿主登录后操作插件")
+    install_routes(app, manager, plugin_admin)
     app.state.plugins = manager
     app.router.add_event_handler("shutdown", manager.shutdown)
 

@@ -872,5 +872,6 @@
     dialog.querySelector('[data-hl-identifier]').focus();
   }
 
+  window.TmuxExtensions?.registerSettings?.('muse',settings);
   window.TmuxMuseAccounts = { settings, editAccount, addAccount };
 })();

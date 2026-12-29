@@ -4,7 +4,7 @@
 
 | Harness | Chat 能显示什么 | 何时清除通知 |
 | --- | --- | --- |
-| Codex | PermissionRequest 工具审批；rollout 中 request_user_input 及其异步变体的问题和选项进入聊天历史 | 同步提问收到匹配结果或回合结束后清除；异步提问只进历史。审批完成到 Stop 之间可能仍显示审批通知 |
+| Codex | 工具审批、同步提问，以及核对过所属窗格和轮次的异步选项卡片 | 收到用户回复、原轮次中断或结束后收起旧题。审批完成到 Stop 之间可能仍显示审批通知 |
 | Claude Code | PermissionRequest、AskUserQuestion 的题干和选项、MCP Elicitation；会话中的 AskUserQuestion 也进入历史 | 匹配的工具结果、ElicitationResult、Stop 或 SessionEnd |
 | Kimi Code | 本机新建会话选「结构化 Chat（ACP）」后，工具审批、单选和多选题在 Chat 内提交。普通 TUI 用 PermissionRequest hook 显示通知 | ACP 请求按会话与请求 ID 结束；TUI 通知随 PermissionResult 等结束事件清除 |
 | Hermes | human-input hook 的 clarify、approval、sudo。澄清显示题干，sudo 只显示需要到终端输入密码 | human-input resolved 中相同的 request_id |
@@ -12,6 +12,8 @@
 | OpenCode | TUI 插件读取当前路由的 permission 和 form 列表，显示每项审批或填表提醒 | 项目从原生列表移除、切换会话，或插件心跳过期 |
 
 从 Codex rollout 推断尚未返回的同步提问时，只有 pane 的 resume 会话 ID 对得上才显示待办。按标题或工作目录找到的记录只进历史。
+
+Codex 异步提问需要当前终端的待答队列和所属会话本轮已发出的结构化问题相符。Chat 允许先改选，再点「提交全部答案」。首次未匹配时，浏览器会在约 3 秒后复查一次，也可点「重新核对」。复查只读状态，不会替用户按键。仅有聊天历史、控制连接不可用或无法确认归属时，请查看实时终端。旧问题不会发送到新轮次。
 
 原生通知按主机、tmux pane ID、pane PID 和 harness 匹配。接收器按会话和请求保存状态。Chat 共享服务器已有的状态轮询。原生事件可以在没有屏幕菜单时显示；操作在 harness 的原生界面完成。OpenCode 插件仅适用于提供下列 TUI 接口的版本。OpenCode 和 Gemini 的完整聊天历史尚无适配器。
 

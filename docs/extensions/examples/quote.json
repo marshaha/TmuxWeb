@@ -1,0 +1,12 @@
+{
+  "manifestVersion": 1,
+  "id": "example.quote",
+  "version": "1.0.0",
+  "kind": "actions",
+  "name": "引用消息",
+  "description": "从消息菜单把当前消息作为引用插入草稿，保留原有输入。",
+  "license": "MIT",
+  "actions": [
+    {"slot": "chat.message.menu", "command": "composer.quote", "label": "引用到草稿"}
+  ]
+}

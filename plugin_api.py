@@ -52,6 +52,8 @@ Enable them with ``TMUX_WEB_PLUGINS``:
 
 from __future__ import annotations
 
+import asyncio
+import re
 import importlib.util
 import inspect
 import json
@@ -148,6 +150,25 @@ class PluginContext:
         """Where this plugin's ``static/`` folder is served: ``/plugin-assets/<name>``."""
         return f"/plugin-assets/{self.name}"
 
+    def storage(self, key, *, revision=None, value=None):
+        """Read a private JSON object, or conditionally replace/delete it with a revision."""
+        if not self.manager.is_enabled(self.name):
+            raise PluginError("plugin is disabled")
+        if self.app.state.extensions is None:
+            raise PluginError("extension registry unavailable")
+        return self.app.state.extensions.storage(self.name, key, revision=revision, value=value)
+
+    def spawn(self, coroutine):
+        """Background reads that must be cancelled on disable. Keep delivery receipts durable."""
+        if not self.manager.is_enabled(self.name):
+            coroutine.close()
+            raise PluginError("plugin is disabled")
+        task = asyncio.create_task(coroutine)
+        tasks = self.manager._tasks.setdefault(self.name,set())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return task
+
     def on_shutdown(self, callback: Callable[[], None]) -> None:
         self._shutdown.append(callback)
 
@@ -206,21 +227,29 @@ def read_manifest(directory: Path) -> PluginSpec:
         return spec
     spec.name = str(data.get("name") or directory.name)
     spec.version = str(data.get("version") or "0.0.0")
-    spec.api = int(data.get("api") or API_VERSION)
+    spec.api = data.get("api", API_VERSION)
+    if type(spec.api) is not int or spec.api < 1:
+        spec.error = "invalid plugin api"
+        return spec
     spec.entry = str(data.get("entry") or "plugin.py")
     spec.description = str(data.get("description") or "")
     spec.display_name = str(data.get("display_name") or spec.name)
     harness = data.get("harness")
     if isinstance(harness, dict) and harness.get("id"):
         spec.harness = {str(k): str(v) for k, v in harness.items()}
-    spec.default_enabled = bool(data.get("default_enabled", False))
+    spec.default_enabled = data.get("default_enabled") is True
     declared = data.get("permissions") or []
     spec.permissions = tuple(str(item) for item in declared) if isinstance(declared, list) else ()
     if spec.name != directory.name:
         spec.error = f"manifest name {spec.name!r} does not match directory {directory.name!r}"
     elif spec.api > API_VERSION:
         spec.error = f"needs plugin API {spec.api}, this build speaks {API_VERSION}"
-    elif not spec.path.exists():
+    elif not re.fullmatch(r"[A-Za-z0-9_-]+", spec.name):
+        spec.error = "invalid plugin name"
+    elif (directory.is_symlink() or not spec.path.resolve().is_relative_to(directory.resolve())
+          or spec.path.suffix != ".py"):
+        spec.error = "invalid plugin entry"
+    elif not spec.path.is_file():
         spec.error = f"entry {spec.entry} is missing"
     return spec
 
@@ -288,9 +317,12 @@ class PluginManager:
         self.loaded: dict[str, Plugin] = {}
         self.contexts: dict[str, PluginContext] = {}
         self.errors: dict[str, str] = {}
-        self.paths: dict[str, str] = {}                    # route path -> plugin name
         self.tools: dict[str, dict] = {}                   # mcp tool name -> {owner, description, schema, handler}
         self.buttons: list[dict] = []                      # sidebar buttons contributed by plugins
+        self.reserved_tools: set[str] = set()
+        self._loading = None
+        self._connections = {}
+        self._tasks = {}
         self._runner_factories: list = []                  # host -> runner, first registered wins
         self._host_status_providers: list = []             # host_id -> dict, first non-empty wins
 
@@ -304,7 +336,7 @@ class PluginManager:
             return {}
         if not isinstance(loaded, dict):
             return {}
-        return {str(k): bool(v) for k, v in loaded.items()}
+        return {str(k): v for k, v in loaded.items() if type(v) is bool}
 
     def _write_state(self) -> None:
         if self.state_path is None:
@@ -315,8 +347,8 @@ class PluginManager:
             temporary.write_text(json.dumps(self.state, indent=2, sort_keys=True))
             temporary.chmod(0o600)
             os.replace(temporary, self.state_path)
-        except OSError as exc:                             # a read-only checkout still works, just not sticky
-            self.log.warning("cannot save plugin state: %s", exc)
+        except OSError as exc:
+            raise PluginError("cannot save plugin state") from exc
 
     # -- discovery --------------------------------------------------------
     def discover(self) -> list[PluginSpec]:
@@ -330,7 +362,14 @@ class PluginManager:
             # Older installs can retain the demo directory with bytecode or settings only.
             if child.name == "example" and not (child / "plugin.toml").exists() and not (child / "plugin.py").exists():
                 continue
-            found.append(read_manifest(child))
+            try:
+                if child.is_symlink():
+                    raise ValueError("plugin directory cannot be a link")
+                spec = read_manifest(child)
+                spec.name = child.name  # a rejected manifest must not shadow another package
+                found.append(spec)
+            except (OSError, ValueError, RuntimeError) as exc:
+                found.append(PluginSpec(child.name, child, error=str(exc)))
         self.specs = found
         return found
 
@@ -344,7 +383,96 @@ class PluginManager:
             return True
         if on:                      # an explicit list means exactly those, plus nothing by default
             return False
-        return load_all or spec.default_enabled
+        return load_all or self.first_party(spec) and spec.default_enabled
+
+    def first_party(self, spec):
+        return (not spec.error and spec.name in {"relay", "agent", "muse", "translate", "dsh"}
+                and spec.directory.resolve() == Path(__file__).resolve().parent / "plugins" / spec.name)
+
+    def chat_providers(self):
+        return {name: item for name, item in self.loaded.copy().items()
+                if self.is_enabled(name) and callable(getattr(item, "with_chat_sessions", None))
+                and callable(getattr(item, "relay_target", None))}
+
+    async def with_chat_sessions(self, snapshot: dict, *, timeout=2.0) -> dict:
+        """Merge native directories without giving providers the tmux panes or each other's rows."""
+        providers = self.chat_providers()
+        if not providers:
+            return snapshot
+
+        async def read(name, provider):
+            fields = ("id", "name", "kind", "hostname", "username")
+            inventory = {"hosts": [{k: h[k] for k in fields if k in h} for h in snapshot["hosts"]]}
+            try:
+                data = await asyncio.wait_for(provider.with_chat_sessions(inventory), timeout)
+                if isinstance(data, dict):
+                    return data
+            except asyncio.TimeoutError:
+                self.log.warning("Chat directory timeout: %s", name)
+            except Exception:
+                self.log.exception("Chat directory unavailable: %s", name)
+            return {}
+
+        results = await asyncio.gather(*(read(n, p) for n, p in providers.items()))
+        hosts = {row["id"]: dict(row) for row in snapshot["hosts"]}
+        output = dict(snapshot, hosts=list(hosts.values()))
+        extra = list(snapshot.get("chat_hosts") or [])
+        used = set(hosts) | {row["id"] for row in extra}
+        for name, data in zip(providers, results):
+            if not self.is_enabled(name):
+                continue
+            if isinstance(data.get("chat_hosts"), list):
+                # Empty is significant: the provider answered and has no virtual hosts.
+                output["chat_hosts"] = extra
+            if data.get(name + "_pending"):
+                output[name + "_pending"] = True
+            for slot in ("hosts", "chat_hosts"):
+                if not isinstance(data.get(slot), list):
+                    continue
+                for row in data[slot]:
+                    if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                            or not isinstance(row.get("chat_sessions"), list)):
+                        continue
+                    sessions = [item for item in row["chat_sessions"] if isinstance(item, dict)
+                                and isinstance(item.get("id"), str) and item["id"].startswith(name + ":")
+                                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", item["id"][len(name)+1:])]
+                    if slot == "chat_hosts":
+                        if row["id"] not in used:
+                            used.add(row["id"])
+                            extra.append(dict(row, panes=[], chat_sessions=sessions))
+                    elif row["id"] in hosts:
+                        target = hosts[row["id"]]
+                        target.update({k: v for k, v in row.items()
+                                       if isinstance(k, str) and k.startswith(name + "_")})
+                        target["chat_sessions"] = list(target.get("chat_sessions") or []) + sessions
+        return output
+
+    def _secure_route(self, route, name):
+        # Guard the matched ASGI endpoint, including parameters, mounts and WebSockets.
+        delegate = route.app
+        async def guarded(scope, receive, send):
+            if not self.is_enabled(name):
+                if scope["type"] == "websocket":
+                    return await send({"type": "websocket.close", "code": 1008})
+                from fastapi.responses import JSONResponse
+                return await JSONResponse({"detail": "plugin is disabled"}, 404)(scope, receive, send)
+            if scope["type"] != "websocket":
+                return await delegate(scope, receive, send)
+            task = asyncio.current_task()
+            active = self._connections.setdefault(name, set())
+            active.add(task)
+            try:
+                await delegate(scope, receive, send)
+            except asyncio.CancelledError:
+                if task in active:
+                    raise
+                try:
+                    await send({"type": "websocket.close", "code": 1008})
+                except (RuntimeError, OSError):
+                    pass
+            finally:
+                active.discard(task)
+        route.app = guarded
 
     # -- loading ----------------------------------------------------------
     def load_all(self) -> None:
@@ -363,6 +491,17 @@ class PluginManager:
 
     def _load(self, spec: PluginSpec) -> None:
         module_name = f"tmuxweb_plugin_{spec.name.replace('-', '_')}"
+        prior = sys.modules.get(module_name)
+        try:
+            self._load_module(spec, module_name)
+        except Exception:
+            if prior is None:
+                sys.modules.pop(module_name, None)
+            else:
+                sys.modules[module_name] = prior
+            raise
+
+    def _load_module(self, spec, module_name):
         module_spec = importlib.util.spec_from_file_location(module_name, spec.path)
         if module_spec is None or module_spec.loader is None:
             raise PluginError(f"cannot import {spec.path}")
@@ -394,16 +533,29 @@ class PluginManager:
         context = PluginContext(app=self.app, name=spec.name, version=spec.version,
                                 directory=spec.directory, config=_plugin_config(spec.directory, spec.name),
                                 services=self.services, log=self.log.getChild(spec.name), manager=self)
-        before = {getattr(route, "path", "") for route in self.app.router.routes} if self.app else set()
-        instance.setup(context)
-        if self.app:
-            for route in self.app.router.routes:
-                path = getattr(route, "path", "")
-                if path and path not in before:
-                    self.paths[path] = spec.name
+        router = self.app.router if self.app else None
+        snapshots = [(items, list(items)) for items in (
+            [router.routes, getattr(router, "on_startup", []), getattr(router, "on_shutdown", [])] if router else [])]
+        previous = (self.tools.copy(), self.buttons.copy(), self._runner_factories.copy(),
+                    self._host_status_providers.copy())
+        self._loading = spec.name
+        try:
+            instance.setup(context)
+            if router:
+                for route in router.routes[len(snapshots[0][1]):]:
+                    self._secure_route(route, spec.name)
+            self._register_harness(spec)
+        except Exception:
+            for items, backup in snapshots:
+                items[:] = backup
+            (self.tools, self.buttons, self._runner_factories,
+             self._host_status_providers) = previous
+            context.run_shutdown()
+            raise
+        finally:
+            self._loading = None
         self.loaded[spec.name] = instance
         self.contexts[spec.name] = context
-        self._register_harness(spec)
         self.log.info("plugin %s %s loaded", spec.name, spec.version)
 
     def _register_harness(self, spec: PluginSpec) -> None:
@@ -430,12 +582,17 @@ class PluginManager:
 
     def add_tool(self, owner: str, name: str, description: str, schema: dict, handler: Callable) -> None:
         self.require_permission(owner, "mcp")
-        if name in self.tools and self.tools[name]["owner"] != owner:
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name) or name in self.reserved_tools:
+            raise PluginError(f"invalid or reserved MCP tool {name!r}")
+        if name in self.tools:
             raise PluginError(f"mcp tool {name!r} is already provided by {self.tools[name]['owner']}")
         self.tools[name] = {"owner": owner, "description": description, "schema": schema, "handler": handler}
 
     def add_button(self, owner: str, *, label: str, href: str, icon: str, title: str) -> None:
         self.require_permission(owner, "ui")
+        if (not href.startswith("/") or href.startswith("//") or chr(92) in href
+                or any(ord(ch)<32 for ch in href)):
+            raise PluginError("plugin button requires a local path")
         self.buttons = [item for item in self.buttons if not (item["owner"] == owner and item["href"] == href)]
         self.buttons.append({"owner": owner, "label": label, "href": href, "icon": icon, "title": title})
 
@@ -443,23 +600,24 @@ class PluginManager:
     def register_runner_factory(self, factory) -> None:
         """A plugin offers a ``host -> runner`` factory; the first one wins.
 
-        The core asks ``runner_factory()`` once, after all plugins load, and
-        uses the result as ``make_remote_runner`` unless the caller passed an
+        The core asks ``runner_factory()`` on demand unless the caller passed an
         explicit ``remote_runner_factory`` (the tests do, so their fake wins).
         """
-        self._runner_factories.append(factory)
+        self._runner_factories.append((self._loading, factory))
 
     def runner_factory(self):
         """The first registered runner factory, or None when nobody offered one."""
-        return self._runner_factories[0] if self._runner_factories else None
+        return next((fn for owner, fn in self._runner_factories if not owner or self.is_enabled(owner)), None)
 
     def register_host_status(self, provider) -> None:
         """A plugin offers a ``host_id -> dict`` status provider; first non-empty wins."""
-        self._host_status_providers.append(provider)
+        self._host_status_providers.append((self._loading, provider))
 
     def host_status(self, host_id: str) -> dict:
         """Live status for one host (agent online/last seen/...), or {} when unknown."""
-        for provider in self._host_status_providers:
+        for owner, provider in self._host_status_providers:
+            if owner and not self.is_enabled(owner):
+                continue
             try:
                 result = provider(host_id)
             except Exception:                              # a broken provider must not break the list
@@ -517,32 +675,56 @@ class PluginManager:
             raise KeyError(name)
         if spec.error:
             raise PluginError(spec.error)
+        if self.is_enabled(name):
+            return self.row(name)
+        self.state[name] = False
         if name not in self.loaded:
-            self._load(spec)                 # first time: import + setup now
+            try:
+                self._load(spec)
+            except Exception as exc:
+                self.errors[name] = str(exc)
+                raise PluginError(str(exc)) from exc
         else:
             self._register_harness(spec)     # re-enable after disable
-        self.state[name] = True
+        try:
+            self._set_state(name, True)
+        except PluginError:
+            if spec.harness:
+                from tmuxweb import interface_modes
+                interface_modes.unregister_harness(spec.harness["id"])
+            raise
         self.errors.pop(name, None)
-        self._write_state()
         self.log.info("plugin %s enabled", name)
         return self.row(name)
+
+    def _set_state(self, name, enabled):
+        previous = self.state.copy()
+        self.state[name] = enabled
+        try:
+            self._write_state()
+        except PluginError:
+            self.state = previous
+            raise
 
     def disable(self, name: str) -> dict:
         if name not in {item.name for item in self.specs}:
             raise KeyError(name)
         spec = next(item for item in self.specs if item.name == name)
+        self._set_state(name, False)
+        self._cancel(name)
         if spec.harness:
             from tmuxweb import interface_modes
             interface_modes.unregister_harness(spec.harness.get("id", ""))
-        self.state[name] = False
-        self._write_state()
         self.log.info("plugin %s disabled", name)
         return self.row(name)
 
-    def guard(self, path: str) -> bool:
-        """False when the request should be answered with 404 (its plugin is switched off)."""
-        owner = self.paths.get(path)
-        return not (owner and self._blocked(owner))
+    def _cancel(self, name):
+        active = self._connections.pop(name, set())
+        active.update(self._tasks.pop(name, set()))
+        for task in active.copy():
+            active.discard(task)
+            if not task.done() and not task.get_loop().is_closed():
+                task.get_loop().call_soon_threadsafe(task.cancel)
 
     # -- reporting --------------------------------------------------------
     def row(self, name: str) -> dict:
@@ -555,7 +737,7 @@ class PluginManager:
             "api": spec.api,
             "enabled": self.is_enabled(spec.name),
             "loaded": spec.name in self.loaded,
-            "first_party": spec.default_enabled,
+            "first_party": self.first_party(spec),
             "error": self.errors.get(spec.name, spec.error),
             "permissions": list(spec.permissions),
             "tools": [name for name, tool in self.tools.items() if tool["owner"] == spec.name],
@@ -563,10 +745,11 @@ class PluginManager:
         }
 
     def status(self) -> list[dict]:
-        return [self.row(spec.name) for spec in self.specs if spec.name in {item.name for item in self.specs}]
+        return [self.row(spec.name) for spec in self.specs]
 
     def shutdown(self) -> None:
         for name, context in list(self.contexts.items()):
+            self._cancel(name)
             context.run_shutdown()
             plugin = self.loaded.get(name)
             try:
@@ -601,6 +784,8 @@ def install_routes(app, manager: PluginManager, require_auth: Callable[[Any], No
             return {"plugin": manager.disable(name)}
         except KeyError:
             return JSONResponse({"detail": f"no plugin named {name}"}, status_code=404)
+        except PluginError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=503)
 
     @app.get("/plugin-assets/{plugin}/{path:path}")
     async def plugin_asset(request: Request, plugin: str, path: str):
@@ -619,15 +804,6 @@ def install_routes(app, manager: PluginManager, require_auth: Callable[[Any], No
             return JSONResponse({"detail": "not found"}, status_code=404)
         from fastapi.responses import FileResponse
         return FileResponse(target)
-
-    @app.middleware("http")
-    async def plugin_guard(request, call_next):
-        # Disabling cannot unmount an already-registered route, so the switch is enforced here: the
-        # module stays imported (nothing is re-executed later), its endpoints just stop answering.
-        if not manager.guard(request.url.path):
-            return JSONResponse({"detail": "plugin is disabled"}, status_code=404)
-        return await call_next(request)
-
 
 # kept for callers written against the old name
 install_status_route = install_routes

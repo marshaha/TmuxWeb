@@ -98,13 +98,14 @@ async def native_form(channel, thread, pane, pid, submission):
                                                         stdout=asyncio.subprocess.PIPE)
             data, _ = await proc.communicate()
             return data.decode(errors="replace") if proc.returncode == 0 else ""
-        if not thread.get("path") or not forms.codex_queued_questions(await capture()):
+        count = forms.codex_queued_questions(await capture()) if thread.get("path") else 0
+        if not count:
             return closed
         turn = await current_turn(channel, sid)
         if not turn:
             return closed
         return await forms.async_question(Path.home(), pane, pid, submission, channel.rpc,
-                                          sid, turn["id"], Path(thread["path"]), capture)
+                                          sid, turn["id"], Path(thread["path"]), capture, count=count)
     resumed = (await channel.rpc("thread/resume", {"threadId": sid, "excludeTurns": True}))["thread"]
     if resumed["id"] != sid or resumed["cwd"] != thread["cwd"]:
         return closed

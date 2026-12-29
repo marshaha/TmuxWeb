@@ -184,6 +184,24 @@
     background:var(--card);color:inherit;font:13px inherit;outline:none}
   .ts-field select:focus{border-color:var(--accent,#c96442)}
   .ts-field select:disabled{opacity:.55}
+  .ts-ext{min-width:0;overflow-wrap:anywhere;color:var(--ink)}
+  .ts-ext-body{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+  .ts-ext-tools{display:flex;flex-wrap:wrap;gap:5px}
+  .ts-ext-tools .ts-btn{flex:1 0 auto;padding-inline:9px}
+  .ts-ext-tools .ts-btn[aria-pressed=true]{color:var(--accent);background:var(--ts-tint);border-color:var(--accent)}
+  .ts-ext-search{flex:1 1 100%;min-width:0;box-sizing:border-box;width:100%;padding:10px 12px;margin-top:6px;
+    border-radius:12px;background:var(--card);border:1px solid var(--line);font-size:16px;color:var(--ink)}
+  .ts-ext-head{display:flex;align-items:center;gap:12px}
+  .ts-ext-tile{width:44px;height:44px;flex:none;display:grid;place-items:center;background:var(--ts-tint);
+    color:var(--accent);border-radius:13px;font-size:19px;font-weight:600;border:1px solid var(--line)}
+  .ts-ext .ts-btns{margin-top:12px}
+  .ts-ext .ts-btn{white-space:normal;min-height:38px;overflow-wrap:anywhere}
+  .ts-ext .ts-hint{white-space:normal;overflow-wrap:anywhere}
+  .ts-ext-preview{display:grid;gap:8px;border-radius:14px;padding:16px;margin-block:12px}
+  .ts-ext-preview>div{justify-self:end;padding:9px 12px;border-radius:12px}
+  .ts-ext[aria-busy=true] .ts-btn{opacity:.6}
+  #ts-themes .ts-theme{min-width:0;white-space:normal;overflow-wrap:anywhere}
+  #ts-themes .ts-theme span:last-child{min-width:0}
   /* plugin manager */
   .ts-plugins{display:flex;flex-direction:column;gap:8px;padding:10px 0 4px}
   .ts-tail{display:flex;align-items:center;gap:8px}
@@ -506,6 +524,7 @@
         <p class="ts-hint" id="ts-tunnel-tailnet"></p>
       </section>
       <section class="ts-panel" id="ts-plugin-panel" aria-labelledby="ts-plugin-toggle" hidden>
+        <button type="button" class="ts-btn" id="ts-extensions">扩展中心 ›</button>
         <div class="ts-summary" id="ts-plugins-count"></div>
         <div class="ts-plugins" id="ts-plugins"><p class="ts-hint">读取中…</p></div>
       </section>
@@ -998,7 +1017,7 @@
           (narrow.matches && menu.contains(document.activeElement)))) heading.focus({preventScroll:true});
     });
     return {
-      openPlugin, push, pop,
+      openPlugin, openView, push, pop,
       reset() {
         resetStack();
         loaded.clear();
@@ -1315,12 +1334,17 @@
     if (!box || !window.TmuxTheme) return;
     const current = window.TmuxTheme.get();
     const themes = window.TmuxTheme.list();
-    box.innerHTML = themes.map(theme => `
-      <button class="ts-theme" type="button" data-theme="${theme.name}" aria-pressed="${theme.name === current}"
-        title="${theme.hint}">
-        <span class="ts-swatch" style="background:${theme.page};box-shadow:inset 0 0 0 2px ${theme.accent}"></span>
-        ${theme.label}
-      </button>`).join('');
+    box.replaceChildren(...themes.map(theme=>{
+      const button=document.createElement('button'), swatch=document.createElement('span'), name=document.createElement('span');
+      button.className='ts-theme';button.type='button';button.dataset.theme=theme.name;
+      button.setAttribute('aria-pressed',String(theme.name===current));
+      button.title=theme.hint;
+      swatch.className='ts-swatch';swatch.style.backgroundColor=theme.page;
+      swatch.style.boxShadow='inset 0 0 0 2px '+theme.accent;
+      name.textContent=theme.label;
+      button.append(swatch,name);
+      return button;
+    }));
     const label = $('ts-theme-current');
     if (label) label.textContent = (themes.find(theme => theme.name === current) || {}).label || '';
     renderLayout();
@@ -1335,9 +1359,198 @@
   // ---------------------------------------------------------------- plugins
   const esc = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+  // Extensions share the existing Settings navigation and never supply DOM or styles.
+  function extensionsView(root) {
+    const path='/api/extensions/v1/';
+    let data, selected='发现', pending=false, alive=true;
+    root.className='ts-ext';
+    root.addEventListener('settings-close',()=>{alive=false;});
+    const add=(to,tag,cls,text)=>{
+      const el=document.createElement(tag);
+      el.className=cls;
+      if(text!=null)el.textContent=text;
+      to.append(el);
+      return el;
+    };
+    const toolbar=add(root,'div','ts-ext-tools');
+    const status=add(root,'p','ts-state');
+    status.setAttribute('role','status');
+    const body=add(root,'div','ts-ext-body');
+    function button(to,text,fn,primary=false){
+      const b=add(to,'button','ts-btn'+(primary?' primary':''),text);
+      b.type='button';
+      b.disabled=pending;
+      b.onclick=()=>run(fn);
+      return b;
+    }
+    async function run(fn){
+      if(pending || !alive)return;
+      pending=true;
+      root.setAttribute('aria-busy','true');
+      for(const b of root.querySelectorAll('button'))b.disabled=true;
+      note(status,'');
+      const timer=setTimeout(()=>{if(alive)note(status,'处理中…');},350);
+      try{
+        await fn();
+        if(status.textContent==='处理中…')note(status,'');
+      }catch(error){
+        note(status,error.message,'bad');
+        button(status,'重新加载',load);
+      }finally{
+        clearTimeout(timer);
+        pending=false;
+        root.removeAttribute('aria-busy');
+        for(const b of root.querySelectorAll('button'))b.disabled=false;
+      }
+    }
+    const source={builtin:'内置',market:'签名目录',local:'本地文件'};
+    function summary(row,detail=false){
+      const m=row.manifest, section=add(body,'section','ts-card');
+      section.dataset.package=m.id;
+      const head=add(section,'div','ts-ext-head');
+      const tile=add(head,'span','ts-ext-tile',m.theme?'Aa':'↳');
+      tile.setAttribute('aria-hidden','true');
+      if(row.colors){
+        tile.style.backgroundColor=row.colors.surface;
+        tile.style.color=row.colors.accent;
+      }
+      const title=add(head,'div','ts-plugin-main');
+      add(title,'strong','',m.name);
+      add(title,'div','ts-hint',[source[row.source],m.version,row.current?(row.enabled?'已启用':'已停用'):''].filter(Boolean).join(' · '));
+      add(section,'p','ts-hint',m.description);
+      if(detail){
+        if(row.colors){
+          const preview=add(section,'div','ts-ext-preview'), c=row.colors;
+          preview.style.backgroundColor=c.page;
+          preview.style.color=c.ink;
+          const question=add(preview,'div','','今天的构建进度如何？');
+          question.style.backgroundColor=c.bubble;
+          add(preview,'strong','','测试已通过').style.color=c.accent;
+          add(preview,'small','','等待发布 · 2 分钟前').style.color=c.muted;
+        }
+        add(section,'p','ts-hint',m.id+' · '+m.license);
+        add(section,'p','',row.permissions.join(' · '));
+        if(row.added?.length && row.source!=='builtin')add(section,'p','ts-hint','新增权限 · '+row.added.join('、'));
+        const details=add(section,'details','ts-hint');
+        add(details,'summary','','SHA-256');
+        add(details,'code','',row.sha256);
+      }
+      return add(section,'div','ts-btns');
+    }
+    async function post(op,payload,revision=data.revision){
+      const requestId=Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+      return api(path+op,{method:'POST',headers:{'Content-Type':'application/json',
+        'Idempotency-Key':requestId, 'If-Match': '"'+revision+'"'},
+        body:typeof payload==='string'?payload:JSON.stringify(payload)});
+    }
+    async function change(op,payload={},revision=data.revision){
+      const result=await post(op,payload,revision);
+      selected=op==='index'||op==='sync'||op.endsWith('uninstall')?'发现':'已安装';
+      try{localStorage.setItem('tmux-extension-changed',String(result.revision));}catch{}
+      await window.TmuxExtensions.refresh();
+      await load();
+      const msg={disabled:'已停用',enabled:'已启用',updated:'目录已更新',uninstalled:'已卸载'};
+      note(status,op==='apply'?'安装成功，请启用后使用':msg[result.state],'good');
+    }
+    function reset(){
+      toolbar.replaceChildren();
+      body.replaceChildren();
+      $('ts-plugin-view').scrollTop=0;
+    }
+    async function plan(payload){
+      const result=await post('plan',payload);
+      if(!alive)return;
+      reset();
+      const controls=summary(result,true);
+      if(result.source==='local')add(body,'p','ts-hint','此文件没有目录签名。仅允许配色和宿主内置的菜单动作。');
+      add(body,'p','ts-hint','安装或更新后默认停用，请核对权限后启用。');
+      button(controls,'返回',render);
+      button(controls,'确认安装',()=>change('apply',{planId:result.planId},result.revision),true);
+    }
+    function confirmChange(row,op){
+      reset();
+      const controls=summary(row,true);
+      add(body,'p','ts-hint',op==='rollback'?'回滚到 '+row.previous+' 后需重新启用。':'卸载会停用此扩展。使用中的主题会恢复为默认配色。');
+      button(controls,'取消',render);
+      button(controls,op==='rollback'?'确认回滚':'确认卸载',()=>change(row.manifest.id+'/'+op),true);
+    }
+    function importFile(index){
+      const file=add(toolbar,'input','');
+      file.type='file';file.accept='.json,application/json';file.hidden=true;
+      file.oncancel=()=>file.remove();
+      file.onchange=()=>run(async()=>{
+        const f=file.files[0];
+        file.remove();
+        if(!f)return;
+        if(f.size>(index?1048576:32768))throw Error('文件超过限制');
+        const raw=new TextDecoder('utf-8',{fatal:true}).decode(await f.arrayBuffer());
+        if(!index)return plan('{"manifest":'+raw+'}');
+        reset();
+        add(body,'p','ts-hint','导入签名目录 '+f.name+'。已撤回的版本会立即停用。');
+        button(toolbar,'取消',render);
+        button(toolbar,'校验并更新目录',()=>change('index',raw),true);
+      });
+      file.click();
+    }
+    function render(){
+      reset();
+      for(const filter of ['发现','已安装','更新','开发者']){
+        const b=button(toolbar,filter,()=>{selected=filter;render();});
+        b.setAttribute('aria-pressed',String(selected===filter));
+      }
+      if(selected==='更新'&&data.online)button(toolbar,'同步签名目录',()=>change('sync'));
+      if(selected==='开发者'){
+        add(body,'p','ts-hint','导入 v1 JSON 文件。主题只允许配色，动作只允许引用到草稿或复制 Markdown。');
+        const buttons=add(body,'div','ts-btns');
+        button(buttons,'导入清单',()=>importFile(false),true);
+        if(data.signedIndex)button(buttons,'导入签名目录',()=>importFile(true));
+        button(buttons,'操作记录',async()=>{
+          const log=await api(path+'audit');
+          reset();
+          button(toolbar,'返回',render);
+          if(!log.items.length)add(body,'p','ts-hint','暂无操作记录');
+          for(const row of log.items){
+            const card=add(body,'div','ts-card');
+            add(card,'strong','',row.id+' · '+row.version);
+            add(card,'div','ts-hint',row.operation+' · '+new Date(row.at*1000).toLocaleString());
+          }
+        });
+        return;
+      }
+      const search=add(toolbar,'input','ts-ext-search');
+      search.type='search';search.placeholder='搜索名称、说明或 ID';search.setAttribute('aria-label','搜索扩展');
+      function show(){
+        body.replaceChildren();
+        const terms=search.value.toLowerCase().split(/\s+/);
+        for(const row of data.packages){
+          const m=row.manifest, text=[m.name,m.id,m.description,m.theme?'主题':'动作'].join(' ').toLowerCase();
+          if(!terms.every(v=>text.includes(v)))continue;
+          if(selected==='更新'&&!row.update || selected==='已安装'&&!row.current)continue;
+          const controls=summary(row);
+          if(!row.current || row.update)button(controls,row.update?'更新至 '+row.latest:'预览安装',
+            ()=>plan({id:m.id,version:row.latest}),true);
+          if(row.current){
+            button(controls,row.enabled?'停用':'启用',()=>change(m.id+(row.enabled?'/disable':'/enable')),!row.enabled);
+            if(row.enabled&&m.theme)button(controls,'应用主题',()=>{chooseTheme(m.id);note(status,'已应用 '+m.name,'good');});
+            if(row.previous)button(controls,'回滚',()=>confirmChange(row,'rollback'));
+            button(controls,'卸载',()=>confirmChange(row,'uninstall'));
+          }
+        }
+        if(!body.children.length)add(body,'p','ts-hint',search.value?'没有匹配的扩展':selected==='更新'?'已是最新版本':'暂无已安装扩展');
+      }
+      search.oninput=show;
+      show();
+    }
+    async function load(){
+      data=await api(path+'installed');
+      if(alive){note(status,'');render();}
+    }
+    run(load);
+    note(status,'正在加载…');
+  }
+
   function pluginSettings(name) {
-    if(name==='translate')return window.TmuxTranslation?.settings;
-    if(name==='muse')return window.TmuxMuseAccounts?.settings;
+    return window.TmuxExtensions?.settings?.(name);
   }
   function openPluginSettings(button) {
     const render=pluginSettings(button.dataset.configure);
@@ -2208,6 +2421,7 @@
     dialog.showModal();
     renderThemes();
     const prefs = api('/api/prefs');
+    prefs.then(data=>window.TmuxExtensions?.update(data.extensions)).catch(()=>{});
     loadSidebarPref(prefs);
     loadPreviewPref(prefs);
     loadInterfaceDefaults(prefs);
@@ -2374,6 +2588,7 @@
   $('ts-tunnel-start').addEventListener('click', () => toggleTunnel(true));
   $('ts-tunnel-stop').addEventListener('click', () => toggleTunnel(false));
   $('ts-tunnel-toggle').addEventListener('click', () => loadTunnel());
+    document.addEventListener('tmuxweb:extensions',renderThemes);
     $('ts-themes').addEventListener('click', event => {
       const button = event.target.closest('[data-theme]');
       if (button) chooseTheme(button.dataset.theme);
@@ -2455,6 +2670,8 @@
         if (button) copyBotField($(button.getAttribute('commandfor')));
       });
     }
+    $('ts-extensions').onclick=event=>navigation.openView(event.currentTarget,'扩展中心',extensionsView);
+    document.addEventListener('tmuxweb:extensions',()=>{if(dialog.open)renderThemes();});
     $('ts-plugins').addEventListener('click', event => {
       const config = event.target.closest('[data-configure]');
       if(config)return openPluginSettings(config);

@@ -1,0 +1,30 @@
+{
+  "manifestVersion": 1,
+  "id": "example.pine",
+  "version": "1.0.0",
+  "kind": "theme",
+  "name": "松林",
+  "description": "深色背景，薄荷色强调，适合夜间阅读对话。",
+  "license": "MIT",
+  "theme": {
+    "base": "dark",
+    "tokens": {
+      "page": "#101B1A",
+      "surface": "#172422",
+      "sidebar": "#12201E",
+      "card": "#1B2C29",
+      "cardHover": "#263C38",
+      "bubble": "#213633",
+      "line": "#374D49",
+      "lineStrong": "#77958F",
+      "ink": "#EDF8F5",
+      "muted": "#B1C8C2",
+      "accent": "#84E3C2",
+      "onAccent": "#10201D",
+      "success": "#96E9B1",
+      "warning": "#FFDA96",
+      "danger": "#FFAFA9",
+      "focus": "#99D9FF"
+    }
+  }
+}

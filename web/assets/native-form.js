@@ -65,11 +65,27 @@
     recheck.hidden = true;
     note.textContent = '已核对当前请求，选择已保留。请确认后提交。';
   }
-  recheck.onclick = () => {
-    if (!pane || busy || reading || !current || !paused) return;
+  let followup = null, retry = 0, retried = false;
+  function recheckNow() {
+    if (!pane || busy || reading || !(current ? paused : followup)) return;
     lastRead = 0;
-    void sync(pane, null, true, true, provider, access);
-  };
+    void sync(pane, followup, true, true, provider, access);
+  }
+  function retryFollowup() {
+    // A manual read may also hit the owner's 3s cache. Keep one timer per
+    // notice, even if the cached result described a previous, closed turn.
+    if (!followup || retried) return;
+    retried = true;
+    retry = setTimeout(() => {
+      if (!current && !completed && followup) recheckNow();
+    }, 3200);
+  }
+  function unmatched() {
+    status('尚未匹配本轮题目。可重新核对，也可在实时终端作答。');
+    recheck.hidden = false;
+    retryFollowup();
+  }
+  recheck.onclick = recheckNow;
   let pane = '', current = null, notice = '', epoch = 0, reading = false, busy = false;
   let provider = 'Hermes', access = '';
   let completed = '', draft = {}, lastRead = 0;
@@ -293,6 +309,11 @@
     const first = id !== pane || mode !== access || name !== provider && !current;
     access = mode;
     const key = signal?.revision || '';
+    if (first || key !== notice) {
+      clearTimeout(retry);
+      retried = false;
+    }
+    followup = signal?.source === 'codex_followup' ? signal : null;
     if (first) {
       ++epoch;
       provider = name;
@@ -311,8 +332,8 @@
       return;
     }
     const newNotice = key !== notice;
-    if (newNotice && key) {
-      completed = '';
+    if (newNotice) {
+      if (key) completed = '';
       if (reading && !busy) { ++epoch; reading = false; poll = true; }
     }
     notice = key;
@@ -327,6 +348,7 @@
       const result = await call('GET');
       if (version !== epoch || busy) return;
       if (result.status === 'open' && result.form?.revision && result.form?.questions?.length && !result.form.read_only) {
+        clearTimeout(retry);
         const forms = result.forms?.length ? result.forms : [result.form];
         const requested = target?.pane === id && target.revision;
         const next = forms.find(item => item.revision === (requested || current?.revision));
@@ -349,6 +371,16 @@
           }
         }
         if (requested) target = null;
+      } else if (provider === 'Codex' && result.status === 'closed' && result.reason === 'stale_question') {
+        retryFollowup();
+        if (current) storeDraft(current.revision, null);
+        current = target = null;
+        queue = [];
+        fields.replaceChildren();
+        chooser.hidden = form.hidden = recheck.hidden = box.hidden = true;
+        paused = false;
+        missingAt = 0;
+        markOpen('');
       } else if (current && result.status !== 'closed') {
         pause('暂时无法核对请求，选择已保留。连接恢复后会自动核对。', !missingAt);
       } else if (current && (!missingAt || Date.now() - missingAt < 3000)) {
@@ -360,12 +392,14 @@
         if (current) uncertain.delete(current.revision);
         current = null;
         if (signal?.source === 'codex_screen_notice') { box.hidden = true; markOpen(''); }
+        else if (followup) unmatched();
         else if (wasOpen || signal) status(wasOpen && result.status === 'closed' ? '本题已结束或已由其他设备处理' : '请在实时终端作答');
         else box.hidden = true;
       }
     } catch {
       if (version !== epoch || busy || completed) return;
       if (current) pause('读取中断，选择已保留。连接恢复后会自动核对。', !missingAt);
+      else if (followup) unmatched();
       else if (signal && signal.source !== 'codex_screen_notice') status('暂时无法核对题目，请查看实时终端');
     } finally {
       if (version === epoch) {

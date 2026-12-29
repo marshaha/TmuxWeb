@@ -173,6 +173,7 @@ class Courier:
 class Dsh(Plugin):
     def setup(self, ctx):
         self.loop = None
+        self.spawn = ctx.spawn
         self.numbers = ctx.services.home_store.ensure_numbers
         self.courier = Courier(self)
         self.host_label = ""
@@ -479,7 +480,7 @@ class Dsh(Plugin):
                         await self.catalog()
                     except HTTPException:
                         self.retry_after = time.monotonic() + 30
-                self.list_task = asyncio.create_task(refresh())
+                self.list_task = self.spawn(refresh())
             # Slow or unreachable gateways must not stall ordinary pane navigation.
             await asyncio.wait({self.list_task}, timeout=0.15)
         pending = self.list_task is not None and not self.list_task.done()

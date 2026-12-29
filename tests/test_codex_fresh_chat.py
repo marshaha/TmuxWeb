@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -86,6 +87,13 @@ esac
         self.addCleanup(child.wait)
         self.addCleanup(child.terminate)
         pid = str(child.pid)
+        # Under a single-core runner /proc/comm can briefly still name the
+        # Python parent after Popen returns. Wait for the fake writer itself.
+        deadline = time.monotonic() + 2
+        while (Path("/proc")/pid/"comm").read_text().strip() != "codex":
+            if time.monotonic() >= deadline:
+                self.fail("mock Codex process never became visible")
+            time.sleep(.01)
         pane = dict(id="%53", pane_pid=pid, provider="codex", command="codex", path="/work", title="Review")
         backend = tmux_web.TmuxBackend()
         with patch.dict(os.environ, HOME=str(self.home), TMUX_BIN=str(tmux), FAKE_PID=pid):

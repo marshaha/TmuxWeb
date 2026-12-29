@@ -78,7 +78,7 @@ def main():
                                        "  ← for agents · ? for shortcuts")
                 card = page.locator("#interaction-inline #prompt-card")
                 fallback = page.locator("#native-form")
-                expect(fallback).to_contain_text("请在实时终端作答", timeout=16000)
+                expect(fallback).to_contain_text("尚未匹配本轮题目", timeout=16000)
                 expect(fallback.get_by_role("radio")).to_have_count(0)
                 expect(card).to_be_hidden()
                 open_queue = fallback.get_by_role("button", name="展开实时终端")

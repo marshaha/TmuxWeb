@@ -343,3 +343,22 @@
 [data-screen="index"]:is([data-theme="momo"],[data-theme="studio"]) .composer .send:not(:disabled):not(.stop) {
   background:var(--accent);color:#fff;border-radius:var(--ui-pill);
 }
+
+/* Public themes supply colors only. The host owns selectors and hit testing. */
+:root[data-extension-theme] { color-scheme: light; }
+:root[data-extension-theme][data-theme=night] { color-scheme: dark; }
+:root[data-extension-theme] :is(.ts-dialog .ts-btn.primary,.composer .send:not(:disabled):not(.stop)) {
+  background:var(--accent);color:var(--on-accent);
+}
+:root[data-extension-theme] :focus-visible { outline-color:var(--focus); }
+
+/* Host-owned actions remain a single button per message. */
+:root[data-message-menu] [data-ext-menu]::after{content:" ▾"}
+dialog.message-menu{width:min(22rem,88vw);max-height:70dvh;padding:0;border:1px solid var(--line);
+  border-radius:20px;box-shadow:0 14px 48px #0003;color:var(--ink);background:var(--surface)}
+dialog.message-menu::backdrop{background:#0005}
+.message-menu>div{display:grid;gap:6px;padding:12px;grid-template-columns:minmax(0,1fr)}
+.message-menu button,.message-menu textarea{font:inherit;min-width:0;white-space:normal;overflow-wrap:anywhere;
+  padding:12px 10px;color:inherit;min-height:44px;border:0;border-radius:12px;background:var(--card)}
+.message-menu button:hover,.message-menu button:focus-visible{background:var(--card-hover);color:var(--accent)}
+.message-menu textarea{height:9rem}
