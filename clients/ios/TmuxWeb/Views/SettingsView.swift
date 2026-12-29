@@ -1,6 +1,48 @@
 import SwiftUI
 import UIKit
 
+/// Web settings tile palette (web/assets/settings.js):
+/// 25px colored rounded-square icon blocks, white glyph.
+enum SettingsTilePalette {
+    static let appearance = Color(hex: 0x8258DA)
+    static let session = Color(hex: 0x259E67)
+    static let host = Color(hex: 0x317BE0)
+    static let harness = Color(hex: 0x475266)
+    static let childNode = Color(hex: 0x128D9C)
+    static let publicAddress = Color(hex: 0x248CCA)
+    static let plugin = Color(hex: 0xD47C1C)
+    static let extBot = Color(hex: 0x605AD8)
+    static let mail = Color(hex: 0x2785DF)
+    static let password = Color(hex: 0x65768D)
+    static let importExport = Color(hex: 0x29956F)
+}
+
+/// Shared settings row label: colored rounded-square tile
+/// (25pt, white icon) + title, matching the Web console's
+/// settings menu. Every settings navigation row uses this.
+struct SettingsTileLabel: View {
+    let title: String
+    let systemImage: String
+    let color: Color
+    var emphasized = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(color)
+                Image(systemName: systemImage)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 25, height: 25)
+            Text(title)
+                .font(emphasized ? .body.weight(.semibold) : .body)
+                .foregroundStyle(.primary)
+        }
+    }
+}
+
 /// Server info, theme/layout prefs (synced via /api/prefs),
 /// password change, settings export, version-update banner,
 /// sign out. Sign-out POSTs /logout (best effort) then calls
@@ -36,7 +78,6 @@ struct SettingsView: View {
     @State private var error: String?
     @State private var notice: String?
     @State private var confirmingSignOut = false
-    @State private var showingChangePassword = false
     @State private var exportText: String?
     @State private var exporting = false
     @State private var busy = false
@@ -68,258 +109,19 @@ struct SettingsView: View {
                     }
                 }
             }
-            // Settings hierarchy (2026-12-27 定版): 主机与连接 /
-            // 插件与 Bot / 会话 / Agent 调用 / 系统, one entry
-            // per feature; 系统深度拆解 into these groups and
-            // each server's detail page.
-            AccountsSection()
-            Section("主机与连接") {
-                NavigationLink {
-                    AdminView(api: api, group: .hosts)
-                } label: {
-                    Label("主机 / 联邦 / 隧道",
-                          systemImage: "server.rack")
-                }
-                NavigationLink {
-                    ImportedChatsView(api: api)
-                } label: {
-                    Label("导入的分享",
-                          systemImage: "square.and.arrow.down")
-                }
-            }
-            Section("插件与 Bot") {
-                NavigationLink {
-                    AdminView(api: api, group: .plugins)
-                } label: {
-                    Label("插件 / 外部机器人 / 委派",
-                          systemImage: "puzzlepiece.extension")
-                }
-                NavigationLink {
-                    BotsView(api: api, hosts: [],
-                             onOpenPane: { onOpenPane?($0) })
-                } label: {
-                    Label("Bots", systemImage: "person.2")
-                }
-                NavigationLink {
-                    MuseAccountsView(api: api)
-                } label: {
-                    Label { Text("Muse 账号") } icon: { MuseLogoIcon(size: 18).equatable() }
-                }
-            }
-            Section("会话") {
-                NavigationLink {
-                    AdminView(api: api, group: .sessions)
-                } label: {
-                    Label("会话休眠 / 对话快照",
-                          systemImage: "moon.zzz")
-                }
-                NavigationLink {
-                    SharesView(api: api)
-                } label: {
-                    Label("分享链接", systemImage: "link")
-                }
-                NavigationLink {
-                    ShareGuestView(serverURL: api.config.baseURL)
-                } label: {
-                    Label("打开分享链接",
-                          systemImage: "link.badge.plus")
-                }
-            }
-            Section("Agent 调用") {
-                NavigationLink {
-                    AgentsView(api: api, paneId: nil)
-                } label: {
-                    Label("Agent 调用",
-                          systemImage: "arrow.triangle.branch")
-                }
-            }
-            Section("系统") {
-                NavigationLink {
-                    AdminDeepView(api: api, scope: .mail)
-                } label: {
-                    Label("邮件配置", systemImage: "envelope")
-                }
-                NavigationLink {
-                    LogFeedbackView(api: api)
-                } label: {
-                    Label("日志反馈",
-                          systemImage: "doc.text.magnifyingglass")
-                }
-                DisclosureGroup("服务器信息 / 版本") {
-                LabeledContent("地址", value: api.config.baseURL.absoluteString)
-                LabeledContent("凭据类型",
-                               value: api.config.usesToken ? "API token" : "登录密码")
-                LabeledContent("服务器版本", value: version ?? "…")
-                LabeledContent("App 版本", value: Self.appVersion)
-                if let release = settings?.release {
-                    LabeledContent("Release", value: release)
-                }
-                                if let hosts = settings?.hosts {
-                    LabeledContent("主机数", value: String(hosts))
-                }
-                if let source = settings?.passwordSource {
-                    LabeledContent("密码来源", value: source)
-                }
-                if let token = settings?.apiToken {
-                    LabeledContent("API token",
-                                   value: token ? "已配置" : "未配置")
-                }
-                if settings == nil && error == nil {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("加载中…").foregroundStyle(.secondary)
-                    }
-                }
-                }
-            }
-            Section {
-                Toggle("needs-you 推送", isOn: Binding(
-                    get: { PushManager.shared.isEnabled },
-                    set: { PushManager.shared.isEnabled = $0 }))
-                LabeledContent("状态", value: PushManager.shared.statusText)
-            } header: {
-                Text("推送通知")
-            } footer: {
-                Text("窗格等你回答时推送，点击通知直达该窗格。需要带推送权限的签名构建（TestFlight/开发者证书），侧载重签通常收不到。")
-            }
-            .task { await PushManager.shared.refreshStatus() }
-            Section {
+            // 通用 (Web settings top group): theme / layout /
+            // default interface / push, inline as before —
+            // regrouped, nothing removed.
+            Section("通用") {
+                SettingsTileLabel(
+                    title: "外观与侧栏", systemImage: "paintpalette.fill",
+                    color: SettingsTilePalette.appearance, emphasized: true)
                 themePicker
-            } header: {
-                Text("主题")
-            } footer: {
                 Text("与 Web 控制台共用同一偏好，切换会同步到服务器（/api/prefs）。")
-            }
-            Section {
-                ForEach(interfaceDefaults.catalog) { harness in
-                    InterfaceDefaultRow(
-                        harness: harness,
-                        mode: interfaceDefaults.mode(for: harness.id),
-                        disabled: !prefsLoaded
-                    ) { mode in
-                        interfaceDefaults = interfaceDefaults
-                            .setting(harness.id, to: mode)
-                        let json = interfaceDefaults.jsonString
-                        prefs["interface_defaults"] = json
-                        syncPrefs(["interface_defaults": json])
-                    }
-                    .equatable()
-                }
-                if !prefsLoaded {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("默认界面加载中…").foregroundStyle(.secondary)
-                    }
-                }
-            } header: {
-                Text("默认会话界面")
-            } footer: {
-                Text("新建会话默认使用的界面，与 Web 控制台共用同一偏好（/api/prefs 的 interface_defaults）。新建时可单次覆盖，不改变这里的默认。Hermes 的终端始终保留，只切换普通消息的发送方式。")
-            }
-            Section {
-                Toggle("性能探针（PerfProbe）", isOn: $perfProbe)
-                    .onChange(of: perfProbe) {
-                        PerfProbe.setEnabled(perfProbe)
-                    }
-            } header: {
-                Text("系统诊断")
-            } footer: {
-                Text("默认关闭。开启后每 10 秒把帧率直方图、卡顿、输入延迟、body 次数和内存写入日志（不记消息内容），复现卡顿后到「日志反馈」一键上传。")
-            }
-            Section {
-                Toggle("远程调试服务（tailnet）",
-                       isOn: $debugServerOn)
-                    .onChange(of: debugServerOn) {
-                        DebugServer.shared
-                            .setEnabled(debugServerOn)
-                        debugToken = DebugServer.token()
-                        debugCopied = false
-                        debugStatusTick += 1
-                    }
-                HStack {
-                    Text("监听端口")
-                    Spacer()
-                    TextField("8765", text: $debugPortText)
-                        .keyboardType(.numberPad)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 90)
-                    Button("应用") {
-                        if DebugServer.shared
-                            .setPort(debugPortText) {
-                            debugPortError = nil
-                            debugPortText = String(
-                                DebugServer.configuredPort)
-                        } else {
-                            debugPortError =
-                                "端口需为 1024–65535 的整数"
-                        }
-                        debugStatusTick += 1
-                    }
-                }
-                if let debugPortError {
-                    Text(debugPortError)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                }
-                LabeledContent("当前端口", value:
-                    "\(DebugServer.configuredPort)"
-                    + (DebugServer.shared.status.boundPort
-                        .map { "（监听中 \($0)）" }
-                        ?? (debugServerOn
-                            ? "（未监听）" : "（已关闭）")))
-                    .id(debugStatusTick)
-                if let err = DebugServer.shared.status.error,
-                   debugServerOn {
-                    Text(err)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .id(debugStatusTick)
-                }
-                LabeledContent("token 状态", value:
-                    debugToken == nil
-                        ? "未生成（开启时生成一次）"
-                        : "已保存 · 持久不变，主动轮换才换")
-                if debugToken != nil {
-                    LabeledContent("token 存储", value:
-                        DebugServer.tokenStorage
-                            .disclosure)
-                        .id(debugStatusTick)
-                }
-                if let created = DebugServer.tokenCreatedAt,
-                   debugToken != nil {
-                    LabeledContent("token 生成于", value:
-                        created.formatted(
-                            date: .abbreviated,
-                            time: .shortened))
-                }
-                if let debugToken {
-                    Text(debugToken)
-                        .font(.caption.monospaced())
-                        .textSelection(.enabled)
-                    HStack {
-                        Button(debugCopied ? "已复制" : "复制 token") {
-                            UIPasteboard.general.string =
-                                debugToken
-                            debugCopied = true
-                        }
-                        Spacer()
-                        Button("轮换 token",
-                               role: .destructive) {
-                            confirmingDebugRotate = true
-                        }
-                    }
-                } else {
-                    Button("生成 token") {
-                        debugToken =
-                            DebugServer.ensureToken()
-                    }
-                }
-            } header: {
-                Text("系统 · MCP 调试")
-            } footer: {
-                Text("默认关闭，每次启动 App 都回到关闭，需手动开启。开启后在本机所设端口（默认 8765，可改避冲突）提供只读调试接口（状态/日志/性能/网络/截图），仅接受 Tailscale tailnet 来源（100.64.0.0/10、fd7a:115c:a1e0::/48）且必须带上面的 Bearer token；局域网与公网来源一律拒绝。截图包含当前屏幕内容，只给可信的调试端。随时关闭开关即停监听、断开现有连接、终止在途请求，端口随即不可达。token 持久保存：优先 Keychain（首次解锁后可用）；侧载导致 Keychain 不可用时兜底 App 容器文件（CompleteUntilFirstUserAuthentication 保护等级、排除 iCloud/iTunes 备份，弱于 Keychain，上方「token 存储」明示当前实际位置）。开关/重启/升级都不刷新，只有主动轮换才换；轮换先清除旧兜底文件，旧 token 立即失效。MCP 客户端端口用 TMUXWEB_IOS_DEBUG_PORT 对齐。")
-            }
-            Section("布局与偏好") {
+                    .font(.caption).foregroundStyle(.secondary)
+                SettingsTileLabel(
+                    title: "布局与偏好", systemImage: "rectangle.3.group.fill",
+                    color: SettingsTilePalette.appearance, emphasized: true)
                 Picker("列表密度", selection: $densityRaw) {
                     ForEach(ListDensity.allCases) { d in
                         Text(d.rawValue).tag(d.rawValue)
@@ -431,12 +233,203 @@ struct SettingsView: View {
                         Text("偏好加载中…").foregroundStyle(.secondary)
                     }
                 }
+                SettingsTileLabel(
+                    title: "默认会话界面",
+                    systemImage: "bubble.left.and.bubble.right.fill",
+                    color: SettingsTilePalette.session, emphasized: true)
+                ForEach(interfaceDefaults.catalog) { harness in
+                    InterfaceDefaultRow(
+                        harness: harness,
+                        mode: interfaceDefaults.mode(for: harness.id),
+                        disabled: !prefsLoaded
+                    ) { mode in
+                        interfaceDefaults = interfaceDefaults
+                            .setting(harness.id, to: mode)
+                        let json = interfaceDefaults.jsonString
+                        prefs["interface_defaults"] = json
+                        syncPrefs(["interface_defaults": json])
+                    }
+                    .equatable()
+                }
+                if !prefsLoaded {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("默认界面加载中…").foregroundStyle(.secondary)
+                    }
+                }
+                Text("新建会话默认使用的界面，与 Web 控制台共用同一偏好（/api/prefs 的 interface_defaults）。新建时可单次覆盖，不改变这里的默认。Hermes 的终端始终保留，只切换普通消息的发送方式。")
+                    .font(.caption).foregroundStyle(.secondary)
+                SettingsTileLabel(
+                    title: "推送通知", systemImage: "bell.fill",
+                    color: SettingsTilePalette.mail, emphasized: true)
+                Toggle("needs-you 推送", isOn: Binding(
+                    get: { PushManager.shared.isEnabled },
+                    set: { PushManager.shared.isEnabled = $0 }))
+                    .task { await PushManager.shared.refreshStatus() }
+                LabeledContent("状态", value: PushManager.shared.statusText)
+                Text("窗格等你回答时推送，点击通知直达该窗格。需要带推送权限的签名构建（TestFlight/开发者证书），侧载重签通常收不到。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            // Settings hierarchy aligned with Web
+            // (web/assets/settings.js): 通用 / 主机与连接 /
+            // 插件与 Bot / 会话 / Agent 调用 / 系统, one entry
+            // per feature at Web granularity.
+            AccountsSection()
+            Section("主机与连接") {
+                NavigationLink {
+                    AdminView(api: api, group: .hosts,
+                              initialSection: .hosts)
+                } label: {
+                    SettingsTileLabel(
+                        title: "主机与直连",
+                        systemImage: "desktopcomputer",
+                        color: SettingsTilePalette.host)
+                }
+                NavigationLink {
+                    HarnessAdminView(api: api)
+                        .navigationTitle("Harness 管理")
+                        .navigationBarTitleDisplayMode(.inline)
+                } label: {
+                    SettingsTileLabel(
+                        title: "Harness 管理",
+                        systemImage: "terminal.fill",
+                        color: SettingsTilePalette.harness)
+                }
+                NavigationLink {
+                    AdminView(api: api, group: .hosts,
+                              initialSection: .federation)
+                } label: {
+                    SettingsTileLabel(
+                        title: "子节点接入",
+                        systemImage: "point.3.connected.trianglepath.dotted",
+                        color: SettingsTilePalette.childNode)
+                }
+                NavigationLink {
+                    AdminView(api: api, group: .hosts,
+                              initialSection: .tunnel)
+                } label: {
+                    SettingsTileLabel(
+                        title: "公网地址", systemImage: "globe",
+                        color: SettingsTilePalette.publicAddress)
+                }
+                NavigationLink {
+                    ImportedChatsView(api: api)
+                } label: {
+                    SettingsTileLabel(
+                        title: "导入的分享",
+                        systemImage: "square.and.arrow.down",
+                        color: SettingsTilePalette.importExport)
+                }
+            }
+            Section("插件与 Bot") {
+                NavigationLink {
+                    AdminView(api: api, group: .plugins,
+                              initialSection: .plugins)
+                } label: {
+                    SettingsTileLabel(
+                        title: "插件",
+                        systemImage: "puzzlepiece.extension.fill",
+                        color: SettingsTilePalette.plugin)
+                }
+                NavigationLink {
+                    AdminView(api: api, group: .plugins,
+                              initialSection: .extBots)
+                } label: {
+                    SettingsTileLabel(
+                        title: "外部机器人", systemImage: "cpu.fill",
+                        color: SettingsTilePalette.extBot)
+                }
+                NavigationLink {
+                    AdminView(api: api, group: .plugins,
+                              initialSection: .relay)
+                } label: {
+                    SettingsTileLabel(
+                        title: "委派",
+                        systemImage: "arrow.left.arrow.right",
+                        color: SettingsTilePalette.extBot)
+                }
+                // Web puts 邮件通知 in 插件与 Bot, not 系统.
+                NavigationLink {
+                    AdminDeepView(api: api, scope: .mail)
+                } label: {
+                    SettingsTileLabel(
+                        title: "邮件通知", systemImage: "envelope.fill",
+                        color: SettingsTilePalette.mail)
+                }
+                NavigationLink {
+                    BotsView(api: api, hosts: [],
+                             onOpenPane: { onOpenPane?($0) })
+                } label: {
+                    SettingsTileLabel(
+                        title: "Bots", systemImage: "person.2.fill",
+                        color: SettingsTilePalette.extBot)
+                }
+                NavigationLink {
+                    MuseAccountsView(api: api)
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(SettingsTilePalette.plugin)
+                            MuseLogoIcon(size: 16).equatable()
+                        }
+                        .frame(width: 25, height: 25)
+                        Text("Muse 账号").foregroundStyle(.primary)
+                    }
+                }
+            }
+            Section("会话") {
+                NavigationLink {
+                    AdminView(api: api, group: .sessions)
+                } label: {
+                    SettingsTileLabel(
+                        title: "会话休眠 / 对话快照",
+                        systemImage: "moon.zzz.fill",
+                        color: SettingsTilePalette.session)
+                }
+                NavigationLink {
+                    SharesView(api: api)
+                } label: {
+                    SettingsTileLabel(
+                        title: "分享链接", systemImage: "link",
+                        color: SettingsTilePalette.session)
+                }
+                NavigationLink {
+                    ShareGuestView(serverURL: api.config.baseURL)
+                } label: {
+                    SettingsTileLabel(
+                        title: "打开分享链接",
+                        systemImage: "link.badge.plus",
+                        color: SettingsTilePalette.session)
+                }
+            }
+            Section("Agent 调用") {
+                NavigationLink {
+                    AgentsView(api: api, paneId: nil)
+                } label: {
+                    SettingsTileLabel(
+                        title: "Agent 调用",
+                        systemImage: "arrow.triangle.branch",
+                        color: SettingsTilePalette.harness)
+                }
             }
             Section {
-                Text("账号与数据").font(.headline)
-                Button("修改登录密码") { showingChangePassword = true }
-                Button(exporting ? "导出中…" : "导出设置 JSON") {
+                NavigationLink {
+                    ChangePasswordView(api: api) {
+                        notice = "密码已修改，其他设备需重新登录"
+                    }
+                } label: {
+                    SettingsTileLabel(
+                        title: "修改密码", systemImage: "lock.fill",
+                        color: SettingsTilePalette.password)
+                }
+                Button {
                     exportSettings()
+                } label: {
+                    SettingsTileLabel(
+                        title: exporting ? "导出中…" : "导出设置 JSON",
+                        systemImage: "arrow.up.arrow.down",
+                        color: SettingsTilePalette.importExport)
                 }
                 .disabled(exporting)
                 if let exportText {
@@ -455,8 +448,152 @@ struct SettingsView: View {
                         Label("复制导出 JSON", systemImage: "doc.on.doc")
                     }
                 }
+                NavigationLink {
+                    LogFeedbackView(api: api)
+                } label: {
+                    SettingsTileLabel(
+                        title: "日志反馈",
+                        systemImage: "doc.text.magnifyingglass",
+                        color: SettingsTilePalette.password)
+                }
+                DisclosureGroup {
+                LabeledContent("地址", value: api.config.baseURL.absoluteString)
+                LabeledContent("凭据类型",
+                               value: api.config.usesToken ? "API token" : "登录密码")
+                LabeledContent("服务器版本", value: version ?? "…")
+                LabeledContent("App 版本", value: Self.appVersion)
+                if let release = settings?.release {
+                    LabeledContent("Release", value: release)
+                }
+                                if let hosts = settings?.hosts {
+                    LabeledContent("主机数", value: String(hosts))
+                }
+                if let source = settings?.passwordSource {
+                    LabeledContent("密码来源", value: source)
+                }
+                if let token = settings?.apiToken {
+                    LabeledContent("API token",
+                                   value: token ? "已配置" : "未配置")
+                }
+                if settings == nil && error == nil {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("加载中…").foregroundStyle(.secondary)
+                    }
+                }
+                } label: {
+                    SettingsTileLabel(
+                        title: "服务器信息 / 版本",
+                        systemImage: "info.circle.fill",
+                        color: SettingsTilePalette.password)
+                }
+            } header: {
+                Text("系统")
             } footer: {
                 Text("导出包含主机凭据明文，请妥善保管。Web 端导出时会先加密；加密导入在 iOS 上暂未实现，请在 Web 控制台导入。")
+            }
+            Section {
+                Toggle("性能探针（PerfProbe）", isOn: $perfProbe)
+                    .onChange(of: perfProbe) {
+                        PerfProbe.setEnabled(perfProbe)
+                    }
+            } header: {
+                Text("系统诊断")
+            } footer: {
+                Text("默认关闭。开启后每 10 秒把帧率直方图、卡顿、输入延迟、body 次数和内存写入日志（不记消息内容），复现卡顿后到「日志反馈」一键上传。")
+            }
+            Section {
+                Toggle("远程调试服务（tailnet）",
+                       isOn: $debugServerOn)
+                    .onChange(of: debugServerOn) {
+                        DebugServer.shared
+                            .setEnabled(debugServerOn)
+                        debugToken = DebugServer.token()
+                        debugCopied = false
+                        debugStatusTick += 1
+                    }
+                HStack {
+                    Text("监听端口")
+                    Spacer()
+                    TextField("8765", text: $debugPortText)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 90)
+                    Button("应用") {
+                        if DebugServer.shared
+                            .setPort(debugPortText) {
+                            debugPortError = nil
+                            debugPortText = String(
+                                DebugServer.configuredPort)
+                        } else {
+                            debugPortError =
+                                "端口需为 1024–65535 的整数"
+                        }
+                        debugStatusTick += 1
+                    }
+                }
+                if let debugPortError {
+                    Text(debugPortError)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+                LabeledContent("当前端口", value:
+                    "\(DebugServer.configuredPort)"
+                    + (DebugServer.shared.status.boundPort
+                        .map { "（监听中 \($0)）" }
+                        ?? (debugServerOn
+                            ? "（未监听）" : "（已关闭）")))
+                    .id(debugStatusTick)
+                if let err = DebugServer.shared.status.error,
+                   debugServerOn {
+                    Text(err)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .id(debugStatusTick)
+                }
+                LabeledContent("token 状态", value:
+                    debugToken == nil
+                        ? "未生成（开启时生成一次）"
+                        : "已保存 · 持久不变，主动轮换才换")
+                if debugToken != nil {
+                    LabeledContent("token 存储", value:
+                        DebugServer.tokenStorage
+                            .disclosure)
+                        .id(debugStatusTick)
+                }
+                if let created = DebugServer.tokenCreatedAt,
+                   debugToken != nil {
+                    LabeledContent("token 生成于", value:
+                        created.formatted(
+                            date: .abbreviated,
+                            time: .shortened))
+                }
+                if let debugToken {
+                    Text(debugToken)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                    HStack {
+                        Button(debugCopied ? "已复制" : "复制 token") {
+                            UIPasteboard.general.string =
+                                debugToken
+                            debugCopied = true
+                        }
+                        Spacer()
+                        Button("轮换 token",
+                               role: .destructive) {
+                            confirmingDebugRotate = true
+                        }
+                    }
+                } else {
+                    Button("生成 token") {
+                        debugToken =
+                            DebugServer.ensureToken()
+                    }
+                }
+            } header: {
+                Text("系统 · MCP 调试")
+            } footer: {
+                Text("默认关闭，每次启动 App 都回到关闭，需手动开启。开启后在本机所设端口（默认 8765，可改避冲突）提供只读调试接口（状态/日志/性能/网络/截图），仅接受 Tailscale tailnet 来源（100.64.0.0/10、fd7a:115c:a1e0::/48）且必须带上面的 Bearer token；局域网与公网来源一律拒绝。截图包含当前屏幕内容，只给可信的调试端。随时关闭开关即停监听、断开现有连接、终止在途请求，端口随即不可达。token 持久保存：优先 Keychain（首次解锁后可用）；侧载导致 Keychain 不可用时兜底 App 容器文件（CompleteUntilFirstUserAuthentication 保护等级、排除 iCloud/iTunes 备份，弱于 Keychain，上方「token 存储」明示当前实际位置）。开关/重启/升级都不刷新，只有主动轮换才换；轮换先清除旧兜底文件，旧 token 立即失效。MCP 客户端端口用 TMUXWEB_IOS_DEBUG_PORT 对齐。")
             }
             if let notice {
                 Section { Text(notice).foregroundStyle(.green) }
@@ -469,6 +606,8 @@ struct SettingsView: View {
                     confirmingSignOut = true
                 } label: {
                     Text(busy ? "退出中…" : "退出登录")
+                        .frame(maxWidth: .infinity)
+                        .multilineTextAlignment(.center)
                 }
                 .disabled(busy)
             } footer: {
@@ -499,12 +638,6 @@ struct SettingsView: View {
                             titleVisibility: .visible) {
             Button("退出登录", role: .destructive) { signOut() }
             Button("取消", role: .cancel) {}
-        }
-        .sheet(isPresented: $showingChangePassword) {
-            ChangePasswordView(api: api) {
-                notice = "密码已修改，其他设备需重新登录"
-            }
-            .presentationDetents([.large])
         }
         .refreshable { await load() }
         .task { await load() }
@@ -718,10 +851,9 @@ private struct ChangePasswordView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    SecureField("当前密码", text: $current)
+        Form {
+            Section {
+                SecureField("当前密码", text: $current)
                     SecureField("新密码（至少 6 位）", text: $next)
                     SecureField("再次输入新密码", text: $confirm)
                 } footer: {
@@ -746,15 +878,11 @@ private struct ChangePasswordView: View {
             .navigationTitle("修改登录密码")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(busy ? "修改中…" : "修改") { change() }
                         .disabled(busy || !valid)
                 }
             }
-        }
     }
 
     private func change() {
