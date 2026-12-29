@@ -146,6 +146,11 @@ extension Notification.Name {
     /// landscape tab strip above Chat); userInfo["tabs"].
     static let workspaceTabsChanged =
         Notification.Name("workspaceTabsChanged")
+    /// Host inventory changed out of band (plugin toggled,
+    /// plugin account added/renamed/deleted/logged in):
+    /// the sidebar reloads /api/hosts at once instead of
+    /// waiting out the 20s poll.
+    static let hostsChanged = Notification.Name("hostsChanged")
 }
 
 struct RootView: View {
@@ -2475,6 +2480,13 @@ struct PaneListView: View {
                    ids != tabs {
                     tabs = ids
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(
+                for: .hostsChanged)) { _ in
+                // Plugin toggled / plugin account changed:
+                // reload now so its host rows appear or
+                // vanish immediately, not at the next poll.
+                Task { await load() }
             }
     }
 

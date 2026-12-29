@@ -1040,17 +1040,26 @@ private struct PluginsAdminView: View {
             ForEach(plugins) { plugin in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
+                        // One line, never mid-word wrap: with
+                        // version + 官方 + gear + toggle on the
+                        // row, "WorkBuddy" used to break its
+                        // trailing "y" onto a second line.
                         Text(plugin.displayName ?? plugin.name)
                             .fontWeight(.medium)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .layoutPriority(1)
                         if let v = plugin.version {
                             Text(v).font(.caption2).foregroundStyle(.secondary)
+                                .fixedSize()
                         }
                         if plugin.firstParty == true {
                             Text("官方").font(.caption2)
                                 .padding(.horizontal, 5).padding(.vertical, 1)
                                 .background(.quaternary, in: Capsule())
+                                .fixedSize()
                         }
-                        Spacer()
+                        Spacer(minLength: 4)
                         // Embedded native settings: the plugin
                         // declares [settings] native in its
                         // manifest; the gear pushes that page.
@@ -1060,6 +1069,10 @@ private struct PluginsAdminView: View {
                                                    plugin: plugin)
                             } label: { Image(systemName: "gearshape") }
                             .disabled(plugin.enabled != true)
+                            // The gear is the affordance; the
+                            // list chevron only steals width
+                            // from the plugin name.
+                            .navigationLinkIndicatorVisibility(.hidden)
                             .accessibilityLabel(
                                 "\(plugin.settings?.title ?? plugin.displayName ?? plugin.name)设置")
                         }
@@ -1091,8 +1104,18 @@ private struct PluginsAdminView: View {
 
     private func toggle(_ plugin: PluginRow, _ on: Bool) {
         Task {
-            do { try await api.setPlugin(name: plugin.name, enabled: on) }
-            catch { self.error = error.localizedDescription }
+            do {
+                try await api.setPlugin(name: plugin.name, enabled: on)
+                AppLog.log("plugins",
+                           "\(plugin.name) \(on ? "enabled" : "disabled")")
+                // The sidebar host list must reflect the
+                // switch at once (a disabled chat plugin's
+                // account rows vanish, an enabled one's
+                // appear) — not at the next 20s poll, and
+                // never only after an app restart.
+                NotificationCenter.default.post(
+                    name: .hostsChanged, object: nil)
+            } catch { self.error = error.localizedDescription }
             await load()
         }
     }
