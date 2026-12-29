@@ -10,7 +10,7 @@ import html
 import os
 import random
 import re
-import time
+import uuid
 
 import httpx
 
@@ -23,11 +23,11 @@ CODES = {
     "google": {"en": "en", "zh": "zh-CN"},
     "google2": {"en": "en", "zh": "zh-CN"},
     "yandexfree": {"en": "en", "zh": "zh"},
-    "deeplfree": {"en": "EN", "zh": "ZH"},
+    "deeplfree": {"en": "en-US", "zh": "zh-Hans"},
 }
 SOURCE = {  # auto-detect marker per provider
     "microsoft": "", "google": "auto", "google2": "auto",
-    "yandexfree": "", "deeplfree": "auto",
+    "yandexfree": "", "deeplfree": "",
 }
 GOOGLE2_KEY = os.environ.get("TMUXWEB_TRANSLATE_GOOGLE2_KEY", "AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520")
 
@@ -55,25 +55,25 @@ def _request(provider, text, target):
         return "POST", "https://translate.yandex.net/api/v1/tr.json/translate", {
             "params": {"id": f"{ident}-0-0", "srv": "android",
                        "source_lang": src, "target_lang": to, "text": text}}
-    # deeplfree: JSON-RPC with the iCount timestamp alignment KISS uses.
-    i_count = text.count("i") + 1
-    stamp = int(time.time() * 1000)
-    stamp += i_count - (stamp % i_count)
-    body = {"jsonrpc": "2.0", "method": "LMT_handle_texts", "params": {
-        "splitting": "newlines",
-        "lang": {"target_lang": to, "source_lang_user_selected": src},
-        "commonJobParams": {"wasSpoken": False, "transcribe_as": "",
-                            **({"regionalVariant": "zh-Hans"} if target == "zh" else {})},
-        "id": random.randint(100000000, 999999999), "timestamp": stamp,
-        "texts": [{"text": text, "requestAlternatives": 3}]}}
-    return "POST", "https://www2.deepl.com/jsonrpc", {
+    # deeplfree: oneshot endpoint the official Chrome extension / iOS app use
+    # for stateless translation (OwO-Network/DLX #217). The legacy
+    # www2.deepl.com/jsonrpc iOS 2.9.1 disguise (KISS) now returns a
+    # forced-upgrade notice; oneshot is anonymous with Authorization: None.
+    body = {"text": [text], "target_lang": to, "usage_type": "Translate",
+            "app_information": {"os": "brex_macOS",
+                                "os_version": "brex_chrome_120.0.0.0",
+                                "app_version": "1.86.0",
+                                "app_build": "chrome_web_store",
+                                "instance_id": str(uuid.uuid4())}}
+    return "POST", "https://oneshot-free.www.deepl.com/v1/translate", {
         "json": body,
-        "headers": {"Content-Type": "application/json", "Accept": "*/*",
-                    "x-app-os-name": "iOS", "x-app-os-version": "16.3.0",
+        "headers": {"Content-Type": "application/json",
+                    "Authorization": "None",
+                    "Origin": "chrome-extension://cofdbpoegempjloogbagkncekinflcnj",
                     "Accept-Language": "en-US,en;q=0.9",
-                    "x-app-device": "iPhone13,2",
-                    "User-Agent": "DeepL-iOS/2.9.1 iOS 16.3.0 (iPhone13,2)",
-                    "x-app-build": "510265", "x-app-version": "2.9.1"}}
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                  "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                  "Chrome/120.0.0.0 Safari/537.36"}}
 
 
 def _parse(provider, data):
@@ -87,7 +87,7 @@ def _parse(provider, data):
         return html.unescape(raw)
     if provider == "yandexfree":
         return data["text"][0]
-    text = " ".join(t["text"] for t in data["result"]["texts"])
+    text = " ".join(t["text"] for t in data["translations"])
     if "older version of DeepL" in text:  # forced-upgrade notice, not a translation
         raise ValueError("deeplfree upgrade required")
     return text
