@@ -30,7 +30,7 @@ class NotLoggedIn(RuntimeError):
 
     code = "not_logged_in"
 
-    def __init__(self, message="WorkBuddy 未登录（或登录已过期），请在插件页面导入 cookie"):
+    def __init__(self, message="WorkBuddy 未登录（或登录已过期），请在设置里导入 cookie"):
         super().__init__(message)
         self.message = message
 

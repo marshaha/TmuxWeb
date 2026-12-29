@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.212.5
+
+- 删除旧 WorkBuddy 浏览器方案残留：侧边栏插件页按钮与静态页、截图/输入转发与 worker 重启路由全部移除，登录只走设置齿轮（Headless/cookie），任务只在主机列表出现；robo 旧 Kasm Chrome 服务与浏览器 profile 一并清理。
+
 ## 0.212.4
 
 - 修 GitHub CI 7 例：python-multipart 进 requirements（WorkBuddy 附件上传 request.form() 缺它即崩）；iOS Keychain 用 canImport(Security) 平台门控、非 Apple 平台内存兜底，纯逻辑用例可在 Linux swiftc 编译运行，debug 用例编译清单补齐 WidgetLogic/Keychain/AccountProfiles；codex 新会话测试子进程改 prctl 改名（复制 sleep 在多调用 coreutils 上以 unknown program 'codex' 立即退出）。

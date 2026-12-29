@@ -2,8 +2,7 @@
 
 把在线版 WorkBuddy（workbuddy.ai）接进 TmuxWeb：**零浏览器、零常驻
 子进程**。任务/对话/模型/附件全部走站内 REST + ACP（`wb_http.py`，
-插件进程内线程池执行），侧边栏「WorkBuddy」按钮打开插件页面，任务
-同时作为 chat 会话出现在主机列表里，可在控制台 Chat 里打开、发送、
+插件进程内线程池执行），任务作为 chat 会话出现在主机列表里，可在控制台 Chat 里打开、发送、
 切模型、改名、归档，也能被 relay 用 `#编号` 寻址。
 
 为什么不用官方 Open API：云端任务 API 需要开放平台的 Buddy/硬件应用
@@ -24,7 +23,7 @@ ACP 通道是更好的长期形态，这个插件的 API 形状（任务/消息/
 headless 登录走官方桌面端/CLI 同款的 state 轮询授权（和 Muse 的
 headless 登录同形：服务端发起、用户确认一次、凭据自动落盘）：
 
-1. 插件页面 →「登录」→「Headless 登录」，生成授权链接；
+1. 设置 → 插件 → WorkBuddy 齿轮 →「Headless 登录」，生成授权链接；
 2. 在你自己的浏览器打开链接，用平常的方式（Google 等）完成登录；
 3. 服务端轮询拿到 Bearer token，先探活 `/console/account`，通过才
    存进插件数据目录 `token.json`（0600、原子写），之后到期自动
@@ -36,15 +35,15 @@ token 值绝不进日志/响应（status 只报过期时间与 auth_mode）。
 内存，authUrl 只认 workbuddy 域名。
 
 兜底仍可导入 cookie：自己已登录的 Chrome 装 Cookie-Editor 扩展，
-打开 workbuddy.ai → Export → 插件页面粘贴导入。只接受
+打开 workbuddy.ai → Export → 设置里粘贴导入。只接受
 workbuddy.ai / workbuddy.cn 域名的 cookie，存 `cookies.json`
 （0600）。每次站内 REST 响应的 `Set-Cookie` 合并落盘保鲜；网关
 session 过期但 Keycloak SSO cookie 还活着时，GET 请求会跟随 302
 续期链逐跳收集新 session 自动换新。有可用 token 时优先 token，
 失效自动回退 cookie。
 
-旧的截图/输入转发接口保留路由但返回 501；旧「重启」路由保留，
-语义改为清连接/模型缓存（页面按钮叫「重置连接」）。
+旧浏览器方案已删除：无侧边栏插件页、无截图/输入转发、无 worker
+重启路由，robo 上旧 Kasm Chrome 服务与浏览器 profile 一并清理。
 
 ## 配置（可选）
 
@@ -60,10 +59,10 @@ session 过期但 Keycloak SSO cookie 还活着时，GET 请求会跟随 302
 }
 ```
 
-- `model`：默认模型显示名（页面上切换后存 `model.txt`，优先于此项）。
+- `model`：默认模型显示名（切换后存 `model.txt`，优先于此项）。
   每次发送前确认/切换到这个模型，切不过去报错不发送，避免默认模型
   漂移烧积分。注意免费模型可能是限时免费，过期后换一个。
-- `max_upload_mb` / `max_files`：插件页 multipart 上传上限。
+- `max_upload_mb` / `max_files`：multipart 上传上限。
 - `base_url`：状态里展示的入口 URL，只允许 workbuddy.ai / .cn 域名。
 - `data_dir`：覆盖数据目录（默认插件数据目录；测试用）。
 - `cookie_domains`：额外允许的 cookie 域名（测试用，生产不要设）。
