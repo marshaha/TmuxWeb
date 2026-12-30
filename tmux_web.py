@@ -3,6 +3,11 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import base64
+import dataclasses
+import datetime
+import decimal
+import enum
+import uuid
 import copy
 import hashlib
 import hmac
@@ -99,6 +104,49 @@ from remote_hosts import (AUTH_TYPES, FIELD_SEPARATOR, cursor_frame_args, screen
                           validate_private_key_text, script_report)
 
 LOGGER = logging.getLogger("tmux_web")
+
+
+def _plain_json_default(value):
+    """The few non-plain types a transcript/hosts payload can still carry.
+
+    Everything else falls back to ``str`` — the same last resort the widget
+    digest already uses — so a stray object degrades to text instead of
+    failing the whole poll.
+    """
+    if isinstance(value, (set, frozenset)):
+        return list(value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, decimal.Decimal):
+        return float(value)
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, enum.Enum):
+        return value.value
+    if isinstance(value, bytes):
+        return value.decode(errors="replace")
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    return str(value)
+
+
+class PlainJSONResponse(JSONResponse):
+    """JSON for payloads that are already plain dicts/lists.
+
+    Returning a dict from a FastAPI route runs ``jsonable_encoder`` over
+    every node first: on a 500-message transcript (or a 60-pane hosts
+    snapshot) that walk costs as much as the read itself, on the event
+    loop, once per reader. These payloads are built from JSON-shaped
+    data, so render them directly and keep the encoder out of the poll.
+    """
+
+    def render(self, content) -> bytes:
+        return json.dumps(content, ensure_ascii=False, allow_nan=False,
+                          separators=(",", ":"), default=_plain_json_default).encode()
 
 
 def sanitized_error_detail(exc: BaseException) -> str:
@@ -4829,7 +4877,7 @@ def create_app(
             if str(exc) == "this session has no messages yet":
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-        return without_step_previews(payload)
+        return PlainJSONResponse(without_step_previews(payload))
 
     # ---- 子节点的读写：发按键（input 作用域）和文件（files 作用域）-----------
     FED_FILE_LIMIT = 512 * 1024 * 1024
@@ -6658,9 +6706,9 @@ def create_app(
                 data = await refresh_one_host(host, data)
             if data is None or (not (refresh and host) and time.time() - hosts_snapshot["at"] >= hosts_snapshot["ttl"]):
                 data = await asyncio.shield(hosts_refresh())
-            return {"hosts": [{k: h.get(k) for k in ("id", "status", "listing_state")}
-                              for h in data["hosts"]]}
-        return await hosts_payload(refresh, host)
+            return PlainJSONResponse({"hosts": [{k: h.get(k) for k in ("id", "status", "listing_state")}
+                                                for h in data["hosts"]]})
+        return PlainJSONResponse(await hosts_payload(refresh, host))
 
     async def hosts_payload(refresh=0, host=""):
         with_chats = manager.with_chat_sessions
@@ -9262,12 +9310,12 @@ def create_app(
                             outcome = await wait_for_pane_transcript(pane_id, pane, hit, wait_seconds)
                             waited = True
                             if outcome in ("waiting_flipped", "timeout"):
-                                return unchanged_stub(pane, hit, hit["signature"], long_poll=True,
-                                                      resend=resend_state)
+                                return PlainJSONResponse(unchanged_stub(pane, hit, hit["signature"], long_poll=True,
+                                                      resend=resend_state))
                             # "changed": fall through to the full read below
                         else:
-                            return unchanged_stub(pane, hit, sig or hit["signature"],
-                                                  resend=resend_state)
+                            return PlainJSONResponse(unchanged_stub(pane, hit, sig or hit["signature"],
+                                                  resend=resend_state))
         try:
             data = await read_pane_transcript(pane_id, pane, limit, bool(refresh), target=(transport, actual))
             if request.scope.get("tmuxweb.share"):
@@ -9346,7 +9394,7 @@ def create_app(
                 # would make the browser ask again at once, in a tight loop.
                 if held and waited:
                     stub["long_poll"] = True
-                return stub
+                return PlainJSONResponse(stub)
             same_routes = sig.startswith(route_tag) if route_tag else not sig.startswith("relay-")
             # Widgets changed on an existing row: an incremental
             # slice after the anchor would not carry the updated
@@ -9368,7 +9416,7 @@ def create_app(
                             incremental["resend"] = resend_state
                         if held:
                             incremental["long_poll"] = True
-                        return incremental
+                        return PlainJSONResponse(incremental)
                     if not sig:
                         stub = {key: data.get(key) for key in ("waiting", "waiting_since", "has_more")}
                         for field in ("open_questions", "async_question_record"):
@@ -9379,7 +9427,7 @@ def create_app(
                             stub["resend"] = resend_state
                         if held and waited:
                             stub["long_poll"] = True
-                        return stub
+                        return PlainJSONResponse(stub)
                 # anchor not in the current window (rotation, or older than the
                 # limit): fall through to the full list below
             # The sender receipt is local to this console, including for federated panes.
@@ -9395,7 +9443,7 @@ def create_app(
                 data["resend"] = resend_state
             if held:
                 data["long_poll"] = True
-            return data
+            return PlainJSONResponse(data)
         except HTTPException:
             raise
         except (TmuxError, RuntimeError, ValueError) as exc:
@@ -12749,7 +12797,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=f"每批最多查询 {limit} 个会话")
         snapshot = hosts_snapshot["value"]
         if not snapshot and not cached_only:
-            snapshot = await list_hosts(request)
+            snapshot = await hosts_payload()
         hosts = (snapshot or {}).get("hosts", [])
         panes = {p["id"]: (p, host) for host in hosts for p in host.get("panes", [])}
         next_routes = {}
