@@ -12,7 +12,11 @@ reachable from any machine. The agent gets four tools:
 Environment:
 
     TMUXWEB_URL    http://127.0.0.1:8787 by default
-    TMUXWEB_TOKEN  the server's TMUX_WEB_API_TOKEN (required)
+    TMUXWEB_TOKEN  the server's TMUX_WEB_API_TOKEN (required for the
+                   general relay tools; optional when only a twroom_
+                   room grant is configured -- grant-only stdio then
+                   exposes exactly the eight room tools plus
+                   grant-scoped create_session)
     TMUXWEB_ROOM_GRANT  optional twroom_ room grant issued by the human
                    owner for this pane; enables the eight room tools and
                    grant-scoped create_session.  It is sent as a header,
@@ -195,7 +199,10 @@ def room_schemas(caller=None, required=False):
             "name": {"type": "string", "minLength": 1, "maxLength": 120},
             "topic": {"type": "string", "maxLength": 500},
             "members": {"type": "array", "items": target, "maxItems": 31},
-            "project_name": {"type": "string", "maxLength": 120},
+            "project_name": {"type": "string", "maxLength": 120,
+                             "description": "refused for agents: project "
+                                            "membership needs explicit "
+                                            "owner authorization"},
         },
         "join_room": {"room": room},
         "leave_room": {"room": room},
@@ -214,6 +221,12 @@ def room_schemas(caller=None, required=False):
             "room": room,
             "after_seq": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+            "latest": {"type": "boolean",
+                       "description": "bounded newest page instead of after_seq"},
+            "before_seq": {"type": "integer", "minimum": 1},
+            "seqs": {"type": "array", "items": {"type": "integer"},
+                     "maxItems": 500,
+                     "description": "re-read specific seqs (delivery refresh)"},
         },
     }
     need = {
@@ -474,8 +487,12 @@ class RelayTools:
         panes = result.get("panes") or []
         pane_id = panes[0].get("id") if panes else None
         number = panes[0].get("number") if panes else None
-        if pane_id and not number:
+        if pane_id and not number and not (
+                grant and not (os.environ.get("TMUXWEB_TOKEN")
+                               or os.environ.get("TMUX_WEB_API_TOKEN"))):
             # 新会话的编号在 peers 里分配，顺手带回去，方便 agent 之间用 #N 指代
+            # (grant-only stdio has no token for /api/relay/peers; the
+            # create response already carries number/handle)
             try:
                 for peer in request("/api/relay/peers").get("peers", []):
                     if peer.get("id") == pane_id:
@@ -491,8 +508,11 @@ class RelayTools:
             "command": session.get("command", ""),
             "pane": pane_id,
             "number": number,
-            "handle": f"#{number}" if number else pane_id,
+            "handle": (panes[0].get("handle") if panes else None)
+            or (f"#{number}" if number else pane_id),
             "duplicate": bool(result.get("duplicate")),
+            **({"idempotency_key": result["idempotency_key"]}
+               if result.get("idempotency_key") else {}),
         }
 
     def kill_session(self, arguments: dict) -> dict:
@@ -769,6 +789,15 @@ class RelayTools:
         return value
 
     def dispatch(self, name: str, arguments: dict) -> Any:
+        grant = os.environ.get("TMUXWEB_ROOM_GRANT") or ""
+        has_token = bool(os.environ.get("TMUXWEB_TOKEN")
+                         or os.environ.get("TMUX_WEB_API_TOKEN"))
+        if grant and not has_token and name not in ROOM_TOOLS \
+                and name != "create_session":
+            raise ValueError(
+                "grant-only stdio permits exactly the eight room tools "
+                "plus grant-scoped create_session; configure "
+                "TMUXWEB_TOKEN for the general relay tools")
         if name in ROOM_TOOLS:
             grant = os.environ.get("TMUXWEB_ROOM_GRANT") or ""
             if not grant:
@@ -1181,6 +1210,21 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
 _TOOL_SCHEMAS: list[dict] = tool_schemas()
 
 
+def grant_tool_schemas() -> list[dict]:
+    """Pure twroom_ surface: exactly the eight room-specific tools
+    plus the existing create_session (joined owner/coordinator with
+    the create_harness op only; enforced server-side)."""
+    create = next(schema for schema in tool_schemas(shared=False)
+                  if schema["name"] == "create_session")
+    create = dict(create, description=(
+        "Create a harness session for this room (joined owner/"
+        "coordinator with the create_harness grant op only), then "
+        "room_invite it. Room harness limits apply; agent_args/"
+        "full_access/trust_workspace/bot_name are refused. Reuse "
+        "idempotency_key on retry."))
+    return room_schemas() + [create]
+
+
 # The three tools the server also runs in-process (PR #46) report REST
 # failures with the HTTP status prefixed ("409: ..."); the other tools
 # report the bare message. This mirrors tmux_web.py's mcp_http_error,
@@ -1194,10 +1238,15 @@ class MCPServer:
         self.tools = tools
 
     def _tools(self) -> list[dict]:
+        grant = bool(os.environ.get("TMUXWEB_ROOM_GRANT"))
+        has_token = bool(os.environ.get("TMUXWEB_TOKEN")
+                         or os.environ.get("TMUX_WEB_API_TOKEN"))
+        if grant and not has_token:
+            return grant_tool_schemas()
         needs_caller = not local_relay_url() and not os.environ.get("TMUXWEB_CALLER")
         return tool_schemas(require_project_caller=needs_caller,
                             require_relay_caller=needs_caller,
-                            room_grant=bool(os.environ.get("TMUXWEB_ROOM_GRANT")))
+                            room_grant=grant)
 
     @staticmethod
     def _result(payload: object, *, is_error: bool = False) -> dict:

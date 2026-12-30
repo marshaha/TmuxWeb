@@ -88,7 +88,17 @@ def request(path: str, payload: dict | None = None, *, timeout: float = 30.0,
     data = json.dumps(payload).encode() if payload is not None else None
     verb = method or ("POST" if data is not None else "GET")
     request = urllib.request.Request(base_url() + path, data=data, method=verb)
-    request.add_header("Authorization", f"Bearer {token()}")
+    # A twroom_ room grant is a complete credential for the room tools
+    # and grant-scoped create_session: stdio must not need the broad
+    # owner/API token for those calls (#413).  Send the token when one
+    # is configured; omit Authorization entirely when only the grant
+    # header is present.
+    grant_header = any(name.lower() == "x-tmuxweb-room-grant" and value
+                       for name, value in (headers or {}).items())
+    configured = (os.environ.get("TMUXWEB_TOKEN")
+                  or os.environ.get("TMUX_WEB_API_TOKEN") or "")
+    if configured or not grant_header:
+        request.add_header("Authorization", f"Bearer {token()}")
     for name, value in (headers or {}).items():
         if value:
             request.add_header(name, value)
