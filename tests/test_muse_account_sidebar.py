@@ -694,7 +694,7 @@ class AccountSidebarTest(TestCase):
             response = client.post("/api/muse/accounts/personal/sync",
                                    json={}, headers=CHAT)
             self.assertEqual(response.status_code, 403, response.text)
-            self.assertIn("headless", response.json()["detail"])
+            self.assertIn("Noise 直连未开启", response.json()["detail"])
             self.assertEqual(client.post(
                 "/api/muse/accounts/personal/sync",
                 json={}).status_code, 403)  # no chat header
