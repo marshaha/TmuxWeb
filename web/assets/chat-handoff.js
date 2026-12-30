@@ -160,8 +160,8 @@ window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMe
     hostPick.replaceChildren(...(hosts?hosts():[]).map(h=>new Option(h.name||h.id,h.id)));
     if(!hostPick.options.length)hostPick.add(new Option('localhost','localhost'));
     destination.clear();worker.clear();destination.filter();
-    const hosts=rows.filter(r=>r.bot).map(r=>r.hostId);
-    if(hosts.length)window.TmuxBotSidebar?.chatNames?.(hosts).then(result=>{
+    const botHosts=rows.filter(r=>r.bot).map(r=>r.hostId);
+    if(botHosts.length)window.TmuxBotSidebar?.chatNames?.(botHosts).then(result=>{
       if(opening!==opened||!dialog.open||target.disabled||plan)return;
       names=result;destination.filter();worker.filter();
     });
