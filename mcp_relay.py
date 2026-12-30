@@ -582,6 +582,8 @@ class RelayTools:
         title = self._text(arguments, "title", limit=200)
         body = str(arguments.get("body") or "")[:20_000]
         pane = str(arguments.get("pane") or "").strip()
+        if "pane" not in arguments:
+            pane = os.getenv("TMUXWEB_CALLER") or (self.caller_pane() if local_relay_url() else "")
         kind = str(arguments.get("kind") or "note").strip() or "note"
         result = request("/api/home/cards", {"title": title, "body": body, "pane": pane, "kind": kind})
         return {"card": result, "visible_at": "/home"}
@@ -623,7 +625,8 @@ class RelayTools:
 
     def list_home(self, arguments: dict) -> dict:
         limit = max(1, min(int(arguments.get("limit") or 20), 60))
-        board = request("/api/home")
+        query = urllib.parse.urlencode({"listing":limit, "pane":str(arguments.get("pane") or "").strip()})
+        board = request("/api/home?" + query)
         board["cards"] = board.get("cards", [])[:limit]
         board["favorites"] = board.get("favorites", [])[:limit]
         return board
@@ -1002,10 +1005,11 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
         },
         {
             "name": "list_home",
-            "description": "Read the Home board: favourited panes with their status and last message, plus published cards.",
+            "description": "List published Home cards by active project/session and recent MCP relay calls. Pass pane to scope to one session.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 60, "default": 20}},
+                "properties": {"pane": {"type":"string","description":"Optional pane ID or #number"},
+                               "limit": {"type": "integer", "minimum": 1, "maximum": 60, "default": 20}},
                 "additionalProperties": False,
             },
         },

@@ -16,6 +16,7 @@ struct ExtBotDetailView: View {
     /// lose the one-time new key while the old one is dead.
     var onBusyChanged: (Bool) -> Void = { _ in }
 
+    @State private var alias = ""
     @State private var email = ""
     @State private var requests: [ExtBotRequestRow] = []
     @State private var requestsLoaded = false
@@ -34,6 +35,7 @@ struct ExtBotDetailView: View {
          onBusyChanged: @escaping (Bool) -> Void = { _ in }) {
         self.api = api
         _bot = State(initialValue: bot)
+        _alias = State(initialValue: bot.displayName ?? "")
         _email = State(initialValue: bot.notifyEmail ?? "")
         self.onChanged = onChanged
         self.onDeleted = onDeleted
@@ -67,7 +69,11 @@ struct ExtBotDetailView: View {
                 Section { Text(notice).font(.callout).foregroundStyle(.green) }
             }
             Section("信息") {
-                LabeledContent("名称", value: bot.name)
+                LabeledContent("接入 ID", value: bot.name)
+                TextField("显示名称（留空恢复 ID）", text: $alias)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                Button("重命名") { Task { await renameBot() } }
+                    .disabled(busy || alias.trimmingCharacters(in: .whitespacesAndNewlines) == (bot.displayName ?? ""))
                 if let n = bot.number {
                     LabeledContent("编号", value: "#\(n)")
                 }
@@ -206,7 +212,7 @@ struct ExtBotDetailView: View {
                 .disabled(busy)
             }
         }
-        .navigationTitle(bot.name)
+        .navigationTitle(bot.label)
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await reload() }
         .task {
@@ -322,6 +328,7 @@ struct ExtBotDetailView: View {
                   .first(where: { $0.name == bot.name }) else {
             return false
         }
+        if alias == (bot.displayName ?? "") { alias = fresh.displayName ?? "" }
         bot = fresh
         if !emailChanged { email = fresh.notifyEmail ?? "" }
         return true
@@ -399,6 +406,19 @@ struct ExtBotDetailView: View {
             requestsLoaded = true
             self.error = error.localizedDescription
         }
+    }
+
+    private func renameBot() async {
+        busy = true
+        defer { busy = false }
+        do {
+            let result = try await api.renameExtBot(name: bot.name, displayName: alias)
+            bot.displayName = result.displayName
+            alias = result.displayName ?? ""
+            notice = "已更新显示名称，接入地址和密钥不变"
+            error = nil
+            onChanged()
+        } catch { self.error = error.localizedDescription }
     }
 
     private func saveEmail() async {

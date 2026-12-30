@@ -1218,7 +1218,7 @@ private struct ExtBotsAdminView: View {
                                 Text("#\(n)").font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
                             }
-                            Text(bot.name).fontWeight(.medium)
+                            Text(bot.label).fontWeight(.medium)
                             if let w = bot.waiting, w > 0 {
                                 Text("\(w) 待处理").font(.caption2)
                                     .foregroundStyle(.orange)

@@ -43,6 +43,20 @@ class Recorder:
 
 
 class ToolTests(unittest.TestCase):
+    def test_home_sessions_stdio(self):
+        tools = mcp_relay.RelayTools()
+        api = Recorder()
+        with patch.dict(os.environ, TMUXWEB_CALLER=""), patch.object(mcp_relay, "request", api), \
+                patch.object(tools, "caller_pane", return_value="%4"), patch.object(
+                    mcp_relay, "base_url", return_value="http://localhost:8787"):
+            tools.dispatch("publish_home_card", {"title":"Ready"})
+            self.assertEqual(api.calls[-1][1]["pane"], "%4")
+            with patch.object(mcp_relay, "base_url", return_value="https://remote.example"):
+                tools.dispatch("publish_home_card", {"title":"Global"})
+                self.assertEqual(api.calls[-1][1]["pane"], "")
+                tools.dispatch("list_home", {"pane":"old#32", "limit":7})
+                self.assertEqual(api.calls[-1][0], "/api/home?listing=7&pane=old%2332")
+
     def test_project_tools_stdio_bind_the_intended_pane(self):
         relay = mcp_relay.RelayTools()
         with patch.object(mcp_relay, "base_url", return_value="http://localhost:8787"), patch.object(

@@ -577,12 +577,12 @@ struct TranslateSettingsView: View {
                     targets.append(TranslateHarnessTarget(
                         id: "ext:\(bot.name)", number: number,
                         label: number.map {
-                            "#\($0) · Bot · \(bot.name)"
-                        } ?? "Bot · \(bot.name)",
+                            "#\($0) · Bot · \(bot.label)"
+                        } ?? "Bot · \(bot.label)",
                         subtitle: (bot.waiting ?? 0) > 0
                             ? "外部 Bot · \(bot.waiting ?? 0) 条待处理"
                             : "外部 Bot",
-                        haystack: "\(bot.name) ext:\(bot.name) "
+                        haystack: "\(bot.label) \(bot.name) ext:\(bot.name) "
                             + (number.map { "#\($0) \($0) " } ?? "")
                             + "bot 外部"))
                 }

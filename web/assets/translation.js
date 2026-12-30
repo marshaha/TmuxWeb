@@ -298,7 +298,7 @@
       try{
         const r=await fetch('/api/ext-bots',{cache:'no-store'});
         if(r.ok)bots=((await r.json()).bots||[]).map(bot=>({id:'ext:'+bot.name,
-          label:'外部 Bot · '+bot.name+(bot.number?' · #'+bot.number:'')}));
+          label:'外部 Bot · '+(bot.display_name?bot.display_name+' ('+bot.name+')':bot.name)+(bot.number?' · #'+bot.number:'')}));
       }catch{}
       harnessLoading=false;
       if(!root.isConnected)return;

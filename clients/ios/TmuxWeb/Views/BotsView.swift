@@ -67,7 +67,7 @@ struct BotsView: View {
                                     .foregroundStyle(.secondary)
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
-                                        Text(bot.name)
+                                        Text(bot.label)
                                             .foregroundStyle(.primary)
                                         if let n = bot.number {
                                             Text("#\(n)")

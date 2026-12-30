@@ -95,11 +95,13 @@ extension APIClient {
         try await twSend(try twRequest("/api/home/cards/\(Self.encodePaneId(id))"))
     }
 
-    func changeHomeCards(ids: [String], undo: String?) async throws -> HomeCardChange {
+    func changeHomeCards(ids: [String], undo: String?, project: String?) async throws -> HomeCardChange {
         if let undo {
             return try await twSend(try twRequest("/api/home/cards/undo", method: "POST", jsonBody: ["undo": undo]))
         }
-        return try await twSend(try twRequest("/api/home/cards/clear", method: "POST", jsonBody: ["ids": ids]))
+        var payload: [String: Any] = ["ids": ids]
+        if let project { payload["project"] = project }
+        return try await twSend(try twRequest("/api/home/cards/clear", method: "POST", jsonBody: payload))
     }
 
     func addFavorite(pane: String, note: String = "", title: String = "") async throws {
@@ -155,7 +157,19 @@ extension APIClient {
 
 // MARK: - home models (all fields tolerant / optional)
 
+struct HomeCall: Decodable, Identifiable {
+    let id, sender, target, tool, status, pane: String
+    let created: Double
+    var label: String {
+        ["queued":"排队中", "running":"执行中", "submitted":"已提交", "received":"已接收",
+         "pasted":"已粘贴", "target_changed":"目标已切换", "ok":"完成", "succeeded":"完成", "failed":"失败", "error":"出错", "cancelled":"已取消",
+         "stale":"待核实", "timeout":"超时", "revoked":"已撤权", "waiting":"等待回复",
+         "ready":"已回复", "uncertain":"待核实", "dispatching":"发送中"][status] ?? "未知"
+    }
+}
+
 struct HomeResponse: Decodable {
+    var mcp_calls: [HomeCall]?
     var favorites: [HomeFavorite]?
     var recent: [HomeRecent]?
     var cards: [HomeCard]?

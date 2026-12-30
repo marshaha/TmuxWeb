@@ -1826,6 +1826,10 @@ class ExternalBotRequest(BaseModel):
     notify_email: str = Field(default="", max_length=200)
 
 
+class ExternalBotRename(BaseModel, extra="forbid"):
+    display_name: str = Field(max_length=48)
+
+
 class ExternalBotNotify(BaseModel):
     notify_email: str = Field(default="", max_length=200)
 
@@ -2334,6 +2338,7 @@ class HomeFavoriteTitleRequest(BaseModel):
 
 
 class HomeClearRequest(BaseModel):
+    project: str = Field(default='', max_length=64)
     ids: list[str] = Field(min_length=1, max_length=MAX_CARDS)
 
 
@@ -3406,10 +3411,11 @@ def create_app(
         target = relay_ref(target)
         outside = bot_mailbox.name_of(target)
         if outside:
-            if not mailbox.get(outside):
+            bot = mailbox.get(outside)
+            if not bot:
                 raise HTTPException(404, "没有这个外部机器人")
             # No terminal and no harness: the request waits in its mailbox.
-            return None, outside, dict(id=target, provider="bot", command="bot", title=outside), "external"
+            return None, outside, dict(id=target, provider="bot", command="bot", title=bot["display_name"] or outside), "external"
         if chat_ref(target):
             # A harness chat has no terminal; its plugin delivers the message through the harness.
             return manager.loaded[target.split(":", 1)[0]].relay_target(target)
@@ -6832,16 +6838,13 @@ def create_app(
                 raise McpToolError("title is required")
             try:
                 card = await asyncio.to_thread(home.add_card, title, str(arguments.get("body") or ""),
-                                               str(arguments.get("pane") or ""), str(arguments.get("kind") or "note"))
+                                               home_ref(str(arguments.get("pane") or "")), str(arguments.get("kind") or "note"))
             except ValueError as exc:
                 raise McpToolError(str(exc)) from exc
             return {"card": card, "visible_at": "/home"}
         if name == "list_home":
-            payload = await build_home_payload()
             limit = max(1, min(int(arguments.get("limit") or 20), 60))
-            payload["cards"] = payload["cards"][:limit]
-            payload["favorites"] = payload["favorites"][:limit]
-            return payload
+            return await build_home_payload(True, pane=str(arguments.get("pane") or ""), listing=limit)
         if name == "remove_home_card":
             card_id = str(arguments.get("id") or "").strip()
             if not card_id:
@@ -12343,10 +12346,20 @@ def create_app(
             merged["status"] = "offline"
         return merged
 
-    async def build_home_payload(activity=False) -> dict:
+    def home_ref(pane):
+        # Resolve only existing short handles. Keep historical references readable.
+        try:
+            return resolve_pane_ref(pane.strip()) if pane.strip() else ""
+        except (HTTPException, ValueError, OverflowError):
+            return pane.strip()
+
+    async def build_home_payload(activity=False, *, pane="", listing=0) -> dict:
         started = time.time()
         phases: dict[str, float] = {}
+        scope = home_ref(pane)
         favorites = await asyncio.to_thread(home.favorites)
+        if scope:
+            favorites = [r for r in favorites if r["pane_id"] == scope]
         phases["fav"] = time.time() - started
         # The /api/hosts snapshot is the existence check for favourites (see
         # home_entry): titles/hosts come from it too, so build it once here and
@@ -12442,9 +12455,18 @@ def create_app(
             })
         extra = {}
         if activity:
+            if scope:
+                cards = [c for c in cards if home_ref(c["pane_id"]) == scope]
+                recent = [r for r in recent if r["pane"] == scope]
+            if listing:
+                cards = cards[:listing]
+                slots = slots[:listing]
             projects = await asyncio.to_thread(home.project_snapshot)
             extra["activity"] = await asyncio.to_thread(
-                home_activity.build, cards, projects, by_id, known, favorites)
+                home_activity.build, cards, projects, by_id, known, favorites, truncate=not listing,
+                dismissed=await asyncio.to_thread(home.card_dismissals))
+            extra["mcp_calls"] = await asyncio.to_thread(
+                home_activity.calls, app.state.relay_jobs.store, external_routes, by_id, scope, listing or 40)
         return {
             **extra,
             "favorites": [entry for entry in slots if isinstance(entry, dict)],
@@ -12461,9 +12483,9 @@ def create_app(
         }
 
     @app.get("/api/home")
-    async def home_board(request: Request, activity: bool = False):
+    async def home_board(request: Request, activity: bool = False, pane: str = "", listing: int = 0):
         require_auth(request)
-        return await build_home_payload(activity)
+        return await build_home_payload(activity or bool(listing or pane), pane=pane, listing=max(0, min(listing, 60)))
 
     @app.get("/api/home/recent")
     async def home_recent(request: Request, limit: int = 8):
@@ -12926,7 +12948,7 @@ def create_app(
     async def create_home_card(request: Request, payload: HomeCardRequest):
         require_auth(request)
         try:
-            card = await asyncio.to_thread(home.add_card, payload.title, payload.body, payload.pane, payload.kind)
+            card = await asyncio.to_thread(home.add_card, payload.title, payload.body, home_ref(payload.pane), payload.kind)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return card
@@ -12942,7 +12964,7 @@ def create_app(
     @app.post("/api/home/cards/clear")
     async def clear_home_cards(request: Request, payload: HomeClearRequest):
         require_auth(request)
-        result = await asyncio.to_thread(home.clear_cards, payload.ids)
+        result = await asyncio.to_thread(home.clear_cards, payload.ids, payload.project, home_ref)
         if result.get("undo"):
             asyncio.get_running_loop().call_later(20, home.forget_clear, result["undo"])
         return result
@@ -13309,7 +13331,7 @@ def create_app(
         numbers = home.ensure_numbers([bot_mailbox.ref(bot["name"]) for bot in bots])
         return [dict(id=bot_mailbox.ref(bot["name"]), number=numbers[bot_mailbox.ref(bot["name"])],
                      handle="#%d" % numbers[bot_mailbox.ref(bot["name"])], host_name="external", target="external",
-                     provider="bot", status="idle", path="", title=bot["name"]) for bot in bots]
+                     provider="bot", status="idle", path="", title=bot["display_name"] or bot["name"]) for bot in bots]
 
     def bot_caller(request, name):
         header = request.headers.get("authorization", "").split(None, 1)
@@ -13343,6 +13365,16 @@ def create_app(
                 mailbox.set_setting("mail_password", import_cipher.encrypt(payload.password.strip().encode()).decode())
             return mailbox_mail_view()
         return JSONResponse(await asyncio.to_thread(save), headers={"Cache-Control": "no-store"})
+
+    @app.patch("/api/ext-bots/{name}/display-name")
+    async def rename_external_bot(request: Request, name: str, payload: ExternalBotRename):
+        require_auth(request)
+        try:
+            return await asyncio.to_thread(mailbox.rename, name, payload.display_name)
+        except KeyError as exc:
+            raise HTTPException(404, "没有这个外部机器人") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @app.patch("/api/ext-bots/{name}")
     async def update_external_bot(request: Request, name: str, payload: ExternalBotNotify):
@@ -13423,7 +13455,7 @@ def create_app(
                             headers={"Cache-Control": "no-store"})
 
     def external_peer_rows():
-        numbers = {peer["title"]: peer["number"] for peer in external_peers()}
+        numbers = {peer["id"][4:]: peer["number"] for peer in external_peers()}
         return [dict(bot, number=numbers.get(bot["name"])) for bot in mailbox.listing()]
 
     @app.post("/api/ext-bots", status_code=201)

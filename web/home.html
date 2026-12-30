@@ -263,12 +263,26 @@
   #clear-cards:hover{background:color-mix(in srgb,var(--danger) 9%,transparent);color:var(--danger)}
   #clear-cards:disabled{cursor:wait;opacity:.6}
   #clear-cards[hidden],#clear-result[hidden]{display:none}
-  #clear-result{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 10px 5px 14px;
+  #clear-result{position:fixed;z-index:32;bottom:calc(16px + env(safe-area-inset-bottom));left:50%;
+    transform:translateX(-50%);width:min(360px,90vw);box-shadow:0 6px 24px #0002;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 10px 5px 14px;
     border:1px solid var(--line);background:var(--surface);border-radius:13px;margin-bottom:12px;font-size:13px}
   #undo-clear{color:var(--accent);font-weight:650;flex:none}
   #cards,.feed-body{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
   .feed-group,.activity-card{background:var(--card);border:1px solid var(--line);border-radius:16px;min-width:0}
   .feed-group{overflow:clip}
+  #home-calls{margin-bottom:10px}
+  #call-filter{display:block;margin:0 14px 8px;max-width:calc(100% - 28px);min-height:36px;
+    font:inherit;font-size:14px;color:var(--text);background:var(--card);border:1px solid var(--line);
+    padding:5px 10px;border-radius:10px;text-overflow:ellipsis}
+  #call-rows{max-height:22rem;overflow-y:auto;overscroll-behavior:contain}
+  #call-rows .member b{white-space:normal;overflow-wrap:anywhere}
+  .group-actions{display:flex;gap:8px;align-items:center;justify-content:space-between;
+    flex-wrap:wrap;font-size:12px;color:var(--muted);padding-bottom:4px}
+  .clear-group{display:inline-flex;align-items:center;gap:4px;cursor:pointer;border:0;color:var(--muted);
+    background:transparent;min-height:38px;padding:6px 9px;border-radius:9px;font:inherit;max-width:100%;overflow-wrap:anywhere}
+  .clear-group:hover,.clear-group:focus-visible{color:var(--danger);background:var(--card-hover)}
+  #call-rows .member+.member{border-top:1px solid var(--line)}
+  .member .call-time{font-variant-numeric:tabular-nums}
   .feed-group>summary{list-style:none;display:flex;gap:12px;align-items:flex-start;cursor:pointer;
     border-radius:inherit;padding:16px;transition:background .15s}
   .feed-group>summary::-webkit-details-marker{display:none}
@@ -406,6 +420,13 @@
         <button id="clear-cards" type="button" hidden title="清空所有看板卡片，保留项目和会话"><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg>清空卡片</button>
       </div>
       <div id="clear-result" hidden><span id="clear-label" role="status"></span><button id="undo-clear" type="button">撤销</button></div>
+      <details class="feed-group" id="home-calls" hidden>
+        <summary><span class="feed-icon"><svg class="ico" aria-hidden="true"><use href="#i-console"/></svg></span>
+          <span class="feed-copy"><strong>MCP 调用</strong><span class="feed-caption" id="calls-caption"></span></span>
+          <svg class="ico feed-arrow" aria-hidden="true"><use href="#i-collapse"/></svg></summary>
+        <select id="call-filter" aria-label="按会话筛选 MCP 调用"></select>
+        <div class="feed-body" id="call-rows"></div>
+      </details>
       <div id="cards"></div>
     </section>
     <div class="quick">
@@ -482,7 +503,7 @@
     const slim=entry=>({...entry,
       preview:entry.preview?{...entry.preview,text:CACHE_TEXT(entry.preview.text)}:null,
       agent_preview:entry.agent_preview?{...entry.agent_preview,text:CACHE_TEXT(entry.agent_preview.text)}:null});
-    return {...board,
+    return {...board,mcp_calls:[],
       favorites:(board.favorites||[]).slice(0,40).map(slim),
       recent:(board.recent||[]).slice(0,4),
       cards:(board.cards||[]).map(card=>({...card,body:CACHE_TEXT(card.body),truncated:card.truncated||card.body?.length>600}))};
@@ -650,13 +671,14 @@
   function memberHtml(member){
     const status=({needs:'待回答',busy:'运行中',idle:'空闲',offline:'离线'})[member.status]||'未知';
     return `<a class="member" href="${esc(consoleUrl(member.id))}"><i class="${esc(member.status)}"></i>
-      <span class="feed-copy"><b>${esc(member.title)}</b><small>${esc([member.host,member.ref].filter(Boolean).join(' · '))}</small></span>
+      <span class="feed-copy"><b>${esc(member.title)}</b><small>${esc([member.host,member.ref,member.ids?.length?member.ids.length+' 条动态':''].filter(Boolean).join(' · '))}</small></span>
       <small>${status}</small></a>`;
   }
 
   function groupHtml(group){
     const first=state.posts.get(group.ids[0]);
     const project=!!group.members;
+    const single=group.id.startsWith('session:');
     if(!project&&group.ids.length===1)return first?cardHtml(first):'';
     if(!project&&!first)return '';
     const members=group.members||[];
@@ -670,7 +692,7 @@
           ${group.alerts?`<span>${group.alerts} 提醒</span>`:''}`:
           `<span class="attention">${group.ids.length} 次提醒</span>`;
     return `<details class="feed-group" data-group="${esc(group.id)}">
-      <summary>${project?activityIcon('folder','project'):activityIcon('bell','alert')}
+      <summary>${project?activityIcon(single?'chat':'folder','project'):activityIcon('bell','alert')}
         <span class="feed-copy"><strong>${esc(group.name||first.title)}</strong>
           <span class="feed-caption">${meta}${activityTime(first?.created_at)}</span>
           ${line?`<span class="feed-desc">${esc(line)}</span>`:''}
@@ -687,7 +709,10 @@
     if(!group)return;
     const posts=group.ids.map(id=>state.posts.get(id)).filter(Boolean);
     el.dataset.limit=limit;
-    el.querySelector('.feed-body').innerHTML=(group.members||[]).map(memberHtml).join('')
+    const clear=state.stale?'':`<div class="group-actions"><span>${posts.length} 张卡片</span>
+      <button class="clear-group" type="button" title="清空本组，保留其他项目的卡片">
+        <svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg>清空本组</button></div>`;
+    el.querySelector('.feed-body').innerHTML=clear+(group.members||[]).map(memberHtml).join('')
       +posts.slice(0,limit).map(post=>cardHtml(post,true)).join('')
       +(posts.length>limit?`<button class="feed-more" type="button">查看更早动态 · 还有 ${posts.length-limit} 条</button>`:'');
   }
@@ -696,6 +721,12 @@
     if(event.target.matches('details[data-group][open]')&&!event.target.dataset.limit)fillGroup(event.target);
   },true);
   feed.addEventListener('click',event=>{
+    const clear=event.target.closest('.clear-group');
+    if(clear){
+      const group=state.groups.get(clear.closest('details').dataset.group);
+      if(!state.stale&&group?.ids.length)changeCards('clear',{ids:group.ids,...(group.id.startsWith('project:')?{project:group.name}:{})});
+      return;
+    }
     if(event.target.closest('#older-posts')){
       const index=state.feedLimit;
       state.feedLimit+=16;
@@ -712,7 +743,44 @@
     }
   });
 
+  const callLabels={queued:'排队中',running:'执行中',submitted:'已提交',received:'已接收',
+    pasted:'已粘贴',target_changed:'目标已切换',ok:'完成',succeeded:'完成',failed:'失败',error:'出错',cancelled:'已取消',stale:'待核实',
+    timeout:'超时',revoked:'已撤权',waiting:'等待回复',ready:'已回复',uncertain:'待核实',dispatching:'发送中'};
+  function renderCalls(calls){
+    $('home-calls').hidden=!calls.length;
+    const key=JSON.stringify(calls);
+    if(state.callsKey===key)return;
+    const filter=$('call-filter'), previous=filter.value;
+    const endpoints=new Map();
+    for(const call of calls){
+      if(call.sender_id)endpoints.set(call.sender_id,call.sender);
+      if(call.target_id)endpoints.set(call.target_id,call.target);
+    }
+    filter.replaceChildren(new Option('全部会话',''));
+    for(const [id,name] of endpoints){
+      filter.add(new Option(id.startsWith('ext:')&&name!==id?name+' · '+id:name,id));
+    }
+    if(endpoints.has(previous))filter.value=previous;
+    filter.onchange=()=>showCalls(calls,filter.value);
+    showCalls(calls,filter.value);
+    state.callsKey=key;
+  }
+  function showCalls(all,scope){
+    const calls=scope?all.filter(c=>c.sender_id===scope||c.target_id===scope):all;
+    const pending=calls.filter(c=>c.status==='queued'||c.status==='running').length;
+    $('calls-caption').textContent=`近 24 小时 · 最近 ${calls.length} 条`+(pending?' · '+pending+' 条进行中':'');
+    $('call-rows').innerHTML=calls.map(c=>{
+      const route=c.pane?'a':'div';
+      const tone=['failed','error','stale','timeout'].includes(c.status)?'needs':pending&&c.status==='running'?'busy':'';
+      return `<${route} class="member" ${c.pane?'href="'+esc(consoleUrl(c.pane))+'"':''}>
+        <i class="${tone}"></i><span class="feed-copy"><b>${esc(c.sender)} → ${esc(c.target)}</b>
+        <small class="call-time">${esc(c.tool)} · ${esc(new Date(c.created*1000).toLocaleString())}</small></span>
+        <small>${esc(callLabels[c.status]||'未知')}</small></${route}>`;
+    }).join('');
+  }
+
   function renderFeed(board){
+    renderCalls(board.mcp_calls||[]);
     const cards=board.cards||[];
 
     $('clear-cards').hidden=!cards.length||state.stale||!board.activity;
@@ -728,7 +796,7 @@
     state.groups=new Map(groups.map(group=>[group.id,group]));
     feed.innerHTML=groups.length?groups.slice(0,state.feedLimit).map(groupHtml).join('')
       +(groups.length>state.feedLimit?`<button type="button" class="feed-more" id="older-posts">更多动态 · 还有 ${groups.length-state.feedLimit} 条</button>`:''):
-      '<div class="empty"><b>暂无动态</b>加入项目，或通过 publish_home_card 发布进展。</div>';
+      '<div class="empty"><b>暂无卡片</b>通过 MCP 的 publish_home_card 发布进展，关联的项目会自动显示。</div>';
     for(const el of feed.querySelectorAll('details')){
       const key=el.dataset.group;
       if(opened.has(key)){el.open=true;fillGroup(el,Number(opened.get(key))||8);}
@@ -752,16 +820,23 @@
         $('clear-label').textContent=`已清空 ${result.removed} 张卡片`;
         state.undoTimer=setTimeout(()=>{$('clear-result').hidden=true;state.undo=null;},15000);
       }else if(action==='undo')toast(`已恢复 ${result.restored} 张卡片`);
-      if(action==='clear'){
+      if(action==='clear'&&!payload.project){
         const removed=new Set(payload.ids);
         const board=state.board;
         board.cards=board.cards.filter(card=>!removed.has(card.id));
         board.stats={...board.stats,cards:board.cards.length};
         board.activity=board.activity.map(group=>({...group,ids:group.ids.filter(id=>!removed.has(id)),
           alerts:group.ids.filter(id=>!removed.has(id)&&state.posts.get(id)?.kind==='alert').length}))
-          .filter(group=>group.members||group.ids.length);
+          .filter(group=>group.ids.length).map(group=>{
+            if(!group.members)return group;
+            const members=group.members.filter(member=>group.ids.some(id=>state.posts.get(id)?.pane_id===member.id))
+              .map(m=>({...m,ids:group.ids.filter(id=>state.posts.get(id)?.pane_id===m.id)}));
+            return {...group,members,busy:members.filter(m=>m.status==='busy').length,
+              needs:members.filter(m=>m.status==='needs').length};
+          });
         render();
         writeCache();
+        if(result.undo)$('undo-clear').focus({preventScroll:true});
       }
       await load();
     }catch(err){toast(err.message);}

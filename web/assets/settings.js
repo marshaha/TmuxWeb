@@ -310,6 +310,11 @@
   .ts-picked button span{color:var(--muted)}
   .ts-route span{flex:1 1 120px;min-width:0}
   .ts-plugin[data-bot-main] .ts-btn{flex:none;white-space:nowrap;max-width:100%}
+  .ts-bot-alias{display:flex;align-items:center;gap:8px;flex:1 1 100%;min-width:0;flex-wrap:wrap}
+  .ts-bot-alias label{flex:1 1 148px;min-width:0;display:grid;gap:4px;font-size:12px;color:var(--muted)}
+  .ts-bot-alias input{box-sizing:border-box;width:100%;min-height:36px}
+  .ts-bot-alias .ts-btn{align-self:end;min-height:36px}
+  #ts-bot-detail .ts-plugin-name{overflow-wrap:anywhere}
   .ts-bot-mail:focus{border-color:var(--accent,#c96442)}
   .ts-bot-mail.bad{border-color:var(--bad,#b3261e)}
   .ts-plugin-name{font-weight:650;font-size:13px}
@@ -1806,14 +1811,15 @@
       !shown ? '没有匹配的机器人' : query ? shown + ' / ' + rows.length : rows.length + ' 个机器人';
   }
 
+  const botLabel=bot=>bot.display_name||bot.name;
   function renderBots(list) {
     bots = new Map(list.map(bot=>[bot.name,bot]));
     $('ts-bot-search').hidden = !list.length;
     $('ts-bot-list').innerHTML = list.length ? list.map(bot => `
       <button type="button" class="ts-row ts-link" data-open-bot="${esc(bot.name)}"
-          id="ts-bot-item-${esc(bot.name)}" data-search="${esc(bot.name.toLowerCase())} #${esc(bot.number)}">
-        <span class="ts-bot-item"><strong>${esc(bot.name)} · #${esc(bot.number)}</strong>
-          <small>${bot.waiting ? esc(bot.waiting)+' 条待处理' : bot.seen ? '最近访问 '+new Date(bot.seen*1000).toLocaleString() : '尚未连接'}</small>
+          id="ts-bot-item-${esc(bot.name)}" data-search="${esc((bot.name+" "+botLabel(bot)).toLowerCase())} #${esc(bot.number)}">
+        <span class="ts-bot-item"><strong>${esc(botLabel(bot))} · #${esc(bot.number)}</strong>
+          <small><span class="ts-id">${bot.display_name?esc(bot.name)+' · ':''}</span>${bot.waiting ? esc(bot.waiting)+' 条待处理' : bot.seen ? '最近访问 '+new Date(bot.seen*1000).toLocaleString() : '尚未连接'}</small>
         </span><span class="ts-go" aria-hidden="true"></span>
       </button>`).join('') : '<p class="ts-hint">还没有登记外部机器人。</p>';
     filterBots();
@@ -1829,7 +1835,7 @@
     const directory = $('ts-bot-directory');
     if (bot) renderBotDetail(bot);
     note($('ts-bot-state'), '');
-    navigation.push(button, bot ? bot.name+' · #'+bot.number : '添加机器人', () => {
+    navigation.push(button, bot ? botLabel(bot)+' · #'+bot.number : '添加机器人', () => {
       activeBot = '';
       clearBotKey();
       note($('ts-bot-state'), '');
@@ -1861,9 +1867,16 @@
       <div data-bot="${esc(bot.name)}">
         <div class="ts-plugin" data-bot-main>
         <div class="ts-plugin-main">
-          <span class="ts-plugin-name">${esc(bot.name)}</span><span class="ts-plugin-ver">#${esc(bot.number ?? '')}</span>
+          <span class="ts-plugin-name">${esc(botLabel(bot))}</span><span class="ts-plugin-ver">#${esc(bot.number ?? '')}</span>
           <p class="ts-hint">${bot.waiting ? `${bot.waiting} 条请求等它处理` : '信箱是空的'} · ${bot.seen ? '最近来取：' + new Date(bot.seen * 1000).toLocaleString() : '还没来取过'}${bot.webhook_url ? ' · Webhook：' + esc(bot.webhook_url) : ''}</p>
           <p class="ts-hint">${bot.notify_email ? '邮件通知：' + esc(bot.notify_email) + (bot.notify_error ? ' · <span class="bad">' + esc(bot.notify_error) + '</span>' : bot.notified ? ' · 上次发出：' + new Date(bot.notified * 1000).toLocaleString() : '') : '未设邮件通知'}</p>
+        </div>
+        <div class="ts-bot-alias">
+          <label for="ts-bot-alias">显示名称 · ID ${esc(bot.name)}
+            <input class="ts-bot-mail" id="ts-bot-alias" type="text" autocomplete="off" maxlength="48"
+              value="${esc(bot.display_name||'')}" placeholder="${esc(bot.name)}">
+          </label>
+          <button class="ts-btn" type="button" id="ts-bot-rename" disabled>重命名</button>
         </div>
         <button class="ts-row ts-link" type="button" id="ts-open-bot-activity">
           <span class="ts-bot-item"><strong>交互记录与任务</strong><small>往来消息、执行进度与领取状态</small></span>
@@ -1964,6 +1977,35 @@
     const save = input.closest('[data-bot]').querySelector('[data-bot-email-save]');
     save.disabled = !valid || value === input.dataset.current;
     return valid;
+  }
+
+  async function renameExternalBot() {
+    const input=$('ts-bot-alias'), button=$('ts-bot-rename'), bot=bots.get(activeBot);
+    if(!bot||!input||button.disabled)return;
+    input.disabled=button.disabled=true;
+    try {
+      const saved=await api('/api/ext-bots/'+encodeURIComponent(bot.name)+'/display-name',
+        {method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({display_name:input.value.trim()})});
+      if(bots.get(bot.name)!==bot)return;
+      bot.display_name=saved.display_name;
+      const row=$('ts-bot-item-'+bot.name);
+      if(row){
+        row.querySelector('strong').textContent=botLabel(bot)+' · #'+bot.number;
+        row.querySelector('.ts-id').textContent=bot.display_name?bot.name+' · ':'';
+        row.dataset.search=(bot.name+' '+botLabel(bot)+' #'+bot.number).toLowerCase();
+        filterBots();
+      }
+      if(!input.isConnected||activeBot!==bot.name)return;
+      input.value=saved.display_name;
+      $('ts-bot-detail').querySelector('.ts-plugin-name').textContent=botLabel(bot);
+      if(!input.closest('[hidden]'))$('ts-page-title').textContent=botLabel(bot)+' · #'+bot.number;
+      note($('ts-bot-state'), '已更新显示名称，接入地址和密钥不变','ok');
+    } catch(error) {
+      if(input.isConnected)note($('ts-bot-state'),error.message,'bad');
+    } finally {
+      input.disabled=false;
+      button.disabled=input.value.trim()===(bot.display_name||'');
+    }
   }
 
   async function setBotEmail(input) {
@@ -2637,6 +2679,7 @@
     $('ts-bot-add').addEventListener('click', addBot);
     $('ts-mail-save').addEventListener('click', saveMail);
     $('ts-bots').addEventListener('input', event => {
+      if(event.target.id==='ts-bot-alias')$('ts-bot-rename').disabled=event.target.value.trim()===(bots.get(activeBot)?.display_name||'');
       if (event.target.matches('[data-bot-email]')) checkBotEmail(event.target);
       if (event.target.matches('[data-route-number]')) filterRoutes(event.target.closest('.ts-relay'));
       if (event.target.matches('[data-target]')) {
@@ -2646,6 +2689,12 @@
       }
     });
     $('ts-bots').addEventListener('keydown', event => {
+      if(event.key==='Enter'&&event.target.id==='ts-bot-alias'){
+        if(event.isComposing||event.keyCode===229)return;
+        event.preventDefault();
+        renameExternalBot();
+        return;
+      }
       if (event.key==='Enter' && !event.isComposing && event.target.matches('[data-route-number]')) {
         event.preventDefault();
         const panel = event.target.closest('.ts-relay');
@@ -2662,6 +2711,7 @@
       if (event.key === 'Enter' && event.target.matches('[data-bot-email]')) { event.preventDefault(); setBotEmail(event.target); }
     });
     $('ts-bots').addEventListener('click', event => {
+      if(event.target.closest('#ts-bot-rename'))return renameExternalBot();
       const activity = event.target.closest('#ts-open-bot-activity');
       if (activity) {
         const name = activeBot;

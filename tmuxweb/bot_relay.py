@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS ext_tasks(
  child TEXT NOT NULL, target_session TEXT NOT NULL, marker TEXT UNIQUE NOT NULL,
  state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', created REAL NOT NULL, due REAL NOT NULL,
  PRIMARY KEY(bot,request_id));
+CREATE INDEX IF NOT EXISTS ext_task_created ON ext_tasks(created DESC);
 CREATE INDEX IF NOT EXISTS ext_task_due ON ext_tasks(due)
  WHERE state IN ('waiting','uncertain','dispatching');
 CREATE TRIGGER IF NOT EXISTS ext_bot_cleanup AFTER DELETE ON ext_bots BEGIN

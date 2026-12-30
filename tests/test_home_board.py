@@ -65,7 +65,7 @@ class HomeBoardTests(unittest.TestCase):
             session_secret="test-secret",
             terminal_factory=FakeTerminalFactory(),
             share_db=":memory:",
-            home_db=":memory:",
+            home_db=":memory:", calls_db=":memory:",
             remote_store=FakeRemoteStore(),
             remote_runner_factory=FakeSSHRunner,
         ))
@@ -991,6 +991,24 @@ class HomeBoardTests(unittest.TestCase):
         self.assertEqual(self.client.delete(f"/api/home/cards/{card['id']}").status_code, 200)
         self.assertEqual(self.client.delete(f"/api/home/cards/{card['id']}").status_code, 404)
         self.assertEqual(self.client.post("/api/home/cards", json={"title": ""}).status_code, 422)
+
+    def test_mcp_list_scopes_posts_and_calls_without_prompt_text(self):
+        for pane in ("%4","%5"):
+            self.client.post("/api/home/cards", json={"title":pane, "pane":pane}).raise_for_status()
+        jobs = self.client.app.state.relay_jobs.store
+        with jobs.lock, jobs.db:
+            jobs.db.executemany("""INSERT INTO calls (id,parent,child,question,reply,source,status,created)
+                VALUES (?, '%8', ?, 'SECRET', 'SECRET', 'mcp', 'ok', ?)""",
+                [("a","%4",time.time()), ("b","%5",time.time()), ("c","%4",time.time()-90000)])
+        board = json.loads(self.client.post("/mcp", json={
+            "jsonrpc":"2.0", "id":3, "method":"tools/call",
+            "params":{"name":"list_home", "arguments":{"pane":"%4"}},
+        }).json()["result"]["content"][0]["text"])
+        self.assertEqual([g["id"] for g in board["activity"]], ["session:%4"])
+        self.assertEqual([c["id"] for c in board["mcp_calls"]], ["a"])
+        self.assertNotIn("SECRET", str(board))
+        all_calls = self.client.get("/api/home?activity=true").json()["mcp_calls"]
+        self.assertEqual({c["id"] for c in all_calls}, {"a","b"})
 
     def test_mcp_publishes_a_card_and_lists_the_board(self):
         tools = self.client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()

@@ -89,6 +89,7 @@ class Store:
                   status TEXT DEFAULT 'queued', delivery TEXT DEFAULT 'pending',
                   heartbeat_at REAL, updated REAL NOT NULL, due REAL NOT NULL,
                   note TEXT DEFAULT '', result TEXT DEFAULT '{}', notified INTEGER DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS calls_home_time ON calls(created DESC);
                 CREATE INDEX IF NOT EXISTS jobs_due ON relay_jobs(due) WHERE status IN ('queued','running');
                 CREATE INDEX IF NOT EXISTS jobs_origin ON relay_jobs(owner,child,created) WHERE owner!='';
                 CREATE INDEX IF NOT EXISTS jobs_fifo ON relay_jobs(child) WHERE status IN ('queued','running');

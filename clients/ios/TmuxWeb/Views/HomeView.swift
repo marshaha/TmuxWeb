@@ -52,6 +52,7 @@ struct HomeView: View {
                     .listRowBackground(Color.clear)
                 }
             }
+            callsSection
             cardsSection
             favoritesSection
             recentSection
@@ -211,6 +212,34 @@ struct HomeView: View {
         }
     }
 
+    @State private var callsOpen = false
+
+    @ViewBuilder
+    private var callsSection: some View {
+        if let calls = home?.mcp_calls, !calls.isEmpty {
+            Section {
+                DisclosureGroup(isExpanded: $callsOpen) {
+                    ForEach(calls) { call in
+                        Button {
+                            if !call.pane.isEmpty { open(call.pane) }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("\(call.sender) → \(call.target)").font(.subheadline.weight(.medium))
+                                Text("\(call.tool) · \(call.label)").font(.caption)
+                                Text(Date(timeIntervalSince1970: call.created)
+                                    .formatted(date: .numeric, time: .standard))
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }.buttonStyle(.plain).disabled(call.pane.isEmpty)
+                    }
+                } label: {
+                    Label("MCP 调用 · 近 24 小时 · \(calls.count)", systemImage: "terminal")
+                        .font(.subheadline.weight(.medium))
+                }
+            }
+        }
+    }
+
     @State private var expandedGroups: Set<String> = []
     @State private var selectedCard: HomeCard?
     @State private var undoToken: String?
@@ -277,6 +306,12 @@ struct HomeView: View {
                     else { expandedGroups.remove(group.id) }
                 }
             )) {
+                Button(role: .destructive) {
+                    let project = group.id.hasPrefix("project:") ? group.name : nil
+                    Task { await changeCards(ids: group.ids, undo: nil, project: project) }
+                } label: {
+                    Label("清空本组 · \(group.ids.count)", systemImage: "trash").font(.footnote)
+                }.buttonStyle(.borderless).disabled(changingCards)
                 ForEach(group.members ?? []) { member in
                     Button { open(member.id) } label: {
                         HStack {
@@ -294,7 +329,7 @@ struct HomeView: View {
                 ForEach(posts) { card in cardRow(card, compact: true) }
             } label: {
                 HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: group.name == nil ? "bell" : "folder")
+                    Image(systemName: group.name == nil ? "bell" : (group.id.hasPrefix("session:") ? "bubble.left" : "folder"))
                         .foregroundStyle(group.name == nil ? Color.orange : Color.accentColor)
                         .frame(width: 34, height: 34)
                         .background(.quaternary, in: RoundedRectangle(cornerRadius: 11))
@@ -359,12 +394,12 @@ struct HomeView: View {
         }
     }
 
-    private func changeCards(ids: [String], undo: String?) async {
+    private func changeCards(ids: [String], undo: String?, project: String? = nil) async {
         guard !changingCards else { return }
         changingCards = true
         defer { changingCards = false }
         do {
-            let result = try await api.changeHomeCards(ids: ids, undo: undo)
+            let result = try await api.changeHomeCards(ids: ids, undo: undo, project: project)
             undoToken = result.undo
             await load()
         } catch { self.error = error.localizedDescription }

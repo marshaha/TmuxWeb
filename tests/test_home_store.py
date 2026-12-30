@@ -119,10 +119,30 @@ class HomeActivityTests(unittest.TestCase):
         groups = home_activity.build(cards, store.project_snapshot(), states, {}, [])
         self.assertEqual(len(groups),4)
         self.assertEqual([g["ids"] for g in groups[:2]], [[post["id"]]]*2)
-        self.assertEqual((groups[0]["busy"],groups[0]["needs"]),(1,1))
-        self.assertEqual(groups[0]["members"][0]["ref"],"old#6")
+        self.assertEqual((groups[0]["busy"],groups[0]["needs"]),(1,0))
+        self.assertEqual([m["ref"] for m in groups[0]["members"]],["#24"])
+        self.assertEqual(groups[0]["members"][0]["ids"],[post["id"]])
         self.assertEqual(cards[0]["progress"], {"done":1,"total":2,"next":"next"})
         self.assertEqual([len(g["ids"]) for g in groups[2:]], [1,2])
+
+    def test_clear_shared_group_and_undo(self):
+        store = HomeStore(":memory:")
+        self.addCleanup(store.close)
+        store.assign_project("%4", "A")
+        store.create_project("B")
+        store.update_memberships("%4", add=["B"], remove=[])
+        key = store.add_card("Shared", pane_id="%4")["id"]
+        fresh = store.add_card("New", pane_id="%4")
+        cleared = store.clear_cards([key], "A")
+        self.assertEqual(store.card_dismissals(), {(key,"A")})
+        self.assertEqual(store.clear_cards([key],"A"), {"removed":0})
+        self.assertEqual(store.undo_clear(cleared["undo"]), {"restored":1})
+        self.assertFalse(store.card_dismissals())
+        store.clear_cards([key],"A")
+        last = store.clear_cards([key],"B")
+        self.assertEqual(store.cards(),[fresh])
+        self.assertEqual(store.undo_clear(last["undo"]), {"restored":1})
+        self.assertEqual(store.card_dismissals(), {(key,"A")})
 
     def test_bulk_clear_only_removes_displayed_snapshot(self):
         store = HomeStore(":memory:")

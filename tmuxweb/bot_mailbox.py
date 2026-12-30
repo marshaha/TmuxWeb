@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS ext_requests (
 CREATE INDEX IF NOT EXISTS ext_requests_bot ON ext_requests (bot, created);
 CREATE TABLE IF NOT EXISTS ext_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
-ADDED = {"ext_bots": {"notify_email": "TEXT NOT NULL DEFAULT ''"},
+ADDED = {"ext_bots": {"display_name": "TEXT NOT NULL DEFAULT ''", "notify_email": "TEXT NOT NULL DEFAULT ''"},
          "ext_requests": {"chat_id": "TEXT NOT NULL DEFAULT ''", "request_id": "TEXT NOT NULL DEFAULT ''",
                           "claimed": "REAL NOT NULL DEFAULT 0", "claim_until": "REAL NOT NULL DEFAULT 0",
                           "claim_token": "TEXT NOT NULL DEFAULT ''",
@@ -263,6 +263,15 @@ class Mailbox:
                 raise Stale()
         return dict(name=name, token=token, revision=token_revision(digest))
 
+    def rename(self, name, display_name):
+        if re.search(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", display_name):
+            raise ValueError("显示名称不能包含控制字符")
+        label = display_name.strip()
+        with self.lock, self.db:
+            if not self.db.execute("UPDATE ext_bots SET display_name=? WHERE name=?", (label, name)).rowcount:
+                raise KeyError(name)
+        return {"name": name, "display_name": label}
+
     def set_notify(self, name, notify_email):
         notify_email = checked_email(notify_email)
         with self.lock:
@@ -287,7 +296,7 @@ class Mailbox:
     def listing(self):
         with self.lock:
             rows = self.db.execute("""
-                SELECT b.name, b.token_hash, b.webhook_url, b.created, b.seen, b.notify_email,
+                SELECT b.name, b.display_name, b.token_hash, b.webhook_url, b.created, b.seen, b.notify_email,
                        (SELECT COUNT(*) FROM ext_requests r WHERE r.bot=b.name AND r.answered=0
                             AND (r.needs_reply=1 OR (r.delivered=0 AND r.claimed=0))) AS waiting,
                        COALESCE((SELECT r.notify_error FROM ext_requests r WHERE r.bot=b.name

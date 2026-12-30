@@ -65,6 +65,24 @@ class BotRelayTests(unittest.TestCase):
         self.assertEqual(response.headers["cache-control"], "no-store")
         return response.json()
 
+    def test_display_name_keeps_grants_number_and_route(self):
+        self.grant("send_agent")
+        def peer():
+            return next(p for p in self.owner.get("/api/relay/peers").json()["peers"] if p["id"]=="ext:demo")
+        number = peer()["number"]
+        url = "/api/ext-bots/demo/display-name"
+        label = {"display_name":"测试助手"}
+        self.assertEqual(self.client.patch(url,headers=self.auth,json=label).status_code,401)
+        self.assertEqual(self.owner.patch(url,json={"display_name":"bad\nname"}).status_code,422)
+        self.owner.patch(url,json=label).raise_for_status()
+        self.assertEqual((peer()["number"],peer()["title"]), (number,"测试助手"))
+        self.mcp("send_agent",dict(self.task, return_result=False))
+        calls = self.owner.get("/api/home?activity=true").json()["mcp_calls"]
+        self.assertTrue(any(c["sender"]=="测试助手" for c in calls))
+        self.assertNotIn("side:A",str(calls))
+        self.owner.patch(url,json={"display_name":""}).raise_for_status()
+        self.assertEqual(peer()["title"],"demo")
+
     def test_file_return_scoped_and_resumable(self):
         import hashlib
         self.grant("send_agent")

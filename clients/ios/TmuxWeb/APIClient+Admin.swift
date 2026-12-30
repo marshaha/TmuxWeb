@@ -488,6 +488,11 @@ struct TunnelStatus: Decodable {
 }
 
 struct ExtBotRow: Decodable, Identifiable {
+    var displayName: String?
+    var label: String {
+        guard let displayName, !displayName.isEmpty else { return name }
+        return displayName
+    }
     var name: String
     var webhookUrl: String?
     var created: Double?
@@ -508,6 +513,7 @@ struct ExtBotRow: Decodable, Identifiable {
     var id: String { name }
 
     enum CodingKeys: String, CodingKey {
+        case displayName = "display_name"
         case name, created, seen, waiting, number, token, base, notified
         case revision
         case webhookUrl = "webhook_url"
@@ -518,6 +524,7 @@ struct ExtBotRow: Decodable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        displayName = c.flexibleString(forKey: .displayName)
         name = c.flexibleString(forKey: .name) ?? UUID().uuidString
         webhookUrl = c.flexibleString(forKey: .webhookUrl)
         created = c.flexibleDouble(forKey: .created)
@@ -861,13 +868,18 @@ extension APIClient {
             method: "POST", jsonBody: ["revision": revision]))
     }
 
+    func renameExtBot(name: String, displayName: String) async throws -> ExtBotRow {
+        try await twSend(twRequest("/api/ext-bots/\(adminEncode(name))/display-name",
+                                  method: "PATCH", jsonBody: ["display_name": displayName]))
+    }
+
     func deleteExtBot(name: String) async throws {
         try await twSendVoid(twRequest("/api/ext-bots/\(adminEncode(name))",
                                        method: "DELETE"))
     }
 
     /// Edit (or clear, with "") the notice address. PATCH is
-    /// the only editable field server-side; name/webhook are
+    /// for the notice address only; name/webhook are
     /// fixed at creation (web parity).
     @discardableResult
     func setExtBotNotifyEmail(name: String,

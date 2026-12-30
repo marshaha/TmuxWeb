@@ -38,6 +38,10 @@ def main():
                             "favorites":[dict(pane="%4",title="构建与回归",provider="codex",status="busy",
                                               preview=dict(text="正在运行回归测试",role="assistant"))],
                             "recent":[dict(pane="%4",title="构建与回归",host="Studio",status="busy",visited_at=stamp)],
+                            "mcp_calls":[dict(id="abc",sender="助手",target="#24",tool="send_agent",
+                                              created=stamp,status="submitted",pane="%4",sender_id="ext:a",target_id="%4"),
+                                         dict(id="def",sender="#42",target="#43",tool="ask_agent",created=stamp,
+                                              status="ok",pane="%3",sender_id="%2",target_id="%3")],
                             "cards":cards, "activity":[dict(project,ids=["progress"]),dict(id="alert",ids=[a["id"] for a in alerts])]}
                 response_board = {"stats":{"panes":2},"cards":[card]}
                 def route(request):
@@ -54,8 +58,12 @@ def main():
                     if path == "/api/home":
                         return request.fulfill(json=response_board)
                     if path == "/api/home/cards/clear":
+                        if request.request.post_data_json.get("project"):
+                            assert request.request.post_data_json == {"ids":["progress"],"project":"移动客户端"}
+                            response_board = dict(snapshot,cards=alerts,activity=snapshot["activity"][1:])
+                            return request.fulfill(json={"undo":"sample","removed":1})
                         assert request.request.post_data_json == {"ids":[item["id"] for item in cards]}
-                        response_board = dict(snapshot,cards=[],activity=[dict(project,ids=[])])
+                        response_board = dict(snapshot,cards=[],activity=[])
                         return request.fulfill(json={"undo":"sample","removed":200})
                     if path == "/api/home/cards/undo":
                         assert request.request.post_data_json == {"undo":"sample"}
@@ -93,6 +101,11 @@ def main():
                 expect(page.locator('#cards details')).to_have_count(2)
                 expect(project_el.locator("progress")).to_have_attribute("value","2")
                 expect(project_el.locator("summary")).to_contain_text("下一步 · 真机测试")
+                page.locator("#home-calls summary").click()
+                expect(page.locator("#call-rows")).to_contain_text("助手 → #24")
+                page.locator("#call-filter").select_option("%4")
+                expect(page.locator("#call-rows .member")).to_have_count(1)
+                expect(page.locator("#call-rows")).to_contain_text("助手 → #24")
                 project_el.locator("summary").click()
                 expect(project_el.locator(".member")).to_have_count(2)
                 expect(project_el.locator(".member").last).to_have_attribute("href","/?pane=node~%252")
@@ -108,11 +121,19 @@ def main():
                 expect(page.locator("#cards [data-card]")).to_have_count(25)
                 page.locator("#clear-cards").click()
                 expect(page.locator("#clear-cards")).to_be_hidden()
-                expect(page.locator("#cards details")).to_have_count(1)
+                expect(page.locator("#cards details")).to_have_count(0)
                 expect(page.locator("#favorites .card")).to_have_count(1)
                 page.locator("#undo-clear").click()
                 expect(page.locator("#cards details")).to_have_count(2)
                 assert writes == [("POST","/api/home/cards/clear"),("POST","/api/home/cards/undo")],writes
+                if not project_el.evaluate("el=>el.open"):
+                    project_el.locator("summary").click()
+                project_el.locator(".clear-group").click()
+                expect(page.locator("#cards details")).to_have_count(1)
+                expect(page.locator("#cards")).to_contain_text("定时任务重试")
+                expect(page.locator("#call-rows")).to_be_visible()
+                page.locator("#undo-clear").click()
+                expect(page.locator("#cards details")).to_have_count(2)
                 page.close()
                 print(f"{width}px pass", flush=True)
             browser.close()

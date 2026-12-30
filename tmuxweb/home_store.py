@@ -89,6 +89,10 @@ class HomeStore:
                        updated_at REAL NOT NULL
                    )"""
             )
+            self._conn.execute("""CREATE TABLE IF NOT EXISTS card_dismissals (
+                card_id TEXT, project TEXT, PRIMARY KEY(card_id,project))""")
+            self._conn.execute("""CREATE TRIGGER IF NOT EXISTS prune_card_dismissals
+                AFTER DELETE ON cards BEGIN DELETE FROM card_dismissals WHERE card_id=OLD.id; END""")
             self._conn.execute(
                 """CREATE TABLE IF NOT EXISTS recent (
                        pane_id TEXT PRIMARY KEY,
@@ -299,6 +303,7 @@ class HomeStore:
             self._conn.execute(
                 "UPDATE pane_project_links SET project=? WHERE project=?",
                 (new, old))
+            self._conn.execute("UPDATE card_dismissals SET project=? WHERE project=?", (new, old))
             return {"project": new, "renamed": True}
 
     def delete_project(self, name):
@@ -322,6 +327,7 @@ class HomeStore:
                 "DELETE FROM pane_project_links WHERE project=?", (name,))
             self._conn.execute(
                 "DELETE FROM projects WHERE name=?", (name,))
+            self._conn.execute("DELETE FROM card_dismissals WHERE project=?", (name,))
             for pane in primaries:
                 remaining = [row[0] for row in self._conn.execute(
                     "SELECT project FROM pane_project_links WHERE pane=?",
@@ -643,7 +649,11 @@ class HomeStore:
             self._conn.commit()
             return cursor.rowcount > 0
 
-    def clear_cards(self, ids):
+    def card_dismissals(self):
+        with self._lock:
+            return {tuple(row) for row in self._conn.execute("SELECT card_id,project FROM card_dismissals")}
+
+    def clear_cards(self, ids, project="", resolve=None):
         """Delete only the snapshot the user saw, preserving concurrent publications."""
         if not ids or len(ids) > MAX_CARDS:
             raise ValueError("Invalid card selection")
@@ -653,12 +663,33 @@ class HomeStore:
                 self._conn.execute("BEGIN IMMEDIATE")
                 rows = self._conn.execute(
                     f"SELECT * FROM cards WHERE id IN ({marks}) ORDER BY created_at DESC", ids).fetchall()
-                self._conn.execute(f"DELETE FROM cards WHERE id IN ({marks})", ids)
-            if not rows:
+                # A shared publication remains in the other projects. Only its last
+                # visible group removes the underlying card. Recheck membership here.
+                selected = set(ids)
+                prior = {(key, name) for key, name in self.card_dismissals() if key in selected}
+                hidden = []
+                if project:
+                    memberships = self.project_snapshot()["memberships"]
+                    drop = []
+                    for row in rows:
+                        key = row["id"]
+                        pane = resolve(row["pane_id"]) if resolve else row["pane_id"]
+                        visible = [name for name in memberships.get(pane, ())
+                                   if (key, name) not in prior]
+                        if project not in visible:
+                            continue
+                        if len(visible) > 1:
+                            hidden.append((key, project))
+                        else:
+                            drop.append(row)
+                    rows = drop
+                    self._conn.executemany("INSERT INTO card_dismissals VALUES(?,?)", hidden)
+                self._conn.executemany("DELETE FROM cards WHERE id=?", [(row["id"],) for row in rows])
+            if not rows and not hidden:
                 return {"removed": 0}
             token = uuid.uuid4().hex
-            self._undo = (token, time.monotonic()+20, rows)
-            return {"removed": len(rows), "undo": token}
+            self._undo = (token, time.monotonic()+20, rows, hidden, prior)
+            return {"removed": len(rows)+len(hidden), "undo": token}
 
     def forget_clear(self, token):
         with self._lock:
@@ -675,5 +706,11 @@ class HomeStore:
                 rows = self._undo[2][:max(available, 0)]
                 self._conn.executemany("""INSERT INTO cards(id,title,body,pane_id,kind,created_at,updated_at)
                     VALUES (:id,:title,:body,:pane_id,:kind,:created_at,:updated_at)""", rows)
+                for key, name in self._undo[4]:
+                    if any(row["id"] == key for row in rows):
+                        self._conn.execute("""INSERT OR IGNORE INTO card_dismissals
+                            SELECT ?,name FROM projects WHERE name=?""", (key,name))
+                shown = self._conn.executemany(
+                    "DELETE FROM card_dismissals WHERE card_id=? AND project=?", self._undo[3]).rowcount
             self._undo = None
-            return {"restored": len(rows)}
+            return {"restored": len(rows)+shown}
