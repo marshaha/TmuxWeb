@@ -2203,22 +2203,40 @@ class SSHRunner:
         return panes
 
     def chat_pane(self, pane_id: str) -> dict:
-        """Look up one live pane without transferring unrelated processes."""
+        """Look up one live pane in a single round trip.
+
+        When the foreground command does not name an agent (shell-wrapped
+        CLI), provider detection needs the process table — but that used to
+        cost a second SSH/agent round trip on every transcript poll. The
+        shell now decides on the spot: the command field (7th) is matched
+        against the adapters' own command prefixes, and ``ps`` only runs,
+        in the same command, when no prefix matches. A sleep-owner pane
+        still pays the ps: its provider is only trusted after the build
+        check in parse_tmux_panes, which the shell cannot replicate.
+        """
         if not PANE_ID_RE.fullmatch(pane_id):
             raise ValueError("invalid pane id")
-        command = "${TMUX_BIN:-tmux} " + shlex.join(["display-message", "-p", "-t", pane_id, self._pane_format()])
+        prefixes = sorted({prefix for adapter in transcript_reader.adapters()
+                           for prefix in adapter.command_prefixes
+                           if re.fullmatch(r"[a-z0-9_-]+", prefix)})
+        known = "|".join(prefix + "*" for prefix in prefixes) or "''"
+        display = "${TMUX_BIN:-tmux} " + shlex.join(
+            ["display-message", "-p", "-t", pane_id, self._pane_format()])
+        command = (
+            f"line=$({display}) || exit $?; printf '%s\\n' \"$line\"; "
+            f"cmd=$(printf '%s' \"$line\" | awk -F{shlex.quote(FIELD_SEPARATOR)} "
+            f"'{{print tolower($7)}}'); "
+            f"case \"$cmd\" in {known}) ;; *) "
+            f"printf '\\n{PROCESS_TABLE_MARK}\\n'; "
+            f"ps -A -o pid=,ppid=,args= 2>/dev/null || true;; esac"
+        )
         result = self.run(command, timeout=self.probe_timeout)
         if result.returncode:
             raise RuntimeError(result.stderr.decode(errors="replace").strip() or "remote tmux lookup failed")
         panes = self._parse_list_output(result.stdout.decode(errors="replace"))
         if len(panes) != 1 or panes[0]["pane_id"] != pane_id:
             raise KeyError(pane_id)
-        pane = panes[0]
-        if not pane["provider"] and pane.get("pane_pid"):
-            processes = self.run("ps -A -o pid=,ppid=,args=", timeout=self.probe_timeout)
-            table = transcript_reader.parse_process_table(processes.stdout.decode(errors="replace"))
-            pane["provider"] = transcript_reader.provider_for_pane(pane, table)
-        return pane
+        return panes[0]
 
     def list_panes(self, timeout: int = 15) -> list[dict]:
         command = self._list_panes_command()

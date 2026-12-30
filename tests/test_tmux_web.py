@@ -136,6 +136,14 @@ class FakeTmux(TmuxBackend):
     def list_panes(self):
         return self.panes
 
+    def chat_pane(self, pane_id):
+        # Single-pane lookup, like the real display-message path: never
+        # falls back to listing (or to real tmux via the inherited method).
+        for pane in self.panes:
+            if pane["id"] == pane_id:
+                return pane
+        raise TmuxError("pane not found")
+
     def send_key(self, pane_id, key, pane=None):
         """记录按键，绝不落到真实 tmux 上。
 
@@ -5575,15 +5583,90 @@ class TmuxWebTests(unittest.TestCase):
         self.assertFalse(first["waiting"])
         self.assertEqual(len(calls), 1)
         sig = first["signature"]
-        with patch("tmux_web.agent_status.status_for_pane", return_value="busy"):
+        # The stub re-judges waiting from the cached session file itself,
+        # never by re-resolving it from cwd/title.
+        with patch("tmux_web.agent_status.status_for_file", return_value="busy") as probe, \
+                patch("tmux_web.agent_status.status_for_pane",
+                      side_effect=AssertionError("stub must not re-resolve the session file")):
             second = self.client.get("/api/panes/%254/transcript", params={"sig": sig}).json()
+        self.assertEqual(probe.call_args.args[1], _path)
         self.assertEqual(second, {"unchanged": True, "signature": sig, "waiting": True,
                                   "waiting_since": "2026-10-27T22:00:00Z", "has_more": False})
         self.assertEqual(len(calls), 1, "stub 路径不能重读 transcript")
-        with patch("tmux_web.agent_status.status_for_pane", return_value="idle"):
+        with patch("tmux_web.agent_status.status_for_file", return_value="idle"):
             third = self.client.get("/api/panes/%254/transcript", params={"sig": sig}).json()
         self.assertFalse(third["waiting"])
         self.assertEqual(len(calls), 1)
+
+    def test_stub_poll_rereads_when_pane_pid_changes(self):
+        """pane id 被复用（pid 变了）时 sig 缓存必须失效，不能回 unchanged。"""
+        self.login()
+        self.tmux.panes[0]["pane_pid"] = "4242"
+        messages = [{"id": "a1", "role": "assistant", "text": "答", "timestamp": None}]
+        _path, _state, fake = self._fake_session_transcript(messages)
+        calls = []
+
+        def counting(pane_id, limit=200, refresh=False, pane=None):
+            calls.append(pane_id)
+            return fake(pane_id, limit, refresh, pane)
+
+        self.tmux.transcript = counting
+        with patch("tmux_web.agent_status.status_for_pane", return_value="idle"):
+            first = self.client.get("/api/panes/%254/transcript").json()
+        sig = first["signature"]
+        with patch("tmux_web.agent_status.status_for_file", return_value="idle"):
+            stub = self.client.get("/api/panes/%254/transcript", params={"sig": sig}).json()
+        self.assertTrue(stub["unchanged"])
+        self.assertEqual(len(calls), 1)
+        self.tmux.panes[0]["pane_pid"] = "9999"  # same pane id, new generation
+        with patch("tmux_web.agent_status.status_for_pane", return_value="idle"):
+            again = self.client.get("/api/panes/%254/transcript", params={"sig": sig}).json()
+        self.assertEqual(len(calls), 2, "pid 变化必须重读，不能吃旧 sig 缓存")
+        self.assertNotIn("messages", again)  # same content: stub after the re-read
+
+    def test_claude_same_pid_session_switch_replaces_identical_anchor(self):
+        self.login()
+        url = "/api/panes/%254/transcript"
+        self.tmux.panes[0].update(pane_pid="4242", command="claude", provider="claude")
+        path, state, fake = self._fake_session_transcript([dict(id="m1", role="assistant", text="old")])
+        session = "old-session"
+        def read(*args, **kwargs):
+            return dict(fake(*args, **kwargs), session_id=session)
+        self.tmux.transcript = read
+        # /clear may leave the previous file untouched and reuse the same pane.
+        with patch("tmux_web.TRANSCRIPT_BINDING_TTL", 0):
+            first = self.client.get(url).json()
+        session = "new-session"
+        state["messages"][0]["text"] = "new"
+        for query in (dict(sig=first["signature"], since="m1"), dict(since=first["signature"])):
+            second = self.client.get(url, params=query).json()
+            self.assertNotIn("unchanged", second)
+            self.assertNotIn("incremental", second)
+            self.assertNotEqual(second["signature"], first["signature"])
+            self.assertEqual(second["messages"][0]["text"], "new")
+
+    def test_poll_rechecks_provider_and_file_replacement_before_expiry(self):
+        self.login()
+        url = "/api/panes/%254/transcript"
+        pane = self.tmux.panes[0]
+        pane.update(pane_pid="4242", provider="claude")
+        path, _, fake = self._fake_session_transcript([dict(id="m1", role="assistant", text="old")])
+        with patch.object(self.tmux, "transcript", side_effect=fake) as reader:
+            sig = self.client.get(url).json()["signature"]
+            for field, value in (("provider","kimi"), ("bot_chat","bot/new"), ("path","/new")):
+                pane[field] = value
+                reader.reset_mock()
+                self.client.get(url, params={"sig": sig}).raise_for_status()
+                reader.assert_called_once()
+            # Atomic replacement may preserve size and mtime.
+            stat = os.stat(path)
+            with tempfile.NamedTemporaryFile(dir=Path(path).parent, delete=False) as replacement:
+                replacement.write(Path(path).read_bytes())
+            os.utime(replacement.name, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            os.replace(replacement.name, path)
+            reader.reset_mock()
+            self.client.get(url, params={"sig": sig}).raise_for_status()
+            reader.assert_called_once()
 
     def test_since_returns_only_new_messages(self):
         """since=最后一条消息 id（或完整 signature）只回该点之后的新消息。"""
@@ -5595,7 +5678,8 @@ class TmuxWebTests(unittest.TestCase):
         _path, state, fake = self._fake_session_transcript(messages)
         self.tmux.transcript = fake
         first = self.client.get("/api/panes/%254/transcript").json()
-        self.assertEqual(first["signature"], "%s|2|m2" % first["mtime"])
+        self.assertTrue(first["signature"].startswith("claude-"))
+        self.assertTrue(first["signature"].endswith(";%s|2|m2" % first["mtime"]))
         state["messages"].append(
             {"id": "m3", "role": "assistant", "text": "三", "timestamp": 3})
         # 新消息一定伴随 session 文件变大：只改内存、不动文件时 stat 判定无变化是对的
@@ -5811,7 +5895,7 @@ class TmuxWebTests(unittest.TestCase):
         with patch("tmux_web.agent_status.status_for_pane", return_value="idle"):
             first = self.client.get("/api/panes/%254/transcript").json()
         self.assertFalse(first["waiting"])
-        with patch("tmux_web.agent_status.status_for_pane", return_value="busy"):
+        with patch("tmux_web.agent_status.status_for_file", return_value="busy"):
             thread, started, result = self._get_in_thread(
                 "/api/panes/%254/transcript",
                 params={"sig": first["signature"], "wait": 20})

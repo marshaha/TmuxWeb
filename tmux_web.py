@@ -181,6 +181,8 @@ def terminal_fragment(raw: str, lines: int) -> dict:
 # this long waiting for the session file (or the agent's running state) to
 # move, so one request replaces ~10 polls on a slow link. 25s stays under the
 # usual 30s proxy idle timeout; 0 keeps the old poll-stub behaviour.
+# A CLI can change conversations in place without writing to its old file.
+TRANSCRIPT_BINDING_TTL = 5.0
 LONG_POLL_MAX_SECONDS = 25.0
 LONG_POLL_CHECK_SECONDS = 0.2
 LONG_POLL_WAITING_CHECK_SECONDS = 1.0
@@ -865,8 +867,9 @@ class TmuxBackend:
             raise
         return {"session": name, "killed": True}
 
-    def list_panes(self) -> list[dict]:
-        format_string = FIELD_SEPARATOR.join([
+    @staticmethod
+    def _pane_format() -> str:
+        return FIELD_SEPARATOR.join([
             "#{pane_id}", "#{session_name}:#{window_index}.#{pane_index}",
             "#{session_name}", "#{window_index}", "#{window_name}", "#{pane_index}",
             "#{pane_current_command}", HARNESS_TITLE_FORMAT, "#{pane_current_path}",
@@ -874,57 +877,97 @@ class TmuxBackend:
             "#{pane_pid}", "#{@tmuxweb_status}", "#{@tmuxweb_name}", "#{@tmuxweb_bot_chat}", "#{@tmuxweb_sleep}",
             "#{@tmuxweb_hermes_gateway}",
         ])
-        raw = self._run("list-panes", "-a", "-F", format_string)
-        panes = []
-        for line in raw.splitlines():
-            fields = line.split(FIELD_SEPARATOR)
-            if len(fields) not in (12, 13, 14, 15, 16, 17, 18, 19):
-                continue
-            pane_id, target, session, window, window_name, index, command, title, path, active, width, height = fields[:12]
-            activity = fields[12] if len(fields) > 12 else ""
-            pane_pid = fields[13] if len(fields) > 13 else ""
-            pane = {
-                "id": pane_id,
-                "host_id": "localhost",
-                "target": target,
-                "session": session,
-                "window": window,
-                "window_name": window_name,
-                "index": index,
-                "command": command,
-                "title": title,
-                "path": path,
-                "active": active == "1",
-                "activity": int(activity) if str(activity).isdigit() else 0,
-                "width": int(width),
-                "height": int(height),
-            }
-            if len(fields) >= 15 and script_report(fields[14], pane_pid):
-                pane["script_signal"] = fields[14]
-            if len(fields) >= 17 and fields[16]:
-                pane["bot_chat"] = fields[16]
-            if len(fields) >= 16 and fields[15].strip():
-                # 用户给这段对话起的名字：pane_title 会被程序不停覆盖，窗口名和
-                # 侧栏共用，所以单独放一个 pane option
-                pane["custom_name"] = fields[15].strip()
-            if len(fields) == 19 and fields[18]:
-                pane["hermes_gateway"] = fields[18]
-            if len(fields) >= 18:
-                owner, sep, sid = fields[17].partition("/")
-                if sep and owner in providers.names() and (not sid or sleep_owner.SESSION.fullmatch(sid)):
-                    pane["sleep_owner"] = owner
-                    if sid:
-                        pane["sleep_session"] = sid
-            if pane_pid:
-                # lets transcript() skip its own display-message lookup;
-                # older output without the field keeps the old dict shape
-                pane["pane_pid"] = pane_pid
-            panes.append(pane)
-        table = local_process_table()
+
+    @staticmethod
+    def _parse_pane_line(line: str) -> dict | None:
+        fields = line.split(FIELD_SEPARATOR)
+        if len(fields) not in (12, 13, 14, 15, 16, 17, 18, 19):
+            return None
+        pane_id, target, session, window, window_name, index, command, title, path, active, width, height = fields[:12]
+        activity = fields[12] if len(fields) > 12 else ""
+        pane_pid = fields[13] if len(fields) > 13 else ""
+        pane = {
+            "id": pane_id,
+            "host_id": "localhost",
+            "target": target,
+            "session": session,
+            "window": window,
+            "window_name": window_name,
+            "index": index,
+            "command": command,
+            "title": title,
+            "path": path,
+            "active": active == "1",
+            "activity": int(activity) if str(activity).isdigit() else 0,
+            "width": int(width),
+            "height": int(height),
+        }
+        if len(fields) >= 15 and script_report(fields[14], pane_pid):
+            pane["script_signal"] = fields[14]
+        if len(fields) >= 17 and fields[16]:
+            pane["bot_chat"] = fields[16]
+        if len(fields) >= 16 and fields[15].strip():
+            # 用户给这段对话起的名字：pane_title 会被程序不停覆盖，窗口名和
+            # 侧栏共用，所以单独放一个 pane option
+            pane["custom_name"] = fields[15].strip()
+        if len(fields) == 19 and fields[18]:
+            pane["hermes_gateway"] = fields[18]
+        if len(fields) >= 18:
+            owner, sep, sid = fields[17].partition("/")
+            if sep and owner in providers.names() and (not sid or sleep_owner.SESSION.fullmatch(sid)):
+                pane["sleep_owner"] = owner
+                if sid:
+                    pane["sleep_session"] = sid
+        if pane_pid:
+            # lets transcript() skip its own display-message lookup;
+            # older output without the field keeps the old dict shape
+            pane["pane_pid"] = pane_pid
+        return pane
+
+    @staticmethod
+    def _with_provider(pane: dict, table_cache: dict) -> dict:
+        """Resolve one pane's provider, fetching the process table lazily.
+
+        ``table_cache`` is shared across a listing so ``ps`` (and its dict
+        copy) is paid at most once, and only when some pane's foreground
+        command does not already name its agent. The verdict is identical
+        to the old eager path: agy IPC first, then the sleep owner, then
+        command/tree detection.
+        """
+        if chat_ipc.available(pane.get("pane_pid"), "agy"):
+            pane["provider"] = "agy"
+        elif pane.get("sleep_owner"):
+            pane["provider"] = pane["sleep_owner"]
+        elif provider := transcript_reader.provider_for_command(pane.get("command")):
+            pane["provider"] = provider
+        else:
+            if "table" not in table_cache:
+                table_cache["table"] = local_process_table()
+            pane["provider"] = transcript_reader.provider_for_pane(pane, table_cache["table"])
+        return pane
+
+    def list_panes(self) -> list[dict]:
+        raw = self._run("list-panes", "-a", "-F", self._pane_format())
+        panes = [pane for line in raw.splitlines()
+                 if (pane := self._parse_pane_line(line)) is not None]
+        table_cache: dict = {}
         for pane in panes:
-            pane["provider"] = ("agy" if chat_ipc.available(pane.get("pane_pid"), "agy") else
-                                pane.get("sleep_owner") or transcript_reader.provider_for_pane(pane, table))
+            self._with_provider(pane, table_cache)
         return panes
+
+    def chat_pane(self, pane_id: str) -> dict:
+        """One live pane via display-message, the local twin of the remote
+        SSHRunner.chat_pane: the transcript poll validates a single pane
+        generation (id + pane_pid + provider/custom_name) without listing
+        every pane and resolving every provider on each unchanged poll."""
+        if not PANE_RE.fullmatch(pane_id):
+            raise TmuxError("invalid pane id")
+        raw = self._run("display-message", "-p", "-t", pane_id, self._pane_format())
+        lines = raw.splitlines()
+        pane = self._parse_pane_line(lines[0]) if len(lines) == 1 else None
+        if pane is None or pane["id"] != pane_id:
+            raise TmuxError("pane not found")
+        return self._with_provider(pane, {})
 
     def validate_pane(self, pane_id: str) -> dict:
         if not PANE_RE.fullmatch(pane_id):
@@ -3344,6 +3387,10 @@ def create_app(
                 pane = transport.chat_pane(actual)
             except KeyError as exc:
                 raise HTTPException(404, "remote pane not found") from exc
+            except TmuxError as exc:
+                # The local backend's single-pane lookup: a missing pane is
+                # the same 404 pane_or_404 used to answer, not a 503.
+                raise HTTPException(404, str(exc)) from exc
             except (RuntimeError, OSError) as exc:
                 raise HTTPException(503, str(exc)) from exc
         else:
@@ -8971,6 +9018,15 @@ def create_app(
     # unchanged poll skip the read+parse entirely (see transcript()).
     transcript_sig_cache: dict[str, dict] = {}
 
+    def transcript_binding(pane):
+        # A wrapper shell may outlive the agent, a Bot chat or its working directory.
+        return tuple(pane.get(k) for k in ("pane_pid", "provider", "command", "path",
+                                          "bot_chat", "sleep_owner", "sleep_session", "hermes_gateway"))
+
+    def transcript_file_stamp(stat):
+        return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
     def waiting_facts(messages):
         """(last role, last user timestamp) — what the waiting verdict is built on."""
         last = messages[-1] if messages else {}
@@ -9028,20 +9084,31 @@ def create_app(
         finished) since, which only the session file knows. A cached waiting
         must never be served stale, or the poll interval decays to 10s while
         a long task is still silently running.
+
+        The verdict is read from the very file whose stat gates this stub
+        (``hit["path"]``), not re-resolved from cwd/title: resolution scans
+        every session in the project dir (title search reads candidate
+        files) and can even land on a sibling session in the same cwd,
+        while the tail classify on the known file is one bounded read and
+        still applies the stale-busy flip.
         """
-        if hit.get("shared_codex"):
+        if hit.get("shared_codex") or hit.get("provider") == "agy":
             return hit["waiting"], hit.get("waiting_since")
         waiting = (hit.get("last_role") == "user")
         if not waiting:
-            provider = (pane.get("provider")
-                        or transcript_reader.provider_for_command(pane.get("command")) or "")
-            waiting = agent_busy(provider, pane)
+            provider = hit.get("provider") or pane.get("provider") or transcript_reader.provider_for_command(pane.get("command"))
+            try:
+                waiting = bool(provider) and agent_status.status_for_file(
+                    provider, hit["path"]) == agent_status.BUSY
+            except (OSError, ValueError):
+                LOGGER.debug("Transcript status unavailable for %s", provider, exc_info=True)
+                waiting = hit["waiting"]
         return bool(waiting), (hit.get("last_user_ts") if waiting else None)
 
-    def unchanged_stub(pane: dict, hit: dict, signature: str, long_poll: bool = False,
+    async def unchanged_stub(pane: dict, hit: dict, signature: str, long_poll: bool = False,
                        resend: dict | None = None) -> dict:
         """The tiny unchanged reply, with waiting re-judged and the cache updated."""
-        waiting, since = fresh_waiting_for_hit(pane, hit)
+        waiting, since = await asyncio.to_thread(fresh_waiting_for_hit, pane, hit)
         hit["waiting"] = waiting
         hit["waiting_since"] = since
         stub: dict = {"unchanged": True, "signature": signature, "waiting": waiting,
@@ -9071,7 +9138,7 @@ def create_app(
                 return "changed"
             if time.monotonic() >= hit["expires"]:
                 return "changed"
-            if (stat.st_mtime_ns, stat.st_size) != (hit["mtime_ns"], hit["size"]):
+            if transcript_file_stamp(stat) != hit["stamp"]:
                 return "changed"
             now = loop.time()
             if now - last_waiting_check >= LONG_POLL_WAITING_CHECK_SECONDS:
@@ -9106,10 +9173,10 @@ def create_app(
         require_auth(request)
         return await asyncio.to_thread(public_tunnel.stop)
 
-    transcript_waits: dict[tuple[str, str, float], asyncio.Task] = {}
+    transcript_waits: dict[tuple[str, int, float], asyncio.Task] = {}
 
     async def wait_for_pane_transcript(pane_id: str, pane: dict, hit: dict, seconds: float) -> str:
-        key = (pane_id, hit["signature"], seconds)
+        key = (pane_id, id(hit), seconds)
         task = transcript_waits.get(key)
         if task is None:
             async def wait():
@@ -9143,7 +9210,7 @@ def create_app(
             return await read()
         # A federated viewer must pass its own grants check first. Never join
         # another transport, a previous pane incarnation or an owner request.
-        key = (pane_id, limit, pane.get("bot_chat", ""), pane.get("pane_pid"), fed_agent)
+        key = (pane_id, limit, transcript_binding(pane), fed_agent)
         task = transcript_reads.get(key)
         if task is None:
             async def shared_read():
@@ -9466,29 +9533,34 @@ def create_app(
         waited = False      # an answer is a long poll only if this request really was held
         if not refresh and is_local and not cached_session:
             hit = transcript_sig_cache.get(pane_id)
-            if hit and hit["pid"] == pane.get("pane_pid") and time.monotonic() < hit["expires"]:
+            if hit and hit["binding"] == transcript_binding(pane) and time.monotonic() < hit["expires"]:
                 try:
                     stat = os.stat(hit["path"])
                 except OSError:
                     stat = None
-                if stat is not None and (stat.st_mtime_ns, stat.st_size) == (hit["mtime_ns"], hit["size"]):
+                if stat is not None and transcript_file_stamp(stat) == hit["stamp"]:
                     baseline = False
                     if sig and sig == hit["signature"]:
                         baseline = True
                     if since and not sig:
                         anchor = since.rsplit("|", 1)[-1] if "|" in since else since
-                        if anchor and anchor == hit["signature"].rsplit("|", 1)[-1]:
+                        if anchor and ("|" not in since or since == hit["signature"]) and anchor == hit["signature"].rsplit("|", 1)[-1]:
                             baseline = True
                     if baseline:
                         if wait_seconds > 0:
                             outcome = await wait_for_pane_transcript(pane_id, pane, hit, wait_seconds)
                             waited = True
-                            if outcome in ("waiting_flipped", "timeout"):
-                                return PlainJSONResponse(unchanged_stub(
+                            # A parked request may wake after a different pane generation took over.
+                            transport, actual, pane = await lookup_chat_target(pane_id)
+                            if (outcome in ("waiting_flipped", "timeout")
+                                    and transcript_sig_cache.get(pane_id) is hit
+                                    and hit["binding"] == transcript_binding(pane)
+                                    and time.monotonic() < hit["expires"]):
+                                return PlainJSONResponse(await unchanged_stub(
                                     pane, hit, hit["signature"], long_poll=True, resend=resend_state))
                             # "changed": fall through to the full read below
                         else:
-                            return PlainJSONResponse(unchanged_stub(
+                            return PlainJSONResponse(await unchanged_stub(
                                 pane, hit, sig or hit["signature"], resend=resend_state))
         try:
             data = await read_pane_transcript(pane_id, pane, limit, bool(refresh), target=(transport, actual))
@@ -9517,7 +9589,13 @@ def create_app(
             if routes or returned:
                 route_tag = "relay-" + hashlib.sha256(
                     json.dumps([routes,returned], sort_keys=True).encode()).hexdigest()[:16] + ";"
-            if data.get("provider") in ("kimi", "agy", "codex") and data.get("session_id"):
+            if data.get("provider") == "claude" and data.get("session_id"):
+                # /clear and /resume can preserve the PID, mtime and tail message ID.
+                # A legacy bare message ID remains a valid incremental anchor.
+                route_tag += "claude-" + hashlib.sha256(str(data["session_id"]).encode()).hexdigest()[:24] + ";"
+                if not sig and "|" in since:
+                    sig = since
+            elif data.get("provider") in ("kimi", "agy", "codex") and data.get("session_id"):
                 # A recovered session can contain the very same message IDs.
                 # Never append a new session's tail to another history.
                 route_tag += data["provider"] + "-" + str(data["session_id"]) + ";"
@@ -9546,11 +9624,10 @@ def create_app(
                     stat = None
                 if stat is not None:
                     transcript_sig_cache[pane_id] = {
-                        "pid": pane.get("pane_pid"),
+                        "binding": transcript_binding(pane), "provider": data.get("provider"),
                         "shared_codex": data.get("shared_codex", False),
-                        "expires": (time.monotonic() + 3 if data.get("shared_codex") else
-                                    time.monotonic() + 5 if data.get("provider") in ("kimi","hermes","codex") else float("inf")),
-                        "path": source_path, "mtime_ns": stat.st_mtime_ns, "size": stat.st_size,
+                        "expires": time.monotonic() + (3 if data.get("shared_codex") else TRANSCRIPT_BINDING_TTL),
+                        "path": source_path, "stamp": transcript_file_stamp(stat),
                         "signature": signature, "waiting": data.get("waiting"),
                         "waiting_since": data.get("waiting_since"), "has_more": data.get("has_more"),
                         "last_role": last_role, "last_user_ts": last_user_ts}
@@ -9558,6 +9635,8 @@ def create_app(
                         transcript_sig_cache.clear()
                 else:
                     transcript_sig_cache.pop(pane_id, None)
+            elif is_local:
+                transcript_sig_cache.pop(pane_id, None)
             held = bool(wait_seconds > 0 and is_local)
             if sig and sig == signature:
                 stub: dict = {"unchanged": True, "signature": signature, "waiting": data.get("waiting"),
@@ -9569,7 +9648,9 @@ def create_app(
                 if held and waited:
                     stub["long_poll"] = True
                 return PlainJSONResponse(stub)
-            same_routes = sig.startswith(route_tag) if route_tag else not sig.startswith("relay-")
+            same_routes = sig.startswith(route_tag) if route_tag else not sig.startswith(("relay-", "claude-"))
+            if not sig and route_tag.startswith("claude-"):
+                same_routes = True  # legacy since=<message id>
             # Widgets changed on an existing row: an incremental
             # slice after the anchor would not carry the updated
             # row, so answer in full (0.176).
