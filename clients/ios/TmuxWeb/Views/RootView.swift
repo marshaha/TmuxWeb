@@ -643,7 +643,7 @@ struct MainTabView: View {
             bottomItem(.home, icon: "house", badge: 0)
             // Search page entry retired (sidebar search field
             // covers it): this button toggles the
-            // 主机|项目|最近|Bot|聊天室 segment row above it.
+            // 主机|项目|Bot|聊天室|最近 segment row above it.
             Button {
                 withAnimation(.spring(response: 0.32,
                                       dampingFraction: 0.85)) {
@@ -668,7 +668,7 @@ struct MainTabView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("主机项目最近 Bot 聊天室分组")
+            .accessibilityLabel("主机项目 Bot 聊天室最近分组")
             .accessibilityAddTraits(segmentVisible ? [.isSelected] : [])
             bottomItem(.grid, icon: "square.grid.2x2", badge: 0)
             bottomItem(.needs, icon: "bell", badge: needsBadge)
@@ -1280,7 +1280,7 @@ struct ServerSetupView: View {
 /// overlap in the 2026-12-20 screenshot), and tapping a pane
 /// calls onSelectEmbedded (swap in place and close the drawer)
 /// instead of pushing / presenting. Search,
-/// 主机/项目/最近/Bot/聊天室 segments, recents/favorites, workspace tabs and
+/// 主机/项目/Bot/聊天室/最近 segments, recents/favorites, workspace tabs and
 /// the 20s poll are the same code in both forms; the drawer only
 /// instantiates this view while presented, so its .task polls
 /// start on open (immediate load) and cancel on close.
@@ -1342,7 +1342,7 @@ struct PaneListView: View {
     @State private var newSessionSeed: NewSessionSeed?
     @State private var gridPane: Pane?
     /// Shared between the list page and the drawer instance:
-    /// switching 主机/项目/最近/Bot/聊天室 happens in the drawer (Muse
+    /// switching 主机/项目/Bot/聊天室/最近 happens in the drawer (Muse
     /// logic), the main list just renders the chosen grouping.
     @AppStorage("sidebarGroupMode") private var groupModeRaw = GroupMode.host.rawValue
     @AppStorage("sidebarSegmentVisible") private var segmentVisible = false
@@ -1497,7 +1497,7 @@ struct PaneListView: View {
         var message: String
     }
 
-    enum GroupMode: String, CaseIterable { case host = "主机", project = "项目", recent = "最近", bot = "Bot", room = "聊天室" }
+    enum GroupMode: String, CaseIterable { case host = "主机", project = "项目", bot = "Bot", room = "聊天室", recent = "最近" }
     struct BotActivityTarget: Identifiable {
         var host: Host
         var group: BotGroup
@@ -1638,17 +1638,17 @@ struct PaneListView: View {
 
     /// Compact two-row header (list page + drawer share it):
     /// row 1 = search field + expand/collapse-all, row 2 =
-    /// 主机|项目|最近|Bot|聊天室 segmented + workspace tabs scrolling in
+    /// 主机|项目|Bot|聊天室|最近 segmented + workspace tabs scrolling in
     /// the remaining width. Replaces the old stack of large
     /// title + searchable + segmented + tab strip (five layers
     /// ate half the screen, leaving two list rows visible).
     private var headerBar: some View {
         VStack(spacing: 8) {
             searchField
-            // Muse logic: 主机/项目/最近/Bot/聊天室 switching lives in the
+            // Muse logic: 主机/项目/Bot/聊天室/最近 switching lives in the
             // left drawer only; the main list page has no segment
             // tab row, just search (+ workspace tabs when open).
-            // 主机|项目|最近|Bot|聊天室 segment lives in the drawer bottom
+            // 主机|项目|Bot|聊天室|最近 segment lives in the drawer bottom
             // controls (lower half), not up here.
             if !tabs.isEmpty {
                 tabStrip
@@ -1782,7 +1782,8 @@ struct PaneListView: View {
             hostSections
             importedSection
         } else if groupMode == .recent {
-            // 最近 is its own tab (left of Bot); pinned-first
+            // 最近 is its own tab (right of 聊天室, matching
+            // Web Host|Project|Bot|聊天室|Recent); pinned-first
             // logic inside recentsSection is unchanged.
             recentsSection
         } else {
@@ -1876,7 +1877,7 @@ struct PaneListView: View {
     }
 
     /// Drawer header: title + counts only. # jump, … menu and
-    /// the 主机|项目|最近|Bot|聊天室 segment live in the bottom controls
+    /// the 主机|项目|Bot|聊天室|最近 segment live in the bottom controls
     /// (lower half); new session is the host-header +.
     private var drawerHeader: some View {
         HStack(spacing: 6) {
@@ -1959,7 +1960,7 @@ struct PaneListView: View {
         .background(Color.twSystemBackground)
     }
 
-    /// Bottom controls: 主机|项目|最近|Bot|聊天室 segment with a sliding
+    /// Bottom controls: 主机|项目|Bot|聊天室|最近 segment with a sliding
     /// indicator; swipe left/right on this bottom area switches
     /// mode (drag follows the indicator, release snaps), tap
     /// also works. Expand/collapse-all on its right. # jump
@@ -3162,7 +3163,8 @@ struct PaneListView: View {
         if let topic = room.topic, !topic.isEmpty {
             parts.append(topic)
         }
-        if room.mentionOnly { parts.append("仅 @ 响应") }
+        if room.agentPaused { parts.append("已暂停") }
+        else if !room.mentionOnly { parts.append("每条唤醒全体") }
         return parts.isEmpty ? "聊天室"
             : parts.joined(separator: " · ")
     }
@@ -3217,7 +3219,7 @@ struct PaneListView: View {
                         .autocorrectionDisabled()
                 }
                 Section {
-                    Text("创建后在房间内添加成员：手动选窗格 / Bot，或新建 harness 直接加入。")
+                    Text("创建后在房间内添加成员：手动选窗格 / Bot Chat，或新建 harness 直接加入。默认仅 @ 唤醒，无 @ 为静默记录。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -6094,7 +6096,7 @@ struct PaneDetailView: View {
 /// Session sidebar — the web session tab in mobile form,
 /// presented as a left drawer (see sessionDrawer). This is the
 /// same tree (PaneListView embedded mode), not a
-/// separate flat list: search, 主机/项目/最近/Bot/聊天室 segments,
+/// separate flat list: search, 主机/项目/Bot/聊天室/最近 segments,
 /// recents/favorites and workspace tabs all come from there,
 /// the current pane highlights with a checkmark, and tapping a
 /// pane calls onSelect so the owner swaps in place and closes

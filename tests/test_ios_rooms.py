@@ -1,8 +1,8 @@
 """Static contract gate for the iOS chatroom （聊天室） surface.
 
 The server rooms API lands in parallel; this test pins the
-client wiring that must not rot: GroupMode order （聊天室
-right of Bot, i.e. the last case), the explicit listSections
+client wiring that must not rot: GroupMode order
+（主机|项目|Bot|聊天室|最近， matching Web), the explicit listSections
 .room branch (never falling through into the project tree),
 the API surface spellings, the spliced-canvas wiring
 (currentRoom mutually exclusive with pane/chat, cold-start
@@ -29,7 +29,7 @@ def read(path):
 
 
 class GroupModeOrderTest(unittest.TestCase):
-    def test_room_is_last_case_right_of_bot(self):
+    def test_room_between_bot_and_recent(self):
         src = read(ROOT_VIEW)
         m = re.search(r"enum GroupMode: String, CaseIterable \{([^}]*)\}",
                       src)
@@ -38,11 +38,11 @@ class GroupModeOrderTest(unittest.TestCase):
         self.assertEqual(
             cases,
             [("host", "主机"), ("project", "项目"),
-             ("recent", "最近"), ("bot", "Bot"),
-             ("room", "聊天室")],
-            "GroupMode order/rawValues drifted; 聊天室 must "
-            "stay the last case right of Bot (persisted "
-            "rawValue labels)")
+             ("bot", "Bot"), ("room", "聊天室"),
+             ("recent", "最近")],
+            "GroupMode order drifted; must match Web "
+            "Host|Project|Bot|聊天室|Recent with persisted "
+            "rawValue labels unchanged")
 
     def test_list_sections_explicit_room_branch(self):
         src = read(ROOT_VIEW)
@@ -57,7 +57,7 @@ class GroupModeOrderTest(unittest.TestCase):
     def test_bottom_bar_accessibility_label(self):
         src = read(ROOT_VIEW)
         self.assertIn(
-            '.accessibilityLabel("主机项目最近 Bot 聊天室分组")', src)
+            '.accessibilityLabel("主机项目 Bot 聊天室最近分组")', src)
 
     def test_room_section_reuses_sidebar_primitives(self):
         src = read(ROOT_VIEW)
@@ -129,9 +129,14 @@ class RoomAPISurfaceTest(unittest.TestCase):
                        '"/api/rooms/\\(roomSegment(id))/members/remove"',
                        '"/api/rooms/\\(roomSegment(id))/messages"',
                        '"/api/rooms/\\(roomSegment(id))/create-harness"',
+                       '"/api/rooms/\\(roomSegment(id))/pause"',
+                       '/deliveries/\\(seq)"',
+                       '"/\\(roomSegment(memberRef))/resolve"',
+                       '"/api/rooms/\\(roomSegment(id))/grants"',
                        '"after_seq"', '"limit"',
                        '"client_msg_id"', '"mentions"',
                        '"reply_to"', '"target"',
+                       '"paused"', '"action"', '"member_ref"',
                        '"project_name"', '"bot_name"',
                        "OfflineCache.saveRoomsData(data)"):
             self.assertIn(marker, src, marker)
@@ -141,14 +146,19 @@ class RoomAPISurfaceTest(unittest.TestCase):
                        "func removeRoomMember(",
                        "func roomMessages(",
                        "func sendRoomMessage(",
-                       "func createRoomHarness("):
+                       "func createRoomHarness(",
+                       "func pauseRoom(",
+                       "func resolveRoomDelivery(",
+                       "func issueRoomGrant(",
+                       "func roomGrants(",
+                       "func revokeRoomGrant("):
             self.assertIn(method, src, method)
 
     def test_methods(self):
         src = read(ROOM_API)
         self.assertIn('method: "PATCH"', src)
-        self.assertIn('method: "DELETE"', src)
-        self.assertGreaterEqual(src.count('method: "POST"'), 5)
+        self.assertGreaterEqual(src.count('method: "DELETE"'), 2)
+        self.assertGreaterEqual(src.count('method: "POST"'), 8)
 
     def test_offline_cache_rooms_slot(self):
         src = read(IOS / "OfflineCache.swift")
@@ -178,7 +188,17 @@ class RoomViewTest(unittest.TestCase):
                        "removeRoomMember",
                        "ChatComposerModel",
                        "FocusCoverState",
-                       ".equatable()"):
+                       ".equatable()",
+                       # #413 revision: pause banner, delivery
+                       # status + owner resolve, grants,
+                       # explicit-mention composer.
+                       "pausedBanner", "setPaused(false)",
+                       "agentPaused", "deliveryLabel",
+                       "onResolve", "issueRoomGrant",
+                       "roomGrants", "revokeRoomGrant",
+                       "TMUXWEB_ROOM_GRANT",
+                       "@成员唤醒，无 @ 为静默记录",
+                       "@all", "unsettledFromSeq"):
             self.assertIn(marker, src, marker)
 
     def test_poll_only_while_open_and_no_idle_writes(self):
@@ -189,6 +209,27 @@ class RoomViewTest(unittest.TestCase):
         # Merge-nil means no @State write on an idle poll.
         self.assertIn("if let merged = RoomLogic.mergeMessages(",
                       src)
+
+
+class Phase1CandidatesTest(unittest.TestCase):
+    def test_candidates_are_live_panes_only(self):
+        src = read(ROOM_VIEW)
+        # No catalog-bot / ext-bot candidates, no bot:<host>/<id>
+        # target spelling anywhere in the room surface.
+        self.assertNotIn("botTarget", src)
+        self.assertNotIn("botTarget", read(ROOM_LOGIC))
+        self.assertNotIn("filteredBots", src)
+        for marker in ('!$0.id.hasPrefix("muse:")',
+                       '!$0.id.hasPrefix("dsh:")',
+                       "isMuseChatHost",
+                       "RoomLogic.paneTarget("):
+            self.assertIn(marker, src, marker)
+
+    def test_share_surface_has_no_room_entry(self):
+        for name in ("ShareGuestView.swift", "SharesView.swift"):
+            src = read(IOS / "Views" / name)
+            self.assertNotIn("RoomChatView", src, name)
+            self.assertNotIn("/api/rooms", src, name)
 
 
 class RoomLogicTest(unittest.TestCase):
@@ -206,6 +247,9 @@ class RoomLogicTest(unittest.TestCase):
         for marker in ("room: merge dedupes and sorts by seq",
                        "room: re-polled overlap is nil",
                        "room: mention by member_ref",
+                       "room: @all is a whole-token mention",
+                       "room: delivery label aggregates states",
+                       "room: bare room defaults to explicit-mention wake",
                        "RoomLogic.swift"):
             self.assertIn(marker, cases, marker)
         for path in ("tests/test_ios_focus_logic.py",
@@ -217,7 +261,7 @@ class RoomLogicTest(unittest.TestCase):
     def test_sidebar_parity_doc(self):
         doc = read(ROOT / "clients/ios/SIDEBAR_PARITY.md")
         self.assertIn("## 聊天室", doc)
-        self.assertIn("Bot 右边", doc)
+        self.assertIn("Bot 与最近之间", doc)
 
 
 if __name__ == "__main__":

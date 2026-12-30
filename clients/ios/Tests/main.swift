@@ -652,28 +652,61 @@ check(RoomLogic.lastSeq(of: [roomMsg(3), roomMsg(9)]) == 9
 // Mentions: @display_name and @member_ref, roster order,
 // longest name not shadowed by a prefix member.
 let roomMembers = [
-    RoomMember(memberRef: "pane:%1", kind: "pane",
+    RoomMember(memberRef: "%1", kind: "pane",
                displayName: "Annie"),
-    RoomMember(memberRef: "pane:%2", kind: "pane",
+    RoomMember(memberRef: "%2", kind: "pane",
                displayName: "Annie Lee"),
-    RoomMember(memberRef: "bot:localhost/b1", kind: "bot",
+    RoomMember(memberRef: "host~%3", kind: "pane",
                displayName: "小助手"),
 ]
 check(RoomLogic.mentions(in: "@Annie Lee 看一下",
                          members: roomMembers)
-      == ["pane:%1", "pane:%2"],
+      == ["%1", "%2"],
       "room: mention matches name and its prefix member")
-check(RoomLogic.mentions(in: "@bot:localhost/b1 hi",
+check(RoomLogic.mentions(in: "@host~%3 hi",
                          members: roomMembers)
-      == ["bot:localhost/b1"],
+      == ["host~%3"],
       "room: mention by member_ref")
+check(RoomLogic.mentions(in: "@all 全体看一下",
+                         members: roomMembers) == ["all"]
+      && RoomLogic.mentions(in: "@allison hi",
+                            members: roomMembers).isEmpty
+      && RoomLogic.mentions(in: "邮箱 a@all 不是提及",
+                            members: roomMembers).isEmpty,
+      "room: @all is a whole-token mention")
 check(RoomLogic.mentions(in: "没有提及", members: roomMembers)
       .isEmpty,
       "room: no @, no mentions")
 check(RoomLogic.paneTarget(paneId: "%12") == "%12"
-      && RoomLogic.botTarget(host: "localhost", botId: "b1")
-          == "bot:localhost/b1",
-      "room: add-member target spellings")
+      && RoomLogic.paneTarget(paneId: "host~%3") == "host~%3",
+      "room: add-member target is the pane id (Bot chats too)")
+// Delivery aggregation + unsettled cursor.
+let roomDeliveries = [
+    RoomDelivery(memberRef: "%1", state: "delivered"),
+    RoomDelivery(memberRef: "%2", state: "uncertain"),
+    RoomDelivery(memberRef: "%3", state: "failed"),
+    RoomDelivery(memberRef: "%4", state: "queued"),
+    RoomDelivery(memberRef: "%5", state: "skipped"),
+]
+check(RoomLogic.deliveryLabel(roomDeliveries)
+      == "已投递 1/5 · 等待 1 · 不确定 1 · 失败 1 · 已跳过 1"
+      && RoomLogic.deliveryLabel([]) == nil,
+      "room: delivery label aggregates states")
+let unsettledMsg = RoomMessage(
+    seq: 7, deliveries: [RoomDelivery(memberRef: "%1",
+                                      state: "uncertain")])
+check(RoomLogic.unsettledFromSeq([roomMsg(9), unsettledMsg])
+      == 6
+      && RoomLogic.unsettledFromSeq([roomMsg(9)]) == nil,
+      "room: unsettled deliveries rewind the poll cursor")
+// Owner gate: human owner unless clearly someone else's.
+check(RoomLogic.humanIsOwner(
+        room: Room(id: "r", name: "群", ownerRef: "user"),
+        members: roomMembers)
+      && !RoomLogic.humanIsOwner(
+        room: Room(id: "r", name: "群", ownerRef: "%9"),
+        members: roomMembers),
+      "room: humanIsOwner gates owner actions")
 // Timestamps: epoch number/string, milliseconds, ISO-8601.
 check(RoomLogic.epoch("1700000000") == 1700000000,
       "room: epoch seconds string")
@@ -695,6 +728,7 @@ check(RoomLogic.relativeLabel("1700000000", now: 1700000030)
 let roomJSON = """
 {"id": 7, "name": "群", "topic": "t", "member_count": "3",
  "last_seq": 42, "last_message_at": 1700000000,
+ "agent_paused": true,
  "settings": {"mention_only": true, "future_key": {"x": 1}}}
 """
 let decodedRoom = try! JSONDecoder().decode(
@@ -702,21 +736,40 @@ let decodedRoom = try! JSONDecoder().decode(
 check(decodedRoom.id == "7" && decodedRoom.memberCount == 3
       && decodedRoom.lastSeq == 42
       && decodedRoom.lastMessageAt == "1700000000"
+      && decodedRoom.agentPaused
       && decodedRoom.mentionOnly
       && decodedRoom.settings["future_key"]
           == .object(["x": .number(1)]),
       "room: tolerant decode keeps unknown settings")
 let roomMsgJSON = """
-{"seq": "5", "room_id": 7, "sender_ref": "pane:%1",
+{"seq": "5", "room_id": 7, "sender_ref": "%1",
  "sender_name": "甲", "kind": "system", "body": "乙 加入",
- "mentions": ["pane:%2"], "reply_to": 4, "hop": 1}
+ "mentions": ["%2"], "reply_to": 4, "hop": 1,
+ "deliveries": [{"member_ref": "%2", "state": "uncertain"},
+                {"member_ref": "%3"}]}
 """
 let decodedMsg = try! JSONDecoder().decode(
     RoomMessage.self, from: Data(roomMsgJSON.utf8))
 check(decodedMsg.seq == 5 && decodedMsg.roomId == "7"
       && decodedMsg.isSystem && decodedMsg.replyTo == 4
-      && decodedMsg.mentions == ["pane:%2"],
-      "room: message tolerant decode")
+      && decodedMsg.mentions == ["%2"]
+      && decodedMsg.deliveries.count == 2
+      && decodedMsg.deliveries[1].state == nil,
+      "room: message tolerant decode with deliveries")
+// Missing fields never crash: no settings = mention-only
+// default, not paused; grant id/token spellings tolerant.
+let bareRoom = try! JSONDecoder().decode(
+    Room.self, from: Data(#"{"id":"r2","name":"群"}"#.utf8))
+check(bareRoom.mentionOnly && !bareRoom.agentPaused
+      && bareRoom.settings.isEmpty,
+      "room: bare room defaults to explicit-mention wake")
+let grantJSON = #"{"grant_id":"g1","member_ref":"%2","token":"tok"}"#
+let decodedGrant = try! JSONDecoder().decode(
+    RoomGrant.self, from: Data(grantJSON.utf8))
+check(decodedGrant.id == "g1"
+      && decodedGrant.memberRef == "%2"
+      && decodedGrant.token == "tok",
+      "room: grant tolerant decode")
 
 if failures > 0 {
     print("\(failures) FAILURES")

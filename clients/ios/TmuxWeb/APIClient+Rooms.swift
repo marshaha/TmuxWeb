@@ -20,6 +20,13 @@ import Foundation
 //          -> {messages,last_seq}
 //   POST   /api/rooms/{id}/create-harness
 //          {agent,name?,path?,host?,bot_name?} -> {member,pane}
+//   POST   /api/rooms/{id}/pause {paused} -> {room}
+//   POST   /api/rooms/{id}/deliveries/{seq}/{member_ref}/resolve
+//          {action: retry|skip}
+//   POST   /api/rooms/{id}/grants {member_ref}
+//          -> {grant:{id,member_ref,token,…}} (token once)
+//   GET    /api/rooms/{id}/grants -> {grants:[RoomGrant]}
+//   DELETE /api/rooms/{id}/grants/{grant_id}
 
 struct RoomListResponse: Decodable {
     var rooms: [Room] = []
@@ -84,6 +91,31 @@ struct RoomHarnessResponse: Decodable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         member = try? c.decode(RoomMember.self, forKey: .member)
         pane = try? c.decode(Pane.self, forKey: .pane)
+    }
+}
+
+/// POST /grants -> {grant:{…,token}}; a flat {token,…}
+/// answer decodes too. The token is shown once, never
+/// persisted.
+struct RoomGrantIssueResponse: Decodable {
+    var grant: RoomGrant?
+
+    enum CodingKeys: String, CodingKey { case grant }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        grant = (try? c.decode(RoomGrant.self, forKey: .grant))
+            ?? (try? RoomGrant(from: decoder))
+    }
+}
+
+struct RoomGrantsResponse: Decodable {
+    var grants: [RoomGrant] = []
+
+    enum CodingKeys: String, CodingKey { case grants }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        grants = (try? c.decode([RoomGrant].self,
+                                 forKey: .grants)) ?? []
     }
 }
 
@@ -152,8 +184,8 @@ extension APIClient {
     }
 
     /// `target` is the server's own member_ref, echoed
-    /// verbatim (see RoomLogic.paneTarget/botTarget for the
-    /// add-side spellings).
+    /// verbatim (add-side target is the pane id, Bot chats
+    /// included — see RoomLogic.paneTarget).
     func removeRoomMember(id: String, target: String) async throws {
         try await twSendVoid(try twRequest(
             "/api/rooms/\(roomSegment(id))/members/remove",
@@ -207,5 +239,55 @@ extension APIClient {
         return try await twSend(try twRequest(
             "/api/rooms/\(roomSegment(id))/create-harness",
             method: "POST", jsonBody: body))
+    }
+
+    /// Pause/resume member waking (owner). Returns the
+    /// server's room copy when it sends one.
+    func pauseRoom(id: String, paused: Bool)
+        async throws -> Room? {
+        let resp: RoomDetailResponse = try await twSend(
+            try twRequest(
+                "/api/rooms/\(roomSegment(id))/pause",
+                method: "POST", jsonBody: ["paused": paused]))
+        return resp.room
+    }
+
+    /// Owner resolution for an uncertain/failed delivery.
+    /// member_ref rides as one percent-encoded segment
+    /// (%N / host~%N / #N all encode safely).
+    func resolveRoomDelivery(id: String, seq: Int,
+                             memberRef: String,
+                             action: String) async throws {
+        try await twSendVoid(try twRequest(
+            "/api/rooms/\(roomSegment(id))/deliveries/\(seq)"
+                + "/\(roomSegment(memberRef))/resolve",
+            method: "POST", jsonBody: ["action": action]))
+    }
+
+    /// Issue a grant for a member (owner). The returned
+    /// grant carries the one-time token.
+    func issueRoomGrant(id: String, memberRef: String)
+        async throws -> RoomGrant? {
+        let resp: RoomGrantIssueResponse = try await twSend(
+            try twRequest(
+                "/api/rooms/\(roomSegment(id))/grants",
+                method: "POST",
+                jsonBody: ["member_ref": memberRef]))
+        return resp.grant
+    }
+
+    func roomGrants(id: String) async throws -> [RoomGrant] {
+        let resp: RoomGrantsResponse = try await twSend(
+            try twRequest(
+                "/api/rooms/\(roomSegment(id))/grants"))
+        return resp.grants
+    }
+
+    func revokeRoomGrant(id: String,
+                         grantId: String) async throws {
+        try await twSendVoid(try twRequest(
+            "/api/rooms/\(roomSegment(id))/grants"
+                + "/\(roomSegment(grantId))",
+            method: "DELETE"))
     }
 }

@@ -3,10 +3,15 @@ import UIKit
 
 // Chatroom （聊天室） group surface: same spliced-canvas slot
 // as pane Chat / structured Chat — the sidebar tap swaps it
-// in place and slides the canvas, never a sheet. Members
-// (harness panes, bots, the user) share one message stream;
-// the server fans messages out and each member perceives
-// the others through the roster + sender attribution.
+// in place and slides the canvas, never a sheet. Phase 1
+// members are live harness panes only (Bot chats included)
+// plus the user, sharing one message stream; the server
+// fans messages out and each member perceives the others
+// through the roster + sender attribution. Waking is
+// explicit by default (no @ = silent note, @all = owner
+// wakes everyone); agent_paused suspends waking behind a
+// banner, and per-message delivery states render inline
+// with owner retry/skip for uncertain/failed rows.
 //
 // Performance shape mirrors DSHChatView: the draft lives in
 // a ChatComposerModel only the composer child observes, the
@@ -43,6 +48,7 @@ struct RoomChatView: View {
     @State private var replyTo: RoomMessage?
     @State private var showMembers = false
     @State private var showSettings = false
+    @State private var pauseBusy = false
     // Plain reference, not @StateObject: keystrokes must
     // re-render the composer child alone, never the rows.
     @State private var composer = ChatComposerModel()
@@ -60,12 +66,20 @@ struct RoomChatView: View {
         PerfProbe.body("room")
         return VStack(spacing: 0) {
             if immersive { topBar }
+            if room.agentPaused { pausedBanner }
             ScrollViewReader { proxy in
                 ScrollView {
-                    RoomRowsView(messages: messages,
-                                 onReply: { replyTo = $0
-                                     composer.requestFocus() },
-                                 onMention: { mention($0) })
+                    RoomRowsView(
+                        messages: messages, members: members,
+                        isOwner: isOwner,
+                        onReply: { replyTo = $0
+                            composer.requestFocus() },
+                        onMention: { mention($0) },
+                        onResolve: { message, ref, action in
+                            resolveDelivery(message: message,
+                                            memberRef: ref,
+                                            action: action)
+                        })
                         .equatable()
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
@@ -125,6 +139,7 @@ struct RoomChatView: View {
             }
             RoomComposerView(model: composer, sending: sending,
                              mentionOnly: room.mentionOnly,
+                             members: members, isOwner: isOwner,
                              onSend: { send() })
         }
         .background(Color.twSystemBackground)
@@ -176,6 +191,76 @@ struct RoomChatView: View {
         }
     }
 
+    private var isOwner: Bool {
+        RoomLogic.humanIsOwner(room: room, members: members)
+    }
+
+    private var pausedBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "pause.circle.fill")
+                .foregroundStyle(.orange)
+            Text("成员唤醒已暂停：消息仍会记录，但不会唤醒成员。")
+                .font(.caption)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if isOwner {
+                Button(pauseBusy ? "恢复中…" : "恢复") {
+                    setPaused(false)
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(pauseBusy)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.12))
+    }
+
+    private func setPaused(_ paused: Bool) {
+        guard !pauseBusy else { return }
+        pauseBusy = true
+        Task {
+            defer { pauseBusy = false }
+            do {
+                if let fresh = try await api.pauseRoom(
+                    id: room.id, paused: paused) {
+                    if fresh != room { room = fresh }
+                } else {
+                    room.agentPaused = paused
+                }
+                error = nil
+            } catch {
+                self.error = (paused ? "暂停" : "恢复")
+                    + "失败：" + error.localizedDescription
+            }
+        }
+    }
+
+    private func resolveDelivery(message: RoomMessage,
+                                 memberRef: String,
+                                 action: String) {
+        Task {
+            do {
+                try await api.resolveRoomDelivery(
+                    id: room.id, seq: message.seq,
+                    memberRef: memberRef, action: action)
+                error = nil
+                // Re-read from just before the row so its
+                // delivery state settles in place.
+                if let page = try? await api.roomMessages(
+                    id: room.id,
+                    afterSeq: max(0, message.seq - 1),
+                    limit: 100) {
+                    apply(page)
+                }
+            } catch {
+                self.error = "投递处理失败："
+                    + error.localizedDescription
+            }
+        }
+    }
+
     private var memberSubtitle: String {
         let count = members.isEmpty
             ? (room.memberCount ?? 0) : members.count
@@ -183,7 +268,10 @@ struct RoomChatView: View {
         if let topic = room.topic, !topic.isEmpty {
             parts.append(topic)
         }
-        if room.mentionOnly { parts.append("仅 @ 响应") }
+        if room.agentPaused { parts.append("已暂停") }
+        else if !room.mentionOnly {
+            parts.append("每条唤醒全体")
+        }
         return parts.joined(separator: " · ")
     }
 
@@ -262,8 +350,13 @@ struct RoomChatView: View {
     private func pollMessages() async {
         guard loaded else { return }
         do {
+            // Delivery states settle after the message
+            // lands: while any row is unsettled, re-read
+            // from just before it; otherwise tail-only.
+            let after = RoomLogic.unsettledFromSeq(messages)
+                ?? cursor
             let page = try await api.roomMessages(
-                id: room.id, afterSeq: cursor, limit: 100)
+                id: room.id, afterSeq: after, limit: 100)
             apply(page)
         } catch {
             // Transient poll failures stay silent; the next
@@ -366,11 +459,16 @@ extension RoomMessagesResponse {
 private struct RoomRowsView: View, Equatable {
     static func == (lhs: RoomRowsView, rhs: RoomRowsView) -> Bool {
         lhs.messages == rhs.messages
+            && lhs.members == rhs.members
+            && lhs.isOwner == rhs.isOwner
     }
 
     let messages: [RoomMessage]
+    let members: [RoomMember]
+    let isOwner: Bool
     var onReply: (RoomMessage) -> Void
     var onMention: (RoomMessage) -> Void
+    var onResolve: (RoomMessage, String, String) -> Void
 
     var body: some View {
         PerfProbe.body("room-rows")
@@ -387,8 +485,12 @@ private struct RoomRowsView: View, Equatable {
                 RoomMessageRow(
                     message: message,
                     quoted: message.replyTo.flatMap { bySeq[$0] },
+                    members: members, isOwner: isOwner,
                     onReply: { onReply(message) },
-                    onMention: { onMention(message) })
+                    onMention: { onMention(message) },
+                    onResolve: { ref, action in
+                        onResolve(message, ref, action)
+                    })
                     .equatable()
                     .id(message.seq)
             }
@@ -403,12 +505,17 @@ private struct RoomRowsView: View, Equatable {
 private struct RoomMessageRow: View, Equatable {
     static func == (lhs: RoomMessageRow, rhs: RoomMessageRow) -> Bool {
         lhs.message == rhs.message && lhs.quoted == rhs.quoted
+            && lhs.members == rhs.members
+            && lhs.isOwner == rhs.isOwner
     }
 
     let message: RoomMessage
     var quoted: RoomMessage?
+    let members: [RoomMember]
+    let isOwner: Bool
     var onReply: () -> Void
     var onMention: () -> Void
+    var onResolve: (String, String) -> Void
 
     private var isOwn: Bool {
         ["user", "human", "owner"].contains(
@@ -440,6 +547,7 @@ private struct RoomMessageRow: View, Equatable {
                                         in: RoundedRectangle(
                                             cornerRadius: 18))
                         timeLine
+                        deliveryLine
                     }
                 }
             } else {
@@ -466,6 +574,7 @@ private struct RoomMessageRow: View, Equatable {
                             .background(Color.twSecondaryBackground,
                                         in: RoundedRectangle(
                                             cornerRadius: 18))
+                        deliveryLine
                     }
                     Spacer(minLength: 32)
                 }
@@ -487,6 +596,44 @@ private struct RoomMessageRow: View, Equatable {
                 Label("复制", systemImage: "doc.on.doc")
             }
         }
+    }
+
+    /// Aggregated delivery state under the bubble, with
+    /// owner retry/skip for uncertain/failed members.
+    @ViewBuilder
+    private var deliveryLine: some View {
+        if let label = RoomLogic.deliveryLabel(
+            message.deliveries) {
+            Text(label).font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        if isOwner {
+            ForEach(message.deliveries.filter {
+                [.uncertain, .failed].contains(
+                    RoomLogic.deliveryKind($0.state))
+            }, id: \.memberRef) { delivery in
+                HStack(spacing: 6) {
+                    Text(memberLabel(delivery.memberRef)
+                         + (RoomLogic.deliveryKind(delivery.state)
+                                == .uncertain
+                            ? " 投递不确定" : " 投递失败"))
+                        .font(.caption2).foregroundStyle(.orange)
+                    Button("重试投递") {
+                        onResolve(delivery.memberRef, "retry")
+                    }
+                    .font(.caption2)
+                    Button("跳过") {
+                        onResolve(delivery.memberRef, "skip")
+                    }
+                    .font(.caption2)
+                }
+            }
+        }
+    }
+
+    private func memberLabel(_ ref: String) -> String {
+        members.first { $0.memberRef == ref }?.displayName
+            ?? ref
     }
 
     @ViewBuilder
@@ -566,6 +713,8 @@ private struct RoomComposerView: View {
     @ObservedObject var model: ChatComposerModel
     let sending: Bool
     let mentionOnly: Bool
+    let members: [RoomMember]
+    let isOwner: Bool
     var onSend: () -> Void
 
     @FocusState private var focused: Bool
@@ -596,14 +745,95 @@ private struct RoomComposerView: View {
         }
     }
 
+    /// Explicit-mention wake, stated where the human types:
+    /// no @ is a silent note, @ wakes (only when the room
+    /// kept the default mention_only).
+    private var statusLabel: String {
+        let mentions = RoomLogic.mentions(in: model.draft,
+                                          members: members)
+        if !mentions.isEmpty {
+            let names = mentions.map { ref in
+                ref == "all" ? "@all 全体"
+                    : "@" + (members.first {
+                        $0.memberRef == ref
+                    }?.displayName ?? ref)
+            }
+            return "将唤醒 " + names.joined(separator: "、")
+        }
+        return mentionOnly
+            ? "聊天室 · @成员唤醒，无 @ 为静默记录"
+            : "聊天室 · 每条消息唤醒全体"
+    }
+
+    /// Trailing @token being typed, for candidate chips.
+    private var mentionQuery: String? {
+        guard let at = model.draft.lastIndex(of: "@")
+        else { return nil }
+        let tail = model.draft[model.draft.index(after: at)...]
+        guard !tail.contains(where: { $0.isWhitespace })
+        else { return nil }
+        if at > model.draft.startIndex,
+           !model.draft[model.draft.index(before: at)]
+               .isWhitespace {
+            return nil
+        }
+        return String(tail)
+    }
+
+    private var mentionCandidates: [(label: String,
+                                     insert: String)] {
+        guard let query = mentionQuery else { return [] }
+        var rows: [(String, String)] = []
+        if isOwner { rows.append(("@all", "@all")) }
+        rows += members.filter {
+            !["user", "human"].contains(
+                ($0.kind ?? "").lowercased())
+        }.map { ("@" + $0.displayName, "@" + $0.displayName) }
+        return rows.filter {
+            query.isEmpty
+                || $0.0.lowercased().contains(query.lowercased())
+        }.prefix(8).map { (label: $0.0, insert: $0.1) }
+    }
+
     var body: some View {
         PerfProbe.body("room-composer")
-        return ComposerShell(
-            status: ComposerStatus(
-                label: mentionOnly ? "聊天室 · 仅 @ 响应" : "聊天室"),
+        return VStack(spacing: 0) {
+            if !mentionCandidates.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(mentionCandidates
+                                        .enumerated()),
+                                id: \.offset) { _, row in
+                            Button(row.label) {
+                                insertMention(row.insert)
+                            }
+                            .font(.caption)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 4)
+                }
+            }
+            composerShell
+        }
+    }
+
+    private func insertMention(_ insert: String) {
+        if let at = model.draft.lastIndex(of: "@") {
+            model.draft = String(model.draft[..<at])
+                + insert + " "
+        }
+        refocusComposer()
+    }
+
+    private var composerShell: some View {
+        ComposerShell(
+            status: ComposerStatus(label: statusLabel),
             onTap: { refocusComposer() }) {
             HStack(alignment: .bottom, spacing: 4) {
-                TextField("发送消息，@成员 提及", text: $model.draft,
+                TextField("@成员唤醒，无 @ 为静默记录", text: $model.draft,
                           axis: .vertical)
                     .lineLimit(1...5)
                     .textFieldStyle(.plain)
@@ -728,8 +958,9 @@ private struct RoomComposerView: View {
 // MARK: - members
 
 /// Roster management: who is in the room (and perceives the
-/// others), manual add of an existing pane/bot, create a new
-/// harness straight into the room, and removal. Roster state
+/// others), manual add of an existing live pane (Bot chats
+/// included), create a new harness straight into the room,
+/// removal, and owner grant issue/list/revoke. Roster state
 /// is local to the sheet; every mutation re-reads the detail
 /// and hands the fresh roster back to the chat surface.
 struct RoomMembersView: View {
@@ -744,6 +975,13 @@ struct RoomMembersView: View {
     @State private var showAdd = false
     @State private var showCreateHarness = false
     @State private var removing: RoomMember?
+    @State private var grants: [RoomGrant] = []
+    @State private var grantsError: String?
+    @State private var issuingRef: String?
+    /// One-time token from the last issue; cleared when its
+    /// sheet closes, never persisted.
+    @State private var issuedToken: String?
+    @State private var revokingId: String?
 
     init(api: APIClient, room: Room, members: [RoomMember],
          onRosterChange: @escaping ([RoomMember]) -> Void) {
@@ -760,7 +998,7 @@ struct RoomMembersView: View {
                     Button {
                         showAdd = true
                     } label: {
-                        Label("添加成员（窗格 / Bot）",
+                        Label("添加成员（窗格 / Bot Chat）",
                               systemImage: "person.badge.plus")
                     }
                     Button {
@@ -776,6 +1014,25 @@ struct RoomMembersView: View {
                     }
                     ForEach(members) { member in
                         memberRow(member)
+                    }
+                }
+                if isOwner {
+                    Section {
+                        if let grantsError {
+                            Text("Grant 列表读取失败：\(grantsError)")
+                                .foregroundStyle(.red)
+                        }
+                        if grants.isEmpty && grantsError == nil {
+                            Text("暂无 grant，在成员行点「签发 grant」。")
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(grants) { grant in
+                            grantRow(grant)
+                        }
+                    } header: {
+                        Text("成员 Grant")
+                    } footer: {
+                        Text("签发后把 token 配置到该成员 harness 的 MCP 环境变量 TMUXWEB_ROOM_GRANT 并重连 MCP；不要把 token 粘进聊天。token 只显示一次。")
                     }
                 }
                 if let error {
@@ -813,7 +1070,126 @@ struct RoomMembersView: View {
                 }
                 Button("取消", role: .cancel) { removing = nil }
             }
-            .task { await reload() }
+            .sheet(isPresented: Binding(
+                get: { issuedToken != nil },
+                set: { if !$0 { issuedToken = nil } })) {
+                tokenSheet
+                    .presentationDetents([.medium])
+            }
+            .task { await reload(); await loadGrants() }
+        }
+    }
+
+    private var isOwner: Bool {
+        RoomLogic.humanIsOwner(room: room, members: members)
+    }
+
+    private var tokenSheet: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("把 token 配置到该成员 harness 的 MCP 环境变量 TMUXWEB_ROOM_GRANT，并重连 MCP。不要把 token 粘进聊天；关闭后不再显示。")
+                    .font(.callout)
+                Text(issuedToken ?? "")
+                    .font(.footnote.monospaced())
+                    .textSelection(.enabled)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.twTertiaryFill,
+                                in: RoundedRectangle(cornerRadius: 10))
+                Button("复制 token") {
+                    UIPasteboard.general.string = issuedToken
+                }
+                .buttonStyle(.borderedProminent)
+                Spacer()
+            }
+            .padding(16)
+            .navigationTitle("Grant token（仅显示一次）")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭（清除）") { issuedToken = nil }
+                }
+            }
+            .onDisappear { issuedToken = nil }
+        }
+    }
+
+    private func grantRow(_ grant: RoomGrant) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(members.first {
+                    $0.memberRef == grant.memberRef
+                }?.displayName ?? grant.memberRef ?? "成员")
+                    .font(.system(size: 15))
+                    .lineLimit(1)
+                Text([grant.id, grant.state]
+                    .compactMap { $0 }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            if revokingId == grant.id {
+                ProgressView().controlSize(.small)
+            } else {
+                Button("吊销", role: .destructive) {
+                    revoke(grant)
+                }
+                .font(.caption)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private func loadGrants() async {
+        guard isOwner else { return }
+        do {
+            grants = try await api.roomGrants(id: room.id)
+            grantsError = nil
+        } catch {
+            // Endpoint may not be ready server-side yet:
+            // surface it, never crash the roster.
+            grants = []
+            grantsError = error.localizedDescription
+        }
+    }
+
+    private func issue(_ member: RoomMember) {
+        issuingRef = member.memberRef
+        Task {
+            defer { issuingRef = nil }
+            do {
+                let grant = try await api.issueRoomGrant(
+                    id: room.id, memberRef: member.memberRef)
+                error = nil
+                if let token = grant?.token, !token.isEmpty {
+                    issuedToken = token
+                } else {
+                    error = "grant 已签发，但响应里没有 token，请看 grant 列表。"
+                }
+                await loadGrants()
+            } catch {
+                self.error = "签发 grant 失败："
+                    + error.localizedDescription
+            }
+        }
+    }
+
+    private func revoke(_ grant: RoomGrant) {
+        revokingId = grant.id
+        Task {
+            defer { revokingId = nil }
+            do {
+                try await api.revokeRoomGrant(
+                    id: room.id, grantId: grant.id)
+                error = nil
+                await loadGrants()
+            } catch {
+                self.error = "吊销 grant 失败："
+                    + error.localizedDescription
+            }
         }
     }
 
@@ -836,6 +1212,16 @@ struct RoomMembersView: View {
                       : Color.gray.opacity(0.45))
                 .frame(width: 7, height: 7)
                 .accessibilityLabel(member.isOnline ? "在线" : "离线")
+            if issuingRef == member.memberRef {
+                ProgressView().controlSize(.small)
+            } else if isOwner && !isSelf(member) {
+                Button("签发 grant") { issue(member) }
+                    .font(.caption)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel(
+                        "为 \(member.displayName) 签发 grant")
+            }
             if busyRefs.contains(member.memberRef) {
                 ProgressView().controlSize(.small)
             } else if !isSelf(member) {
@@ -898,10 +1284,11 @@ struct RoomMembersView: View {
     }
 }
 
-/// Manual add: search-filtered picker over existing panes
-/// and catalog bots (the sidebar search language: multi-term
-/// AND). Candidates load only when the sheet opens — hosts
-/// once, bot catalog per host — never on the chat surface.
+/// Manual add: search-filtered picker over live harness
+/// panes only, Bot chats included (target = pane id;
+/// external bots and muse/dsh chats are deferred). The
+/// sidebar search language: multi-term AND. Candidates load
+/// only when the sheet opens, never on the chat surface.
 struct RoomAddMemberView: View {
     let api: APIClient
     let room: Room
@@ -911,7 +1298,6 @@ struct RoomAddMemberView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
     @State private var hosts: [Host] = []
-    @State private var bots: [(host: Host, bot: BotInfo)] = []
     @State private var loaded = false
     @State private var error: String?
     @State private var adding: Set<String> = []
@@ -933,30 +1319,9 @@ struct RoomAddMemberView: View {
                 if let error {
                     Text(error).foregroundStyle(.red)
                 }
-                let botRows = filteredBots
-                if !botRows.isEmpty {
-                    Section("Bot") {
-                        ForEach(Array(botRows.prefix(rowCap)
-                                        .enumerated()),
-                                id: \.offset) { _, row in
-                            candidateRow(
-                                title: row.bot.displayName,
-                                meta: [row.host.displayName,
-                                       row.bot.agent]
-                                    .compactMap { $0 }
-                                    .joined(separator: " · "),
-                                target: row.target)
-                        }
-                        if botRows.count > rowCap {
-                            Text("还有 \(botRows.count - rowCap) 个，搜索缩小范围")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
                 let paneRows = filteredPanes
                 if !paneRows.isEmpty {
-                    Section("窗格") {
+                    Section("窗格 / Bot Chat") {
                         ForEach(Array(paneRows.prefix(rowCap)
                                         .enumerated()),
                                 id: \.offset) { _, row in
@@ -973,14 +1338,14 @@ struct RoomAddMemberView: View {
                         }
                     }
                 }
-                if loaded && botRows.isEmpty && paneRows.isEmpty {
+                if loaded && paneRows.isEmpty {
                     Text(search.isEmpty ? "暂无可添加的成员"
                          : "没有匹配的成员")
                         .foregroundStyle(.secondary)
                 }
             }
             .searchable(text: $search,
-                        prompt: "搜索窗格 / Bot")
+                        prompt: "搜索窗格 / Bot Chat")
             .navigationTitle("添加成员")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1035,7 +1400,7 @@ struct RoomAddMemberView: View {
         if let provider = pane.provider, !provider.isEmpty {
             parts.append(provider)
         }
-        if pane.isBot { parts.append("Bot") }
+        if pane.isBot { parts.append("Bot Chat") }
         return parts.joined(separator: " · ")
     }
 
@@ -1050,24 +1415,18 @@ struct RoomAddMemberView: View {
         return terms.allSatisfy { lowered.contains($0) }
     }
 
-    private var filteredBots: [(host: Host, bot: BotInfo,
-                                 target: String)] {
-        bots.compactMap { entry in
-            let target = RoomLogic.botTarget(
-                host: entry.host.id, botId: entry.bot.id)
-            let haystack = [entry.bot.displayName, entry.bot.id,
-                            entry.bot.agent ?? "",
-                            entry.host.displayName]
-                .joined(separator: " ")
-            return matches(haystack)
-                ? (host: entry.host, bot: entry.bot, target: target)
-                : nil
-        }
-    }
-
     private var filteredPanes: [(host: Host, pane: Pane)] {
-        hosts.flatMap { host in
-            (host.panes ?? []).compactMap {
+        hosts.filter {
+            !$0.isMuseChatHost && !$0.isWorkBuddyAccountHost
+                && $0.id != "dsh-gateway" && $0.kind != "chat"
+        }.flatMap { host in
+            (host.panes ?? []).filter {
+                // muse/dsh/workbuddy chats are not live
+                // harness panes (Phase 1 deferred).
+                !$0.id.hasPrefix("muse:")
+                    && !$0.id.hasPrefix("dsh:")
+                    && !$0.id.hasPrefix("workbuddy:")
+            }.compactMap {
                 pane -> (host: Host, pane: Pane)? in
                 let haystack = [pane.displayTitle, pane.id,
                                 pane.session ?? "",
@@ -1085,16 +1444,6 @@ struct RoomAddMemberView: View {
     private func loadCandidates() async {
         do {
             hosts = try await api.hosts(refresh: false)
-            var found: [(host: Host, bot: BotInfo)] = []
-            for host in hosts where !host.isMuseChatHost {
-                if let catalog = try? await api.hostAgents(
-                    host: host.id) {
-                    found += catalog.bots.map {
-                        (host: host, bot: $0)
-                    }
-                }
-            }
-            bots = found
             loaded = true
         } catch {
             loaded = true
@@ -1254,8 +1603,10 @@ struct RoomCreateHarnessView: View {
 
 // MARK: - settings
 
-/// Room settings: rename, topic, mention_only, and archive
-/// (DELETE) behind a second confirmation. Saving PATCHes
+/// Room settings: rename, topic, mention_only (default on:
+/// only @ wakes, no @ is a silent note), pause/resume
+/// member waking, and archive (DELETE) behind a second
+/// confirmation. Saving PATCHes
 /// name/topic plus the whole settings object with only
 /// mention_only flipped, so unknown settings survive.
 struct RoomSettingsView: View {
@@ -1268,6 +1619,8 @@ struct RoomSettingsView: View {
     @State private var name: String
     @State private var topic: String
     @State private var mentionOnly: Bool
+    @State private var paused: Bool
+    @State private var pauseBusy = false
     @State private var busy = false
     @State private var error: String?
     @State private var confirmArchive = false
@@ -1282,6 +1635,7 @@ struct RoomSettingsView: View {
         _name = State(initialValue: room.name)
         _topic = State(initialValue: room.topic ?? "")
         _mentionOnly = State(initialValue: room.mentionOnly)
+        _paused = State(initialValue: room.agentPaused)
     }
 
     var body: some View {
@@ -1298,9 +1652,22 @@ struct RoomSettingsView: View {
                     }
                 }
                 Section {
-                    Toggle("仅 @ 时响应", isOn: $mentionOnly)
+                    Toggle("仅 @ 时唤醒（默认）", isOn: $mentionOnly)
                 } footer: {
-                    Text("开启后，成员只在被 @ 提及时才响应群消息；关闭则每条消息都会送达全体成员。")
+                    Text("默认仅 @ 唤醒：无 @ 的消息是静默记录（note），不唤醒任何成员；@all 唤醒全体（owner）。关闭则每条消息都会唤醒全体成员。")
+                }
+                Section {
+                    HStack {
+                        Text(paused ? "成员唤醒已暂停"
+                             : "成员唤醒正常")
+                        Spacer()
+                        Button(paused ? "恢复唤醒" : "暂停唤醒") {
+                            togglePause()
+                        }
+                        .disabled(pauseBusy)
+                    }
+                } footer: {
+                    Text("暂停期间消息仍会记录，但不会唤醒成员；群聊面顶部也会显示暂停横幅。")
                 }
                 if let error {
                     Section { Text(error).foregroundStyle(.red) }
@@ -1364,6 +1731,30 @@ struct RoomSettingsView: View {
                 dismiss()
             } catch {
                 self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func togglePause() {
+        pauseBusy = true
+        error = nil
+        let target = !paused
+        Task {
+            defer { pauseBusy = false }
+            do {
+                if let fresh = try await api.pauseRoom(
+                    id: room.id, paused: target) {
+                    paused = fresh.agentPaused
+                    onSaved(fresh)
+                } else {
+                    paused = target
+                    var saved = room
+                    saved.agentPaused = target
+                    onSaved(saved)
+                }
+            } catch {
+                self.error = (target ? "暂停" : "恢复")
+                    + "失败：" + error.localizedDescription
             }
         }
     }
