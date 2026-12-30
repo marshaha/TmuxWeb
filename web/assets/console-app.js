@@ -3338,17 +3338,28 @@ import {marked} from '/assets/marked.esm.js?v=1';
         applyHosts({hosts:state.hosts.map(item=>item!==host?item:{...host,
           panes:[...(host.panes||[]).filter(pane=>!created.has(pane.id)),...created.values()]})});
         launchingPane=agent?{id:fresh.id,agent,until:Date.now()+60000}:null;
-        if(handoffCb){handoffCb(fresh.id);}
+        if(handoffCb){handoffCb(fresh.id,{created:true});}
         else selectPane(fresh.id);
       }else if(!anchor){
+        // Created but no pane reported: identify the exact
+        // session on the exact host, polling briefly for a
+        // delayed inventory. The handoff dialog's token
+        // decides whether this late result still applies;
+        // never substitute another pane.
+        const findCreated=()=>state.panes.find(item=>item.host_id===hostId && item.session===result.session.session);
         await refreshHost(hostId);
-        const pane=state.panes.find(item=>item.host_id===hostId && item.session===result.session.session);
+        let pane=findCreated();
+        for(let attempt=0;handoffCb&&!pane&&attempt<6;attempt++){
+          await new Promise(resolve=>setTimeout(resolve,700));
+          await refreshHost(hostId);
+          pane=findCreated();
+        }
         if(pane){
           launchingPane=agent?{id:pane.id,agent,until:Date.now()+60000}:null;
-          if(handoffCb){handoffCb(pane.id);}
+          if(handoffCb){handoffCb(pane.id,{created:true});}
           else selectPane(pane.id);
-        }else if(handoffCb){handoffCb(null);}
-      }
+        }else if(handoffCb){handoffCb(null,{created:true,session:result.session.session});}
+      }else if(handoffCb){handoffCb(null,{created:true,session:result.session.session});}
       const bits=[anchor?`已在 ${result.session.session} 新建 pane`:`已创建会话 ${result.session.session}`];
       if(result.session.created_dir)bits.push('已新建目录');
       if(result.session.command)bits.push(result.session.command);
@@ -7344,7 +7355,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   $('pane-search').addEventListener('input',event=>{if(!event.isComposing)updatePaneSearch(event.target.value);});
   $('pane-search').addEventListener('compositionend',event=>updatePaneSearch(event.target.value));
   $('pane-search').addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();event.stopPropagation();clearPaneSearch();}});
-  $('grid-add').onclick=()=>{if(!state.selected){showError('先选择一个 pane');return;}location='/grid?add='+encodeURIComponent(state.selected);};$('session-form').onsubmit=e=>{e.preventDefault();submitSessionForm();};$('session-cancel').onclick=()=>$('session-dialog').close();$('session-dialog').addEventListener('close',()=>{state.handoffCreate=null;});$('session-bot').onchange=syncBotFields;$('session-kimi-chat').onchange=syncAgentHint;$('session-agent').onchange=()=>{const on=!!$('session-agent').value;$('session-args-field').hidden=!on;syncAgentHint();if(on)$('session-args').focus();};
+  $('grid-add').onclick=()=>{if(!state.selected){showError('先选择一个 pane');return;}location='/grid?add='+encodeURIComponent(state.selected);};$('session-form').onsubmit=e=>{e.preventDefault();submitSessionForm();};$('session-cancel').onclick=()=>$('session-dialog').close();$('session-dialog').addEventListener('close',()=>{const cb=state.handoffCreate;state.handoffCreate=null;if(cb)cb(null,{cancelled:true});});$('session-bot').onchange=syncBotFields;$('session-kimi-chat').onchange=syncAgentHint;$('session-agent').onchange=()=>{const on=!!$('session-agent').value;$('session-args-field').hidden=!on;syncAgentHint();if(on)$('session-args').focus();};
   $('task-recipient').onclick=()=>{
     taskRecipients.delete(state.selected);
     syncSendButton();
@@ -7384,10 +7395,16 @@ import {marked} from '/assets/marked.esm.js?v=1';
     closeMenu:()=>openModelMenu(false), toast,
     hosts:()=>state.hosts.filter(h=>h.kind!=='chat'&&!isMuseHost(h)&&!isWorkBuddyHost(h))
       .map(h=>({id:h.id,name:h.name||h.id})),
-    createSession:(hostId,cb)=>{state.handoffCreate=cb;
-      const host=state.hosts.find(h=>h.id===hostId);
-      const first=(host?.panes||[])[0];
-      openSessionDialog(hostId,first?.path||'');}
+    sourceInfo:()=>{const pane=state.panes.find(p=>p.id===state.selected);
+      return pane?{hostId:pane.host_id||'localhost',path:pane.path||''}:null;},
+    createSession:(hostId,cb,sourceId)=>{state.handoffCreate=cb;
+      const sourcePane=state.panes.find(p=>p.id===sourceId);
+      // Default to the source path on the source host; on
+      // another host leave the path empty rather than
+      // borrowing an unrelated pane's directory.
+      const path=sourcePane&&(sourcePane.host_id||'localhost')===hostId
+        ?(sourcePane.path||''):'';
+      openSessionDialog(hostId,path);}
   });
   $('model-toggle').onclick=()=>{if(harnessPane(state.selected)&&!selectedCaps().model_switch)return;const open=$('model-menu').hidden;openModelMenu(open);if(open)loadPaneModels(state.selected);};$('model-filter').oninput=event=>filterModels(event.target.value);document.addEventListener('click',event=>{if($('model-menu').hidden)return;const wrap=$('model-pick-wrap');if(!wrap.contains(event.target))openModelMenu(false);});document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('model-menu').hidden)openModelMenu(false);});$('route-switch').onclick=cycleRoute;paintRoute(currentRoute());window.addEventListener('tmux-route-change',()=>paintRoute(currentRoute()));$('pane-close').onclick=()=>openPaneCloseDialog();$('pane-close-cancel').onclick=()=>$('pane-close-dialog').close();$('pane-close-confirm').onclick=()=>closeSelectedPane();$('refresh').onclick=()=>{if(state.selected&&state.mode==='chat')refreshTranscript(state.selected,{force:true,refresh:true});loadPanes(true);};$('menu').onclick=openSidebar;$('sidebar-close').onclick=closeSidebar;$('drawer-backdrop').onclick=closeSidebar;$('chat-mode').onclick=()=>setMode('chat');$('terminal-mode-button').onclick=()=>setMode('terminal');$('fullscreen').onclick=toggleFullscreen;$('share-button').onclick=()=>{$('share-result').textContent='';$('share-slug').value=`share-${Date.now().toString(36)}`;$('share-allow-input').checked=true;$('share-allow-model').checked=false;$('share-allow-model').disabled=!selectedCaps().model_switch;$('share-allow-terminal').disabled=!selectedCaps().terminal;$('share-allow-terminal').checked=false;$('share-dialog').showModal();};$('share-cancel').onclick=()=>$('share-dialog').close();$('share-form').onsubmit=createShare;document.addEventListener('fullscreenchange',syncFullscreen);document.addEventListener('visibilitychange',()=>{
     clearTimeout(state.hiddenTimer);

@@ -51,6 +51,17 @@ struct HandoffView: View {
     @State private var copied = false
     @State private var hosts: [Host] = []
     @State private var showNewSession = false
+    /// Create-new target gate: from tapping create until
+    /// the exact created pane is eligible (or the user
+    /// explicitly picks another target), preview is
+    /// disabled and no unrelated pane may be auto-selected.
+    /// `createPending` covers sheet + adoption polling;
+    /// `awaitingCreatedTarget` means creation succeeded
+    /// but the pane is not listed yet (selection cleared).
+    @State private var createPending = false
+    @State private var awaitingCreatedTarget = false
+    @State private var createGeneration = 0
+    @State private var createdInSheet = false
 
     init(api: APIClient, sourcePane: Pane, panes: [Pane]) {
         self.api = api
@@ -143,8 +154,13 @@ struct HandoffView: View {
         models.first { $0.id == modelId }
     }
 
+    private var createGateActive: Bool {
+        createPending || awaitingCreatedTarget
+    }
+
     private var canPreview: Bool {
-        guard !busy, !targetId.isEmpty, !trimmedRequest.isEmpty,
+        guard !busy, !createGateActive, !targetId.isEmpty,
+              !trimmedRequest.isEmpty,
               trimmedRequest.count <= 4000 else { return false }
         switch mode {
         case .smart:
@@ -307,27 +323,48 @@ struct HandoffView: View {
             }
             Section {
                 Button {
-                    showNewSession = true
+                    beginCreateTarget()
                 } label: {
                     Label("新建会话作为目标", systemImage: "plus.circle")
                 }
-                .disabled(busy || plan != nil)
+                .disabled(busy || createPending)
             } footer: {
-                Text("复用主机新建会话界面（选主机与 harness）；创建后只选为目标，不会自动发送。")
+                Text("复用主机新建会话界面（选主机与 harness，默认来源主机与目录）；创建后只选为目标，不会自动发送。")
             }
             panePicker(title: "目标会话", rows: targets,
                        search: $targetSearch, selection: $targetId,
-                       selected: selectedTarget, limit: 8)
+                       selected: selectedTarget, limit: 8,
+                       suppressAutoSelect: createGateActive,
+                       onExplicitSelect: { _ in
+                           explicitTargetSelection()
+                       })
         }
         .navigationTitle("交接会话")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showNewSession) {
-            NewSessionView(api: api, hosts: hosts,
-                           initialHostId: sourcePane.hostId,
-                           initialPath: sourcePane.path ?? "$HOME/workspace",
-                           requireAgent: true) { newId in
-                Task { await adoptCreatedTarget(newId) }
-            }
+        .sheet(isPresented: $showNewSession,
+               onDismiss: createSheetDismissed) {
+            NewSessionView(
+                api: api, hosts: hosts,
+                initialHostId: sourcePane.hostId,
+                initialPath: sourcePane.path ?? "$HOME/workspace",
+                requireAgent: true,
+                onCreatedDetail: { newId, hostId, sessionName in
+                    createdInSheet = true
+                    let generation = createGeneration
+                    Task {
+                        await adoptCreatedTarget(
+                            newId, hostId: hostId,
+                            sessionName: sessionName,
+                            generation: generation)
+                    }
+                })
+        }
+        .onDisappear {
+            // Leaving (or a new source) voids any in-flight
+            // adoption; its late completion touches nothing.
+            createGeneration += 1
+            createPending = false
+            awaitingCreatedTarget = false
         }
         .task {
             await loadOptions()
@@ -370,7 +407,10 @@ struct HandoffView: View {
                             search: Binding<String>,
                             selection: Binding<String>,
                             selected: Pane?,
-                            limit: Int? = nil) -> some View {
+                            limit: Int? = nil,
+                            suppressAutoSelect: Bool = false,
+                            onExplicitSelect: ((String) -> Void)? = nil)
+        -> some View {
         let matched = filtered(rows, search: search.wrappedValue)
         // Bounded height: the target list sits at the bottom
         // and only renders the first matches (search narrows).
@@ -409,6 +449,7 @@ struct HandoffView: View {
                 }
                 ForEach(shown) { pane in
                     Button {
+                        onExplicitSelect?(pane.id)
                         selection.wrappedValue = pane.id
                     } label: {
                         HStack(spacing: 10) {
@@ -445,12 +486,16 @@ struct HandoffView: View {
         // selection only while it still matches, else the
         // first match (or nothing) becomes the selection —
         // a no-match search must not preview to a hidden pane.
+        // While a created target is gated, search must not
+        // auto-select an unrelated pane either; only an
+        // explicit tap (or the exact created pane) selects.
         .onChange(of: search.wrappedValue) { _, query in
             let matches = filtered(rows, search: query)
             if !matches.contains(where: {
                 $0.id == selection.wrappedValue
             }) {
-                selection.wrappedValue = matches.first?.id ?? ""
+                selection.wrappedValue = suppressAutoSelect
+                    ? "" : (matches.first?.id ?? "")
             }
         }
     }
@@ -580,7 +625,11 @@ struct HandoffView: View {
             if !fresh.isEmpty {
                 panes = fresh
                 if !targets.contains(where: { $0.id == targetId }) {
-                    targetId = targets.first?.id ?? ""
+                    // While a created target is gated, a
+                    // refresh must not substitute the first
+                    // unrelated pane for the missing one.
+                    targetId = createGateActive
+                        ? "" : (targets.first?.id ?? "")
                 }
                 if !compressors.contains(where: { $0.id == compressorId }) {
                     compressorId = compressors.first?.id ?? ""
@@ -596,20 +645,93 @@ struct HandoffView: View {
         }
     }
 
-    /// New-session target: refresh until the created pane is
-    /// listed, then select it (never auto-submit; preview is
-    /// voided and consent withdrawn by the target change).
-    private func adoptCreatedTarget(_ newId: String?) async {
+    /// Tapping create voids the old plan/consent at once
+    /// and gates preview until the exact created pane is
+    /// eligible or the user explicitly picks another
+    /// target. The request is left untouched throughout.
+    private func beginCreateTarget() {
+        createGeneration += 1
+        createPending = true
+        awaitingCreatedTarget = false
+        createdInSheet = false
+        consent = false
+        invalidatePlan()
+        notice = "正在新建目标会话，创建完成前不能预览。"
+        showNewSession = true
+    }
+
+    /// Sheet dismissed without creating: cancel the gate,
+    /// keep the previous selection, plan/consent stay void.
+    /// A created sheet dismisses after onCreatedDetail and
+    /// must not cancel adoption.
+    private func createSheetDismissed() {
+        guard createPending, !createdInSheet else { return }
+        createGeneration += 1
+        createPending = false
+        awaitingCreatedTarget = false
+        consent = false
+        notice = "已取消新建目标会话，请核对目标后预览。"
+    }
+
+    /// An explicit tap supersedes a pending creation; its
+    /// late completion must not override this selection.
+    private func explicitTargetSelection() {
+        guard createGateActive else { return }
+        createGeneration += 1
+        createPending = false
+        awaitingCreatedTarget = false
+        notice = nil
+    }
+
+    /// New-session target: creation succeeded, so clear the
+    /// old selection immediately, then refresh until the
+    /// exact created pane (by id, or by session+host when
+    /// the create response reported no pane) is eligible
+    /// and select only it. Never auto-submit. A generation
+    /// mismatch (cancel/reopen/manual pick/source change)
+    /// makes every late step a no-op.
+    private func adoptCreatedTarget(_ newId: String?,
+                                    hostId: String,
+                                    sessionName: String?,
+                                    generation: Int) async {
+        guard generation == createGeneration, createPending
+        else { return }
+        awaitingCreatedTarget = true
+        targetId = ""
+        targetSearch = ""
+        consent = false
+        invalidatePlan()
+        notice = "已新建会话，正在等待它出现在列表…"
         for _ in 0..<6 {
             await refreshPanesAndBotNames()
-            if let newId, targets.contains(where: { $0.id == newId }) {
-                targetId = newId
+            guard generation == createGeneration, createPending
+            else { return }
+            let exact = targets.first { pane in
+                if let newId { return pane.id == newId }
+                guard let sessionName, !sessionName.isEmpty
+                else { return false }
+                return pane.session == sessionName
+                    && (pane.hostId ?? "localhost") == hostId
+            }
+            if let exact {
+                targetId = exact.id
+                if compressorId == exact.id {
+                    compressorId = compressors.first?.id ?? ""
+                }
+                awaitingCreatedTarget = false
+                createPending = false
+                consent = false
+                invalidatePlan()
                 notice = "已新建目标会话，核对后点预览交接。"
                 return
             }
             try? await Task.sleep(nanoseconds: 700_000_000)
+            guard generation == createGeneration, createPending
+            else { return }
         }
-        notice = "新建会话尚未出现在列表，请搜索选择。"
+        createPending = false
+        consent = false
+        notice = "新建会话尚未出现在列表，预览已禁用；等它出现后重新打开交接，或手动另选目标。"
     }
 
     private func revoke(_ grant: HandoffGrant) async {
@@ -638,6 +760,9 @@ struct HandoffView: View {
     }
 
     private func preview() async {
+        guard !createGateActive else { return }
+        let target = targetId, text = trimmedRequest
+        let generation = createGeneration
         busy = true
         error = nil
         notice = nil
@@ -646,11 +771,20 @@ struct HandoffView: View {
         copied = false
         do {
             let result = try await api.handoff(
-                source: sourcePane.id, target: targetId,
-                request: trimmedRequest, mode: mode,
+                source: sourcePane.id, target: target,
+                request: text, mode: mode,
                 model: modelId, compressor: compressorId,
                 consent: consent, revision: "",
                 delivery: "preview")
+            // A result for a superseded target/request (or
+            // during create gating) must never become a plan.
+            guard generation == createGeneration,
+                  !createGateActive, targetId == target,
+                  trimmedRequest == text else {
+                plan = nil
+                busy = false
+                return
+            }
             plan = result
             if mode.isCompression {
                 handoverURL = writeHandoverFile(
@@ -691,7 +825,10 @@ struct HandoffView: View {
     }
 
     private func deliver(_ preview: HandoffResult) async {
+        guard !createGateActive else { return }
         let direct = preview.direct ?? false
+        let target = targetId, text = trimmedRequest
+        let generation = createGeneration
         busy = true
         error = nil
         notice = nil
@@ -703,12 +840,20 @@ struct HandoffView: View {
             // already voided the plan above.
             let result = try await api.handoff(
                 source: sourcePane.id,
-                target: targetId,
-                request: trimmedRequest,
+                target: target,
+                request: text,
                 mode: mode, model: modelId,
                 compressor: compressorId, consent: consent,
                 revision: preview.revision ?? "",
                 delivery: direct ? "direct" : "draft")
+            guard generation == createGeneration,
+                  !createGateActive, targetId == target,
+                  trimmedRequest == text else {
+                plan = nil
+                handoverURL = nil
+                busy = false
+                return
+            }
             // Consume the preview so the same revision cannot be
             // delivered twice by a second tap.
             plan = nil

@@ -1,10 +1,17 @@
 /* Only explicit confirmation may deliver a previewed context to a new harness. */
-window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMenu,toast,hosts,createSession}) {
+window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMenu,toast,hosts,createSession,sourceInfo}) {
   const el = name => document.getElementById('handoff-'+name);
   const dialog = el('dialog'), request = el('request'), download=el('download');
   const preview = el('preview'), status = el('status'), review = el('review'), confirm = el('confirm');
   const mode=el('mode'), provider=el('provider'), consent=el('consent');
   let source, plan, epoch = 0, opening=0, models=[], rows=[], names=new Map();
+  // Create-new target gate: from the click until the exact
+  // created pane is eligible (or the user explicitly picks
+  // another target), preview stays disabled and the picker
+  // must never auto-select an unrelated pane. `awaiting`
+  // means creation succeeded but the created pane is not in
+  // the eligible list yet; selection is cleared by then.
+  let pendingCreate=null, createSeq=0;
   // Both pickers and the sidebar use the same cancellable metadata + content search.
   function picker(id,title){
     const field=el(id+'-row'),label=document.createElement('label');
@@ -40,11 +47,29 @@ window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMe
       }
       if(!options.length)options.push(['',task?.pending?'正在搜索聊天记录…':'没有匹配的会话']);
       const next=JSON.stringify(options);
-      if(signature===next)return;
-      signature=next;
-      select.replaceChildren(...options.map(([value,text])=>new Option(text,value)));
-      if(previous&&matches.has(previous))select.value=previous;
-      else if(options[0][0])select.value=options[0][0]; // listbox has no implicit first selection
+      if(signature!==next){
+        signature=next;
+        select.replaceChildren(...options.map(([value,text])=>new Option(text,value)));
+        if(previous&&matches.has(previous))select.value=previous;
+        // While a created target is pending/awaited, never
+        // fall back to the first unrelated pane: that would
+        // enable preview to a session the user never picked.
+        else if(id==='target'&&pendingCreate)select.value='';
+        else if(options[0][0])select.value=options[0][0]; // listbox has no implicit first selection
+      }
+      // Adopt exactly the created pane once it is eligible,
+      // even if it only appears in a later search refresh.
+      if(id==='target'&&pendingCreate?.awaiting&&pendingCreate.createdId&&
+         matches.has(pendingCreate.createdId)&&
+         [...select.options].some(option=>option.value===pendingCreate.createdId)){
+        const createdId=pendingCreate.createdId;
+        pendingCreate=null;createBtn.disabled=false;
+        select.value=createdId;
+        consent.checked=false;reset();
+        status.textContent='已新建目标会话，核对后点预览交接。';
+        worker.filter(); // compressors recalc against the new target
+        return;
+      }
       if(previous!==select.value)changed();
     }
     function filter(){
@@ -62,7 +87,13 @@ window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMe
     search.oninput=event=>{if(!event.isComposing)onInput();};
     search.oncompositionend=onInput;
     search.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();select.focus();}};
-    select.onchange=changed;
+    // An explicit user pick supersedes a pending creation:
+    // its late completion must not override this selection.
+    // Programmatic value sets do not fire onchange.
+    select.onchange=()=>{
+      if(id==='target'&&pendingCreate){pendingCreate=null;createBtn.disabled=false;}
+      changed();
+    };
     return {filter,search,select,stop,clear(){stop();signature=null;search.value='';select.replaceChildren();}};
   }
   const destination=picker('target','目标会话'),target=destination.select;
@@ -79,19 +110,46 @@ window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMe
   createRow.append(hostPick,createBtn);
   el('target-row').append(createRow);
   createBtn.onclick=()=>{
-    if(!createSession||plan)return;
-    const kept={request:request.value,mode:mode.value,provider:provider.value};
-    createSession(hostPick.value||'localhost',newId=>{
+    if(!createSession)return;
+    // One creation at a time; once it succeeded but the pane
+    // is still missing (awaiting), creating another is an
+    // explicit superseding choice.
+    if(pendingCreate&&!pendingCreate.awaiting)return;
+    const token=++createSeq, opened=opening, src=source;
+    const pending={token,opening:opened,source:src,awaiting:false,createdId:null};
+    pendingCreate=pending;
+    createBtn.disabled=true;
+    // The old preview/consent belong to the old target.
+    // Request/mode/provider are left untouched throughout,
+    // so edits made while creation is in flight survive.
+    consent.checked=false;reset();
+    status.textContent='正在新建目标会话，创建完成前不能预览。';
+    createSession(hostPick.value||'localhost',(newId,info)=>{
+      // Late completion across cancel/reopen/manual pick/
+      // source change touches nothing.
+      if(pendingCreate!==pending||pending.opening!==opening||
+         !dialog.open||source!==src||selected()!==src)return;
+      createBtn.disabled=false;
+      if(info?.cancelled){
+        pendingCreate=null;
+        consent.checked=false;reset();
+        status.textContent='已取消新建目标会话，请核对目标后预览。';
+        return;
+      }
+      // Creation succeeded: clear the old selection first.
+      // Preview stays disabled until the exact created pane
+      // is eligible or the user explicitly picks another.
+      pending.awaiting=true;
+      pending.createdId=newId||null;
       rows=targets().filter(p=>p.id!==source);
-      destination.clear();destination.filter();
-      request.value=kept.request;mode.value=kept.mode;
-      if(kept.provider)provider.value=kept.provider;
+      destination.clear();target.value='';
       consent.checked=false;
-      if(newId&&rows.some(r=>r.id===newId))target.value=newId;
+      destination.filter(); // adopts the exact pane if listed
+      if(pendingCreate!==pending)return; // adopted in show()
+      worker.filter(); // compressors recalc with no target
       reset();
-      status.textContent=newId&&target.value===newId
-        ?'已新建目标会话，核对后点预览交接。':'新建会话尚未出现在列表，请搜索选择。';
-    });
+      status.textContent='新建会话尚未出现在列表，预览已禁用；等它出现后自动选中，或手动另选目标。';
+    },src);
   };
   const worker=picker('compressor','压缩会话'),compressor=worker.select;
   const fields=[mode,provider,consent,request,target,compressor,destination.search,worker.search,hostPick,createBtn];
@@ -142,24 +200,31 @@ window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMe
     review.hidden=false;confirm.disabled=false;
     preview.textContent = '';
     describe();
-    review.disabled = !target.value || !request.value.trim() ||
+    review.disabled = !!pendingCreate || !target.value || !request.value.trim() ||
       (compression()&&(!consent.checked||!(mode.value==='smart'?provider.value:compressor.value)));
   }
   request.addEventListener('input', reset);
   for (const field of [mode,provider]) field.addEventListener('change',()=>{consent.checked=false;reset();if(field===mode)worker.filter();});
   consent.addEventListener('change',reset);
-  dialog.addEventListener('close', () => { opening++;destination.clear();worker.clear();reset(); request.value = ''; });
+  dialog.addEventListener('close', () => { opening++;createSeq++;pendingCreate=null;createBtn.disabled=false;destination.clear();worker.clear();reset(); request.value = ''; });
   el('open').onclick = () => {
     if(window.TmuxShare||!selected())return;
     closeMenu();
     source = selected();
     const opened=++opening;
+    createSeq++;pendingCreate=null;
     for(const field of fields)field.disabled=false;
     models=[];provider.replaceChildren();mode.value='smart';consent.checked=false;
     el('manage').open=false;showAccess([]);
     rows=targets().filter(p=>p.id!==source);names=new Map();
     hostPick.replaceChildren(...(hosts?hosts():[]).map(h=>new Option(h.name||h.id,h.id)));
     if(!hostPick.options.length)hostPick.add(new Option('localhost','localhost'));
+    // New target defaults to the source host (and, via
+    // createSession, the source path), not the first host
+    // or an unrelated pane's directory.
+    const info=sourceInfo?.();
+    if(info?.hostId&&[...hostPick.options].some(option=>option.value===info.hostId))
+      hostPick.value=info.hostId;
     destination.clear();worker.clear();destination.filter();
     const botHosts=rows.filter(r=>r.bot).map(r=>r.hostId);
     if(botHosts.length)window.TmuxBotSidebar?.chatNames?.(botHosts).then(result=>{
@@ -180,7 +245,7 @@ window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMe
   };
   async function action(send) {
     const seq = ++epoch, dest = target.value, before = plan;
-    if (review.disabled || !dest || !request.value.trim() || source !== selected() || (send && !before)) return;
+    if (pendingCreate || review.disabled || !dest || !request.value.trim() || source !== selected() || (send && !before)) return;
     destination.stop();worker.stop();
     review.disabled = confirm.disabled = true;
     for(const field of fields)field.disabled=true;
