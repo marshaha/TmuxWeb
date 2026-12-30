@@ -26,6 +26,7 @@ struct MuseAccountsView: View {
 
     var body: some View {
         Form {
+            MuseLinksSection(api: api)
             Section {
                 Toggle("启用 headless 后端", isOn: Binding(
                     get: { settings?.headlessEnabled ?? false },
