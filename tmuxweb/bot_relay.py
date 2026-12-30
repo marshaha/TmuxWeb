@@ -155,6 +155,7 @@ def paths():
 
 class Store:
     def __init__(self, mailbox):
+        self.mailbox = mailbox
         self.db, self.lock = mailbox.db, mailbox.lock
         with self.lock:
             self.db.executescript(SCHEMA)
@@ -283,9 +284,11 @@ class Store:
     def notice(self, ident, bot, rid, chat_id, state, grant_id):
         # Caller holds the mailbox transaction. Never infer the destination from reply text.
         event = dict(event="task_status", request_id=rid, chat_id=chat_id, status=state)
-        self.db.execute("""INSERT OR IGNORE INTO ext_requests(id,bot,request_id,chat_id,text,needs_reply,created)
+        inserted = self.db.execute("""INSERT OR IGNORE INTO ext_requests(id,bot,request_id,chat_id,text,needs_reply,created)
             SELECT ?,bot,?,?,?,0,? FROM ext_routes WHERE bot=? AND grant_id=?""",
             (ident, rid, chat_id, json.dumps(event), time.time(), bot, grant_id))
+        if inserted.rowcount and self.mailbox.link_offer:
+            self.mailbox.link_offer(ident, bot, chat_id)
 
     def observe(self, row, transcript):
         match = relay_receipts.match_reply(row, transcript)

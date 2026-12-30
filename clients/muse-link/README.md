@@ -70,33 +70,26 @@ daemon 长连接。服务端靠 hello 里的 `muse_id` 区分它们，靠
 - `name` 只是展示名（`MUSE_LINK_NAME`，默认 `巨妍`），可以重名；
   路由与历史归属一律以 `muse_id` 为准，不要拿 name 当身份。
 
-### 每 Muse 独立 token / id
+### 管理虚拟 Muse 的直连密钥
 
-- **token**：每个 Muse 用服务端为其单独签发的 token
-  （`MUSE_LINK_TOKEN` 或 `~/.muse-link-token`）。不要多个 Muse
-  共用一个 token——共用就无法单独吊销/轮换某一个，也分不清连接
-  归属。轮换 token 时保持 `muse_id` 不变，历史与排队 prompt
-  才能延续到新连接。
-- **id**：`MUSE_LINK_ID` 优先；未设时读 `~/.muse-link-id`；
-  文件不存在/为空时生成 uuid4 并以 0600 持久化到该文件，
-  之后重启复用同一 id。删掉该文件等于换一个新身份注册，
-  旧 id 名下的会话历史不会自动迁移——备份/迁移机器时把
-  `~/.muse-link-id` 一起带走，或显式设 `MUSE_LINK_ID`。
-- **同机多 Muse**：除 token/id 外，`MUSE_LINK_HOME` 也必须
-  各自独立（文件桥、daemon.lock、日志都在里面）；token 若走
-  文件路径 `~/.muse-link-token`，同 HOME 下会撞车，这种情况
-  改用 `MUSE_LINK_TOKEN` 环境变量分别注入。一个 `muse_id`
-  部署上只跑一个 daemon。
+账号模式在服务器登录，无需安装 daemon。虚拟会话使用以下步骤。
+
+1. 宿主打开「设置 → 插件与机器人 → Muse → Muse 直连」，为每台设备填写新部署 ID，例如 `mars`。可绑定一个未设置 Webhook 的外部机器人。每个机器人只能绑定一台设备。已有旧部署须使用新 ID，旧 ID 的历史不会自动合并。
+2. 点击「添加并签发」，复制仅展示一次的密钥。服务器保存摘要。进入目标机器更新后的 `clients/muse-link` 目录，运行下列命令。将示例域名和部署 ID 换成实际值，并为自动启动环境保留这两个非机密变量。
 
 ```bash
-# Muse A（默认：name=巨妍，id 读/生成 ~/.muse-link-id）
-MUSE_LINK_TOKEN=<token-A> ./run.sh start
-
-# Muse B（同机第二实例：id/name/home/token 全独立）
-MUSE_LINK_ID=muse-b MUSE_LINK_NAME=<展示名> \
-MUSE_LINK_HOME=~/workspace/muse-link-b \
-MUSE_LINK_TOKEN=<token-B> ./run.sh start
+unset MUSE_LINK_TOKEN
+export MUSE_LINK_ID=mars
+export MUSE_LINK_URL=wss://your-server.example/api/muse/link
+python3 daemon.py --install-token
+./run.sh restart
 ```
+
+3. 在终端隐藏输入提示中粘贴密钥。安装会原子替换当前用户的 `~/.muse-link-token`，权限为 0600。同机多部署使用各自的系统用户和 HOME。刷新直连列表确认在线。轮换会断开旧连接，保持相同 ID 重新安装新密钥。撤销会解除绑定，待答请求回到信箱。重新签发时再次选择目标机器人。
+
+**消息路由**　启用 `delegate` 且声明 `relay` 的在线连接直接接收外部机器人请求、任务和文件通知。每条请求先持久化，使用稳定的 `mail-<id>`，附带 `needs_reply` 与 `request_id`。有答复要求时，`done` 回填原请求。普通通知也需以 `done` 完成，不会把内容再次投递给发起方。执行有副作用的操作时请按投递 ID 去重。
+
+无 `chat_id` 的消息交给默认虚拟会话。指定旁聊时只匹配已登记且唯一的 active 通道，无法匹配时留在对应旁聊的信箱。已有聊天无需等待通道池。只有创建新的旁聊仍可能等待预创建通道。离线期间照常长轮询。重连补发绑定后新建、尚未被领取的请求，已通过直连派发的在途请求沿用原 ID。旧环境变量仅适用于旧版密钥。无需开放其他端口。
 
 ### chat.* 协议面（服务端）
 
@@ -332,10 +325,9 @@ begin。上传落盘文件权限 0600（覆盖已有文件时权限随之变为 
   未知通道 fail-closed。`state` 缺失默认 `active`（旧注册表兼容）；
   `title_synced` 缺失默认 `true`，领取后 daemon 置 `false`，表示
   side chat 本体还没改名到领取标题，等 agent 异步改名后置回 `true`。
-- `chat_id` 只存本机，**绝不出现在任何发送帧里**（daemon 甚至不把它
-  读进内存；领取写回时合并原始 JSON，`chat_id`/`hook_id` 等字段原样
-  保留）；hello/`channels` 帧只带 active 通道的
-  `{channel_id, kind, title}`。
+- 注册帧仅公布 active 通道的 `{channel_id, kind, title}`。托管直连还会附上
+  `route_tag`（本机 `chat_id` 的 SHA-256 十六进制摘要）供服务端精确匹配。
+  注册帧不含原始 `chat_id` 或 `hook_id`。通知正文可能包含原任务自带的 ID。
 - `channel_id` 须匹配 `[A-Za-z0-9][A-Za-z0-9_-]{0,127}`（它同时是
   目录名）；非法条目忽略并记 warning。文件不存在 = 无通道（旧行为）。
   mtime 变化即热加载，服务端可见列表变化时推 `channels` 帧（pooled
@@ -416,7 +408,7 @@ begin。上传落盘文件权限 0600（覆盖已有文件时权限随之变为 
 ## 运行
 
 ```bash
-# token 二选一：环境变量，或写入 ~/.muse-link-token（chmod 600）
+# 先按上面的步骤安装密钥并配置部署 ID 和 WSS 地址
 ./run.sh start     # 幂等；supervisor 保活，daemon 退出自动拉起
 ./run.sh status
 ./run.sh stop
@@ -433,7 +425,7 @@ begin。上传落盘文件权限 0600（覆盖已有文件时权限随之变为 
 - **token 单一来源**：只保留一处——`~/.muse-link-token`（0600）为
   权威副本，daemon 运行时读它；不要再在 shell rc / 环境变量 /
   其他文件里各存一份（双处冗余会在轮换时一处更新一处过期，表现为
-  hello 4401）。`MUSE_LINK_TOKEN` 环境变量仅用于同机多 Muse 注入。
+  hello 4401）。`MUSE_LINK_TOKEN` 环境变量仅兼容旧版密钥。
   轮换：服务端换新 token → 覆写 `~/.muse-link-token` →
   `./run.sh restart`，`muse_id` 不变，历史与排队 prompt 延续。
 

@@ -1611,7 +1611,14 @@
   }
 
   function pluginSettings(name) {
-    return window.TmuxExtensions?.settings?.(name);
+    const render=window.TmuxExtensions?.settings?.(name);
+    if(name!=='muse'||render)return render;
+    return async root=>{
+      try {
+        if(!window.TmuxMuseAccounts)await import('/assets/muse-accounts.js');
+        if(root.isConnected)await window.TmuxMuseAccounts.settings(root);
+      }catch(error){root.textContent=error.message;}
+    };
   }
   function openPluginSettings(button) {
     const render=pluginSettings(button.dataset.configure);

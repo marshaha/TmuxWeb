@@ -639,6 +639,30 @@ class ChannelTest(ChannelHelpers, unittest.TestCase):
             self.assertNotIn(self.CHAT_ID, dumped)
             self.assertNotIn("hook_id", dumped)
 
+    def test_managed_link_route_and_secure_install(self):
+        import hashlib
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"HOME":tmp},clear=True):
+            token = "twml_"+"a"*43
+            bridge = self.make_bridge(tmp, {"chan":self.channel_entry()}, token=token)
+            public = bridge.public_channels()
+            self.assertEqual(public[0]["route_tag"],hashlib.sha256(self.CHAT_ID.encode()).hexdigest())
+            self.assertNotIn(self.CHAT_ID,json.dumps(public))
+            with patch("sys.stdin.isatty",return_value=True), patch("getpass.getpass",return_value=token):
+                daemon.install_link_token()
+            self.assertEqual(daemon.read_link_token(),token)
+            with patch.dict(os.environ, MUSE_LINK_ID="mars", MUSE_LINK_URL=""):
+                with self.assertRaises(SystemExit):
+                    daemon.Config.from_env()
+                os.environ["MUSE_LINK_URL"]="ws://example.test/api/muse/link"
+                with self.assertRaises(SystemExit):
+                    daemon.Config.from_env()
+                os.environ["MUSE_LINK_URL"]="wss://example.test/api/muse/link"
+                self.assertEqual(daemon.Config.from_env().muse_id,"mars")
+            (Path(tmp)/".muse-link-token").chmod(0o644)
+            with self.assertRaises(SystemExit):
+                daemon.read_link_token()
+
     def test_registry_hot_reload_sends_channels_frame(self):
         with tempfile.TemporaryDirectory() as tmp:
             bridge = daemon.FileBridge(Path(tmp))  # no registry file

@@ -30,6 +30,7 @@ def main():
                  dict(kind="lan",url="http://192.168.1.12:8787"),
                  dict(kind="public",url="https://example.test")]
 
+    links={}
     def route(r):
         url = urlsplit(r.request.url)
         if url.path in ("/home", "/hosts", "/shares") or url.path.startswith("/assets/"):
@@ -49,6 +50,19 @@ def main():
             if "before" in q:
                 return r.fulfill(json={"items":[dict(job,key="job:old",status="running",stale=True)]})
             return r.fulfill(json={"items":[job],"more":True})
+        if url.path=="/api/muse/links":
+            assert r.request.headers["x-tmuxweb-muse"]=="chat"
+            return r.fulfill(json=dict(items=list(links.values()),bots=[dict(name="muse-mars")]))
+        if url.path.startswith("/api/muse/links/"):
+            data=r.request.post_data_json
+            action=url.path.split("/")[-1]
+            assert data["muse_id"]=="mars"
+            if action=="issue":
+                assert data["bot"]=="muse-mars"
+            else:
+                assert data["revision"]==links["mars"]["revision"]
+            links["mars"]=dict(id="mars",revision=action,bot="muse-mars",active=action!="revoke")
+            return r.fulfill(json={"token":"fixture-secret-"+action} if action!="revoke" else {})
         if r.request.method=="PATCH" and url.path=="/api/muse/headless/settings":
             updates.append(r.request.post_data_json)
             settings.update(updates[-1])
@@ -205,6 +219,26 @@ def main():
                 section("plugin")
                 page.locator('[data-configure="muse"]').click()
                 view=page.locator("#ts-plugin-view")
+                links.clear()
+                link=view.locator("[data-links]")
+                link.locator("summary").click()
+                link.locator("[data-link-id]").fill("mars")
+                link.locator("select").select_option("muse-mars")
+                link.locator("[data-action=issue]").click()
+                secret=link.locator("textarea")
+                expect(secret).to_have_value("fixture-secret-issue")
+                fit_buttons(dialog)
+                contained()
+                link.locator("[data-action=hide]").click()
+                expect(secret).to_have_value("")
+                page.once("dialog",lambda d:d.accept())
+                link.locator("[data-action=rotate]").click()
+                expect(secret).to_have_value("fixture-secret-rotate")
+                link.locator("[data-action=hide]").click()
+                page.once("dialog",lambda d:d.accept())
+                link.locator("[data-action=revoke]").click()
+                expect(link.locator("[data-link-row]")).to_contain_text("已撤销")
+                link.locator("summary").click()
                 switch=view.locator('[data-setting="headless_enabled"]')
                 expect(switch).to_be_checked()
                 def switches(root, count):

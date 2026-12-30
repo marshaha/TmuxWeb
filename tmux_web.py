@@ -14304,6 +14304,7 @@ def create_app(
     manager = PluginManager(app, plugin_services, directory=plugins_dir, enabled=plugins,
                             state_path=plugin_state_path, logger=logging.getLogger("tmuxweb.plugins"))
     manager.reserved_tools = {t["name"] for t in mcp_relay.tool_schemas(shared=True)}
+    app.state.muse_bridge = (mailbox, mailbox_reply, signal_mailbox, owner_session)
     manager.load_all()
     # Resolve at use time so enabling or disabling a transport takes effect immediately.
     make_remote_runner = remote_runner_factory or (lambda host: (manager.runner_factory() or SSHRunner)(host))

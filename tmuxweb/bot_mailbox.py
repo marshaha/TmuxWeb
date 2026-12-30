@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS ext_settings (key TEXT PRIMARY KEY, value TEXT NOT NU
 """
 ADDED = {"ext_bots": {"display_name": "TEXT NOT NULL DEFAULT ''", "notify_email": "TEXT NOT NULL DEFAULT ''",
                       "paused_email": "TEXT NOT NULL DEFAULT ''"},
-         "ext_requests": {"chat_id": "TEXT NOT NULL DEFAULT ''", "request_id": "TEXT NOT NULL DEFAULT ''",
+         "ext_requests": {"link_sid": "TEXT NOT NULL DEFAULT ''", "chat_id": "TEXT NOT NULL DEFAULT ''", "request_id": "TEXT NOT NULL DEFAULT ''",
                           "claimed": "REAL NOT NULL DEFAULT 0", "claim_until": "REAL NOT NULL DEFAULT 0",
                           "claim_token": "TEXT NOT NULL DEFAULT ''",
                           "handoff": "TEXT NOT NULL DEFAULT ''", "notification_id": "TEXT NOT NULL DEFAULT ''",
@@ -200,7 +200,7 @@ def item(row):
             "claim_expires": row["claim_until"] if status == "claimed" and row["needs_reply"] else None}
 
 
-FREE = "(claimed=0 OR (needs_reply=1 AND claim_until<=?))"
+FREE = "link_sid='' AND (claimed=0 OR (needs_reply=1 AND claim_until<=?))"
 
 
 def token_revision(digest):
@@ -211,6 +211,7 @@ def token_revision(digest):
 class Mailbox:
     def __init__(self, connection, lock):
         self.db, self.lock = connection, lock
+        self.link_offer = None
         with lock:
             connection.executescript(SCHEMA)
             for table, columns in ADDED.items():
@@ -343,6 +344,8 @@ class Mailbox:
                 "chat_id, request_id, notification_id, notify_due) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (ident, bot, caller, sender, text, int(needs_reply), now, chat_id, request_id,
                  secrets.token_hex(8) if mailed else "", now if mailed else 0))
+            if self.link_offer:
+                self.link_offer(ident, bot, chat_id)
         return ident
 
     def take(self, bot, chat_id=""):
@@ -353,7 +356,7 @@ class Mailbox:
         now = time.time()
         with self.lock:
             rows = self.db.execute("""SELECT * FROM ext_requests
-                WHERE bot=? AND chat_id=? AND answered=0 AND (needs_reply=1 OR (delivered=0 AND claimed=0))
+                WHERE bot=? AND chat_id=? AND answered=0 AND link_sid='' AND (needs_reply=1 OR (delivered=0 AND claimed=0))
                 ORDER BY rowid LIMIT 20""", (bot, chat_id)).fetchall()
             self.db.executemany("UPDATE ext_requests SET delivered=? WHERE id=? AND delivered=0",
                                 [(now, row["id"]) for row in rows])
@@ -408,7 +411,7 @@ class Mailbox:
             row = self.db.execute("SELECT answered FROM ext_requests WHERE id=? AND bot=?", (ident, bot)).fetchone()
             if row is None:
                 raise KeyError(ident)
-            done = self.db.execute("UPDATE ext_requests SET claimed=0, claim_until=0, claim_token='' WHERE id=? AND answered=0 AND claimed>0",
+            done = self.db.execute("UPDATE ext_requests SET claimed=0, claim_until=0, claim_token='' WHERE id=? AND answered=0 AND claimed>0 AND link_sid=''",
                                    (ident,)).rowcount
             self.db.commit()
         return bool(done)
@@ -438,10 +441,12 @@ class Mailbox:
                 if row["reply"] == text:
                     return dict(row, duplicate=True)
                 raise ValueError("这条请求已经答复过")
+            if row["link_sid"] and not token:
+                raise Stale(ident)
             if token is not None and token != row["claim_token"]:
                 raise Stale(ident)
             now = time.time()
-            self.db.execute("UPDATE ext_requests SET answered=?, reply=?, claimed=CASE WHEN claimed=0 THEN ? ELSE claimed END "
+            self.db.execute("UPDATE ext_requests SET answered=?, reply=?, link_sid='', claimed=CASE WHEN claimed=0 THEN ? ELSE claimed END "
                             "WHERE id=?", (now, text, now, ident))
             self.db.commit()
         return dict(row, duplicate=False)

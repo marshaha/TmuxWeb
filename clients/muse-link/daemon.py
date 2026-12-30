@@ -1031,7 +1031,9 @@ class FileBridge:
         the server only ever sees active ones."""
         chans = self.channels if channels is None else channels
         return [{"channel_id": c.channel_id, "kind": c.kind,
-                 "title": c.title}
+                 "title": c.title,
+                 **({"route_tag": hashlib.sha256(c.chat_id.encode()).hexdigest()}
+                    if c.chat_id and self._attachment_token.startswith("twml_") else {})}
                 for c in sorted(chans.values(), key=lambda c: c.channel_id)
                 if not c.pooled]
 
@@ -1593,6 +1595,9 @@ class FileBridge:
             "caller": frame.get("caller"),
             "received_at": time.time(),
         }
+        if "needs_reply" in frame:
+            record["needs_reply"] = frame["needs_reply"] is True
+            record["request_id"] = frame.get("request_id")
         if channel_id is not None:
             record["channel_id"] = channel_id
         if attachment_records:
@@ -3165,16 +3170,14 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
-        token = os.environ.get("MUSE_LINK_TOKEN", "").strip()
-        if not token:
-            token_file = Path.home() / ".muse-link-token"
-            try:
-                token = token_file.read_text(encoding="utf-8").strip()
-            except OSError:
-                token = ""
-        if not token:
-            raise SystemExit(
-                "no token: set MUSE_LINK_TOKEN or write ~/.muse-link-token")
+        token = read_link_token()
+        if token.startswith("twml_"):
+            url = urllib.parse.urlsplit(os.environ.get("MUSE_LINK_URL", ""))
+            if (url.scheme != "wss" or not url.hostname or url.username is not None
+                    or url.query or url.fragment):
+                raise SystemExit("set MUSE_LINK_URL to your wss:// server")
+            if not os.environ.get("MUSE_LINK_ID", "").strip():
+                raise SystemExit("set MUSE_LINK_ID to the issued deployment ID")
         home = Path(os.environ.get(
             "MUSE_LINK_HOME", str(Path.home() / "workspace" / "muse-link"))
         ).expanduser()
@@ -3435,7 +3438,48 @@ def acquire_single_instance_lock(home: Path) -> None:
     (home / "daemon.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
 
 
+def read_link_token() -> str:
+    legacy = os.environ.get("MUSE_LINK_TOKEN", "").strip()
+    if legacy:
+        if legacy.startswith("twml_"):
+            raise SystemExit("use --install-token, then unset MUSE_LINK_TOKEN")
+        return legacy
+    path = Path.home() / ".muse-link-token"
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+            info = os.fstat(f.fileno())
+            if (not statmod.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or statmod.S_IMODE(info.st_mode) != 0o600):
+                raise SystemExit("~/.muse-link-token must be an owned regular file, mode 0600")
+            token = f.read(4096).strip()
+    except OSError:
+        raise SystemExit("missing or unsafe ~/.muse-link-token") from None
+    if not token or "\n" in token or "\r" in token:
+        raise SystemExit("invalid ~/.muse-link-token")
+    return token
+
+
+def install_link_token():
+    import getpass
+    import tempfile
+    if not sys.stdin.isatty():
+        raise SystemExit("run --install-token in a terminal")
+    token = getpass.getpass("Muse link token: ").strip()
+    if not re.fullmatch(r"twml_[A-Za-z0-9_-]{43}",token):
+        raise SystemExit("invalid managed token")
+    path = Path.home() / ".muse-link-token"
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        fresh = Path(tmp) / "token"
+        with os.fdopen(os.open(fresh, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),"w") as f:
+            os.fchmod(f.fileno(),0o600)
+            f.write(token + "\n")
+        os.replace(fresh,path)
+
+
 def main() -> int:
+    if sys.argv[1:] == ["--install-token"]:
+        install_link_token()
+        return 0
     config = Config.from_env()
     setup_logging(config.home)
     acquire_single_instance_lock(config.home)

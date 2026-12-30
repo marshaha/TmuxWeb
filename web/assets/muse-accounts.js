@@ -52,6 +52,16 @@
       @media(forced-colors:active){
         .tma-toggle input[role=switch]{appearance:auto}
         .tma-toggle input::after{display:none}}
+      .tma-links{display:grid;gap:10px;margin-bottom:12px;padding:12px;background:var(--card);
+        border:1px solid var(--line);border-radius:14px;min-width:0;overflow-wrap:anywhere}
+      .tma-links summary{cursor:pointer;font-weight:600;padding:5px 0}
+      .tma-links :is(input,select,textarea){box-sizing:border-box;width:100%;max-width:100%;min-width:0}
+      .tma-links .ts-field{margin:8px 0}
+      .tma-links .ts-btn{height:auto;min-height:38px;white-space:normal;max-width:100%}
+      .tma-links .ts-hint{margin:6px 0;line-height:1.5}
+      .tma-links [data-link-row]{border-top:1px solid var(--line);padding-top:10px;margin-top:10px}
+      .tma-links [data-link-secret]{padding:10px;border-radius:10px;background:var(--surface2);margin-top:10px}
+      .tma-links [data-link-secret] textarea{font:13px/1.5 monospace;resize:vertical;color:var(--ink);background:var(--card)}
       .tma-backend{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:4px 14px 12px}
       .tma-backend .ts-hint{margin:0;line-height:1.6}
       [data-accounts] .ts-plugin[data-account]{flex-wrap:wrap;align-items:center;margin-bottom:8px}
@@ -405,6 +415,79 @@
     };
   }
 
+  function mountLinks(root) {
+    const panel=root.querySelector('[data-links]'), list=panel.querySelector('[data-link-items]');
+    const box=panel.querySelector('[data-link-secret]'), secret=box.querySelector('textarea');
+    const note=panel.querySelector('[role=status]'), id=panel.querySelector('[data-link-id]');
+    const bot=panel.querySelector('select');
+    let busy=false, loaded=false;
+    function clear(){secret.value='';box.hidden=true;}
+    root.addEventListener('settings-close',clear,{once:true});
+    panel.ontoggle=()=>{
+      if(!panel.open)clear();
+      else if(!loaded)load();
+    };
+    async function load(){
+      try {
+        const data=await api('/api/muse/links',{cache:'no-store'});
+        if(!panel.isConnected)return;
+        bot.replaceChildren(new Option('仅虚拟会话',''));
+        for(const b of data.bots||[])bot.add(new Option(b.display_name?b.display_name+' · '+b.name:b.name,b.name));
+        list.innerHTML=(data.items||[]).map(row=>`
+          <div data-link-row="${esc(row.id)}" data-revision="${esc(row.revision)}">
+            <strong>${esc(row.id)}</strong> · ${row.active?(row.online?'在线':'离线'):'已撤销'}
+            <p class="ts-hint">${row.bot?'外部机器人 · '+esc(row.bot):'仅虚拟会话'}</p>
+            <div class="ts-btns">
+              <button class="ts-btn" type="button" data-action="rotate">${row.active?'轮换密钥':'重新签发'}</button>
+              ${row.active?'<button type="button" class="ts-btn danger" data-action="revoke">撤销</button>':''}
+            </div>
+          </div>`).join('');
+        for(const row of list.querySelectorAll('[data-link-row]:not(:has([data-action=revoke]))')){
+          const binding=bot.cloneNode(true);
+          binding.setAttribute('aria-label','重新绑定外部机器人');
+          row.querySelector('p').replaceWith(binding);
+        }
+        loaded=true;
+      }catch(e){note.textContent=e.message;}
+    }
+    panel.onclick=async event=>{
+      const button=event.target.closest('[data-action]');
+      if(!button||busy)return;
+      const action=button.dataset.action;
+      if(action==='hide'){clear();return;}
+      if(action==='copy'){
+        try{await navigator.clipboard.writeText(secret.value);note.textContent='已复制，请妥善保管';}
+        catch{secret.select();note.textContent='请手动复制';}
+        return;
+      }
+      if(action==='refresh'){await load();return;}
+      if(!loaded||!box.hidden){note.textContent='请先保存密钥并点击完成';return;}
+      const row=button.closest('[data-link-row]');
+      const body=row?{muse_id:row.dataset.linkRow,revision:row.dataset.revision}:{muse_id:id.value.trim(),bot:bot.value};
+      if(row?.querySelector('select'))body.bot=row.querySelector('select').value;
+      if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(body.muse_id)){
+        note.textContent='部署 ID 请使用字母、数字、下划线或连字符，以字母或数字开头';id.focus();return;
+      }
+      if(row&&!confirm(`${button.textContent} · ${body.muse_id}？现有连接会断开，旧密钥立即失效。`))return;
+      busy=button.disabled=true;
+      try{
+        const data=await api('/api/muse/links/'+action,{method:'POST',body:JSON.stringify(body),cache:'no-store'});
+        if(!panel.isConnected)return;
+        if(data.token&&panel.open){
+          box.querySelector('strong').textContent=body.muse_id+' · 密钥仅显示一次';
+          secret.value=data.token;
+          box.hidden=false;
+          panel.open=true;
+          secret.focus();
+          id.value='';
+        }
+        note.textContent=data.token?'密钥已签发':'已撤销直连';
+        await load();
+      }catch(e){note.textContent=e.message;}
+      finally{busy=button.disabled=false;}
+    };
+  }
+
   async function settings(root) {
     ensureStyle();
     root.innerHTML = '<p class="ts-hint">正在读取 Muse 账号…</p>';
@@ -434,6 +517,23 @@
       const accountOptions = state.accounts.map(row =>
         `<option value="${esc(row.id)}">${esc(row.name)}</option>`).join('');
       root.innerHTML = `
+        <details class="tma-links" data-links>
+          <summary>Muse 直连 · 添加 Muse / 管理密钥</summary>
+          <p class="ts-hint">虚拟会话使用出站 WSS。账号登录无需密钥。仅可绑定未配置 Webhook 的机器人，离线时可继续长轮询。</p>
+          <label class="ts-field">部署 ID<input data-link-id maxlength="64" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="mars"></label>
+          <label class="ts-field">外部机器人（可选）<select aria-label="外部机器人"></select></label>
+          <div class="ts-btns"><button type="button" class="ts-btn primary" data-action="issue">添加并签发</button>
+            <button type="button" class="ts-btn" data-action="refresh">刷新</button></div>
+          <div data-link-secret hidden>
+            <strong></strong>
+            <textarea readonly rows="3" autocomplete="off" spellcheck="false" aria-label="Muse 直连密钥"></textarea>
+            <div class="ts-btns"><button class="ts-btn" type="button" data-action="copy">复制密钥</button>
+              <button class="ts-btn" type="button" data-action="hide">完成</button></div>
+          </div>
+          <div class="ts-hint" role="status"></div>
+          <p class="ts-hint">在该 Muse 机器运行 <code>python3 daemon.py --install-token</code>，按提示粘贴。密钥保存在 ~/.muse-link-token（0600）。设置 MUSE_LINK_ID 为部署 ID，MUSE_LINK_URL 为 <code>wss://${esc(location.host)}/api/muse/link</code>，再启动 daemon。</p>
+          <div data-link-items></div>
+        </details>
         <div class="tma-backend">
           <label class="tma-toggle"><span>启用 headless 后端</span>
             <input type="checkbox" role="switch" data-setting="headless_enabled"
@@ -527,6 +627,7 @@
     }
 
     function wire() {
+      mountLinks(root);
       const alt = root.querySelector('[data-alt]');
       alt.ontoggle = () => { altOpen = alt.open; };
       headlessLogin = mountHeadlessLogin(root.querySelector('[data-hl]'), {

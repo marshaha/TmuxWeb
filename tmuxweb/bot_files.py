@@ -111,6 +111,8 @@ class Files:
                 store.db.execute("""INSERT INTO ext_requests(id,bot,caller,sender,text,needs_reply,created,chat_id,request_id)
                     VALUES(?,?,?,?,?,0,?,?,?)""", (record["notice"],bot,caller,sender,
                     json.dumps(event,ensure_ascii=False),time.time(),scope.chat_id,scope.request_id))
+                if store.mailbox.link_offer:
+                    store.mailbox.link_offer(record["notice"], bot, scope.chat_id)
             return record
 
     def lookup(self, bot, binding, ident=""):

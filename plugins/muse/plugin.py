@@ -642,6 +642,8 @@ class MuseLink(Plugin):
         self.attachments = AttachmentStore(self.data_dir)
         self.uploads = AttachmentUploads()
         self._load()
+        from plugins.muse.transport import Links
+        self.links = Links(self, *ctx.app.state.muse_bridge)
 
         def owner(request):
             ctx.require_auth(request)
@@ -1670,7 +1672,7 @@ class MuseLink(Plugin):
         async def link_account(request: Request, account_id: str):
             muse_id = request.headers.get("x-muse-id", "")
             provided = request.headers.get("x-muse-link-token", "")
-            if not muse_id or not MUSE_ID.fullmatch(muse_id) \
+            if not muse_id or muse_id in self.links.keys or not MUSE_ID.fullmatch(muse_id) \
                     or not self._token_authorized(muse_id, provided):
                 raise HTTPException(403, "link token 无效或与 muse_id 不匹配")
             if not self.accounts.get_settings()["headless_enabled"]:
@@ -1776,7 +1778,7 @@ class MuseLink(Plugin):
                 if MUSE_ID.fullmatch(str(k)) and isinstance(v, str) and v.strip()}
 
     def configured(self):
-        return bool(self._shared_token() or self._muse_tokens())
+        return bool(self._shared_token() or self._muse_tokens() or any(self.links.keys.values()))
 
     def _channel_create_timeout(self):
         # Creating a channel is an agent turn on the Muse side (new
@@ -1796,6 +1798,8 @@ class MuseLink(Plugin):
         """
         if not provided:
             return False
+        if provided.startswith("twml_"):
+            return any(self.links.authorized(mid,provided) for mid in self.links.keys)
         shared = self._shared_token()
         if shared and hmac.compare_digest(provided, shared):
             return True
@@ -1803,6 +1807,8 @@ class MuseLink(Plugin):
                    for token in self._muse_tokens().values())
 
     def _token_authorized(self, muse_id, provided):
+        if muse_id in self.links.keys:
+            return self.links.authorized(muse_id,provided)
         shared = self._shared_token()
         if shared and hmac.compare_digest(provided, shared):
             return True
@@ -3648,6 +3654,8 @@ class MuseLink(Plugin):
             raise HTTPException(404, "Muse 会话不存在")
         if not self._token_authorized(row["muse_id"], provided):
             raise HTTPException(403, "Muse link token 无效")
+        if self._is_account(row) and row["muse_id"] in self.links.keys:
+            raise HTTPException(403, "直连密钥仅适用于虚拟会话")
         if not self._scopes_for(row["muse_id"])["files"]:
             raise self._scope_denied(row["muse_id"], "files")
         return row
@@ -4327,6 +4335,7 @@ class MuseLink(Plugin):
                 "id": pid, "session": sid,
                 "muse_id": row["muse_id"],
                 "account_id": row.get("account_id") if account else None,
+                "mail": entry.get("mail"),
                 "text": str(entry.get("text") or ""),
                 "source": entry.get("source") or "chat",
                 "caller": entry.get("caller") or "",
@@ -4361,7 +4370,7 @@ class MuseLink(Plugin):
             "queue": [{k: e.get(k) for k in
                        ("id", "session", "muse_id", "account_id", "text",
                         "source", "caller", "status", "at", "seq",
-                        "attachments")}
+                        "attachments","mail") if k != "mail" or e.get(k)}
                       for e in self.queue],
             "next_seq": self.next_seq,
             "audit": self.audit[-AUDIT_MAX:],
@@ -4697,6 +4706,8 @@ class MuseLink(Plugin):
                        "text": entry["accumulated"], "at": time.time(),
                        "id": entry["id"], "error": error}
         self._append_message(sid, message)
+        if entry.get("mail"):
+            await self.links.finish(entry,message["text"],error or cancelled)
         if not any(e["session"] == sid and e["dispatched"]
                    for e in self.pending.values()):
             # Settling ends the turn even if no state frame follows.
@@ -4785,7 +4796,7 @@ class MuseLink(Plugin):
             pass
 
     async def submit(self, sid, text, source="chat", caller="",
-                     prompt_id=None, waiter=None, attachments=None):
+                     prompt_id=None, waiter=None, attachments=None, mail=None):
         """Persist the user message + queue entry, then dispatch if online.
 
         Never blocks on the daemon: the reply arrives as delta/done frames.
@@ -4856,6 +4867,8 @@ class MuseLink(Plugin):
                  "attachments": attachments or [],
                  "accumulated": "", "future": waiter,
                  "worker_proc": None, "worker_task": None}
+        if mail:
+            entry["mail"] = mail
         self.queue.append(entry)
         self.pending[pid] = entry
         await self.save_now()  # the user message is durable before anyone sees it
@@ -4884,12 +4897,26 @@ class MuseLink(Plugin):
         channel_id = (self.sessions.get(entry["session"]) or {}).get("channel_id")
         if channel_id:
             frame["channel_id"] = channel_id
-        try:
-            async with self.send_lock:
+        async with self.send_lock:
+            if self.connections.get(muse_id) is not websocket:
+                return False
+            if entry.get("mail"):
+                # submit() and the reconnect replay can overlap while save_now awaits I/O.
+                if self.pending.get(entry["id"]) is not entry or entry.get("_sent_to") is websocket:
+                    return True
+                ticket = self.links.ticket(entry)
+                if not ticket or self.links.route(muse_id, ticket["chat_id"]) != entry["session"]:
+                    await self._settle_entry(entry, error="直连路由不可用，已回退到信箱")
+                    return True
+                frame.update(needs_reply=entry["mail"]["needs_reply"],
+                             request_id=entry["mail"]["request_id"] or entry["mail"]["id"])
+            try:
                 await websocket.send_json(frame)
-        except Exception:
-            self._connection_lost(muse_id, websocket)
-            return False
+            except Exception:
+                self._connection_lost(muse_id, websocket)
+                return False
+            if entry.get("mail"):
+                entry["_sent_to"] = websocket
         entry["dispatched"] = True
         if self.labels.get(entry["session"]) == QUEUED_LABEL:
             self.labels[entry["session"]] = ""
@@ -5260,7 +5287,7 @@ class MuseLink(Plugin):
                 self._audit("legacy_default_open", muse_id=muse_id,
                             detail={"scopes": self._scopes_for(muse_id)},
                             actor="daemon")
-        adopted_main = self._adopt_default_sessions(muse_id)
+        adopted_main = muse_id not in self.links.keys and self._adopt_default_sessions(muse_id)
         registry = self._ensure_muse(muse_id, name or None,
                                      hello.get("capabilities"),
                                      chat_caps=hello.get("chat_capabilities"),
@@ -5280,7 +5307,11 @@ class MuseLink(Plugin):
             except OSError:
                 self.log.warning("muse: could not persist channels",
                                  exc_info=True)
+        if not self._token_authorized(muse_id,provided):
+            await websocket.close(code=4401)
+            return
         previous = self.connections.get(muse_id)
+        self.links.offline(muse_id)
         self.connections[muse_id] = websocket
         declared = hello.get("chat_capabilities")
         self.file_caps[muse_id] = bool(
@@ -5304,6 +5335,9 @@ class MuseLink(Plugin):
                     "heartbeat_timeout_s": self._heartbeat_timeout(),
                     "scopes": self._scopes_for(muse_id),
                     "scopes_source": self._scopes_source(muse_id)})
+            if self.connections.get(muse_id) is not websocket:
+                return
+            self.links.connected(muse_id, hello, websocket)
             self.publish_event({"type": "muse.online", "muse_id": muse_id,
                                 "name": registry["name"],
                                 "scopes": self._scopes_for(muse_id),
@@ -5365,6 +5399,7 @@ class MuseLink(Plugin):
         if self.connections.get(muse_id) is not websocket:
             return  # a newer link for this Muse already replaced this one
         del self.connections[muse_id]
+        self.links.offline(muse_id)
         self.file_caps.pop(muse_id, None)
         self._fail_channel_waiters(muse_id, websocket)
         self._fail_file_waiters(muse_id, websocket)
@@ -5384,6 +5419,7 @@ class MuseLink(Plugin):
             if entry["muse_id"] == muse_id \
                     and not entry.get("account_id"):
                 entry["dispatched"] = False
+                entry.pop("_sent_to", None)
                 entry["status"] = "queued"
         self.publish_event({"type": "muse.offline", "muse_id": muse_id,
                             "name": self._muse_name(muse_id),
@@ -5411,6 +5447,8 @@ class MuseLink(Plugin):
                 await websocket.send_json(reply)
 
     async def _frame(self, muse_id, websocket, frame):
+        if self.connections.get(muse_id) is not websocket or not self.enabled():
+            return
         kind = frame.get("type")
         registry = self.muses.get(muse_id)
         if registry is not None:
@@ -5436,6 +5474,7 @@ class MuseLink(Plugin):
         if kind == "channels":
             registered = self._register_channels(muse_id,
                                                  frame.get("channels"))
+            self.links.online(muse_id,frame.get("channels"))
             self.publish_event({"type": "muse.channels",
                                 "muse_id": muse_id,
                                 "channels": [dict(c) for c in registered]})
