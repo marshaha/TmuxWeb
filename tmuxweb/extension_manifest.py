@@ -172,6 +172,19 @@ def bundled():
             "actions",
             [dict(slot="chat.message.menu", command=k, label=v) for k, v in COMMANDS.items()],
         ),
+        *(
+            package(slug, name, description, "theme", dict(base=base, tokens=dict(zip(COLORS, colors.split()))))
+            for slug, name, description, base, colors in (
+                ("ink-navy", "墨蓝", "深邃墨蓝背景，冰蓝强调。", "dark", "#0D1420 #121C2E #0F1828 #16233A #1E2F4D #1B2C47 #2A3F63 #7E97BE #EAF1FC #AEC2DE #8FC1FF #0D1B30 #8FE3B0 #FFDA96 #FFAFA9 #9FD8FF"),
+                ("violet-night", "紫夜", "深紫夜幕背景，薰衣草紫强调。", "dark", "#16121F #1E1830 #191328 #241C3D #2F2450 #2A2147 #3E3266 #9A8AC4 #F2EDFC #C4B8E2 #C4A6FF #1E1433 #96E9B1 #FFDA96 #FFB3C2 #A6D8FF"),
+                ("obsidian", "曜石", "近黑曜石灰背景，银白强调。", "dark", "#101012 #17171A #131316 #1D1D21 #28282E #232329 #34343C #8E8E99 #F4F4F5 #BCBCC4 #E8E8EC #141416 #96E9B1 #FFDA96 #FFAFA9 #99D9FF"),
+                ("amber-dusk", "晚霞", "暖棕暮色背景，琥珀橙强调。", "dark", "#1C1410 #261B14 #211711 #2E211A #3D2C22 #37271E #4D382B #B08D74 #FBF0E6 #DCC0AA #FFBE82 #2A1808 #A8E6A1 #FFE29A #FFB09A #FFD29A"),
+                ("sakura", "樱粉", "浅樱粉底色，深玫红强调。", "light", "#FFF7F9 #FFF0F4 #FDE8EE #FFFFFF #FBE3EB #FCE9F0 #F2CBD8 #8A5A6B #3A1F2A #6B4254 #A4134F #FFFFFF #14633A #7A4A00 #9D2237 #A4134F"),
+                ("matcha", "抹茶", "清浅抹茶绿底色，深绿强调。", "light", "#F7FAF0 #EFF5E2 #E8F0D8 #FFFFFF #E2EDCC #EAF2DA #CBDDB0 #5F7350 #22301A #47593A #3E6212 #FFFFFF #14633A #7A4A00 #9D2237 #3E6212"),
+                ("paper-ink", "纸墨", "暖纸米白底色，墨棕强调。", "light", "#FAF8F2 #F4F0E6 #EFE9DC #FFFFFF #EDE6D6 #F2ECDD #DDD3BC #6E6450 #26221A #554E3E #7A4A12 #FFFFFF #14633A #7A4A00 #9D2237 #7A4A12"),
+                ("sea-salt", "海盐", "清透海盐蓝底色，深海蓝强调。", "light", "#F2F8FA #E8F2F5 #DFF0F4 #FFFFFF #DCEBF0 #E4F1F5 #BFD9E2 #52707C #16303A #3E5A66 #0B5E75 #FFFFFF #14633A #7A4A00 #9D2237 #0B5E75"),
+            )
+        ),
     ]
 
 

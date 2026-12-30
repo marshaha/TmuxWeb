@@ -113,12 +113,18 @@ def main():
                 def panel():
                     page.evaluate("window.TmuxSettings.open()")
                     page.locator("#ts-plugin-toggle").click()
-                    page.locator("#ts-extensions").click()
+                    # Plugin count is separate from the extension entry.
+                    expect(page.locator("#ts-extensions .ts-ext-palette span")).to_have_count(4)
+                    expect(page.locator("#ts-plugins-count")).to_contain_text("已启用")
+                    expect(page.locator("#ts-plugins")).not_to_contain_text("undefined")
+                    entry = page.locator("#ts-extensions")
+                    assert entry.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.scrollHeight<=e.clientHeight+1")
+                    entry.press("Enter") if width != 390 else entry.tap()
                     expect(page.locator(".ts-ext-search")).to_be_visible(timeout=10000)
 
                 def fits():
                     bad = page.evaluate("""()=>[...document.querySelectorAll(
-                      '#ts-plugin-view button,#ts-plugin-view label,.message-menu button,.msg-actions button,.ts-ext-head,.ts-ext-tools,.ts-ext,.ts-ext-preview'
+                      '#ts-plugin-view button,#ts-plugin-view label,.message-menu button,.msg-actions button,.ts-ext-head,.ts-ext-tools,.ts-ext,.ts-ext-preview,#ts-extensions,.ts-ext-cats,.ts-ext-group,.ts-ext-palette'
                     )].filter(b=>b.clientWidth && (b.scrollWidth>b.clientWidth+1 || b.scrollHeight>b.clientHeight+1 ||
                       b.getBoundingClientRect().right>innerWidth+1)).map(b=>[b.className,b.textContent.slice(0,32)])""")
                     assert not bad, (width, bad)
@@ -126,7 +132,47 @@ def main():
                 panel()
                 area = page.locator(".ts-ext")
                 pine = area.locator('[data-package="tmuxweb.pine"]')
+                harbor = area.locator('[data-package="tmuxweb.harbor"]')
                 quote = area.locator('[data-package="tmuxweb.quote"]')
+                fits()
+                # Discover + 全部 groups by derived category, with counts.
+                for heading in ("深色主题（5）", "浅色主题（5）", "动作（1）"):
+                    expect(
+                        area.get_by_role("heading", name=heading, exact=True)
+                    ).to_be_visible()
+                # Theme cards carry a palette strip; action cards do not.
+                expect(pine.locator(".ts-ext-palette span")).to_have_count(4)
+                expect(quote.locator(".ts-ext-palette")).to_have_count(0)
+                # Category chips stack with the tab and search.
+                click(area, "深色主题")
+                expect(area.get_by_role("button", name="深色主题", exact=True)).to_have_attribute(
+                    "aria-pressed", "true"
+                )
+                expect(pine).to_be_visible()
+                expect(harbor).to_have_count(0)
+                expect(quote).to_have_count(0)
+                click(area, "全部")
+                expect(quote).to_be_visible()
+                search = area.locator(".ts-ext-search")
+                light = area.get_by_role("button", name="浅色主题", exact=True)
+                light.press("Space")
+                expect(light).to_be_focused()
+                expect(area.locator("[data-package]")).to_have_count(5)
+                search.fill("light 樱粉")
+                expect(area.locator("[data-package]")).to_have_count(1)
+                expect(area.locator('[data-package="tmuxweb.sakura"]')).to_be_visible()
+                search.fill("dark")
+                expect(area.get_by_text("没有匹配的扩展")).to_be_visible()
+                click(area, "全部")
+                expect(area.locator("[data-package]")).to_have_count(5)
+                search.fill("深色")
+                expect(pine).to_be_visible()
+                expect(quote).to_have_count(0)
+                search.fill("动作")
+                expect(quote).to_be_visible()
+                expect(pine).to_have_count(0)
+                search.fill("")
+                expect(pine).to_be_visible()
                 fits()
                 click(pine, "预览安装")
                 expect(area.locator(".ts-ext-preview")).to_be_visible()
@@ -142,6 +188,12 @@ def main():
                 click(quote, "确认安装")
                 click(quote, "启用")
                 expect(quote.get_by_text("停用", exact=True)).to_be_visible()
+                # Category filtering also applies on 已安装 (both are installed here).
+                click(area, "动作")
+                expect(quote).to_be_visible()
+                expect(pine).to_have_count(0)
+                click(area, "全部")
+                expect(pine).to_be_visible()
                 fits()
                 page.locator("#ts-close").click()
                 page.wait_for_function("!document.querySelector('#ts-dialog').open")

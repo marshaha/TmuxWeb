@@ -14,7 +14,7 @@ from starlette.websockets import WebSocketDisconnect
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_plugins import PASSWORD, make_app
-from tmuxweb.extension_manifest import bundled, digest, parse, validate, verify_index
+from tmuxweb.extension_manifest import COLORS, DEFAULTS, bundled, digest, palette, parse, validate, verify_index
 from tmuxweb.extension_market import Market, create_market, public_key
 from tmuxweb.extensions import PREFIX, Registry
 
@@ -26,6 +26,44 @@ def sample(index=0):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_bundled_catalog(self):
+        items = bundled()
+        self.assertEqual(len(items), 11)
+        self.assertEqual(
+            [(item["id"], item["name"], item["kind"]) for item in items[:3]],
+            [
+                ("tmuxweb.pine", "松林", "theme"),
+                ("tmuxweb.harbor", "晴港", "theme"),
+                ("tmuxweb.quote", "引用与复制", "actions"),
+            ],
+        )
+        self.assertEqual(items[0]["theme"]["tokens"], dict(zip(COLORS, DEFAULTS["dark"].split())))
+        self.assertEqual(items[1]["theme"]["tokens"], dict(zip(COLORS, DEFAULTS["light"].split())))
+        self.assertEqual(
+            [(item["id"], item["name"], item["theme"]["base"]) for item in items[3:]],
+            [
+                ("tmuxweb.ink-navy", "墨蓝", "dark"),
+                ("tmuxweb.violet-night", "紫夜", "dark"),
+                ("tmuxweb.obsidian", "曜石", "dark"),
+                ("tmuxweb.amber-dusk", "晚霞", "dark"),
+                ("tmuxweb.sakura", "樱粉", "light"),
+                ("tmuxweb.matcha", "抹茶", "light"),
+                ("tmuxweb.paper-ink", "纸墨", "light"),
+                ("tmuxweb.sea-salt", "海盐", "light"),
+            ],
+        )
+        themes = [item for item in items if item["kind"] == "theme"]
+        self.assertEqual(len(themes), 10)
+        self.assertEqual(sum(item["theme"]["base"] == "dark" for item in themes), 5)
+        self.assertEqual(sum(item["theme"]["base"] == "light" for item in themes), 5)
+        self.assertEqual(sum(item["kind"] == "actions" for item in items), 1)
+        self.assertEqual(len({item["id"] for item in items}), len(items))
+        for item in items:
+            validate(item)
+            self.assertEqual((item["version"], item["license"]), ("1.0.0", "MIT"))
+            if item["kind"] == "theme":
+                palette(item["theme"])  # raises unless every contrast ratio passes
+
     def test_examples_and_invalid_input(self):
         for file in (Path(__file__).resolve().parents[1] / "docs/extensions/examples").glob("*.json"):
             validate(parse(file.read_bytes()))
@@ -74,6 +112,27 @@ class RegistryTests(unittest.TestCase):
     def apply(self, item):
         plan = self.db.plan("owner", dict(manifest=item))
         return self.change("apply", body=dict(planId=plan["planId"]))
+
+    def test_bundled_themes_on_fresh_and_upgraded_database(self):
+        expected = {item["id"] for item in bundled()}
+        fresh = {row["manifest"]["id"] for row in self.db.catalog(manage=True)["packages"]}
+        self.assertEqual(fresh, expected)
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "extensions.db")
+            with patch("tmuxweb.extensions.bundled", return_value=bundled()[:3]):
+                old = Registry(path)
+            try:
+                before = {row["manifest"]["id"] for row in old.catalog(manage=True)["packages"]}
+            finally:
+                old.close()
+            self.assertEqual(before, {item["id"] for item in bundled()[:3]})
+            upgraded = Registry(path)
+            try:
+                after = {row["manifest"]["id"] for row in upgraded.catalog(manage=True)["packages"]}
+            finally:
+                upgraded.close()
+            self.assertEqual(after, expected)
 
     def test_replay_stale_revision_concurrent_apply_and_restart(self):
         item = sample()

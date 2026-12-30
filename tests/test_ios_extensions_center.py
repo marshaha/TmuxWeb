@@ -9,6 +9,11 @@ iOS previously had no surface at all).
   toggle, 应用主题, rollback/uninstall confirm, manifest and
   signed-index import, audit list; entry at the top of the
   plugins list with the enabled count (Web position).
+- Category filter （全部/深色主题/浅色主题/动作， derived from
+  kind + theme.base, manifest v1 unchanged) stacks with tab
+  + search on 发现/已安装/更新； category labels are
+  searchable; Discover + 全部 groups into counted Sections;
+  theme rows show a palette strip from the color tokens.
 - Applying a theme stores accent+base locally and writes the
   shared prefs theme; the message footer shows 引用 only
   while a composer.quote action is enabled (catalog).
@@ -53,6 +58,39 @@ class ExtensionsCenterContractTest(unittest.TestCase):
                        "api.extensionPlan(", "api.extensionApply(",
                        "api.extensionChange(",
                        'updatePrefs(["theme": pkg.manifest.id])'):
+            self.assertIn(marker, view)
+
+    def test_category_filters(self):
+        view = (IOS / "Views/ExtensionsCenterView.swift").read_text()
+        for marker in (
+                # labels + chips stacked with tab/search
+                'case all = "全部"',
+                'case dark = "深色主题"',
+                'case light = "浅色主题"',
+                'case actions = "动作"',
+                "@State private var selectedCategory",
+                "ForEach(Category.allCases, id: \\.self)",
+                "selectedCategory = cat",
+                "categoryChips",
+                # derivation from kind + theme.base
+                'if m.kind == "actions" { return .actions }',
+                'case "dark": return .dark',
+                'case "light": return .light',
+                # filter wiring (all package tabs share visible)
+                "selectedCategory == .all",
+                "category(of: m) == selectedCategory",
+                # searchable category labels
+                '"深色主题 深色 主题 dark"',
+                '"浅色主题 浅色 主题 light"',
+                "category(of: m)?.searchTags",
+                # Discover + 全部 grouped with counts
+                "tab == .discover && selectedCategory == .all",
+                "discoverGroups",
+                '"\\(cat.rawValue) \\(pkgs.count)"',
+                "Section(group.title)",
+                # palette strip on theme rows
+                'ForEach(["page", "surface", "bubble",',
+                "Color(extHex: colors[token])"):
             self.assertIn(marker, view)
 
     def test_theme_and_quote_wiring(self):
