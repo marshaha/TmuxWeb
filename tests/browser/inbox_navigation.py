@@ -63,6 +63,8 @@ def main():
                 expect(row).to_have_count(1)
                 expect(row.locator(".inbox-meta")).to_contain_text("#59")
                 expect(row.locator(".inbox-summary")).to_have_text("读取设计团队的文件并比较输出。")
+                assert panel.evaluate("el=>getComputedStyle(el).borderRadius") == "12px 0px 0px 12px"
+                assert pending.bounding_box()["height"] >= (44 if width == 390 else 32)
                 row.focus()
                 with page.expect_response(lambda r: "/inbox?limit=" in r.url):
                     page.evaluate("TmuxNeedsYouInbox.noticeChanged()")

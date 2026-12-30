@@ -79,6 +79,8 @@ def main():
                         Math.abs(e.getBoundingClientRect().top-els[0].getBoundingClientRect().top)<1)""")
                     assert sidebar.locator(".recent-row button").evaluate_all("els=>els.every(e=>e.scrollWidth<=e.clientWidth+1)")
                     search = sidebar.locator("#recent-search")
+                    assert search.bounding_box()["height"] >= (36 if width == 390 else 30)
+                    assert row.locator(".recent-act").first.bounding_box()["height"] == (40 if width == 390 else 28)
                     search.fill("助理 開發 #54")
                     expect(sidebar.locator(".recent-row")).to_have_count(1)
                     search.fill("unmatched")
