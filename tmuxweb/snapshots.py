@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from contextlib import closing
 import fcntl
 import json
@@ -261,6 +262,22 @@ def set_retention(backup, keep):
     return limits
 
 
+def fingerprint(sessions):
+    """Canonical restore-relevant state only: no timestamps or
+    volatile diagnostics, no transcript hashing (performance)."""
+    canon = []
+    for group in sorted(sessions, key=lambda g: g["name"]):
+        panes = []
+        for r in sorted(group["panes"], key=lambda r: (r.get("window") or 0, r.get("index") or 0)):
+            panes.append([r.get(k) for k in (
+                "pane", "window", "index", "title", "active", "focus",
+                "cwd", "layout", "width", "height", "label",
+                "agent", "sid", "evidence")])
+        canon.append([group["name"], panes])
+    body = json.dumps(canon, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
 def save(label="", backup=False, auto=False, keep=None):
     kind = "history" if backup else "layout"
     limit = 12 if auto else retention()[kind] if keep is None else check_keep(keep)
@@ -274,6 +291,26 @@ def save(label="", backup=False, auto=False, keep=None):
     info = summary(doc)
     if auto and not any(r["sid"] or r["agent"] == "shell" for g in sessions for r in g["panes"]):
         return {"skipped": "没有可恢复的记录"}
+    if auto and not backup:
+        # Incremental: unchanged automatic layout snapshot from
+        # the same boot only refreshes its confirmed time; no new
+        # package, no retention slot consumed. Manual saves and
+        # history backups are always separate recovery points,
+        # and before_boot is never overwritten here.
+        try:
+            head = next((d for d in documents()
+                         if d["auto"] is True and d["backup"] is False), None)
+            if head is not None:
+                old_doc = load(head["id"])
+                if (old_doc.get("boot") == doc["boot"]
+                        and fingerprint(old_doc["sessions"]) == fingerprint(sessions)):
+                    refreshed = dict(old_doc, at=max(now, old_doc["at"]))
+                    info = summary(refreshed)
+                    write(directory(head["id"]) / "snapshot.json", refreshed)
+                    write(directory(head["id"]) / "info.json", info)
+                    return dict(info, deduped=True)
+        except ERRORS:
+            pass  # corrupt/missing head: fail open, publish fresh
     with tempfile.TemporaryDirectory(dir=ROOT) as temp:
         stage = Path(temp) / "data"
         stage.mkdir(mode=0o700)
