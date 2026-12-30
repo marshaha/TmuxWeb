@@ -326,6 +326,9 @@
 #handoff-consent-row{display:flex;align-items:flex-start;gap:.5rem}
 #handoff-consent-row input{width:1rem;height:1rem;flex:none;margin:.15rem 0}
 #handoff-access{max-height:8rem;overflow:auto}
+#handoff-target{max-height:9rem;overflow:auto;text-overflow:ellipsis}#handoff-target option{overflow:hidden;text-overflow:ellipsis}
+#handoff-target-row{margin-top:.6rem}
+#handoff-target-row>div{display:flex;gap:.5rem;flex-wrap:wrap}#handoff-create-host{flex:1 1 8rem;min-width:0}#handoff-create-target{justify-self:start;white-space:nowrap}
 #handoff-access div{display:flex;align-items:center;gap:.4rem;padding:.25rem 0}
 #handoff-access span{min-width:0;overflow-wrap:anywhere;flex:1}
 #handoff-access button{flex:none;min-height:2.2rem;padding:0 .65rem}
@@ -491,7 +494,6 @@
     </dialog>
     <dialog class="session-dialog" id="handoff-dialog" aria-labelledby="handoff-title">
       <form method="dialog"><h2 id="handoff-title">交接对话</h2>
-        <div class="field handoff-picker" id="handoff-target-row"></div>
         <label class="field">交接方式<select id="handoff-mode" aria-describedby="handoff-hint">
           <option value="demand">按需交接</option><option value="quick">快速交接</option><option value="smart" selected>智能压缩 · 模型</option><option value="harness">智能压缩 · Harness / Bot</option>
         </select></label>
@@ -502,7 +504,8 @@
         <label class="field">交给它的下一步<textarea id="handoff-request" maxlength="4000" rows="2"></textarea></label>
         <p id="handoff-status" role="status"></p><pre id="handoff-preview" role="region" aria-label="交接内容" tabindex="0" hidden></pre>
         <details class="handoff-note" id="handoff-manage" hidden><summary>回查授权</summary><div id="handoff-access"></div></details>
-        <div class="dialog-actions"><button type="submit">取消</button><button type="button" id="handoff-download" hidden>下载 handover.md</button><button id="handoff-review" type="button">预览</button><button id="handoff-confirm" class="primary" type="button" hidden></button></div>
+        <div class="dialog-actions"><button type="submit">取消</button><button type="button" id="handoff-download" hidden>下载 handover.md</button><button id="handoff-review" type="button">预览交接</button><button id="handoff-confirm" class="primary" type="button" hidden></button></div>
+        <div class="field handoff-picker" id="handoff-target-row"></div>
       </form>
     </dialog>
     <dialog class="session-dialog" id="session-dialog" aria-labelledby="session-dialog-title">

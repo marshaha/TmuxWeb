@@ -49,6 +49,8 @@ struct HandoffView: View {
     @State private var error: String?
     @State private var busy = false
     @State private var copied = false
+    @State private var hosts: [Host] = []
+    @State private var showNewSession = false
 
     init(api: APIClient, sourcePane: Pane, panes: [Pane]) {
         self.api = api
@@ -181,9 +183,6 @@ struct HandoffView: View {
                     LabeledContent("Session", value: session)
                 }
             }
-            panePicker(title: "目标会话", rows: targets,
-                       search: $targetSearch, selection: $targetId,
-                       selected: selectedTarget)
             Section {
                 Picker("交接方式", selection: $mode) {
                     ForEach(HandoffMode.allCases) { mode in
@@ -306,9 +305,30 @@ struct HandoffView: View {
                     }
                 }
             }
+            Section {
+                Button {
+                    showNewSession = true
+                } label: {
+                    Label("新建会话作为目标", systemImage: "plus.circle")
+                }
+                .disabled(busy || plan != nil)
+            } footer: {
+                Text("复用主机新建会话界面（选主机与 harness）；创建后只选为目标，不会自动发送。")
+            }
+            panePicker(title: "目标会话", rows: targets,
+                       search: $targetSearch, selection: $targetId,
+                       selected: selectedTarget, limit: 8)
         }
         .navigationTitle("交接会话")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showNewSession) {
+            NewSessionView(api: api, hosts: hosts,
+                           initialHostId: sourcePane.hostId,
+                           initialPath: sourcePane.path ?? "$HOME/workspace",
+                           requireAgent: true) { newId in
+                Task { await adoptCreatedTarget(newId) }
+            }
+        }
         .task {
             await loadOptions()
             await refreshPanesAndBotNames()
@@ -349,8 +369,12 @@ struct HandoffView: View {
     private func panePicker(title: String, rows: [Pane],
                             search: Binding<String>,
                             selection: Binding<String>,
-                            selected: Pane?) -> some View {
-        let shown = filtered(rows, search: search.wrappedValue)
+                            selected: Pane?,
+                            limit: Int? = nil) -> some View {
+        let matched = filtered(rows, search: search.wrappedValue)
+        // Bounded height: the target list sits at the bottom
+        // and only renders the first matches (search narrows).
+        let shown = limit.map { Array(matched.prefix($0)) } ?? matched
         Section {
             if rows.isEmpty {
                 Text(title == "目标会话"
@@ -413,7 +437,7 @@ struct HandoffView: View {
             Text(title)
         } footer: {
             if !rows.isEmpty {
-                Text("共 \(rows.count) 个会话，当前显示 \(shown.count) 个。支持编号、主机、Bot 名称、多词与简繁匹配。")
+                Text("共 \(rows.count) 个会话，匹配 \(matched.count) 个，当前显示 \(shown.count) 个。支持编号、主机、Bot 名称、多词与简繁匹配。")
             }
         }
         .disabled(busy)
@@ -550,8 +574,9 @@ struct HandoffView: View {
     /// at open, then read Bot names for the hosts that have
     /// Bot panes so search matches names, not just ids.
     private func refreshPanesAndBotNames() async {
-        if let hosts = try? await api.hosts(refresh: false) {
-            let fresh = hosts.flatMap { $0.panes ?? [] }
+        if let fetched = try? await api.hosts(refresh: false) {
+            hosts = fetched
+            let fresh = fetched.flatMap { $0.panes ?? [] }
             if !fresh.isEmpty {
                 panes = fresh
                 if !targets.contains(where: { $0.id == targetId }) {
@@ -569,6 +594,22 @@ struct HandoffView: View {
             let names = await api.handoffBotNames(hosts: botHosts)
             if !names.isEmpty { botNames = names }
         }
+    }
+
+    /// New-session target: refresh until the created pane is
+    /// listed, then select it (never auto-submit; preview is
+    /// voided and consent withdrawn by the target change).
+    private func adoptCreatedTarget(_ newId: String?) async {
+        for _ in 0..<6 {
+            await refreshPanesAndBotNames()
+            if let newId, targets.contains(where: { $0.id == newId }) {
+                targetId = newId
+                notice = "已新建目标会话，核对后点预览交接。"
+                return
+            }
+            try? await Task.sleep(nanoseconds: 700_000_000)
+        }
+        notice = "新建会话尚未出现在列表，请搜索选择。"
     }
 
     private func revoke(_ grant: HandoffGrant) async {

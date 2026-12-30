@@ -1,5 +1,5 @@
 /* Only explicit confirmation may deliver a previewed context to a new harness. */
-window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMenu,toast}) {
+window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMenu,toast,hosts,createSession}) {
   const el = name => document.getElementById('handoff-'+name);
   const dialog = el('dialog'), request = el('request'), download=el('download');
   const preview = el('preview'), status = el('status'), review = el('review'), confirm = el('confirm');
@@ -44,6 +44,7 @@ window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMe
       signature=next;
       select.replaceChildren(...options.map(([value,text])=>new Option(text,value)));
       if(previous&&matches.has(previous))select.value=previous;
+      else if(options[0][0])select.value=options[0][0]; // listbox has no implicit first selection
       if(previous!==select.value)changed();
     }
     function filter(){
@@ -65,8 +66,35 @@ window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMe
     return {filter,search,select,stop,clear(){stop();signature=null;search.value='';select.replaceChildren();}};
   }
   const destination=picker('target','目标会话'),target=destination.select;
+  target.size=6;
+  // Create-new target: reuse the host-side new-session dialog.
+  // Source/request/mode stay put; the new pane is only selected
+  // as target once it exists, never auto-submitted.
+  const createRow=document.createElement('div');
+  const hostPick=document.createElement('select');
+  hostPick.id='handoff-create-host';hostPick.setAttribute('aria-label','新建会话主机');
+  const createBtn=document.createElement('button');
+  createBtn.type='button';createBtn.id='handoff-create-target';
+  createBtn.textContent='＋ 新建会话作为目标';
+  createRow.append(hostPick,createBtn);
+  el('target-row').append(createRow);
+  createBtn.onclick=()=>{
+    if(!createSession||plan)return;
+    const kept={request:request.value,mode:mode.value,provider:provider.value};
+    createSession(hostPick.value||'localhost',newId=>{
+      rows=targets().filter(p=>p.id!==source);
+      destination.clear();destination.filter();
+      request.value=kept.request;mode.value=kept.mode;
+      if(kept.provider)provider.value=kept.provider;
+      consent.checked=false;
+      if(newId&&rows.some(r=>r.id===newId))target.value=newId;
+      reset();
+      status.textContent=newId&&target.value===newId
+        ?'已新建目标会话，核对后点预览交接。':'新建会话尚未出现在列表，请搜索选择。';
+    });
+  };
   const worker=picker('compressor','压缩会话'),compressor=worker.select;
-  const fields=[mode,provider,consent,request,target,compressor,destination.search,worker.search];
+  const fields=[mode,provider,consent,request,target,compressor,destination.search,worker.search,hostPick,createBtn];
   const compression=()=>['smart','harness'].includes(mode.value);
   function describe(){
     const smart=mode.value==='smart';
@@ -130,9 +158,11 @@ window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMe
     models=[];provider.replaceChildren();mode.value='smart';consent.checked=false;
     el('manage').open=false;showAccess([]);
     rows=targets().filter(p=>p.id!==source);names=new Map();
+    hostPick.replaceChildren(...(hosts?hosts():[]).map(h=>new Option(h.name||h.id,h.id)));
+    if(!hostPick.options.length)hostPick.add(new Option('localhost','localhost'));
     destination.clear();worker.clear();destination.filter();
-    const hosts=rows.filter(r=>r.bot).map(r=>r.hostId);
-    if(hosts.length)window.TmuxBotSidebar?.chatNames?.(hosts).then(result=>{
+    const botHosts=rows.filter(r=>r.bot).map(r=>r.hostId);
+    if(botHosts.length)window.TmuxBotSidebar?.chatNames?.(botHosts).then(result=>{
       if(opening!==opened||!dialog.open||target.disabled||plan)return;
       names=result;destination.filter();worker.filter();
     });
