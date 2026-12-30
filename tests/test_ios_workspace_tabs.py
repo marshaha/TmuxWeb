@@ -234,8 +234,8 @@ class WorkspaceTabsTest(unittest.TestCase):
         self.assertNotIn("!members.isEmpty", self.root)
         self.assertNotIn("!response.tabs.isEmpty", self.logic)
         self.assertIn("seedFlushWanted", self.logic)
-        self.assertIn('"workspaceTabsSeeded"', self.root)
-        self.assertIn('"workspaceTabsPending"', self.root)
+        self.assertIn('"workspaceTabsSeeded:" + scope', self.root)
+        self.assertIn('"workspaceTabsPending:" + scope', self.root)
         # Applying server order never touches the active
         # conversation: the wiring only persists/mirrors.
         wiring = between(self.root, "enum WorkspaceTabsSync",
