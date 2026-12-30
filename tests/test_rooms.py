@@ -1009,9 +1009,10 @@ class Room413AppTests(unittest.TestCase):
         session = client.post("/api/session", headers=auth)
         self.assertTrue(session.json()["owner"])
         # Generic relay token: every human room route is 403.
+        # No second lifespan on the same app: entering two
+        # TestClients races shutdown (event loop closed on
+        # robo/py3.11). Plain requests still carry cookies.
         token_client = TestClient(app)
-        token_client.__enter__()
-        self.addCleanup(token_client.__exit__, None, None, None)
         grant_id = "grant_x"
         routes = [
             ("GET", "/api/rooms", None),
