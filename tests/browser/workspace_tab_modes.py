@@ -273,6 +273,72 @@ def main():
                     """() => {const els=[...document.querySelectorAll('#workspace-tabs [data-open]')];
                               return els[els.length-1].dataset.open==='%7'}""",
                     timeout=3000)
+                # No-selection gestures never snap back to the
+                # selected tab (#413): native swipe (pointerdown
+                # -> pointercancel, no click), mouse drag and
+                # long-press menu keep the scroll position the
+                # user left, asserted after the 450ms settle.
+                strip = page.locator('#workspace-tabs')
+                scroll_state = lambda: strip.evaluate(
+                    "el=>[el.scrollLeft,el.scrollWidth-el.clientWidth]")
+                _, max_scroll = scroll_state()
+                if max_scroll > 40:
+                    # Native touch swipe away from the selected
+                    # (rightmost) tab via real CDP touch events.
+                    strip.evaluate("el=>{el.scrollLeft=el.scrollWidth}")
+                    start, _ = scroll_state()
+                    box = strip.bounding_box()
+                    y = box['y'] + box['height'] / 2
+                    x0 = box['x'] + 70
+                    cdp = context.new_cdp_session(page)
+                    cdp.send('Input.dispatchTouchEvent', {
+                        'type': 'touchStart',
+                        'touchPoints': [{'x': x0, 'y': y, 'id': 1}]})
+                    for step in range(1, 7):
+                        cdp.send('Input.dispatchTouchEvent', {
+                            'type': 'touchMove',
+                            'touchPoints': [{'x': x0 + step * 30,
+                                             'y': y, 'id': 1}]})
+                        page.wait_for_timeout(30)
+                    cdp.send('Input.dispatchTouchEvent', {
+                        'type': 'touchEnd', 'touchPoints': []})
+                    page.wait_for_timeout(120)
+                    swiped, _ = scroll_state()
+                    assert swiped < start - 40, (width, start, swiped)
+                    page.wait_for_timeout(750)
+                    settled, _ = scroll_state()
+                    assert abs(settled - swiped) <= 2, \
+                        (width, start, swiped, settled)
+                    mode(page, "%7", "chat")
+                    # Mouse drag across tabs activates nothing and
+                    # keeps the left-scrolled position.
+                    strip.evaluate("el=>{el.scrollLeft=0}")
+                    box = strip.bounding_box()
+                    y = box['y'] + box['height'] / 2
+                    page.mouse.move(box['x'] + 60, y)
+                    page.mouse.down()
+                    page.mouse.move(box['x'] + 240, y, steps=12)
+                    page.mouse.up()
+                    page.wait_for_timeout(750)
+                    dragged, _ = scroll_state()
+                    assert dragged <= 2, (width, dragged)
+                    mode(page, "%7", "chat")
+                    # Long-press opens the menu on the frozen tab
+                    # without selecting it or snapping back.
+                    strip.evaluate("el=>{el.scrollLeft=0}")
+                    box = strip.bounding_box()
+                    y = box['y'] + box['height'] / 2
+                    page.mouse.move(box['x'] + 60, y)
+                    page.mouse.down()
+                    page.wait_for_timeout(650)
+                    page.mouse.up()
+                    expect(page.locator('#workspace-tab-menu')).to_be_visible()
+                    page.wait_for_timeout(750)
+                    pressed, _ = scroll_state()
+                    assert pressed <= 2, (width, pressed)
+                    mode(page, "%7", "chat")
+                    page.keyboard.press('Escape')
+                    expect(page.locator('#workspace-tab-menu')).to_be_hidden()
                 assert page.evaluate("document.documentElement.scrollWidth<=innerWidth+1")
                 context.close()
                 print(f"{width}px pass",flush=True)

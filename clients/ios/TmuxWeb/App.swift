@@ -119,7 +119,19 @@ final class AppModel {
                      for: AccountProfileStore.keychainKey(profile.id))
         profiles = AccountProfileLogic.upsert(profiles, profile)
         AccountProfileStore.saveAll(profiles)
-        activate(profile, candidate: candidate)
+        // The candidate was built before the profile id was
+        // resolved (empty for a new/re-login account): the
+        // activated client must carry it, or profile-scoped
+        // state (workspace tabs) keys on "|url" and leaks
+        // across accounts on the same server.
+        var finalClient = candidate
+        if candidate.config.profileId != profile.id {
+            var finalConfig = config
+            finalConfig.profileId = profile.id
+            finalConfig.profileName = profile.name
+            finalClient = APIClient(config: finalConfig)
+        }
+        activate(profile, candidate: finalClient)
         AppLog.log("account",
                    "saved+activated profile \(profile.displayName) total=\(profiles.count)")
     }
@@ -143,6 +155,11 @@ final class AppModel {
 
     private func activate(_ profile: AccountProfile,
                           candidate: APIClient) {
+        // Retire the previous profile's tab sync owner
+        // (and a same-profile owner bound to the replaced
+        // credential) before the shell swaps, so a delayed
+        // completion publishes nothing into the new profile.
+        WorkspaceTabsSync.retireStale(for: candidate)
         if client?.config.profileId != profile.id {
             OfflineCache.clearAll()
             TransferOriginCache.shared.forget()
@@ -160,6 +177,10 @@ final class AppModel {
     /// Delete a saved account (credential included). Deleting
     /// the active one signs out to the account picker.
     func removeProfile(_ profile: AccountProfile) {
+        // Clear the profile's scoped workspace-tab data
+        // (retires its sync owner first).
+        WorkspaceTabsSync.clearProfile(id: profile.id,
+                                       url: profile.url)
         Keychain.remove(AccountProfileStore.keychainKey(profile.id))
         profiles = AccountProfileLogic.removing(profiles, id: profile.id)
         AccountProfileStore.saveAll(profiles)
@@ -176,6 +197,7 @@ final class AppModel {
     }
 
     private func signOutLocal() {
+        WorkspaceTabsSync.retireAll()
         ServerConfig.clear()
         AccountProfileStore.setActiveId(nil)
         activeProfileId = nil

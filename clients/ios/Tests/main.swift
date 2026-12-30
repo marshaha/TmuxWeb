@@ -721,7 +721,8 @@ final class FakeTabServer: @unchecked Sendable {
 
 final class TabSyncRecorder: @unchecked Sendable {
     private let lock = NSLock()
-    private var recordedApplies: [[String]] = []
+    private var recordedPublications:
+        [WorkspaceTabsLogic.SyncOwner.Publication] = []
     private var recordedCalls:
         [(seed: [String], keys: [String])] = []
     private var recordedSeeded = 0
@@ -732,9 +733,16 @@ final class TabSyncRecorder: @unchecked Sendable {
     var parkFirstCall = false
     var failuresBeforeSuccess = 0
     var parkSleep = false
-    var applies: [[String]] {
+    var publications:
+        [WorkspaceTabsLogic.SyncOwner.Publication] {
         lock.lock(); defer { lock.unlock() }
-        return recordedApplies
+        return recordedPublications
+    }
+    /// Server-acknowledged snapshots (queue drained):
+    /// enqueue publications carry a non-empty queue.
+    var applies: [[String]] {
+        publications.filter { $0.queue.isEmpty }
+            .map { $0.tabs }
     }
     var calls: [(seed: [String], keys: [String])] {
         lock.lock(); defer { lock.unlock() }
@@ -744,11 +752,12 @@ final class TabSyncRecorder: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return recordedSeeded
     }
-    func recordApply(_ tabs: [String]) {
-        lock.lock(); recordedApplies.append(tabs); lock.unlock()
-    }
-    func recordSeeded() {
-        lock.lock(); recordedSeeded += 1; lock.unlock()
+    func recordPublish(
+        _ publication: WorkspaceTabsLogic.SyncOwner.Publication) {
+        lock.lock()
+        recordedPublications.append(publication)
+        if publication.seeded { recordedSeeded += 1 }
+        lock.unlock()
     }
     func transport(server: FakeTabServer)
         -> WorkspaceTabsLogic.SyncOwner.Transport {
@@ -806,7 +815,7 @@ do {
         transport: recorder.transport(server: server),
         loader: { server.state() },
         sleep: recorder.sleeper(),
-        onApply: { recorder.recordApply($0) })
+        onPublish: { recorder.recordPublish($0) })
     owner.enqueue(WorkspaceTabsLogic.Intent(
         key: keyA, change: .visit("A")))
     _ = recorder.firstCallStarted.wait(timeout: .now() + 10)
@@ -816,12 +825,17 @@ do {
           "tabs sync: delayed request serializes later intent")
     recorder.firstCallGate.signal()
     waitForTabs("delayed A then B") {
-        recorder.applies.count == 2
+        owner.pendingCount == 0 && recorder.calls.count == 2
     }
     check(recorder.calls.map { $0.keys } == [[keyA], [keyB]],
           "tabs sync: batches sent in intent order")
-    check(recorder.applies.first == ["C", "A", "B"],
+    check(recorder.publications.contains {
+              $0.tabs == ["C", "A", "B"]
+                  && $0.queue.map { $0.key } == [keyB] },
           "tabs sync: ack only submitted, later intent replays")
+    check(recorder.publications.map { $0.revision }
+              == Array(1...recorder.publications.count),
+          "tabs sync: publication revisions monotonic")
     check(owner.tabs == ["C", "A", "B"]
           && server.state().recent == ["C", "A", "B"],
           "tabs sync: A then B delayed still ends C,A,B")
@@ -841,7 +855,7 @@ do {
         transport: recorder.transport(server: server),
         loader: { server.state() },
         sleep: recorder.sleeper(),
-        onApply: { recorder.recordApply($0) })
+        onPublish: { recorder.recordPublish($0) })
     let intentA = WorkspaceTabsLogic.Intent(
         key: keyA, change: .visit("A"))
     owner.enqueue(intentA)
@@ -852,7 +866,7 @@ do {
     owner.enqueue(intentA)
     recorder.firstCallGate.signal()
     waitForTabs("duplicate observers") {
-        recorder.applies.count == 2
+        owner.pendingCount == 0 && recorder.calls.count == 2
     }
     check(recorder.calls.flatMap { $0.keys } == [keyA, keyB],
           "tabs sync: duplicate observers send intent once")
@@ -873,7 +887,7 @@ do {
         transport: recorder.transport(server: server),
         loader: { server.state() },
         sleep: recorder.sleeper(),
-        onApply: { recorder.recordApply($0) })
+        onPublish: { recorder.recordPublish($0) })
     owner.enqueue(WorkspaceTabsLogic.Intent(
         key: keyA, change: .visit("A")))
     _ = recorder.sleepEntered.wait(timeout: .now() + 10)
@@ -900,7 +914,7 @@ do {
         transport: recorder.transport(server: server),
         loader: { server.state() },
         sleep: recorder.sleeper(),
-        onApply: { recorder.recordApply($0) })
+        onPublish: { recorder.recordPublish($0) })
     owner.loadIfNeeded()
     waitForTabs("clearing on another device") {
         recorder.applies.count == 1
@@ -924,8 +938,7 @@ do {
         transport: recorder.transport(server: server),
         loader: { server.state() },
         sleep: recorder.sleeper(),
-        onApply: { recorder.recordApply($0) },
-        onSeeded: { recorder.recordSeeded() })
+        onPublish: { recorder.recordPublish($0) })
     owner.loadIfNeeded()
     waitForTabs("first-run seed") {
         recorder.applies.count == 1
@@ -951,8 +964,7 @@ do {
         transport: recorder.transport(server: server),
         loader: { server.state() },
         sleep: recorder.sleeper(),
-        onApply: { recorder.recordApply($0) },
-        onSeeded: { recorder.recordSeeded() })
+        onPublish: { recorder.recordPublish($0) })
     owner.loadIfNeeded()
     waitForTabs("seed vs authoritative clear") {
         recorder.applies.count == 1
@@ -980,7 +992,7 @@ do {
             return server.state()
         },
         sleep: recorder.sleeper(),
-        onApply: { recorder.recordApply($0) })
+        onPublish: { recorder.recordPublish($0) })
     owner.loadIfNeeded()
     _ = loadStarted.wait(timeout: .now() + 10)
     owner.enqueue(WorkspaceTabsLogic.Intent(
@@ -989,7 +1001,7 @@ do {
           "tabs sync: delayed load serializes patch")
     loadGate.signal()
     waitForTabs("delayed load then patch") {
-        recorder.applies.count == 2
+        owner.pendingCount == 0 && recorder.calls.count == 1
     }
     check(owner.tabs == ["B", "C", "A"]
           && recorder.calls.map { $0.keys } == [[keyA]],
@@ -1009,7 +1021,7 @@ do {
         transport: recorder.transport(server: server),
         loader: { server.state() },
         sleep: recorder.sleeper(),
-        onApply: { recorder.recordApply($0) })
+        onPublish: { recorder.recordPublish($0) })
     owner.loadIfNeeded()
     waitForTabs("restored pending") {
         recorder.applies.count == 1
@@ -1020,6 +1032,157 @@ do {
           "tabs sync: restored pending keeps its key")
 }
 
+
+// Publication race (#413): pause the old ack inside its
+// publication (before the persistence write), enqueue a
+// newer visit from another thread, then resume. The
+// newer enqueue must not persist ahead of the ack: final
+// persisted queue keeps the newer key and the visible
+// order includes both visits. (Unlock-then-publish let
+// the ack's empty queue overwrite the newer intent.)
+final class TabRaceState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var persistedKeys: [String] = []
+    private var persistedTabs: [String] = []
+    private var callCount = 0
+    private var pausedOnce = false
+    func nextCall() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        callCount += 1
+        return callCount
+    }
+    func shouldPauseAck(queueEmpty: Bool) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let pause = queueEmpty && !pausedOnce
+        if pause { pausedOnce = true }
+        return pause
+    }
+    func persist(keys: [String], tabs: [String]) {
+        lock.lock()
+        persistedKeys = keys
+        persistedTabs = tabs
+        lock.unlock()
+    }
+    var keys: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return persistedKeys
+    }
+    var tabs: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return persistedTabs
+    }
+}
+do {
+    let server = FakeTabServer(tabs: ["A", "B", "C"],
+                               recent: ["A", "B", "C"])
+    let state = TabRaceState()
+    let ackEntered = DispatchSemaphore(value: 0)
+    let ackGate = DispatchSemaphore(value: 0)
+    let secondCallStarted = DispatchSemaphore(value: 0)
+    let secondCallGate = DispatchSemaphore(value: 0)
+    let owner = WorkspaceTabsLogic.SyncOwner(
+        tabs: ["A", "B", "C"], seeded: true,
+        transport: { seed, changes in
+            if state.nextCall() == 2 {
+                secondCallStarted.signal()
+                _ = secondCallGate.wait(timeout: .now() + 10)
+            }
+            return server.apply(seed: seed, changes: changes)
+        },
+        loader: { server.state() },
+        sleep: { _ in },
+        onPublish: { publication in
+            // Pause only the ack publication (queue drained
+            // by the ack), before its persistence write.
+            if state.shouldPauseAck(
+                queueEmpty: publication.queue.isEmpty) {
+                ackEntered.signal()
+                _ = ackGate.wait(timeout: .now() + 10)
+            }
+            state.persist(
+                keys: publication.queue.map { $0.key },
+                tabs: publication.tabs)
+        })
+    owner.enqueue(WorkspaceTabsLogic.Intent(
+        key: keyA, change: .visit("A")))
+    _ = ackEntered.wait(timeout: .now() + 10)
+    let enqueueStarted = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        enqueueStarted.signal()
+        owner.enqueue(WorkspaceTabsLogic.Intent(
+            key: keyB, change: .visit("B")))
+    }
+    _ = enqueueStarted.wait(timeout: .now() + 10)
+    // Give the enqueue thread time to reach the owner lock;
+    // it must still be blocked behind the paused ack.
+    Thread.sleep(forTimeInterval: 0.15)
+    check(state.keys == [keyA],
+          "tabs sync: newer enqueue cannot publish before old ack")
+    ackGate.signal()
+    _ = secondCallStarted.wait(timeout: .now() + 10)
+    check(state.keys == [keyB],
+          "tabs sync: restored pending keeps newer key after ack")
+    check(state.tabs == ["C", "A", "B"]
+          && owner.tabs == ["C", "A", "B"],
+          "tabs sync: visible order after paused ack resumes")
+    secondCallGate.signal()
+    waitForTabs("paused ack drain") { owner.pendingCount == 0 }
+}
+
+// Retired owner (#413 profile isolation): a delayed PATCH
+// completing after invalidate() (profile switch/logout/
+// credential change) publishes nothing and acknowledges
+// nothing; the persisted queue keeps its key so the next
+// owner for that profile resends the same intent.
+do {
+    let server = FakeTabServer(tabs: ["A", "B"],
+                               recent: ["A", "B"])
+    let recorder = TabSyncRecorder()
+    recorder.parkFirstCall = true
+    let owner = WorkspaceTabsLogic.SyncOwner(
+        tabs: ["A", "B"], seeded: true,
+        transport: recorder.transport(server: server),
+        loader: { server.state() },
+        sleep: recorder.sleeper(),
+        onPublish: { recorder.recordPublish($0) })
+    let intent = WorkspaceTabsLogic.Intent(
+        key: keyA, change: .visit("A"))
+    owner.enqueue(intent)
+    _ = recorder.firstCallStarted.wait(timeout: .now() + 10)
+    let publishedBeforeRetire = recorder.publications.count
+    owner.invalidate()
+    recorder.firstCallGate.signal()
+    Thread.sleep(forTimeInterval: 0.2)
+    check(recorder.publications.count == publishedBeforeRetire,
+          "tabs sync: retired owner late completion publishes nothing")
+    check(owner.pendingCount == 1 && owner.isRetired,
+          "tabs sync: retired owner keeps pending key unacknowledged")
+    owner.enqueue(WorkspaceTabsLogic.Intent(
+        key: keyB, change: .visit("B")))
+    owner.loadIfNeeded()
+    Thread.sleep(forTimeInterval: 0.1)
+    check(recorder.calls.count == 1
+          && owner.pendingCount == 1,
+          "tabs sync: retired owner accepts no new work")
+    // Switching back: a fresh owner restores the same
+    // pending intent and drains it with the same key.
+    let recorder2 = TabSyncRecorder()
+    let owner2 = WorkspaceTabsLogic.SyncOwner(
+        tabs: ["B", "A"], seeded: true, pending: [intent],
+        transport: recorder2.transport(server: server),
+        loader: { server.state() },
+        sleep: recorder2.sleeper(),
+        onPublish: { recorder2.recordPublish($0) })
+    check(owner2.generation != owner.generation,
+          "tabs sync: new owner gets a fresh generation")
+    owner2.loadIfNeeded()
+    waitForTabs("switch back pending") {
+        owner2.pendingCount == 0
+    }
+    check(recorder2.calls.map { $0.keys } == [[keyA]]
+          && owner2.tabs == ["B", "A"],
+          "tabs sync: switch back resends pending with same key")
+}
 
 if failures > 0 {
     print("\(failures) FAILURES")

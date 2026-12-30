@@ -1846,18 +1846,33 @@ import {marked} from '/assets/marked.esm.js?v=1';
   // the second click of a double-click lands on the same button
   // instead of the tab -- or dismiss button -- that recent-use
   // reordering would slide under the pointer. A dismissed tab
-  // leaves a same-width placeholder for the same reason. When
-  // the gesture settles (or the pointer presses elsewhere, or
-  // keyboard activation takes over) the strip reorders and
-  // reveals the selected tab. Fast clicks at other points still
+  // leaves a same-width placeholder for the same reason. Only an
+  // actual activation (open/dismiss click) earns the settle
+  // reveal: a native swipe (pointerdown -> pointercancel, no
+  // click), a drag, or a long-press menu without a selection
+  // must keep the scroll position the user left, never snap
+  // back to the selected tab. Fast clicks at other points still
   // hit the tab they land on; long-press menus open on the
   // frozen tab under the finger.
-  let tabGestureHold=false,tabGesturePointer=false,tabGestureTimer=0;
+  let tabGestureHold=false,tabGesturePointer=false,tabGestureTimer=0,
+      tabGestureActivated=false;
   function flushTabGesture(){
     clearTimeout(tabGestureTimer);tabGestureTimer=0;
     if(!tabGestureHold)return;
     tabGestureHold=false;
-    renderWorkspaceTabs(true,true);
+    const reveal=tabGestureActivated;
+    tabGestureActivated=false;
+    renderWorkspaceTabs(reveal,reveal);
+  }
+  function cancelTabGesture(){
+    // The browser took the gesture over for native scrolling:
+    // unfreeze the order in place, preserving scrollLeft.
+    clearTimeout(tabGestureTimer);tabGestureTimer=0;
+    tabGesturePointer=false;
+    tabGestureActivated=false;
+    if(!tabGestureHold)return;
+    tabGestureHold=false;
+    renderWorkspaceTabs(false);
   }
   function settleTabGesture(){
     clearTimeout(tabGestureTimer);
@@ -1980,19 +1995,21 @@ import {marked} from '/assets/marked.esm.js?v=1';
   // Gesture hold wiring (see tabGestureHold): freeze on strip
   // pointerdown, settle 450ms after release -- long enough for
   // the second click of a double-click -- and flush at once
-  // when the pointer presses anywhere else.
+  // when the pointer presses anywhere else. pointercancel is
+  // the native-scroll takeover: it settles nothing and reveals
+  // nothing.
   $('workspace-tabs').addEventListener('pointerdown',event=>{
     if(!event.isPrimary || event.button!==0)return;
     if(!event.target.closest('.workspace-tab'))return;
     tabGestureHold=true;tabGesturePointer=true;
     clearTimeout(tabGestureTimer);tabGestureTimer=0;
   });
-  for(const type of ['pointerup','pointercancel'])
-    document.addEventListener(type,()=>{
-      if(!tabGesturePointer)return;
-      tabGesturePointer=false;
-      settleTabGesture();
-    });
+  document.addEventListener('pointerup',()=>{
+    if(!tabGesturePointer)return;
+    tabGesturePointer=false;
+    settleTabGesture();
+  });
+  document.addEventListener('pointercancel',cancelTabGesture);
   document.addEventListener('pointerdown',event=>{
     if(tabGestureHold && !$('workspace-tabs').contains(event.target))
       flushTabGesture();
@@ -2002,6 +2019,10 @@ import {marked} from '/assets/marked.esm.js?v=1';
   $('workspace-tabs').addEventListener('click',event=>{
     const button=event.target.closest('button');
     if(!button)return;
+    // An open/dismiss click is the activation the settle
+    // reveal exists for; record it before any flush.
+    if(button.dataset.open || button.dataset.dismiss)
+      tabGestureActivated=true;
     // Keyboard/programmatic activation has no pointer target to
     // stabilize: reorder and reveal immediately.
     if(!event.detail)flushTabGesture();

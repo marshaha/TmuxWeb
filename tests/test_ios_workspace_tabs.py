@@ -23,6 +23,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ROOT_VIEW = ROOT / "clients/ios/TmuxWeb/Views/RootView.swift"
+APP = ROOT / "clients/ios/TmuxWeb/App.swift"
+OFFLINE = ROOT / "clients/ios/TmuxWeb/OfflineCache.swift"
+CONSOLE = ROOT / "web/assets/console-app.js"
 SHARED = ROOT / "clients/ios/TmuxWeb/Views/ChatSharedUI.swift"
 DSH = ROOT / "clients/ios/TmuxWeb/Views/DSHChatView.swift"
 LOGIC = ROOT / "clients/ios/TmuxWeb/WorkspaceTabsLogic.swift"
@@ -42,6 +45,9 @@ class WorkspaceTabsTest(unittest.TestCase):
         cls.dsh = DSH.read_text()
         cls.logic = LOGIC.read_text()
         cls.cases = CASES.read_text()
+        cls.app = APP.read_text()
+        cls.offline = OFFLINE.read_text()
+        cls.console = CONSOLE.read_text()
 
     def test_no_chevron_handle(self):
         self.assertNotIn("landscapeTabsToggle", self.root)
@@ -171,7 +177,14 @@ class WorkspaceTabsTest(unittest.TestCase):
                 "tabs sync: first-run seed materializes",
                 "tabs sync: seed does not resurrect a clear",
                 "tabs sync: delayed load serializes patch",
-                "tabs sync: restored pending keeps its key"):
+                "tabs sync: restored pending keeps its key",
+                "tabs sync: publication revisions monotonic",
+                "tabs sync: newer enqueue cannot publish before old ack",
+                "tabs sync: restored pending keeps newer key after ack",
+                "tabs sync: visible order after paused ack resumes",
+                "tabs sync: retired owner late completion publishes nothing",
+                "tabs sync: retired owner keeps pending key unacknowledged",
+                "tabs sync: switch back resends pending with same key"):
             self.assertIn(marker, self.cases)
 
     def test_only_user_activation_updates_recency(self):
@@ -188,7 +201,7 @@ class WorkspaceTabsTest(unittest.TestCase):
         self.assertNotIn('"visit":', activate)
         remove = between(self.root,
                          "private func removeWorkspaceTab",
-                         "private func persistTabIds")
+                         "@ViewBuilder\n    private func pageContent")
         self.assertIn(".remove([paneId]))", remove)
         self.assertNotIn('"remove":', remove)
         select = between(self.root,
@@ -240,10 +253,85 @@ class WorkspaceTabsTest(unittest.TestCase):
         # conversation: the wiring only persists/mirrors.
         wiring = between(self.root, "enum WorkspaceTabsSync",
                          "struct RootView")
-        self.assertIn("onApply:", wiring)
+        self.assertIn("onPublish:", wiring)
         self.assertNotIn("currentPane", wiring)
         self.assertIn('method: "PATCH"', wiring)
         self.assertIn('"/api/workspace/tabs"', wiring)
+
+    def test_profile_isolation(self):
+        # Every tab read/seed/write is profile-scoped; the
+        # legacy unscoped default is never read, so a fresh
+        # profile cannot seed from another profile's tabs.
+        self.assertIn('"workspaceTabs:" + scope', self.root)
+        self.assertNotIn('forKey: "workspaceTabs")', self.root)
+        self.assertNotIn("OfflineCache.cachedTabs()", self.root)
+        self.assertNotIn("OfflineCache.saveTabs(tab", self.root)
+        self.assertIn("cachedTabs(scope: scope)", self.root)
+        self.assertIn("saveTabs(publication.tabs, scope: scope)",
+                      self.root)
+        # Offline cache tabs bypass the global serverScope.
+        self.assertIn("func saveTabs(_ tabs: [String], scope: String)",
+                      self.offline)
+        self.assertIn("func cachedTabs(scope: String)",
+                      self.offline)
+        self.assertIn("func removeTabs(scope: String)",
+                      self.offline)
+        # Notifications carry scope+generation+revision and
+        # receivers gate on all three.
+        self.assertIn('"scope": scope', self.root)
+        self.assertIn('"generation": publication.generation',
+                      self.root)
+        self.assertIn('"revision": publication.revision',
+                      self.root)
+        self.assertEqual(
+            self.root.count("WorkspaceTabsSync.mirroredTabs("), 2)
+        # Stale owners retire on switch/logout/credential
+        # replacement; deletion clears scoped data; the
+        # activated client carries the resolved profile id.
+        self.assertIn("box.client !== client", self.root)
+        self.assertIn("func retireStale(for client: APIClient)",
+                      self.root)
+        self.assertIn("func retireAll()", self.root)
+        self.assertIn("func clearProfile(id: String, url: String)",
+                      self.root)
+        self.assertIn("WorkspaceTabsSync.retireStale(for: candidate)",
+                      self.app)
+        self.assertIn("WorkspaceTabsSync.retireAll()", self.app)
+        self.assertIn("WorkspaceTabsSync.clearProfile(", self.app)
+        self.assertIn("finalConfig.profileId = profile.id",
+                      self.app)
+        self.assertIn("func invalidate()", self.logic)
+
+    def test_publication_serialized_with_transition(self):
+        # One atomic publication under the owner's recursive
+        # lock; no unlock-then-callback split that lets a
+        # newer enqueue persist ahead of an older ack.
+        self.assertIn("struct Publication", self.logic)
+        self.assertIn("NSRecursiveLock()", self.logic)
+        self.assertIn("private func publishLocked()", self.logic)
+        self.assertNotIn("onApply", self.logic)
+        self.assertNotIn("onQueueChanged", self.logic)
+        self.assertNotIn("onSeeded", self.logic)
+        # Persistence is synchronous in the publish path;
+        # only the mirror notification hops to main.
+        wiring = between(self.root, "private static func publish(",
+                         "private static func restoredPending")
+        self.assertLess(wiring.index("persistPending("),
+                        wiring.index("DispatchQueue.main.async"))
+
+    def test_web_swipe_cancel_never_reveals(self):
+        # pointercancel (native scroll takeover) unfreezes
+        # without reveal; only an actual open/dismiss click
+        # earns the settle reveal.
+        self.assertIn("function cancelTabGesture()", self.console)
+        self.assertIn(
+            "document.addEventListener('pointercancel',cancelTabGesture)",
+            self.console)
+        self.assertIn("tabGestureActivated=true", self.console)
+        self.assertIn("renderWorkspaceTabs(reveal,reveal)",
+                      self.console)
+        self.assertNotIn("['pointerup','pointercancel']",
+                         self.console)
 
     def test_load_once_no_new_polling(self):
         load_aux = between(self.root, "private func loadAux()",

@@ -162,32 +162,116 @@ extension Notification.Name {
 /// shell strip, sidebar chips and list page. Views create
 /// an intent once (stable key) and enqueue it here; the
 /// owner serializes requests, retains failures for retry
-/// with the same keys, and applies server order -- empty
-/// membership included -- by persisting and mirroring the
-/// list. Applying never touches the active conversation.
+/// with the same keys, and publishes every transition
+/// atomically (tabs + queue + seeded, monotonic revision)
+/// under its lock. This wiring persists each publication
+/// synchronously under the owner's profile scope and
+/// mirrors it by scoped, generation-tagged notification;
+/// applying never touches the active conversation.
+///
+/// Profile isolation: every tab read/seed/write and the
+/// notification carry the scope ("profileId|baseURL").
+/// The legacy unscoped "workspaceTabs" default is never
+/// read -- its owner profile is unknowable, and a fresh
+/// profile must not seed from another profile's tabs.
+/// Switching profiles, signing out or replacing the
+/// credential retires the stale owner (late completions
+/// publish nothing; the persisted queue keeps its keys
+/// for the next owner), and deleting a profile clears
+/// its scoped tab data.
 enum WorkspaceTabsSync {
     private static let lock = NSLock()
-    private static var owners:
-        [String: WorkspaceTabsLogic.SyncOwner] = [:]
+
+    private final class OwnerBox {
+        let owner: WorkspaceTabsLogic.SyncOwner
+        weak var client: APIClient?
+        init(owner: WorkspaceTabsLogic.SyncOwner,
+             client: APIClient) {
+            self.owner = owner
+            self.client = client
+        }
+    }
+
+    private static var owners: [String: OwnerBox] = [:]
 
     private struct Response: Decodable {
         var tabs: [String]?
         var recent: [String]?
     }
 
+    static func scope(for client: APIClient) -> String {
+        client.config.profileId + "|"
+            + client.config.baseURL.absoluteString
+    }
+
+    /// Scoped cold-start list for one profile: explicit-
+    /// scope cache first, then the scoped default. Never
+    /// the legacy unscoped key.
+    static func cachedTabs(for client: APIClient) -> [String] {
+        let scope = scope(for: client)
+        return OfflineCache.cachedTabs(scope: scope)
+            ?? UserDefaults.standard.stringArray(
+                forKey: "workspaceTabs:" + scope)
+            ?? []
+    }
+
+    /// Main-thread mirror gate: a publication applies
+    /// only while its owner generation is still the
+    /// registered one for the scope and its revision is
+    /// newer than what this receiver already applied.
+    /// Queued publications from a retired owner (switch,
+    /// logout, credential change) fail the generation
+    /// check; an older revision queued behind a newer
+    /// local activation fails the revision check.
+    static func mirroredTabs(
+        from note: Notification, scope: String,
+        lastGeneration: String, lastRevision: Int
+    ) -> (tabs: [String], generation: String,
+          revision: Int)? {
+        guard let tabs = note.userInfo?["tabs"] as? [String],
+              note.userInfo?["scope"] as? String == scope,
+              let generation = note.userInfo?["generation"]
+                as? String,
+              let revision = note.userInfo?["revision"] as? Int
+        else { return nil }
+        lock.lock()
+        let current = owners[scope]?.owner.generation
+        lock.unlock()
+        // A new generation (credential replacement) restarts
+        // revisions; a retired generation never matches the
+        // registry, so its queued publications are dropped.
+        let floor = generation == lastGeneration
+            ? lastRevision : -1
+        guard current == generation, revision > floor
+        else { return nil }
+        return (tabs, generation, revision)
+    }
+
     static func owner(for client: APIClient)
         -> WorkspaceTabsLogic.SyncOwner {
-        let scope = client.config.profileId + "|"
-            + client.config.baseURL.absoluteString
+        let scope = scope(for: client)
+        // Retire every other profile's owner and a
+        // same-scope owner bound to a replaced client
+        // (credential change): the registry never retains
+        // a stale APIClient. Invalidate outside the
+        // registry lock -- publication takes it (mirror
+        // gate) while holding the owner lock.
         lock.lock()
-        defer { lock.unlock() }
-        if let existing = owners[scope] { return existing }
+        var stale: [WorkspaceTabsLogic.SyncOwner] = []
+        for (key, box) in owners
+        where key != scope || box.client !== client
+            || box.owner.isRetired {
+            stale.append(box.owner)
+            owners[key] = nil
+        }
+        let existing = owners[scope]?.owner
+        lock.unlock()
+        for owner in stale { owner.invalidate() }
+        if let existing { return existing }
+
         let defaults = UserDefaults.standard
-        let cached = OfflineCache.cachedTabs()
-            ?? defaults.stringArray(forKey: "workspaceTabs")
-            ?? []
         let owner = WorkspaceTabsLogic.SyncOwner(
-            tabs: cached,
+            tabs: cachedTabs(for: client),
             seeded: defaults.bool(
                 forKey: "workspaceTabsSeeded:" + scope),
             pending: restoredPending(scope: scope),
@@ -227,25 +311,115 @@ enum WorkspaceTabsSync {
                 return WorkspaceTabsLogic.ServerState(
                     tabs: tabs, recent: response.recent ?? [])
             },
-            onApply: { tabs in
-                DispatchQueue.main.async {
-                    UserDefaults.standard.set(
-                        tabs, forKey: "workspaceTabs")
-                    OfflineCache.saveTabs(tabs)
-                    NotificationCenter.default.post(
-                        name: .workspaceTabsChanged, object: nil,
-                        userInfo: ["tabs": tabs])
-                }
-            },
-            onSeeded: {
-                UserDefaults.standard.set(
-                    true, forKey: "workspaceTabsSeeded:" + scope)
-            },
-            onQueueChanged: { queue in
-                persistPending(queue, scope: scope)
+            onPublish: { publication in
+                publish(publication, scope: scope)
             })
-        owners[scope] = owner
+        lock.lock()
+        if let raced = owners[scope], raced.client === client,
+           !raced.owner.isRetired {
+            lock.unlock()
+            owner.invalidate()
+            return raced.owner
+        }
+        owners[scope] = OwnerBox(owner: owner, client: client)
+        lock.unlock()
         return owner
+    }
+
+    /// Retire owners that do not belong to the activating
+    /// client (profile switch / credential replacement),
+    /// before the shell swaps: a delayed completion from
+    /// the previous profile then publishes nothing.
+    static func retireStale(for client: APIClient) {
+        let scope = scope(for: client)
+        lock.lock()
+        var stale: [WorkspaceTabsLogic.SyncOwner] = []
+        for (key, box) in owners
+        where key != scope || box.client !== client {
+            stale.append(box.owner)
+            owners[key] = nil
+        }
+        lock.unlock()
+        for owner in stale { owner.invalidate() }
+    }
+
+    /// Sign-out: retire every owner; persisted per-profile
+    /// state stays for the next sign-in of that profile.
+    static func retireAll() {
+        lock.lock()
+        let stale = owners.values.map { $0.owner }
+        owners.removeAll()
+        lock.unlock()
+        for owner in stale { owner.invalidate() }
+    }
+
+    /// Profile deletion: retire its owner first (late
+    /// completions publish nothing), then clear every
+    /// scoped tab key for the profile id -- tabs, seeded
+    /// and pending, in defaults and the offline cache.
+    static func clearProfile(id: String, url: String) {
+        lock.lock()
+        var stale: [WorkspaceTabsLogic.SyncOwner] = []
+        var scopes: Set<String> = [id + "|" + url]
+        if let parsed = URL(string: url) {
+            scopes.insert(id + "|" + parsed.absoluteString)
+        }
+        for (key, box) in owners
+        where key.hasPrefix(id + "|") {
+            stale.append(box.owner)
+            scopes.insert(key)
+            owners[key] = nil
+        }
+        lock.unlock()
+        for owner in stale { owner.invalidate() }
+        let defaults = UserDefaults.standard
+        for key in defaults.dictionaryRepresentation().keys
+        where key.hasPrefix("workspaceTabs")
+            && scopes.contains(where: { key.hasSuffix($0) }) {
+            defaults.removeObject(forKey: key)
+        }
+        for scope in scopes {
+            OfflineCache.removeTabs(scope: scope)
+        }
+    }
+
+    /// Persist one publication under its scope, in
+    /// transition order (the owner calls this under its
+    /// lock), then mirror it. Persistence is synchronous
+    /// and scope-explicit -- never through the global
+    /// cache scope of whichever profile is current when
+    /// an async completion lands. The notification hops
+    /// to the main thread only when needed; receivers
+    /// gate on scope + generation + revision.
+    private static func publish(
+        _ publication: WorkspaceTabsLogic.SyncOwner.Publication,
+        scope: String) {
+        let defaults = UserDefaults.standard
+        defaults.set(publication.tabs,
+                     forKey: "workspaceTabs:" + scope)
+        OfflineCache.saveTabs(publication.tabs, scope: scope)
+        persistPending(publication.queue, scope: scope)
+        if publication.seeded {
+            defaults.set(true,
+                         forKey: "workspaceTabsSeeded:" + scope)
+        }
+        let userInfo: [String: Any] = [
+            "tabs": publication.tabs,
+            "scope": scope,
+            "generation": publication.generation,
+            "revision": publication.revision,
+        ]
+        if Thread.isMainThread {
+            NotificationCenter.default.post(
+                name: .workspaceTabsChanged, object: nil,
+                userInfo: userInfo)
+        } else {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(
+                    name: .workspaceTabsChanged, object: nil,
+                    userInfo: userInfo)
+            }
+        }
     }
 
     /// Unconfirmed intents persist with their keys so a
@@ -325,6 +499,14 @@ struct RootView: View {
 struct MainTabView: View {
     @Environment(AppModel.self) private var model
     let client: APIClient
+
+    /// Seed the strip from this profile's scoped cache
+    /// only -- never another profile's tabs.
+    init(client: APIClient) {
+        self.client = client
+        _tabIds = State(initialValue:
+            WorkspaceTabsSync.cachedTabs(for: client))
+    }
     @State private var currentPane: Pane?
     /// Structured chat (muse / dsh) on the same spliced
     /// canvas as pane Chat: sidebar tap swaps it in place
@@ -371,10 +553,10 @@ struct MainTabView: View {
     /// PaneDetailView so it sits under its top bar, never
     /// above it; the folded state is the shared
     /// landscapeTabsHidden AppStorage the toggle owns.
-    @State private var tabIds: [String] =
-        OfflineCache.cachedTabs()
-        ?? UserDefaults.standard.stringArray(
-            forKey: "workspaceTabs") ?? []
+    @State private var tabIds: [String] = []
+    /// Mirror gate state for scoped tab publications.
+    @State private var tabMirrorGeneration = ""
+    @State private var tabMirrorRevision = -1
     @State private var tabPanes: [Pane] =
         (OfflineCache.cachedHosts() ?? [])
         .flatMap { $0.panes ?? [] }
@@ -634,9 +816,14 @@ struct MainTabView: View {
         }
         .onReceive(NotificationCenter.default.publisher(
             for: .workspaceTabsChanged)) { note in
-            if let ids = note.userInfo?["tabs"] as? [String],
-               ids != tabIds {
-                tabIds = ids
+            if let mirror = WorkspaceTabsSync.mirroredTabs(
+                from: note,
+                scope: WorkspaceTabsSync.scope(for: client),
+                lastGeneration: tabMirrorGeneration,
+                lastRevision: tabMirrorRevision) {
+                tabMirrorGeneration = mirror.generation
+                tabMirrorRevision = mirror.revision
+                if mirror.tabs != tabIds { tabIds = mirror.tabs }
             }
         }
         .onReceive(NotificationCenter.default.publisher(
@@ -675,9 +862,9 @@ struct MainTabView: View {
             }
         }
         .onChange(of: currentPane?.id) { _, _ in
-            // Sidebar may have recorded a tab while closed.
-            let ids = UserDefaults.standard.stringArray(
-                forKey: "workspaceTabs") ?? tabIds
+            // Sidebar may have recorded a tab while closed;
+            // the shared owner is the authoritative list.
+            let ids = WorkspaceTabsSync.owner(for: client).tabs
             if ids != tabIds { tabIds = ids }
             Task {
                 if let hosts = try? await client.hosts(
@@ -899,14 +1086,9 @@ struct MainTabView: View {
     /// intent (stable key) goes to the shared serialized
     /// sync owner. The notification only mirrors the list.
     private func activateWorkspaceTab(_ paneId: String) {
-        let next = WorkspaceTabsLogic.visit(tabIds, paneId)
-        if next != tabIds {
-            tabIds = next
-            persistTabIds()
-        }
-        NotificationCenter.default.post(
-            name: .workspaceTabsChanged, object: nil,
-            userInfo: ["tabs": tabIds])
+        tabIds = WorkspaceTabsLogic.visit(tabIds, paneId)
+        // Enqueue publishes (persist + scoped mirror)
+        // atomically under the owner's lock.
         WorkspaceTabsSync.owner(for: client).enqueue(
             .visit(paneId))
         open(paneId)
@@ -917,21 +1099,9 @@ struct MainTabView: View {
     /// screen stays -- removing its tab never switches
     /// the active conversation or its mode.
     private func removeWorkspaceTab(_ paneId: String) {
-        let next = WorkspaceTabsLogic.removing(tabIds, [paneId])
-        if next != tabIds {
-            tabIds = next
-            persistTabIds()
-        }
-        NotificationCenter.default.post(
-            name: .workspaceTabsChanged, object: nil,
-            userInfo: ["tabs": tabIds])
+        tabIds = WorkspaceTabsLogic.removing(tabIds, [paneId])
         WorkspaceTabsSync.owner(for: client).enqueue(
             .remove([paneId]))
-    }
-
-    private func persistTabIds() {
-        UserDefaults.standard.set(tabIds, forKey: "workspaceTabs")
-        OfflineCache.saveTabs(tabIds)
     }
 
     @ViewBuilder
@@ -1128,10 +1298,6 @@ struct MainTabView: View {
         // visits.
         if tabIds.last != pane.id {
             tabIds = WorkspaceTabsLogic.visit(tabIds, pane.id)
-            persistTabIds()
-            NotificationCenter.default.post(
-                name: .workspaceTabsChanged, object: nil,
-                userInfo: ["tabs": tabIds])
             WorkspaceTabsSync.owner(for: client).enqueue(
                 .visit(pane.id))
         }
@@ -1319,6 +1485,26 @@ struct PaneListView: View {
     var onSelectChatEmbedded: ((DSHSession) -> Void)? = nil
     /// Drawer only: the 关闭 toolbar button.
     var onCloseEmbedded: (() -> Void)? = nil
+
+    /// Seed chips from this profile's scoped cache only.
+    init(client: APIClient,
+         embeddedCurrent: Pane? = nil,
+         embeddedCurrentChat: DSHSession? = nil,
+         sidebarVisible: Bool = false,
+         onSelectEmbedded: ((Pane) -> Void)? = nil,
+         onSelectChatEmbedded: ((DSHSession) -> Void)? = nil,
+         onCloseEmbedded: (() -> Void)? = nil) {
+        self.client = client
+        self.embeddedCurrent = embeddedCurrent
+        self.embeddedCurrentChat = embeddedCurrentChat
+        self.sidebarVisible = sidebarVisible
+        self.onSelectEmbedded = onSelectEmbedded
+        self.onSelectChatEmbedded = onSelectChatEmbedded
+        self.onCloseEmbedded = onCloseEmbedded
+        _tabs = State(initialValue:
+            WorkspaceTabsSync.cachedTabs(for: client))
+    }
+
     /// Cold start: paint the cached hosts list (6h TTL) immediately;
     /// the first poll replaces it and re-saves the raw body.
     @State private var hosts: [Host] = OfflineCache.cachedHosts() ?? []
@@ -1381,8 +1567,10 @@ struct PaneListView: View {
     @State private var projects = OfflineCache.cachedProjects() ?? PaneProjects()
     @State private var favoriteIds: Set<String> = OfflineCache.cachedFavorites() ?? []
     @State private var expanded: Set<String> = PaneListView.loadExpanded()
-    @State private var tabs: [String] = OfflineCache.cachedTabs()
-        ?? UserDefaults.standard.stringArray(forKey: "workspaceTabs") ?? []
+    @State private var tabs: [String] = []
+    /// Mirror gate state for scoped tab publications.
+    @State private var tabMirrorGeneration = ""
+    @State private var tabMirrorRevision = -1
     /// Sync state (queue, seed, load-once) lives in the
     /// one shared WorkspaceTabsLogic.SyncOwner, not per
     /// view instance: drawer and list page are separate
@@ -2563,9 +2751,14 @@ struct PaneListView: View {
                 // shows. Observers never PATCH -- separate
                 // observers are not idempotent; intents go
                 // straight to the shared sync owner.
-                if let ids = note.userInfo?["tabs"] as? [String],
-                   ids != tabs {
-                    tabs = ids
+                if let mirror = WorkspaceTabsSync.mirroredTabs(
+                    from: note,
+                    scope: WorkspaceTabsSync.scope(for: client),
+                    lastGeneration: tabMirrorGeneration,
+                    lastRevision: tabMirrorRevision) {
+                    tabMirrorGeneration = mirror.generation
+                    tabMirrorRevision = mirror.revision
+                    if mirror.tabs != tabs { tabs = mirror.tabs }
                 }
             }
             .onReceive(NotificationCenter.default.publisher(
@@ -2770,8 +2963,6 @@ struct PaneListView: View {
         }
         guard !removed.isEmpty else { return }
         tabs = WorkspaceTabsLogic.removing(tabs, removed)
-        persistTabs()
-        postTabsChanged()
         WorkspaceTabsSync.owner(for: client).enqueue(
             .remove(removed))
     }
@@ -4907,17 +5098,6 @@ struct PaneListView: View {
         UserDefaults.standard.set(lastSeenCompletion, forKey: "lastSeenCompletion")
     }
 
-    private func postTabsChanged() {
-        NotificationCenter.default.post(
-            name: .workspaceTabsChanged, object: nil,
-            userInfo: ["tabs": tabs])
-    }
-
-    private func persistTabs() {
-        UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
-        OfflineCache.saveTabs(tabs)
-    }
-
     /// User activation (sidebar row/chip tap): the tab
     /// moves to the rightmost (newest) end and one intent
     /// goes to the shared serialized sync owner. User
@@ -4926,16 +5106,14 @@ struct PaneListView: View {
     /// never visit.
     private func recordTab(_ paneId: String) {
         tabs = WorkspaceTabsLogic.visit(tabs, paneId)
-        persistTabs()
-        postTabsChanged()
+        // Enqueue publishes (persist + scoped mirror)
+        // atomically under the owner's lock.
         WorkspaceTabsSync.owner(for: client).enqueue(
             .visit(paneId))
     }
 
     private func removeTab(_ paneId: String) {
         tabs = WorkspaceTabsLogic.removing(tabs, [paneId])
-        persistTabs()
-        postTabsChanged()
         WorkspaceTabsSync.owner(for: client).enqueue(
             .remove([paneId]))
     }
@@ -5189,7 +5367,7 @@ struct PaneListView: View {
         // re-read each sweep so a change in one form shows in
         // the other within one poll cycle.
         expanded = PaneListView.loadExpanded()
-        tabs = UserDefaults.standard.stringArray(forKey: "workspaceTabs") ?? tabs
+        tabs = WorkspaceTabsSync.owner(for: client).tabs
         let savedMode = GroupMode(
             rawValue: UserDefaults.standard.string(forKey: "sidebarGroupMode") ?? "") ?? .host
         if savedMode != groupMode { groupMode = savedMode }

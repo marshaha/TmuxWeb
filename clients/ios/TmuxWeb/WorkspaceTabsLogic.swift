@@ -139,6 +139,20 @@ enum WorkspaceTabsLogic {
     /// visits A then B reach the server A then B even when
     /// the first request is delayed.
     ///
+    /// Publication is serialized with the transition that
+    /// produced it: the recursive lock is held across the
+    /// state change AND its single onPublish call, so a
+    /// newer enqueue can never persist its queue/tabs
+    /// before an older ack publishes its (empty-queue)
+    /// snapshot over it. Publications carry a monotonic
+    /// revision within this owner's generation; receivers
+    /// that hop to the main thread drop any revision they
+    /// have already passed. invalidate() retires the
+    /// owner (profile switch/logout/credential change):
+    /// late completions are rejected by generation and
+    /// publish nothing, while the persisted queue keeps
+    /// its keys for the next owner of that profile.
+    ///
     /// First-run seed vs authoritative clear: until the
     /// first successful response the locally cached list
     /// rides as `seed` (the server uses it only when it
@@ -154,14 +168,28 @@ enum WorkspaceTabsLogic {
         typealias Loader = () async throws -> ServerState
         typealias Sleeper = (TimeInterval) async -> Void
 
-        private let lock = NSLock()
+        /// One atomic snapshot of everything persistence
+        /// and the UI mirror need, published in transition
+        /// order under the owner's lock.
+        struct Publication: Equatable, Sendable {
+            var tabs: [String]
+            var queue: [Intent]
+            var revision: Int
+            var generation: String
+            var seeded: Bool
+        }
+
+        /// Identity of this owner lifetime; a retired
+        /// owner's queued main-thread publications are
+        /// rejected against the registry's current value.
+        let generation = UUID().uuidString.lowercased()
+
+        private let lock = NSRecursiveLock()
         private let transport: Transport
         private let loader: Loader
         private let retryDelay: TimeInterval
         private let sleep: Sleeper
-        private let onApply: ([String]) -> Void
-        private let onSeeded: () -> Void
-        private let onQueueChanged: ([Intent]) -> Void
+        private let onPublish: (Publication) -> Void
 
         private var currentTabs: [String]
         private var seed: [String]
@@ -174,6 +202,8 @@ enum WorkspaceTabsLogic {
         private var seedFlushWanted = false
         private var awaitingRetry = false
         private var retryGeneration = 0
+        private var revision = 0
+        private var retired = false
 
         init(tabs: [String], seeded: Bool,
              pending: [Intent] = [],
@@ -184,9 +214,7 @@ enum WorkspaceTabsLogic {
                  try? await Task.sleep(
                      nanoseconds: UInt64(delay * 1_000_000_000))
              },
-             onApply: @escaping ([String]) -> Void,
-             onSeeded: @escaping () -> Void = {},
-             onQueueChanged: @escaping ([Intent]) -> Void = { _ in }) {
+             onPublish: @escaping (Publication) -> Void) {
             self.currentTabs = Array(tabs.suffix(cap))
             self.seeded = seeded
             self.seed = seeded ? [] : Array(tabs.suffix(cap))
@@ -198,9 +226,7 @@ enum WorkspaceTabsLogic {
             self.loader = loader
             self.retryDelay = retryDelay
             self.sleep = sleep
-            self.onApply = onApply
-            self.onSeeded = onSeeded
-            self.onQueueChanged = onQueueChanged
+            self.onPublish = onPublish
         }
 
         var tabs: [String] {
@@ -218,13 +244,45 @@ enum WorkspaceTabsLogic {
             return seeded
         }
 
+        var isRetired: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return retired
+        }
+
+        /// Retire this owner: in-flight completions and
+        /// scheduled retries become no-ops, and no new
+        /// intent/load is accepted. The queue is left
+        /// exactly as persisted for the next owner.
+        func invalidate() {
+            lock.lock()
+            retired = true
+            busy = false
+            awaitingRetry = false
+            retryGeneration += 1
+            lock.unlock()
+        }
+
+        /// Publish the current snapshot. Caller holds the
+        /// lock; the callback runs under it (recursive, so
+        /// reading owner state inside is safe) and must
+        /// stay cheap: persist + mirror, never network.
+        private func publishLocked() {
+            revision += 1
+            onPublish(Publication(tabs: currentTabs,
+                                  queue: queue,
+                                  revision: revision,
+                                  generation: generation,
+                                  seeded: seeded))
+        }
+
         /// Enqueue one user intent. The same intent forwarded
         /// by duplicate observers is applied and sent once.
-        /// Local order updates at once; the request follows
-        /// in queue order behind any in-flight batch.
+        /// Local order updates and publishes at once; the
+        /// request follows in queue order behind any
+        /// in-flight batch.
         func enqueue(_ intent: Intent) {
             lock.lock()
-            if seenKeys.contains(intent.key) {
+            if retired || seenKeys.contains(intent.key) {
                 lock.unlock()
                 return
             }
@@ -235,9 +293,8 @@ enum WorkspaceTabsLogic {
             queue.append(intent)
             currentTabs = replaying(currentTabs,
                                     pending: [intent.change])
-            let snapshot = queue
+            publishLocked()
             lock.unlock()
-            onQueueChanged(snapshot)
             // A fresh user action also retries a failed batch
             // ahead of it, with its original keys.
             advance(force: true)
@@ -249,6 +306,10 @@ enum WorkspaceTabsLogic {
         /// newer acknowledged order.
         func loadIfNeeded() {
             lock.lock()
+            if retired {
+                lock.unlock()
+                return
+            }
             if !loaded { loadWanted = true }
             lock.unlock()
             advance(force: false)
@@ -256,6 +317,10 @@ enum WorkspaceTabsLogic {
 
         func retryNow() {
             lock.lock()
+            if retired {
+                lock.unlock()
+                return
+            }
             awaitingRetry = false
             retryGeneration += 1
             lock.unlock()
@@ -264,7 +329,7 @@ enum WorkspaceTabsLogic {
 
         private func advance(force: Bool) {
             lock.lock()
-            if busy || (awaitingRetry && !force) {
+            if retired || busy || (awaitingRetry && !force) {
                 lock.unlock()
                 return
             }
@@ -306,11 +371,18 @@ enum WorkspaceTabsLogic {
         private func patchSucceeded(batch: [Intent],
                                     response: ServerState) {
             lock.lock()
+            // Retired while in flight (profile switch,
+            // logout, credential change): reject the late
+            // completion whole -- no ack, no publication,
+            // persisted queue keeps the batch's keys.
+            if retired {
+                lock.unlock()
+                return
+            }
             // Acknowledge only the submitted batch; intents
             // queued behind it replay over the response.
             queue.removeFirst(min(batch.count, queue.count))
             seedFlushWanted = false
-            let wasSeeded = seeded
             seeded = true
             seed = []
             loaded = true
@@ -320,17 +392,17 @@ enum WorkspaceTabsLogic {
                 ordered(members: response.tabs,
                         recent: response.recent),
                 pending: queue.map { $0.change })
-            let snapshot = currentTabs
-            let queueSnapshot = queue
+            publishLocked()
             lock.unlock()
-            onQueueChanged(queueSnapshot)
-            if !wasSeeded { onSeeded() }
-            onApply(snapshot)
             advance(force: false)
         }
 
         private func loadSucceeded(response: ServerState) {
             lock.lock()
+            if retired {
+                lock.unlock()
+                return
+            }
             busy = false
             if response.tabs.isEmpty && !seeded && !seed.isEmpty
                 && queue.isEmpty {
@@ -351,7 +423,6 @@ enum WorkspaceTabsLogic {
             // materializes or clears it.
             let seedPending = !seeded && !seed.isEmpty
                 && response.tabs.isEmpty
-            let wasSeeded = seeded
             if !seedPending {
                 seeded = true
                 seed = []
@@ -362,11 +433,8 @@ enum WorkspaceTabsLogic {
                 members: response.tabs, recent: response.recent)
             currentTabs = replaying(
                 base, pending: queue.map { $0.change })
-            let snapshot = currentTabs
-            let nowSeeded = seeded
+            publishLocked()
             lock.unlock()
-            if !wasSeeded && nowSeeded { onSeeded() }
-            onApply(snapshot)
             advance(force: false)
         }
 
@@ -375,6 +443,10 @@ enum WorkspaceTabsLogic {
             // pending load; retry after the delay, on the
             // next user intent, or on retryNow().
             lock.lock()
+            if retired {
+                lock.unlock()
+                return
+            }
             busy = false
             awaitingRetry = true
             retryGeneration += 1
@@ -383,7 +455,8 @@ enum WorkspaceTabsLogic {
             Task { [self] in
                 await sleep(retryDelay)
                 lock.lock()
-                let current = generation == retryGeneration
+                let current = !retired
+                    && generation == retryGeneration
                     && awaitingRetry
                 if current { awaitingRetry = false }
                 lock.unlock()

@@ -30,15 +30,20 @@ enum OfflineCache {
     /// (clearAll on logout/switch stays as a second guard).
     private static var serverScope = ""
 
-    static func setScope(baseURL: URL, profileId: String = "") {
-        // FNV-1a over the absolute string: stable across launches,
-        // no CryptoKit dependency for a filename namespace.
+    /// FNV-1a over the scope string: stable across launches,
+    /// no CryptoKit dependency for a filename namespace.
+    static func scopeHash(_ scope: String) -> String {
         var hash: UInt64 = 0xcbf29ce484222325
-        for byte in (profileId + "|" + baseURL.absoluteString).utf8 {
+        for byte in scope.utf8 {
             hash ^= UInt64(byte)
             hash = hash &* 0x100000001b3
         }
-        let next = String(hash, radix: 16)
+        return String(hash, radix: 16)
+    }
+
+    static func setScope(baseURL: URL, profileId: String = "") {
+        let next = scopeHash(profileId + "|"
+                             + baseURL.absoluteString)
         if next != serverScope {
             serverScope = next
             memoLock.lock()
@@ -63,10 +68,19 @@ enum OfflineCache {
 
     /// Store `data` under `key`, replacing any previous entry.
     static func save(_ data: Data, key: String) {
+        saveFull(data, fullKey: scoped(key))
+    }
+
+    /// Store under an already-namespaced key, bypassing the
+    /// global serverScope: callers that carry their own
+    /// profile scope (workspace tabs) must never write
+    /// through whichever profile happens to be current when
+    /// an async completion lands.
+    private static func saveFull(_ data: Data, fullKey: String) {
         // Write throttle: identical payload (the common poll
         // outcome) skips the disk write entirely.
-        if readEnvelope(key: key)?.payload == data { return }
-        guard let url = fileURL(forKey: scoped(key)) else { return }
+        if readEnvelope(fullKey: fullKey)?.payload == data { return }
+        guard let url = fileURL(forKey: fullKey) else { return }
         let envelope = Envelope(savedAt: Date().timeIntervalSince1970,
                                 payload: data)
         guard let encoded = try? JSONEncoder().encode(envelope) else { return }
@@ -75,17 +89,23 @@ enum OfflineCache {
             withIntermediateDirectories: true)
         try? encoded.write(to: url, options: [.atomic])
         memoLock.lock()
-        memo[scoped(key)] = envelope
+        memo[fullKey] = envelope
         memoLock.unlock()
     }
 
     /// Payload for `key`, or nil when absent / unreadable / older
     /// than `maxAge` seconds (expired entries are deleted).
     static func load(key: String, maxAge: TimeInterval) -> Data? {
-        guard let envelope = readEnvelope(key: key) else { return nil }
+        loadFull(fullKey: scoped(key), maxAge: maxAge)
+    }
+
+    private static func loadFull(fullKey: String,
+                                 maxAge: TimeInterval) -> Data? {
+        guard let envelope = readEnvelope(fullKey: fullKey)
+        else { return nil }
         let age = Date().timeIntervalSince1970 - envelope.savedAt
         guard age <= maxAge else {
-            remove(key: key)
+            removeFull(fullKey: fullKey)
             return nil
         }
         return envelope.payload
@@ -94,16 +114,20 @@ enum OfflineCache {
     /// When `key` was saved, regardless of TTL (for "cached N min
     /// ago" labels). Nil when absent / unreadable.
     static func savedAt(key: String) -> Date? {
-        readEnvelope(key: key).map {
+        readEnvelope(fullKey: scoped(key)).map {
             Date(timeIntervalSince1970: $0.savedAt)
         }
     }
 
     static func remove(key: String) {
+        removeFull(fullKey: scoped(key))
+    }
+
+    private static func removeFull(fullKey: String) {
         memoLock.lock()
-        memo[scoped(key)] = nil
+        memo[fullKey] = nil
         memoLock.unlock()
-        guard let url = fileURL(forKey: scoped(key)) else { return }
+        guard let url = fileURL(forKey: fullKey) else { return }
         try? FileManager.default.removeItem(at: url)
     }
 
@@ -278,23 +302,35 @@ enum OfflineCache {
             .favorites.map { Set($0) }
     }
 
-    static func saveTabsData(_ data: Data) {
-        save(data, key: tabsKey)
+    /// Workspace tabs are profile-scoped explicitly, never
+    /// through the global serverScope: an async completion
+    /// for profile A landing after a switch to B must write
+    /// A's entry (or be rejected upstream), never B's. The
+    /// file key is the same hash setScope derives from
+    /// "profileId|baseURL", so existing entries stay valid.
+    private static func tabsFullKey(scope: String) -> String {
+        scopeHash(scope) + ":" + tabsKey
     }
 
     /// Local tab open/close: persist without a server round-trip.
-    static func saveTabs(_ tabs: [String]) {
+    static func saveTabs(_ tabs: [String], scope: String) {
         guard let data = try? JSONSerialization.data(
             withJSONObject: ["tabs": tabs]) else { return }
-        save(data, key: tabsKey)
+        saveFull(data, fullKey: tabsFullKey(scope: scope))
     }
 
-    static func cachedTabs() -> [String]? {
+    static func cachedTabs(scope: String) -> [String]? {
         struct Resp: Decodable { var tabs: [String]? }
-        guard let data = load(key: tabsKey, maxAge: sidebarTTL) else {
+        guard let data = loadFull(
+            fullKey: tabsFullKey(scope: scope),
+            maxAge: sidebarTTL) else {
             return nil
         }
         return (try? JSONDecoder().decode(Resp.self, from: data))?.tabs
+    }
+
+    static func removeTabs(scope: String) {
+        removeFull(fullKey: tabsFullKey(scope: scope))
     }
 
     /// Bot catalog is fetched per host; entries merge into one
@@ -350,19 +386,18 @@ enum OfflineCache {
     private static var memo: [String: Envelope] = [:]
     private static let memoLock = NSLock()
 
-    private static func readEnvelope(key: String) -> Envelope? {
-        let scopedKey = scoped(key)
+    private static func readEnvelope(fullKey: String) -> Envelope? {
         memoLock.lock()
-        let hit = memo[scopedKey]
+        let hit = memo[fullKey]
         memoLock.unlock()
         if let hit { return hit }
-        guard let url = fileURL(forKey: scopedKey),
+        guard let url = fileURL(forKey: fullKey),
               let data = try? Data(contentsOf: url),
               let envelope = try? JSONDecoder().decode(
                 Envelope.self, from: data) else { return nil }
         memoLock.lock()
         if memo.count > 64 { memo.removeAll() }
-        memo[scopedKey] = envelope
+        memo[fullKey] = envelope
         memoLock.unlock()
         return envelope
     }
