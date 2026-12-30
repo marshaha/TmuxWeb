@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.223.2
+
+- 修 iOS Muse 账号 headless 开关报 404：0.222.0 扩展中心新增的请求构造与通用 extRequest 同名，单参调用（Muse 账号/设置、主机 agents、models、skills 等 GET）被重载劫持、路径误拼 /api/extensions/v1/ 前缀。扩展中心构造改名 extCenterRequest，契约测试钉住 extRequest 只能有一个定义。
+
 ## 0.223.1
 
 - 修正 Muse 设置 headless 文案（Web/iOS 同步）：只有 Noise 才能直连 side chat 并产生原生轮次，headless 只是 worker 无浏览器运行的方式、不是另一条直连通道；开关改名「启用 Noise 直连（headless worker）」，账号开关改「Noise 直连」，关闭时明示账号 side chat 不能直连。API 字段 `headless_enabled` 不变。
