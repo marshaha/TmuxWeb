@@ -59,6 +59,7 @@ from urllib.parse import parse_qs, quote
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, RedirectResponse,
                                Response, StreamingResponse)
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator, model_validator
@@ -100,6 +101,23 @@ from remote_hosts import (AUTH_TYPES, FIELD_SEPARATOR, cursor_frame_args, screen
                           validate_private_key_text, script_report)
 
 LOGGER = logging.getLogger("tmux_web")
+
+
+class PlainJSONResponse(JSONResponse):
+    """Skip the recursive FastAPI walk for JSON-native poll results."""
+
+    def render(self, content) -> bytes:
+        try:
+            body = super().render(content)
+        except (TypeError, ValueError):
+            # Preserve aliases, Decimal precision and FastAPI's type handling.
+            pass
+        else:
+            # FastAPI filters SQLAlchemy-private keys even in nested dicts.
+            # A match in ordinary text just takes the slower path.
+            if b'"_sa' not in body:
+                return body
+        return super().render(jsonable_encoder(content))
 
 
 def sanitized_error_detail(exc: BaseException) -> str:
@@ -4924,7 +4942,7 @@ def create_app(
             if str(exc) == "this session has no messages yet":
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-        return without_step_previews(payload)
+        return PlainJSONResponse(without_step_previews(payload))
 
     # ---- 子节点的读写：发按键（input 作用域）和文件（files 作用域）-----------
     FED_FILE_LIMIT = 512 * 1024 * 1024
@@ -6753,9 +6771,9 @@ def create_app(
                 data = await refresh_one_host(host, data)
             if data is None or (not (refresh and host) and time.time() - hosts_snapshot["at"] >= hosts_snapshot["ttl"]):
                 data = await asyncio.shield(hosts_refresh())
-            return {"hosts": [{k: h.get(k) for k in ("id", "status", "listing_state")}
-                              for h in data["hosts"]]}
-        return await hosts_payload(refresh, host)
+            return PlainJSONResponse({"hosts": [{k: h.get(k) for k in ("id", "status", "listing_state")}
+                                                for h in data["hosts"]]})
+        return PlainJSONResponse(await hosts_payload(refresh, host))
 
     async def hosts_payload(refresh=0, host=""):
         with_chats = manager.with_chat_sessions
@@ -9466,12 +9484,12 @@ def create_app(
                             outcome = await wait_for_pane_transcript(pane_id, pane, hit, wait_seconds)
                             waited = True
                             if outcome in ("waiting_flipped", "timeout"):
-                                return unchanged_stub(pane, hit, hit["signature"], long_poll=True,
-                                                      resend=resend_state)
+                                return PlainJSONResponse(unchanged_stub(
+                                    pane, hit, hit["signature"], long_poll=True, resend=resend_state))
                             # "changed": fall through to the full read below
                         else:
-                            return unchanged_stub(pane, hit, sig or hit["signature"],
-                                                  resend=resend_state)
+                            return PlainJSONResponse(unchanged_stub(
+                                pane, hit, sig or hit["signature"], resend=resend_state))
         try:
             data = await read_pane_transcript(pane_id, pane, limit, bool(refresh), target=(transport, actual))
             if request.scope.get("tmuxweb.share"):
@@ -9550,7 +9568,7 @@ def create_app(
                 # would make the browser ask again at once, in a tight loop.
                 if held and waited:
                     stub["long_poll"] = True
-                return stub
+                return PlainJSONResponse(stub)
             same_routes = sig.startswith(route_tag) if route_tag else not sig.startswith("relay-")
             # Widgets changed on an existing row: an incremental
             # slice after the anchor would not carry the updated
@@ -9572,7 +9590,7 @@ def create_app(
                             incremental["resend"] = resend_state
                         if held:
                             incremental["long_poll"] = True
-                        return incremental
+                        return PlainJSONResponse(incremental)
                     if not sig:
                         stub = {key: data.get(key) for key in ("waiting", "waiting_since", "has_more")}
                         for field in ("open_questions", "async_question_record"):
@@ -9583,7 +9601,7 @@ def create_app(
                             stub["resend"] = resend_state
                         if held and waited:
                             stub["long_poll"] = True
-                        return stub
+                        return PlainJSONResponse(stub)
                 # anchor not in the current window (rotation, or older than the
                 # limit): fall through to the full list below
             # The sender receipt is local to this console, including for federated panes.
@@ -9599,7 +9617,7 @@ def create_app(
                 data["resend"] = resend_state
             if held:
                 data["long_poll"] = True
-            return data
+            return PlainJSONResponse(data)
         except HTTPException:
             raise
         except (TmuxError, RuntimeError, ValueError) as exc:
@@ -12953,7 +12971,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=f"每批最多查询 {limit} 个会话")
         snapshot = hosts_snapshot["value"]
         if not snapshot and not cached_only:
-            snapshot = await list_hosts(request)
+            snapshot = await hosts_payload()
         hosts = (snapshot or {}).get("hosts", [])
         panes = {p["id"]: (p, host) for host in hosts for p in host.get("panes", [])}
         next_routes = {}
