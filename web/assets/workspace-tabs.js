@@ -8,29 +8,57 @@ window.TmuxWorkspaceTabs = (() => {
   function write(key, value){
     try { sessionStorage.setItem(key, JSON.stringify(value)); } catch {}
   }
+  // Visible order is oldest to newest, most recently used rightmost: the Map's
+  // iteration order is the render order, and `recent` mirrors it for eviction.
   function store(api, selected, redraw){
     const cache=read(cacheKey,[]);
     const tabs=new Map();
-    for(const entry of (Array.isArray(cache)?cache:[]).slice(-10)){
+    // The cache is saved in visible order. A repeated id's last entry is its
+    // newest position and mode, so move it to the tail as it is read; only
+    // the newest ten distinct tabs survive.
+    for(const entry of (Array.isArray(cache)?cache:[])){
       const id=typeof entry==='string'?entry:entry?.id;
-      if(typeof id==='string' && id)tabs.set(id,['chat','terminal'].includes(entry?.mode)?entry.mode:null);
+      if(typeof id!=='string' || !id)continue;
+      tabs.delete(id);
+      tabs.set(id,['chat','terminal'].includes(entry?.mode)?entry.mode:null);
     }
+    while(tabs.size>10)tabs.delete(tabs.keys().next().value);
     let recent=[...tabs.keys()], seed=[...recent], lastVisit=null;
     let queue=read(cacheKey+'-pending',[]), busy=false, retry=0;
+    queue=(Array.isArray(queue)?queue:[]).filter(op=>op && typeof op.key==='string' && op.key &&
+      ((typeof op.visit==='string' && op.visit) || Array.isArray(op.remove)));
+    for(const op of queue)if(op.remove)op.remove=op.remove.filter(id=>typeof id==='string' && id);
     function save(){
       write(cacheKey,[...tabs].map(([id,mode])=>({id,mode})));
       write(cacheKey+'-pending',queue);
     }
     function apply(op){
       if(op.visit){
-        if(!tabs.has(op.visit))tabs.set(op.visit,null);
+        // Activation moves the tab to the rightmost end, keeping its mode.
+        const mode=tabs.has(op.visit)?tabs.get(op.visit):null;
+        tabs.delete(op.visit);
+        tabs.set(op.visit,mode);
         recent=recent.filter(id=>id!==op.visit);
         recent.push(op.visit);
-        if(recent.length>10)tabs.delete(recent.shift());
+        while(tabs.size>10)tabs.delete(recent.shift());
       }else{
-        for(const id of op.remove)tabs.delete(id);
-        recent=recent.filter(id=>!op.remove.includes(id));
+        const removed=new Set(op.remove);
+        for(const id of removed)tabs.delete(id);
+        recent=recent.filter(id=>!removed.has(id));
       }
+    }
+    // Server `tabs` is membership only; `recent` is the order. Dedupe recent
+    // keeping each id's last (newest) position, drop non-members, and prepend
+    // members missing from recent in their existing membership order: with no
+    // recorded use they are older than every ranked tab. O(n), n capped at 10.
+    function normalizedOrder(members, ranked){
+      const memberSet=new Set(members), seen=new Set(), order=[];
+      for(let i=ranked.length-1;i>=0;i--){
+        const id=ranked[i];
+        if(memberSet.has(id) && !seen.has(id)){seen.add(id);order.push(id);}
+      }
+      order.reverse();
+      return [...members.filter(id=>!seen.has(id)),...order].slice(-10);
     }
     async function sync(){
       if(busy)return;
@@ -46,11 +74,16 @@ window.TmuxWorkspaceTabs = (() => {
         queue.splice(0,batch.length);
         seed=[];
         const modes=new Map(tabs);
+        const members=[...new Set(remote.tabs.filter(id=>typeof id==='string' && id))];
+        recent=normalizedOrder(members,remote.recent);
         tabs.clear();
-        for(const id of remote.tabs)tabs.set(id,modes.get(id)||null);
-        recent=remote.recent.slice();
+        for(const id of recent)tabs.set(id,modes.get(id)??null);
+        // Local actions taken while this sync was in flight are newer than the
+        // response: replay them over the normalized order.
         for(const change of queue)apply(change);
         // A close on another device need not interrupt a conversation open here.
+        // An active tab that is still a member keeps its ranked position; sync
+        // itself never counts as activation.
         const active=selected();
         if(active && !tabs.has(active))apply({visit:active});
         for(const [id,mode] of modes)if(tabs.has(id))tabs.set(id,mode);
@@ -100,7 +133,9 @@ window.TmuxWorkspaceTabs = (() => {
       close();
       const button=opener(tab);
       if(!button)return;
-      const ids=[...list.children].map(row=>opener(row).dataset.open);
+      // Placeholder rows hold a dismissed tab's width during a
+      // pointer gesture; they are not tabs and carry no opener.
+      const ids=[...list.children].map(row=>opener(row)?.dataset.open).filter(Boolean);
       const index=ids.indexOf(button.dataset.open);
       choices={left:ids.slice(0,index),right:ids.slice(index+1),others:ids.filter(id=>id!==button.dataset.open)};
       target=tab;
@@ -143,7 +178,7 @@ window.TmuxWorkspaceTabs = (() => {
       if(!target || !action || action.disabled)return;
       const id=opener(target).dataset.open, ids=choices[action.dataset.side];
       close(true);
-      if([...list.children].some(t=>opener(t).dataset.open===id))
+      if([...list.children].some(t=>opener(t)?.dataset.open===id))
         onCloseTabs(ids,id);
     });
     menu.addEventListener('keydown',e=>{

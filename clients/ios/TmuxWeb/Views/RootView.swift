@@ -143,7 +143,11 @@ extension Notification.Name {
     /// UIKit and forced the toggle that blanked the IME).
     static let resignComposer = Notification.Name("resignComposer")
     /// Workspace tab ids changed (sidebar chips row or the
-    /// landscape tab strip above Chat); userInfo["tabs"].
+    /// workspace tab strip below the pane title row);
+    /// userInfo["tabs"] mirrors the shared list only.
+    /// Sync intents go straight to the one shared
+    /// WorkspaceTabsLogic.SyncOwner, never through
+    /// observers -- separate observers are not idempotent.
     static let workspaceTabsChanged =
         Notification.Name("workspaceTabsChanged")
     /// Host inventory changed out of band (plugin toggled,
@@ -151,6 +155,314 @@ extension Notification.Name {
     /// the sidebar reloads /api/hosts at once instead of
     /// waiting out the 20s poll.
     static let hostsChanged = Notification.Name("hostsChanged")
+}
+
+/// Wiring for the one shared workspace-tab sync owner
+/// (#413): one SyncOwner per server profile, shared by the
+/// shell strip, sidebar chips and list page. Views create
+/// an intent once (stable key) and enqueue it here; the
+/// owner serializes requests, retains failures for retry
+/// with the same keys, and publishes every transition
+/// atomically (tabs + queue + seeded, monotonic revision)
+/// under its lock. This wiring persists each publication
+/// synchronously under the owner's profile scope and
+/// mirrors it by scoped, generation-tagged notification;
+/// applying never touches the active conversation.
+///
+/// Profile isolation: every tab read/seed/write and the
+/// notification carry the scope ("profileId|baseURL").
+/// The legacy unscoped "workspaceTabs" default is never
+/// read -- its owner profile is unknowable, and a fresh
+/// profile must not seed from another profile's tabs.
+/// Switching profiles, signing out or replacing the
+/// credential retires the stale owner (late completions
+/// publish nothing; the persisted queue keeps its keys
+/// for the next owner), and deleting a profile clears
+/// its scoped tab data.
+enum WorkspaceTabsSync {
+    private static let lock = NSLock()
+
+    private final class OwnerBox {
+        let owner: WorkspaceTabsLogic.SyncOwner
+        weak var client: APIClient?
+        init(owner: WorkspaceTabsLogic.SyncOwner,
+             client: APIClient) {
+            self.owner = owner
+            self.client = client
+        }
+    }
+
+    private static var owners: [String: OwnerBox] = [:]
+
+    private struct Response: Decodable {
+        var tabs: [String]?
+        var recent: [String]?
+    }
+
+    static func scope(for client: APIClient) -> String {
+        client.config.profileId + "|"
+            + client.config.baseURL.absoluteString
+    }
+
+    /// Scoped cold-start list for one profile: explicit-
+    /// scope cache first, then the scoped default. Never
+    /// the legacy unscoped key.
+    static func cachedTabs(for client: APIClient) -> [String] {
+        let scope = scope(for: client)
+        return OfflineCache.cachedTabs(scope: scope)
+            ?? UserDefaults.standard.stringArray(
+                forKey: "workspaceTabs:" + scope)
+            ?? []
+    }
+
+    /// Main-thread mirror gate: a publication applies
+    /// only while its owner generation is still the
+    /// registered one for the scope and its revision is
+    /// newer than what this receiver already applied.
+    /// Queued publications from a retired owner (switch,
+    /// logout, credential change) fail the generation
+    /// check; an older revision queued behind a newer
+    /// local activation fails the revision check.
+    static func mirroredTabs(
+        from note: Notification, scope: String,
+        lastGeneration: String, lastRevision: Int
+    ) -> (tabs: [String], generation: String,
+          revision: Int)? {
+        guard let tabs = note.userInfo?["tabs"] as? [String],
+              note.userInfo?["scope"] as? String == scope,
+              let generation = note.userInfo?["generation"]
+                as? String,
+              let revision = note.userInfo?["revision"] as? Int
+        else { return nil }
+        lock.lock()
+        let current = owners[scope]?.owner.generation
+        lock.unlock()
+        // A new generation (credential replacement) restarts
+        // revisions; a retired generation never matches the
+        // registry, so its queued publications are dropped.
+        let floor = generation == lastGeneration
+            ? lastRevision : -1
+        guard current == generation, revision > floor
+        else { return nil }
+        return (tabs, generation, revision)
+    }
+
+    static func owner(for client: APIClient)
+        -> WorkspaceTabsLogic.SyncOwner {
+        let scope = scope(for: client)
+        // Retire every other profile's owner and a
+        // same-scope owner bound to a replaced client
+        // (credential change): the registry never retains
+        // a stale APIClient. Invalidate outside the
+        // registry lock -- publication takes it (mirror
+        // gate) while holding the owner lock.
+        lock.lock()
+        var stale: [WorkspaceTabsLogic.SyncOwner] = []
+        for (key, box) in owners
+        where key != scope || box.client !== client
+            || box.owner.isRetired {
+            stale.append(box.owner)
+            owners[key] = nil
+        }
+        let existing = owners[scope]?.owner
+        lock.unlock()
+        for owner in stale { owner.invalidate() }
+        if let existing { return existing }
+
+        let defaults = UserDefaults.standard
+        let owner = WorkspaceTabsLogic.SyncOwner(
+            tabs: cachedTabs(for: client),
+            seeded: defaults.bool(
+                forKey: "workspaceTabsSeeded:" + scope),
+            pending: restoredPending(scope: scope),
+            transport: { seed, changes in
+                let body: [String: Any] = [
+                    "seed": seed,
+                    "changes": changes.map { intent in
+                        var change: [String: Any] =
+                            ["key": intent.key]
+                        switch intent.change {
+                        case .visit(let paneId):
+                            change["visit"] = paneId
+                        case .remove(let paneIds):
+                            change["remove"] = paneIds
+                        }
+                        return change
+                    },
+                ]
+                let response: Response = try await client.twSend(
+                    try client.twRequest(
+                        "/api/workspace/tabs", method: "PATCH",
+                        jsonBody: body))
+                guard let tabs = response.tabs else {
+                    throw APIError.http(0, "invalid tabs")
+                }
+                return WorkspaceTabsLogic.ServerState(
+                    tabs: tabs, recent: response.recent ?? [])
+            },
+            loader: {
+                let data = try await client.extSendData(
+                    try client.extRequest("/api/workspace/tabs"))
+                let response = try JSONDecoder().decode(
+                    Response.self, from: data)
+                guard let tabs = response.tabs else {
+                    throw APIError.http(0, "invalid tabs")
+                }
+                return WorkspaceTabsLogic.ServerState(
+                    tabs: tabs, recent: response.recent ?? [])
+            },
+            onPublish: { publication in
+                publish(publication, scope: scope)
+            })
+        lock.lock()
+        if let raced = owners[scope], raced.client === client,
+           !raced.owner.isRetired {
+            lock.unlock()
+            owner.invalidate()
+            return raced.owner
+        }
+        owners[scope] = OwnerBox(owner: owner, client: client)
+        lock.unlock()
+        return owner
+    }
+
+    /// Retire owners that do not belong to the activating
+    /// client (profile switch / credential replacement),
+    /// before the shell swaps: a delayed completion from
+    /// the previous profile then publishes nothing.
+    static func retireStale(for client: APIClient) {
+        let scope = scope(for: client)
+        lock.lock()
+        var stale: [WorkspaceTabsLogic.SyncOwner] = []
+        for (key, box) in owners
+        where key != scope || box.client !== client {
+            stale.append(box.owner)
+            owners[key] = nil
+        }
+        lock.unlock()
+        for owner in stale { owner.invalidate() }
+    }
+
+    /// Sign-out: retire every owner; persisted per-profile
+    /// state stays for the next sign-in of that profile.
+    static func retireAll() {
+        lock.lock()
+        let stale = owners.values.map { $0.owner }
+        owners.removeAll()
+        lock.unlock()
+        for owner in stale { owner.invalidate() }
+    }
+
+    /// Profile deletion: retire its owner first (late
+    /// completions publish nothing), then clear every
+    /// scoped tab key for the profile id -- tabs, seeded
+    /// and pending, in defaults and the offline cache.
+    static func clearProfile(id: String, url: String) {
+        lock.lock()
+        var stale: [WorkspaceTabsLogic.SyncOwner] = []
+        var scopes: Set<String> = [id + "|" + url]
+        if let parsed = URL(string: url) {
+            scopes.insert(id + "|" + parsed.absoluteString)
+        }
+        for (key, box) in owners
+        where key.hasPrefix(id + "|") {
+            stale.append(box.owner)
+            scopes.insert(key)
+            owners[key] = nil
+        }
+        lock.unlock()
+        for owner in stale { owner.invalidate() }
+        let defaults = UserDefaults.standard
+        for key in defaults.dictionaryRepresentation().keys
+        where key.hasPrefix("workspaceTabs")
+            && scopes.contains(where: { key.hasSuffix($0) }) {
+            defaults.removeObject(forKey: key)
+        }
+        for scope in scopes {
+            OfflineCache.removeTabs(scope: scope)
+        }
+    }
+
+    /// Persist one publication under its scope, in
+    /// transition order (the owner calls this under its
+    /// lock), then mirror it. Persistence is synchronous
+    /// and scope-explicit -- never through the global
+    /// cache scope of whichever profile is current when
+    /// an async completion lands. The notification hops
+    /// to the main thread only when needed; receivers
+    /// gate on scope + generation + revision.
+    private static func publish(
+        _ publication: WorkspaceTabsLogic.SyncOwner.Publication,
+        scope: String) {
+        let defaults = UserDefaults.standard
+        defaults.set(publication.tabs,
+                     forKey: "workspaceTabs:" + scope)
+        OfflineCache.saveTabs(publication.tabs, scope: scope)
+        persistPending(publication.queue, scope: scope)
+        if publication.seeded {
+            defaults.set(true,
+                         forKey: "workspaceTabsSeeded:" + scope)
+        }
+        let userInfo: [String: Any] = [
+            "tabs": publication.tabs,
+            "scope": scope,
+            "generation": publication.generation,
+            "revision": publication.revision,
+        ]
+        if Thread.isMainThread {
+            NotificationCenter.default.post(
+                name: .workspaceTabsChanged, object: nil,
+                userInfo: userInfo)
+        } else {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(
+                    name: .workspaceTabsChanged, object: nil,
+                    userInfo: userInfo)
+            }
+        }
+    }
+
+    /// Unconfirmed intents persist with their keys so a
+    /// failed or interrupted sync retries the same intent
+    /// after relaunch instead of minting a new one.
+    private static func restoredPending(scope: String)
+        -> [WorkspaceTabsLogic.Intent] {
+        guard let data = UserDefaults.standard.data(
+                forKey: "workspaceTabsPending:" + scope),
+              let raw = try? JSONSerialization.jsonObject(
+                with: data) as? [[String: Any]]
+        else { return [] }
+        return raw.compactMap { entry in
+            guard let key = entry["key"] as? String,
+                  !key.isEmpty else { return nil }
+            if let visit = entry["visit"] as? String {
+                return WorkspaceTabsLogic.Intent(
+                    key: key, change: .visit(visit))
+            }
+            if let remove = entry["remove"] as? [String] {
+                return WorkspaceTabsLogic.Intent(
+                    key: key, change: .remove(remove))
+            }
+            return nil
+        }
+    }
+
+    private static func persistPending(
+        _ queue: [WorkspaceTabsLogic.Intent], scope: String) {
+        let raw: [[String: Any]] = queue.map { intent in
+            var entry: [String: Any] = ["key": intent.key]
+            switch intent.change {
+            case .visit(let paneId): entry["visit"] = paneId
+            case .remove(let paneIds): entry["remove"] = paneIds
+            }
+            return entry
+        }
+        if let data = try? JSONSerialization.data(
+            withJSONObject: raw) {
+            UserDefaults.standard.set(
+                data, forKey: "workspaceTabsPending:" + scope)
+        }
+    }
 }
 
 struct RootView: View {
@@ -187,6 +499,14 @@ struct RootView: View {
 struct MainTabView: View {
     @Environment(AppModel.self) private var model
     let client: APIClient
+
+    /// Seed the strip from this profile's scoped cache
+    /// only -- never another profile's tabs.
+    init(client: APIClient) {
+        self.client = client
+        _tabIds = State(initialValue:
+            WorkspaceTabsSync.cachedTabs(for: client))
+    }
     @State private var currentPane: Pane?
     /// Structured chat (muse / dsh) on the same spliced
     /// canvas as pane Chat: sidebar tap swaps it in place
@@ -226,20 +546,27 @@ struct MainTabView: View {
     /// Which surface cold start restores: "pane" | "chat".
     @AppStorage("lastSurfaceKind") private var lastSurfaceKind = "pane"
     @AppStorage("lastOpenedChatId") private var lastOpenedChatId = ""
-    /// Landscape workspace tab strip (Web-style horizontal
-    /// tabs above Chat); ids mirror the sidebar chips row.
-    @State private var tabIds: [String] =
-        OfflineCache.cachedTabs()
-        ?? UserDefaults.standard.stringArray(
-            forKey: "workspaceTabs") ?? []
+    /// Workspace tab strip (Web-style horizontal tabs below
+    /// the pane title row, both orientations); ids mirror
+    /// the sidebar chips row in the same order, kept in
+    /// sync by notification. The strip itself renders in
+    /// PaneDetailView so it sits under its top bar, never
+    /// above it; the folded state is the shared
+    /// landscapeTabsHidden AppStorage the toggle owns.
+    @State private var tabIds: [String] = []
+    /// Mirror gate state for scoped tab publications.
+    @State private var tabMirrorGeneration = ""
+    @State private var tabMirrorRevision = -1
     @State private var tabPanes: [Pane] =
         (OfflineCache.cachedHosts() ?? [])
         .flatMap { $0.panes ?? [] }
-    /// Landscape tab strip folded away (Web tabs-toggle /
-    /// localStorage tmux-tabs-hidden): Chat/terminal gets
-    /// the full height; persisted across launches.
-    @AppStorage("landscapeTabsHidden")
-    private var landscapeTabsHidden = false
+
+    /// Pane lookup for the tab strip, built once per shell
+    /// render instead of a first{} scan per tab row.
+    private var tabPaneById: [String: Pane] {
+        Dictionary(tabPanes.map { ($0.id, $0) },
+                   uniquingKeysWith: { _, last in last })
+    }
 
     enum ShellPage: String, Identifiable {
         case home, search, grid, needs, settings
@@ -282,8 +609,8 @@ struct MainTabView: View {
                 base: Double(base), dragX: Double(dragX),
                 panelW: Double(panelW)))
             // Landscape is Web-PC split view: sidebar and
-            // the right Chat (with its horizontal tab
-            // strip above it) coexist — as the sidebar
+            // the right Chat (with its workspace tab
+            // strip below the title row) coexist — as the sidebar
             // reveals, Chat takes exactly the remaining
             // width instead of sliding off the right edge
             // clipped, so tabs stay fully visible and
@@ -340,7 +667,7 @@ struct MainTabView: View {
             // row swipes intact.
             // Landscape closed: the 28pt edge strip alone did
             // not reliably start the slide on device (nav
-            // stack + tab strip above Chat), so the whole
+            // stack + tab strip over Chat), so the whole
             // surface also accepts a direction-locked
             // rightward drag in landscape. Excluded rows
             // (tabs/chips) still reject by start point.
@@ -489,9 +816,14 @@ struct MainTabView: View {
         }
         .onReceive(NotificationCenter.default.publisher(
             for: .workspaceTabsChanged)) { note in
-            if let ids = note.userInfo?["tabs"] as? [String],
-               ids != tabIds {
-                tabIds = ids
+            if let mirror = WorkspaceTabsSync.mirroredTabs(
+                from: note,
+                scope: WorkspaceTabsSync.scope(for: client),
+                lastGeneration: tabMirrorGeneration,
+                lastRevision: tabMirrorRevision) {
+                tabMirrorGeneration = mirror.generation
+                tabMirrorRevision = mirror.revision
+                if mirror.tabs != tabIds { tabIds = mirror.tabs }
             }
         }
         .onReceive(NotificationCenter.default.publisher(
@@ -530,9 +862,9 @@ struct MainTabView: View {
             }
         }
         .onChange(of: currentPane?.id) { _, _ in
-            // Sidebar may have recorded a tab while closed.
-            let ids = UserDefaults.standard.stringArray(
-                forKey: "workspaceTabs") ?? tabIds
+            // Sidebar may have recorded a tab while closed;
+            // the shared owner is the authoritative list.
+            let ids = WorkspaceTabsSync.owner(for: client).tabs
             if ids != tabIds { tabIds = ids }
             Task {
                 if let hosts = try? await client.hosts(
@@ -706,46 +1038,37 @@ struct MainTabView: View {
 
     @ViewBuilder
     private var mainContent: some View {
-        GeometryReader { geo in
-            VStack(spacing: 0) {
-                // Landscape: Web-style horizontal workspace
-                // tabs above Chat (portrait keeps them in
-                // the sidebar chips row only).
-                if geo.size.width > geo.size.height,
-                   currentPane != nil, !tabIds.isEmpty {
-                    // zIndex: PaneDetail's top fade gradient
-                    // overflows upward over this strip and
-                    // painted it near-invisible (ui36).
-                    if !landscapeTabsHidden {
-                        landscapeTabStrip
-                            .zIndex(2)
-                            .transition(.move(edge: .top)
-                                .combined(with: .opacity))
-                    }
-                    // Web-style fold/expand for the tab
-                    // strip, below it: folded, only this
-                    // handle row remains so Chat/terminal
-                    // keeps the full height and the strip
-                    // can be brought back.
-                    landscapeTabsToggle
-                        .zIndex(2)
-                    Divider()
-                }
-                if let pane = currentPane {
-                    PaneDetailView(
-                        client: client, pane: pane,
-                        onPaneChange: { select($0, close: false) })
-                        .id(pane.id)
-                } else if let chat = currentChat {
-                    // Same canvas slot as pane Chat: edge
-                    // slide back to the sidebar, tap/drag
-                    // the exposed slice, landscape split —
-                    // all inherited from the shell, no
-                    // presentation of its own.
-                    DSHChatView(api: client, session: chat,
-                                canvasEmbedded: true)
-                        .id(chat.id)
-                } else {
+        VStack(spacing: 0) {
+            if let pane = currentPane {
+                // The workspace tab strip renders inside
+                // PaneDetailView, below its title row /
+                // nav bar and above Chat, in portrait and
+                // landscape alike (0.225.0); the shell only
+                // owns the shared tab list and activation.
+                PaneDetailView(
+                    client: client, pane: pane,
+                    onPaneChange: { select($0, close: false) },
+                    workspaceTabIds: tabIds,
+                    workspaceTabPanesById: tabPaneById,
+                    onOpenWorkspaceTab: {
+                        activateWorkspaceTab($0)
+                    },
+                    onRemoveWorkspaceTab: {
+                        removeWorkspaceTab($0)
+                    })
+                    .id(pane.id)
+            } else if let chat = currentChat {
+                // Same canvas slot as pane Chat: edge
+                // slide back to the sidebar, tap/drag
+                // the exposed slice, landscape split --
+                // all inherited from the shell, no
+                // presentation of its own. Structured
+                // chats carry no workspace tab strip:
+                // their sessions are not pane tabs.
+                DSHChatView(api: client, session: chat,
+                            canvasEmbedded: true)
+                    .id(chat.id)
+            } else {
                 // No conversation yet: the sidebar is showing;
                 // behind it a quiet placeholder (Muse empty).
                 // Empty canvas (incl. the first seconds while
@@ -754,126 +1077,31 @@ struct MainTabView: View {
                 QuoteView(showSpinner: false)
                     .frame(maxWidth: .infinity,
                            maxHeight: .infinity)
-                }
             }
         }
     }
 
-    /// Web-style horizontal workspace tabs above Chat in
-    /// landscape; same ids/order/active marking as the
-    /// sidebar chips row, kept in sync by notification.
-    private var landscapeTabStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(tabIds, id: \.self) { paneId in
-                    let pane = tabPanes.first { $0.id == paneId }
-                    let isActive = paneId == currentPane?.id
-                    HStack(spacing: 4) {
-                        Button { open(paneId) } label: {
-                            HStack(spacing: 4) {
-                                if let n = pane?.number {
-                                    Text("#\(n)")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.tertiary)
-                                }
-                                Text(pane?.displayTitle ?? paneId)
-                                    .font(.caption.weight(
-                                        isActive ? .semibold
-                                                 : .regular))
-                                    .lineLimit(1)
-                                    .frame(maxWidth: 140,
-                                           alignment: .leading)
-                            }
-                            .foregroundStyle(
-                                isActive ? Color.accentColor
-                                         : Color.primary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(
-                            isActive ? [.isSelected] : [])
-                        Button { removeLandscapeTab(paneId) } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("关闭标签")
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(
-                        isActive
-                            ? Color.accentColor.opacity(0.14)
-                            : Color.twTertiaryFill,
-                        in: Capsule())
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-        }
-        .background(Color.twGroupedBackground)
-        // Dragging the tab strip scrolls tabs only; it must
-        // never slide the sidebar canvas (same exclusion as
-        // the sidebar chips row).
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    CanvasGestureExclusion.suppress()
-                }
-                .onEnded { _ in
-                    CanvasGestureExclusion.releaseSoon()
-                })
-        .canvasGestureExcluded("landscapeTabs")
+    /// Strip tap = user activation: the tab moves to the
+    /// rightmost (newest) end locally at once, and one
+    /// intent (stable key) goes to the shared serialized
+    /// sync owner. The notification only mirrors the list.
+    private func activateWorkspaceTab(_ paneId: String) {
+        tabIds = WorkspaceTabsLogic.visit(tabIds, paneId)
+        // Enqueue publishes (persist + scoped mirror)
+        // atomically under the owner's lock.
+        WorkspaceTabsSync.owner(for: client).enqueue(
+            .visit(paneId))
+        open(paneId)
     }
 
-    /// Fold/expand handle below the landscape tab strip
-    /// (Web #tabs-toggle: 显示/隐藏分页栏). A centered
-    /// capsule grabber — chevron up folds the strip away,
-    /// chevron down brings it back; the label only shows
-    /// while folded, when the handle is the sole hint the
-    /// strip exists.
-    private var landscapeTabsToggle: some View {
-        Button {
-            withAnimation(.spring(response: 0.32,
-                                  dampingFraction: 0.86)) {
-                landscapeTabsHidden.toggle()
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: landscapeTabsHidden
-                      ? "chevron.down" : "chevron.up")
-                    .font(.system(size: 9, weight: .semibold))
-                if landscapeTabsHidden {
-                    Text("分页栏")
-                        .font(.caption2)
-                }
-            }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 12)
-            .frame(height: 18)
-            .background(Color.twTertiaryFill, in: Capsule())
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 3)
-        .background(Color.twGroupedBackground)
-        .accessibilityLabel(landscapeTabsHidden
-                            ? "显示分页栏" : "隐藏分页栏")
-        .accessibilityAddTraits(landscapeTabsHidden
-                                ? [] : [.isSelected])
-        // Taps/drags starting on the handle must never
-        // slide the sidebar canvas.
-        .canvasGestureExcluded("landscapeTabsToggle")
-    }
-
-    private func removeLandscapeTab(_ paneId: String) {
-        tabIds.removeAll { $0 == paneId }
-        UserDefaults.standard.set(tabIds, forKey: "workspaceTabs")
-        OfflineCache.saveTabs(tabIds)
-        NotificationCenter.default.post(
-            name: .workspaceTabsChanged, object: nil,
-            userInfo: ["tabs": tabIds])
+    /// Strip x: drop the tab locally at once; the shared
+    /// sync owner sends the remove intent. The pane on
+    /// screen stays -- removing its tab never switches
+    /// the active conversation or its mode.
+    private func removeWorkspaceTab(_ paneId: String) {
+        tabIds = WorkspaceTabsLogic.removing(tabIds, [paneId])
+        WorkspaceTabsSync.owner(for: client).enqueue(
+            .remove([paneId]))
     }
 
     @ViewBuilder
@@ -1060,6 +1288,19 @@ struct MainTabView: View {
         currentChat = nil
         lastPaneId = pane.id
         lastSurfaceKind = "pane"
+        // User activation updates recency (Web
+        // trackWorkspaceTab on select): home/search/grid/
+        // deep-link opens join the strip rightmost, like
+        // sidebar and strip taps. Those two already
+        // visited before select() runs -- the guard keeps
+        // this from enqueueing the same visit twice. Cold
+        // restore assigns currentPane directly and never
+        // visits.
+        if tabIds.last != pane.id {
+            tabIds = WorkspaceTabsLogic.visit(tabIds, pane.id)
+            WorkspaceTabsSync.owner(for: client).enqueue(
+                .visit(pane.id))
+        }
         // Landscape split view: picking a conversation
         // keeps the sidebar beside Chat (Web PC); only
         // portrait slides back to the conversation.
@@ -1244,6 +1485,26 @@ struct PaneListView: View {
     var onSelectChatEmbedded: ((DSHSession) -> Void)? = nil
     /// Drawer only: the 关闭 toolbar button.
     var onCloseEmbedded: (() -> Void)? = nil
+
+    /// Seed chips from this profile's scoped cache only.
+    init(client: APIClient,
+         embeddedCurrent: Pane? = nil,
+         embeddedCurrentChat: DSHSession? = nil,
+         sidebarVisible: Bool = false,
+         onSelectEmbedded: ((Pane) -> Void)? = nil,
+         onSelectChatEmbedded: ((DSHSession) -> Void)? = nil,
+         onCloseEmbedded: (() -> Void)? = nil) {
+        self.client = client
+        self.embeddedCurrent = embeddedCurrent
+        self.embeddedCurrentChat = embeddedCurrentChat
+        self.sidebarVisible = sidebarVisible
+        self.onSelectEmbedded = onSelectEmbedded
+        self.onSelectChatEmbedded = onSelectChatEmbedded
+        self.onCloseEmbedded = onCloseEmbedded
+        _tabs = State(initialValue:
+            WorkspaceTabsSync.cachedTabs(for: client))
+    }
+
     /// Cold start: paint the cached hosts list (6h TTL) immediately;
     /// the first poll replaces it and re-saves the raw body.
     @State private var hosts: [Host] = OfflineCache.cachedHosts() ?? []
@@ -1306,8 +1567,14 @@ struct PaneListView: View {
     @State private var projects = OfflineCache.cachedProjects() ?? PaneProjects()
     @State private var favoriteIds: Set<String> = OfflineCache.cachedFavorites() ?? []
     @State private var expanded: Set<String> = PaneListView.loadExpanded()
-    @State private var tabs: [String] = OfflineCache.cachedTabs()
-        ?? UserDefaults.standard.stringArray(forKey: "workspaceTabs") ?? []
+    @State private var tabs: [String] = []
+    /// Mirror gate state for scoped tab publications.
+    @State private var tabMirrorGeneration = ""
+    @State private var tabMirrorRevision = -1
+    /// Sync state (queue, seed, load-once) lives in the
+    /// one shared WorkspaceTabsLogic.SyncOwner, not per
+    /// view instance: drawer and list page are separate
+    /// instances and must not PATCH independently.
     @State private var lastSeenCompletion: [String: Int] =
         (UserDefaults.standard.dictionary(forKey: "lastSeenCompletion") as? [String: Int]) ?? [:]
     @State private var sheetPane: Pane?
@@ -2011,8 +2278,11 @@ struct PaneListView: View {
         .navigationTitle("TmuxWeb")
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(for: Pane.self) { pane in
+            // No visit from onAppear: openPane already
+            // recorded the user activation that pushed
+            // here; appearance alone never bumps recency.
             PaneDetailView(client: client, pane: pane)
-                .onAppear { markSeen(pane.id); recordTab(pane.id) }
+                .onAppear { markSeen(pane.id) }
         }
         .navigationDestination(item: $openedDSH) { session in
             DSHChatView(api: client, session: session)
@@ -2475,11 +2745,20 @@ struct PaneListView: View {
             }
             .onReceive(NotificationCenter.default.publisher(
                 for: .workspaceTabsChanged)) { note in
-                // Landscape tab strip edits mirror here so a
-                // removed tab does not resurrect in chips.
-                if let ids = note.userInfo?["tabs"] as? [String],
-                   ids != tabs {
-                    tabs = ids
+                // Mirror only: strip/sync-owner edits land
+                // here so a removed tab does not resurrect
+                // in chips, in the same order the strip
+                // shows. Observers never PATCH -- separate
+                // observers are not idempotent; intents go
+                // straight to the shared sync owner.
+                if let mirror = WorkspaceTabsSync.mirroredTabs(
+                    from: note,
+                    scope: WorkspaceTabsSync.scope(for: client),
+                    lastGeneration: tabMirrorGeneration,
+                    lastRevision: tabMirrorRevision) {
+                    tabMirrorGeneration = mirror.generation
+                    tabMirrorRevision = mirror.revision
+                    if mirror.tabs != tabs { tabs = mirror.tabs }
                 }
             }
             .onReceive(NotificationCenter.default.publisher(
@@ -2559,11 +2838,17 @@ struct PaneListView: View {
     // MARK: - workspace tabs strip
 
     private var tabStrip: some View {
-        ScrollViewReader { proxy in
+        // Precomputed once per render, never a first{}
+        // scan per chip row. Chips render the same shared
+        // order as the strip below the pane title row.
+        let paneById = Dictionary(
+            allPanes.map { ($0.id, $0) },
+            uniquingKeysWith: { _, last in last })
+        return ScrollViewReader { proxy in
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(tabs, id: \.self) { paneId in
-                    let pane = allPanes.first(where: { $0.id == paneId })
+                    let pane = paneById[paneId]
                     // Web .workspace-tab[aria-current]: accent
                     // marker + full-ink label on the active tab.
                     let isActive = paneId == activeTabId
@@ -2654,6 +2939,15 @@ struct PaneListView: View {
                 }
             }
         }
+        // Sidebar expansion reveals the active chip; a
+        // plain redraw/reorder (sync response, poll) never
+        // scrolls the row.
+        .onChange(of: sidebarVisible) { _, visible in
+            if visible, let activeTabId,
+               tabs.contains(activeTabId) {
+                proxy.scrollTo(activeTabId, anchor: .leading)
+            }
+        }
         }
     }
 
@@ -2668,11 +2962,9 @@ struct PaneListView: View {
         case .others: removed = tabs.filter { $0 != paneId }
         }
         guard !removed.isEmpty else { return }
-        tabs.removeAll { removed.contains($0) }
-        UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
-        OfflineCache.saveTabs(tabs)
-        postTabsChanged()
-        syncTabs(remove: removed)
+        tabs = WorkspaceTabsLogic.removing(tabs, removed)
+        WorkspaceTabsSync.owner(for: client).enqueue(
+            .remove(removed))
     }
 
     // MARK: - sections
@@ -4806,43 +5098,24 @@ struct PaneListView: View {
         UserDefaults.standard.set(lastSeenCompletion, forKey: "lastSeenCompletion")
     }
 
-    private func postTabsChanged() {
-        NotificationCenter.default.post(
-            name: .workspaceTabsChanged, object: nil,
-            userInfo: ["tabs": tabs])
-    }
-
+    /// User activation (sidebar row/chip tap): the tab
+    /// moves to the rightmost (newest) end and one intent
+    /// goes to the shared serialized sync owner. User
+    /// activation is the only recency update -- load,
+    /// sync responses, restore, redraws and onAppear
+    /// never visit.
     private func recordTab(_ paneId: String) {
-        tabs.removeAll { $0 == paneId }
-        tabs.append(paneId)
-        if tabs.count > 10 { tabs.removeFirst(tabs.count - 10) }
-        UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
-        OfflineCache.saveTabs(tabs)
-        postTabsChanged()
-        syncTabs(visit: paneId)
+        tabs = WorkspaceTabsLogic.visit(tabs, paneId)
+        // Enqueue publishes (persist + scoped mirror)
+        // atomically under the owner's lock.
+        WorkspaceTabsSync.owner(for: client).enqueue(
+            .visit(paneId))
     }
 
     private func removeTab(_ paneId: String) {
-        tabs.removeAll { $0 == paneId }
-        UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
-        OfflineCache.saveTabs(tabs)
-        postTabsChanged()
-        syncTabs(remove: [paneId])
-    }
-
-    /// Server sync is best-effort: PATCH /api/workspace/tabs with a
-    /// 32-hex idempotency key per change; local state stands alone
-    /// when the call fails.
-    private func syncTabs(visit: String? = nil, remove: [String]? = nil) {
-        Task {
-            let key = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-            var change: [String: Any] = ["key": key]
-            if let visit { change["visit"] = visit }
-            if let remove { change["remove"] = remove }
-            _ = try? await client.twSendVoid(try client.twRequest(
-                "/api/workspace/tabs", method: "PATCH",
-                jsonBody: ["seed": tabs, "changes": [change]]))
-        }
+        tabs = WorkspaceTabsLogic.removing(tabs, [paneId])
+        WorkspaceTabsSync.owner(for: client).enqueue(
+            .remove([paneId]))
     }
 
     private func jumpToNumber() {
@@ -5078,16 +5351,14 @@ struct PaneListView: View {
             OfflineCache.saveFavoritesData(data)
             favoriteIds = Set(favs.favorites ?? [])
         }
-        struct TabsResponse: Decodable { var tabs: [String]? }
-        if let data = try? await client.extSendData(
-            try client.extRequest("/api/workspace/tabs")),
-           let remote = try? JSONDecoder().decode(TabsResponse.self, from: data),
-           let remoteTabs = remote.tabs, !remoteTabs.isEmpty {
-            tabs = Array(remoteTabs.suffix(10))
-            UserDefaults.standard.set(tabs, forKey: "workspaceTabs")
-        OfflineCache.saveTabs(tabs)
-            OfflineCache.saveTabs(tabs)
-        }
+        // Workspace tabs: the shared sync owner loads the
+        // server order once (never polled; later updates
+        // ride sync responses) and retries retained
+        // failures. loadAux repeats on the poll and from
+        // duplicate view instances -- the owner dedupes.
+        let tabSync = WorkspaceTabsSync.owner(for: client)
+        tabSync.loadIfNeeded()
+        tabSync.retryNow()
     }
 
     private func load(refresh: Bool = false) async {
@@ -5096,7 +5367,7 @@ struct PaneListView: View {
         // re-read each sweep so a change in one form shows in
         // the other within one poll cycle.
         expanded = PaneListView.loadExpanded()
-        tabs = UserDefaults.standard.stringArray(forKey: "workspaceTabs") ?? tabs
+        tabs = WorkspaceTabsSync.owner(for: client).tabs
         let savedMode = GroupMode(
             rawValue: UserDefaults.standard.string(forKey: "sidebarGroupMode") ?? "") ?? .host
         if savedMode != groupMode { groupMode = savedMode }
@@ -5309,11 +5580,145 @@ struct PaneRow: View {
     }
 }
 
+/// Workspace tab strip below the pane title row (Web
+/// #workspace-strip), both orientations: same ids, order
+/// (oldest -> newest, recent rightmost) and active
+/// marking as the sidebar chips row. Value-driven only --
+/// the shell owns the list, activation and removal; the
+/// pane lookup arrives precomputed, never a first{} scan
+/// per row. Reveal scrolls the active tab into view on
+/// selection change and on (re)appearance -- which covers
+/// expanding the folded strip -- and never on a plain
+/// redraw/reorder, so sync responses and rotations do
+/// not yank the strip under the user's finger.
+struct WorkspaceTabStrip: View {
+    let tabIds: [String]
+    let panesById: [String: Pane]
+    let activeId: String
+    let onOpen: (String) -> Void
+    let onRemove: (String) -> Void
+    /// Last active tab this strip instance revealed; a
+    /// re-appearance with the same active tab (rotation,
+    /// redraw) does not scroll again. Folding destroys
+    /// the strip, so expansion reveals afresh.
+    @State private var revealedActiveId: String?
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(tabIds, id: \.self) { paneId in
+                        let pane = panesById[paneId]
+                        let isActive = paneId == activeId
+                        HStack(spacing: 4) {
+                            Button { onOpen(paneId) } label: {
+                                HStack(spacing: 4) {
+                                    if let n = pane?.number {
+                                        Text("#\(n)")
+                                            .font(.caption2
+                                                .monospaced())
+                                            .foregroundStyle(
+                                                .tertiary)
+                                    }
+                                    Text(pane?.displayTitle
+                                         ?? paneId)
+                                        .font(.caption.weight(
+                                            isActive ? .semibold
+                                                     : .regular))
+                                        .lineLimit(1)
+                                        .frame(maxWidth: 140,
+                                               alignment: .leading)
+                                }
+                                .foregroundStyle(
+                                    isActive ? Color.accentColor
+                                             : Color.primary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(
+                                isActive ? [.isSelected] : [])
+                            Button { onRemove(paneId) } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("关闭标签")
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            isActive
+                                ? Color.accentColor.opacity(0.14)
+                                : Color.twTertiaryFill,
+                            in: Capsule())
+                        .id(paneId)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+            }
+            .background(Color.twGroupedBackground)
+            // Dragging the tab strip scrolls tabs only; it
+            // must never slide the sidebar canvas (same
+            // exclusion as the sidebar chips row).
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        CanvasGestureExclusion.suppress()
+                    }
+                    .onEnded { _ in
+                        CanvasGestureExclusion.releaseSoon()
+                    })
+            .canvasGestureExcluded("workspaceTabs")
+            .onAppear { reveal(proxy, animated: false) }
+            .onChange(of: activeId) { _, _ in
+                reveal(proxy, animated: true)
+            }
+        }
+    }
+
+    private func reveal(_ proxy: ScrollViewProxy,
+                        animated: Bool) {
+        guard tabIds.contains(activeId),
+              revealedActiveId != activeId else { return }
+        revealedActiveId = activeId
+        // Next runloop: on (re)appearance the scroll view
+        // has not laid its content out yet, and an
+        // immediate scrollTo lands at the leading edge.
+        DispatchQueue.main.async {
+            if animated {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    proxy.scrollTo(activeId, anchor: .center)
+                }
+            } else {
+                proxy.scrollTo(activeId, anchor: .center)
+            }
+        }
+    }
+}
+
 struct PaneDetailView: View {
     let client: APIClient
     /// Shell sync: pane swaps (switcher) report back so the
     /// shell persists it as the last conversation.
     var onPaneChange: ((Pane) -> Void)? = nil
+    /// Workspace tabs from the shell (MainTabView only;
+    /// secondary presentations pass none and render no
+    /// strip or toggle -- a toggle with nothing to fold
+    /// would be a dead control). Order is the shared
+    /// oldest -> newest list, identical to the sidebar
+    /// chips row.
+    var workspaceTabIds: [String] = []
+    var workspaceTabPanesById: [String: Pane] = [:]
+    var onOpenWorkspaceTab: ((String) -> Void)? = nil
+    var onRemoveWorkspaceTab: ((String) -> Void)? = nil
+    /// Strip folded away (Web tabs-toggle / localStorage
+    /// tmux-tabs-hidden): Chat/terminal gets the full
+    /// height. One saved value across portrait, landscape
+    /// and rotations -- the shared toggle writes it, this
+    /// reads it, nothing resets it on rotation.
+    @AppStorage("landscapeTabsHidden")
+    private var landscapeTabsHidden = false
     /// The pane on screen; the session switcher swaps it in place
     /// instead of popping back to the list (web tab, mobile form).
     @State private var currentPane: Pane
@@ -5370,11 +5775,26 @@ struct PaneDetailView: View {
     private var immersive: Bool { sizeClass == .compact }
 
     init(client: APIClient, pane: Pane,
-         onPaneChange: ((Pane) -> Void)? = nil) {
+         onPaneChange: ((Pane) -> Void)? = nil,
+         workspaceTabIds: [String] = [],
+         workspaceTabPanesById: [String: Pane] = [:],
+         onOpenWorkspaceTab: ((String) -> Void)? = nil,
+         onRemoveWorkspaceTab: ((String) -> Void)? = nil) {
         self.client = client
         self.onPaneChange = onPaneChange
+        self.workspaceTabIds = workspaceTabIds
+        self.workspaceTabPanesById = workspaceTabPanesById
+        self.onOpenWorkspaceTab = onOpenWorkspaceTab
+        self.onRemoveWorkspaceTab = onRemoveWorkspaceTab
         _currentPane = State(initialValue: pane)
         _tab = State(initialValue: Self.defaultTab(for: pane))
+    }
+
+    /// Toggle + strip exist only where the shell shares
+    /// its workspace tab list and that list is non-empty
+    /// (Web hides #tabs-toggle when there are no tabs).
+    private var showsWorkspaceTabs: Bool {
+        onOpenWorkspaceTab != nil && !workspaceTabIds.isEmpty
     }
 
     var body: some View {
@@ -5389,6 +5809,24 @@ struct PaneDetailView: View {
             // a message line colliding with the title); the
             // gradient itself ignores touches.
             if immersive { immersiveTopBar.zIndex(1) }
+            // Workspace strip below the toolbar/title row
+            // and above Chat, both orientations. Regular
+            // width: the nav bar (and its segmented row in
+            // the top safe-area inset) sit above this
+            // VStack, so the strip lands under them too.
+            if showsWorkspaceTabs, !landscapeTabsHidden,
+               let onOpenWorkspaceTab,
+               let onRemoveWorkspaceTab {
+                WorkspaceTabStrip(
+                    tabIds: workspaceTabIds,
+                    panesById: workspaceTabPanesById,
+                    activeId: currentPane.id,
+                    onOpen: onOpenWorkspaceTab,
+                    onRemove: onRemoveWorkspaceTab)
+                    .transition(.move(edge: .top)
+                        .combined(with: .opacity))
+                Divider()
+            }
             Group {
             switch tab {
             case .chat:
@@ -5435,6 +5873,9 @@ struct PaneDetailView: View {
             if !immersive {
             twCompactItem(placement: .topBarTrailing) {
                 HStack(spacing: 2) {
+                    if showsWorkspaceTabs {
+                        WorkspaceTabsToggleButton()
+                    }
                     handoffButton
                     toolsMenu
                 }
@@ -5584,6 +6025,12 @@ struct PaneDetailView: View {
                    }) {
             modeSwitch
         } trailing: {
+            // 0.225.0: the workspace-strip toggle sits
+            // immediately left of the handoff button (the
+            // chevron handle below the strip is gone).
+            if showsWorkspaceTabs {
+                WorkspaceTabsToggleButton()
+            }
             // 0.119: 🤝🏻 handoff sits in the top bar (web:
             // right of share, which lives in … here); the
             // same entry stays in … for compact 更多操作.

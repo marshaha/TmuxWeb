@@ -440,6 +440,59 @@ struct ChatHandoffButton: View {
     }
 }
 
+/// Workspace tab strip toggle (Web #tabs-toggle), one
+/// shared component sitting immediately left of the 🤝
+/// handoff button in the pane top bar (immersive and
+/// regular alike). The saved landscapeTabsHidden key is
+/// the single source across rotations and orientations:
+/// folding in portrait stays folded in landscape until
+/// the user expands it here. Structured (DSH) chats do
+/// not render it -- their sessions are not pane tabs, so
+/// they share no workspace tab list to toggle.
+/// Icon mirrors Web: a rounded rect with a top divider
+/// and a short vertical divider in the top strip.
+struct WorkspaceTabsToggleButton: View {
+    @AppStorage("landscapeTabsHidden")
+    private var landscapeTabsHidden = false
+
+    var body: some View {
+        Button {
+            withAnimation(.spring(response: 0.32,
+                                  dampingFraction: 0.86)) {
+                landscapeTabsHidden.toggle()
+            }
+        } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 2.5)
+                    .stroke(lineWidth: 1.4)
+                    .frame(width: 17, height: 14)
+                // Top divider (Web path M3.5 10h17).
+                Rectangle()
+                    .frame(width: 17, height: 1.2)
+                    .offset(y: -2)
+                // Short vertical in the top strip
+                // (Web path M10 5v5).
+                Rectangle()
+                    .frame(width: 1.2, height: 5)
+                    .offset(x: -2, y: -4.5)
+            }
+            .frame(width: 24, height: 30)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        // Web: aria-expanded=false paints the toggle in
+        // the accent colour while the strip is folded.
+        .foregroundStyle(landscapeTabsHidden
+                         ? Color.accentColor : Color.primary)
+        .accessibilityLabel(landscapeTabsHidden
+                            ? "显示分页栏" : "隐藏分页栏")
+        .accessibilityValue(landscapeTabsHidden
+                            ? "已隐藏" : "已显示")
+        .accessibilityAddTraits(landscapeTabsHidden
+                                ? [] : [.isSelected])
+    }
+}
+
 // MARK: - Composer + sheet
 
 struct ChatPlusRow {

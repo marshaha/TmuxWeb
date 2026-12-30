@@ -179,6 +179,16 @@ def main():
                     page.locator('#menu').click()
                 target = page.locator('#workspace-tabs [data-open="node~%4"]')
                 target.evaluate("el => {window.savedTabButton=el}")
+                tab_ids = lambda: page.locator('#workspace-tabs [data-open]').evaluate_all(
+                    "els=>els.map(el=>el.dataset.open)")
+                membership = tab_ids()
+                assert len(membership) == 10, membership
+                # Fixed-position double-click: the first click activates
+                # immediately, and the pointer target must stay stable
+                # across the gesture even though activation moves the
+                # tab to the right tail (recent-use order) -- the second
+                # click must not land on the tab (or dismiss button)
+                # that would slide into its place.
                 if width == 390:
                     # Double-click the visible end of a partially clipped tab, without re-locating.
                     point = target.evaluate("""el => {
@@ -193,6 +203,14 @@ def main():
                 heading = page.locator('#selected-title')
                 expect(heading).to_have_text('同名收藏')
                 expect(heading).to_have_attribute('data-pane','node~%4')
+                mode(page,"node~%4","chat")
+                assert sorted(tab_ids()) == sorted(membership), tab_ids()
+                # Once the gesture settles the selected tab is revealed
+                # at the right tail.
+                page.wait_for_function(
+                    """() => {const els=[...document.querySelectorAll('#workspace-tabs [data-open]')];
+                              return els.length===10 && els[els.length-1].dataset.open==='node~%4'}""",
+                    timeout=3000)
                 # Hit the actual title below the strip (including on touch layouts).
                 if width == 390:
                     heading.tap()
@@ -229,6 +247,98 @@ def main():
                 expect(page.locator('#file-dialog')).to_be_hidden()
                 mode(page,"node~%4","chat")
                 expect(heading).to_have_text('只改远端')
+                # Double-clicking a dismiss button closes only that
+                # tab: the second click at the same fixed point must
+                # not dismiss (or activate) whatever slides under it.
+                dismiss = page.locator('#workspace-tabs [data-dismiss="%12"]')
+                point = dismiss.evaluate("""el => {
+                    el.scrollIntoView({block:'nearest',inline:'center'});
+                    const box=el.getBoundingClientRect();
+                    return [box.left+box.width/2,box.top+box.height/2];
+                }""")
+                page.mouse.dblclick(*point)
+                expect(page.locator('#workspace-tabs [data-open]')).to_have_count(9)
+                assert '%12' not in tab_ids() and '%11' in tab_ids(), tab_ids()
+                mode(page,"node~%4","chat")
+                # Intentional fast clicks at different points still
+                # activate each tab they land on.
+                page.locator('#workspace-tabs [data-open="%5"]').click()
+                page.locator('#workspace-tabs [data-open="%6"]').click()
+                mode(page,"%6","chat")
+                assert len(tab_ids()) == 9, tab_ids()
+                # Keyboard activation is immediate and unstabilized.
+                page.locator('#workspace-tabs [data-open="%7"]').press("Enter")
+                mode(page,"%7","chat")
+                page.wait_for_function(
+                    """() => {const els=[...document.querySelectorAll('#workspace-tabs [data-open]')];
+                              return els[els.length-1].dataset.open==='%7'}""",
+                    timeout=3000)
+                # No-selection gestures never snap back to the
+                # selected tab (#413): native swipe (pointerdown
+                # -> pointercancel, no click), mouse drag and
+                # long-press menu keep the scroll position the
+                # user left, asserted after the 450ms settle.
+                strip = page.locator('#workspace-tabs')
+                scroll_state = lambda: strip.evaluate(
+                    "el=>[el.scrollLeft,el.scrollWidth-el.clientWidth]")
+                _, max_scroll = scroll_state()
+                if max_scroll > 40:
+                    # Native touch swipe away from the selected
+                    # (rightmost) tab via real CDP touch events.
+                    strip.evaluate("el=>{el.scrollLeft=el.scrollWidth}")
+                    start, _ = scroll_state()
+                    box = strip.bounding_box()
+                    y = box['y'] + box['height'] / 2
+                    x0 = box['x'] + 70
+                    cdp = context.new_cdp_session(page)
+                    cdp.send('Input.dispatchTouchEvent', {
+                        'type': 'touchStart',
+                        'touchPoints': [{'x': x0, 'y': y, 'id': 1}]})
+                    for step in range(1, 7):
+                        cdp.send('Input.dispatchTouchEvent', {
+                            'type': 'touchMove',
+                            'touchPoints': [{'x': x0 + step * 30,
+                                             'y': y, 'id': 1}]})
+                        page.wait_for_timeout(30)
+                    cdp.send('Input.dispatchTouchEvent', {
+                        'type': 'touchEnd', 'touchPoints': []})
+                    page.wait_for_timeout(120)
+                    swiped, _ = scroll_state()
+                    assert swiped < start - 40, (width, start, swiped)
+                    page.wait_for_timeout(750)
+                    settled, _ = scroll_state()
+                    assert abs(settled - swiped) <= 2, \
+                        (width, start, swiped, settled)
+                    mode(page, "%7", "chat")
+                    # Mouse drag across tabs activates nothing and
+                    # keeps the left-scrolled position.
+                    strip.evaluate("el=>{el.scrollLeft=0}")
+                    box = strip.bounding_box()
+                    y = box['y'] + box['height'] / 2
+                    page.mouse.move(box['x'] + 60, y)
+                    page.mouse.down()
+                    page.mouse.move(box['x'] + 240, y, steps=12)
+                    page.mouse.up()
+                    page.wait_for_timeout(750)
+                    dragged, _ = scroll_state()
+                    assert dragged <= 2, (width, dragged)
+                    mode(page, "%7", "chat")
+                    # Long-press opens the menu on the frozen tab
+                    # without selecting it or snapping back.
+                    strip.evaluate("el=>{el.scrollLeft=0}")
+                    box = strip.bounding_box()
+                    y = box['y'] + box['height'] / 2
+                    page.mouse.move(box['x'] + 60, y)
+                    page.mouse.down()
+                    page.wait_for_timeout(650)
+                    page.mouse.up()
+                    expect(page.locator('#workspace-tab-menu')).to_be_visible()
+                    page.wait_for_timeout(750)
+                    pressed, _ = scroll_state()
+                    assert pressed <= 2, (width, pressed)
+                    mode(page, "%7", "chat")
+                    page.keyboard.press('Escape')
+                    expect(page.locator('#workspace-tab-menu')).to_be_hidden()
                 assert page.evaluate("document.documentElement.scrollWidth<=innerWidth+1")
                 context.close()
                 print(f"{width}px pass",flush=True)
