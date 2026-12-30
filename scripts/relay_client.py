@@ -84,11 +84,14 @@ def request_raw(path: str, data: bytes, *, timeout: float = 120.0,
 
 
 def request(path: str, payload: dict | None = None, *, timeout: float = 30.0,
-            method: str | None = None) -> Any:
+            method: str | None = None, headers: dict | None = None) -> Any:
     data = json.dumps(payload).encode() if payload is not None else None
     verb = method or ("POST" if data is not None else "GET")
     request = urllib.request.Request(base_url() + path, data=data, method=verb)
     request.add_header("Authorization", f"Bearer {token()}")
+    for name, value in (headers or {}).items():
+        if value:
+            request.add_header(name, value)
     request.add_header("Accept", "application/json")
     if data:
         request.add_header("Content-Type", "application/json")

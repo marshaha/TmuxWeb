@@ -1,22 +1,37 @@
 """Chat rooms: server-held roster, message log and delivery outbox.
 
-The room is the truth; a main bot only orchestrates.  Members never learn
-about each other by scanning panes -- the server pushes a typed envelope
-(``[TMUXWEB_ROOM ...]``) to each joined member and the only way back in is
-an explicit ``room_send``.  Nothing here parses markers out of a reply, so
-a member that stays silent simply stays silent.
+Phase 1 trust model (PR1, target 0.226.0 after tabs):
 
-Trust model: the MCP ``caller`` is self-reported, exactly like
-``send_agent`` -- anyone holding the server token can claim a pane handle.
-The external-bot surface is different: identity comes from the bot
-credential, and an ext bot is invite-only (it cannot invite others, create
-harnesses, or pull members into a room it creates).
+* The authenticated human owner acts through REST.
+* A live harness pane (including a Bot chat bound to one specific pane)
+  acts only with a revocable, server-bound ``twroom_`` grant.  The grant
+  binds one room, one canonical member (pane pid / session / bot_chat
+  snapshot) and a set of permitted ops; only its SHA-256 hash is stored.
+  A ``caller`` string merely names a target -- it is never identity, and
+  the shared server token / anonymous / unrelated credentials (external
+  bot, Muse/DSH sender, child-relay) cannot call room tools.  Those
+  member kinds are deferred and refused explicitly, with no half-open
+  path.
+* Invitations are required.  Roles owner/coordinator/member/observer are
+  enforced here, server-side, on every read and write: coordinators may
+  invite/remove (member/observer only), use ``@all`` and -- when the
+  owner-issued grant carries the ``create_harness`` op and the room's
+  harness limits allow it -- create harness sessions; members send and
+  read; observers only read.
+
+Wake is explicit-mention only: ``room_send`` without mentions is a silent
+note (stored, ``wake=false``, no delivery rows); mentions wake only the
+mentioned joined members; ``@all`` is owner/coordinator/human only.
+Sender and observers are never woken.
 
 Delivery is an outbox: ``room_send`` writes the message and one delivery
-row per recipient in a single transaction and returns the seq immediately.
-A dispatcher drains per-member FIFO heads, merges a backlog into one
-digest envelope, defers busy members, and never blindly resends an
-``uncertain`` delivery (the paste may already have landed).
+row per woken recipient in a single transaction and returns the seq
+immediately.  A dispatcher drains per-recipient FIFO heads, merges a
+backlog into one digest envelope, defers busy/not-ready members with
+bounded backoff, re-checks the binding before dispatch, and never
+blindly resends an ``uncertain`` delivery -- that stops the recipient's
+queue until an owner/coordinator resolves it manually (retry/skip).
+Every message is preserved in the log whatever its delivery state.
 """
 from __future__ import annotations
 
@@ -24,6 +39,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -33,14 +49,79 @@ MAX_BODY = 20000
 MAX_MEMBERS = 32
 DEDUPE_WINDOW = 30.0
 DIGEST_LIMIT = 20
+MAX_DELIVERY_ATTEMPTS = 60
+HARNESS_READY_GRACE = 120.0
 
-DEFAULT_SETTINGS = {
-    "hop_limit": 8,
-    "rate_per_min": 10,
-    "mention_only": False,
-    "max_members": MAX_MEMBERS,
-    "agent_streak_limit": 12,
+GRANT_PREFIX = "twroom_"
+GRANT_OPS = frozenset({
+    "read", "send", "join", "leave", "invite", "remove", "resolve",
+    "create_room", "create_harness",
+})
+# MCP room tool -> grant op it requires.  Exactly eight room tools exist;
+# there is no room_create_harness tool (create_session + room_invite).
+TOOL_OPS = {
+    "list_rooms": "read",
+    "create_room": "create_room",
+    "join_room": "join",
+    "leave_room": "leave",
+    "room_invite": "invite",
+    "room_members": "read",
+    "room_send": "send",
+    "room_read": "read",
 }
+ROOM_TOOLS = tuple(TOOL_OPS)
+ROLES = ("owner", "coordinator", "member", "observer")
+DEFERRED_KINDS = frozenset({"ext", "muse", "dsh"})
+SHELL_PROVIDERS = frozenset({"", "pane", "shell", "zsh", "bash", "sh", "fish",
+                             "dash", "ksh", "tcsh", "csh", "nu", "pwsh"})
+DEFERRED_DETAIL = ("external bots, Muse/DSH senders and child-relay "
+                   "credentials are deferred in chat-room phase 1; only the "
+                   "authenticated human owner and live harness panes with a "
+                   "twroom_ grant may use rooms")
+_BINDING_KEYS = ("handle", "host", "pane_pid", "session", "provider",
+                 "command", "path", "bot_chat")
+
+
+def _env_list(name: str, fallback: list[str]) -> list[str]:
+    raw = os.environ.get(name)
+    if raw is None:
+        return list(fallback)
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def default_harness_limits() -> dict:
+    """Conservative defaults; the human owner widens them per room via
+    settings.harness_limits or server-wide via env.  An empty workspace
+    list means only the server default workspace / a Bot chat home."""
+    try:
+        max_creations = int(os.environ.get(
+            "TMUX_WEB_ROOM_HARNESS_MAX_CREATIONS") or 4)
+    except ValueError:
+        max_creations = 4
+    return {
+        "hosts": _env_list("TMUX_WEB_ROOM_HARNESS_HOSTS", ["localhost"]),
+        "workspaces": _env_list("TMUX_WEB_ROOM_HARNESS_WORKSPACES", []),
+        "agents": [a.lower() for a in _env_list(
+            "TMUX_WEB_ROOM_HARNESS_AGENTS",
+            ["codex", "claude", "kimi", "hermes", "agy"])],
+        "max_creations": max(1, min(max_creations, 100)),
+    }
+
+
+def default_settings() -> dict:
+    return {
+        "hop_limit": 8,
+        "rate_per_min": 6,
+        # Wake is always explicit-mention in phase 1; the key is kept so
+        # stored settings and older clients round-trip, normalized to True.
+        "mention_only": True,
+        "max_members": MAX_MEMBERS,
+        "agent_streak_limit": 12,
+        "harness_limits": default_harness_limits(),
+    }
+
+
+DEFAULT_SETTINGS = default_settings()
 
 HUMAN = {"member_ref": "human:owner", "kind": "human",
          "display_name": "human:owner", "binding": {}}
@@ -68,6 +149,7 @@ CREATE TABLE IF NOT EXISTS room_messages(
  sender_name TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
  mentions TEXT NOT NULL DEFAULT '[]', reply_to INTEGER, hop INTEGER NOT NULL DEFAULT 0,
  client_msg_id TEXT NOT NULL DEFAULT '', body_hash TEXT NOT NULL DEFAULT '',
+ wake INTEGER NOT NULL DEFAULT 1,
  created_at REAL NOT NULL, PRIMARY KEY(room_id, seq));
 CREATE UNIQUE INDEX IF NOT EXISTS room_messages_client
  ON room_messages(room_id, sender_ref, client_msg_id) WHERE client_msg_id <> '';
@@ -79,6 +161,22 @@ CREATE TABLE IF NOT EXISTS room_deliveries(
  UNIQUE(room_id, seq, member_ref));
 CREATE INDEX IF NOT EXISTS room_deliveries_due
  ON room_deliveries(state, next_at, room_id, member_ref, seq);
+CREATE TABLE IF NOT EXISTS room_grants(
+ id TEXT PRIMARY KEY, room_id TEXT NOT NULL, member_ref TEXT NOT NULL,
+ token_hash TEXT NOT NULL UNIQUE, ops TEXT NOT NULL DEFAULT '[]',
+ binding TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL,
+ revoked_at REAL, last_used_at REAL);
+CREATE INDEX IF NOT EXISTS room_grants_room ON room_grants(room_id, member_ref);
+CREATE TABLE IF NOT EXISTS room_harness_creations(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL,
+ grant_id TEXT NOT NULL DEFAULT '', member_ref TEXT NOT NULL,
+ pane_ref TEXT NOT NULL DEFAULT '', host TEXT NOT NULL DEFAULT '',
+ workspace TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT '',
+ idempotency_key TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS session_idempotency(
+ key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL,
+ grant_id TEXT NOT NULL DEFAULT '', room_id TEXT NOT NULL DEFAULT '',
+ created_at REAL NOT NULL);
 """
 
 
@@ -90,7 +188,7 @@ class RoomError(Exception):
 
 
 class DeliveryDefer(Exception):
-    """Recipient busy/unreachable right now; retry after ``delay`` seconds."""
+    """Recipient busy/not ready right now; retry after ``delay`` seconds."""
 
     def __init__(self, delay: float = 5.0, detail: str = "busy"):
         super().__init__(detail)
@@ -105,19 +203,61 @@ class DeliveryFailed(Exception):
     """Binding changed or recipient gone; retrying cannot help."""
 
 
-def checked_settings(values, base=None) -> dict:
-    settings = dict(DEFAULT_SETTINGS if base is None else base)
+def _checked_harness_limits(values, base: dict) -> dict:
+    limits = {key: (list(value) if isinstance(value, list) else value)
+              for key, value in base.items()}
     if values is None:
+        return limits
+    if not isinstance(values, dict):
+        raise RoomError(422, "settings.harness_limits must be an object")
+    for key, value in values.items():
+        if key in ("hosts", "agents"):
+            if not isinstance(value, list) or len(value) > 16 or any(
+                    not isinstance(item, str) or not item.strip()
+                    or len(item) > 64 for item in value):
+                raise RoomError(422, f"settings.harness_limits.{key} must be "
+                                     "a list of up to 16 names")
+            limits[key] = [item.strip().lower() if key == "agents"
+                           else item.strip() for item in value]
+        elif key == "workspaces":
+            if not isinstance(value, list) or len(value) > 16 or any(
+                    not isinstance(item, str) or not os.path.isabs(item)
+                    or len(item) > 4096 for item in value):
+                raise RoomError(422, "settings.harness_limits.workspaces must "
+                                     "be a list of up to 16 absolute paths")
+            limits[key] = [os.path.normpath(item) for item in value]
+        elif key == "max_creations":
+            if type(value) is not int or not 1 <= value <= 100:
+                raise RoomError(422, "settings.harness_limits.max_creations "
+                                     "must be an integer 1-100")
+            limits[key] = value
+        else:
+            raise RoomError(422, f"unknown harness limit: {key}")
+    return limits
+
+
+def checked_settings(values, base=None) -> dict:
+    settings = default_settings() if base is None else {
+        **default_settings(), **base}
+    settings["harness_limits"] = _checked_harness_limits(
+        settings.get("harness_limits"), default_harness_limits()) \
+        if isinstance(settings.get("harness_limits"), dict) \
+        else default_harness_limits()
+    if values is None:
+        settings["mention_only"] = True
         return settings
     if not isinstance(values, dict):
         raise RoomError(422, "settings must be an object")
-    ranges = {"hop_limit": (1, 64), "rate_per_min": (1, 600),
-              "max_members": (2, MAX_MEMBERS), "agent_streak_limit": (2, 200)}
+    ranges = {"hop_limit": (1, 8), "rate_per_min": (1, 6),
+              "max_members": (2, MAX_MEMBERS), "agent_streak_limit": (2, 12)}
     for key, value in values.items():
         if key == "mention_only":
             if type(value) is not bool:
                 raise RoomError(422, "settings.mention_only must be a boolean")
-            settings[key] = value
+            settings[key] = True  # explicit-mention wake is not optional
+        elif key == "harness_limits":
+            settings[key] = _checked_harness_limits(
+                value, settings["harness_limits"])
         elif key in ranges:
             low, high = ranges[key]
             if type(value) is not int or not low <= value <= high:
@@ -125,17 +265,62 @@ def checked_settings(values, base=None) -> dict:
             settings[key] = value
         else:
             raise RoomError(422, f"unknown room setting: {key}")
+    settings["mention_only"] = True
     return settings
+
+
+def check_harness_limits(settings: dict, *, hosts, workspace: str,
+                         agent: str, creations: int) -> None:
+    """Owner-configured bounds for coordinator/human harness creation."""
+    limits = settings["harness_limits"]
+    candidates = {str(host or "").strip() for host in hosts if str(host or "").strip()}
+    if not candidates & set(limits["hosts"]):
+        raise RoomError(403, "harness host is outside the room's authorized "
+                             f"hosts {limits['hosts']}")
+    if agent.strip().lower() not in limits["agents"]:
+        raise RoomError(403, "harness is outside the room's authorized "
+                             f"agents {limits['agents']}")
+    workspace = str(workspace or "").strip()
+    if workspace:
+        if not os.path.isabs(workspace):
+            raise RoomError(422, "harness workspace must be an absolute path")
+        real = os.path.realpath(workspace)
+        allowed = any(
+            os.path.commonpath([real, os.path.realpath(root)]) ==
+            os.path.realpath(root)
+            for root in limits["workspaces"])
+        if not allowed:
+            raise RoomError(403, "harness workspace is outside the room's "
+                                 "authorized workspaces; the owner must add "
+                                 "it to settings.harness_limits.workspaces")
+    if creations >= limits["max_creations"]:
+        raise RoomError(429, "room harness creation limit reached "
+                             f"({limits['max_creations']}); the owner must "
+                             "raise settings.harness_limits.max_creations")
 
 
 def _descriptor(value) -> dict:
     if not isinstance(value, dict) or not str(value.get("member_ref") or "").strip():
         raise RoomError(422, "member target is required")
     ref = str(value["member_ref"]).strip()
-    return {"member_ref": ref,
-            "kind": str(value.get("kind") or "pane"),
-            "display_name": str(value.get("display_name") or ref)[:120],
-            "binding": dict(value.get("binding") or {})}
+    kind = str(value.get("kind") or "pane")
+    if kind in DEFERRED_KINDS or ref.startswith(("ext:", "muse:", "dsh:")):
+        raise RoomError(403, DEFERRED_DETAIL)
+    if kind not in ("pane", "human", "system"):
+        raise RoomError(422, f"unknown member kind: {kind}")
+    raw_binding = value.get("binding") or {}
+    if not isinstance(raw_binding, dict):
+        raise RoomError(422, "member binding must be an object")
+    binding = {key: str(raw_binding[key])[:512] for key in _BINDING_KEYS
+               if raw_binding.get(key) not in (None, "")}
+    result = {"member_ref": ref, "kind": kind,
+              "display_name": str(value.get("display_name") or ref)[:120],
+              "binding": binding}
+    if value.get("role") is not None:
+        if value["role"] not in ROLES:
+            raise RoomError(422, f"role must be one of {', '.join(ROLES)}")
+        result["role"] = value["role"]
+    return result
 
 
 class RoomStore:
@@ -150,6 +335,14 @@ class RoomStore:
             if self.path != ":memory:":
                 self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(SCHEMA)
+            columns = {row[1] for row in
+                       self._db.execute("PRAGMA table_info(room_messages)")}
+            if "wake" not in columns:
+                self._db.execute("ALTER TABLE room_messages ADD COLUMN "
+                                 "wake INTEGER NOT NULL DEFAULT 1")
+            self._db.execute(
+                "UPDATE room_members SET role='observer' WHERE observer=1"
+                " AND role='member'")
             # A dispatch interrupted by a restart may already have pasted:
             # mark it uncertain rather than delivering twice.
             self._db.execute(
@@ -201,18 +394,32 @@ class RoomStore:
                 "state": row["state"], "joined_at": row["joined_at"],
                 "last_read_seq": row["last_read_seq"],
                 "roster_seen": row["roster_seen"],
-                "muted": bool(row["muted"]), "observer": bool(row["observer"]),
+                "muted": bool(row["muted"]),
+                "observer": row["role"] == "observer" or bool(row["observer"]),
                 "binding": json.loads(row["binding"] or "{}")}
 
     @staticmethod
-    def _message_dict(row) -> dict:
-        return {"seq": row["seq"], "room_id": row["room_id"],
-                "sender_ref": row["sender_ref"], "sender_name": row["sender_name"],
-                "kind": row["kind"], "body": row["body"],
-                "mentions": json.loads(row["mentions"] or "[]"),
-                "reply_to": row["reply_to"], "hop": row["hop"],
-                "client_msg_id": row["client_msg_id"],
-                "created_at": row["created_at"]}
+    def _delivery_dict(row) -> dict:
+        return {"member_ref": row["member_ref"], "state": row["state"],
+                "attempts": row["attempts"], "error": row["error"],
+                "next_at": row["next_at"], "updated_at": row["updated_at"]}
+
+    def _message_dict(self, row, *, deliveries: bool = True) -> dict:
+        wake = bool(row["wake"]) if "wake" in row.keys() else True
+        result = {"seq": row["seq"], "room_id": row["room_id"],
+                  "sender_ref": row["sender_ref"], "sender_name": row["sender_name"],
+                  "kind": row["kind"], "body": row["body"],
+                  "mentions": json.loads(row["mentions"] or "[]"),
+                  "reply_to": row["reply_to"], "hop": row["hop"],
+                  "client_msg_id": row["client_msg_id"],
+                  "wake": wake, "note": not wake,
+                  "created_at": row["created_at"]}
+        if deliveries:
+            rows = self._db.execute(
+                "SELECT * FROM room_deliveries WHERE room_id=? AND seq=?"
+                " ORDER BY member_ref", (row["room_id"], row["seq"])).fetchall()
+            result["deliveries"] = [self._delivery_dict(item) for item in rows]
+        return result
 
     def _member_row(self, room_id: str, member_ref: str):
         return self._db.execute(
@@ -227,53 +434,66 @@ class RoomStore:
         return [self._member_dict(row) for row in rows]
 
     @staticmethod
-    def _is_owner(room, actor: dict) -> bool:
-        return actor["member_ref"] in (room["owner_ref"], HUMAN["member_ref"])
+    def _is_human(actor: dict) -> bool:
+        return actor["member_ref"] == HUMAN["member_ref"]
+
+    def _role(self, room, actor: dict, row=None) -> str:
+        if self._is_human(actor):
+            return "owner"
+        if actor["member_ref"] == room["owner_ref"]:
+            return "owner"
+        return row["role"] if row is not None else "member"
 
     def _require_member(self, room, actor: dict, *, joined: bool = False):
-        if actor["member_ref"] == HUMAN["member_ref"]:
-            return None  # the human owner acts on any room through REST
+        if self._is_human(actor):
+            return None  # the authenticated human owner acts through REST
         row = self._member_row(room["id"], actor["member_ref"])
         if row is None or row["state"] in ("left", "removed"):
             raise RoomError(403, "not a member of this room")
+        if row["kind"] in DEFERRED_KINDS:
+            raise RoomError(403, DEFERRED_DETAIL)
         if joined and row["state"] != "joined":
             raise RoomError(403, "join the room before sending")
         return row
 
+    def _require_role(self, room, actor: dict, roles) -> str:
+        row = self._require_member(room, actor, joined=True)
+        role = self._role(room, actor, row)
+        if role not in roles:
+            raise RoomError(403, f"role {role} cannot do this; requires "
+                                 f"{' or '.join(roles)}")
+        return role
+
     # -------------------------------------------------------------- messages
     def _insert_message(self, room, sender: dict, kind: str, body: str, *,
                         mentions=(), reply_to=None, hop=0, client_msg_id="",
-                        recipients=None, now=None) -> dict:
+                        recipients=None, wake: bool = True, now=None) -> dict:
         """Insert one message plus its delivery rows. Caller holds the lock
         and a transaction; ``room`` is the pre-insert row."""
         now = time.time() if now is None else now
         seq = room["last_seq"] + 1
-        settings = checked_settings(json.loads(room["settings"] or "{}"))
         self._db.execute(
             "INSERT INTO room_messages(room_id,seq,sender_ref,sender_name,kind,body,"
-            "mentions,reply_to,hop,client_msg_id,body_hash,created_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "mentions,reply_to,hop,client_msg_id,body_hash,wake,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (room["id"], seq, sender["member_ref"], sender["display_name"], kind, body,
              json.dumps(list(mentions)), reply_to, hop, client_msg_id,
-             hashlib.sha256(body.encode()).hexdigest(), now))
+             hashlib.sha256(body.encode()).hexdigest(), 1 if wake else 0, now))
         self._db.execute(
             "UPDATE rooms SET last_seq=?, last_message_at=? WHERE id=?",
             (seq, now, room["id"]))
         if recipients is None:
-            recipients = [m for m in self._members(room["id"])
-                          if m["state"] == "joined"
-                          and m["member_ref"] != sender["member_ref"]
-                          and m["kind"] != "human"]
+            recipients = []
         for member in recipients:
-            if member["member_ref"] == sender["member_ref"] or member["kind"] == "human":
+            if (not wake or member["member_ref"] == sender["member_ref"]
+                    or member["kind"] == "human"
+                    # Observers are never woken by agent/human messages;
+                    # system notices (invite/roster/pause) still reach them.
+                    or (kind != "system"
+                        and (member.get("role") == "observer"
+                             or member.get("observer")))):
                 continue
-            state = "pending"
-            if member.get("muted"):
-                state = "skipped"
-            elif (settings["mention_only"] and kind == "agent"
-                    and member["member_ref"] not in mentions
-                    and member["role"] != "owner"):
-                state = "skipped"
+            state = "skipped" if member.get("muted") else "pending"
             self._db.execute(
                 "INSERT OR IGNORE INTO room_deliveries(room_id,seq,member_ref,state,"
                 "created_at,updated_at) VALUES(?,?,?,?,?,?)",
@@ -285,33 +505,55 @@ class RoomStore:
 
     def _system(self, room, body: str, *, recipients=None, now=None) -> dict:
         fresh = self._room_row(room["id"])
+        if recipients is None:
+            recipients = [m for m in self._members(room["id"])
+                          if m["state"] == "joined" and m["kind"] != "human"]
         return self._insert_message(fresh, SYSTEM, "system", body,
-                                    recipients=recipients, now=now)
+                                    recipients=recipients, wake=True, now=now)
 
     def _bump_roster(self, room_id: str) -> None:
         self._db.execute(
             "UPDATE rooms SET roster_version=roster_version+1 WHERE id=?", (room_id,))
+
+    @staticmethod
+    def _same_session(member: dict, target: dict) -> bool:
+        """One harness session, one canonical member: aliases (#N / %N /
+        host~%N) resolve to the same pane, and a Bot chat / pane pid match
+        is the same member even under a different ref spelling."""
+        if member["member_ref"] == target["member_ref"]:
+            return True
+        left, right = member.get("binding") or {}, target.get("binding") or {}
+        for key in ("bot_chat", "pane_pid"):
+            if left.get(key) and right.get(key) and left[key] == right[key]:
+                return True
+        return False
 
     # ----------------------------------------------------------------- rooms
     def create_room(self, actor: dict, name: str, topic: str = "",
                     members=(), project_name: str = "", settings=None,
                     member_state: str = "invited") -> dict:
         actor = _descriptor(actor)
+        if actor["kind"] == "system":
+            raise RoomError(403, "system cannot create rooms")
         name = str(name or "").strip()
         if not name or len(name) > 120:
             raise RoomError(422, "room name must be 1-120 characters")
         topic = str(topic or "").strip()[:500]
         project_name = str(project_name or "").strip()[:120]
-        invited = []
-        seen = {actor["member_ref"]}
+        invited: list[dict] = []
         for value in members or ():
             member = _descriptor(value)
-            if member["member_ref"] not in seen:
-                seen.add(member["member_ref"])
-                invited.append(member)
-        if actor["kind"] == "ext" and invited:
-            raise RoomError(403, "external bots cannot invite others; "
-                                 "ask the room owner to add members")
+            if member["kind"] != "pane":
+                raise RoomError(422, "room members must be live harness panes "
+                                     "(human owner is implicit)")
+            if member.get("role") == "owner":
+                raise RoomError(422, "invited members cannot be given the "
+                                     "owner role")
+            if self._same_session(actor, member):
+                continue
+            if any(self._same_session(existing, member) for existing in invited):
+                continue
+            invited.append(member)
         clean = checked_settings(settings)
         if len(invited) + 1 > clean["max_members"]:
             raise RoomError(409, "room member limit reached")
@@ -325,7 +567,8 @@ class RoomStore:
                  json.dumps(clean), now))
             self._add_member_row(room_id, actor, role="owner", state="joined", now=now)
             for member in invited:
-                self._add_member_row(room_id, member, role="member",
+                self._add_member_row(room_id, member,
+                                     role=member.get("role") or "member",
                                      state=member_state, now=now)
             if invited:
                 self._bump_roster(room_id)
@@ -335,30 +578,42 @@ class RoomStore:
                 targets = [m for m in roster if m["state"] == "invited"]
                 self._system(room, f"{actor['display_name']} 创建了聊天室「{name}」"
                                    f"{('：' + topic) if topic else ''}，邀请你加入。"
+                                   "owner 需为你签发 twroom_ grant 并配置到你的 "
+                                   "MCP 环境（TMUXWEB_ROOM_GRANT）后，"
                                    f"用 join_room(room={room_id}) 加入，"
                                    f"room_members(room={room_id}) 看名册。",
                              recipients=targets, now=now)
+            elif invited:
+                self._system(room, f"{actor['display_name']} 创建了聊天室「{name}」"
+                                   f"{('：' + topic) if topic else ''}。",
+                             recipients=[m for m in roster
+                                         if m["state"] == "joined"
+                                         and m["member_ref"] != actor["member_ref"]],
+                             now=now)
             return {"room": self._room_dict(self._room_row(room_id)),
                     "members": self._members(room_id)}
 
     def _add_member_row(self, room_id, member, *, role, state, now):
         self._db.execute(
             "INSERT INTO room_members(room_id,member_ref,kind,display_name,role,state,"
-            "binding,joined_at) VALUES(?,?,?,?,?,?,?,?)"
+            "binding,observer,joined_at) VALUES(?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(room_id,member_ref) DO UPDATE SET kind=excluded.kind,"
             " display_name=excluded.display_name, role=excluded.role,"
             " state=excluded.state, binding=excluded.binding,"
+            " observer=excluded.observer,"
             " joined_at=CASE WHEN excluded.state='joined' THEN excluded.joined_at"
             " ELSE room_members.joined_at END",
             (room_id, member["member_ref"], member["kind"], member["display_name"],
              role, state, json.dumps(member["binding"]),
+             1 if role == "observer" else 0,
              now if state == "joined" else None))
 
     def list_rooms(self, actor: dict | None = None) -> dict:
         with self._lock:
             rows = self._db.execute(
                 "SELECT * FROM rooms WHERE archived=0 ORDER BY created_at").fetchall()
-            if actor is not None and actor["member_ref"] != HUMAN["member_ref"]:
+            if actor is not None and not self._is_human(_descriptor(actor)):
+                actor = _descriptor(actor)
                 mine = {row[0] for row in self._db.execute(
                     "SELECT room_id FROM room_members WHERE member_ref=?"
                     " AND state IN ('joined','invited')", (actor["member_ref"],))}
@@ -373,6 +628,7 @@ class RoomStore:
             return {"room": self._room_dict(room), "members": self._members(room_id)}
 
     def patch_room(self, room_id: str, *, name=None, topic=None, settings=None) -> dict:
+        """Human-owner REST only (enforced by the route)."""
         with self._lock, self._db:
             room = self._room_row(room_id)
             updates, values = [], []
@@ -405,7 +661,33 @@ class RoomStore:
                 "UPDATE room_deliveries SET state='skipped', updated_at=?"
                 " WHERE room_id=? AND state IN ('pending','dispatching')",
                 (now, room_id))
+            self._db.execute(
+                "UPDATE room_grants SET revoked_at=? WHERE room_id=?"
+                " AND revoked_at IS NULL", (now, room_id))
             return {"ok": True}
+
+    def set_paused(self, room_id: str, actor: dict, paused: bool) -> dict:
+        """Human owner only: an agent can never pause/resume itself."""
+        actor = _descriptor(actor)
+        if not self._is_human(actor):
+            raise RoomError(403, "only the human owner can pause or resume "
+                                 "agent delivery")
+        if type(paused) is not bool:
+            raise RoomError(422, "paused must be a boolean")
+        now = time.time()
+        with self._lock, self._db:
+            room = self._room_row(room_id)
+            if bool(room["agent_paused"]) == paused:
+                return {"room": self._room_dict(room)}
+            self._db.execute(
+                "UPDATE rooms SET agent_paused=?, agent_streak=? WHERE id=?",
+                (1 if paused else 0, room["agent_streak"] if paused else 0,
+                 room_id))
+            self._system(self._room_row(room_id),
+                         "人类暂停了 agent 之间的投递（消息仍记录，可用 "
+                         "room_read 查看）。" if paused else
+                         "人类恢复了 agent 之间的投递。", now=now)
+            return {"room": self._room_dict(self._room_row(room_id))}
 
     # --------------------------------------------------------------- members
     def assert_can_add(self, room_id: str, actor: dict) -> None:
@@ -413,10 +695,7 @@ class RoomStore:
         actor = _descriptor(actor)
         with self._lock:
             room = self._room_row(room_id)
-            if actor["kind"] == "ext":
-                raise RoomError(403, "external bots cannot invite others")
-            if not self._is_owner(room, actor):
-                raise RoomError(403, "only the room owner can add members")
+            self._require_role(room, actor, ("owner", "coordinator"))
             settings = checked_settings(json.loads(room["settings"] or "{}"))
             count = self._db.execute(
                 "SELECT COUNT(*) FROM room_members WHERE room_id=?"
@@ -425,27 +704,48 @@ class RoomStore:
                 raise RoomError(409, "room member limit reached")
 
     def add_member(self, room_id: str, actor: dict, target: dict, *,
-                   state: str = "invited") -> dict:
+                   state: str = "invited", role: str | None = None) -> dict:
         actor, target = _descriptor(actor), _descriptor(target)
+        if target["kind"] != "pane":
+            raise RoomError(422, "room members must be live harness panes "
+                                 "(human owner is implicit)")
+        role = role or target.get("role") or "member"
+        if role not in ROLES or role == "owner":
+            raise RoomError(422, "invited role must be coordinator, member "
+                                 "or observer")
         now = time.time()
         with self._lock, self._db:
             room = self._room_row(room_id)
-            if actor["kind"] == "ext":
-                raise RoomError(403, "external bots cannot invite others")
-            if not self._is_owner(room, actor):
-                raise RoomError(403, "only the room owner can invite members")
-            existing = self._member_row(room_id, target["member_ref"])
-            if existing and existing["state"] in ("joined", "invited") \
-                    and (existing["state"] == "joined" or state == "invited"):
-                return {"member": self._member_dict(existing)}
+            actor_role = self._require_role(room, actor, ("owner", "coordinator"))
+            if actor_role == "coordinator" and role == "coordinator":
+                raise RoomError(403, "coordinators cannot appoint coordinators; "
+                                     "ask the owner")
+            members = self._members(room_id)
+            existing = next((m for m in members
+                             if self._same_session(m, target)), None)
+            if existing and existing["state"] in ("joined", "invited"):
+                # Alias reuse: #N and %N of one pane are one member.
+                if (existing["state"] == "joined" or state == "invited"):
+                    if role != existing["role"] and actor_role == "owner" \
+                            and existing["member_ref"] != room["owner_ref"]:
+                        return self._set_role_locked(
+                            room, existing["member_ref"], role, now)
+                    return {"member": existing}
+                # invited -> joined (human manual add): fall through.
+                target = {**target, "member_ref": existing["member_ref"],
+                          "role": existing["role"]}
+                role = existing["role"]
             settings = checked_settings(json.loads(room["settings"] or "{}"))
-            count = self._db.execute(
-                "SELECT COUNT(*) FROM room_members WHERE room_id=?"
-                " AND state IN ('joined','invited')", (room_id,)).fetchone()[0]
+            count = sum(1 for m in members if m["state"] in ("joined", "invited"))
             if (not existing or existing["state"] in ("left", "removed")) \
                     and count >= settings["max_members"]:
                 raise RoomError(409, "room member limit reached")
-            role = "owner" if target["member_ref"] == room["owner_ref"] else "member"
+            if existing and existing["state"] in ("left", "removed") \
+                    and existing["member_ref"] != target["member_ref"]:
+                # Same session returning under a new ref: one canonical row.
+                self._db.execute(
+                    "DELETE FROM room_members WHERE room_id=? AND member_ref=?",
+                    (room_id, existing["member_ref"]))
             self._add_member_row(room_id, target, role=role, state=state, now=now)
             self._bump_roster(room_id)
             member = self._member_dict(self._member_row(room_id, target["member_ref"]))
@@ -454,6 +754,8 @@ class RoomStore:
                     self._room_row(room_id),
                     f"{actor['display_name']} 邀请你加入聊天室「{room['name']}」"
                     f"{('：' + room['topic']) if room['topic'] else ''}。"
+                    "owner 需为你签发 twroom_ grant 并配置到你的 MCP 环境"
+                    "（TMUXWEB_ROOM_GRANT）后，"
                     f"用 join_room(room={room_id}) 加入，"
                     f"room_members(room={room_id}) 看名册。",
                     recipients=[member], now=now)
@@ -466,6 +768,33 @@ class RoomStore:
                              now=now)
             return {"member": member}
 
+    def _set_role_locked(self, room, member_ref: str, role: str, now) -> dict:
+        self._db.execute(
+            "UPDATE room_members SET role=?, observer=? WHERE room_id=?"
+            " AND member_ref=?",
+            (role, 1 if role == "observer" else 0, room["id"], member_ref))
+        self._bump_roster(room["id"])
+        member = self._member_dict(self._member_row(room["id"], member_ref))
+        self._system(self._room_row(room["id"]),
+                     f"{member['display_name']} 的角色变更为 {role}。", now=now)
+        return {"member": member}
+
+    def set_role(self, room_id: str, actor: dict, member_ref: str,
+                 role: str) -> dict:
+        actor = _descriptor(actor)
+        if role not in ROLES or role == "owner":
+            raise RoomError(422, "role must be coordinator, member or observer")
+        now = time.time()
+        with self._lock, self._db:
+            room = self._room_row(room_id)
+            self._require_role(room, actor, ("owner",))
+            if member_ref == room["owner_ref"]:
+                raise RoomError(409, "the room owner's role cannot change")
+            row = self._member_row(room_id, member_ref)
+            if row is None or row["state"] in ("left", "removed"):
+                raise RoomError(404, "no such member")
+            return self._set_role_locked(room, member_ref, role, now)
+
     def join_room(self, room_id: str, actor: dict) -> dict:
         actor = _descriptor(actor)
         now = time.time()
@@ -474,12 +803,20 @@ class RoomStore:
             row = self._member_row(room_id, actor["member_ref"])
             if row is None or row["state"] in ("left", "removed"):
                 raise RoomError(403, "join is invite-only; ask the owner to invite you")
+            if row["kind"] in DEFERRED_KINDS:
+                raise RoomError(403, DEFERRED_DETAIL)
             if row["state"] == "joined":
                 return {"room": self._room_dict(room),
                         "member": self._member_dict(row),
                         "members": self._members(room_id)}
-            # Refresh the binding snapshot: the pane may have restarted
-            # between invite and join, and delivery must pin the live one.
+            # The pane that joins must be the pane that was invited: a
+            # rebound %N (new pid / bot_chat) cannot take the seat.
+            invited = json.loads(row["binding"] or "{}")
+            for key in ("pane_pid", "bot_chat"):
+                if invited.get(key) and actor["binding"].get(key) \
+                        and invited[key] != actor["binding"][key]:
+                    raise RoomError(403, "pane binding changed since invite; "
+                                         "ask the owner to re-invite")
             self._add_member_row(room_id, actor, role=row["role"],
                                  state="joined", now=now)
             self._bump_roster(room_id)
@@ -508,6 +845,7 @@ class RoomStore:
                 "UPDATE room_members SET state='left' WHERE room_id=? AND member_ref=?",
                 (room_id, actor["member_ref"]))
             self._skip_pending(room_id, actor["member_ref"], now)
+            self._revoke_member_grants(room_id, actor["member_ref"], now)
             self._bump_roster(room_id)
             self._system(self._room_row(room_id),
                          f"{row['display_name']} 离开了聊天室。", now=now)
@@ -518,17 +856,20 @@ class RoomStore:
         now = time.time()
         with self._lock, self._db:
             room = self._room_row(room_id)
-            if not self._is_owner(room, actor):
-                raise RoomError(403, "only the room owner can remove members")
+            actor_role = self._require_role(room, actor, ("owner", "coordinator"))
             if member_ref == room["owner_ref"]:
                 raise RoomError(409, "the room owner cannot be removed")
             row = self._member_row(room_id, member_ref)
             if row is None or row["state"] in ("left", "removed"):
                 raise RoomError(404, "no such member")
+            if actor_role == "coordinator" and row["role"] in ("owner", "coordinator"):
+                raise RoomError(403, "coordinators can only remove members "
+                                     "and observers")
             self._db.execute(
                 "UPDATE room_members SET state='removed'"
                 " WHERE room_id=? AND member_ref=?", (room_id, member_ref))
             self._skip_pending(room_id, member_ref, now)
+            self._revoke_member_grants(room_id, member_ref, now)
             self._bump_roster(room_id)
             self._system(self._room_row(room_id),
                          f"{row['display_name']} 被移出聊天室。", now=now)
@@ -538,6 +879,12 @@ class RoomStore:
         self._db.execute(
             "UPDATE room_deliveries SET state='skipped', updated_at=?"
             " WHERE room_id=? AND member_ref=? AND state='pending'",
+            (now, room_id, member_ref))
+
+    def _revoke_member_grants(self, room_id, member_ref, now):
+        self._db.execute(
+            "UPDATE room_grants SET revoked_at=? WHERE room_id=?"
+            " AND member_ref=? AND revoked_at IS NULL",
             (now, room_id, member_ref))
 
     def members(self, room_id: str, actor: dict) -> dict:
@@ -570,16 +917,16 @@ class RoomStore:
         client_msg_id = str(client_msg_id or "").strip()[:128]
         if reply_to is not None and (type(reply_to) is not int or reply_to < 1):
             raise RoomError(422, "reply_to must be a positive message seq")
-        mention_refs = []
+        raw_mentions = []
         for value in mentions or ():
             ref = str(value or "").strip()
-            if ref and ref not in mention_refs:
-                mention_refs.append(ref)
+            if ref and ref not in raw_mentions:
+                raw_mentions.append(ref)
         now = time.time()
         with self._lock, self._db:
             room = self._room_row(room_id)
             settings = checked_settings(json.loads(room["settings"] or "{}"))
-            if actor["member_ref"] == HUMAN["member_ref"]:
+            if self._is_human(actor):
                 # The human joining the conversation becomes a roster member
                 # so agents can see who else is in the room.
                 existing = self._member_row(room_id, HUMAN["member_ref"])
@@ -588,18 +935,20 @@ class RoomStore:
                                          state="joined", now=now)
                     self._bump_roster(room_id)
                     room = self._room_row(room_id)
-                kind = "human"
+                kind, actor_role = "human", "owner"
             else:
                 row = self._require_member(room, actor, joined=True)
-                if row["observer"]:
-                    raise RoomError(403, "observers cannot send")
+                actor_role = self._role(room, actor, row)
+                if actor_role == "observer":
+                    raise RoomError(403, "observers are read-only and cannot send")
                 kind = "agent"
-                # Keep the roster display/binding fresh from the live caller.
                 if row["display_name"] != actor["display_name"] or actor["binding"]:
+                    merged = {**json.loads(row["binding"] or "{}"),
+                              **actor["binding"]}
                     self._db.execute(
                         "UPDATE room_members SET display_name=?, binding=?"
                         " WHERE room_id=? AND member_ref=?",
-                        (actor["display_name"], json.dumps(actor["binding"]),
+                        (actor["display_name"], json.dumps(merged),
                          room_id, actor["member_ref"]))
             if client_msg_id:
                 prior = self._db.execute(
@@ -609,11 +958,26 @@ class RoomStore:
                 if prior:
                     return {"message": self._message_dict(prior), "duplicate": True}
             members = {m["member_ref"]: m for m in self._members(room_id)}
+            mention_all = any(ref in ("@all", "all") for ref in raw_mentions)
+            mention_refs = [ref for ref in raw_mentions
+                            if ref not in ("@all", "all")]
+            if mention_all and actor_role not in ("owner", "coordinator"):
+                raise RoomError(403, "@all is owner/coordinator only")
             for ref in mention_refs:
                 if ref == HUMAN["member_ref"]:
-                    continue  # mentioning the human never needs a roster row
+                    continue
                 if ref not in members or members[ref]["state"] != "joined":
                     raise RoomError(422, f"mentioned target is not a joined member: {ref}")
+            if mention_all:
+                mention_refs = ["@all"] + [
+                    ref for ref in mention_refs if ref != "@all"]
+            wake = bool(mention_all or mention_refs)
+            if mention_all:
+                recipients = [m for m in members.values()
+                              if m["state"] == "joined"]
+            else:
+                recipients = [members[ref] for ref in mention_refs
+                              if ref in members]
             parent = None
             if reply_to is not None:
                 parent = self._db.execute(
@@ -653,15 +1017,17 @@ class RoomStore:
                 hop = 0
             message = self._insert_message(
                 room, actor, kind, body, mentions=mention_refs,
-                reply_to=reply_to, hop=hop, client_msg_id=client_msg_id, now=now)
+                reply_to=reply_to, hop=hop, client_msg_id=client_msg_id,
+                recipients=recipients, wake=wake, now=now)
             if kind == "human":
                 self._db.execute(
                     "UPDATE rooms SET agent_streak=0, agent_paused=0 WHERE id=?",
                     (room_id,))
             elif kind == "agent":
+                # Cross-thread: every agent message counts, note or wake.
                 streak = room["agent_streak"] + 1
                 paused = bool(room["agent_paused"])
-                trip = streak > settings["agent_streak_limit"] and not paused
+                trip = streak >= settings["agent_streak_limit"] and not paused
                 self._db.execute(
                     "UPDATE rooms SET agent_streak=?, agent_paused=? WHERE id=?",
                     (streak, 1 if paused or trip else 0, room_id))
@@ -670,7 +1036,7 @@ class RoomStore:
                         self._room_row(room_id),
                         f"已连续 {settings['agent_streak_limit']} 条 agent 消息没有人类参与，"
                         "暂停 agent 之间的投递（消息仍记录，可用 room_read 查看）。"
-                        "人类在聊天室发言后恢复。", now=now)
+                        "人类在聊天室发言或恢复投递后继续。", now=now)
             self._db.execute(
                 "UPDATE room_members SET last_read_seq=MAX(last_read_seq,?)"
                 " WHERE room_id=? AND member_ref=?",
@@ -689,41 +1055,227 @@ class RoomStore:
                 "SELECT * FROM room_messages WHERE room_id=? AND seq>?"
                 " ORDER BY seq LIMIT ?", (room_id, after_seq, limit)).fetchall()
             messages = [self._message_dict(row) for row in rows]
-            if messages and actor["member_ref"] != HUMAN["member_ref"]:
+            if messages and not self._is_human(actor):
                 self._db.execute(
                     "UPDATE room_members SET last_read_seq=MAX(last_read_seq,?)"
                     " WHERE room_id=? AND member_ref=?",
                     (messages[-1]["seq"], room_id, actor["member_ref"]))
-            return {"messages": messages, "last_seq": room["last_seq"]}
+            return {"room": self._room_dict(room), "messages": messages,
+                    "last_seq": room["last_seq"]}
+
+    # ---------------------------------------------------------------- grants
+    @staticmethod
+    def _grant_dict(row, *, token: str | None = None) -> dict:
+        binding = json.loads(row["binding"] or "{}")
+        result = {"grant_id": row["id"], "room_id": row["room_id"],
+                  "member_ref": row["member_ref"],
+                  "ops": json.loads(row["ops"] or "[]"),
+                  "binding": {key: binding[key] for key in
+                              ("handle", "host", "session", "bot_chat", "provider")
+                              if binding.get(key)},
+                  "created_at": row["created_at"],
+                  "revoked_at": row["revoked_at"],
+                  "last_used_at": row["last_used_at"],
+                  "active": row["revoked_at"] is None}
+        if token is not None:
+            result["token"] = token  # returned exactly once, at issuance
+        return result
+
+    def issue_grant(self, room_id: str, member_ref: str, ops=None) -> dict:
+        """Owner issuance (route enforces human auth).  The member must
+        already be invited/joined; the grant snapshots its binding."""
+        now = time.time()
+        with self._lock, self._db:
+            room = self._room_row(room_id)
+            row = self._member_row(room_id, member_ref)
+            if row is None or row["state"] in ("left", "removed"):
+                raise RoomError(404, "grant target is not an invited/joined member")
+            if row["kind"] != "pane":
+                raise RoomError(403, DEFERRED_DETAIL)
+            binding = json.loads(row["binding"] or "{}")
+            if not (binding.get("pane_pid") or binding.get("bot_chat")
+                    or binding.get("session")):
+                raise RoomError(422, "member binding has no pane pid/session/"
+                                     "bot_chat to bind a grant to; re-invite "
+                                     "the live pane first")
+            role = self._role(room, {"member_ref": member_ref}, row)
+            if ops is None:
+                ops = ["read", "join", "leave"]
+                if role != "observer":
+                    ops.append("send")
+                if role in ("owner", "coordinator"):
+                    ops += ["invite", "remove", "resolve"]
+            if not isinstance(ops, list) or not ops or any(
+                    not isinstance(op, str) or op not in GRANT_OPS for op in ops):
+                raise RoomError(422, "ops must be a non-empty list drawn from "
+                                     + ", ".join(sorted(GRANT_OPS)))
+            ops = sorted(set(ops))
+            privileged = {"invite", "remove", "resolve", "create_harness"} & set(ops)
+            if privileged and role not in ("owner", "coordinator"):
+                raise RoomError(422, f"ops {sorted(privileged)} require the "
+                                     "owner/coordinator role")
+            if "create_room" in ops and row["state"] != "joined":
+                raise RoomError(422, "create_room op requires a joined member")
+            token = GRANT_PREFIX + secrets.token_hex(32)
+            grant_id = "grant_" + secrets.token_hex(8)
+            self._db.execute(
+                "INSERT INTO room_grants(id,room_id,member_ref,token_hash,ops,"
+                "binding,created_at) VALUES(?,?,?,?,?,?,?)",
+                (grant_id, room_id, member_ref,
+                 hashlib.sha256(token.encode()).hexdigest(),
+                 json.dumps(ops), json.dumps(binding), now))
+            stored = self._db.execute(
+                "SELECT * FROM room_grants WHERE id=?", (grant_id,)).fetchone()
+            return {"grant": self._grant_dict(stored, token=token)}
+
+    def list_grants(self, room_id: str) -> dict:
+        with self._lock:
+            self._room_row(room_id)
+            rows = self._db.execute(
+                "SELECT * FROM room_grants WHERE room_id=? ORDER BY created_at",
+                (room_id,)).fetchall()
+            return {"grants": [self._grant_dict(row) for row in rows]}
+
+    def revoke_grant(self, room_id: str, grant_id: str) -> dict:
+        now = time.time()
+        with self._lock, self._db:
+            self._room_row(room_id)
+            row = self._db.execute(
+                "SELECT * FROM room_grants WHERE id=? AND room_id=?",
+                (grant_id, room_id)).fetchone()
+            if row is None:
+                raise RoomError(404, "no such grant")
+            if row["revoked_at"] is None:
+                self._db.execute(
+                    "UPDATE room_grants SET revoked_at=? WHERE id=?",
+                    (now, grant_id))
+                row = self._db.execute(
+                    "SELECT * FROM room_grants WHERE id=?", (grant_id,)).fetchone()
+            return {"grant": self._grant_dict(row)}
+
+    def lookup_grant(self, token: str) -> dict:
+        """Resolve a twroom_ bearer to its bound identity, or raise."""
+        if not isinstance(token, str) or not re.fullmatch(
+                GRANT_PREFIX + r"[0-9a-f]{64}", token):
+            raise RoomError(401, "invalid room grant credential")
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        now = time.time()
+        with self._lock, self._db:
+            row = self._db.execute(
+                "SELECT * FROM room_grants WHERE token_hash=?", (digest,)).fetchone()
+            if row is None or row["revoked_at"] is not None:
+                raise RoomError(401, "room grant is invalid or revoked")
+            room = self._db.execute(
+                "SELECT * FROM rooms WHERE id=? AND archived=0",
+                (row["room_id"],)).fetchone()
+            if room is None:
+                raise RoomError(403, "room grant's room is archived")
+            member = self._member_row(row["room_id"], row["member_ref"])
+            if member is None or member["state"] in ("left", "removed"):
+                raise RoomError(403, "room grant's member is no longer in the room")
+            if member["kind"] != "pane":
+                raise RoomError(403, DEFERRED_DETAIL)
+            self._db.execute(
+                "UPDATE room_grants SET last_used_at=? WHERE id=?",
+                (now, row["id"]))
+            actor = self._member_dict(member)
+            return {"grant_id": row["id"], "room_id": row["room_id"],
+                    "member_ref": row["member_ref"],
+                    "ops": json.loads(row["ops"] or "[]"),
+                    "binding": json.loads(row["binding"] or "{}"),
+                    "role": self._role(room, actor, member),
+                    "state": member["state"], "actor": actor}
+
+    # ------------------------------------------- harness creation accounting
+    def harness_creations(self, room_id: str, *, grant_id: str = "",
+                          member_ref: str = "") -> int:
+        with self._lock:
+            if grant_id:
+                return self._db.execute(
+                    "SELECT COUNT(*) FROM room_harness_creations"
+                    " WHERE room_id=? AND grant_id=?",
+                    (room_id, grant_id)).fetchone()[0]
+            return self._db.execute(
+                "SELECT COUNT(*) FROM room_harness_creations"
+                " WHERE room_id=? AND grant_id='' AND member_ref=?",
+                (room_id, member_ref)).fetchone()[0]
+
+    def record_harness_creation(self, room_id: str, *, grant_id: str = "",
+                                member_ref: str, pane_ref: str, host: str,
+                                workspace: str, harness: str,
+                                idempotency_key: str = "") -> int:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT INTO room_harness_creations(room_id,grant_id,member_ref,"
+                "pane_ref,host,workspace,harness,idempotency_key,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (room_id, grant_id, member_ref, pane_ref, host, workspace,
+                 harness, idempotency_key, time.time()))
+            return self.harness_creations(room_id, grant_id=grant_id,
+                                          member_ref=member_ref)
+
+    def session_creation(self, key: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM session_idempotency WHERE key=?", (key,)).fetchone()
+            if row is None:
+                return None
+            return {"fingerprint": row["fingerprint"],
+                    "result": json.loads(row["result"]),
+                    "grant_id": row["grant_id"], "room_id": row["room_id"]}
+
+    def record_session_creation(self, key: str, fingerprint: str, result: dict,
+                                *, grant_id: str = "", room_id: str = "") -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR IGNORE INTO session_idempotency(key,fingerprint,"
+                "result,grant_id,room_id,created_at) VALUES(?,?,?,?,?,?)",
+                (key, fingerprint, json.dumps(result, default=str), grant_id, room_id,
+                 time.time()))
 
     # ------------------------------------------------------------- delivery
     def pending_batches(self, now: float | None = None) -> list[dict]:
         """Per-(room, member) FIFO heads that are due, backlog merged.
 
-        While a room's agent circuit is tripped, agent-origin deliveries
-        stay pending; human/system notices still go out (they may jump the
-        queue -- the pause notice itself must arrive).
+        Strict per-recipient FIFO: a dispatching/uncertain head stops the
+        queue (manual resolution), and a not-yet-due head blocks later
+        seqs.  While agent delivery is paused, agent rows stay pending;
+        human/system notices may still go out (the pause notice itself
+        must arrive), unless an uncertain head blocks the queue.
         """
         now = time.time() if now is None else now
         with self._lock:
             rows = self._db.execute(
                 "SELECT d.id AS delivery_id, d.room_id, d.seq, d.member_ref,"
-                " m.kind AS message_kind FROM room_deliveries d"
+                " d.state, d.next_at, m.kind AS message_kind"
+                " FROM room_deliveries d"
                 " JOIN room_messages m ON m.room_id=d.room_id AND m.seq=d.seq"
                 " JOIN rooms r ON r.id=d.room_id AND r.archived=0"
-                " WHERE d.state='pending' AND d.next_at<=?"
-                " ORDER BY d.room_id, d.member_ref, d.seq", (now,)).fetchall()
+                " WHERE d.state IN ('pending','dispatching','uncertain')"
+                " ORDER BY d.room_id, d.member_ref, d.seq").fetchall()
             groups: dict[tuple, list] = {}
             for row in rows:
                 groups.setdefault((row["room_id"], row["member_ref"]), []).append(row)
             batches = []
             for (room_id, member_ref), items in groups.items():
+                if items[0]["state"] != "pending":
+                    continue  # dispatching/uncertain head: stop, never jump
                 room = self._room_row(room_id)
                 if room["agent_paused"]:
                     items = [item for item in items
-                             if item["message_kind"] != "agent"]
+                             if item["message_kind"] != "agent"
+                             and item["next_at"] <= now]
                     if not items:
                         continue
+                else:
+                    if items[0]["next_at"] > now:
+                        continue
+                    due = []
+                    for item in items:
+                        if item["state"] != "pending" or item["next_at"] > now:
+                            break
+                        due.append(item)
+                    items = due
                 head = items[:DIGEST_LIMIT]
                 member_row = self._member_row(room_id, member_ref)
                 if member_row is None:
@@ -736,7 +1288,7 @@ class RoomStore:
                     row = self._db.execute(
                         "SELECT * FROM room_messages WHERE room_id=? AND seq=?",
                         (room_id, item["seq"])).fetchone()
-                    messages.append(self._message_dict(row))
+                    messages.append(self._message_dict(row, deliveries=False))
                 batches.append({
                     "room": self._room_dict(room), "member": member,
                     "members": self._members(room_id), "messages": messages,
@@ -764,6 +1316,17 @@ class RoomStore:
         now = time.time()
         with self._lock, self._db:
             marks = ",".join("?" * len(batch["delivery_ids"]))
+            if state == "pending":  # busy/not-ready defer: bounded backoff
+                attempts = self._db.execute(
+                    f"SELECT MAX(attempts) FROM room_deliveries"
+                    f" WHERE id IN ({marks})", batch["delivery_ids"]).fetchone()[0] or 0
+                if attempts >= MAX_DELIVERY_ATTEMPTS:
+                    state = "failed"
+                    error = (error + "; busy retry exhausted").strip("; ")
+                    delay = 0.0
+                else:
+                    delay = min(60.0, max(1.0, delay) *
+                                (2 ** min(max(attempts - 1, 0), 4)))
             self._db.execute(
                 f"UPDATE room_deliveries SET state=?, error=?, next_at=?, updated_at=?"
                 f" WHERE id IN ({marks})",
@@ -778,11 +1341,48 @@ class RoomStore:
                      batch["room"]["id"], batch["member"]["member_ref"]))
 
     def deliveries(self, room_id: str) -> list[dict]:
+        # Readable after archive too: the log is preserved for audit.
         with self._lock:
             rows = self._db.execute(
                 "SELECT * FROM room_deliveries WHERE room_id=? ORDER BY seq, member_ref",
                 (room_id,)).fetchall()
-            return [dict(row) for row in rows]
+            return [{"seq": row["seq"], **self._delivery_dict(row)} for row in rows]
+
+    def resolve_delivery(self, room_id: str, actor: dict, seq: int,
+                         member_ref: str, action: str) -> dict:
+        """Manual resolution of a stopped delivery (owner/coordinator)."""
+        actor = _descriptor(actor)
+        if action not in ("retry", "skip"):
+            raise RoomError(422, "action must be retry or skip")
+        now = time.time()
+        with self._lock, self._db:
+            room = self._room_row(room_id)
+            self._require_role(room, actor, ("owner", "coordinator"))
+            row = self._db.execute(
+                "SELECT * FROM room_deliveries WHERE room_id=? AND seq=?"
+                " AND member_ref=?", (room_id, seq, member_ref)).fetchone()
+            if row is None:
+                raise RoomError(404, "no such delivery")
+            if action == "retry" and row["state"] not in ("uncertain", "failed"):
+                raise RoomError(409, f"only uncertain/failed deliveries can be "
+                                     f"retried (state is {row['state']})")
+            if action == "skip" and row["state"] not in (
+                    "uncertain", "failed", "pending"):
+                raise RoomError(409, f"delivery in state {row['state']} cannot "
+                                     "be skipped")
+            if action == "retry":
+                self._db.execute(
+                    "UPDATE room_deliveries SET state='pending', attempts=0,"
+                    " next_at=?, error='manual retry', updated_at=?"
+                    " WHERE id=?", (now, now, row["id"]))
+            else:
+                self._db.execute(
+                    "UPDATE room_deliveries SET state='skipped',"
+                    " error='manual skip', updated_at=? WHERE id=?",
+                    (now, row["id"]))
+            fresh = self._db.execute(
+                "SELECT * FROM room_deliveries WHERE id=?", (row["id"],)).fetchone()
+            return {"delivery": {"seq": seq, **self._delivery_dict(fresh)}}
 
 
 def _clean(value: str) -> str:
@@ -792,13 +1392,14 @@ def _clean(value: str) -> str:
 def envelope(room: dict, member: dict, members: list[dict],
              messages: list[dict]) -> str:
     """The typed wake-up a member receives. Explicit reply only: the footer
-    tells the member to answer through room_send or not at all."""
+    tells the member to answer through room_send (mentioning the sender to
+    wake them) or not at all.  No secret ever rides in an envelope."""
     by_ref = {m["member_ref"]: m for m in members}
     lines = []
     if member.get("roster_seen", 0) < room["roster_version"]:
         roster = ", ".join(
             f"{m['display_name']}[{m['member_ref']}]"
-            + ("(owner)" if m["role"] == "owner" else "")
+            + (f"({m['role']})" if m["role"] != "member" else "")
             + ("(invited)" if m["state"] == "invited" else "")
             for m in members if m["state"] in ("joined", "invited"))
         lines.append(f"[成员名册 v{room['roster_version']}: {roster}]")
@@ -810,12 +1411,14 @@ def envelope(room: dict, member: dict, members: list[dict],
         lines.append(
             f"[TMUXWEB_ROOM room={room['id']} name=\"{_clean(room['name'])}\""
             f" seq={message['seq']} from={message['sender_name']}"
+            f" sender_ref={message['sender_ref']}"
             f" mentions={mentions} reply_to={reply}]")
         lines.append(message["body"])
     if len(messages) > 1:
         lines.insert(1 if lines and lines[0].startswith("[成员名册") else 0,
                      f"[积压 {len(messages)} 条聊天室消息合并投递，按 seq 顺序]")
-    lines.append(f"[回复请用 room_send(room={room['id']})，无补充不要回复]")
+    lines.append(f"[回复请用 room_send(room={room['id']}, mentions=[sender_ref]) "
+                 "唤醒对方；无 mentions 只是静默 note，不唤醒任何人；无补充不要回复]")
     return "\n".join(lines)
 
 

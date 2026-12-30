@@ -3710,8 +3710,7 @@ class TmuxWebTests(unittest.TestCase):
                           "create_session", "kill_session", "send_file", "read_agent",
                           "publish_home_card", "list_home", "remove_home_card",
                           "list_remote_hosts", "add_remote_host", "remove_remote_host",
-                          "list_rooms", "create_room", "join_room", "leave_room", "room_invite",
-                          "room_members", "room_send", "room_read", "room_create_harness",
+                          # room tools are grant-only, never on the shared list
                           "workbuddy_create_task", "workbuddy_list_tasks", "workbuddy_task"})
 
         agents = self.client.post("/mcp", json={"jsonrpc": "2.0", "id": 3, "method": "tools/call",

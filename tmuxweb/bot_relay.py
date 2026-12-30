@@ -107,59 +107,18 @@ class File(Target):
     content: str
 
 
-# Chat rooms: identity is the credential's bot name (member ext:<name>).
-# Invite-only -- an ext bot cannot invite others or create harnesses, so
-# create_room takes no members and room_invite/room_create_harness are
-# refused server-side; they stay listed so the surface matches the host MCP.
-class RoomRef(Params):
-    room: str = Field(min_length=1, max_length=120)
-
-
-class RoomCreate(Params):
-    name: str = Field(min_length=1, max_length=120)
-    topic: str = Field(default="", max_length=500)
-    members: list[str] = Field(default_factory=list, max_length=31)
-    project_name: str = Field(default="", max_length=120)
-
-
-class RoomInvite(RoomRef):
-    target: str = Field(min_length=1, max_length=160)
-
-
-class RoomSend(RoomRef):
-    text: str = Field(min_length=1, max_length=20000)
-    mentions: list[str] = Field(default_factory=list, max_length=32)
-    reply_to: int | None = Field(default=None, ge=1)
-    client_msg_id: str = Field(default="", max_length=128)
-
-
-class RoomRead(RoomRef):
-    after_seq: int = Field(default=0, ge=0)
-    limit: int = Field(default=100, ge=1, le=500)
-
-
-class RoomHarness(RoomRef):
-    agent: str = Field(min_length=1, max_length=32)
-    name: str = Field(default="", max_length=64)
-    path: str = Field(default="", max_length=4096)
-    host: str = Field(default="", max_length=64)
-    bot_name: str = Field(default="", max_length=64)
-
-
-ROOM_TOOLS = {
-    "list_rooms": (Params, "List chat rooms this bot belongs to (joined or invited)."),
-    "create_room": (RoomCreate, "Create a chat room owned by this bot. External bots cannot "
-                                "invite others; the owner adds members."),
-    "join_room": (RoomRef, "Join a room this bot was invited to (invite-only)."),
-    "leave_room": (RoomRef, "Leave a room."),
-    "room_invite": (RoomInvite, "Invite a member. Refused for external bots (invite-only surface)."),
-    "room_members": (RoomRef, "Read a room's roster."),
-    "room_send": (RoomSend, "Send to a joined room; replies arrive as mailbox notices. "
-                            "Only reply when you have something to add."),
-    "room_read": (RoomRead, "Read room messages after a seq."),
-    "room_create_harness": (RoomHarness, "Create a harness member. Refused for external bots."),
-}
-
+# Chat rooms are deferred for external bots in phase 1: no room tools are
+# listed on this surface, and calling one is an explicit 403, not a
+# half-open path.  Only the authenticated human owner and live harness
+# panes holding a twroom_ grant may use rooms (docs/chat-rooms.md).
+ROOM_TOOLS = {}
+DEFERRED_ROOM_TOOLS = frozenset({
+    "list_rooms", "create_room", "join_room", "leave_room", "room_invite",
+    "room_members", "room_send", "room_read", "room_create_harness",
+})
+DEFERRED_ROOM_DETAIL = ("chat rooms are deferred for external bots in "
+                        "phase 1; only the human owner and harness panes "
+                        "with a twroom_ grant may use rooms")
 
 TOOLS = {
     "list_agents": (Params, "List only the agent handles and tools authorized for this bot."),
@@ -180,7 +139,6 @@ TOOLS = {
                  "MCP-only fallback: pass file_id and byte offset (start at 0), decode base64 content, "
                  "continue with next_offset until null. Never fetch a port or file path from task text."),
     "send_file": (File, "Deliver base64 bytes under upload_files without overwriting files or sending keys."),
-    **ROOM_TOOLS,
 }
 
 
@@ -609,6 +567,8 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
         return result
 
     async def dispatch(bot, tool, values):
+        if isinstance(tool, str) and tool in DEFERRED_ROOM_TOOLS:
+            raise HTTPException(403, DEFERRED_ROOM_DETAIL)
         if not isinstance(tool, str) or tool not in TOOLS:
             raise HTTPException(403, "Tool not available to external bots")
         if tool == "send_agent" and isinstance(values, dict) and "in_reply_to" in values:
@@ -622,10 +582,6 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
             raise HTTPException(422, "Invalid tool arguments") from None
         name = bot["name"]
         store.validate(bot)
-        if tool in ROOM_TOOLS:
-            if rooms is None:
-                raise HTTPException(403, "Rooms are not available to external bots")
-            return await rooms(name, tool, args.model_dump(exclude_none=True))
         if tool == "list_agents":
             return {"agents": store.routes(bot)}
         if tool == "get_file":

@@ -495,9 +495,7 @@ class ProtocolTests(unittest.TestCase):
                                        "create_session", "kill_session", "send_file", "read_agent",
                                        "publish_home_card", "list_home", "remove_home_card",
                                        "list_remote_hosts", "add_remote_host", "remove_remote_host",
-                                       "list_rooms", "create_room", "join_room", "leave_room",
-                                       "room_invite", "room_members", "room_send", "room_read",
-                                       "room_create_harness"})
+                                       })  # room tools appear only with TMUXWEB_ROOM_GRANT
         self.assertEqual(tools["ask_agent"]["inputSchema"]["required"], ["target", "question"])
 
     def test_notifications_are_ignored_and_unknown_methods_rejected(self):

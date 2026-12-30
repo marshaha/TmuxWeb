@@ -13,6 +13,11 @@ Environment:
 
     TMUXWEB_URL    http://127.0.0.1:8787 by default
     TMUXWEB_TOKEN  the server's TMUX_WEB_API_TOKEN (required)
+    TMUXWEB_ROOM_GRANT  optional twroom_ room grant issued by the human
+                   owner for this pane; enables the eight room tools and
+                   grant-scoped create_session.  It is sent as a header,
+                   never in a prompt, tool argument or log.  Changing it
+                   requires an MCP reconnect (listChanged=false).
 
 Register it with the agent CLI, e.g.:
 
@@ -151,29 +156,39 @@ def project_target(name, arguments):
     return value.strip()
 
 
+# Exactly eight room tools.  Identity comes from the twroom_ grant
+# (TMUXWEB_ROOM_GRANT here, Bearer on /mcp), never from caller: caller
+# only names a target and, when supplied on a room tool, must match the
+# grant's member.  There is no room_create_harness tool: a coordinator
+# whose grant carries create_harness uses create_session, then
+# room_invite.  External bots / Muse / DSH members are deferred.
 ROOM_TOOLS = {
-    "list_rooms": "List chat rooms you belong to (joined or invited), with roster version and last seq.",
-    "create_room": ("Create a chat room you own and invite members (targets like #12, %12, host~%3, "
-                    "ext:name, muse:<session>, dsh:<session>). Invitees get a [TMUXWEB_ROOM] envelope "
-                    "and must join_room before they can send."),
-    "join_room": "Join a room you were invited to. Joining is invite-only; there is no self-invite.",
+    "list_rooms": "List the chat room your twroom_ grant is bound to (joined or invited).",
+    "create_room": ("Create a chat room you own and invite live harness panes (#12, %12, host~%3). "
+                    "Requires the create_room grant op. Invitees must join_room before sending; "
+                    "external bot / Muse / DSH members are deferred in phase 1."),
+    "join_room": "Join the room you were invited to (invite-only; your grant must be bound to it).",
     "leave_room": "Leave a room (the owner archives instead). Pending deliveries to you are dropped.",
-    "room_invite": "Invite one target into a room you own. Only the owner can invite or remove members.",
-    "room_members": "Read a room's roster: member_ref, kind, display name, role and state for every member.",
-    "room_send": ("Send a message to a joined room. The server pushes a [TMUXWEB_ROOM] envelope to the "
-                  "other joined members; replies come back the same way. Only reply when you have "
-                  "something to add -- silence ends the chain. Reuse client_msg_id on retry."),
-    "room_read": "Read room messages after a seq (pull fallback when an envelope was missed).",
-    "room_create_harness": ("Start a new harness session (agent, optional name/path/host, or bot_name for an "
-                            "internal Bot chat) and add it to a room you own as a joined member."),
+    "room_invite": ("Invite one live harness pane into a room. Owner/coordinator only; "
+                    "role may be member or observer (coordinator appointment is owner-only)."),
+    "room_members": "Read a room's roster: member_ref, kind, display name, role and state.",
+    "room_send": ("Send a message to a joined room. Wake is explicit-mention only: mentions=[member_ref] "
+                  "wakes only those members, @all (owner/coordinator only) wakes every joined "
+                  "non-observer, and no mentions is a silent note that wakes nobody. Replies are "
+                  "only ever room_send; reuse client_msg_id on retry."),
+    "room_read": "Read room messages after a seq, with per-message delivery states (pull fallback).",
 }
 
 
-def room_schemas(caller, required=False):
+def room_schemas(caller=None, required=False):
     room = {"type": "string", "minLength": 1, "maxLength": 120,
             "description": "Room id (room_...) or exact room name"}
     target = {"type": "string", "minLength": 1, "maxLength": 160,
-              "description": "Member target: #12, %12, host~%3, ext:name, muse:<session> or dsh:<session>"}
+              "description": "Live harness pane target: #12, %12 or host~%3 "
+                             "(ext:/muse:/dsh: members are deferred)"}
+    mention = {"type": "string", "minLength": 1, "maxLength": 160,
+               "description": "member_ref/handle to wake, or @all "
+                              "(owner/coordinator only)"}
     fields = {
         "list_rooms": {},
         "create_room": {
@@ -184,12 +199,14 @@ def room_schemas(caller, required=False):
         },
         "join_room": {"room": room},
         "leave_room": {"room": room},
-        "room_invite": {"room": room, "target": target},
+        "room_invite": {"room": room, "target": target,
+                        "role": {"type": "string",
+                                 "enum": ["coordinator", "member", "observer"]}},
         "room_members": {"room": room},
         "room_send": {
             "room": room,
             "text": {"type": "string", "minLength": 1, "maxLength": 20000},
-            "mentions": {"type": "array", "items": target, "maxItems": 32},
+            "mentions": {"type": "array", "items": mention, "maxItems": 32},
             "reply_to": {"type": "integer", "minimum": 1},
             "client_msg_id": {"type": "string", "maxLength": 128},
         },
@@ -198,28 +215,24 @@ def room_schemas(caller, required=False):
             "after_seq": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 500},
         },
-        "room_create_harness": {
-            "room": room,
-            "agent": {"type": "string", "minLength": 1, "maxLength": 32},
-            "name": {"type": "string", "maxLength": 64},
-            "path": {"type": "string", "maxLength": 4096},
-            "host": {"type": "string", "maxLength": 64},
-            "bot_name": {"type": "string", "maxLength": 64},
-        },
     }
     need = {
         "list_rooms": [], "create_room": ["name"], "join_room": ["room"],
         "leave_room": ["room"], "room_invite": ["room", "target"],
         "room_members": ["room"], "room_send": ["room", "text"],
-        "room_read": ["room"], "room_create_harness": ["room", "agent"],
+        "room_read": ["room"],
     }
+    # caller is accepted for compatibility but is never identity on room
+    # tools: when present it must match the grant's member.
+    room_caller = {"type": "string", "maxLength": 64, "pattern": CALLER_PATTERN,
+                   "description": "Optional; must match the twroom_ grant's "
+                                  "member. Identity comes from the grant."}
     result = []
     for name, description in ROOM_TOOLS.items():
-        properties = dict(fields[name], caller=caller)
-        required_fields = list(need[name]) + (["caller"] if required else [])
+        properties = dict(fields[name], caller=room_caller)
         result.append({"name": name, "description": description, "inputSchema": {
             "type": "object", "properties": properties,
-            "required": required_fields, "additionalProperties": False}})
+            "required": list(need[name]), "additionalProperties": False}})
     return result
 
 
@@ -409,7 +422,27 @@ class RelayTools:
         return request("/api/exec", payload, timeout=payload["timeout"] + 30)
 
     def create_session(self, arguments: dict) -> dict:
-        """Start a tmux session, optionally already running an agent."""
+        """Start a tmux session, optionally already running an agent.
+
+        With TMUXWEB_ROOM_GRANT set this is the coordinator harness path:
+        the grant rides in a header (never an argument/prompt) and the
+        server enforces the create_harness op, room harness limits and
+        no-privilege rules -- agent_args/full_access/trust_workspace and
+        bot creation are refused locally and server-side.
+        """
+        grant = os.environ.get("TMUXWEB_ROOM_GRANT") or ""
+        if grant:
+            for field in ("agent_args", "full_access", "trust_workspace",
+                          "bot_name", "inherit_skills", "inherit_mcp"):
+                if arguments.get(field):
+                    raise ValueError(
+                        f"{field} is not permitted on grant-scoped "
+                        "create_session (no arbitrary args / privilege "
+                        "escalation / automatic trust)")
+        elif any(arguments.get(field) for field in
+                 ("full_access", "trust_workspace")):
+            raise ValueError("full_access/trust_workspace are not available "
+                             "on the MCP create_session surface")
         name = self._text(arguments, "name", limit=64)
         host = self._resolve_host(str(arguments.get("host") or "localhost"))
         payload = {
@@ -418,16 +451,25 @@ class RelayTools:
             "path": str(arguments.get("path") or ""),
             "create_dir": bool(arguments.get("create_dir", True)),
         }
+        if arguments.get("bot_id"):
+            payload["bot_id"] = str(arguments["bot_id"])
+        if arguments.get("interface_mode"):
+            payload["interface_mode"] = str(arguments["interface_mode"])
+        if arguments.get("idempotency_key"):
+            payload["idempotency_key"] = str(arguments["idempotency_key"])
         agent = str(arguments.get("agent") or "").strip()
-        if agent:
-            payload["agent"] = agent
-            payload["agent_args"] = str(arguments.get("agent_args") or "")
+        if agent or payload.get("bot_id"):
+            if agent:
+                payload["agent"] = agent
+            if not grant:
+                payload["agent_args"] = str(arguments.get("agent_args") or "")
             payload["keep_open"] = bool(arguments.get("keep_open", True))
             if arguments.get("structured_chat") is True:
                 payload["structured_chat"] = True
             if arguments.get("kimi_chat") is True:
                 payload["kimi_chat"] = True
-        result = request("/api/sessions", payload, timeout=120)
+        extra = {"headers": {"X-Tmuxweb-Room-Grant": grant}} if grant else {}
+        result = request("/api/sessions", payload, timeout=120, **extra)
         session = result.get("session") or {}
         panes = result.get("panes") or []
         pane_id = panes[0].get("id") if panes else None
@@ -450,6 +492,7 @@ class RelayTools:
             "pane": pane_id,
             "number": number,
             "handle": f"#{number}" if number else pane_id,
+            "duplicate": bool(result.get("duplicate")),
         }
 
     def kill_session(self, arguments: dict) -> dict:
@@ -727,10 +770,21 @@ class RelayTools:
 
     def dispatch(self, name: str, arguments: dict) -> Any:
         if name in ROOM_TOOLS:
+            grant = os.environ.get("TMUXWEB_ROOM_GRANT") or ""
+            if not grant:
+                raise ValueError(
+                    "room tools require a twroom_ grant: the owner issues "
+                    "one per room/member and it is configured as "
+                    "TMUXWEB_ROOM_GRANT in this MCP client's environment "
+                    "(never in a prompt); reconnect the MCP client after "
+                    "configuring it (listChanged=false). The shared server "
+                    "token and caller do not authorize room tools.")
             args = {k: v for k, v in (arguments or {}).items() if k != "caller"}
-            return request("/api/relay/rooms", {
-                "tool": name, "caller": self.message_caller(arguments or {}),
-                "arguments": args})
+            payload = {"tool": name, "arguments": args}
+            if (arguments or {}).get("caller"):
+                payload["caller"] = arguments["caller"]
+            return request("/api/relay/rooms", payload,
+                           headers={"X-Tmuxweb-Room-Grant": grant})
         if name == "task_create":
             return request("/api/relay/tasks", dict(arguments, caller=self.message_caller(arguments),
                                                     require_caller=True, source="mcp"))
@@ -802,7 +856,7 @@ class RelayTools:
         return handler(arguments or {})
 
 
-def tool_schemas(*, require_project_caller=False, require_relay_caller=False, shared=True) -> list[dict]:
+def tool_schemas(*, require_project_caller=False, require_relay_caller=False, shared=True, room_grant=False) -> list[dict]:
     """The tool catalogue, shared with the server-side /mcp endpoint."""
     target = {"type": "string", "description": "pane target from list_agents, e.g. \"%12\" or \"<host_id>~%3\""}
     caller = {"type": "string", "maxLength": 64, "pattern": CALLER_PATTERN,
@@ -821,8 +875,9 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
             required.append("target")
         projects.append({"name": name, "description": description, "inputSchema": {
             "type": "object", "properties": properties, "required": required, "additionalProperties": False}})
+    if room_grant:
+        projects.extend(room_schemas())
     if shared:
-        projects.extend(room_schemas(caller, require_relay_caller))
         projects.extend(handoff_schemas(caller, require_relay_caller))
         for name, description in SHARE_TOOLS.items():
             fields = {} if name == "list_shared_chats" else {"id": {"type": "string", "pattern": "^[a-f0-9]{24}$"}}
@@ -958,7 +1013,10 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
                     "host": {"type": "string", "description": "host id or name, default localhost"},
                     "path": {"type": "string", "description": "working directory (created when missing)"},
                     "agent": {"type": "string", "description": "start this agent instead of a shell"},
-                    "agent_args": {"type": "string", "description": "extra arguments for the agent"},
+                    "agent_args": {"type": "string", "description": "extra arguments for the agent (refused on grant-scoped create_session)"},
+                    "bot_id": {"type": "string", "maxLength": 24, "description": "open a Bot chat of this existing internal Bot, bound to the new pane"},
+                    "interface_mode": {"type": "string", "enum": ["native", "structured"], "description": "one-off interface override for the new harness session"},
+                    "idempotency_key": {"type": "string", "maxLength": 128, "description": "reuse on retry: the same key returns the same pane instead of creating another session"},
                     "create_dir": {"type": "boolean", "default": True},
                     "structured_chat": {"type":"boolean", "description":"Start a local Linux Claude Code or Kimi session with live Chat callbacks."},
                     "kimi_chat": {"type":"boolean", "description":"Start a new local Linux Kimi Chat over ACP; leave agent_args empty."},
@@ -1137,7 +1195,9 @@ class MCPServer:
 
     def _tools(self) -> list[dict]:
         needs_caller = not local_relay_url() and not os.environ.get("TMUXWEB_CALLER")
-        return tool_schemas(require_project_caller=needs_caller, require_relay_caller=needs_caller)
+        return tool_schemas(require_project_caller=needs_caller,
+                            require_relay_caller=needs_caller,
+                            room_grant=bool(os.environ.get("TMUXWEB_ROOM_GRANT")))
 
     @staticmethod
     def _result(payload: object, *, is_error: bool = False) -> dict:

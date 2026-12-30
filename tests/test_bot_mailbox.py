@@ -57,8 +57,7 @@ class BotMailboxTests(unittest.TestCase):
                          {"listRequests", "readRequest", "claimRequest", "replyToRequest", "readInbox",
                           "list_agents", "send_agent", "ask_agent", "receive", "claim_request", "reply",
                           "task_create", "task_status", "send_file", "get_file", "download_artifact",
-                          "list_rooms", "create_room", "join_room", "leave_room", "room_invite",
-                          "room_members", "room_send", "room_read", "room_create_harness"})
+                          })  # rooms deferred for external bots (phase 1)
         self.assertEqual(self.owner.delete("/api/ext-bots/dot").json(), {"removed": True})
         self.assertEqual(self.bot.get("/bot/dot/api/inbox", headers={"Authorization": "Bearer " + made["token"]}).status_code, 401)
 
