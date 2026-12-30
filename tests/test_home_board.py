@@ -470,7 +470,7 @@ class HomeBoardTests(unittest.TestCase):
         self.assertIn('class="recent-pins"', page)
         self.assertIn('role="group" aria-label="已固定"', page)
         self.assertNotIn('<details class="recent-actions"', page)
-        self.assertIn("color-mix(in srgb,var(--green) 16%,transparent)", styles)
+        self.assertIn("color-mix(in srgb,var(--green) 10%,transparent)", styles)
         self.assertIn("padding:8px calc(4px + env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom)) calc(8px + env(safe-area-inset-left))", styles)
         self.assertNotIn("color-mix(in srgb,var(--accent) 9%,transparent)", styles)
         self.assertIn("overscroll-behavior:contain", styles)
