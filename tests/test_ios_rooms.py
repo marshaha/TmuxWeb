@@ -71,6 +71,15 @@ class GroupModeOrderTest(unittest.TestCase):
                        "showNewRoom"):
             self.assertIn(marker, src, marker)
 
+    def test_token_users_cannot_restore_cached_owner_rooms(self):
+        src = read(ROOT_VIEW)
+        restore = src.split('if lastSurfaceKind == "room",', 1)[1]
+        self.assertIn("guard !client.config.usesToken", restore.split("OfflineCache.cachedRooms()", 1)[0])
+        section = src.split("private var roomSection:", 1)[1].split("private func roomRow", 1)[0]
+        for token in ("client.config.usesToken ? [] : filteredRooms", "改用密码登录",
+                      ".disabled(client.config.usesToken)"):
+            self.assertIn(token, section)
+
     def test_rooms_fetch_gated_and_compared(self):
         src = read(ROOT_VIEW)
         # Segment-entry fetch + loadAux gate + Equatable
@@ -82,6 +91,14 @@ class GroupModeOrderTest(unittest.TestCase):
 
 
 class CanvasWiringTest(unittest.TestCase):
+    def test_room_and_tab_drawer_initializer(self):
+        src = read(ROOT_VIEW).split("struct PaneListView: View", 1)[1]
+        init = src.split("init(client: APIClient,", 1)[1].split("\n    }", 1)[0]
+        for arg in ("embeddedCurrentRoom", "onSelectRoomEmbedded"):
+            self.assertIn(arg + ":", init)
+            self.assertIn(f"self.{arg} = {arg}", init)
+        self.assertIn("WorkspaceTabsSync.cachedTabs(for: client)", init)
+
     def test_current_room_surface(self):
         src = read(ROOT_VIEW)
         for marker in ("@State private var currentRoom: Room?",

@@ -33,6 +33,11 @@ def main():
                 method = req.request.method
                 if method=="POST":
                     writes.append(url.path)
+                if url.path=="/api/sessions":
+                    name=req.request.post_data_json["name"]
+                    panes=[] if name=="delayed" else [dict(owner.panes[0],
+                        id="%77",pane_id="%77",host_id="localhost",pane_pid="1077",session=name)]
+                    return req.fulfill(json={"panes":panes,"session":{"session":name}})
                 if url.path=="/api/search/pane-content":
                     batch=req.request.post_data_json
                     searches.append(batch)
@@ -46,7 +51,7 @@ def main():
                         hits.append(hit)
                     return req.fulfill(json={"results":hits})
                 if url.path=="/api/hosts/localhost/agents":
-                    return req.fulfill(json={"bots":[{"id":"test","name":"测试机器人","agent":"kimi"}]})
+                    return req.fulfill(json={"agents":[{"name":"codex","path":"/mock/codex"}],"bots":[{"id":"test","name":"测试机器人","agent":"kimi"}]})
                 if url.path in ("/","/api/hosts","/api/chat/handoff","/api/chat/handoff/options") or url.path.startswith("/assets/") or url.path.endswith(("/transcript","/models","/input")):
                     response=client.request(method,url.path,params=url.query,
                         json=req.request.post_data_json if method=="POST" else None)
@@ -143,6 +148,27 @@ def main():
             expect(panel).not_to_be_visible()
             assert page.locator("#share-button + #handoff-open").count()==1
             page.locator("#handoff-open").click()
+            mode.select_option("quick")
+            page.locator("#handoff-request").fill("保留请求")
+            page.locator("#handoff-create-target").click()
+            page.keyboard.press("Escape")
+            expect(page.locator("#session-dialog")).not_to_be_visible()
+            expect(panel).to_be_visible()
+            for name in ("delayed","created"):
+                page.locator("#handoff-create-target").click()
+                page.locator("#session-name").fill(name)
+                page.locator("#session-agent").select_option("codex")
+                page.locator("#session-create").click()
+                expect(page.locator("#session-dialog")).not_to_be_visible()
+                expect(page.locator("#handoff-request")).to_have_value("保留请求")
+                if name=="delayed":
+                    expect(page.locator("#handoff-status")).to_contain_text("尚未")
+                    expect(page.locator("#handoff-target")).to_have_value("")
+                    expect(page.locator("#handoff-review")).to_be_disabled()
+                else:
+                    expect(page.locator("#handoff-target")).to_have_value("%77")
+                    expect(page.locator("#handoff-review")).to_be_enabled()
+            assert writes.count("/api/sessions")==2 and writes.count("/api/chat/handoff")==3
             mode.select_option("demand")
             page.locator("#handoff-target").select_option("%5")
             page.locator("#handoff-request").fill("检查复位")

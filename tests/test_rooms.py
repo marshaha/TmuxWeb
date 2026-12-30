@@ -653,6 +653,26 @@ class RoomAppTests(unittest.TestCase):
             self.assertFalse(is_error, invited)
             self.assertEqual(invited["member"]["state"], "invited")
 
+    def test_created_harness_reports_join_failure_without_recreating(self):
+        with tempfile.TemporaryDirectory() as directory:
+            room_id = self.make_room(members=[], settings={
+                "harness_limits": {"workspaces": [directory], "agents": ["codex"],
+                                   "max_creations": 1}})
+            url = f"/api/rooms/{room_id}/create-harness"
+            data = {"agent": "codex", "path": directory, "idempotency_key": "join-retry"}
+            installed = [{"name": "codex", "label": "Codex", "path": "/bin/codex"}]
+            with mock.patch.object(tmux_web.agent_catalog, "probe_local", return_value=installed):
+                with mock.patch.object(self.app.state.rooms, "add_member",
+                                       side_effect=rooms.RoomError(409, "room full")):
+                    failed = self.client.post(url, json=data)
+                self.assertEqual(failed.status_code, 409, failed.text)
+                self.assertIn("created but could not join", failed.json()["detail"])
+                self.assertIn("room full", failed.json()["detail"])
+                retried = self.client.post(url, json=data)
+                self.assertEqual(retried.status_code, 200, retried.text)
+                self.assertTrue(retried.json()["duplicate"])
+                self.assertEqual(len(self.tmux.created), 1)
+
     def test_rest_create_harness_human_limits(self):
         with tempfile.TemporaryDirectory() as directory:
             room_id = self.make_room(members=[], settings={

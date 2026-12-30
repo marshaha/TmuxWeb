@@ -686,6 +686,7 @@
     }
     room.members = data.members || room.members;
     room.detailAt = Date.now();
+    el('room-send').disabled = false;
     renderMembers();
     paintComposerHint();
   }
@@ -742,6 +743,8 @@
     el('room-grant-ops').hidden = true;
     el('room-grants').replaceChildren();
     input.value = drafts.get(instance.id) || '';
+    el('room-send').disabled = true;
+    el('room-composer-hint').textContent = '正在读取成员…';
     paintReply();
     messagesEl.replaceChildren(element('p', '正在读取消息…', 'room-empty'));
     chatStatus.textContent = '';
@@ -816,6 +819,9 @@
   async function sendMessage(retry) {
     const room = open;
     if (!room) return;
+    // Sending before the roster arrives would turn an explicit
+    // mention into a silent note. Keep the draft intact instead.
+    if (!room.detailAt) { paintComposerHint(); return; }
     const text = retry ? retry.body : input.value.trim();
     if (!text) return;
     const message = retry || {seq: null, room_id: room.id, sender_ref: 'me',
@@ -860,6 +866,7 @@
   function paintComposerHint() {
     const hint = el('room-composer-hint');
     if (!open) { hint.textContent = ''; return; }
+    if (!open.detailAt) { hint.textContent = '正在读取成员…'; return; }
     const mentions = mentionsIn(input.value);
     if (!mentions.length)
       hint.textContent = '@成员唤醒，无 @ 为静默记录（note，不唤醒任何成员）。';

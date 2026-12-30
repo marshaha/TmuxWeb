@@ -50,6 +50,7 @@ struct NewSessionView: View {
     init(api: APIClient, hosts: [Host],
          initialHostId: String? = nil, initialPath: String = "",
          anchorPane: Pane? = nil, anchorSession: String? = nil,
+         requireAgent: Bool = false,
          onCreated: ((String?) -> Void)? = nil) {
         self.api = api
         // Chat-host rows (Muse groups, the dsh gateway) are
@@ -62,6 +63,7 @@ struct NewSessionView: View {
         self.hosts = tmuxHosts
         self.anchorPane = anchorPane
         self.anchorSession = anchorSession
+        self.requireAgent = requireAgent
         self.onCreated = onCreated
         let initial = initialHostId.flatMap { wanted in
             tmuxHosts.contains(where: { $0.id == wanted })

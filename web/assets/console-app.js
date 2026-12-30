@@ -2021,7 +2021,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(!button)return;
     // An open/dismiss click is the activation the settle
     // reveal exists for; record it before any flush.
-    if(button.dataset.open || button.dataset.dismiss)
+    if(tabGestureHold && (button.dataset.open || button.dataset.dismiss))
       tabGestureActivated=true;
     // Keyboard/programmatic activation has no pointer target to
     // stabilize: reorder and reveal immediately.
@@ -3393,6 +3393,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     $('session-name').focus();}
   let launchingPane=null;
   async function submitSessionForm(){const hostId=state.sessionHost||'localhost';const anchor=$('session-dialog').dataset.anchor;
+    const handoffCb=state.handoffCreate;
     const botChoice=$('session-bot').value;
     const name=$('session-name').value.trim()||((anchor || botChoice)?($('session-agent').value||'shell'):'');
     if(!name){$('session-status').textContent='请填写会话名称';return;}
@@ -3415,7 +3416,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
           ?$('session-kimi-chat').value:'',
         structured_chat:false})});
       state.treeOpen.add(hostId);if(result.session&&result.session.session)state.treeOpen.add(`${hostId}/${result.session.session}`);
-      const handoffCb=state.handoffCreate;state.handoffCreate=null;
+      if(handoffCb && handoffCb!==state.handoffCreate)return;
+      state.handoffCreate=null;
       $('session-dialog').close();
       const fresh=result.panes?.[0];
       const host=state.hosts.find(item=>item.id===hostId);
@@ -7472,12 +7474,13 @@ import {marked} from '/assets/marked.esm.js?v=1';
       }
     },
     closeMenu:()=>openModelMenu(false), toast,
+    sourceHost:()=>state.panes.find(p=>p.id===state.selected)?.host_id,
     hosts:()=>state.hosts.filter(h=>h.kind!=='chat'&&!isMuseHost(h)&&!isWorkBuddyHost(h))
       .map(h=>({id:h.id,name:h.name||h.id})),
     createSession:(hostId,cb)=>{state.handoffCreate=cb;
       const host=state.hosts.find(h=>h.id===hostId);
-      const first=(host?.panes||[])[0];
-      openSessionDialog(hostId,first?.path||'');}
+      const source=(host?.panes||[]).find(p=>p.id===state.selected);
+      openSessionDialog(hostId,source?.path||'');}
   });
   $('model-toggle').onclick=()=>{if(harnessPane(state.selected)&&!selectedCaps().model_switch)return;const open=$('model-menu').hidden;openModelMenu(open);if(open)loadPaneModels(state.selected);};$('model-filter').oninput=event=>filterModels(event.target.value);document.addEventListener('click',event=>{if($('model-menu').hidden)return;const wrap=$('model-pick-wrap');if(!wrap.contains(event.target))openModelMenu(false);});document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('model-menu').hidden)openModelMenu(false);});$('route-switch').onclick=cycleRoute;paintRoute(currentRoute());window.addEventListener('tmux-route-change',()=>paintRoute(currentRoute()));$('pane-close').onclick=()=>openPaneCloseDialog();$('pane-close-cancel').onclick=()=>$('pane-close-dialog').close();$('pane-close-confirm').onclick=()=>closeSelectedPane();$('refresh').onclick=()=>{if(state.selected&&state.mode==='chat')refreshTranscript(state.selected,{force:true,refresh:true});loadPanes(true);};$('menu').onclick=openSidebar;$('sidebar-close').onclick=closeSidebar;$('drawer-backdrop').onclick=closeSidebar;$('chat-mode').onclick=()=>setMode('chat');$('terminal-mode-button').onclick=()=>setMode('terminal');$('fullscreen').onclick=toggleFullscreen;$('share-button').onclick=()=>{$('share-result').textContent='';$('share-slug').value=`share-${Date.now().toString(36)}`;$('share-allow-input').checked=true;$('share-allow-model').checked=false;$('share-allow-model').disabled=!selectedCaps().model_switch;$('share-allow-terminal').disabled=!selectedCaps().terminal;$('share-allow-terminal').checked=false;$('share-dialog').showModal();};$('share-cancel').onclick=()=>$('share-dialog').close();$('share-form').onsubmit=createShare;document.addEventListener('fullscreenchange',syncFullscreen);document.addEventListener('visibilitychange',()=>{
     clearTimeout(state.hiddenTimer);

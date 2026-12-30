@@ -51,6 +51,7 @@ struct HandoffView: View {
     @State private var copied = false
     @State private var hosts: [Host] = []
     @State private var showNewSession = false
+    @State private var createdTargetIntent: UUID?
 
     init(api: APIClient, sourcePane: Pane, panes: [Pane]) {
         self.api = api
@@ -326,7 +327,13 @@ struct HandoffView: View {
                            initialHostId: sourcePane.hostId,
                            initialPath: sourcePane.path ?? "$HOME/workspace",
                            requireAgent: true) { newId in
-                Task { await adoptCreatedTarget(newId) }
+                let intent = UUID()
+                createdTargetIntent = intent
+                consent = false
+                targetId = ""
+                targetSearch = ""
+                invalidatePlan()
+                Task { await adoptCreatedTarget(newId, intent: intent) }
             }
         }
         .task {
@@ -447,6 +454,7 @@ struct HandoffView: View {
         // a no-match search must not preview to a hidden pane.
         .onChange(of: search.wrappedValue) { _, query in
             let matches = filtered(rows, search: query)
+            if title == "目标会话", createdTargetIntent != nil, selection.wrappedValue.isEmpty { return }
             if !matches.contains(where: {
                 $0.id == selection.wrappedValue
             }) {
@@ -579,7 +587,7 @@ struct HandoffView: View {
             let fresh = fetched.flatMap { $0.panes ?? [] }
             if !fresh.isEmpty {
                 panes = fresh
-                if !targets.contains(where: { $0.id == targetId }) {
+                if createdTargetIntent == nil && !targets.contains(where: { $0.id == targetId }) {
                     targetId = targets.first?.id ?? ""
                 }
                 if !compressors.contains(where: { $0.id == compressorId }) {
@@ -599,16 +607,21 @@ struct HandoffView: View {
     /// New-session target: refresh until the created pane is
     /// listed, then select it (never auto-submit; preview is
     /// voided and consent withdrawn by the target change).
-    private func adoptCreatedTarget(_ newId: String?) async {
+    private func adoptCreatedTarget(_ newId: String?, intent: UUID) async {
         for _ in 0..<6 {
+            guard createdTargetIntent == intent, targetId.isEmpty, !Task.isCancelled else { return }
             await refreshPanesAndBotNames()
+            guard createdTargetIntent == intent, targetId.isEmpty, !Task.isCancelled else { return }
             if let newId, targets.contains(where: { $0.id == newId }) {
+                guard targetSearch.isEmpty else { return }
                 targetId = newId
+                createdTargetIntent = nil
                 notice = "已新建目标会话，核对后点预览交接。"
                 return
             }
             try? await Task.sleep(nanoseconds: 700_000_000)
         }
+        guard createdTargetIntent == intent, targetId.isEmpty else { return }
         notice = "新建会话尚未出现在列表，请搜索选择。"
     }
 

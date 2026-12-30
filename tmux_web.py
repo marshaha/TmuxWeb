@@ -14236,7 +14236,7 @@ def create_app(
                                   role=str(args.get("role") or "member"))
         except HTTPException as exc:
             raise HTTPException(
-                exc.status,
+                exc.status_code,
                 f"harness pane {pane['id']} was created but could not join "
                 f"the room: {exc.detail}") from exc
         detail = await room_op(room_store.get_room, room_id, room_mod.HUMAN)

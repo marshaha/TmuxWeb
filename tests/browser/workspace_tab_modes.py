@@ -307,7 +307,9 @@ def main():
                     assert swiped < start - 40, (width, start, swiped)
                     page.wait_for_timeout(750)
                     settled, _ = scroll_state()
-                    assert abs(settled - swiped) <= 2, \
+                    # Native inertia can continue towards older tabs.
+                    # A forced reveal jumps in the opposite direction.
+                    assert settled <= swiped + 2, \
                         (width, start, swiped, settled)
                     mode(page, "%7", "chat")
                     # Mouse drag across tabs activates nothing and

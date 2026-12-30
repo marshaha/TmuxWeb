@@ -1390,6 +1390,10 @@ struct MainTabView: View {
             return
         }
         if lastSurfaceKind == "room", !lastOpenedRoomId.isEmpty {
+            guard !client.config.usesToken else {
+                sidebarOpen = true
+                return
+            }
             // Cached list paints the restore even before the
             // network answers; a vanished room (archived on
             // another client) falls through to the sidebar.
@@ -1561,16 +1565,20 @@ struct PaneListView: View {
     init(client: APIClient,
          embeddedCurrent: Pane? = nil,
          embeddedCurrentChat: DSHSession? = nil,
+         embeddedCurrentRoom: Room? = nil,
          sidebarVisible: Bool = false,
          onSelectEmbedded: ((Pane) -> Void)? = nil,
          onSelectChatEmbedded: ((DSHSession) -> Void)? = nil,
+         onSelectRoomEmbedded: ((Room) -> Void)? = nil,
          onCloseEmbedded: (() -> Void)? = nil) {
         self.client = client
         self.embeddedCurrent = embeddedCurrent
         self.embeddedCurrentChat = embeddedCurrentChat
+        self.embeddedCurrentRoom = embeddedCurrentRoom
         self.sidebarVisible = sidebarVisible
         self.onSelectEmbedded = onSelectEmbedded
         self.onSelectChatEmbedded = onSelectChatEmbedded
+        self.onSelectRoomEmbedded = onSelectRoomEmbedded
         self.onCloseEmbedded = onCloseEmbedded
         _tabs = State(initialValue:
             WorkspaceTabsSync.cachedTabs(for: client))
@@ -3356,9 +3364,14 @@ struct PaneListView: View {
 
     @ViewBuilder
     private var roomSection: some View {
-        let list = filteredRooms
+        let list = client.config.usesToken ? [] : filteredRooms
         Section {
-            if list.isEmpty {
+            if client.config.usesToken {
+                Text("聊天室需要宿主权限。请在服务器设置中改用密码登录。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if list.isEmpty {
                 Text(search.isEmpty
                      ? "暂无聊天室，点右上角新建"
                      : "没有匹配的聊天室")
@@ -3387,6 +3400,7 @@ struct PaneListView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("新建聊天室")
+                .disabled(client.config.usesToken)
             }
         }
     }
@@ -5699,6 +5713,7 @@ struct PaneListView: View {
     /// change (Room is Equatable), so an idle 20s sweep
     /// never re-renders the sidebar.
     private func loadRooms() async {
+        guard !client.config.usesToken else { return }
         if let fresh = try? await client.rooms(), fresh != rooms {
             rooms = fresh
         }

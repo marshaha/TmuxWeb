@@ -1,9 +1,10 @@
 /* Only explicit confirmation may deliver a previewed context to a new harness. */
-window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMenu,toast,hosts,createSession}) {
+window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMenu,toast,hosts,sourceHost,createSession}) {
   const el = name => document.getElementById('handoff-'+name);
   const dialog = el('dialog'), request = el('request'), download=el('download');
   const preview = el('preview'), status = el('status'), review = el('review'), confirm = el('confirm');
   const mode=el('mode'), provider=el('provider'), consent=el('consent');
+  let createdTarget=null;
   let source, plan, epoch = 0, opening=0, models=[], rows=[], names=new Map();
   // Both pickers and the sidebar use the same cancellable metadata + content search.
   function picker(id,title){
@@ -44,6 +45,7 @@ window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMe
       signature=next;
       select.replaceChildren(...options.map(([value,text])=>new Option(text,value)));
       if(previous&&matches.has(previous))select.value=previous;
+      else if(id==='target'&&createdTarget!==null)select.selectedIndex=-1;
       else if(options[0][0])select.value=options[0][0]; // listbox has no implicit first selection
       if(previous!==select.value)changed();
     }
@@ -62,7 +64,7 @@ window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMe
     search.oninput=event=>{if(!event.isComposing)onInput();};
     search.oncompositionend=onInput;
     search.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();select.focus();}};
-    select.onchange=changed;
+    select.onchange=()=>{if(id==='target')createdTarget=null;changed();};
     return {filter,search,select,stop,clear(){stop();signature=null;search.value='';select.replaceChildren();}};
   }
   const destination=picker('target','目标会话'),target=destination.select;
@@ -80,17 +82,24 @@ window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMe
   el('target-row').append(createRow);
   createBtn.onclick=()=>{
     if(!createSession||plan)return;
-    const kept={request:request.value,mode:mode.value,provider:provider.value};
+    const opened=opening;
     createSession(hostPick.value||'localhost',newId=>{
-      rows=targets().filter(p=>p.id!==source);
-      destination.clear();destination.filter();
-      request.value=kept.request;mode.value=kept.mode;
-      if(kept.provider)provider.value=kept.provider;
+      if(opened!==opening||!dialog.open||selected()!==source)return;
       consent.checked=false;
-      if(newId&&rows.some(r=>r.id===newId))target.value=newId;
-      reset();
-      status.textContent=newId&&target.value===newId
-        ?'已新建目标会话，核对后点预览交接。':'新建会话尚未出现在列表，请搜索选择。';
+      const intent=createdTarget={};
+      destination.clear();
+      function adopt(attempt){
+        if(createdTarget!==intent||opened!==opening||!dialog.open||selected()!==source||plan)return;
+        rows=targets().filter(p=>p.id!==source);
+        destination.filter();
+        if(newId&&rows.some(r=>r.id===newId)&&!destination.search.value)target.value=newId;
+        worker.filter();
+        reset();
+        if(newId&&target.value===newId){createdTarget=null;status.textContent='已新建目标会话，核对后点预览交接。';return;}
+        if(newId&&attempt<5)setTimeout(()=>adopt(attempt+1),800);
+        status.textContent='新建会话尚未出现在列表，请搜索选择。';
+      }
+      adopt(0);
     });
   };
   const worker=picker('compressor','压缩会话'),compressor=worker.select;
@@ -152,13 +161,14 @@ window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMe
   el('open').onclick = () => {
     if(window.TmuxShare||!selected())return;
     closeMenu();
-    source = selected();
+    source = selected();createdTarget=null;
     const opened=++opening;
     for(const field of fields)field.disabled=false;
     models=[];provider.replaceChildren();mode.value='smart';consent.checked=false;
     el('manage').open=false;showAccess([]);
     rows=targets().filter(p=>p.id!==source);names=new Map();
     hostPick.replaceChildren(...(hosts?hosts():[]).map(h=>new Option(h.name||h.id,h.id)));
+    if([...hostPick.options].some(o=>o.value===sourceHost?.()))hostPick.value=sourceHost();
     if(!hostPick.options.length)hostPick.add(new Option('localhost','localhost'));
     destination.clear();worker.clear();destination.filter();
     const botHosts=rows.filter(r=>r.bot).map(r=>r.hostId);

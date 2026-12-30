@@ -123,8 +123,11 @@ def main():
                     f'.room-row[data-room="{room_id}"]').click()
                 expect(page.locator("#room-overlay")).to_be_visible()
                 # Bounded latest page reaches the tail of 620+ rows.
-                expect(page.locator(".room-message").last).to_contain_text(
-                    "已提交")
+                # The shared fixture appends mentions and system messages
+                # at each width. Check the seeded delivery by sequence.
+                expect(page.locator(
+                    f'.room-message[data-key="seq:{mention_seq}"]'
+                )).to_contain_text("已提交")
                 expect(page.locator("#room-messages")).to_contain_text(
                     "请看一下")
                 assert queries and "latest=1" in queries[0], queries
@@ -146,21 +149,25 @@ def main():
                 expect(page.locator("#room-input")).to_have_value("REST 草稿")
                 page.locator("#room-input").fill("")
                 # Exact mention: @%40 wakes %40 only.
-                page.locator("#room-input").fill("@%40 精确提及")
+                expect(page.locator("#room-send")).to_be_enabled()
+                mention = f"精确提及 {width}px"
+                page.locator("#room-input").fill("@%40 " + mention)
                 expect(page.locator("#room-composer-hint")
                        ).not_to_contain_text("codex")
                 page.locator("#room-input").press("Enter")
-                expect(page.locator(".room-message").last).to_contain_text(
-                    "精确提及")
+                # Let Playwright process the intercepted POST before
+                # waiting on the fake transport, not just the optimistic row.
+                expect(page.locator('.room-message[data-key^="seq:"]').last
+                       ).to_contain_text(mention)
                 deadline = time.time() + 15
                 while time.time() < deadline:
-                    if any(pane == "%40" and "精确提及" in text
+                    if any(pane == "%40" and mention in text
                            for pane, text, _s in tmux.sent):
                         break
                     time.sleep(0.1)
-                assert any(pane == "%40" and "精确提及" in text
+                assert any(pane == "%40" and mention in text
                            for pane, text, _s in tmux.sent), tmux.sent
-                assert not any(pane == "%4" and "精确提及" in text
+                assert not any(pane == "%4" and mention in text
                                for pane, text, _s in tmux.sent), tmux.sent
 
                 if width == 1440:
