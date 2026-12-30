@@ -844,8 +844,9 @@ class TmuxBackend:
             raise
         return {"session": name, "killed": True}
 
-    def list_panes(self) -> list[dict]:
-        format_string = FIELD_SEPARATOR.join([
+    @staticmethod
+    def _pane_format() -> str:
+        return FIELD_SEPARATOR.join([
             "#{pane_id}", "#{session_name}:#{window_index}.#{pane_index}",
             "#{session_name}", "#{window_index}", "#{window_name}", "#{pane_index}",
             "#{pane_current_command}", HARNESS_TITLE_FORMAT, "#{pane_current_path}",
@@ -853,57 +854,96 @@ class TmuxBackend:
             "#{pane_pid}", "#{@tmuxweb_status}", "#{@tmuxweb_name}", "#{@tmuxweb_bot_chat}", "#{@tmuxweb_sleep}",
             "#{@tmuxweb_hermes_gateway}",
         ])
-        raw = self._run("list-panes", "-a", "-F", format_string)
-        panes = []
-        for line in raw.splitlines():
-            fields = line.split(FIELD_SEPARATOR)
-            if len(fields) not in (12, 13, 14, 15, 16, 17, 18, 19):
-                continue
-            pane_id, target, session, window, window_name, index, command, title, path, active, width, height = fields[:12]
-            activity = fields[12] if len(fields) > 12 else ""
-            pane_pid = fields[13] if len(fields) > 13 else ""
-            pane = {
-                "id": pane_id,
-                "host_id": "localhost",
-                "target": target,
-                "session": session,
-                "window": window,
-                "window_name": window_name,
-                "index": index,
-                "command": command,
-                "title": title,
-                "path": path,
-                "active": active == "1",
-                "activity": int(activity) if str(activity).isdigit() else 0,
-                "width": int(width),
-                "height": int(height),
-            }
-            if len(fields) >= 15 and script_report(fields[14], pane_pid):
-                pane["script_signal"] = fields[14]
-            if len(fields) >= 17 and fields[16]:
-                pane["bot_chat"] = fields[16]
-            if len(fields) >= 16 and fields[15].strip():
-                # 用户给这段对话起的名字：pane_title 会被程序不停覆盖，窗口名和
-                # 侧栏共用，所以单独放一个 pane option
-                pane["custom_name"] = fields[15].strip()
-            if len(fields) == 19 and fields[18]:
-                pane["hermes_gateway"] = fields[18]
-            if len(fields) >= 18:
-                owner, sep, sid = fields[17].partition("/")
-                if sep and owner in providers.names() and (not sid or sleep_owner.SESSION.fullmatch(sid)):
-                    pane["sleep_owner"] = owner
-                    if sid:
-                        pane["sleep_session"] = sid
-            if pane_pid:
-                # lets transcript() skip its own display-message lookup;
-                # older output without the field keeps the old dict shape
-                pane["pane_pid"] = pane_pid
-            panes.append(pane)
-        table = local_process_table()
+
+    @staticmethod
+    def _parse_pane_line(line: str) -> dict | None:
+        fields = line.split(FIELD_SEPARATOR)
+        if len(fields) not in (12, 13, 14, 15, 16, 17, 18, 19):
+            return None
+        pane_id, target, session, window, window_name, index, command, title, path, active, width, height = fields[:12]
+        activity = fields[12] if len(fields) > 12 else ""
+        pane_pid = fields[13] if len(fields) > 13 else ""
+        pane = {
+            "id": pane_id,
+            "host_id": "localhost",
+            "target": target,
+            "session": session,
+            "window": window,
+            "window_name": window_name,
+            "index": index,
+            "command": command,
+            "title": title,
+            "path": path,
+            "active": active == "1",
+            "activity": int(activity) if str(activity).isdigit() else 0,
+            "width": int(width),
+            "height": int(height),
+        }
+        if len(fields) >= 15 and script_report(fields[14], pane_pid):
+            pane["script_signal"] = fields[14]
+        if len(fields) >= 17 and fields[16]:
+            pane["bot_chat"] = fields[16]
+        if len(fields) >= 16 and fields[15].strip():
+            # 用户给这段对话起的名字：pane_title 会被程序不停覆盖，窗口名和
+            # 侧栏共用，所以单独放一个 pane option
+            pane["custom_name"] = fields[15].strip()
+        if len(fields) == 19 and fields[18]:
+            pane["hermes_gateway"] = fields[18]
+        if len(fields) >= 18:
+            owner, sep, sid = fields[17].partition("/")
+            if sep and owner in providers.names() and (not sid or sleep_owner.SESSION.fullmatch(sid)):
+                pane["sleep_owner"] = owner
+                if sid:
+                    pane["sleep_session"] = sid
+        if pane_pid:
+            # lets transcript() skip its own display-message lookup;
+            # older output without the field keeps the old dict shape
+            pane["pane_pid"] = pane_pid
+        return pane
+
+    @staticmethod
+    def _with_provider(pane: dict, table_cache: dict) -> dict:
+        """Resolve one pane's provider, fetching the process table lazily.
+
+        ``table_cache`` is shared across a listing so ``ps`` (and its dict
+        copy) is paid at most once, and only when some pane's foreground
+        command does not already name its agent. The verdict is identical
+        to the old eager path: agy IPC first, then the sleep owner, then
+        command/tree detection.
+        """
+        if chat_ipc.available(pane.get("pane_pid"), "agy"):
+            pane["provider"] = "agy"
+        elif pane.get("sleep_owner"):
+            pane["provider"] = pane["sleep_owner"]
+        elif provider := transcript_reader.provider_for_command(pane.get("command")):
+            pane["provider"] = provider
+        else:
+            if "table" not in table_cache:
+                table_cache["table"] = local_process_table()
+            pane["provider"] = transcript_reader.provider_for_pane(pane, table_cache["table"])
+        return pane
+
+    def list_panes(self) -> list[dict]:
+        raw = self._run("list-panes", "-a", "-F", self._pane_format())
+        panes = [pane for line in raw.splitlines()
+                 if (pane := self._parse_pane_line(line)) is not None]
+        table_cache: dict = {}
         for pane in panes:
-            pane["provider"] = ("agy" if chat_ipc.available(pane.get("pane_pid"), "agy") else
-                                pane.get("sleep_owner") or transcript_reader.provider_for_pane(pane, table))
+            self._with_provider(pane, table_cache)
         return panes
+
+    def chat_pane(self, pane_id: str) -> dict:
+        """One live pane via display-message, the local twin of the remote
+        SSHRunner.chat_pane: the transcript poll validates a single pane
+        generation (id + pane_pid + provider/custom_name) without listing
+        every pane and resolving every provider on each unchanged poll."""
+        if not PANE_RE.fullmatch(pane_id):
+            raise TmuxError("invalid pane id")
+        raw = self._run("display-message", "-p", "-t", pane_id, self._pane_format())
+        pane = self._parse_pane_line(raw.splitlines()[0]) if raw.splitlines() else None
+        if pane is None or pane["id"] != pane_id:
+            raise TmuxError("pane not found")
+        return self._with_provider(pane, {})
 
     def validate_pane(self, pane_id: str) -> dict:
         if not PANE_RE.fullmatch(pane_id):
@@ -3233,6 +3273,10 @@ def create_app(
                 pane = transport.chat_pane(actual)
             except KeyError as exc:
                 raise HTTPException(404, "remote pane not found") from exc
+            except TmuxError as exc:
+                # The local backend's single-pane lookup: a missing pane is
+                # the same 404 pane_or_404 used to answer, not a 503.
+                raise HTTPException(404, str(exc)) from exc
             except (RuntimeError, OSError) as exc:
                 raise HTTPException(503, str(exc)) from exc
         else:
@@ -8806,6 +8850,13 @@ def create_app(
         finished) since, which only the session file knows. A cached waiting
         must never be served stale, or the poll interval decays to 10s while
         a long task is still silently running.
+
+        The verdict is read from the very file whose stat gates this stub
+        (``hit["path"]``), not re-resolved from cwd/title: resolution scans
+        every session in the project dir (title search reads candidate
+        files) and can even land on a sibling session in the same cwd,
+        while the tail classify on the known file is one bounded read and
+        still applies the stale-busy flip.
         """
         if hit.get("shared_codex"):
             return hit["waiting"], hit.get("waiting_since")
@@ -8813,7 +8864,11 @@ def create_app(
         if not waiting:
             provider = (pane.get("provider")
                         or transcript_reader.provider_for_command(pane.get("command")) or "")
-            waiting = agent_busy(provider, pane)
+            try:
+                waiting = bool(provider) and agent_status.status_for_file(
+                    provider, hit["path"]) == agent_status.BUSY
+            except Exception:  # noqa: BLE001 - a failed probe must not fail the stub
+                waiting = False
         return bool(waiting), (hit.get("last_user_ts") if waiting else None)
 
     def unchanged_stub(pane: dict, hit: dict, signature: str, long_poll: bool = False,

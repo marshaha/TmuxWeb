@@ -596,12 +596,30 @@ class ChatReadTimeoutTests(unittest.TestCase):
         with mock.patch.object(runner, "run", return_value=ok) as run:
             self.assertEqual(runner.chat_pane("%38")["provider"], "kimi")
             self.assertIn("display-message -p -t %38", run.call_args.args[0])
-            self.assertNotIn("ps -A", run.call_args.args[0])
+            # ps rides the same round trip but only runs when the command
+            # field names no known agent; kimi is a known prefix.
+            self.assertIn("kimi*|", run.call_args.args[0])
+            self.assertEqual(run.call_count, 1)
             with self.assertRaises(KeyError):
                 runner.chat_pane("%1")
             with self.assertRaises(ValueError):
                 runner.chat_pane("bad")
             self.assertEqual(run.call_count, 2)
+
+    def test_chat_metadata_shell_wrapped_agent_resolves_in_one_round_trip(self):
+        runner = SSHRunner({"id": "a" * 16})
+        fields = ["%38", "s:0.0", "s", "0", "w", "0", "zsh", "t", "/tmp",
+                  "1", "80", "24", "1700000000", "4242", "", "my name", "", "", ""]
+        line = remote_hosts.FIELD_SEPARATOR.join(fields)
+        payload = (line + "\n\n" + remote_hosts.PROCESS_TABLE_MARK +
+                   "\n4242 1 -zsh\n4243 4242 claude --resume abc\n9999 1 /usr/libexec/other\n")
+        ok = subprocess.CompletedProcess([], 0, stdout=payload.encode(), stderr=b"")
+        with mock.patch.object(runner, "run", return_value=ok) as run:
+            pane = runner.chat_pane("%38")
+        self.assertEqual(run.call_count, 1, "provider lookup must not cost a second round trip")
+        self.assertEqual(pane["provider"], "claude")
+        self.assertEqual(pane["custom_name"], "my name")
+        self.assertEqual(pane["pane_pid"], "4242")
 
 
 class AgentTransportTests(unittest.TestCase, _UvicornServer):
