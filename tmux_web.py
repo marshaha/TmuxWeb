@@ -3943,7 +3943,25 @@ def create_app(
                             # cache and close to the 25s home-entry TTL. ?refresh=1
                             # and per-host refresh still force a re-probe.
                             "ttl": float(os.environ.get("TMUX_WEB_HOSTS_TTL", "30")),
+                            # Bumped on every snapshot write (full sweep,
+                            # single-host refresh, created-pane publish), so
+                            # the merged-body cache below can tell a pane/host
+                            # change from a mere chat_sessions drift.
+                            "revision": 0,
                             "task": None}
+    # Rendered /api/hosts body (snapshot + chat_sessions merged), reused
+    # only to answer If-None-Match revalidations inside a short window, so
+    # a burst of polling readers (web + iOS + tabs in the same moment)
+    # pays the provider merge, JSON render and gzip once. A plain GET and
+    # ?refresh=1 always merge fresh: chat_sessions freshness is unchanged
+    # for them, and pane/host changes bump the snapshot revision and miss
+    # at once. Only a revalidating client can see chat_sessions lag, by at
+    # most this TTL — well inside the freshness providers already have
+    # (dsh serves an 8s catalog cache, the snapshot itself is 30s, clients
+    # poll every 20s) — and past the window the ETag revalidates byte for
+    # byte against a fresh merge.
+    hosts_merged: dict = {"revision": -1, "at": 0.0, "body": b"", "etag": "",
+                          "ttl": float(os.environ.get("TMUX_WEB_HOSTS_MERGED_TTL", "2"))}
     relay_log: deque[dict] = deque(maxlen=100)
     relay_locks: dict[str, asyncio.Lock] = {}
     relay_late_watchers: set[asyncio.Task] = set()
@@ -6579,8 +6597,12 @@ def create_app(
         latest = hosts_snapshot["value"] or payload
         if any(h["id"] == host_id and h is not target for h in latest["hosts"]):
             return latest  # A create or another refresh superseded this probe.
-        fresh = {"hosts": [row if h["id"] == host_id else h for h in latest["hosts"]]}
+        # Number and alias at snapshot-write time: a cache hit must not
+        # re-scan every pane (ensure_numbers + fingerprint hashes) per poll.
+        fresh = number_panes(
+            {"hosts": [row if h["id"] == host_id else h for h in latest["hosts"]]})
         hosts_snapshot["value"] = fresh
+        hosts_snapshot["revision"] += 1
         return fresh
 
     async def refresh_snapshot_after_close(host_id: str) -> None:
@@ -6645,7 +6667,8 @@ def create_app(
         rows = [latest[r["id"]] if r["id"] in latest and latest[r["id"]] is not previous.get(r["id"])
                 else r for r in rows]
         payload = {"hosts": number_panes(rows)}
-        hosts_snapshot.update(value=payload, at=time.time())
+        hosts_snapshot.update(value=payload, at=time.time(),
+                              revision=hosts_snapshot["revision"] + 1)
         return payload
 
     @app.get("/api/hosts")
@@ -6660,25 +6683,71 @@ def create_app(
                 data = await asyncio.shield(hosts_refresh())
             return {"hosts": [{k: h.get(k) for k in ("id", "status", "listing_state")}
                               for h in data["hosts"]]}
-        return await hosts_payload(refresh, host)
+        return await hosts_response(request, refresh, host)
 
     async def hosts_payload(refresh=0, host=""):
+        # The snapshot is numbered/aliased when written (build, single-host
+        # refresh, created-pane publish), so a hit only merges chat_sessions.
         with_chats = manager.with_chat_sessions
         cached = hosts_snapshot["value"]
         if host and refresh and cached is not None:
             refreshed = await refresh_one_host(host, cached)
             if refreshed is not None:
-                return await with_chats(number_panes(refreshed))
+                return await with_chats(refreshed)
         if cached is not None and not refresh:
             # A warm snapshot answers at once; an expired one still
             # answers at once, because the ping+listing sweep now runs
             # behind the request instead of inside it. The panes a slow
             # host could not refresh are already kept from the last sweep.
-            if (time.time() - hosts_snapshot["at"]) < hosts_snapshot["ttl"]:
-                return await with_chats(number_panes(cached))
-            hosts_refresh()
-            return await with_chats(number_panes(cached))
+            if (time.time() - hosts_snapshot["at"]) >= hosts_snapshot["ttl"]:
+                hosts_refresh()
+            return await with_chats(cached)
         return await with_chats(await asyncio.shield(hosts_refresh()))
+
+    def _hosts_json_default(value):
+        # Payloads are JSON-shaped (probe/provider dicts); this is only the
+        # last resort jsonable_encoder used to provide for stray types.
+        if isinstance(value, (set, frozenset)):
+            return list(value)
+        if isinstance(value, Path):
+            return str(value)
+        if isinstance(value, bytes):
+            return value.decode(errors="replace")
+        if hasattr(value, "isoformat"):
+            return value.isoformat()
+        return str(value)
+
+    async def hosts_response(request, refresh=0, host=""):
+        """GET /api/hosts with a strong ETag and a short merged-body cache.
+
+        Only revalidations (If-None-Match present) may hit the merged cache
+        inside its TTL at the same snapshot revision, serving the rendered
+        bytes without re-merging providers or re-rendering. A plain GET and
+        ?refresh=1 always merge fresh, so chat_sessions freshness there is
+        exactly as before; past the TTL a revalidation also merges fresh
+        and an unchanged body still answers 304, so polling clients skip
+        the body and its gzip. A byte-identical refresh may still 304 for
+        a revalidating client.
+        """
+        if (not refresh and request.headers.get("if-none-match")
+                and hosts_merged["body"]
+                and hosts_merged["revision"] == hosts_snapshot["revision"]
+                and time.monotonic() - hosts_merged["at"] < hosts_merged["ttl"]):
+            body, etag = hosts_merged["body"], hosts_merged["etag"]
+        else:
+            payload = await hosts_payload(refresh, host)
+            body = json.dumps(payload, ensure_ascii=False, allow_nan=False,
+                              separators=(",", ":"),
+                              default=_hosts_json_default).encode()
+            etag = '"%s"' % hashlib.sha256(body).hexdigest()[:32]
+            hosts_merged.update(revision=hosts_snapshot["revision"],
+                                at=time.monotonic(), body=body, etag=etag)
+        headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
+        offered = request.headers.get("if-none-match", "")
+        tags = [tag.strip().removeprefix("W/") for tag in offered.split(",")]
+        if etag in tags or "*" in tags:
+            return Response(status_code=304, headers=headers)
+        return Response(body, media_type="application/json", headers=headers)
 
     def mcp_validation_error(exc: ValidationError) -> McpToolError:
         """Pydantic input errors are tool errors, not 500s."""
@@ -8338,7 +8407,10 @@ def create_app(
                     panes.update((p["id"], p) for p in fresh)
                     host = {**host, "panes": list(panes.values())}
                 rows.append(host)
-            hosts_snapshot["value"] = {"hosts": rows}
+            # Keep the snapshot invariant (numbered + aliased) and bump the
+            # revision so the merged-body cache misses on the new pane.
+            hosts_snapshot["value"] = number_panes({"hosts": rows})
+            hosts_snapshot["revision"] += 1
 
     @app.post("/api/panes/{pane_id}/windows", status_code=201)
     async def new_window(request: Request, pane_id: str, payload: SessionCreateRequest):
@@ -12749,7 +12821,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=f"每批最多查询 {limit} 个会话")
         snapshot = hosts_snapshot["value"]
         if not snapshot and not cached_only:
-            snapshot = await list_hosts(request)
+            snapshot = await hosts_payload()
         hosts = (snapshot or {}).get("hosts", [])
         panes = {p["id"]: (p, host) for host in hosts for p in host.get("panes", [])}
         next_routes = {}

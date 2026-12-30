@@ -205,15 +205,28 @@ class HomeStore:
         return row["pane_id"] if row else None
 
     def ensure_numbers(self, pane_ids) -> dict[str, int]:
-        """一次给一批 pane 分号（侧栏每次刷新都会调，已分过的直接返回）。"""
-        wanted = [str(pane).strip() for pane in pane_ids if str(pane or "").strip()]
+        """一次给一批 pane 分号（侧栏每次刷新都会调，已分过的直接返回）。
+
+        只按主键查这一批：编号表攒到上限 5000 行后，全表扫一遍再建 dict
+        是 /api/hosts 热路径上最贵的一步，而它每请求被调四次（pane 编号
+        加三个 chat provider 各一次）。"""
+        wanted = list(dict.fromkeys(
+            str(pane).strip() for pane in pane_ids if str(pane or "").strip()))
         if not wanted:
             return {}
         with self._lock:
-            existing = self.pane_numbers()
-            missing = [pane for pane in wanted if pane not in existing]
-            for pane in missing:
-                existing[pane] = self.number_for(pane)
+            existing = {}
+            for start in range(0, len(wanted), 500):
+                chunk = wanted[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                existing.update(
+                    (row["pane_id"], int(row["number"]))
+                    for row in self._conn.execute(
+                        f"SELECT pane_id, number FROM pane_numbers"
+                        f" WHERE pane_id IN ({marks})", chunk))
+            for pane in wanted:
+                if pane not in existing:
+                    existing[pane] = self.number_for(pane)
         return {pane: existing[pane] for pane in wanted}
 
     def pane_projects(self):

@@ -55,7 +55,9 @@ class TextCompression:
             headers = [(name, value) for name, value in start.get("headers", ())
                        if name.lower() not in (b"content-length", b"content-encoding")]
             etag = next((value for name, value in headers if name.lower() == b"etag"), None)
-            key = (scope.get("path"), scope.get("query_string"), etag, len(body)) if etag and scope.get("query_string") else None
+            # An ETag already identifies the body, query or not: /api/hosts
+            # (no query on the poll) was re-gzipped on every request.
+            key = (scope.get("path"), scope.get("query_string"), etag, len(body)) if etag else None
             packed = self.stored.get(key) if key else None
             if packed is None:
                 packed = gzip.compress(body, compresslevel=6 if key else 4, mtime=0)
