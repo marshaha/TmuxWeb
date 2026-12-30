@@ -189,8 +189,8 @@ enum WorkspaceTabsSync {
         let owner = WorkspaceTabsLogic.SyncOwner(
             tabs: cached,
             seeded: defaults.bool(
-                forKey: "workspaceTabsSeeded"),
-            pending: restoredPending(),
+                forKey: "workspaceTabsSeeded:" + scope),
+            pending: restoredPending(scope: scope),
             transport: { seed, changes in
                 let body: [String: Any] = [
                     "seed": seed,
@@ -239,10 +239,10 @@ enum WorkspaceTabsSync {
             },
             onSeeded: {
                 UserDefaults.standard.set(
-                    true, forKey: "workspaceTabsSeeded")
+                    true, forKey: "workspaceTabsSeeded:" + scope)
             },
             onQueueChanged: { queue in
-                persistPending(queue)
+                persistPending(queue, scope: scope)
             })
         owners[scope] = owner
         return owner
@@ -251,10 +251,10 @@ enum WorkspaceTabsSync {
     /// Unconfirmed intents persist with their keys so a
     /// failed or interrupted sync retries the same intent
     /// after relaunch instead of minting a new one.
-    private static func restoredPending()
+    private static func restoredPending(scope: String)
         -> [WorkspaceTabsLogic.Intent] {
         guard let data = UserDefaults.standard.data(
-                forKey: "workspaceTabsPending"),
+                forKey: "workspaceTabsPending:" + scope),
               let raw = try? JSONSerialization.jsonObject(
                 with: data) as? [[String: Any]]
         else { return [] }
@@ -274,7 +274,7 @@ enum WorkspaceTabsSync {
     }
 
     private static func persistPending(
-        _ queue: [WorkspaceTabsLogic.Intent]) {
+        _ queue: [WorkspaceTabsLogic.Intent], scope: String) {
         let raw: [[String: Any]] = queue.map { intent in
             var entry: [String: Any] = ["key": intent.key]
             switch intent.change {
@@ -286,7 +286,7 @@ enum WorkspaceTabsSync {
         if let data = try? JSONSerialization.data(
             withJSONObject: raw) {
             UserDefaults.standard.set(
-                data, forKey: "workspaceTabsPending")
+                data, forKey: "workspaceTabsPending:" + scope)
         }
     }
 }
