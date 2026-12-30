@@ -18,6 +18,8 @@ struct NewSessionView: View {
     var anchorPane: Pane?
     var anchorSession: String?
     var onCreated: ((String?) -> Void)?
+    /// Handoff target: a plain shell is not a valid target.
+    var requireAgent = false
 
     @Environment(\.dismiss) private var dismiss
     @State private var hostId: String
@@ -313,6 +315,10 @@ struct NewSessionView: View {
     }
 
     private func create() {
+        if requireAgent && agent.isEmpty {
+            error = "交接目标必须是 harness 会话，请选择 Agent（纯 shell 不能作为目标）"
+            return
+        }
         busy = true
         error = nil
         // Capture the launch options now; the form stays

@@ -323,7 +323,9 @@ struct HandoffView: View {
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showNewSession) {
             NewSessionView(api: api, hosts: hosts,
-                           initialPath: "$HOME/workspace") { newId in
+                           initialHostId: sourcePane.hostId,
+                           initialPath: sourcePane.path ?? "$HOME/workspace",
+                           requireAgent: true) { newId in
                 Task { await adoptCreatedTarget(newId) }
             }
         }

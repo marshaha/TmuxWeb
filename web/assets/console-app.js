@@ -3308,6 +3308,8 @@ import {marked} from '/assets/marked.esm.js?v=1';
     if(!name){$('session-status').textContent='请填写会话名称';return;}
     const agent=$('session-agent').value;
     if(botChoice && !agent){$('session-status').textContent='本机尚未安装该 harness';return;}
+    if(state.handoffCreate && !agent && !botChoice){
+      $('session-status').textContent='交接目标必须是 harness 会话，请选择 Agent（纯 shell 不能作为目标）';return;}
     const bot=botChoice ? {chat_id:$('session-dialog').dataset.chatId,
       ...(botChoice==='new'?{bot_name:$('session-bot-name').value.trim(),
         inherit_skills:$('session-bot-skills').checked,inherit_mcp:$('session-bot-mcp').checked}:{bot_id:botChoice})} : {};
@@ -3323,6 +3325,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
           ?$('session-kimi-chat').value:'',
         structured_chat:false})});
       state.treeOpen.add(hostId);if(result.session&&result.session.session)state.treeOpen.add(`${hostId}/${result.session.session}`);
+      const handoffCb=state.handoffCreate;state.handoffCreate=null;
       $('session-dialog').close();
       const fresh=result.panes?.[0];
       const host=state.hosts.find(item=>item.id===hostId);
@@ -3335,16 +3338,16 @@ import {marked} from '/assets/marked.esm.js?v=1';
         applyHosts({hosts:state.hosts.map(item=>item!==host?item:{...host,
           panes:[...(host.panes||[]).filter(pane=>!created.has(pane.id)),...created.values()]})});
         launchingPane=agent?{id:fresh.id,agent,until:Date.now()+60000}:null;
-        if(state.handoffCreate){const cb=state.handoffCreate;state.handoffCreate=null;cb(fresh.id);}
+        if(handoffCb){handoffCb(fresh.id);}
         else selectPane(fresh.id);
       }else if(!anchor){
         await refreshHost(hostId);
         const pane=state.panes.find(item=>item.host_id===hostId && item.session===result.session.session);
         if(pane){
           launchingPane=agent?{id:pane.id,agent,until:Date.now()+60000}:null;
-          if(state.handoffCreate){const cb=state.handoffCreate;state.handoffCreate=null;cb(pane.id);}
+          if(handoffCb){handoffCb(pane.id);}
           else selectPane(pane.id);
-        }else if(state.handoffCreate){const cb=state.handoffCreate;state.handoffCreate=null;cb(null);}
+        }else if(handoffCb){handoffCb(null);}
       }
       const bits=[anchor?`已在 ${result.session.session} 新建 pane`:`已创建会话 ${result.session.session}`];
       if(result.session.created_dir)bits.push('已新建目录');
@@ -7341,7 +7344,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
   $('pane-search').addEventListener('input',event=>{if(!event.isComposing)updatePaneSearch(event.target.value);});
   $('pane-search').addEventListener('compositionend',event=>updatePaneSearch(event.target.value));
   $('pane-search').addEventListener('keydown',event=>{if(event.key==='Escape'){event.preventDefault();event.stopPropagation();clearPaneSearch();}});
-  $('grid-add').onclick=()=>{if(!state.selected){showError('先选择一个 pane');return;}location='/grid?add='+encodeURIComponent(state.selected);};$('session-form').onsubmit=e=>{e.preventDefault();submitSessionForm();};$('session-cancel').onclick=()=>$('session-dialog').close();$('session-bot').onchange=syncBotFields;$('session-kimi-chat').onchange=syncAgentHint;$('session-agent').onchange=()=>{const on=!!$('session-agent').value;$('session-args-field').hidden=!on;syncAgentHint();if(on)$('session-args').focus();};
+  $('grid-add').onclick=()=>{if(!state.selected){showError('先选择一个 pane');return;}location='/grid?add='+encodeURIComponent(state.selected);};$('session-form').onsubmit=e=>{e.preventDefault();submitSessionForm();};$('session-cancel').onclick=()=>$('session-dialog').close();$('session-dialog').addEventListener('close',()=>{state.handoffCreate=null;});$('session-bot').onchange=syncBotFields;$('session-kimi-chat').onchange=syncAgentHint;$('session-agent').onchange=()=>{const on=!!$('session-agent').value;$('session-args-field').hidden=!on;syncAgentHint();if(on)$('session-args').focus();};
   $('task-recipient').onclick=()=>{
     taskRecipients.delete(state.selected);
     syncSendButton();
