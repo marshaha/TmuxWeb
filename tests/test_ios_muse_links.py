@@ -35,7 +35,7 @@ class MuseLinksContractTest(unittest.TestCase):
         accounts = (IOS / "Views/MuseAccountsView.swift").read_text()
         self.assertIn("MuseLinksSection(api: api)", accounts)
         self.assertLess(accounts.index("MuseLinksSection(api: api)"),
-                        accounts.index('Text("Headless（默认关闭）")'))
+                        accounts.index('Text("Noise 直连（默认关闭）")'))
         view = (IOS / "Views/MuseLinksView.swift").read_text()
         for marker in ("添加并签发", "轮换密钥", "重新签发", "撤销",
                        "复制密钥", "密钥仅显示一次",
@@ -44,6 +44,18 @@ class MuseLinksContractTest(unittest.TestCase):
                        "api.museLinks()", "api.changeMuseLink(",
                        "confirmationDialog"):
             self.assertIn(marker, view)
+
+    def test_noise_only_direct_copy_both_surfaces(self):
+        # Only Noise can direct-connect a side chat; headless is
+        # just how the worker runs, not another direct channel.
+        ios = (IOS / "Views/MuseAccountsView.swift").read_text()
+        web = (ROOT / "web/assets/muse-accounts.js").read_text()
+        for surface in (ios, web):
+            self.assertIn("启用 Noise 直连（headless worker）", surface)
+            self.assertIn("只有 Noise 才能直连 side chat", surface)
+            self.assertIn("不是另一条直连通道", surface)
+            self.assertIn("关闭时账号 side chat 不能直连", surface)
+            self.assertNotIn("启用 headless 后端", surface)
 
 
 if __name__ == "__main__":

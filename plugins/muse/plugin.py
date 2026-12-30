@@ -1676,7 +1676,7 @@ class MuseLink(Plugin):
                     or not self._token_authorized(muse_id, provided):
                 raise HTTPException(403, "link token 无效或与 muse_id 不匹配")
             if not self.accounts.get_settings()["headless_enabled"]:
-                raise HTTPException(403, "headless 后端未开启（默认关闭）")
+                raise HTTPException(403, "Noise 直连未开启（默认关闭）")
             row = self.accounts.row(account_id)
             if row is None or not row.get("enabled") \
                     or not row.get("headless_enabled") \
@@ -2067,11 +2067,11 @@ class MuseLink(Plugin):
         if account is None:
             return "Muse 账号不存在"
         if not self.accounts.get_settings()["headless_enabled"]:
-            return "headless 后端未开启（全局开关默认关闭）"
+            return "Noise 直连未开启（全局开关默认关闭）"
         if not account.get("enabled", True):
             return "Muse 账号已禁用"
         if not account.get("headless_enabled"):
-            return "该账号未开启 headless"
+            return "该账号未开启 Noise 直连"
         return None
 
     def _account_online(self, account_id):

@@ -535,11 +535,11 @@
           <div data-link-items></div>
         </details>
         <div class="tma-backend">
-          <label class="tma-toggle"><span>启用 headless 后端</span>
+          <label class="tma-toggle"><span>启用 Noise 直连（headless worker）</span>
             <input type="checkbox" role="switch" data-setting="headless_enabled"
               ${s.headless_enabled ? 'checked' : ''}></label>
-          <p class="ts-hint">默认关闭。启用后，还需为下方的账号单独开启 headless。<br>
-            通过 Noise 直连 side chat，仅在发送前失败时回退到 hook，避免重复发送。允许的入口为 hatch.metaaivm.com。</p>
+          <p class="ts-hint">默认关闭。启用后，还需为下方的账号单独开启 Noise 直连。<br>
+            只有 Noise 才能直连 side chat 并产生原生轮次；headless 只是 worker 无浏览器运行的方式，不是另一条直连通道。关闭时账号 side chat 不能直连。仅在发送前失败时回退到 hook，避免重复发送。Noise 入口为 hatch.metaaivm.com。</p>
         </div>
         <h3>添加 / 重新登录账号</h3>
         ${headlessHtml(`
@@ -563,8 +563,8 @@
                 ${row.sync_alert ? `· ⚠ 同步异常（连续失败 ${row.sync_fail_count || 0} 次${row.last_success_at ? '，上次成功 ' + new Date(row.last_success_at * 1000).toLocaleString() : '，从未成功'}）` : row.last_success_at ? `· 同步成功 ${new Date(row.last_success_at * 1000).toLocaleString()}` : ''}
                 ${row.proxy ? `· 代理 ${esc(row.proxy)}` : ''}</p>
             </div>
-            <label class="tma-toggle">headless
-              <input type="checkbox" role="switch" aria-label="${esc(row.name)} 的 headless 后端" data-headless ${row.headless_enabled ? 'checked' : ''}></label>
+            <label class="tma-toggle">Noise 直连
+              <input type="checkbox" role="switch" aria-label="${esc(row.name)} 的 Noise 直连" data-headless ${row.headless_enabled ? 'checked' : ''}></label>
             <button type="button" class="ts-btn" data-edit>编辑</button>
             <button type="button" class="ts-btn" data-probe title="检测该账号当前能否连上 Muse（凭据是否有效）">检测连接状态</button>
             <button type="button" class="ts-btn" data-delete>删除</button>
@@ -810,7 +810,7 @@
         <label class="tma-toggle"><span>启用账号</span>
           <input type="checkbox" role="switch" data-f="enabled"
             ${row.enabled ? 'checked' : ''}></label>
-        <label class="tma-toggle"><span>headless 后端</span>
+        <label class="tma-toggle"><span>Noise 直连（headless worker）</span>
           <input type="checkbox" role="switch" data-f="headless_enabled"
             ${row.headless_enabled ? 'checked' : ''}></label>
         <label class="ts-field">代理（留空用服务器默认）

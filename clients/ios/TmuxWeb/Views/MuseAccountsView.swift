@@ -28,7 +28,7 @@ struct MuseAccountsView: View {
         Form {
             MuseLinksSection(api: api)
             Section {
-                Toggle("启用 headless 后端", isOn: Binding(
+                Toggle("启用 Noise 直连（headless worker）", isOn: Binding(
                     get: { settings?.headlessEnabled ?? false },
                     set: { value in Task { await patch(headless: value) } }))
                 Toggle("启用服务器浏览器登录", isOn: Binding(
@@ -41,9 +41,9 @@ struct MuseAccountsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             } header: {
-                Text("Headless（默认关闭）")
+                Text("Noise 直连（默认关闭）")
             } footer: {
-                Text("daemon 用 Noise 直连 side chat，发送前失败回退 hook，发送后不回退。服务器浏览器登录是一次性容器（headful Chromium + noVNC，经宿主机 7890 代理），仅 tailnet，导出后销毁容器/profile 不持久化；默认关闭。")
+                Text("只有 Noise 才能直连 side chat 并产生原生轮次；headless 只是 worker 无浏览器运行的方式，不是另一条直连通道。默认关闭，启用后还需为下方账号单独开启 Noise 直连；关闭时账号 side chat 不能直连。发送前失败回退 hook，发送后不回退，避免重复发送。服务器浏览器登录是一次性容器（headful Chromium + noVNC，经宿主机 7890 代理），仅 tailnet，导出后销毁容器/profile 不持久化；默认关闭。")
             }
             Section("账号") {
                 if accounts.isEmpty {
@@ -55,7 +55,7 @@ struct MuseAccountsView: View {
                         HStack {
                             Text(account.name).font(.headline)
                             Spacer()
-                            Toggle("headless", isOn: Binding(
+                            Toggle("Noise 直连", isOn: Binding(
                                 get: { account.headlessEnabled },
                                 set: { value in
                                     Task {
@@ -766,7 +766,7 @@ struct MuseAccountEditView: View {
                         .autocapitalization(.none)
                         .autocorrectionDisabled()
                     Toggle("启用账号", isOn: $enabled)
-                    Toggle("headless 后端", isOn: $headlessEnabled)
+                    Toggle("Noise 直连（headless worker）", isOn: $headlessEnabled)
                     if let email = account.email {
                         LabeledContent("邮箱", value: email)
                     }
