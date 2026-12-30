@@ -86,7 +86,7 @@ class Snapshots(unittest.TestCase):
             for _ in range(15):
                 snap.tick()
             restore.assert_called_once_with(snap.load(cfg["latest"]), [], auto=True, controller="")
-            self.assertEqual(len(snap.documents()), 14)
+            self.assertEqual(len(snap.documents()), 3)  # manual + boot1 auto + boot2 auto, unchanged ticks dedupe
             self.assertEqual(snap.policy()["before_boot"], cfg["latest"])
             self.assertEqual(snap.load(manual["id"])["label"], "keep")
             snap.action(dict(action="configure", confirm=True, interval=0))
@@ -95,6 +95,40 @@ class Snapshots(unittest.TestCase):
                 snap.action(dict(action="delete", id=manual["id"]))
             with self.assertRaises(ValueError):
                 snap.action(dict(action="delete", id="../", confirm=True))
+
+    def test_auto_snapshot_dedupes_unchanged_same_boot(self):
+        row = dict(pane="%1", window=0, title="t", active=True, index=0,
+                   focus=True, cwd="/tmp", layout="abcd,80x24,0,0,1",
+                   width=80, height=24, label="", agent="shell", sid="",
+                   evidence="shell")
+        groups = [dict(name="work", panes=[row])]
+        with patch.object(snap, "inspect", return_value=groups), \
+                patch.object(snap, "boot", return_value="boot1") as boot:
+            first = snap.save(auto=True)
+            again = snap.save(auto=True)
+            self.assertEqual(again["id"], first["id"])
+            self.assertTrue(again["deduped"])
+            self.assertGreaterEqual(again["at"], first["at"])
+            self.assertEqual(len(snap.documents()), 1)
+            # Manual (even unlabeled) and backup stay separate.
+            manual = snap.save()
+            self.assertNotEqual(manual["id"], first["id"])
+            # Meaningful change publishes a new package.
+            row2 = dict(row, cwd="/var")
+            with patch.object(snap, "inspect",
+                              return_value=[dict(name="work", panes=[row2])]):
+                changed = snap.save(auto=True)
+            self.assertNotEqual(changed["id"], first["id"])
+            # Never dedupe across boots.
+            boot.return_value = "boot2"
+            with patch.object(snap, "inspect",
+                              return_value=[dict(name="work", panes=[row2])]):
+                rebooted = snap.save(auto=True)
+            self.assertNotEqual(rebooted["id"], changed["id"])
+            # Corrupt head fails open with a fresh package.
+            (snap.directory(rebooted["id"]) / "snapshot.json").write_text("{bad")
+            fresh = snap.save(auto=True)
+            self.assertNotIn("deduped", fresh)
 
     def test_verified_kimi_backup_requires_same_cwd_and_live_record(self):
         sid = "session_123456789"
