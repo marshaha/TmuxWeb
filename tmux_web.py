@@ -61,7 +61,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, RedirectResponse,
                                Response, StreamingResponse)
-from pydantic import BaseModel, Field, StrictInt, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator, model_validator
 import file_browser
 import relay_device
 from tmuxweb import host_relay, relay_receipts
@@ -83,6 +83,7 @@ from tmuxweb.request_id import (HEADER as REQUEST_ID_HEADER, RequestIdMiddleware
                                 request_id_context, request_id_for_scope)
 from tmuxweb import interface_modes
 from tmuxweb import bot_activity, bot_mailbox, bot_relay
+from tmuxweb import rooms as room_mod
 import agent_prompts
 import terminal_selection
 from tmuxweb import host_history, needs_you_inbox
@@ -2207,6 +2208,65 @@ class PaneNameRequest(BaseModel):
     name: str = ""
 
 
+class RoomRequest(BaseModel):
+    # Unknown fields (agent_args/full_access/...) are refused, never
+    # silently dropped, on every room surface.
+    model_config = ConfigDict(extra="forbid")
+
+
+class RoomCreateRequest(RoomRequest):
+    name: str = Field(min_length=1, max_length=120)
+    topic: str = Field(default="", max_length=500)
+    members: list[str] = Field(default_factory=list, max_length=31)
+    project_name: str = Field(default="", max_length=120)
+    settings: dict | None = None
+
+
+class RoomPatchRequest(RoomRequest):
+    name: str | None = Field(default=None, max_length=120)
+    topic: str | None = Field(default=None, max_length=500)
+    settings: dict | None = None
+
+
+class RoomMemberRequest(RoomRequest):
+    target: str = Field(min_length=1, max_length=160)
+    role: Literal["coordinator", "member", "observer"] | None = None
+
+
+class RoomMessageRequest(RoomRequest):
+    text: str = Field(min_length=1, max_length=20000)
+    mentions: list[str] = Field(default_factory=list, max_length=32)
+    reply_to: int | None = Field(default=None, ge=1)
+    client_msg_id: str | None = Field(default=None, max_length=128)
+
+
+class RoomGrantRequest(RoomRequest):
+    member_ref: str = Field(min_length=1, max_length=160)
+    ops: list[str] | None = Field(default=None, max_length=16)
+
+
+class RoomPauseRequest(RoomRequest):
+    paused: bool = Field(strict=True)
+
+
+class RoomResolveRequest(RoomRequest):
+    action: Literal["retry", "skip"]
+
+
+class RoomHarnessRequest(RoomRequest):
+    # Human-owner REST only.  Coordinators use create_session (grant
+    # header) + room_invite; there is no room_create_harness MCP tool.
+    agent: str = Field(default="", max_length=32)
+    name: str = Field(default="", max_length=64)
+    path: str = Field(default="", max_length=4096)
+    host: str = Field(default="", max_length=64)
+    bot_name: str = Field(default="", max_length=64)
+    bot_id: str = Field(default="", max_length=24)
+    interface_mode: str = Field(default="", max_length=16)
+    idempotency_key: str = Field(default="", max_length=128)
+    role: Literal["coordinator", "member", "observer"] = "member"
+
+
 class SessionCreateRequest(BaseModel):
     bot_id: str = Field(default="", max_length=24)
     bot_name: str = Field(default="", max_length=64)
@@ -2225,6 +2285,8 @@ class SessionCreateRequest(BaseModel):
     structured_chat: bool = False
     # "" = per-harness default preference; native|structured = one-off override
     interface_mode: str = Field(default="", max_length=16)
+    # Reuse on retry: same key + same request returns the same pane.
+    idempotency_key: str = Field(default="", max_length=128)
     create_dir: bool = True
     # Keep the pane alive (and say why) when the agent exits immediately.
     keep_open: bool = True
@@ -2848,6 +2910,7 @@ def create_app(
     plugins: str | None = None,
     plugin_state: str | None = None,
     extension_db: str | None = None,
+    rooms_db: str | None = None,
     resend_manager: BackgroundResend | None = None,
 ) -> FastAPI:
     install_request_id_logging()
@@ -2984,14 +3047,21 @@ def create_app(
     # Production reuses the persisted host credential key. Injected stores may only supply a session secret.
     import_cipher = getattr(remote_hosts, "fernet", None) or Fernet(base64.urlsafe_b64encode(
         hmac.digest(secret.encode(), b"tmuxweb-imported-chat-storage", "sha256")))
-    home = HomeStore(home_db or os.environ.get("TMUX_WEB_HOME_DB") or str(BASE_DIR / "home.db"))
+    # Same rule as rooms/extensions: an app built with an explicit
+    # password (the tests) must not adopt the deployment's home.db --
+    # a room test creating project "tmuxweb" there polluted the shared
+    # file and reddened test_project_rename_and_delete_endpoints in CI.
+    home = HomeStore(home_db or os.environ.get("TMUX_WEB_HOME_DB")
+                     or (":memory:" if password is not None
+                         else str(BASE_DIR / "home.db")))
     # Needs-you inbox (borrow item 7): one row per lighting, own sqlite file
     # next to home.db — the mailbox.py store is agent-to-agent messaging and
     # has no pane/title/resolved columns, so it is not reused (see
     # needs_you_inbox.py for the decision).
     inbox_store = needs_you_inbox.NeedsYouInbox(
         needs_you_inbox_db or os.environ.get("TMUX_WEB_NEEDS_YOU_INBOX_DB")
-        or str(BASE_DIR / "needs_you_inbox.db"))
+        or (":memory:" if password is not None
+            else str(BASE_DIR / "needs_you_inbox.db")))
     # "正在等"是活着的扫描得出的结论：进程一死就再没人能清它。不收拾的话这些行会
     # 一直挂着 —— 实测见过 135 条 open 对 0 个真正在等的 pane，铃铛就成了狼来了。
     # APNs push registry (native iOS client): own sqlite file next to
@@ -3000,7 +3070,8 @@ def create_app(
     # transport.
     push_store = push_devices.PushDeviceStore(
         push_db or os.environ.get("TMUX_WEB_PUSH_DB")
-        or str(BASE_DIR / "push_devices.db"))
+        or (":memory:" if password is not None
+            else str(BASE_DIR / "push_devices.db")))
     push_notifier = push_sender or push_devices.APNsSender(push_store)
     try:
         orphaned = inbox_store.resolve_open("restarted")
@@ -3098,12 +3169,32 @@ def create_app(
             return True
         return request.url.scheme == "https"
 
+    def transport_token() -> str:
+        """Cookie minted from the general API token (WS transport only).
+
+        Deliberately a different value from the owner cookie: the API
+        token is a generic relay credential held by agent panes, so
+        exchanging it must not manufacture human-owner authority
+        (room grant issuance, pause, settings).  Owner authority comes
+        only from the password login cookie (Web and iOS password
+        login); token clients keep general API/WS access."""
+        return session_token("api-token-transport:" + api_token, secret) \
+            if api_token else ""
+
+    def cookie_authenticated(token: str) -> bool:
+        if not token:
+            return False
+        if hmac.compare_digest(token, expected_token()):
+            return True
+        transport = transport_token()
+        return bool(transport) and hmac.compare_digest(token, transport)
+
     def authenticated(request: Request) -> bool:
         if request.scope.get("tmuxweb.share"):
             # Set only by share_console_call, after it matched the call to the share's grant.
             return True
         token = request.cookies.get(COOKIE_NAME, "")
-        if token and hmac.compare_digest(token, expected_token()):
+        if cookie_authenticated(token):
             return True
         if not api_token:
             return False
@@ -4560,12 +4651,14 @@ def create_app(
         # cookie is the only WS credential, so a client that logged in with
         # an API token mints the cookie here. Without a valid token (or
         # without a configured api_token) this is 401, like every other
-        # API route; a cookie holder just refreshes their cookie.
+        # API route. An owner-cookie holder refreshes the owner cookie;
+        # a generic API-token holder gets only the transport cookie,
+        # which is not human-owner authority (see transport_token).
         require_auth(request)
-        response = JSONResponse({"ok": True})
+        response = JSONResponse({"ok": True, "owner": owner_session(request)})
         response.set_cookie(
             COOKIE_NAME,
-            expected_token(),
+            expected_token() if owner_session(request) else transport_token(),
             httponly=True,
             samesite="strict",
             secure=secure_cookie(request),
@@ -6853,6 +6946,15 @@ def create_app(
             if not await asyncio.to_thread(home.delete_card, card_id):
                 raise McpToolError("no such card")
             return {"id": card_id, "removed": True}
+        if name in mcp_relay.ROOM_TOOLS or name == "room_create_harness":
+            # Room identity is a twroom_ grant, never the shared server
+            # token / cookie / anonymous credential and never caller.
+            # Grant bearers are dispatched in mcp_endpoint before here.
+            raise McpToolError(
+                "403: room tools require a twroom_ grant bound to the "
+                "room and member (Bearer on /mcp, or TMUXWEB_ROOM_GRANT "
+                "in the stdio relay environment); the shared token and "
+                "caller do not authorize room tools")
         if name in mcp_relay.PROJECT_TOOLS:
             try:
                 if name == "list_projects":
@@ -6960,6 +7062,12 @@ def create_app(
             except (TmuxError, RuntimeError, OSError, ValueError) as exc:
                 raise McpToolError(str(exc)) from exc
         if name == "create_session":
+            if any(arguments.get(field) for field in
+                   ("full_access", "trust_workspace", "bot_name")):
+                raise McpToolError(
+                    "403: full_access/trust_workspace/bot_name are not "
+                    "available on the MCP create_session surface (no "
+                    "privilege escalation or automatic trust)")
             try:
                 payload = SessionCreateRequest(
                     host=resolve_mcp_host(str(arguments.get("host") or "localhost")),
@@ -6967,6 +7075,9 @@ def create_app(
                     path=str(arguments.get("path") or ""),
                     agent=str(arguments.get("agent") or ""),
                     agent_args=str(arguments.get("agent_args") or ""),
+                    bot_id=str(arguments.get("bot_id") or ""),
+                    interface_mode=str(arguments.get("interface_mode") or ""),
+                    idempotency_key=str(arguments.get("idempotency_key") or ""),
                     create_dir=bool(arguments.get("create_dir", True)),
                     keep_open=bool(arguments.get("keep_open", True)),
                     structured_chat=arguments.get("structured_chat") is True,
@@ -6975,7 +7086,7 @@ def create_app(
             except ValidationError as exc:
                 raise mcp_validation_error(exc) from exc
             try:
-                result = await create_session_impl(payload)
+                result = await create_session_idempotent(payload)
             except HTTPException as exc:
                 raise mcp_http_error(exc) from exc
             session = result.get("session") or {}
@@ -6988,7 +7099,9 @@ def create_app(
                     "created_dir": session.get("created_dir", False),
                     "command": session.get("command", ""),
                     "pane": pane_id, "number": number,
-                    "handle": f"#{number}" if number else pane_id}
+                    "handle": panes[0].get("handle") if panes else None
+                    or (f"#{number}" if number else pane_id),
+                    "duplicate": bool(result.get("duplicate"))}
         if name == "kill_session":
             pane = str(arguments.get("pane") or "").strip()
             if pane:
@@ -7245,6 +7358,11 @@ def create_app(
             if not grant or request.method != "POST":
                 raise HTTPException(401, "invalid host relay credential or device proof")
             return dict(grant, kind="host_relay")
+        if len(header) == 2 and header[0].lower() == "bearer" and header[1].startswith(room_mod.GRANT_PREFIX):
+            try:
+                return dict(room_store.lookup_grant(header[1]), kind="room_grant")
+            except room_mod.RoomError as exc:
+                raise HTTPException(exc.status, exc.detail) from exc
         if len(header) == 2 and header[0].lower() == "bearer" and header[1].startswith(mcp_file_grants.PREFIX):
             try:
                 return mcp_file_grants.lookup(header[1])
@@ -7260,6 +7378,7 @@ def create_app(
         grant = require_mcp_auth(request)
         child_relay = grant is not None and grant.get("kind") == "host_relay"
         external = grant is not None and grant.get("kind") == "external_bot"
+        room_grant = grant is not None and grant.get("kind") == "room_grant"
         try:
             if grant is None:
                 payload = await request.json()
@@ -7267,7 +7386,7 @@ def create_app(
                 body = bytearray()
                 limit = min(upload_limit, int(os.environ.get("TMUXWEB_SEND_FILE_MAX") or 64 * 1024 * 1024))
                 body_limit = 4 * ((limit + 2) // 3) + 16384
-                if child_relay:
+                if child_relay or room_grant:
                     body_limit = 256 * 1024
                 async for chunk in request.stream():
                     if len(body) + len(chunk) > body_limit:
@@ -7309,6 +7428,11 @@ def create_app(
         if method == "ping":
             return reply({})
         if method == "tools/list":
+            if room_grant:
+                # Exactly the eight room-specific tools plus the
+                # existing create_session (joined owner/coordinator
+                # with create_harness only); identity is the grant.
+                return reply({"tools": mcp_relay.grant_tool_schemas()})
             if external:
                 return reply({"tools": bot_relay.schemas()})
             if child_relay:
@@ -7320,7 +7444,75 @@ def create_app(
         if method == "tools/call":
             params = payload.get("params") or {}
             try:
-                if external:
+                if room_grant:
+                    if not isinstance(params, dict) or not isinstance(
+                            params.get("arguments", {}), dict):
+                        raise McpToolError("422: invalid room tool request")
+                    if params.get("name") == "create_session":
+                        arguments = params.get("arguments") or {}
+                        if any(arguments.get(field) for field in
+                               ("agent_args", "full_access",
+                                "trust_workspace", "bot_name",
+                                "inherit_skills", "inherit_mcp")):
+                            raise McpToolError(
+                                "403: agent_args/full_access/"
+                                "trust_workspace/bot_name/inherit_* are "
+                                "refused on grant-scoped create_session")
+                        try:
+                            payload = SessionCreateRequest(
+                                host=resolve_mcp_host(str(
+                                    arguments.get("host") or "localhost")),
+                                name=str(arguments.get("name") or ""),
+                                path=str(arguments.get("path") or ""),
+                                agent=str(arguments.get("agent") or ""),
+                                bot_id=str(arguments.get("bot_id") or ""),
+                                interface_mode=str(
+                                    arguments.get("interface_mode") or ""),
+                                idempotency_key=str(
+                                    arguments.get("idempotency_key") or ""),
+                                create_dir=bool(
+                                    arguments.get("create_dir", True)),
+                                keep_open=bool(
+                                    arguments.get("keep_open", True)),
+                                structured_chat=arguments.get(
+                                    "structured_chat") is True,
+                                kimi_chat=arguments.get("kimi_chat") is True)
+                        except ValidationError as exc:
+                            raise mcp_validation_error(exc) from exc
+                        try:
+                            created = await create_session_idempotent(
+                                payload, grant=grant)
+                        except HTTPException as exc:
+                            raise mcp_http_error(exc) from exc
+                        session = created.get("session") or {}
+                        panes = created.get("panes") or []
+                        pane_id = panes[0].get("id") if panes else None
+                        number = panes[0].get("number") if panes else None
+                        result = {
+                            "host": created.get("host", payload.host),
+                            "session": session.get("session", payload.name),
+                            "path": session.get("path", payload.path),
+                            "created_dir": session.get("created_dir", False),
+                            "command": session.get("command", ""),
+                            "pane": pane_id, "number": number,
+                            "handle": (panes[0].get("handle") if panes
+                                       else None)
+                            or (f"#{number}" if number else pane_id),
+                            "duplicate": bool(created.get("duplicate")),
+                            "idempotency_key":
+                                created.get("idempotency_key", "")}
+                    elif params.get("name") not in mcp_relay.ROOM_TOOLS:
+                        raise McpToolError(
+                            "403: room grant credential only permits the "
+                            "eight room tools plus create_session")
+                    else:
+                        try:
+                            result = await room_grant_tool(
+                                grant, params["name"],
+                                params.get("arguments") or {})
+                        except HTTPException as exc:
+                            raise mcp_http_error(exc) from exc
+                elif external:
                     if not isinstance(params, dict):
                         raise McpToolError("422: invalid bot tool request")
                     try:
@@ -8347,7 +8539,8 @@ def create_app(
             host, _ = split_pane_ref(pane_id)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        return await create_session_impl(payload.model_copy(update={"host": host}), pane_id)
+        return await create_session_idempotent(
+            payload.model_copy(update={"host": host}), pane_id)
 
     @app.post("/api/sessions", status_code=201)
     async def create_session(request: Request, payload: SessionCreateRequest):
@@ -8357,8 +8550,17 @@ def create_app(
         starts with the agent instead of a bare shell, with ``agent_args`` passed
         through as extra argv.
         """
-        require_auth(request)
-        return await create_session_impl(payload)
+        # Coordinator harness path: the twroom_ grant header alone is
+        # a complete credential for this creation (stdio must not need
+        # the broad owner token, #413); the grant bounds it (op, role,
+        # joined state, room limits, no arbitrary args).  A present
+        # but invalid grant errors -- it never downgrades to the
+        # general route.  Without the header this is the owner's
+        # general authenticated route.
+        grant = await room_grant_from_header(request)
+        if grant is None:
+            require_auth(request)
+        return await create_session_idempotent(payload, grant=grant)
 
     async def kill_pane_impl(pane_id: str) -> dict:
         """Close one pane only - the session stays if it has other panes.
@@ -13505,11 +13707,1050 @@ def create_app(
                 await asyncio.wait_for(news.wait(), left)
             bot_caller(request, name)
 
+    # ---- chat rooms: server-held roster/log/outbox (tmuxweb/rooms.py) ----
+    # Phase 1: authenticated human owner (REST) + live harness panes with
+    # a revocable twroom_ grant bound to room+member+ops.  Caller strings
+    # only name targets; shared/anonymous/ext-bot/Muse/DSH/child-relay
+    # credentials cannot call room tools (deferred, explicit 403).
+    # Same rule as the password file: an app built with an explicit password
+    # (the tests) must not adopt the deployment's rooms.db.
+    room_store = room_mod.RoomStore(
+        rooms_db or os.environ.get("TMUX_WEB_ROOMS_DB")
+        or (":memory:" if password is not None else str(BASE_DIR / "rooms.db")))
+    app.state.rooms = room_store
+    room_create_lock = asyncio.Lock()
+
+    def require_room_owner(request: Request) -> None:
+        """Explicit human-owner authentication for room REST routes.
+
+        Only the password-login owner cookie counts (Web, iOS password
+        login).  The general API token -- bearer header or the
+        transport cookie minted from it -- is a generic relay
+        credential held by agent panes and is *not* the human owner:
+        it cannot issue/revoke grants, pause, change settings, set
+        roles or act as human:owner (#413)."""
+        if request.scope.get("tmuxweb.share"):
+            raise HTTPException(403, "分享会话不能访问聊天室")
+        if owner_session(request):
+            return
+        if authenticated(request):
+            raise HTTPException(
+                403, "聊天室需要宿主登录会话（owner cookie）；通用 API "
+                     "token 不是房间 owner，请用登录密码登录 Web/iOS")
+        raise HTTPException(401, "authentication required")
+
+    def room_public(value):
+        if isinstance(value, dict):
+            return {key: room_public(item) for key, item in value.items()
+                    if key not in ("binding", "roster_seen", "token_hash")}
+        if isinstance(value, list):
+            return [room_public(item) for item in value]
+        return value
+
+    async def room_op(func, *args, **kwargs):
+        def run():
+            return func(*args, **kwargs)
+        try:
+            return await asyncio.to_thread(run)
+        except room_mod.RoomError as exc:
+            raise HTTPException(exc.status, exc.detail) from exc
+
+    def room_descriptor_sync(target: str,
+                             with_conversation: bool = False) -> dict:
+        """Resolve a member target (#N/%N/host~%N/child#N) to the canonical
+        roster descriptor with a binding snapshot.  ext:/muse:/dsh: targets
+        are deferred in phase 1 and refused explicitly.
+
+        The binding scopes pane_pid/bot_chat to the canonical machine
+        (host id from the pane ref) and, when ``with_conversation``,
+        snapshots the harness conversation identity so dispatch can
+        refuse a same-pane session change."""
+        text = str(target or "").strip()
+        if not text:
+            raise HTTPException(422, "member target is required")
+        if text == room_mod.HUMAN["member_ref"]:
+            return dict(room_mod.HUMAN)
+        if text.startswith(("ext:", "muse:", "dsh:")) or chat_ref(text):
+            raise HTTPException(403, room_mod.DEFERRED_DETAIL)
+        transport, actual, pane, host = relay_target(text)
+        ref = pane["id"]
+        if bot_mailbox.name_of(ref) or chat_ref(ref):
+            raise HTTPException(403, room_mod.DEFERRED_DETAIL)
+        number = home.ensure_numbers([ref]).get(ref)
+        handle = f"#{number}" if number else ref
+        provider = pane_provider(pane) or pane.get("command") or "pane"
+        try:
+            machine = split_pane_ref(ref)[0]
+        except ValueError:
+            machine = host or "localhost"
+        binding = {"handle": handle, "host": host, "machine": machine,
+                   "pane_pid": str(pane.get("pane_pid") or ""),
+                   "session": pane.get("session") or "",
+                   "provider": provider,
+                   "command": pane.get("command") or "",
+                   "path": pane.get("path") or ""}
+        if pane.get("bot_chat"):
+            binding["bot_chat"] = str(pane["bot_chat"])
+        if with_conversation:
+            try:
+                data = transport.transcript(actual, 1, pane=pane)
+                conversation = str(data.get("session_id") or "")
+                if conversation:
+                    binding["conversation_id"] = conversation
+            except Exception:  # noqa: BLE001 - bound on first dispatch
+                pass
+        return {"member_ref": ref, "kind": "pane",
+                "display_name": f"{handle} {provider}",
+                "binding": binding}
+
+    async def room_descriptor(target: str,
+                              with_conversation: bool = False) -> dict:
+        return await asyncio.to_thread(
+            room_descriptor_sync, target, with_conversation)
+
+    async def room_grant_from_header(request: Request):
+        """twroom_ grant from X-Tmuxweb-Room-Grant, or None when absent.
+        Present-but-invalid is an error, never a silent downgrade."""
+        token = request.headers.get("x-tmuxweb-room-grant", "").strip()
+        if not token:
+            return None
+        if request.scope.get("tmuxweb.share"):
+            raise HTTPException(403, "分享会话不能访问聊天室")
+        return await room_op(room_store.lookup_grant, token)
+
+    async def room_grant_actor(grant: dict, caller=None) -> dict:
+        """Identity is the grant.  Caller, when supplied, must name the
+        same canonical member; the live pane must still match the grant
+        binding (pid/session/bot_chat), so a rebound pane or another
+        pane presenting the grant is refused."""
+        actor = grant["actor"]
+        if caller not in (None, ""):
+            text = str(caller).strip()
+            handle = (grant.get("binding") or {}).get("handle") or ""
+            if text not in (grant["member_ref"], handle):
+                try:
+                    named = await room_descriptor(text)
+                except HTTPException as exc:
+                    raise HTTPException(
+                        403, "caller does not match the room grant's member"
+                    ) from exc
+                if named["member_ref"] != grant["member_ref"]:
+                    raise HTTPException(
+                        403, "caller does not match the room grant's member")
+        bound = grant.get("binding") or {}
+        try:
+            live = await room_descriptor(
+                grant["member_ref"],
+                with_conversation=bool(bound.get("conversation_id")))
+        except HTTPException as exc:
+            raise HTTPException(
+                403, "room grant's pane is no longer live; the owner must "
+                     "re-invite and re-issue the grant") from exc
+        for key in ("pane_pid", "session", "bot_chat", "machine",
+                    "conversation_id"):
+            if bound.get(key) and live["binding"].get(key) \
+                    and bound[key] != live["binding"][key]:
+                raise HTTPException(
+                    403, "room grant binding no longer matches the live "
+                         f"pane ({key} changed); the owner must re-issue it")
+            if bound.get(key) and not live["binding"].get(key) \
+                    and key in ("pane_pid", "bot_chat", "conversation_id"):
+                raise HTTPException(
+                    403, "room grant binding cannot be verified on the "
+                         "live pane; the owner must re-issue it")
+        return {**actor, "display_name": live["display_name"],
+                "binding": {**actor.get("binding", {}), **live["binding"]}}
+
+    async def room_join_project(project: str, descriptors) -> None:
+        """A room's project_name is a real pane project: pane members join it
+        (best-effort; the room itself is already created)."""
+        if not project:
+            return
+        try:
+            await asyncio.to_thread(home.create_project, project)
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("room project %s could not be created", project,
+                           exc_info=True)
+            return
+        for descriptor in descriptors:
+            if descriptor.get("kind") != "pane":
+                continue
+            try:
+                await edit_memberships(descriptor["member_ref"], [project], [])
+            except Exception:  # noqa: BLE001
+                LOGGER.warning("room member %s could not join project %s",
+                               descriptor["member_ref"], project, exc_info=True)
+
+    def session_fingerprint(payload: SessionCreateRequest) -> str:
+        data = payload.model_dump(exclude={"idempotency_key"})
+        return hashlib.sha256(json.dumps(
+            data, sort_keys=True, default=str).encode()).hexdigest()
+
+    async def reconcile_created_session(host_id: str, name: str):
+        """Find a session a reserved/uncertain creation may have landed.
+
+        Returns a create_session-shaped result, or None when the
+        execution host positively has no such session.  Transport
+        failure raises 503: the outcome stays uncertain, never a
+        blind second create."""
+        if host_id in ("", "localhost"):
+            transport = tmux
+        elif fed_node(host_id):
+            transport = fed_transport(host_id)
+        else:
+            try:
+                host = remote_hosts.get_host(host_id, include_credential=True)
+            except KeyError as exc:
+                raise HTTPException(404, "remote host not found") from exc
+            transport = runner_for(host)
+        try:
+            panes = await asyncio.to_thread(transport.list_panes)
+        except Exception as exc:  # noqa: BLE001 - outcome unknown
+            raise HTTPException(
+                503, f"cannot reconcile creation on {host_id}: {exc}") from exc
+        fresh = []
+        for pane in panes:
+            if pane.get("session") != name:
+                continue
+            metadata = pane_metadata(pane)
+            if host_id != "localhost":
+                metadata["id"] = pane_ref(
+                    host_id, metadata.get("pane_id") or metadata["id"])
+            metadata.setdefault("host_id", host_id)
+            fresh.append(metadata)
+        if not fresh:
+            return None
+        numbers = await asyncio.to_thread(
+            home.ensure_numbers, [pane["id"] for pane in fresh])
+        for pane in fresh:
+            number = numbers.get(pane["id"])
+            if number:
+                pane["number"] = number
+                pane["handle"] = f"#{number}"
+        return {"session": {"session": name,
+                            "path": fresh[0].get("path", ""),
+                            "created_dir": False, "command": ""},
+                "host": host_id, "panes": fresh, "reconciled": True}
+
+    async def create_session_idempotent(payload: SessionCreateRequest,
+                                        window_anchor: str = "", *,
+                                        bot_instance: str = "",
+                                        grant: dict | None = None,
+                                        human_room_id: str = "") -> dict:
+        """create_session with scoped, durable idempotency.
+
+        Room-scoped creation (grant or human create-harness) rechecks
+        role, grant ops, live binding and harness limits *before*
+        replaying a cached result or executing; reserves the scoped
+        key and the quota durably before creating; reuses the stored
+        session name on retry; and reconciles reserved/uncertain
+        creations against the execution host instead of duplicating.
+        Grant-scoped creation refuses arbitrary args and every
+        privilege/trust escalation field."""
+        key = (payload.idempotency_key or "").strip()
+        if key and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", key):
+            raise HTTPException(422, "idempotency_key must be 1-128 "
+                                     "letters, digits, _ . : -")
+        scoped = grant is not None or bool(human_room_id)
+        if not key and not scoped:
+            return await create_session_impl(
+                payload, window_anchor, bot_instance=bot_instance)
+        if not key:
+            # Scoped creation always reserves quota durably, even when
+            # the caller forgot a key; the minted key rides back so a
+            # retry can reuse it.
+            key = "srv-" + secrets.token_hex(12)
+            payload = payload.model_copy(update={"idempotency_key": key})
+        room_id = grant["room_id"] if grant else human_room_id
+        scope = (f"grant:{grant['grant_id']}" if grant
+                 else f"room:{room_id}:human" if human_room_id
+                 else f"owner:{window_anchor}" if window_anchor else "owner")
+        # Canonical execution host before fingerprinting, so an alias
+        # and the id are the same intent -- and limits judge the host
+        # that will actually execute, not a name that merely matches.
+        payload = payload.model_copy(update={
+            "host": resolve_mcp_host(payload.host)})
+        if grant is not None:
+            payload = payload.model_copy(update={
+                "inherit_skills": False, "inherit_mcp": False})
+        async with room_create_lock:
+            agent = ""
+            if scoped:
+                agent = await validate_room_creation(
+                    payload, grant, room_id,
+                    exclude_scope_key=scope + "\x1f" + key)
+            fingerprint = session_fingerprint(payload)
+            prior = await room_op(room_store.session_creation, scope, key)
+            if prior is not None and prior["fingerprint"] != fingerprint:
+                raise HTTPException(
+                    409, "idempotency_key was already used for a "
+                         "different create_session request")
+            if prior is not None and prior["state"] == "created":
+                return {**prior["result"], "duplicate": True,
+                        "idempotency_key": key}
+            if prior is not None and prior["state"] in ("reserved",
+                                                        "uncertain"):
+                found = await reconcile_created_session(
+                    payload.host, prior["name"] or payload.name)
+                if found is not None:
+                    panes = found.get("panes") or []
+                    await room_op(
+                        room_store.settle_session_creation, scope, key,
+                        "created", result=found,
+                        pane_ref=panes[0]["id"] if panes else "")
+                    return {**found, "duplicate": True,
+                            "idempotency_key": key}
+                if prior["state"] == "reserved" and \
+                        time.time() - (prior["updated_at"]
+                                       or prior["created_at"]) < 30:
+                    raise HTTPException(
+                        409, "create_session with this idempotency_key "
+                             "is still in progress; retry with the same key")
+                # Uncertain/stale and positively absent on the host:
+                # re-execute under the stored name.
+                payload = payload.model_copy(
+                    update={"name": prior["name"] or payload.name})
+                await room_op(room_store.settle_session_creation,
+                              scope, key, "reserved")
+            harness = None
+            if scoped:
+                harness = {
+                    "room_id": room_id,
+                    "grant_id": grant["grant_id"] if grant else "",
+                    "member_ref": grant["member_ref"] if grant
+                    else room_mod.HUMAN["member_ref"],
+                    "host": payload.host, "workspace": payload.path,
+                    "harness": agent}
+            reservation = await room_op(
+                room_store.reserve_session_creation, scope, key,
+                fingerprint, name=payload.name,
+                grant_id=grant["grant_id"] if grant else "",
+                room_id=room_id, harness=harness)
+            if reservation["state"] == "created":
+                return {**reservation["result"], "duplicate": True,
+                        "idempotency_key": key}
+            payload = payload.model_copy(
+                update={"name": reservation["name"] or payload.name})
+            try:
+                result = await create_session_impl(
+                    payload, window_anchor, bot_instance=bot_instance)
+            except HTTPException as exc:
+                definite = exc.status_code in (400, 403, 404, 409, 422)
+                await room_op(room_store.settle_session_creation,
+                              scope, key,
+                              "failed" if definite else "uncertain")
+                raise
+            except Exception:
+                await room_op(room_store.settle_session_creation,
+                              scope, key, "uncertain")
+                raise
+            panes = result.get("panes") or []
+            await room_op(room_store.settle_session_creation, scope, key,
+                          "created", result=result,
+                          pane_ref=panes[0]["id"] if panes else "")
+            return {**result, "duplicate": False, "idempotency_key": key}
+
+    async def validate_room_creation(payload, grant, room_id, *,
+                                     exclude_scope_key="") -> str:
+        """Recheck grant/role/binding and validate the effective Bot,
+        host and workspace on the execution host.  Returns the
+        effective harness agent.  Runs before replay and execution."""
+        if grant is not None:
+            actor = await room_grant_actor(grant)
+            if "create_harness" not in grant["ops"]:
+                raise HTTPException(
+                    403, "room grant does not carry the "
+                         "create_harness op; the owner must issue "
+                         "a grant that does")
+            if grant.get("state") != "joined" or \
+                    actor.get("state") not in (None, "joined"):
+                raise HTTPException(
+                    403, "only a joined room owner/coordinator may "
+                         "create harness sessions; join the room first")
+            if grant["role"] not in ("owner", "coordinator"):
+                raise HTTPException(
+                    403, "only the room owner/coordinator may "
+                         "create harness sessions")
+            if (payload.agent_args or payload.full_access
+                    or payload.trust_workspace or payload.bot_name):
+                raise HTTPException(
+                    403, "agent_args/full_access/trust_workspace/"
+                         "bot_name are refused on grant-scoped "
+                         "create_session (no arbitrary args, "
+                         "privilege escalation or automatic trust)")
+        host_id = payload.host
+        node = fed_node(host_id)
+        if host_id != "localhost" and node is None:
+            try:
+                remote_hosts.get_host(host_id)
+            except KeyError as exc:
+                raise HTTPException(404, "remote host not found") from exc
+        if node is not None and not node["enabled"]:
+            raise HTTPException(403, "该子节点已停用")
+        agent = (payload.agent or "").strip().lower()
+        if payload.bot_name:
+            if payload.path:
+                raise HTTPException(
+                    422, "Bot 使用所属节点分配的目录，不能指定工作目录")
+            if node is not None and not node["allow_bot_create"]:
+                raise HTTPException(403, "这台子节点已关闭新建 Bot")
+            if host_id != "localhost" and node is None:
+                raise HTTPException(
+                    422, "Bot 只能在所属节点创建，不能在 SSH 远端主机新建")
+        if payload.bot_id:
+            if payload.path:
+                raise HTTPException(
+                    422, "Bot 使用所属节点分配的目录，不能指定工作目录")
+            if host_id == "localhost":
+                try:
+                    bot = await asyncio.to_thread(
+                        bot_home.get, payload.bot_id)
+                except Exception as exc:  # noqa: BLE001
+                    raise HTTPException(
+                        422, "bot_id does not name an existing Bot "
+                             "on localhost") from exc
+                if agent and agent != str(bot.get("agent") or "").lower():
+                    raise HTTPException(
+                        422, "Bot 已绑定其他 harness")
+                agent = str(bot.get("agent") or "").lower()
+            elif node is not None:
+                try:
+                    catalog = await asyncio.to_thread(
+                        federation.FedTransport(node).client.bot_catalog,
+                        False)
+                except Exception as exc:  # noqa: BLE001
+                    raise HTTPException(
+                        503, "子节点 Bot 接口不可用，无法核对 bot_id") from exc
+                bot = next((item for item in catalog.get("bots") or []
+                            if item.get("id") == payload.bot_id), None)
+                if bot is None:
+                    raise HTTPException(
+                        422, "bot_id does not name an existing Bot "
+                             f"on host {host_id}")
+                if agent and agent != str(bot.get("agent") or "").lower():
+                    raise HTTPException(422, "Bot 已绑定其他 harness")
+                agent = str(bot.get("agent") or "").lower()
+            else:
+                raise HTTPException(
+                    422, "Bot chat 只能在所属节点打开，不能在 SSH "
+                         "远端主机创建")
+        if not agent:
+            raise HTTPException(
+                422, "harness creation requires an agent or bot_id; "
+                     "bare shells are not room members")
+        if node is not None and not payload.bot_id and not payload.bot_name:
+            raise HTTPException(
+                422, "子节点上还不能直接选 agent：先建 Bot chat，"
+                     "或在对端里启动")
+        if node is None:
+            installed = {item["name"] for item in await agents_for(host_id)}
+            if agent not in installed:
+                raise HTTPException(
+                    422, f"agent not installed on host {host_id}: {agent}")
+        detail = await room_op(room_store.get_room, room_id,
+                               room_mod.HUMAN)
+        settings = detail["room"]["settings"]
+        limits = dict(settings["harness_limits"])
+        limits["hosts"] = [resolve_mcp_host(host)
+                           for host in limits["hosts"]]
+        settings = {**settings, "harness_limits": limits}
+        creations = await room_op(
+            room_store.harness_creations, room_id,
+            grant_id=grant["grant_id"] if grant else "",
+            member_ref=grant["member_ref"] if grant
+            else room_mod.HUMAN["member_ref"],
+            exclude_scope_key=exclude_scope_key)
+        try:
+            room_mod.check_harness_limits(
+                settings, hosts=[host_id], workspace=payload.path,
+                agent=agent, creations=creations,
+                workspace_lexical=host_id != "localhost")
+        except room_mod.RoomError as exc:
+            raise HTTPException(exc.status, exc.detail) from exc
+        return agent
+
+    async def room_create_harness(room_id: str, args: dict) -> dict:
+        """Human-owner REST create-harness: create via the same
+        create_session path (idempotency + room harness limits), then add
+        the pane as a joined member.  Coordinators instead call
+        create_session with their grant header, then room_invite."""
+        await room_op(room_store.assert_can_add, room_id, dict(room_mod.HUMAN))
+        agent = str(args.get("agent") or "").strip()
+        bot_name = str(args.get("bot_name") or "").strip()
+        bot_id = str(args.get("bot_id") or "").strip()
+        if not agent and not bot_id and not bot_name:
+            raise HTTPException(422, "agent or bot_id is required")
+        if bot_name and not agent:
+            raise HTTPException(422, "agent is required with bot_name")
+        # Generated names derive from the intent (room + idempotency
+        # key) so a retry reuses the same name and fingerprint instead
+        # of minting a fresh session name per attempt (#413).  Without
+        # a key there is no intent to reuse; the creation layer mints
+        # and returns one.
+        intent_key = str(args.get("idempotency_key") or "").strip()
+        generated_suffix = (
+            hashlib.sha256(f"{room_id}\x1f{intent_key}".encode())
+            .hexdigest()[:6] if intent_key else secrets.token_hex(3))
+        name = str(args.get("name") or "").strip() or (
+            f"{bot_name}-chat-{generated_suffix}" if bot_name
+            else f"room-{agent or 'bot'}-{generated_suffix}")
+        host = resolve_mcp_host(str(args.get("host") or "localhost"))
+        try:
+            payload = SessionCreateRequest(
+                host=host, name=name, path=str(args.get("path") or ""),
+                agent=agent, bot_name=bot_name, bot_id=bot_id,
+                interface_mode=str(args.get("interface_mode") or ""),
+                idempotency_key=str(args.get("idempotency_key") or ""))
+        except ValidationError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        result = await create_session_idempotent(
+            payload, human_room_id=room_id)
+        panes = result.get("panes") or []
+        if not panes:
+            raise HTTPException(503, "harness session created but no pane was reported")
+        pane = panes[0]
+        try:
+            descriptor = await room_descriptor(pane["id"],
+                                               with_conversation=True)
+            if descriptor["binding"].get("provider") in room_mod.SHELL_PROVIDERS \
+                    and agent:
+                descriptor["binding"]["provider"] = agent
+        except HTTPException:
+            handle = pane.get("handle") or (
+                f"#{pane['number']}" if pane.get("number") else pane["id"])
+            descriptor = {"member_ref": pane["id"], "kind": "pane",
+                          "display_name": f"{handle} {agent or 'bot'}",
+                          "binding": {"handle": handle, "host": host,
+                                      "machine": host,
+                                      "pane_pid": str(pane.get("pane_pid") or ""),
+                                      "session": pane.get("session") or "",
+                                      "provider": agent,
+                                      **({"bot_chat": str(pane["bot_chat"])}
+                                         if pane.get("bot_chat") else {})}}
+        try:
+            added = await room_op(room_store.add_member, room_id,
+                                  dict(room_mod.HUMAN), descriptor,
+                                  state="joined",
+                                  role=str(args.get("role") or "member"))
+        except HTTPException as exc:
+            raise HTTPException(
+                exc.status,
+                f"harness pane {pane['id']} was created but could not join "
+                f"the room: {exc.detail}") from exc
+        detail = await room_op(room_store.get_room, room_id, room_mod.HUMAN)
+        await room_join_project(detail["room"]["project_name"], [descriptor])
+        return {"member": room_public(added["member"]),
+                "pane": {"id": pane["id"], "number": pane.get("number"),
+                         "handle": pane.get("handle") or descriptor["binding"].get("handle")},
+                "duplicate": bool(result.get("duplicate")),
+                "idempotency_key": result.get("idempotency_key", "")}
+
+    async def room_resolve_mentions(room_id: str, values) -> list[str]:
+        mentions = []
+        for value in values or ():
+            text = str(value or "").strip()
+            if text in ("@all", "all", room_mod.HUMAN["member_ref"]):
+                mentions.append(text)
+                continue
+            member = await room_op(room_store.find_member, room_id, text)
+            if member is not None:
+                mentions.append(member["member_ref"])
+                continue
+            try:
+                mentions.append((await room_descriptor(text))["member_ref"])
+            except HTTPException as exc:
+                if exc.status_code == 403:
+                    raise
+                raise HTTPException(
+                    422, f"unknown mention target: {value}") from exc
+        return mentions
+
+    async def room_tool(actor: dict, name: str, args: dict,
+                        grant: dict | None = None) -> dict:
+        """The eight room tools, grant-scoped.  Membership and role are
+        re-checked in the store on every call."""
+        args = args or {}
+        if name not in room_mod.TOOL_OPS:
+            raise HTTPException(404, f"unknown room tool: {name}")
+        if grant is not None:
+            if room_mod.TOOL_OPS[name] not in grant["ops"]:
+                raise HTTPException(
+                    403, f"room grant does not carry the "
+                         f"{room_mod.TOOL_OPS[name]} op for {name}")
+            if name == "list_rooms":
+                detail = await room_op(room_store.get_room, grant["room_id"],
+                                       actor)
+                return room_public({"rooms": [detail["room"]]})
+            if name != "create_room":
+                room_id = await room_op(room_store.resolve_room, args.get("room"))
+                if room_id != grant["room_id"]:
+                    raise HTTPException(
+                        403, "room grant is bound to another room")
+        if name == "list_rooms":
+            return room_public(await room_op(room_store.list_rooms, actor))
+        if name == "create_room":
+            members = [await room_descriptor(target, with_conversation=True)
+                       for target in args.get("members") or ()]
+            project = (project_name(args.get("project_name"))
+                       if str(args.get("project_name") or "").strip() else "")
+            if project and actor["member_ref"] != room_mod.HUMAN["member_ref"]:
+                # Project membership is owner state: an agent's room
+                # creation must not move panes into a project without
+                # explicit project authorization, which phase 1 does
+                # not grant.  Refuse explicitly, change nothing.
+                raise HTTPException(
+                    403, "agents cannot set project_name on create_room "
+                         "(project membership needs explicit owner "
+                         "authorization); create the room without it or "
+                         "ask the human owner")
+            result = await room_op(
+                room_store.create_room, actor, str(args.get("name") or ""),
+                str(args.get("topic") or ""), members, project)
+            if actor["member_ref"] == room_mod.HUMAN["member_ref"]:
+                await room_join_project(project, members)
+            room_dispatcher.notify()
+            return room_public(result)
+        room_id = await room_op(room_store.resolve_room, args.get("room"))
+        if name == "join_room":
+            result = await room_op(room_store.join_room, room_id, actor)
+        elif name == "leave_room":
+            result = await room_op(room_store.leave_room, room_id, actor)
+        elif name == "room_members":
+            return room_public(await room_op(room_store.members, room_id, actor))
+        elif name == "room_read":
+            return room_public(await room_op(
+                room_store.read, room_id, actor,
+                after_seq=args.get("after_seq") or 0,
+                limit=args.get("limit") or 100,
+                before_seq=args.get("before_seq"),
+                latest=args.get("latest") is True,
+                seqs=args.get("seqs")))
+        elif name == "room_invite":
+            target = await room_descriptor(str(args.get("target") or ""),
+                                           with_conversation=True)
+            result = await room_op(room_store.add_member, room_id, actor, target,
+                                   state="invited",
+                                   role=args.get("role") or None)
+        elif name == "room_send":
+            mentions = await room_resolve_mentions(room_id, args.get("mentions"))
+            result = await room_op(
+                room_store.send, room_id, actor, str(args.get("text") or ""),
+                mentions=mentions, reply_to=args.get("reply_to"),
+                client_msg_id=str(args.get("client_msg_id") or ""))
+        else:  # pragma: no cover - TOOL_OPS guard above
+            raise HTTPException(404, f"unknown room tool: {name}")
+        room_dispatcher.notify()
+        return room_public(result)
+
+    async def room_grant_tool(grant: dict, name: str, args: dict) -> dict:
+        actor = await room_grant_actor(grant, (args or {}).get("caller"))
+        clean = {key: value for key, value in (args or {}).items()
+                 if key != "caller"}
+        return await room_tool(actor, name, clean, grant=grant)
+
+    async def room_deliver(room, member, messages, text):
+        """Dispatch one envelope to a pane, or refuse.
+
+        Never inject into an unknown destination (#413): capture
+        failure, an unclassifiable screen, a pending permission/form
+        prompt, a transcript that says the harness is waiting on the
+        human, or any binding drift (pid/session/bot_chat/machine/
+        provider/conversation) all defer or fail explicitly -- the
+        paste only happens into a verified idle harness conversation."""
+        ref, kind = member["member_ref"], member["kind"]
+        if kind in room_mod.DEFERRED_KINDS or chat_ref(ref) \
+                or bot_mailbox.name_of(ref):
+            raise room_mod.DeliveryFailed(room_mod.DEFERRED_DETAIL)
+        chat_loop()
+        try:
+            transport, actual, pane, host = await asyncio.to_thread(relay_target, ref)
+        except HTTPException as exc:
+            if exc.status_code in (409, 503):
+                raise room_mod.DeliveryDefer(5.0, str(exc.detail)) from exc
+            raise room_mod.DeliveryFailed(str(exc.detail)) from exc
+        # Dispatch-time binding check: %N is reused, so the pane pid /
+        # session / bot_chat / machine snapshot -- not the number --
+        # is identity.  A rebound pane is never pasted into.
+        binding = member.get("binding") or {}
+        bound_pid = str(binding.get("pane_pid") or "")
+        live_pid = str(pane.get("pane_pid") or "")
+        if bound_pid and live_pid and bound_pid != live_pid:
+            raise room_mod.DeliveryFailed(
+                "pane was replaced since joining (pid changed)")
+        if bound_pid and not live_pid:
+            raise room_mod.DeliveryDefer(5.0, "pane pid unavailable")
+        if binding.get("bot_chat") and pane.get("bot_chat") \
+                and binding["bot_chat"] != pane["bot_chat"]:
+            raise room_mod.DeliveryFailed("bot chat changed since joining")
+        if binding.get("bot_chat") and not pane.get("bot_chat"):
+            raise room_mod.DeliveryFailed(
+                "pane is no longer the bound Bot chat")
+        if binding.get("session") \
+                and pane.get("session") != binding["session"]:
+            raise room_mod.DeliveryFailed(
+                "pane session changed since joining "
+                f"({binding['session']} -> {pane.get('session')})")
+        bound_machine = str(binding.get("machine") or "")
+        live_machine = split_pane_ref(ref)[0] or host or "localhost"
+        if bound_machine and bound_machine != live_machine:
+            raise room_mod.DeliveryFailed(
+                f"pane machine changed since joining "
+                f"({bound_machine} -> {live_machine})")
+        provider = pane_provider(pane)
+        bound_provider = str(binding.get("provider") or "")
+        if provider in room_mod.SHELL_PROVIDERS:
+            # Never paste into a shell.  A just-created harness may not
+            # be recognized yet: defer inside the ready grace, then fail
+            # explicitly instead of typing into a shell prompt.
+            newest = max((m.get("created_at") or 0) for m in messages) \
+                if messages else 0
+            joined = member.get("joined_at") or 0
+            if time.time() - max(newest, joined) < room_mod.HARNESS_READY_GRACE:
+                raise room_mod.DeliveryDefer(
+                    5.0, "harness not ready yet (provider unrecognized)")
+            raise room_mod.DeliveryFailed(
+                "pane is not running a recognized harness "
+                f"(provider={provider or 'unknown'}); not pasting into a shell")
+        if bound_provider not in room_mod.SHELL_PROVIDERS \
+                and provider != bound_provider:
+            raise room_mod.DeliveryFailed(
+                f"pane provider changed since joining "
+                f"({bound_provider} -> {provider})")
+        # Readiness: an unavailable or ambiguous screen defers.  The
+        # old best-effort "" screen classified unknown and still sent.
+        try:
+            screen = await asyncio.to_thread(transport.capture, actual, 60)
+        except Exception as exc:  # noqa: BLE001 - readiness unknown
+            raise room_mod.DeliveryDefer(
+                5.0, f"pane capture unavailable ({type(exc).__name__}); "
+                     "not injecting blind") from exc
+        state = relay.classify(screen)
+        if state == "busy":
+            raise room_mod.DeliveryDefer(5.0, "pane is busy")
+        if state != "idle":
+            raise room_mod.DeliveryDefer(
+                5.0, f"pane readiness ambiguous (classify={state}); "
+                     "not injecting blind")
+        # Pending permission/form prompt: same guard the scoped relay
+        # applies before pasting (read_prompt -> native_interaction).
+        try:
+            prompt, _prompt_text = await read_prompt(ref)
+        except HTTPException as exc:
+            raise room_mod.DeliveryDefer(
+                5.0, f"prompt state unavailable ({exc.detail}); "
+                     "not injecting blind") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise room_mod.DeliveryDefer(
+                5.0, f"prompt state unavailable "
+                     f"({type(exc).__name__}); not injecting blind") from exc
+        if prompt:
+            raise room_mod.DeliveryDefer(
+                5.0, "pane has a pending permission/form prompt")
+        # Conversation identity + transcript waiting state.  A bound
+        # conversation must be verifiable and unchanged; an unbound
+        # one is recorded on first verified dispatch (TOFU) so later
+        # same-pane session switches are caught.
+        bound_conversation = str(binding.get("conversation_id") or "")
+        try:
+            transcript = await read_pane_transcript(
+                ref, pane, 1, True, target=(transport, actual))
+        except Exception as exc:  # noqa: BLE001 - identity unverifiable
+            if bound_conversation:
+                detail = getattr(exc, "detail", None) or type(exc).__name__
+                raise room_mod.DeliveryDefer(
+                    5.0, "cannot verify bound conversation identity "
+                         f"({detail}); not injecting blind") from exc
+            transcript = None
+        if transcript is not None:
+            if transcript.get("waiting"):
+                raise room_mod.DeliveryDefer(
+                    5.0, "harness is waiting on a human decision")
+            live_provider = str(transcript.get("provider") or "")
+            if live_provider and bound_provider \
+                    and live_provider != bound_provider:
+                raise room_mod.DeliveryFailed(
+                    f"pane provider changed since joining "
+                    f"({bound_provider} -> {live_provider})")
+            live_conversation = str(transcript.get("session_id") or "")
+            if bound_conversation:
+                if not live_conversation:
+                    raise room_mod.DeliveryDefer(
+                        5.0, "bound conversation identity unverifiable "
+                             "(transcript has no session id)")
+                if live_conversation != bound_conversation:
+                    raise room_mod.DeliveryFailed(
+                        "harness conversation changed since joining "
+                        "(same pane, different session)")
+            elif live_conversation:
+                recorded = await room_op(
+                    room_store.bind_conversation, room["id"], ref,
+                    live_conversation)
+                if not recorded:
+                    raise room_mod.DeliveryFailed(
+                        "harness conversation changed since joining "
+                        "(same pane, different session)")
+        try:
+            sent = await asyncio.to_thread(transport.send, actual, text, True,
+                                           pane=pane)
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                raise room_mod.DeliveryDefer(5.0, str(exc.detail)) from exc
+            raise room_mod.DeliveryUncertain(str(exc.detail)) from exc
+        except Exception as exc:  # noqa: BLE001 - the paste may have landed
+            raise room_mod.DeliveryUncertain(
+                f"{type(exc).__name__}: {exc}") from exc
+        if sent is False:
+            raise room_mod.DeliveryUncertain("pasted but not submitted")
+
+    def room_audit(batch, state, text):
+        room, member = batch["room"], batch["member"]
+        sender = batch["messages"][-1]["sender_ref"] if batch["messages"] else ""
+        source = f"room:{room['id']}"
+        relay_log.appendleft({"at": time.time(), "target": member["member_ref"],
+                              "source": source, "status": state,
+                              "question": text[:400], "elapsed": 0})
+        call = calls_store.start(sender, member["member_ref"], text[:20000], source)
+        calls_store.finish(call.id, status="ok" if state == "submitted" else "error",
+                           error="" if state == "submitted" else state)
+
+    room_dispatcher = room_mod.RoomDispatcher(
+        room_store, room_deliver, relay_locks, audit=room_audit,
+        poll=float(os.environ.get("TMUX_WEB_ROOM_POLL") or 1))
+    app.state.room_dispatcher = room_dispatcher
+
+    @app.get("/api/rooms")
+    async def list_rooms_route(request: Request):
+        require_room_owner(request)
+        return room_public(await room_op(room_store.list_rooms, room_mod.HUMAN))
+
+    @app.post("/api/rooms")
+    async def create_room_route(request: Request, payload: RoomCreateRequest):
+        require_room_owner(request)
+        members = [await room_descriptor(target, with_conversation=True)
+                   for target in payload.members]
+        project = project_name(payload.project_name) if payload.project_name.strip() else ""
+        result = await room_op(
+            room_store.create_room, dict(room_mod.HUMAN), payload.name,
+            payload.topic, members, project, settings=payload.settings,
+            member_state="joined")
+        await room_join_project(project, members)
+        room_dispatcher.notify()
+        return room_public(result)
+
+    @app.get("/api/rooms/{room_id}")
+    async def get_room_route(request: Request, room_id: str):
+        require_room_owner(request)
+        return room_public(await room_op(room_store.get_room, room_id,
+                                         room_mod.HUMAN))
+
+    @app.patch("/api/rooms/{room_id}")
+    async def patch_room_route(request: Request, room_id: str,
+                               payload: RoomPatchRequest):
+        require_room_owner(request)
+        result = await room_op(room_store.patch_room, room_id, name=payload.name,
+                               topic=payload.topic, settings=payload.settings)
+        return room_public(result)
+
+    @app.delete("/api/rooms/{room_id}")
+    async def delete_room_route(request: Request, room_id: str):
+        require_room_owner(request)
+        return await room_op(room_store.archive_room, room_id)
+
+    @app.post("/api/rooms/{room_id}/members")
+    async def add_room_member_route(request: Request, room_id: str,
+                                    payload: RoomMemberRequest):
+        require_room_owner(request)
+        target = await room_descriptor(payload.target, with_conversation=True)
+        result = await room_op(room_store.add_member, room_id,
+                               dict(room_mod.HUMAN), target, state="joined",
+                               role=payload.role)
+        room_dispatcher.notify()
+        return room_public(result)
+
+    @app.post("/api/rooms/{room_id}/members/role")
+    async def set_room_member_role_route(request: Request, room_id: str,
+                                         payload: RoomMemberRequest):
+        require_room_owner(request)
+        if payload.role is None:
+            raise HTTPException(422, "role is required")
+        member = await room_op(room_store.find_member, room_id, payload.target)
+        if member is None:
+            member = await room_descriptor(payload.target)
+        result = await room_op(room_store.set_role, room_id,
+                               dict(room_mod.HUMAN), member["member_ref"],
+                               payload.role)
+        room_dispatcher.notify()
+        return room_public(result)
+
+    @app.post("/api/rooms/{room_id}/members/remove")
+    async def remove_room_member_route(request: Request, room_id: str,
+                                       payload: RoomMemberRequest):
+        grant = await room_grant_from_header(request)
+        if grant is not None:
+            if grant["room_id"] != room_id or "remove" not in grant["ops"]:
+                raise HTTPException(403, "room grant does not authorize "
+                                         "removing members of this room")
+            actor = await room_grant_actor(grant)
+        else:
+            require_room_owner(request)
+            actor = dict(room_mod.HUMAN)
+        member = await room_op(room_store.find_member, room_id, payload.target)
+        if member is None:
+            member = await room_descriptor(payload.target)
+        result = await room_op(room_store.remove_member, room_id,
+                               actor, member["member_ref"])
+        room_dispatcher.notify()
+        return result
+
+    @app.post("/api/rooms/{room_id}/messages")
+    async def send_room_message_route(request: Request, room_id: str,
+                                      payload: RoomMessageRequest):
+        require_room_owner(request)
+        mentions = await room_resolve_mentions(room_id, payload.mentions)
+        result = await room_op(
+            room_store.send, room_id, dict(room_mod.HUMAN), payload.text,
+            mentions=mentions, reply_to=payload.reply_to,
+            client_msg_id=payload.client_msg_id or "")
+        room_dispatcher.notify()
+        return room_public(result)
+
+    @app.get("/api/rooms/{room_id}/messages")
+    async def read_room_messages_route(request: Request, room_id: str,
+                                       after_seq: int = 0, limit: int = 100,
+                                       before_seq: int | None = None,
+                                       latest: int = 0, seqs: str = ""):
+        require_room_owner(request)
+        wanted = None
+        if seqs.strip():
+            try:
+                wanted = [int(item) for item in seqs.split(",")
+                          if item.strip()]
+            except ValueError as exc:
+                raise HTTPException(422, "seqs must be comma-separated "
+                                         "message seqs") from exc
+            if len(wanted) > 500:
+                raise HTTPException(422, "seqs is capped at 500 rows")
+        return room_public(await room_op(
+            room_store.read, room_id, dict(room_mod.HUMAN),
+            after_seq=after_seq, limit=limit, before_seq=before_seq,
+            latest=bool(latest), seqs=wanted))
+
+    @app.post("/api/rooms/{room_id}/pause")
+    async def pause_room_route(request: Request, room_id: str,
+                               payload: RoomPauseRequest):
+        if request.headers.get("x-tmuxweb-room-grant"):
+            raise HTTPException(403, "agents cannot pause or resume their "
+                                     "own room; the human owner does")
+        require_room_owner(request)
+        result = await room_op(room_store.set_paused, room_id,
+                               dict(room_mod.HUMAN), payload.paused)
+        room_dispatcher.notify()
+        return room_public(result)
+
+    @app.post("/api/rooms/{room_id}/deliveries/{seq}/{member_ref}/resolve")
+    async def resolve_room_delivery_route(request: Request, room_id: str,
+                                          seq: int, member_ref: str,
+                                          payload: RoomResolveRequest):
+        grant = await room_grant_from_header(request)
+        if grant is not None:
+            if grant["room_id"] != room_id or "resolve" not in grant["ops"]:
+                raise HTTPException(403, "room grant does not authorize "
+                                         "resolving deliveries in this room")
+            actor = await room_grant_actor(grant)
+        else:
+            require_room_owner(request)
+            actor = dict(room_mod.HUMAN)
+        member = await room_op(room_store.find_member, room_id, member_ref)
+        ref = member["member_ref"] if member else member_ref
+        result = await room_op(room_store.resolve_delivery, room_id, actor,
+                               seq, ref, payload.action)
+        room_dispatcher.notify()
+        return room_public(result)
+
+    @app.get("/api/rooms/{room_id}/deliveries")
+    async def list_room_deliveries_route(request: Request, room_id: str):
+        require_room_owner(request)
+        return {"deliveries": await room_op(room_store.deliveries, room_id)}
+
+    @app.post("/api/rooms/{room_id}/grants")
+    async def issue_room_grant_route(request: Request, room_id: str,
+                                     payload: RoomGrantRequest):
+        require_room_owner(request)
+        member = await room_op(room_store.find_member, room_id,
+                               payload.member_ref)
+        if member is None:
+            member = await room_descriptor(payload.member_ref,
+                                           with_conversation=True)
+        else:
+            # Snapshot the live binding (incl. conversation identity)
+            # so the grant binds the pane as it is now -- this is also
+            # how the human issues the creator's grant in an
+            # agent-created room.
+            try:
+                live = await room_descriptor(member["member_ref"],
+                                             with_conversation=True)
+                if live["member_ref"] == member["member_ref"]:
+                    await room_op(room_store.refresh_member_binding,
+                                  room_id, member["member_ref"],
+                                  live["binding"])
+            except HTTPException:
+                pass  # stored binding still governs issuance
+        result = await room_op(room_store.issue_grant, room_id,
+                               member["member_ref"], payload.ops)
+        # Token is returned exactly once here; it is never stored in
+        # plaintext, logged, put in an envelope, or written to a shared
+        # cwd.  The owner configures it in that pane's MCP environment.
+        return room_public(result)
+
+    @app.get("/api/rooms/{room_id}/grants")
+    async def list_room_grants_route(request: Request, room_id: str):
+        require_room_owner(request)
+        return room_public(await room_op(room_store.list_grants, room_id))
+
+    @app.delete("/api/rooms/{room_id}/grants/{grant_id}")
+    async def revoke_room_grant_route(request: Request, room_id: str,
+                                      grant_id: str):
+        require_room_owner(request)
+        return room_public(await room_op(room_store.revoke_grant, room_id,
+                                         grant_id))
+
+    @app.post("/api/rooms/{room_id}/create-harness")
+    async def create_room_harness_route(request: Request, room_id: str,
+                                        payload: RoomHarnessRequest):
+        require_room_owner(request)
+        result = await room_create_harness(room_id, payload.model_dump())
+        room_dispatcher.notify()
+        return result
+
+    @app.post("/api/relay/rooms")
+    async def relay_room_tool_route(request: Request):
+        """Stdio relay entry: the twroom_ grant (header) is the identity;
+        the shared token alone and caller alone are refused."""
+        grant = await room_grant_from_header(request)
+        if grant is None:
+            raise HTTPException(
+                403, "room tools require a twroom_ grant "
+                     "(X-Tmuxweb-Room-Grant from TMUXWEB_ROOM_GRANT); the "
+                     "shared token and caller do not authorize room tools")
+        try:
+            payload = await request.json()
+        except ValueError as exc:
+            raise HTTPException(422, "invalid JSON") from exc
+        if not isinstance(payload, dict) \
+                or payload.get("tool") not in mcp_relay.ROOM_TOOLS:
+            raise HTTPException(422, "unknown room tool")
+        arguments = payload.get("arguments")
+        arguments = dict(arguments) if isinstance(arguments, dict) else {}
+        if payload.get("caller") not in (None, ""):
+            arguments["caller"] = payload["caller"]
+        return await room_grant_tool(grant, payload["tool"], arguments)
+
     external_tool = bot_relay.install(
         app, store=external_routes, mailbox=mailbox, news=mailbox_news, require_auth=require_auth,
         caller=bot_caller, reply=mailbox_reply, resolve=resolve_pane_ref, federated=fed_node, identify=pane_provider,
         capture=capture_prompt, transcript=read_pane_transcript, locks=relay_locks, local=tmux,
-        limit=min(upload_limit, int(os.environ.get("TMUXWEB_SEND_FILE_MAX") or 64 * 1024 * 1024)), log=relay_log)
+        limit=min(upload_limit, int(os.environ.get("TMUXWEB_SEND_FILE_MAX") or 64 * 1024 * 1024)), log=relay_log,
+        rooms=None)  # ext bots: rooms deferred (403)
 
     @app.get("/bot/{name}/api/requests")
     async def external_bot_pending(request: Request, name: str, after: str = "0", limit: int = 20, wait: int = 0):
@@ -14087,7 +15328,7 @@ def create_app(
     @app.websocket("/ws/panes/{pane_id}")
     async def stream_pane(websocket: WebSocket, pane_id: str):
         token = websocket.cookies.get(COOKIE_NAME, "")
-        if not hmac.compare_digest(token, expected_token()):
+        if not cookie_authenticated(token):
             await websocket.close(code=4401)
             return
         await stream_pane_frames(websocket, pane_id)
@@ -14180,7 +15421,7 @@ def create_app(
     @app.websocket("/ws/terminal/{pane_id}")
     async def terminal_socket(websocket: WebSocket, pane_id: str, cols: int = 100, rows: int = 30):
         token = websocket.cookies.get(COOKIE_NAME, "")
-        if not hmac.compare_digest(token, expected_token()):
+        if not cookie_authenticated(token):
             await websocket.close(code=4401)
             return
         try:
@@ -14303,7 +15544,8 @@ def create_app(
     )
     manager = PluginManager(app, plugin_services, directory=plugins_dir, enabled=plugins,
                             state_path=plugin_state_path, logger=logging.getLogger("tmuxweb.plugins"))
-    manager.reserved_tools = {t["name"] for t in mcp_relay.tool_schemas(shared=True)}
+    manager.reserved_tools = ({t["name"] for t in mcp_relay.tool_schemas(shared=True)}
+                              | set(mcp_relay.ROOM_TOOLS) | {"room_create_harness"})
     app.state.muse_bridge = (mailbox, mailbox_reply, signal_mailbox, owner_session)
     manager.load_all()
     # Resolve at use time so enabling or disabling a transport takes effect immediately.
@@ -14505,6 +15747,7 @@ def create_app(
         app.state.relay_scheduler = asyncio.create_task(jobs.worker())
         app.state.task_return_worker = asyncio.create_task(task_return_worker())
         app.state.mailbox_reminders = asyncio.create_task(mailbox_outbox_loop())
+        app.state.room_worker = asyncio.create_task(room_dispatcher.loop())
 
     async def stop_queue_worker():
         if sleep_wakes:
@@ -14535,6 +15778,10 @@ def create_app(
         if receipt_task is not None:
             receipt_task.cancel()
             await asyncio.gather(receipt_task, return_exceptions=True)
+        room_task = getattr(app.state, "room_worker", None)
+        if room_task is not None:
+            room_task.cancel()
+            await asyncio.gather(room_task, return_exceptions=True)
         task = getattr(app.state, "queue_worker", None)
         if task is None:
             return

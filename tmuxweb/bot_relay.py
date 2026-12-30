@@ -110,6 +110,19 @@ class File(Target):
     content: str
 
 
+# Chat rooms are deferred for external bots in phase 1: no room tools are
+# listed on this surface, and calling one is an explicit 403, not a
+# half-open path.  Only the authenticated human owner and live harness
+# panes holding a twroom_ grant may use rooms (docs/chat-rooms.md).
+ROOM_TOOLS = {}
+DEFERRED_ROOM_TOOLS = frozenset({
+    "list_rooms", "create_room", "join_room", "leave_room", "room_invite",
+    "room_members", "room_send", "room_read", "room_create_harness",
+})
+DEFERRED_ROOM_DETAIL = ("chat rooms are deferred for external bots in "
+                        "phase 1; only the human owner and harness panes "
+                        "with a twroom_ grant may use rooms")
+
 TOOLS = {
     "list_agents": (Params, "List only the agent handles and tools authorized for this bot."),
     "receive": (Receive, "Long poll without consuming. Omit chat_id for the bot-wide inbox only. "
@@ -319,7 +332,7 @@ class Store:
 
 
 def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, federated, identify, capture,
-            transcript, locks, local, limit, log):
+            transcript, locks, local, limit, log, rooms=None):
     """Install the bot-only HTTP surface and return the same dispatcher for MCP."""
     def owner(request, name):
         require_auth(request)
@@ -568,6 +581,8 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
         return result
 
     async def dispatch(bot, tool, values):
+        if isinstance(tool, str) and tool in DEFERRED_ROOM_TOOLS:
+            raise HTTPException(403, DEFERRED_ROOM_DETAIL)
         if not isinstance(tool, str) or tool not in TOOLS:
             raise HTTPException(403, "Tool not available to external bots")
         if tool == "send_agent" and isinstance(values, dict) and "in_reply_to" in values:
