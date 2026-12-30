@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.223.1
+
+- 修正 Muse 设置 headless 文案（Web/iOS 同步）：只有 Noise 才能直连 side chat 并产生原生轮次，headless 只是 worker 无浏览器运行的方式、不是另一条直连通道；开关改名「启用 Noise 直连（headless worker）」，账号开关改「Noise 直连」，关闭时明示账号 side chat 不能直连。API 字段 `headless_enabled` 不变。
+
 ## 0.223.0
 
 - 扩展中心上架 8 款新内置主题（深色：墨蓝、紫夜、曜石、晚霞；浅色：樱粉、抹茶、纸墨、海盐），连同松林、晴港共 10 款主题加「引用与复制」动作，全部通过配色对比度校验，已有数据库升级自动登记。

@@ -694,7 +694,7 @@ class AccountSidebarTest(TestCase):
             response = client.post("/api/muse/accounts/personal/sync",
                                    json={}, headers=CHAT)
             self.assertEqual(response.status_code, 403, response.text)
-            self.assertIn("headless", response.json()["detail"])
+            self.assertIn("Noise 直连未开启", response.json()["detail"])
             self.assertEqual(client.post(
                 "/api/muse/accounts/personal/sync",
                 json={}).status_code, 403)  # no chat header
@@ -716,7 +716,7 @@ class AccountSidebarTest(TestCase):
                               ["messages"] if m.get("error")]
                      or None, description="gate error settle")
             messages = self.history_texts(client, sid)["messages"]
-            self.assertIn("headless", messages[-1]["error"])
+            self.assertIn("Noise 直连未开启", messages[-1]["error"])
             self.assertEqual(self.worker_log("send"), [])
 
             # Per-account switch off blocks even with the global on.
