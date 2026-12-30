@@ -4,6 +4,9 @@
 //          clients/ios/TmuxWeb/AccountProfiles.swift \
 //          clients/ios/TmuxWeb/DebugLogic.swift \
 //          clients/ios/TmuxWeb/InterfaceDefaults.swift \
+//          clients/ios/TmuxWeb/WidgetLogic.swift \
+//          clients/ios/TmuxWeb/SplashQuoteLogic.swift \
+//          clients/ios/TmuxWeb/WorkspaceTabsLogic.swift \
 //          clients/ios/Tests/main.swift -o /tmp/focus_test
 //   /tmp/focus_test
 // (swift interpreter runs only the first file; swiftc
@@ -614,6 +617,54 @@ check(SplashQuoteLogic.badgeSeconds(remaining: 2.9) == 3
       && SplashQuoteLogic.badgeSeconds(remaining: 2.0) == 2
       && SplashQuoteLogic.badgeSeconds(remaining: 0.01) == 1,
       "splash: badge rounds up, never 0")
+
+
+// Workspace tabs (0.225.0): oldest -> newest, recent
+// rightmost, cap 10. A B C visiting A is B C A; the
+// server order dedupes recent (newest occurrence wins),
+// filters non-members, and prepends members missing
+// from recent in their existing order.
+check(WorkspaceTabsLogic.visit(["A", "B", "C"], "A")
+      == ["B", "C", "A"],
+      "tabs: A B C visit A -> B C A")
+check(WorkspaceTabsLogic.visit(["A", "B", "C"], "D")
+      == ["A", "B", "C", "D"],
+      "tabs: visit new appends rightmost")
+check(WorkspaceTabsLogic.ordered(
+        members: ["A", "B", "C"],
+        recent: ["A", "B", "C", "A"]) == ["B", "C", "A"],
+      "tabs: ordered dedupes recent, newest rightmost")
+check(WorkspaceTabsLogic.ordered(
+        members: ["A", "B", "C"],
+        recent: ["C", "X", "A"]) == ["B", "C", "A"],
+      "tabs: ordered filters non-members, missing prepends")
+check(WorkspaceTabsLogic.ordered(
+        members: ["A", "B", "C", "D"],
+        recent: ["D", "B"]) == ["A", "C", "D", "B"],
+      "tabs: missing members prepend in existing order")
+check(WorkspaceTabsLogic.ordered(
+        members: ["A", "A", "B"], recent: []) == ["A", "B"],
+      "tabs: ordered dedupes members")
+let ten = (1...10).map { "t\($0)" }
+check(WorkspaceTabsLogic.visit(ten, "t11")
+      == Array(ten.dropFirst()) + ["t11"],
+      "tabs: visit past cap evicts oldest")
+check(WorkspaceTabsLogic.visit(ten, "t1")
+      == Array(ten.dropFirst()) + ["t1"],
+      "tabs: visit existing at cap evicts nothing")
+let twelve = (1...12).map { "t\($0)" }
+check(WorkspaceTabsLogic.ordered(members: twelve,
+                                 recent: twelve)
+      == Array(twelve.suffix(10)),
+      "tabs: ordered caps at 10, oldest evicted")
+check(WorkspaceTabsLogic.replaying(
+        ["A", "B", "C"],
+        pending: [.visit("A"), .remove(["B"])])
+      == ["C", "A"],
+      "tabs: pending visit/remove replay in order")
+check(WorkspaceTabsLogic.removing(["A", "B", "C"],
+                                  ["B", "X"]) == ["A", "C"],
+      "tabs: removing ignores unknown ids")
 
 
 if failures > 0 {

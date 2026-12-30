@@ -1897,12 +1897,17 @@ import {marked} from '/assets/marked.esm.js?v=1';
         if(!button.hasAttribute('aria-current'))button.setAttribute('aria-current','page');
       }else if(button.hasAttribute('aria-current'))button.removeAttribute('aria-current');
     }
+    // Activation moves a tab rightmost; moving its node must not drop the
+    // keyboard focus that activated it.
+    const focused=list.contains(document.activeElement)?document.activeElement:null;
     let position=list.firstElementChild;
     for(const id of openTabs.keys()){
       const tab=workspaceTabNodes.get(id);
       if(tab!==position)list.insertBefore(tab,position);
       position=tab.nextElementSibling;
     }
+    if(focused && focused.isConnected && document.activeElement!==focused)
+      focused.focus({preventScroll:true});
     if(list.dataset.active!==state.selected){
       list.dataset.active=state.selected||'';
       const active=reveal && list.querySelector('[aria-current]')?.parentElement;

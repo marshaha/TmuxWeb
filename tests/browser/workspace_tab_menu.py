@@ -62,15 +62,23 @@ def main():
                         expect(menu).to_be_visible()
                         page.mouse.up()
                     expect(tabs.locator('[aria-current]')).to_have_attribute('data-open','%2')
+                    # Activating %2 made it the most recently used, so it sits
+                    # rightmost: oldest to newest, close actions follow this order.
+                    order=lambda: tabs.locator('[data-open]').evaluate_all(
+                        "els=>els.map(el=>el.dataset.open)")
+                    assert order()==['%1','%3','%4','%5','%6','%2'], order()
                     assert menu.evaluate("""el=>{const b=el.getBoundingClientRect();return b.left>=0 && b.right<=innerWidth &&
                          [...el.querySelectorAll('button')].every(btn=>btn.scrollWidth<=btn.clientWidth+1)}""")
                     menu.locator('[data-side=left]').click()
-                    expect(tabs.locator('[aria-current]')).to_have_attribute('data-open','%4')
-                    expect(tabs.locator('[data-open]')).to_have_count(3)
+                    expect(tabs.locator('[aria-current]')).to_have_attribute('data-open','%2')
+                    expect(tabs.locator('[data-open]')).to_have_count(4)
+                    assert order()==['%4','%5','%6','%2'], order()
                     target=tabs.locator('[data-open="%5"]')
                     target.click(button='right')
                     menu.locator('[data-side=right]').click()
-                    expect(tabs.locator('[aria-current]')).to_have_attribute('data-open','%4')
+                    expect(tabs.locator('[aria-current]')).to_have_attribute('data-open','%5')
+                    expect(tabs.locator('[data-open]')).to_have_count(2)
+                    assert order()==['%4','%5'], order()
                     target.press('Shift+F10')
                     expect(menu.locator('[data-side=right]')).to_be_disabled()
                     menu.locator('[data-side=others]').press('Enter')

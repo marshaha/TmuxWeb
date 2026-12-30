@@ -179,17 +179,19 @@ def main():
                     page.locator('#menu').click()
                 target = page.locator('#workspace-tabs [data-open="node~%4"]')
                 target.evaluate("el => {window.savedTabButton=el}")
+                # Single click: activation moves the tab to the right tail
+                # (recent-use order), so a second click at the same point
+                # would land on the tab that slid into its place.
                 if width == 390:
-                    # Double-click the visible end of a partially clipped tab, without re-locating.
                     point = target.evaluate("""el => {
                         const list=el.closest('#workspace-tabs');
                         list.scrollLeft=el.parentElement.offsetLeft+el.offsetWidth-40;
                         const box=el.getBoundingClientRect();
                         return [box.right-15,box.top+box.height/2];
                     }""")
-                    page.mouse.dblclick(*point)
+                    page.mouse.click(*point)
                 else:
-                    target.locator('span').dblclick()
+                    target.locator('span').click()
                 heading = page.locator('#selected-title')
                 expect(heading).to_have_text('同名收藏')
                 expect(heading).to_have_attribute('data-pane','node~%4')
