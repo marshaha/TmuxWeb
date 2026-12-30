@@ -661,8 +661,25 @@ let roomMembers = [
 ]
 check(RoomLogic.mentions(in: "@Annie Lee 看一下",
                          members: roomMembers)
-      == ["%1", "%2"],
-      "room: mention matches name and its prefix member")
+      == ["%2"],
+      "room: exact mention longest token wins, no prefix wake")
+check(RoomLogic.mentions(
+        in: "@%40 hi",
+        members: [RoomMember(memberRef: "%4", kind: "pane",
+                             displayName: "#1 codex"),
+                  RoomMember(memberRef: "%40", kind: "pane",
+                             displayName: "#2 codex")])
+      == ["%40"]
+      && RoomLogic.mentions(
+        in: "@#1 codex2 hi",
+        members: [RoomMember(memberRef: "%4", kind: "pane",
+                             displayName: "#1 codex")]).isEmpty
+      && RoomLogic.mentions(
+        in: "@#1 codex hi",
+        members: [RoomMember(memberRef: "%4", kind: "pane",
+                             displayName: "#1 codex")])
+      == ["%4"],
+      "room: @%40 cannot wake %4, exact tokens only")
 check(RoomLogic.mentions(in: "@host~%3 hi",
                          members: roomMembers)
       == ["host~%3"],
@@ -692,21 +709,54 @@ check(RoomLogic.deliveryLabel(roomDeliveries)
       == "已投递 1/5 · 等待 1 · 不确定 1 · 失败 1 · 已跳过 1"
       && RoomLogic.deliveryLabel([]) == nil,
       "room: delivery label aggregates states")
+check(RoomLogic.deliveryKind("submitted") == .submitted
+      && RoomLogic.deliveryLabel(
+        [RoomDelivery(memberRef: "%1", state: "submitted")])
+      == "已提交 1/1",
+      "room: submitted renders as 已提交, not waiting")
 let unsettledMsg = RoomMessage(
     seq: 7, deliveries: [RoomDelivery(memberRef: "%1",
                                       state: "uncertain")])
-check(RoomLogic.unsettledFromSeq([roomMsg(9), unsettledMsg])
-      == 6
-      && RoomLogic.unsettledFromSeq([roomMsg(9)]) == nil,
-      "room: unsettled deliveries rewind the poll cursor")
-// Owner gate: human owner unless clearly someone else's.
-check(RoomLogic.humanIsOwner(
-        room: Room(id: "r", name: "群", ownerRef: "user"),
-        members: roomMembers)
-      && !RoomLogic.humanIsOwner(
-        room: Room(id: "r", name: "群", ownerRef: "%9"),
-        members: roomMembers),
-      "room: humanIsOwner gates owner actions")
+let submittedMsg = RoomMessage(
+    seq: 8, deliveries: [RoomDelivery(memberRef: "%1",
+                                      state: "submitted")])
+check(RoomLogic.unsettledSeqs(
+        [roomMsg(9), unsettledMsg, submittedMsg]) == [7]
+      && RoomLogic.unsettledSeqs([roomMsg(9)]).isEmpty,
+      "room: unsettled seqs refresh by seq, submitted terminal")
+// Contiguous cursor: gaps and POST jumps never advance it.
+check(RoomLogic.advanceCursor(
+        5, messages: [roomMsg(6), roomMsg(8)]) == 6
+      && RoomLogic.advanceCursor(
+        5, messages: [roomMsg(8)]) == 5
+      && RoomLogic.advanceCursor(
+        5, messages: [roomMsg(6), roomMsg(7), roomMsg(8)]) == 8,
+      "room: cursor advances only across contiguous seqs")
+let roomHistory = RoomLogic.mergeMessages(
+    current: [], incoming: (1...620).map { roomMsg($0) })
+check(roomHistory?.count == 500
+      && roomHistory?.first?.seq == 121
+      && roomHistory?.last?.seq == 620,
+      "room: history over 500 caps to the newest 500")
+// Owner gate: server capabilities, not owner_ref guessing.
+// An agent-created room (owner_ref is a pane) still gives
+// the human owner controls when capabilities say so.
+let agentRoomJSON = """
+{"id": "r", "name": "群", "owner_ref": "%9",
+ "capabilities": {"human_owner": true, "can_pause": true,
+  "can_issue_grants": true, "can_revoke_grants": true,
+  "can_set_roles": true, "can_create_harness": true,
+  "can_invite": true, "mention_only_enforced": true,
+  "grant_ops": ["read", "create_room", "create_harness"],
+  "roles": ["coordinator", "member", "observer"]}}
+"""
+let agentRoom = try! JSONDecoder().decode(
+    Room.self, from: Data(agentRoomJSON.utf8))
+check(RoomLogic.humanIsOwner(room: agentRoom,
+                             members: roomMembers)
+      && agentRoom.caps.canIssueGrants
+      && agentRoom.caps.grantOps.contains("create_harness"),
+      "room: capabilities gate owner actions, agent room too")
 // Timestamps: epoch number/string, milliseconds, ISO-8601.
 check(RoomLogic.epoch("1700000000") == 1700000000,
       "room: epoch seconds string")

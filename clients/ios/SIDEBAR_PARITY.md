@@ -63,11 +63,11 @@ iOS `clients/ios/TmuxWeb/Views/RootView.swift`。
 | 分段位置 | Bot 与最近之间（Host\|Project\|Bot\|聊天室\|Recent\|Inbox） | GroupMode 顺序 主机/项目/Bot/聊天室/最近（rawValue 不变），listSections 显式 .room 分支（不落项目段）；reveal 展开 `rooms`/`room:<id>` 不依赖段序 | 🔧 |
 | 房间列表 | 房间行 + 新建 | collapseHeader「聊天室」段 + 新建按钮；行 = 头像首字 + 名 + 成员数/topic/已暂停 meta + 相对时间，选中 accent 底；展开 key `room:<id>` 显示 topic/项目/成员/消息 seq + 进入按钮；行数预算 cappedCount + 展开更多；搜索按名/topic/项目多词 AND | 🔧 |
 | 打开房间 | 群聊面 | 拼接画布原地换入（currentRoom，与 pane/chat 互斥），不弹 sheet，左滑回侧栏与 pane 一致；冷启动 lastSurfaceKind=room 恢复；列表页 push | 🔧 |
-| 消息流 | 群消息 + sender 名 + system 样式 | 实色气泡（自己 accent 右、他人 secondary 左 + sender 名/头像、system 居中胶囊）、Markdown 正文、回复引用行、长按回复/@/复制；Equatable 行 + 行数上限 300 | 🔧 |
-| 发送/轮询 | composer + 增量拉取；默认 explicit mentions（无 @ 静默 note、@all owner） | composer 焦点状态机复用（ChatComposerModel 隔离草稿、FocusCoverState、侧栏开合 resign/restore）；状态标签明示「@成员唤醒，无 @ 为静默记录」/将唤醒名单，@ 候选 chips 含 @all；client_msg_id 发送、失败同 id 重试；after_seq 增量轮询仅房间打开且前台时（3s，roster 15s），投递未 settle 时从最旧未 settle 行前重读，无变化不写状态 | 🔧 |
-| 暂停/投递/Grant | agent_paused 横幅+恢复、deliveries 聚合+owner retry/skip、grant 签发/列表/吊销 | 群聊面顶部暂停横幅 + owner 恢复按钮（POST pause），设置里也可暂停/恢复；消息行投递聚合（已投递 x/y·等待/不确定/失败），uncertain/failed 行 owner 重试/跳过（resolve，member_ref 编码）；成员行签发 grant，token 一次显示可复制、关闭清除，文案 TMUXWEB_ROOM_GRANT 重连 MCP 不粘聊天，列表/吊销容错明示 | 🔧 |
-| 成员管理 | 列表/手动添加/移除/新建 harness；Phase1 仅 live harness panes（含 Bot chats） | 成员 sheet：列表（kind/role/state 点）+ 移出（echo member_ref）；添加成员搜索筛选只列 live panes/Bot Chat（target=pane id，无 ext bot、无 muse/dsh chat、无 `bot:<host>/<id>`）；新建 harness 复用新建会话 agent 目录（host+agent picker）走 create-harness REST | 🔧 |
-| 房间设置 | 改名/mention_only/暂停/归档 | 改名/topic/仅@唤醒 Toggle（默认开，PATCH settings 全量回传保留未知键）+ 暂停/恢复唤醒；归档二次确认走 DELETE，归档后回侧栏；分享面无聊天室入口 | 🔧 |
+| 消息流 | 群消息 + sender 名 + system 样式 | 实色气泡（自己 accent 右、他人 secondary 左 + sender 名/头像、system 居中胶囊）、Markdown 正文、回复引用行、长按回复/@/复制；Equatable 行 + 行数上限 500 | 🔧 |
+| 发送/轮询 | composer + 增量拉取；默认 explicit mentions（无 @ 静默 note、@all owner） | composer 焦点状态机复用（ChatComposerModel 隔离草稿、FocusCoverState、侧栏开合 resign/restore）；状态标签明示「@成员唤醒，无 @ 为静默记录」/将唤醒名单，@ 候选 chips 含 @all；client_msg_id 发送、失败同 id 重试；latest 有界首屏 + 连续 cursor after_seq 追尾轮询仅房间打开且前台时（3s，roster 15s），投递未 settle 行按 seqs 独立刷新（不拖 cursor），submitted 显示「已提交」；草稿按房间隔离，精确 mention token（@%40 不唤醒 %4）；无变化不写状态 | 🔧 |
+| 暂停/投递/Grant | agent_paused 横幅+恢复、deliveries 聚合+owner retry/skip、grant 签发/列表/吊销 | 群聊面顶部暂停横幅 + owner 恢复按钮（POST pause），设置里也可暂停/恢复；消息行投递聚合（已投递 x/y·等待/不确定/失败），uncertain/failed 行 owner 重试/跳过（resolve，member_ref 编码）；owner 控件走服务端 capabilities（agent 建房也可签发 creator grant）：成员行角色菜单（coordinator/member/observer）、签发 grant 先选显式 ops（含 create_room/create_harness），token 一次显示可复制、关闭清除，文案 TMUXWEB_ROOM_GRANT 重连 MCP 不粘聊天，列表含 ops/state、吊销后明示 revoked | 🔧 |
+| 成员管理 | 列表/手动添加/移除/新建 harness；Phase1 仅 live harness panes（含 Bot chats） | 成员 sheet：列表（kind/role/state 点）+ 移出（echo member_ref）；添加成员搜索筛选只列 live panes/Bot Chat（target=pane id，无 ext bot、无 muse/dsh chat、无 `bot:<host>/<id>`）；新建 harness 复用新建会话 agent 目录（host+agent picker + 角色）走 create-harness REST，idempotency_key 按 intent 复用 | 🔧 |
+| 房间设置 | 改名/暂停/归档（mention-only 服务端强制，无开关） | 改名/topic（PATCH 不带 settings）+ 仅@唤醒说明文案 + 暂停/恢复唤醒；归档二次确认走 DELETE，归档后回侧栏；分享面无聊天室入口。房间人类路由需密码登录 owner cookie，API-token 模式 403 明示 | 🔧 |
 | 数据新鲜度 | — | OfflineCache rooms 槽首绘；loadAux 仅聊天室段显示时拉 + 切入时拉，赋值前 Equatable 比较 | 🔧 |
 
 ## 最近 / 收藏

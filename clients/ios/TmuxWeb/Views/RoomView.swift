@@ -20,6 +20,12 @@ import UIKit
 // @State only when RoomLogic.mergeMessages says something
 // actually changed.
 
+/// Unsent composer drafts, scoped per room id: room A's
+/// draft must never surface in room B. In-memory only.
+enum RoomDraftStore {
+    @MainActor static var drafts: [String: String] = [:]
+}
+
 struct RoomChatView: View {
     let api: APIClient
     let initialRoom: Room
@@ -35,9 +41,11 @@ struct RoomChatView: View {
     @State private var room: Room
     @State private var members: [RoomMember] = []
     @State private var messages: [RoomMessage] = []
-    /// after_seq cursor: highest seq rendered (or the
-    /// server's last_seq once an empty page confirms it).
+    /// Contiguous read cursor: only advances across seqs
+    /// actually present, independently of POST responses
+    /// and delivery refresh.
     @State private var cursor = 0
+    @State private var lastSeqHint = 0
     @State private var loaded = false
     @State private var error: String?
     @State private var sending = false
@@ -138,7 +146,6 @@ struct RoomChatView: View {
                 .padding(.top, 4)
             }
             RoomComposerView(model: composer, sending: sending,
-                             mentionOnly: room.mentionOnly,
                              members: members, isOwner: isOwner,
                              onSend: { send() })
         }
@@ -176,6 +183,26 @@ struct RoomChatView: View {
             .presentationDetents([.large])
         }
         .task { await runPoll() }
+        .onAppear {
+            if composer.draft.isEmpty,
+               let draft = RoomDraftStore.drafts[room.id] {
+                composer.draft = draft
+            }
+        }
+        .onDisappear {
+            if composer.draft.isEmpty {
+                RoomDraftStore.drafts.removeValue(forKey: room.id)
+            } else {
+                RoomDraftStore.drafts[room.id] = composer.draft
+            }
+        }
+        .onChange(of: composer.draft) { _, draft in
+            if draft.isEmpty {
+                RoomDraftStore.drafts.removeValue(forKey: room.id)
+            } else {
+                RoomDraftStore.drafts[room.id] = draft
+            }
+        }
     }
 
     private var topBar: some View {
@@ -202,7 +229,7 @@ struct RoomChatView: View {
             Text("成员唤醒已暂停：消息仍会记录，但不会唤醒成员。")
                 .font(.caption)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if isOwner {
+            if room.caps.canPause {
                 Button(pauseBusy ? "恢复中…" : "恢复") {
                     setPaused(false)
                 }
@@ -246,13 +273,12 @@ struct RoomChatView: View {
                     id: room.id, seq: message.seq,
                     memberRef: memberRef, action: action)
                 error = nil
-                // Re-read from just before the row so its
-                // delivery state settles in place.
-                if let page = try? await api.roomMessages(
-                    id: room.id,
-                    afterSeq: max(0, message.seq - 1),
-                    limit: 100) {
-                    apply(page)
+                // Re-read the row by seq so its delivery
+                // state settles in place; the cursor is
+                // not dragged back.
+                if let page = try? await api.roomMessagesBySeqs(
+                    id: room.id, seqs: [message.seq]) {
+                    apply(page, advance: false)
                 }
             } catch {
                 self.error = "投递处理失败："
@@ -269,9 +295,6 @@ struct RoomChatView: View {
             parts.append(topic)
         }
         if room.agentPaused { parts.append("已暂停") }
-        else if !room.mentionOnly {
-            parts.append("每条唤醒全体")
-        }
         return parts.joined(separator: " · ")
     }
 
@@ -316,8 +339,8 @@ struct RoomChatView: View {
             tick += 1
             await pollMessages()
             // Roster/settings drift (a member joined from
-            // another client, mention_only flipped) rides a
-            // slower cadence than the message stream.
+            // another client) rides a slower cadence than
+            // the message stream.
             if tick % 5 == 0 { await refreshDetail() }
         }
     }
@@ -325,20 +348,21 @@ struct RoomChatView: View {
     private func loadInitial() async {
         await refreshDetail()
         do {
-            var page = try await api.roomMessages(
-                id: room.id, afterSeq: 0, limit: 100)
-            apply(page)
-            // after_seq=0 may page from the head; walk
-            // forward (bounded) until the tail is reached,
-            // the merge cap keeps only the rendered tail.
-            var hops = 0
-            while let lastSeq = page.lastSeq, cursor < lastSeq,
-                  !page.messages.isEmpty, hops < 10,
-                  !Task.isCancelled {
-                hops += 1
-                page = try await api.roomMessages(
-                    id: room.id, afterSeq: cursor, limit: 100)
-                apply(page)
+            // Bounded latest page first, never a walk from
+            // seq 0 through the whole history.
+            let page = try await api.roomLatestMessages(
+                id: room.id, limit: 100)
+            apply(page, advance: false)
+            if let lastSeq = page.lastSeq {
+                lastSeqHint = lastSeq
+                // Cursor sits at the tail only when the
+                // latest page actually reaches it.
+                if page.messages.last?.seq == lastSeq {
+                    cursor = lastSeq
+                } else {
+                    cursor = RoomLogic.advanceCursor(
+                        0, messages: messages)
+                }
             }
             loaded = true
             if error != nil { error = nil }
@@ -350,31 +374,49 @@ struct RoomChatView: View {
     private func pollMessages() async {
         guard loaded else { return }
         do {
-            // Delivery states settle after the message
-            // lands: while any row is unsettled, re-read
-            // from just before it; otherwise tail-only.
-            let after = RoomLogic.unsettledFromSeq(messages)
-                ?? cursor
-            let page = try await api.roomMessages(
-                id: room.id, afterSeq: after, limit: 100)
-            apply(page)
+            // Tail: advance the contiguous cursor page by
+            // page until the server has no more (concurrent
+            // senders included).
+            for _ in 0..<20 {
+                let before = cursor
+                let page = try await api.roomMessages(
+                    id: room.id, afterSeq: cursor, limit: 100)
+                apply(page)
+                if !page.hasMore || page.messages.isEmpty {
+                    break
+                }
+                if cursor == before { break }
+            }
+            // Delivery refresh by seq, independent of the
+            // cursor: old failed/uncertain rows settle in
+            // place without dragging the tail back.
+            let seqs = RoomLogic.unsettledSeqs(messages)
+            for chunkStart in stride(from: 0, to: seqs.count,
+                                     by: 100) {
+                let chunk = Array(seqs[chunkStart
+                    ..< min(chunkStart + 100, seqs.count)])
+                let page = try await api.roomMessagesBySeqs(
+                    id: room.id, seqs: chunk)
+                apply(page, advance: false)
+            }
         } catch {
             // Transient poll failures stay silent; the next
             // tick retries and the stream self-heals.
         }
     }
 
-    private func apply(_ page: RoomMessagesResponse) {
+    private func apply(_ page: RoomMessagesResponse,
+                       advance: Bool = true) {
         if let merged = RoomLogic.mergeMessages(
             current: messages, incoming: page.messages) {
             messages = merged
         }
-        let seen = RoomLogic.lastSeq(of: page.messages)
-        if seen > cursor {
-            cursor = seen
-        } else if page.messages.isEmpty,
-                  let lastSeq = page.lastSeq, lastSeq > cursor {
-            cursor = lastSeq
+        if let lastSeq = page.lastSeq {
+            lastSeqHint = max(lastSeqHint, lastSeq)
+        }
+        if advance {
+            cursor = RoomLogic.advanceCursor(
+                cursor, messages: messages)
         }
     }
 
@@ -430,8 +472,12 @@ struct RoomChatView: View {
                     composer.draft = ""
                 }
                 if let message {
+                    // Merge only; the tail poll advances the
+                    // contiguous cursor across any gap.
                     apply(RoomMessagesResponse(
-                        messages: [message], lastSeq: message.seq))
+                        messages: [message], lastSeq: message.seq),
+                        advance: false)
+                    await pollMessages()
                 } else {
                     await pollMessages()
                 }
@@ -712,7 +758,6 @@ struct RoomAvatar: View {
 private struct RoomComposerView: View {
     @ObservedObject var model: ChatComposerModel
     let sending: Bool
-    let mentionOnly: Bool
     let members: [RoomMember]
     let isOwner: Bool
     var onSend: () -> Void
@@ -746,8 +791,8 @@ private struct RoomComposerView: View {
     }
 
     /// Explicit-mention wake, stated where the human types:
-    /// no @ is a silent note, @ wakes (only when the room
-    /// kept the default mention_only).
+    /// no @ is a silent note, @ wakes. Server-enforced;
+    /// there is no mention-only switch.
     private var statusLabel: String {
         let mentions = RoomLogic.mentions(in: model.draft,
                                           members: members)
@@ -760,9 +805,7 @@ private struct RoomComposerView: View {
             }
             return "将唤醒 " + names.joined(separator: "、")
         }
-        return mentionOnly
-            ? "聊天室 · @成员唤醒，无 @ 为静默记录"
-            : "聊天室 · 每条消息唤醒全体"
+        return "聊天室 · @成员唤醒，无 @ 为静默记录"
     }
 
     /// Trailing @token being typed, for candidate chips.
@@ -978,10 +1021,15 @@ struct RoomMembersView: View {
     @State private var grants: [RoomGrant] = []
     @State private var grantsError: String?
     @State private var issuingRef: String?
+    /// Member whose grant ops are being chosen (explicit
+    /// ops, create_room/create_harness opt-in).
+    @State private var grantTarget: RoomMember?
+    @State private var grantOps: Set<String> = []
     /// One-time token from the last issue; cleared when its
     /// sheet closes, never persisted.
     @State private var issuedToken: String?
     @State private var revokingId: String?
+    @State private var roleBusyRef: String?
 
     init(api: APIClient, room: Room, members: [RoomMember],
          onRosterChange: @escaping ([RoomMember]) -> Void) {
@@ -1016,7 +1064,7 @@ struct RoomMembersView: View {
                         memberRow(member)
                     }
                 }
-                if isOwner {
+                if room.caps.canIssueGrants {
                     Section {
                         if let grantsError {
                             Text("Grant 列表读取失败：\(grantsError)")
@@ -1076,6 +1124,10 @@ struct RoomMembersView: View {
                 tokenSheet
                     .presentationDetents([.medium])
             }
+            .sheet(item: $grantTarget) { member in
+                grantOpsSheet(member)
+                    .presentationDetents([.medium, .large])
+            }
             .task { await reload(); await loadGrants() }
         }
     }
@@ -1122,17 +1174,19 @@ struct RoomMembersView: View {
                 }?.displayName ?? grant.memberRef ?? "成员")
                     .font(.system(size: 15))
                     .lineLimit(1)
-                Text([grant.id, grant.state]
+                Text([grant.id, grant.state,
+                      grant.ops.joined(separator: " ")]
                     .compactMap { $0 }
                     .filter { !$0.isEmpty }
                     .joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
             }
             Spacer()
             if revokingId == grant.id {
                 ProgressView().controlSize(.small)
-            } else {
+            } else if !grant.isRevoked
+                        && room.caps.canRevokeGrants {
                 Button("吊销", role: .destructive) {
                     revoke(grant)
                 }
@@ -1144,7 +1198,7 @@ struct RoomMembersView: View {
     }
 
     private func loadGrants() async {
-        guard isOwner else { return }
+        guard room.caps.canIssueGrants else { return }
         do {
             grants = try await api.roomGrants(id: room.id)
             grantsError = nil
@@ -1156,13 +1210,81 @@ struct RoomMembersView: View {
         }
     }
 
-    private func issue(_ member: RoomMember) {
+    private func selectGrantTarget(_ member: RoomMember) {
+        let privileged = ["owner", "coordinator"]
+            .contains(member.role ?? "")
+        grantOps = Set(["read", "join", "leave"]
+            + (member.role == "observer" ? [] : ["send"])
+            + (privileged
+               ? ["invite", "remove", "resolve"] : []))
+        grantTarget = member
+    }
+
+    private func grantOpsSheet(
+        _ member: RoomMember
+    ) -> some View {
+        let privileged = ["owner", "coordinator"]
+            .contains(member.role ?? "")
+        let labels = [
+            "read": "read 读取", "send": "send 发言",
+            "join": "join 加入", "leave": "leave 离开",
+            "invite": "invite 邀请", "remove": "remove 移出",
+            "resolve": "resolve 处理投递",
+            "create_room": "create_room 建房",
+            "create_harness": "create_harness 建 harness",
+        ]
+        return NavigationStack {
+            List {
+                Section {
+                    ForEach(room.caps.grantOps, id: \.self) { op in
+                        let needsRole = ["invite", "remove",
+                                         "resolve",
+                                         "create_harness"]
+                            .contains(op) && !privileged
+                        Toggle(isOn: Binding(
+                            get: { grantOps.contains(op) },
+                            set: { on in
+                                if on { grantOps.insert(op) }
+                                else { grantOps.remove(op) }
+                            })) {
+                            Text((labels[op] ?? op)
+                                 + (needsRole
+                                    ? "（需 coordinator）" : ""))
+                        }
+                        .disabled(needsRole)
+                    }
+                } header: {
+                    Text("为 \(member.displayName) 签发 grant")
+                } footer: {
+                    Text("create_room / create_harness 必须显式勾选；token 只显示一次，配置到该成员的 TMUXWEB_ROOM_GRANT 并重连 MCP。")
+                }
+            }
+            .navigationTitle("选择 grant ops")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { grantTarget = nil }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("确认签发") {
+                        grantTarget = nil
+                        issue(member, ops: Array(grantOps)
+                            .sorted())
+                    }
+                    .disabled(grantOps.isEmpty)
+                }
+            }
+        }
+    }
+
+    private func issue(_ member: RoomMember, ops: [String]) {
         issuingRef = member.memberRef
         Task {
             defer { issuingRef = nil }
             do {
                 let grant = try await api.issueRoomGrant(
-                    id: room.id, memberRef: member.memberRef)
+                    id: room.id, memberRef: member.memberRef,
+                    ops: ops)
                 error = nil
                 if let token = grant?.token, !token.isEmpty {
                     issuedToken = token
@@ -1212,19 +1334,43 @@ struct RoomMembersView: View {
                       : Color.gray.opacity(0.45))
                 .frame(width: 7, height: 7)
                 .accessibilityLabel(member.isOnline ? "在线" : "离线")
+            if room.caps.canSetRoles && !isHuman(member)
+                && member.role != "owner" {
+                if roleBusyRef == member.memberRef {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Menu(member.role ?? "member") {
+                        ForEach(room.caps.roles, id: \.self) {
+                            role in
+                            Button(role) {
+                                setRole(member, role: role)
+                            }
+                        }
+                    }
+                    .font(.caption)
+                    .accessibilityLabel(
+                        "设置 \(member.displayName) 的角色")
+                }
+            }
             if issuingRef == member.memberRef {
                 ProgressView().controlSize(.small)
-            } else if isOwner && !isSelf(member) {
-                Button("签发 grant") { issue(member) }
-                    .font(.caption)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .accessibilityLabel(
-                        "为 \(member.displayName) 签发 grant")
+            } else if room.caps.canIssueGrants
+                        && !isHuman(member) {
+                // Creator/owner pane included: the human
+                // issues its grant in agent-created rooms.
+                Button("签发 grant") {
+                    selectGrantTarget(member)
+                }
+                .font(.caption)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityLabel(
+                    "为 \(member.displayName) 签发 grant")
             }
             if busyRefs.contains(member.memberRef) {
                 ProgressView().controlSize(.small)
-            } else if !isSelf(member) {
+            } else if !isHuman(member)
+                        && member.role != "owner" {
                 Button(role: .destructive) {
                     removing = member
                 } label: {
@@ -1237,10 +1383,27 @@ struct RoomMembersView: View {
         }
     }
 
-    private func isSelf(_ member: RoomMember) -> Bool {
-        ["user", "human", "owner"].contains(
+    private func isHuman(_ member: RoomMember) -> Bool {
+        ["user", "human"].contains(
             (member.kind ?? "").lowercased())
-            || member.memberRef == room.ownerRef
+            || member.memberRef == "human:owner"
+    }
+
+    private func setRole(_ member: RoomMember, role: String) {
+        roleBusyRef = member.memberRef
+        Task {
+            defer { roleBusyRef = nil }
+            do {
+                try await api.setRoomMemberRole(
+                    id: room.id, target: member.memberRef,
+                    role: role)
+                error = nil
+                await reload()
+            } catch {
+                self.error = "设置角色失败："
+                    + error.localizedDescription
+            }
+        }
     }
 
     private func memberMeta(_ member: RoomMember) -> String {
@@ -1488,6 +1651,11 @@ struct RoomCreateHarnessView: View {
     @State private var name = ""
     @State private var path = ""
     @State private var botName = ""
+    @State private var role = "member"
+    /// One idempotency key per create intent: retry with
+    /// the same fields reuses it, changed fields mint new.
+    @State private var intentKey = UUID().uuidString
+    @State private var intentFingerprint = ""
     @State private var busy = false
     @State private var error: String?
     /// Generation guard: a slow catalog fetch for a
@@ -1524,6 +1692,11 @@ struct RoomCreateHarnessView: View {
                         .textInputAutocapitalization(.never)
                     TextField("Bot 名（可选，建为 Bot）", text: $botName)
                         .autocorrectionDisabled()
+                    Picker("角色", selection: $role) {
+                        Text("member").tag("member")
+                        Text("coordinator").tag("coordinator")
+                        Text("observer").tag("observer")
+                    }
                 }
                 if let error {
                     Section { Text(error).foregroundStyle(.red) }
@@ -1577,6 +1750,13 @@ struct RoomCreateHarnessView: View {
     private func create() {
         busy = true
         error = nil
+        let fingerprint = [hostId, agent, name, path, botName,
+                           role].joined(separator: "\u{1f}")
+        if fingerprint != intentFingerprint {
+            intentFingerprint = fingerprint
+            intentKey = UUID().uuidString
+        }
+        let key = intentKey
         Task {
             defer { busy = false }
             do {
@@ -1588,7 +1768,9 @@ struct RoomCreateHarnessView: View {
                         in: .whitespaces),
                     host: hostId,
                     botName: botName.trimmingCharacters(
-                        in: .whitespaces))
+                        in: .whitespaces),
+                    role: role,
+                    idempotencyKey: key)
                 if let detail = try? await api.roomDetail(
                     id: room.id) {
                     onRosterChange(detail.members)
@@ -1603,12 +1785,11 @@ struct RoomCreateHarnessView: View {
 
 // MARK: - settings
 
-/// Room settings: rename, topic, mention_only (default on:
-/// only @ wakes, no @ is a silent note), pause/resume
-/// member waking, and archive (DELETE) behind a second
-/// confirmation. Saving PATCHes
-/// name/topic plus the whole settings object with only
-/// mention_only flipped, so unknown settings survive.
+/// Room settings: rename, topic, pause/resume member
+/// waking, and archive (DELETE) behind a second
+/// confirmation. Mention-only wake is server-enforced
+/// true; there is no switch. Saving PATCHes name/topic
+/// only.
 struct RoomSettingsView: View {
     let api: APIClient
     let room: Room
@@ -1618,7 +1799,6 @@ struct RoomSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
     @State private var topic: String
-    @State private var mentionOnly: Bool
     @State private var paused: Bool
     @State private var pauseBusy = false
     @State private var busy = false
@@ -1634,7 +1814,6 @@ struct RoomSettingsView: View {
         self.onArchived = onArchived
         _name = State(initialValue: room.name)
         _topic = State(initialValue: room.topic ?? "")
-        _mentionOnly = State(initialValue: room.mentionOnly)
         _paused = State(initialValue: room.agentPaused)
     }
 
@@ -1652,9 +1831,9 @@ struct RoomSettingsView: View {
                     }
                 }
                 Section {
-                    Toggle("仅 @ 时唤醒（默认）", isOn: $mentionOnly)
-                } footer: {
-                    Text("默认仅 @ 唤醒：无 @ 的消息是静默记录（note），不唤醒任何成员；@all 唤醒全体（owner）。关闭则每条消息都会唤醒全体成员。")
+                    Text("仅 @ 时唤醒成员，无 @ 为静默记录（note）；@all 唤醒全体（owner）。服务端强制，不可关闭。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
                 Section {
                     HStack {
@@ -1708,20 +1887,16 @@ struct RoomSettingsView: View {
     private func save() {
         busy = true
         error = nil
-        var settings = room.settings
-        settings["mention_only"] = .bool(mentionOnly)
         let newName = name.trimmingCharacters(in: .whitespaces)
         let newTopic = topic.trimmingCharacters(in: .whitespaces)
         Task {
             defer { busy = false }
             do {
                 try await api.updateRoom(
-                    id: room.id, name: newName, topic: newTopic,
-                    settings: settings)
+                    id: room.id, name: newName, topic: newTopic)
                 var saved = room
                 saved.name = newName
                 saved.topic = newTopic.isEmpty ? nil : newTopic
-                saved.settings = settings
                 // Prefer the server's copy when it answers.
                 if let detail = try? await api.roomDetail(
                     id: room.id), let fresh = detail.room {

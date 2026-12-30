@@ -138,6 +138,9 @@ class RoomAPISurfaceTest(unittest.TestCase):
                        '"reply_to"', '"target"',
                        '"paused"', '"action"', '"member_ref"',
                        '"project_name"', '"bot_name"',
+                       '"bot_id"', '"idempotency_key"',
+                       '"ops"', '"latest"', '"seqs"',
+                       '"before_seq"', "/members/role",
                        "OfflineCache.saveRoomsData(data)"):
             self.assertIn(marker, src, marker)
         for method in ("func rooms()", "func createRoom(",
@@ -151,7 +154,11 @@ class RoomAPISurfaceTest(unittest.TestCase):
                        "func resolveRoomDelivery(",
                        "func issueRoomGrant(",
                        "func roomGrants(",
-                       "func revokeRoomGrant("):
+                       "func revokeRoomGrant(",
+                       "func setRoomMemberRole(",
+                       "func roomLatestMessages(",
+                       "func roomMessagesBySeqs(",
+                       "func roomMessagesBefore("):
             self.assertIn(method, src, method)
 
     def test_methods(self):
@@ -180,7 +187,15 @@ class RoomViewTest(unittest.TestCase):
                        "RoomLogic.mentions",
                        "client_msg_id",
                        "afterSeq: cursor",
-                       "mention_only",
+                       "roomLatestMessages",
+                       "roomMessagesBySeqs",
+                       "advanceCursor",
+                       "unsettledSeqs",
+                       "RoomDraftStore",
+                       "setRoomMemberRole",
+                       "selectGrantTarget",
+                       "create_harness",
+                       "idempotencyKey",
                        "confirmationDialog",
                        "deleteRoom",
                        "createRoomHarness",
@@ -198,8 +213,17 @@ class RoomViewTest(unittest.TestCase):
                        "roomGrants", "revokeRoomGrant",
                        "TMUXWEB_ROOM_GRANT",
                        "@成员唤醒，无 @ 为静默记录",
-                       "@all", "unsettledFromSeq"):
+                       "@all", "room.caps"):
             self.assertIn(marker, src, marker)
+
+    def test_no_mention_only_switch(self):
+        src = read(ROOM_VIEW)
+        self.assertNotIn('Toggle("仅 @ 时唤醒', src)
+        self.assertNotIn("每条唤醒全体", src)
+        self.assertNotIn("每条消息唤醒全体", src)
+        self.assertIn("服务端强制，不可关闭", src)
+        root = read(ROOT_VIEW)
+        self.assertIn(".id(room.id)", root)
 
     def test_poll_only_while_open_and_no_idle_writes(self):
         src = read(ROOM_VIEW)
@@ -249,6 +273,11 @@ class RoomLogicTest(unittest.TestCase):
                        "room: mention by member_ref",
                        "room: @all is a whole-token mention",
                        "room: delivery label aggregates states",
+                       "room: submitted renders as 已提交, not waiting",
+                       "room: @%40 cannot wake %4, exact tokens only",
+                       "room: cursor advances only across contiguous seqs",
+                       "room: history over 500 caps to the newest 500",
+                       "room: capabilities gate owner actions, agent room too",
                        "room: bare room defaults to explicit-mention wake",
                        "RoomLogic.swift"):
             self.assertIn(marker, cases, marker)

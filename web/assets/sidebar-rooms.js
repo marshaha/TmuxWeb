@@ -4,11 +4,15 @@
 // members are live harness panes only (Bot chats included; external bots
 // and muse/dsh chats are deferred server-side). Waking is explicit by
 // default: a message without @mentions is a silent note, @member wakes
-// that member and @all (owner/coordinator) wakes everyone. Polling is
-// scoped to what is on screen: the list refreshes only while its view is
-// open, and messages are pulled incrementally (after_seq) only while a
-// room is open. Renders are signature-guarded and rows are reused, like
-// the Bot/Recent panels.
+// that member and @all (owner/coordinator) wakes everyone; mention-only
+// wake is server-enforced and has no client switch. Polling is scoped
+// to what is on screen: the list refreshes only while its view is open,
+// and messages start from a bounded latest page, then advance a
+// contiguous cursor (after_seq) with delivery refresh by seqs, only
+// while a room is open. Drafts/replies/grants/timers are scoped to the
+// room instance and stale async completions are ignored. Renders are
+// signature-guarded, rows are reused, and rendering is capped at 500
+// messages / 12k DOM nodes, like the Bot/Recent panels.
 (() => {
   const el = id => document.getElementById(id);
   const panel = el('room-panel');
@@ -223,6 +227,12 @@
               <button type="button" id="room-grant-copy">复制 token</button>
               <button type="button" id="room-grant-close">关闭（清除）</button>
             </div>
+            <div id="room-grant-ops" hidden>
+              <p id="room-grant-ops-title"></p>
+              <div id="room-grant-ops-list"></div>
+              <button type="button" id="room-grant-issue">确认签发</button>
+              <button type="button" id="room-grant-cancel">取消</button>
+            </div>
             <div id="room-grants"></div>
             <h4>添加成员</h4>
             <input type="search" id="room-candidate-search" placeholder="搜索窗格 / Bot Chat"
@@ -235,6 +245,10 @@
               <label>名称（可选）<input id="room-harness-name" maxlength="80" autocomplete="off"></label>
               <label>工作目录（可选）<input id="room-harness-path" autocomplete="off" spellcheck="false"></label>
               <label>绑定 Bot（可选）<select id="room-harness-bot"><option value="">不绑定</option></select></label>
+              <label>角色<select id="room-harness-role">
+                <option value="member">member</option>
+                <option value="coordinator">coordinator</option>
+                <option value="observer">observer</option></select></label>
               <button type="submit" id="room-harness-submit">新建并加入</button>
             </form>
             <p id="room-members-status" role="status"></p>
@@ -244,8 +258,7 @@
             <form id="room-settings-form">
               <label>名称<input id="room-settings-name" maxlength="80" autocomplete="off"></label>
               <label>主题<input id="room-settings-topic" maxlength="200" autocomplete="off"></label>
-              <label class="room-check"><input type="checkbox" id="room-settings-mention-only">
-                仅 @ 时唤醒成员（默认；无 @ 为静默记录）</label>
+              <p class="room-grant-note">唤醒规则：仅 @ 时唤醒成员，无 @ 为静默记录（服务端强制，不可关闭）。</p>
               <button type="submit" id="room-settings-submit">保存设置</button>
             </form>
             <div class="room-pause-setting">
@@ -269,11 +282,19 @@
   const messagesEl = el('room-messages'), chatStatus = el('room-chat-status');
   const side = el('room-side'), input = el('room-input');
 
-  let open = null; // {id, room, members, messages, lastSeq, pending:Map, timer, detailAt, opener}
+  let open = null; // room instance: {id, room, members, messages, cursor,
+  // lastSeq, hasMoreBefore, nextBefore, reply, grants, grantsError,
+  // grantTarget, harnessIntent, timer, detailAt, opener, pulling}
   let msgSignature = '', memberSignature = '', candidateSignature = '';
+  const drafts = new Map(); // room id -> unsent composer text
 
-  function roomPath(suffix = '') {
-    return '/api/rooms/' + encodeURIComponent(open.id) + suffix;
+  function roomPath(suffix = '', room = open) {
+    return '/api/rooms/' + encodeURIComponent(room.id) + suffix;
+  }
+  function saveDraft() {
+    if (!open) return;
+    if (input.value) drafts.set(open.id, input.value);
+    else drafts.delete(open.id);
   }
   function memberNames() {
     return (open?.members || []).map(m => m.display_name || m.member_ref).filter(Boolean);
@@ -281,17 +302,23 @@
   function roomPaused(room) {
     return !!(room?.agent_paused ?? room?.settings?.agent_paused);
   }
-  // The human using this client is the owner unless the room
-  // clearly belongs to someone else; owner-only actions
-  // (pause/resume, delivery resolve, grants, @all) gate on it
-  // and the server still has the final say.
-  function humanIsOwner() {
-    if (!open) return false;
-    const ownerRef = open.room?.owner_ref;
-    if (ownerRef && !['user', 'human', 'me', 'owner'].includes(String(ownerRef).toLowerCase()))
-      return open.members.some(m => m.role === 'owner' &&
-        ['user', 'human'].includes(String(m.kind || '').toLowerCase()));
-    return true;
+  // Owner controls come from server capabilities, never from guessing
+  // owner_ref: in an agent-created room the human is still the room
+  // owner for pause/grants/roles.  The fallback only covers payloads
+  // from older servers without capabilities.
+  function capabilities(room = open) {
+    const caps = room?.room?.capabilities;
+    if (caps) return caps;
+    return {human_owner: true, can_pause: true, can_issue_grants: true,
+      can_revoke_grants: true, can_set_roles: true,
+      can_create_harness: true, can_invite: true,
+      mention_only_enforced: true,
+      grant_ops: ['create_harness', 'create_room', 'invite', 'join',
+        'leave', 'read', 'remove', 'resolve', 'send'],
+      roles: ['coordinator', 'member', 'observer']};
+  }
+  function humanIsOwner(room = open) {
+    return !!room && capabilities(room).human_owner !== false;
   }
   function memberLabel(ref) {
     const member = (open?.members || []).find(m => m.member_ref === ref);
@@ -299,6 +326,9 @@
   }
   const DELIVERY_KIND = state => {
     const value = String(state || '').toLowerCase();
+    // submitted = pasted and submitted to the harness; it is not an
+    // acknowledgement and must not render as waiting.
+    if (value === 'submitted') return 'submitted';
     if (['delivered', 'done', 'sent', 'acked', 'ok', 'success'].includes(value)) return 'delivered';
     if (['failed', 'error'].includes(value)) return 'failed';
     if (['uncertain', 'unknown'].includes(value)) return 'uncertain';
@@ -308,33 +338,74 @@
   function deliverySummary(message) {
     const rows = Array.isArray(message.deliveries) ? message.deliveries : [];
     if (!rows.length) return null;
-    const counts = {delivered: 0, waiting: 0, failed: 0, uncertain: 0, skipped: 0};
+    const counts = {submitted: 0, delivered: 0, waiting: 0, failed: 0, uncertain: 0, skipped: 0};
     for (const row of rows) counts[DELIVERY_KIND(row?.state)] += 1;
-    const parts = ['已投递 ' + counts.delivered + '/' + rows.length];
+    const parts = [];
+    if (counts.submitted) parts.push('已提交 ' + counts.submitted + '/' + rows.length);
+    if (counts.delivered || !counts.submitted)
+      parts.push('已投递 ' + counts.delivered + '/' + rows.length);
     if (counts.waiting) parts.push('等待 ' + counts.waiting);
     if (counts.uncertain) parts.push('不确定 ' + counts.uncertain);
     if (counts.failed) parts.push('失败 ' + counts.failed);
     if (counts.skipped) parts.push('已跳过 ' + counts.skipped);
     return {counts, label: parts.join(' · ')};
   }
-  // Highlight @mentions of current members (and any names the server lists).
-  function renderBody(body, mentions) {
-    const names = [...new Set(['all', ...memberNames(),
-      ...(mentions || []).map(m => typeof m === 'string' ? m : m?.display_name || m?.member_ref).filter(Boolean)])]
-      .sort((a, b) => b.length - a.length);
-    const fragment = document.createDocumentFragment();
-    let rest = String(body ?? '');
-    while (rest) {
-      let hit = null, at = -1;
-      for (const name of names) {
-        const index = rest.indexOf('@' + name);
-        if (index >= 0 && (at < 0 || index < at)) { hit = name; at = index; }
+  // Exact mention tokens: @%40 must not wake %4.  A hit needs a
+  // non-token char before '@' (or start) and a non-continuation char
+  // after the full token (or end); longest token wins, hits never
+  // overlap.  Used for both wake decisions and highlighting.
+  const MENTION_CONT = /[A-Za-z0-9_%#-]/;
+  function mentionHits(text, candidates) {
+    const value = String(text ?? '');
+    const sorted = [...candidates].filter(c => c.token)
+      .sort((a, b) => b.token.length - a.token.length);
+    const hits = [];
+    for (let at = 0; at < value.length; at++) {
+      if (value[at] !== '@') continue;
+      if (at > 0 && /[A-Za-z0-9_@%#-]/.test(value[at - 1])) continue;
+      for (const candidate of sorted) {
+        if (!value.startsWith(candidate.token, at + 1)) continue;
+        const after = value[at + 1 + candidate.token.length];
+        if (after !== undefined && MENTION_CONT.test(after)) continue;
+        hits.push({at, token: candidate.token, ref: candidate.ref});
+        at += candidate.token.length;
+        break;
       }
-      if (!hit) { fragment.append(document.createTextNode(rest)); break; }
-      if (at) fragment.append(document.createTextNode(rest.slice(0, at)));
-      fragment.append(element('mark', '@' + hit, 'room-mention'));
-      rest = rest.slice(at + hit.length + 1);
     }
+    return hits;
+  }
+  function mentionCandidates(room = open) {
+    const candidates = [{token: 'all', ref: 'all'}];
+    for (const member of room?.members || []) {
+      if (member.display_name)
+        candidates.push({token: member.display_name, ref: member.member_ref});
+      if (member.member_ref)
+        candidates.push({token: member.member_ref, ref: member.member_ref});
+    }
+    return candidates;
+  }
+  // Highlight exact @mentions of current members (and names the server lists).
+  function renderBody(body, mentions) {
+    const candidates = mentionCandidates();
+    for (const mention of mentions || []) {
+      const label = typeof mention === 'string' ? null
+        : mention?.display_name || mention?.member_ref;
+      if (label) candidates.push({token: label, ref: label});
+      if (typeof mention === 'string')
+        candidates.push({token: mention, ref: mention});
+    }
+    const value = String(body ?? '');
+    const fragment = document.createDocumentFragment();
+    let rest = 0;
+    for (const hit of mentionHits(value, candidates)) {
+      if (hit.at > rest)
+        fragment.append(document.createTextNode(value.slice(rest, hit.at)));
+      fragment.append(element('mark', '@' + hit.token, 'room-mention'));
+      rest = hit.at + hit.token.length + 1;
+    }
+    if (rest < value.length)
+      fragment.append(document.createTextNode(value.slice(rest)));
+    if (!value) fragment.append(document.createTextNode(''));
     return fragment;
   }
   function renderMessages(force = false) {
@@ -344,9 +415,23 @@
     if (!force && signature === msgSignature) return;
     msgSignature = signature;
     const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80;
+    // Cap rendering at 500 messages and 12k DOM nodes: keep the newest
+    // window that fits (pending/failed own rows are newest, so kept).
+    const renderable = [];
+    let nodeBudget = 11500;
+    for (let i = open.messages.length - 1; i >= 0 && renderable.length < 500; i--) {
+      const message = open.messages[i];
+      const marks = mentionHits(message.body, mentionCandidates()).length;
+      const actions = (message.deliveries || []).filter(d =>
+        ['uncertain', 'failed'].includes(DELIVERY_KIND(d?.state))).length * 3;
+      const estimate = 10 + marks + actions;
+      if (renderable.length && estimate > nodeBudget) break;
+      nodeBudget -= estimate;
+      renderable.unshift(message);
+    }
     const old = new Map([...messagesEl.children].map(row => [row.dataset.key, row]));
     let next = messagesEl.firstElementChild;
-    for (const message of open.messages) {
+    for (const message of renderable) {
       const key = message.seq != null ? 'seq:' + message.seq : 'tmp:' + message.client_msg_id;
       let row = old.get(key);
       old.delete(key);
@@ -405,44 +490,98 @@
       messagesEl.replaceChildren(element('p', '还没有消息，发第一条吧。', 'room-empty'));
     if (nearBottom || force) messagesEl.scrollTop = messagesEl.scrollHeight;
   }
-  function mergeMessages(incoming) {
+  const MAX_MESSAGES = 500;
+  function mergeMessages(room, incoming) {
     let changed = false;
     for (const message of incoming || []) {
-      if (message.seq != null && message.seq > open.lastSeq) open.lastSeq = message.seq;
       const tmpAt = message.client_msg_id
-        ? open.messages.findIndex(m => m.seq == null && m.client_msg_id === message.client_msg_id) : -1;
-      if (tmpAt >= 0) { open.messages[tmpAt] = message; changed = true; continue; }
+        ? room.messages.findIndex(m => m.seq == null && m.client_msg_id === message.client_msg_id) : -1;
+      if (tmpAt >= 0) { room.messages[tmpAt] = message; changed = true; continue; }
       const knownAt = message.seq != null
-        ? open.messages.findIndex(m => m.seq === message.seq) : -1;
+        ? room.messages.findIndex(m => m.seq === message.seq) : -1;
       if (knownAt >= 0) {
         // Delivery states move after the message lands; a
         // re-fetched row replaces the rendered copy.
-        if (JSON.stringify(open.messages[knownAt]) !== JSON.stringify(message)) {
-          open.messages[knownAt] = message;
+        if (JSON.stringify(room.messages[knownAt]) !== JSON.stringify(message)) {
+          room.messages[knownAt] = message;
           changed = true;
         }
         continue;
       }
-      open.messages.push(message);
+      room.messages.push(message);
       changed = true;
     }
-    if (changed) open.messages.sort((a, b) => (a.seq ?? Infinity) - (b.seq ?? Infinity));
+    if (changed) {
+      room.messages.sort((a, b) => (a.seq ?? Infinity) - (b.seq ?? Infinity));
+      // Keep the newest 500 server rows plus own pending/failed rows.
+      const serverRows = room.messages.filter(m => m.seq != null);
+      if (serverRows.length > MAX_MESSAGES) {
+        const drop = new Set(serverRows.slice(0, serverRows.length - MAX_MESSAGES)
+          .map(m => m.seq));
+        room.messages = room.messages.filter(m => m.seq == null || !drop.has(m.seq));
+        room.hasMoreBefore = true;
+      }
+    }
     return changed;
   }
-  async function pullMessages(initial = false, refreshFrom = null) {
+  // The read cursor only advances across contiguous seqs; a POST
+  // response or a delivery-refresh row can never jump it over a gap.
+  function advanceCursor(room) {
+    const known = new Set(room.messages.map(m => m.seq).filter(seq => seq != null));
+    while (known.has(room.cursor + 1)) room.cursor += 1;
+  }
+  function unsettledSeqs(room) {
+    return room.messages
+      .filter(m => m.seq != null && (m.deliveries || []).some(d =>
+        ['waiting', 'uncertain', 'failed'].includes(DELIVERY_KIND(d?.state))))
+      .map(m => m.seq);
+  }
+  async function pullMessages(initial = false) {
     if (!open || open.pulling) return;
-    open.pulling = true;
     const room = open;
+    room.pulling = true;
     try {
-      const after = refreshFrom != null ? refreshFrom : room.lastSeq;
-      const query = initial ? '?limit=100'
-        : '?after_seq=' + encodeURIComponent(after) + '&limit=100';
-      const data = await api(roomPath('/messages') + query);
-      if (open !== room) return;
-      if (typeof data.last_seq === 'number' && data.last_seq > room.lastSeq && !data.messages?.length)
-        room.lastSeq = data.last_seq;
-      if (mergeMessages(data.messages)) {
-        renderMessages(initial && refreshFrom == null);
+      let changed = false;
+      if (initial) {
+        // Bounded latest page, never a walk from seq 0.
+        const data = await api(roomPath('/messages', room) + '?latest=1&limit=100');
+        if (open !== room) return;
+        changed = mergeMessages(room, data.messages) || changed;
+        if (typeof data.last_seq === 'number') room.lastSeq = data.last_seq;
+        room.hasMoreBefore = !!data.has_more;
+        room.nextBefore = data.next_before ?? null;
+        const rows = data.messages || [];
+        room.cursor = rows.length && rows[rows.length - 1].seq === room.lastSeq
+          ? room.lastSeq : 0;
+        advanceCursor(room);
+      } else {
+        // Tail: advance the contiguous cursor page by page until the
+        // server says there is no more (concurrent senders included).
+        for (let page = 0; page < 20; page++) {
+          const before = room.cursor;
+          const data = await api(roomPath('/messages', room) +
+            '?after_seq=' + encodeURIComponent(room.cursor) + '&limit=100');
+          if (open !== room) return;
+          changed = mergeMessages(room, data.messages) || changed;
+          if (typeof data.last_seq === 'number')
+            room.lastSeq = Math.max(room.lastSeq, data.last_seq);
+          advanceCursor(room);
+          if (!data.has_more || !(data.messages || []).length) break;
+          if (room.cursor === before) break; // gap the server cannot fill
+        }
+        // Delivery refresh is independent of the cursor: re-read the
+        // unsettled rows (old failed/uncertain included) by seq.
+        const seqs = unsettledSeqs(room);
+        for (let at = 0; at < seqs.length; at += 100) {
+          const chunk = seqs.slice(at, at + 100);
+          const data = await api(roomPath('/messages', room) +
+            '?seqs=' + chunk.join(','));
+          if (open !== room) return;
+          changed = mergeMessages(room, data.messages) || changed;
+        }
+      }
+      if (changed) {
+        renderMessages(initial);
         if (!panel.hidden) loadRooms();
       } else if (initial) renderMessages(true);
       chatStatus.textContent = '';
@@ -451,31 +590,38 @@
     } finally { room.pulling = false; }
   }
   async function resolveDelivery(message, memberRef, action) {
+    const room = open;
+    if (!room) return;
     try {
       await api(roomPath('/deliveries/' + encodeURIComponent(message.seq) + '/' +
-        encodeURIComponent(memberRef) + '/resolve'), {action});
+        encodeURIComponent(memberRef) + '/resolve', room), {action});
+      if (open !== room) return;
       chatStatus.textContent = action === 'retry' ? '已请求重试投递' : '已跳过该投递';
-      await pullMessages(false, Math.max(0, message.seq - 1));
+      await pullMessages();
     } catch (error) {
-      chatStatus.textContent = '投递处理失败：' + error.message;
+      if (open === room) chatStatus.textContent = '投递处理失败：' + error.message;
     }
   }
-  let replyTarget = null;
+  function paintReply() {
+    const target = open?.reply;
+    el('room-reply-chip').hidden = !target;
+    if (target) el('room-reply-text').textContent =
+      '回复 ' + (target.sender_name || target.sender_ref || '成员') + '：' + target.body;
+  }
   function setReply(message) {
-    replyTarget = message;
-    el('room-reply-text').textContent =
-      '回复 ' + (message.sender_name || message.sender_ref || '成员') + '：' + message.body;
-    el('room-reply-chip').hidden = false;
+    if (!open) return;
+    open.reply = message;
+    paintReply();
     input.focus({preventScroll: true});
   }
   el('room-reply-cancel').onclick = () => {
-    replyTarget = null;
-    el('room-reply-chip').hidden = true;
+    if (open) open.reply = null;
+    paintReply();
   };
   function renderMembers() {
     if (!open) return;
     el('room-member-count').textContent = '（' + open.members.length + '）';
-    const signature = JSON.stringify([humanIsOwner(), open.members.map(m =>
+    const signature = JSON.stringify([capabilities(), open.members.map(m =>
       [m.member_ref, m.display_name, m.kind, m.role, m.state])]);
     if (signature !== memberSignature) {
       memberSignature = signature;
@@ -490,21 +636,35 @@
           row.dataset.ref = member.member_ref;
           const labels = element('span', null, 'room-member-labels');
           labels.append(element('strong'), element('small'));
-          row.append(labels,
-            button('签发 grant', () => issueGrant(row._member), null, 'room-member-grant'),
+          const role = element('select', null, 'room-member-role');
+          for (const value of ['coordinator', 'member', 'observer'])
+            role.append(new Option(value, value));
+          role.onchange = () => setMemberRole(row._member, role.value);
+          row.append(labels, role,
+            button('签发 grant', () => selectGrantTarget(row._member), null, 'room-member-grant'),
             button('移除', () => removeMember(row._member), null, 'room-member-remove'));
         }
         row._member = member;
         row.querySelector('strong').textContent = member.display_name || member.member_ref;
         row.querySelector('small').textContent =
           [member.kind, member.role, member.state, member.member_ref].filter(Boolean).join(' · ');
+        const caps = capabilities();
+        const isHuman = ['user', 'human'].includes(
+          String(member.kind || '').toLowerCase()) ||
+          member.member_ref === 'human:owner';
         const remove = row.querySelector('.room-member-remove');
         remove.setAttribute('aria-label', '移除成员 ' + (member.display_name || member.member_ref));
-        remove.hidden = member.role === 'owner';
+        remove.hidden = member.role === 'owner' || isHuman || !caps.can_invite;
         const grant = row.querySelector('.room-member-grant');
         grant.setAttribute('aria-label', '为 ' + (member.display_name || member.member_ref) + ' 签发 grant');
-        grant.hidden = !humanIsOwner() || member.role === 'owner' ||
-          ['user', 'human'].includes(String(member.kind || '').toLowerCase());
+        // The creator/owner pane in an agent-created room must be
+        // grantable by the human owner.
+        grant.hidden = !caps.can_issue_grants || isHuman;
+        const role = row.querySelector('.room-member-role');
+        role.setAttribute('aria-label',
+          '设置 ' + (member.display_name || member.member_ref) + ' 的角色');
+        role.hidden = !caps.can_set_roles || isHuman || member.role === 'owner';
+        if (!role.hidden) role.value = member.role || 'member';
         if (row !== next) box.insertBefore(row, next);
         next = row.nextElementSibling;
       }
@@ -532,7 +692,7 @@
   function paintHead() {
     el('room-chat-title').textContent = open.room.name || '聊天室';
     el('room-paused-banner').hidden = !roomPaused(open.room);
-    el('room-resume').hidden = !humanIsOwner();
+    el('room-resume').hidden = !capabilities().can_pause;
     paintPauseSetting();
     const topic = el('room-chat-topic');
     topic.textContent = [open.room.topic, open.room.project_name].filter(Boolean).join(' · ');
@@ -542,7 +702,6 @@
     if (document.activeElement?.closest('#room-settings-form')) return;
     el('room-settings-name').value = open.room.name || '';
     el('room-settings-topic').value = open.room.topic || '';
-    el('room-settings-mention-only').checked = open.room.settings?.mention_only ?? true;
   }
   function paintPauseSetting() {
     if (!open) return;
@@ -550,7 +709,7 @@
     el('room-pause-state').textContent = paused
       ? '成员唤醒已暂停' : '成员唤醒正常（默认仅 @ 唤醒）';
     el('room-pause-toggle').textContent = paused ? '恢复唤醒' : '暂停唤醒';
-    el('room-pause-toggle').hidden = !humanIsOwner();
+    el('room-pause-toggle').hidden = !capabilities().can_pause;
   }
   async function setPaused(paused) {
     if (!open) return;
@@ -564,52 +723,60 @@
       chatStatus.textContent = paused ? '已暂停成员唤醒' : '已恢复成员唤醒';
       if (!panel.hidden) loadRooms();
     } catch (error) {
-      chatStatus.textContent = (paused ? '暂停' : '恢复') + '失败：' + error.message;
+      if (open === room)
+        chatStatus.textContent = (paused ? '暂停' : '恢复') + '失败：' + error.message;
     }
   }
   el('room-resume').onclick = () => setPaused(false);
   el('room-pause-toggle').onclick = () => setPaused(!roomPaused(open?.room));
   async function openRoom(room) {
     closeRoom(false);
-    open = {id: room.id, room, members: [], messages: [], lastSeq: 0,
-      timer: 0, detailAt: 0, pulling: false, opener: document.activeElement};
-    msgSignature = memberSignature = candidateSignature = grantSignature = '';
+    const instance = {id: room.id, room, members: [], messages: [],
+      cursor: 0, lastSeq: 0, hasMoreBefore: false, nextBefore: null,
+      reply: null, grants: [], grantsError: '', grantTarget: null,
+      harnessIntent: null, timer: 0, detailAt: 0, pulling: false,
+      opener: document.activeElement};
+    open = instance;
+    msgSignature = memberSignature = candidateSignature = '';
     clearGrantToken();
-    replyTarget = null;
-    el('room-reply-chip').hidden = true;
+    el('room-grant-ops').hidden = true;
+    el('room-grants').replaceChildren();
+    input.value = drafts.get(instance.id) || '';
+    paintReply();
     messagesEl.replaceChildren(element('p', '正在读取消息…', 'room-empty'));
     chatStatus.textContent = '';
     el('room-members').replaceChildren();
     el('room-candidates').replaceChildren();
     el('room-candidate-search').value = '';
+    el('room-members-status').textContent = '';
+    el('room-settings-status').textContent = '';
     setSide(null);
     paintHead();
     paintSettings();
     overlay.hidden = false;
     document.body.classList.add('room-open');
     renderList();
-    try { await loadDetail(); } catch (error) { chatStatus.textContent = error.message; }
+    try { await loadDetail(); } catch (error) {
+      if (open === instance) chatStatus.textContent = error.message;
+    }
+    if (open !== instance) return;
     await pullMessages(true);
+    if (open !== instance) return;
     paintComposerHint();
     input.focus({preventScroll: true});
-    open.timer = setInterval(() => {
-      if (!open || document.hidden) return;
-      // Delivery states settle after the message lands, so
-      // while any row is non-terminal re-read from just
-      // before the oldest such row instead of the tail.
-      const unsettled = open.messages
-        .filter(m => m.seq != null && (m.deliveries || []).some(d =>
-          ['waiting', 'uncertain', 'failed'].includes(DELIVERY_KIND(d?.state))))
-        .map(m => m.seq);
-      pullMessages(false, unsettled.length ? Math.max(0, Math.min(...unsettled) - 1) : null);
-      if (Date.now() - open.detailAt > DETAIL_POLL_MS)
+    instance.timer = setInterval(() => {
+      if (open !== instance || document.hidden) return;
+      pullMessages();
+      if (Date.now() - instance.detailAt > DETAIL_POLL_MS)
         loadDetail().catch(() => {});
     }, MSG_POLL_MS);
   }
   function closeRoom(restoreFocus = true) {
     if (!open) return;
+    saveDraft();
     clearInterval(open.timer);
     clearGrantToken();
+    el('room-grant-ops').hidden = true;
     const opener = open.opener;
     open = null;
     overlay.hidden = true;
@@ -642,42 +809,42 @@
   // client_msg_id is minted once per draft so a retry stays idempotent.
   function mentionsIn(text) {
     const found = [];
-    if (/(^|\s)@all(?=$|[\s，。！？、；：,.!?;:])/.test(text)) found.push('all');
-    for (const member of open.members) {
-      const name = member.display_name;
-      if (name && text.includes('@' + name)) found.push(member.member_ref);
-      else if (member.member_ref && text.includes('@' + member.member_ref))
-        found.push(member.member_ref);
-    }
+    for (const hit of mentionHits(text, mentionCandidates()))
+      if (!found.includes(hit.ref)) found.push(hit.ref);
     return found;
   }
   async function sendMessage(retry) {
-    if (!open) return;
+    const room = open;
+    if (!room) return;
     const text = retry ? retry.body : input.value.trim();
     if (!text) return;
-    const message = retry || {seq: null, room_id: open.id, sender_ref: 'me',
+    const message = retry || {seq: null, room_id: room.id, sender_ref: 'me',
       sender_name: '我', kind: 'user', body: text, mentions: mentionsIn(text),
-      reply_to: replyTarget?.seq ?? null, created_at: Date.now(), client_msg_id: newId()};
+      reply_to: room.reply?.seq ?? null, created_at: Date.now(),
+      client_msg_id: newId()};
     message._state = 'pending';
-    if (!retry) { open.messages.push(message); input.value = ''; }
-    renderMessages(true);
-    paintComposerHint();
-    const room = open;
+    if (!retry) {
+      room.messages.push(message);
+      input.value = '';
+      drafts.delete(room.id);
+    }
+    if (open === room) { renderMessages(true); paintComposerHint(); }
     try {
-      const data = await api(roomPath('/messages'), {text: message.body,
+      const data = await api(roomPath('/messages', room), {text: message.body,
         ...(message.mentions?.length ? {mentions: message.mentions} : {}),
         ...(message.reply_to != null ? {reply_to: message.reply_to} : {}),
         client_msg_id: message.client_msg_id});
-      if (!retry) { replyTarget = null; el('room-reply-chip').hidden = true; }
-      if (open !== room) return;
-      if (data.message) mergeMessages([data.message]);
+      if (!retry) room.reply = null;
+      if (data.message) mergeMessages(room, [data.message]);
       else message._state = undefined;
+      if (open !== room) return;
+      paintReply();
       renderMessages(true);
       pullMessages();
       if (!panel.hidden) loadRooms();
     } catch (error) {
-      if (open !== room) return;
       message._state = 'failed';
+      if (open !== room) return;
       chatStatus.textContent = '发送失败：' + error.message;
       renderMessages();
     }
@@ -694,9 +861,7 @@
     const hint = el('room-composer-hint');
     if (!open) { hint.textContent = ''; return; }
     const mentions = mentionsIn(input.value);
-    if (open.room.settings?.mention_only === false && !mentions.length)
-      hint.textContent = '本房间已关闭「仅 @ 唤醒」：每条消息都会唤醒全体成员。';
-    else if (!mentions.length)
+    if (!mentions.length)
       hint.textContent = '@成员唤醒，无 @ 为静默记录（note，不唤醒任何成员）。';
     else
       hint.textContent = '将唤醒：' + mentions.map(ref =>
@@ -729,7 +894,7 @@
     }));
     box.hidden = !rows.length;
   }
-  input.addEventListener('input', paintComposerHint);
+  input.addEventListener('input', () => { saveDraft(); paintComposerHint(); });
   input.addEventListener('focus', paintComposerHint);
 
   // Side column: members / settings, one at a time.
@@ -808,83 +973,168 @@
     if (!side.hidden && side.dataset.view === 'members') syncHarnessHosts();
   });
   async function addMember(row) {
+    const room = open;
+    if (!room) return;
     const note = el('room-members-status');
     note.textContent = '正在添加 ' + row.name + '…';
     try {
-      await api(roomPath('/members'), {target: row.target});
+      await api(roomPath('/members', room), {target: row.target});
+      if (open !== room) return;
       await loadDetail();
+      if (open !== room) return;
       note.textContent = '已添加 ' + row.name;
       pullMessages();
-    } catch (error) { note.textContent = '添加失败：' + error.message; }
+    } catch (error) {
+      if (open === room) note.textContent = '添加失败：' + error.message;
+    }
   }
   async function removeMember(member) {
-    if (!member) return;
+    const room = open;
+    if (!room || !member) return;
     const note = el('room-members-status');
     note.textContent = '正在移除 ' + (member.display_name || member.member_ref) + '…';
     try {
-      await api(roomPath('/members/remove'), {target: member.member_ref});
+      await api(roomPath('/members/remove', room), {target: member.member_ref});
+      if (open !== room) return;
       await loadDetail();
+      if (open !== room) return;
       note.textContent = '已移除 ' + (member.display_name || member.member_ref);
       pullMessages();
-    } catch (error) { note.textContent = '移除失败：' + error.message; }
+    } catch (error) {
+      if (open === room) note.textContent = '移除失败：' + error.message;
+    }
+  }
+  async function setMemberRole(member, role) {
+    const room = open;
+    if (!room || !member) return;
+    const note = el('room-members-status');
+    try {
+      await api(roomPath('/members/role', room),
+        {target: member.member_ref, role});
+      if (open !== room) return;
+      note.textContent = '已把 ' + (member.display_name || member.member_ref) +
+        ' 设为 ' + role;
+      await loadDetail();
+    } catch (error) {
+      if (open === room) {
+        note.textContent = '设置角色失败：' + error.message;
+        memberSignature = '';
+        renderMembers();
+      }
+    }
   }
 
-  // Grants (owner only): issue per member, list, revoke.
-  // The token is shown once in the members column and
-  // cleared on close — never stored, never sent to chat.
-  let grants = [], grantSignature = '', grantsError = '';
+  // Grants (owner only): explicit ops per issuance, list, revoke.
+  // The token is shown once in the members column of its own room and
+  // cleared on switch/close — never stored, never sent to chat.
+  let grantSignature = '';
+  const GRANT_OP_LABELS = {read: 'read 读取', send: 'send 发言',
+    join: 'join 加入', leave: 'leave 离开', invite: 'invite 邀请',
+    remove: 'remove 移出', resolve: 'resolve 处理投递',
+    create_room: 'create_room 建房', create_harness: 'create_harness 建 harness'};
+  const PRIVILEGED_OPS = ['invite', 'remove', 'resolve', 'create_harness'];
   function clearGrantToken() {
     el('room-grant-token-value').textContent = '';
     el('room-grant-token').hidden = true;
   }
   function renderGrants() {
+    if (!open) return;
     const box = el('room-grants');
-    const signature = JSON.stringify([grants, grantsError, humanIsOwner()]);
+    const signature = JSON.stringify(
+      [open.id, open.grants, open.grantsError, capabilities()]);
     if (signature === grantSignature) return;
     grantSignature = signature;
     box.replaceChildren();
-    if (!humanIsOwner()) {
+    if (!capabilities().can_issue_grants) {
       box.append(element('p', '只有房间 owner 可以管理 grant。', 'room-empty'));
       return;
     }
-    if (grantsError)
-      box.append(element('p', 'Grant 列表读取失败：' + grantsError, 'room-empty'));
-    for (const grant of grants) {
+    if (open.grantsError)
+      box.append(element('p', 'Grant 列表读取失败：' + open.grantsError, 'room-empty'));
+    for (const grant of open.grants) {
       const row = element('div', null, 'room-grant');
       const labels = element('span', null, 'room-member-labels');
+      const state = grant.state || (grant.active === false ? 'revoked' : 'active');
       labels.append(element('strong', memberLabel(grant.member_ref || '') || '成员'),
-        element('small', [grant.id || grant.grant_id, grant.state,
+        element('small', [grant.id || grant.grant_id, state,
+          (grant.ops || []).join(' '),
           grant.created_at ? timeLabel(grant.created_at) : '']
           .filter(Boolean).join(' · ')));
-      row.append(labels, button('吊销', () => revokeGrant(grant),
-        '吊销 grant ' + (grant.id || grant.grant_id || ''), 'room-member-remove'));
+      row.append(labels);
+      if (state !== 'revoked' && grant.active !== false &&
+          capabilities().can_revoke_grants)
+        row.append(button('吊销', () => revokeGrant(grant),
+          '吊销 grant ' + (grant.id || grant.grant_id || ''), 'room-member-remove'));
       box.append(row);
     }
-    if (!grants.length && !grantsError)
+    if (!open.grants.length && !open.grantsError)
       box.append(element('p', '暂无 grant，在成员行点「签发 grant」。', 'room-empty'));
   }
   async function loadGrants() {
-    if (!open || !humanIsOwner()) { renderGrants(); return; }
     const room = open;
+    if (!room) return;
+    if (!capabilities(room).can_issue_grants) { renderGrants(); return; }
     try {
-      const data = await api(roomPath('/grants'));
+      const data = await api(roomPath('/grants', room));
       if (open !== room) return;
-      grants = data.grants || (Array.isArray(data) ? data : []);
-      grantsError = '';
+      room.grants = data.grants || (Array.isArray(data) ? data : []);
+      room.grantsError = '';
     } catch (error) {
       if (open !== room) return;
-      grants = [];
-      grantsError = error.message;
+      room.grants = [];
+      room.grantsError = error.message;
     }
+    grantSignature = '';
     renderGrants();
   }
-  async function issueGrant(member) {
-    if (!member) return;
+  function selectGrantTarget(member) {
+    const room = open;
+    if (!room || !member) return;
+    room.grantTarget = member;
+    clearGrantToken();
+    const box = el('room-grant-ops');
+    box.hidden = false;
+    el('room-grant-ops-title').textContent =
+      '为 ' + (member.display_name || member.member_ref) + ' 签发 grant，选择 ops：';
+    const privileged = ['owner', 'coordinator'].includes(member.role);
+    const defaults = new Set(['read', 'join', 'leave',
+      ...(member.role === 'observer' ? [] : ['send']),
+      ...(privileged ? ['invite', 'remove', 'resolve'] : [])]);
+    const list = el('room-grant-ops-list');
+    list.replaceChildren(...(capabilities(room).grant_ops || [])
+      .map(op => {
+        const label = element('label', null, 'room-check');
+        const check = element('input');
+        check.type = 'checkbox';
+        check.value = op;
+        check.checked = defaults.has(op);
+        check.disabled = PRIVILEGED_OPS.includes(op) && !privileged;
+        check.dataset.op = op;
+        label.append(check, document.createTextNode(
+          ' ' + (GRANT_OP_LABELS[op] || op) +
+          (check.disabled ? '（需 coordinator）' : '')));
+        return label;
+      }));
+    el('room-grant-issue').focus();
+  }
+  el('room-grant-cancel').onclick = () => {
+    if (open) open.grantTarget = null;
+    el('room-grant-ops').hidden = true;
+  };
+  el('room-grant-issue').onclick = async () => {
+    const room = open, member = room?.grantTarget;
+    if (!room || !member) return;
+    const ops = [...el('room-grant-ops-list')
+      .querySelectorAll('input[data-op]:checked')].map(item => item.value);
     const note = el('room-members-status');
     note.textContent = '正在为 ' + (member.display_name || member.member_ref) + ' 签发 grant…';
     try {
-      const data = await api(roomPath('/grants'), {member_ref: member.member_ref});
+      const data = await api(roomPath('/grants', room),
+        {member_ref: member.member_ref, ops});
+      if (open !== room) return; // token must never surface in another room
       const token = data.token || data.grant?.token || '';
+      el('room-grant-ops').hidden = true;
+      room.grantTarget = null;
       if (token) {
         el('room-grant-token-value').textContent = token;
         el('room-grant-token').hidden = false;
@@ -894,17 +1144,24 @@
         note.textContent = 'grant 已签发，但响应里没有 token，请看 grant 列表。';
       }
       await loadGrants();
-    } catch (error) { note.textContent = '签发 grant 失败：' + error.message; }
-  }
+    } catch (error) {
+      if (open === room) note.textContent = '签发 grant 失败：' + error.message;
+    }
+  };
   async function revokeGrant(grant) {
+    const room = open;
     const id = grant.id || grant.grant_id;
-    if (!id) return;
+    if (!room || !id) return;
     const note = el('room-members-status');
     try {
-      await api(roomPath('/grants/' + encodeURIComponent(id)), undefined, 'DELETE');
+      await api(roomPath('/grants/' + encodeURIComponent(id), room),
+        undefined, 'DELETE');
+      if (open !== room) return;
       note.textContent = 'grant 已吊销';
       await loadGrants();
-    } catch (error) { note.textContent = '吊销 grant 失败：' + error.message; }
+    } catch (error) {
+      if (open === room) note.textContent = '吊销 grant 失败：' + error.message;
+    }
   }
   el('room-grant-close').onclick = clearGrantToken;
   el('room-grant-copy').onclick = async () => {
@@ -960,52 +1217,67 @@
     agentPicker.disabled = !agents.length;
     el('room-harness-submit').disabled = !agents.length;
     botPicker.replaceChildren(new Option('不绑定', ''),
-      ...(data.bots || []).map(bot => new Option(bot.name + ' · ' + bot.agent, bot.name)));
+      ...(data.bots || []).map(bot => new Option(
+        (bot.name || bot.id) + ' · ' + bot.agent, bot.id || bot.name)));
   }
   el('room-harness-host').onchange = loadAgents;
   el('room-harness-form').onsubmit = async event => {
     event.preventDefault();
+    const room = open;
     const agent = el('room-harness-agent').value;
-    if (!agent) return;
+    if (!room || !agent) return;
     const submit = el('room-harness-submit'), note = el('room-members-status');
     submit.disabled = true;
     note.textContent = '正在新建 harness…';
     try {
+      const fields = {agent,
+        host: el('room-harness-host').value || 'localhost',
+        role: el('room-harness-role').value || 'member'};
       const name = el('room-harness-name').value.trim();
       const path = el('room-harness-path').value.trim();
-      const botName = el('room-harness-bot').value;
-      await api(roomPath('/create-harness'), {agent,
-        host: el('room-harness-host').value || 'localhost',
-        ...(name ? {name} : {}), ...(path ? {path} : {}),
-        ...(botName ? {bot_name: botName} : {})});
+      const botId = el('room-harness-bot').value;
+      if (name) fields.name = name;
+      if (path) fields.path = path;
+      if (botId) fields.bot_id = botId;
+      // One idempotency key per intent: a retry with the same fields
+      // reuses it; changing fields mints a new intent.
+      const fingerprint = JSON.stringify(fields);
+      if (room.harnessIntent?.fingerprint !== fingerprint)
+        room.harnessIntent = {fingerprint, key: 'web-' + newId()};
+      await api(roomPath('/create-harness', room),
+        {...fields, idempotency_key: room.harnessIntent.key});
+      room.harnessIntent = null;
+      if (open !== room) return;
       el('room-harness-name').value = el('room-harness-path').value = '';
       await loadDetail();
+      if (open !== room) return;
       note.textContent = 'harness 已新建并加入聊天室';
       pullMessages();
-    } catch (error) { note.textContent = '新建失败：' + error.message; }
-    finally { submit.disabled = !el('room-harness-agent').value; }
+    } catch (error) {
+      if (open === room) note.textContent = '新建失败：' + error.message;
+    } finally { submit.disabled = !el('room-harness-agent').value; }
   };
 
-  // Settings: rename / topic / mention_only, delete behind a confirm step.
+  // Settings: rename / topic, delete behind a confirm step.
+  // Mention-only wake is server-enforced; there is no switch to save.
   el('room-settings-form').onsubmit = async event => {
     event.preventDefault();
+    const room = open;
+    if (!room) return;
     const submit = el('room-settings-submit'), note = el('room-settings-status');
     submit.disabled = true;
     try {
-      const settings = {...(open.room.settings || {}),
-        mention_only: el('room-settings-mention-only').checked};
-      const data = await api(roomPath(), {
+      const data = await api(roomPath('', room), {
         name: el('room-settings-name').value.trim(),
-        topic: el('room-settings-topic').value.trim(),
-        settings}, 'PATCH');
-      if (data.room) open.room = {...open.room, ...data.room};
-      else open.room = {...open.room, name: el('room-settings-name').value.trim(),
-        topic: el('room-settings-topic').value.trim(), settings};
+        topic: el('room-settings-topic').value.trim()}, 'PATCH');
+      if (open !== room) return;
+      if (data.room) room.room = {...room.room, ...data.room};
       paintHead();
       note.textContent = '设置已保存';
       if (!panel.hidden) loadRooms();
-    } catch (error) { note.textContent = '保存失败：' + error.message; }
-    finally { submit.disabled = false; }
+    } catch (error) {
+      if (open === room) note.textContent = '保存失败：' + error.message;
+    } finally { submit.disabled = false; }
   };
   el('room-delete').onclick = () => {
     el('room-delete').hidden = true;
@@ -1017,16 +1289,20 @@
     el('room-delete').hidden = false;
   };
   el('room-delete-yes').onclick = async () => {
+    const room = open;
+    if (!room) return;
     const note = el('room-settings-status');
     el('room-delete-yes').disabled = true;
     try {
-      await api(roomPath(), undefined, 'DELETE');
-      closeRoom(false);
+      await api(roomPath('', room), undefined, 'DELETE');
+      if (open === room) closeRoom(false);
       if (!panel.hidden) loadRooms();
       status.textContent = '聊天室已删除';
     } catch (error) {
-      note.textContent = '删除失败：' + error.message;
-      el('room-delete-yes').disabled = false;
+      if (open === room) {
+        note.textContent = '删除失败：' + error.message;
+        el('room-delete-yes').disabled = false;
+      }
     }
   };
 

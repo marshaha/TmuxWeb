@@ -154,3 +154,10 @@ body.room-open{overflow:hidden}
 @media (pointer:coarse){
   .room-mention-candidate,.room-member-grant,#room-resume{min-height:44px}
 }
+.room-member-role{flex:none;max-width:118px;padding:4px 6px;font-size:12px}
+#room-grant-ops{display:grid;gap:6px;padding:10px;margin:0 0 8px;
+  border:1px solid var(--line);border-radius:10px}
+#room-grant-ops p{margin:0;font-size:13px;font-weight:600}
+#room-grant-ops-list{display:grid;gap:2px}
+#room-grant-ops-list .room-check{min-height:32px;font-size:13px}
+#room-grant-issue,#room-grant-cancel{justify-self:start;padding:6px 12px}

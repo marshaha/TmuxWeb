@@ -20,14 +20,18 @@ import Foundation
 //   POST   /api/rooms/{id}/messages
 //          {text,mentions?,reply_to?,client_msg_id?}
 //          -> {message:RoomMessage}
-//   GET    /api/rooms/{id}/messages?after_seq=&limit=
-//          -> {messages,last_seq}
+//   GET    /api/rooms/{id}/messages?latest=1&limit=
+//          ?after_seq=&limit= ?before_seq= ?seqs=1,2
+//          -> {messages,last_seq,has_more,next_before}
+//   POST   /api/rooms/{id}/members/role {target,role}
 //   POST   /api/rooms/{id}/create-harness
-//          {agent,name?,path?,host?,bot_name?} -> {member,pane}
+//          {agent,name?,path?,host?,bot_id?,bot_name?,role?,
+//           idempotency_key} -> {member,pane}
 //   POST   /api/rooms/{id}/pause {paused} -> {room}
 //   POST   /api/rooms/{id}/deliveries/{seq}/{member_ref}/resolve
 //          {action: retry|skip}
-//   POST   /api/rooms/{id}/grants {member_ref} -> {grant:{…,token}}
+//   POST   /api/rooms/{id}/grants {member_ref,ops}
+//          -> {grant:{…,ops,state,token}}
 //   GET    /api/rooms/{id}/grants -> {grants:[RoomGrant]}
 //   DELETE /api/rooms/{id}/grants/{grant_id}
 //
@@ -38,9 +42,10 @@ import Foundation
 // everyone. Room.agent_paused suspends waking; each message
 // may carry deliveries:[{member_ref,state}].
 
-/// One settings value, kept verbatim so a PATCH that flips
-/// `mention_only` round-trips unknown keys instead of
-/// dropping settings this client does not know about.
+/// One settings value, kept verbatim so a settings PATCH
+/// round-trips unknown keys instead of dropping settings
+/// this client does not know about. Mention-only wake is
+/// server-enforced; there is no client switch for it.
 enum RoomJSONValue: Decodable, Equatable, Hashable {
     case string(String)
     case number(Double)
@@ -121,6 +126,83 @@ fileprivate extension KeyedDecodingContainer {
     }
 }
 
+/// Server capabilities for the human owner: owner controls
+/// (pause/grants/roles/create-harness) gate on these, never
+/// on guessing owner_ref — in an agent-created room the
+/// human is still the owner for those actions.
+struct RoomCapabilities: Decodable, Equatable, Hashable {
+    var humanOwner: Bool
+    var role: String?
+    var canPause: Bool
+    var canIssueGrants: Bool
+    var canRevokeGrants: Bool
+    var canSetRoles: Bool
+    var canCreateHarness: Bool
+    var canInvite: Bool
+    var mentionOnlyEnforced: Bool
+    var grantOps: [String]
+    var roles: [String]
+
+    static let humanFallback = RoomCapabilities(
+        humanOwner: true, role: nil, canPause: true,
+        canIssueGrants: true, canRevokeGrants: true,
+        canSetRoles: true, canCreateHarness: true,
+        canInvite: true, mentionOnlyEnforced: true,
+        grantOps: ["create_harness", "create_room", "invite",
+                   "join", "leave", "read", "remove",
+                   "resolve", "send"],
+        roles: ["coordinator", "member", "observer"])
+
+    enum CodingKeys: String, CodingKey {
+        case role, roles
+        case humanOwner = "human_owner"
+        case canPause = "can_pause"
+        case canIssueGrants = "can_issue_grants"
+        case canRevokeGrants = "can_revoke_grants"
+        case canSetRoles = "can_set_roles"
+        case canCreateHarness = "can_create_harness"
+        case canInvite = "can_invite"
+        case mentionOnlyEnforced = "mention_only_enforced"
+        case grantOps = "grant_ops"
+    }
+
+    init(humanOwner: Bool, role: String?, canPause: Bool,
+         canIssueGrants: Bool, canRevokeGrants: Bool,
+         canSetRoles: Bool, canCreateHarness: Bool,
+         canInvite: Bool, mentionOnlyEnforced: Bool,
+         grantOps: [String], roles: [String]) {
+        self.humanOwner = humanOwner
+        self.role = role
+        self.canPause = canPause
+        self.canIssueGrants = canIssueGrants
+        self.canRevokeGrants = canRevokeGrants
+        self.canSetRoles = canSetRoles
+        self.canCreateHarness = canCreateHarness
+        self.canInvite = canInvite
+        self.mentionOnlyEnforced = mentionOnlyEnforced
+        self.grantOps = grantOps
+        self.roles = roles
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        humanOwner = c.roomBool(forKey: .humanOwner) ?? false
+        role = c.roomString(forKey: .role)
+        canPause = c.roomBool(forKey: .canPause) ?? false
+        canIssueGrants = c.roomBool(forKey: .canIssueGrants) ?? false
+        canRevokeGrants = c.roomBool(forKey: .canRevokeGrants) ?? false
+        canSetRoles = c.roomBool(forKey: .canSetRoles) ?? false
+        canCreateHarness = c.roomBool(forKey: .canCreateHarness) ?? false
+        canInvite = c.roomBool(forKey: .canInvite) ?? false
+        mentionOnlyEnforced =
+            c.roomBool(forKey: .mentionOnlyEnforced) ?? true
+        grantOps = (try? c.decode([String].self,
+                                  forKey: .grantOps)) ?? []
+        roles = (try? c.decode([String].self, forKey: .roles))
+            ?? ["coordinator", "member", "observer"]
+    }
+}
+
 struct Room: Decodable, Identifiable, Equatable, Hashable {
     var id: String
     var name: String
@@ -139,12 +221,14 @@ struct Room: Decodable, Identifiable, Equatable, Hashable {
     /// still record. Nil/absent = not paused.
     var agentPaused: Bool
     var settings: [String: RoomJSONValue]
+    var capabilities: RoomCapabilities?
 
     var displayName: String { name.isEmpty ? "聊天室" : name }
-    /// Explicit-mention wake is the default: absent
-    /// mention_only means only @ wakes, no @ is a note.
-    var mentionOnly: Bool {
-        settings["mention_only"]?.boolValue ?? true
+    /// Mention-only wake is server-enforced true; the
+    /// settings value is kept only for round-tripping.
+    var mentionOnly: Bool { true }
+    var caps: RoomCapabilities {
+        capabilities ?? .humanFallback
     }
 
     enum CodingKeys: String, CodingKey {
@@ -157,6 +241,7 @@ struct Room: Decodable, Identifiable, Equatable, Hashable {
         case lastSeq = "last_seq"
         case lastMessageAt = "last_message_at"
         case agentPaused = "agent_paused"
+        case capabilities
     }
 
     init(id: String, name: String, topic: String? = nil,
@@ -165,7 +250,8 @@ struct Room: Decodable, Identifiable, Equatable, Hashable {
          memberCount: Int? = nil, lastSeq: Int? = nil,
          lastMessageAt: String? = nil,
          agentPaused: Bool = false,
-         settings: [String: RoomJSONValue] = [:]) {
+         settings: [String: RoomJSONValue] = [:],
+         capabilities: RoomCapabilities? = nil) {
         self.id = id
         self.name = name
         self.topic = topic
@@ -178,6 +264,7 @@ struct Room: Decodable, Identifiable, Equatable, Hashable {
         self.lastMessageAt = lastMessageAt
         self.agentPaused = agentPaused
         self.settings = settings
+        self.capabilities = capabilities
     }
 
     init(from decoder: Decoder) throws {
@@ -196,6 +283,8 @@ struct Room: Decodable, Identifiable, Equatable, Hashable {
                                   forKey: .settings)) ?? [:]
         agentPaused = c.roomBool(forKey: .agentPaused)
             ?? settings["agent_paused"]?.boolValue ?? false
+        capabilities = try? c.decode(RoomCapabilities.self,
+                                     forKey: .capabilities)
     }
 }
 
@@ -276,10 +365,14 @@ struct RoomGrant: Decodable, Identifiable, Equatable, Hashable {
     var memberRef: String?
     var token: String?
     var state: String?
+    var ops: [String]
+    var active: Bool
     var createdAt: String?
 
+    var isRevoked: Bool { state == "revoked" || !active }
+
     enum CodingKeys: String, CodingKey {
-        case id, token, state
+        case id, token, state, ops, active
         case grantId = "grant_id"
         case memberRef = "member_ref"
         case createdAt = "created_at"
@@ -287,11 +380,14 @@ struct RoomGrant: Decodable, Identifiable, Equatable, Hashable {
 
     init(id: String, memberRef: String? = nil,
          token: String? = nil, state: String? = nil,
+         ops: [String] = [], active: Bool = true,
          createdAt: String? = nil) {
         self.id = id
         self.memberRef = memberRef
         self.token = token
         self.state = state
+        self.ops = ops
+        self.active = active
         self.createdAt = createdAt
     }
 
@@ -302,6 +398,8 @@ struct RoomGrant: Decodable, Identifiable, Equatable, Hashable {
         memberRef = c.roomString(forKey: .memberRef)
         token = c.roomString(forKey: .token)
         state = c.roomString(forKey: .state)
+        ops = (try? c.decode([String].self, forKey: .ops)) ?? []
+        active = c.roomBool(forKey: .active) ?? (state != "revoked")
         createdAt = c.roomString(forKey: .createdAt)
     }
 }
@@ -317,6 +415,7 @@ struct RoomMessage: Decodable, Identifiable, Equatable, Hashable {
     var replyTo: Int?
     var hop: Int?
     var createdAt: String?
+    var clientMsgId: String?
     var deliveries: [RoomDelivery]
 
     var id: Int { seq }
@@ -334,6 +433,7 @@ struct RoomMessage: Decodable, Identifiable, Equatable, Hashable {
         case senderName = "sender_name"
         case replyTo = "reply_to"
         case createdAt = "created_at"
+        case clientMsgId = "client_msg_id"
         case deliveries
     }
 
@@ -342,6 +442,7 @@ struct RoomMessage: Decodable, Identifiable, Equatable, Hashable {
          kind: String? = nil, body: String = "",
          mentions: [String] = [], replyTo: Int? = nil,
          hop: Int? = nil, createdAt: String? = nil,
+         clientMsgId: String? = nil,
          deliveries: [RoomDelivery] = []) {
         self.seq = seq
         self.roomId = roomId
@@ -353,6 +454,7 @@ struct RoomMessage: Decodable, Identifiable, Equatable, Hashable {
         self.replyTo = replyTo
         self.hop = hop
         self.createdAt = createdAt
+        self.clientMsgId = clientMsgId
         self.deliveries = deliveries
     }
 
@@ -369,6 +471,7 @@ struct RoomMessage: Decodable, Identifiable, Equatable, Hashable {
         replyTo = c.roomInt(forKey: .replyTo)
         hop = c.roomInt(forKey: .hop)
         createdAt = c.roomString(forKey: .createdAt)
+        clientMsgId = c.roomString(forKey: .clientMsgId)
         deliveries = (try? c.decode([RoomDelivery].self,
                                      forKey: .deliveries)) ?? []
     }
@@ -379,7 +482,7 @@ enum RoomLogic {
     /// ever appends after `lastSeq`, so without a cap a busy
     /// room grows the row list (and every body pass) without
     /// bound; the tail is what a group chat reads anyway.
-    static let messageRowCap = 300
+    static let messageRowCap = 500
 
     /// Merge an incremental page into the rendered list:
     /// dedupe by seq (a re-polled overlap or the POST echo
@@ -413,54 +516,108 @@ enum RoomLogic {
         return merged == current ? nil : merged
     }
 
-    /// Highest seq rendered; the next after_seq cursor.
-    /// Never regresses below the server's last_seq hint when
-    /// the caller folds that in (see RoomChatView poll).
+    /// Highest seq rendered (display/diagnostics only; the
+    /// read cursor is advanceCursor, never this).
     static func lastSeq(of messages: [RoomMessage]) -> Int {
         messages.map(\.seq).max() ?? 0
     }
 
-    /// Member refs @-mentioned in `text`: "@<display_name>"
-    /// or "@<member_ref>" occurrences, in roster order,
-    /// deduped. Longest names first so "@Annie Lee" is not
-    /// shadowed by a member named "Annie".
+    /// Advance the contiguous read cursor: it only moves
+    /// across seqs actually present, so a POST response or
+    /// a delivery-refresh row can never jump it over a gap
+    /// (concurrent senders fill in via the tail poll).
+    static func advanceCursor(
+        _ cursor: Int, messages: [RoomMessage]
+    ) -> Int {
+        let known = Set(messages.map(\.seq))
+        var next = cursor
+        while known.contains(next + 1) { next += 1 }
+        return next
+    }
+
+    /// Seqs whose deliveries are still unsettled (waiting/
+    /// uncertain/failed): refreshed by seqs, independently
+    /// of the read cursor. Submitted is terminal here.
+    static func unsettledSeqs(
+        _ messages: [RoomMessage]
+    ) -> [Int] {
+        messages.filter { message in
+            message.deliveries.contains {
+                [.waiting, .uncertain, .failed]
+                    .contains(deliveryKind($0.state))
+            }
+        }.map(\.seq).sorted()
+    }
+
+    /// Member refs @-mentioned in `text`, exact tokens
+    /// only: "@%40" must not wake "%4". A hit needs a
+    /// non-token char before '@' (or start) and a
+    /// non-continuation char after the full token (or
+    /// end); the longest token at a position wins and hits
+    /// never overlap. Roster order, deduped, "all" first.
     static func mentions(in text: String,
                          members: [RoomMember]) -> [String] {
         guard text.contains("@") else { return [] }
-        // @all (owner/coordinator) rides as the "all" ref;
-        // it must be a whole token, not a name prefix.
-        var foundAll = false
-        var searchFrom = text.startIndex
-        while let range = text.range(of: "@all",
-                                     range: searchFrom..<text.endIndex) {
-            let beforeOK = range.lowerBound == text.startIndex
-                || text[text.index(before: range.lowerBound)]
-                    .isWhitespace
-            let afterOK = range.upperBound == text.endIndex
-                || !(text[range.upperBound].isLetter
-                     || text[range.upperBound].isNumber
-                     || text[range.upperBound] == "_"
-                     || text[range.upperBound] == "-")
-            if beforeOK && afterOK { foundAll = true; break }
-            searchFrom = range.upperBound
-        }
-        let ordered = members.sorted {
-            $0.displayName.count > $1.displayName.count
-        }
-        var found: [String] = []
-        for member in ordered {
-            let byName = !member.displayName.isEmpty
-                && text.contains("@" + member.displayName)
-            let byRef = !member.memberRef.isEmpty
-                && text.contains("@" + member.memberRef)
-            if (byName || byRef), !found.contains(member.memberRef) {
-                found.append(member.memberRef)
+        var candidates: [(token: String, ref: String)] =
+            [(token: "all", ref: "all")]
+        for member in members {
+            if !member.displayName.isEmpty {
+                candidates.append((token: member.displayName,
+                                   ref: member.memberRef))
+            }
+            if !member.memberRef.isEmpty {
+                candidates.append((token: member.memberRef,
+                                   ref: member.memberRef))
             }
         }
-        // Roster order, not match order: stable payloads.
+        candidates.sort { $0.token.count > $1.token.count }
+        func isContinuation(_ ch: Character) -> Bool {
+            ch.isLetter || ch.isNumber
+                || ch == "_" || ch == "%" || ch == "#"
+                || ch == "-"
+        }
+        var found: [String] = []
+        var index = text.startIndex
+        while index < text.endIndex {
+            guard text[index] == "@" else {
+                index = text.index(after: index)
+                continue
+            }
+            let beforeOK = index == text.startIndex || {
+                let before = text[text.index(before: index)]
+                return !before.isLetter && !before.isNumber
+                    && before != "_" && before != "@"
+                    && before != "%" && before != "#"
+                    && before != "-"
+            }()
+            var consumed = false
+            if beforeOK {
+                let rest = text[text.index(after: index)...]
+                for candidate in candidates
+                where rest.hasPrefix(candidate.token) {
+                    let afterIndex = rest.index(
+                        rest.startIndex,
+                        offsetBy: candidate.token.count)
+                    if afterIndex < rest.endIndex,
+                       isContinuation(rest[afterIndex]) {
+                        continue
+                    }
+                    if !found.contains(candidate.ref) {
+                        found.append(candidate.ref)
+                    }
+                    index = text.index(
+                        index, offsetBy: candidate.token.count + 1)
+                    consumed = true
+                    break
+                }
+            }
+            if !consumed {
+                index = text.index(after: index)
+            }
+        }
         let orderedRefs = members.map(\.memberRef)
             .filter(found.contains)
-        return foundAll && !orderedRefs.contains("all")
+        return found.contains("all")
             ? ["all"] + orderedRefs : orderedRefs
     }
 
@@ -472,30 +629,26 @@ enum RoomLogic {
     /// server's own member_ref verbatim.
     static func paneTarget(paneId: String) -> String { paneId }
 
-    /// The human using this client is the owner unless the
-    /// room clearly belongs to someone else; owner-only
-    /// actions (pause/resume, delivery resolve, grants,
-    /// @all) gate on it, server has the final say.
+    /// Owner controls come from server capabilities, never
+    /// from guessing owner_ref: in an agent-created room
+    /// the human is still the owner for pause/grants/
+    /// roles. The fallback only covers older payloads.
     static func humanIsOwner(room: Room,
                              members: [RoomMember]) -> Bool {
-        if let ownerRef = room.ownerRef, !ownerRef.isEmpty,
-           !["user", "human", "me", "owner"]
-               .contains(ownerRef.lowercased()) {
-            return members.contains {
-                $0.role == "owner"
-                    && ["user", "human"].contains(
-                        ($0.kind ?? "").lowercased())
-            }
-        }
-        return true
+        room.caps.humanOwner
     }
 
     enum DeliveryKind {
-        case delivered, waiting, failed, uncertain, skipped
+        case submitted, delivered, waiting, failed,
+             uncertain, skipped
     }
 
     static func deliveryKind(_ state: String?) -> DeliveryKind {
         switch (state ?? "").lowercased() {
+        case "submitted":
+            // Pasted and submitted to the harness; not an
+            // acknowledgement, never renders as waiting.
+            return .submitted
         case "delivered", "done", "sent", "acked", "ok",
              "success":
             return .delivered
@@ -521,7 +674,15 @@ enum RoomLogic {
         for delivery in deliveries {
             counts[deliveryKind(delivery.state), default: 0] += 1
         }
-        var parts = ["已投递 \(counts[.delivered] ?? 0)/\(deliveries.count)"]
+        var parts: [String] = []
+        if let n = counts[.submitted], n > 0 {
+            parts.append("已提交 \(n)/\(deliveries.count)")
+        }
+        if (counts[.delivered] ?? 0) > 0
+            || (counts[.submitted] ?? 0) == 0 {
+            parts.append(
+                "已投递 \(counts[.delivered] ?? 0)/\(deliveries.count)")
+        }
         if let n = counts[.waiting], n > 0 {
             parts.append("等待 \(n)")
         }
@@ -535,21 +696,6 @@ enum RoomLogic {
             parts.append("已跳过 \(n)")
         }
         return parts.joined(separator: " · ")
-    }
-
-    /// Oldest seq whose deliveries are still unsettled
-    /// (waiting/uncertain/failed): the poll re-reads from
-    /// just before it so states settle in place instead of
-    /// only ever appending past the tail. Nil = tail poll.
-    static func unsettledFromSeq(
-        _ messages: [RoomMessage]
-    ) -> Int? {
-        messages.filter { message in
-            message.deliveries.contains {
-                [.waiting, .uncertain, .failed]
-                    .contains(deliveryKind($0.state))
-            }
-        }.map(\.seq).min().map { max(0, $0 - 1) }
     }
 
     /// Normalize a contract timestamp (epoch seconds as a

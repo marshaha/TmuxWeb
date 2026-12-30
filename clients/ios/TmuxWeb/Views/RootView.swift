@@ -2116,6 +2116,7 @@ struct PaneListView: View {
                              openedRoom = nil
                              Task { await loadRooms() }
                          })
+                .id(room.id)
         }
         .toolbar { listToolbar }
     }
