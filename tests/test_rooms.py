@@ -385,7 +385,8 @@ class RoomAppTests(unittest.TestCase):
             session_secret="unit-test-session-secret",
             share_db=":memory:", queue_db=":memory:",
             needs_you_inbox_db=":memory:", calls_db=":memory:",
-            rooms_db=":memory:", remote_store=FakeRemoteStore(),
+            rooms_db=":memory:", home_db=":memory:",
+            remote_store=FakeRemoteStore(),
             remote_runner_factory=FakeSSHRunner)
         self.client = TestClient(self.app)
         self.client.__enter__()
@@ -495,13 +496,15 @@ class RoomAppTests(unittest.TestCase):
                          json={"target": "%4", "role": "coordinator"})
         coord = self.issue(room_id, "%4")
         self.assertIn("invite", coord["ops"])
-        # tools/list under a grant is exactly the eight room tools.
+        # tools/list under a grant is the eight room tools plus the
+        # existing create_session (joined owner/coordinator with
+        # create_harness only, enforced at call time).
         listing = self.client.post(
             "/mcp", headers={"Authorization": "Bearer " + coord["token"]},
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list",
                   "params": {}})
         self.assertEqual({t["name"] for t in listing.json()["result"]["tools"]},
-                         EIGHT)
+                         EIGHT | {"create_session"})
         is_error, listing = self.grant_mcp(coord["token"], "list_rooms", {})
         self.assertFalse(is_error, listing)
         self.assertEqual([r["id"] for r in listing["rooms"]], [room_id])
@@ -835,3 +838,554 @@ class RoomAppTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Room413StoreTests(unittest.TestCase):
+    """#413 blockers at store level: machine identity, paging,
+    capabilities, scoped reservation/quota."""
+
+    def setUp(self):
+        self.store = rooms.RoomStore(":memory:")
+
+    def test_same_pid_different_machines_are_two_members(self):
+        a = pane("host-a~%4", "#1", "codex", machine="host-a",
+                 pane_pid="1102")
+        b = pane("host-b~%4", "#2", "codex", machine="host-b",
+                 pane_pid="1102")
+        made = self.store.create_room(OWNER, "machines", "", [a, b])
+        refs = {m["member_ref"] for m in made["members"]}
+        self.assertEqual(refs, {"%4", "host-a~%4", "host-b~%4"})
+        # Same machine, same pid, different ref spelling: one member.
+        alias = pane("host-a~%9", "#9", "codex", machine="host-a",
+                     pane_pid="1102")
+        room_id = made["room"]["id"]
+        self.store.join_room(room_id, a)
+        added = self.store.add_member(room_id, OWNER, alias)
+        self.assertEqual(added["member"]["member_ref"], "host-a~%4")
+        # bot_chat identity is machine-scoped too.
+        c = pane("host-a~%7", "#7", "claude", machine="host-a",
+                 pane_pid="7", bot_chat="chat-1")
+        d = pane("host-b~%7", "#8", "claude", machine="host-b",
+                 pane_pid="8", bot_chat="chat-1")
+        other = self.store.create_room(OWNER, "bots", "", [c, d])
+        self.assertEqual({m["member_ref"] for m in other["members"]},
+                         {"%4", "host-a~%7", "host-b~%7"})
+
+    def test_latest_before_and_seqs_paging(self):
+        made = self.store.create_room(OWNER, "paging", "", [PEER])
+        room_id = made["room"]["id"]
+        self.store.join_room(room_id, PEER)
+        for index in range(620):
+            self.store.send(room_id, rooms.HUMAN, f"note {index}",
+                            client_msg_id=f"n{index}")
+        latest = self.store.read(room_id, rooms.HUMAN, latest=True,
+                                 limit=100)
+        seqs = [m["seq"] for m in latest["messages"]]
+        self.assertEqual(len(seqs), 100)
+        self.assertEqual(seqs[-1], latest["last_seq"])
+        self.assertEqual(seqs, list(range(seqs[0], seqs[0] + 100)))
+        self.assertTrue(latest["has_more"])
+        self.assertEqual(latest["next_before"], seqs[0])
+        before = self.store.read(room_id, rooms.HUMAN,
+                                 before_seq=latest["next_before"], limit=50)
+        self.assertEqual([m["seq"] for m in before["messages"]],
+                         list(range(seqs[0] - 50, seqs[0])))
+        picked = self.store.read(room_id, rooms.HUMAN, seqs=[3, 1, 3, 9999])
+        self.assertEqual([m["seq"] for m in picked["messages"]], [1, 3])
+        tail = self.store.read(room_id, rooms.HUMAN,
+                               after_seq=latest["last_seq"] - 2, limit=100)
+        self.assertEqual(len(tail["messages"]), 2)
+        self.assertFalse(tail["has_more"])
+
+    def test_capabilities_agent_created_room_human_owner(self):
+        made = self.store.create_room(OWNER, "agent room", "", [PEER])
+        room = made["room"]
+        human_caps = self.store.get_room(room["id"], rooms.HUMAN)["room"]["capabilities"]
+        self.assertTrue(human_caps["human_owner"])
+        self.assertTrue(human_caps["can_issue_grants"])
+        self.assertTrue(human_caps["can_pause"])
+        self.assertTrue(human_caps["mention_only_enforced"])
+        self.assertIn("create_room", human_caps["grant_ops"])
+        self.assertIn("create_harness", human_caps["grant_ops"])
+        # The human can issue the creator's grant with explicit ops.
+        grant = self.store.issue_grant(
+            room["id"], "%4", ops=["read", "send", "join", "create_room",
+                                   "create_harness"])["grant"]
+        self.assertIn("create_room", grant["ops"])
+        listed = self.store.list_grants(room["id"])["grants"]
+        self.assertEqual(listed[0]["state"], "active")
+        self.store.revoke_grant(room["id"], grant["grant_id"])
+        listed = self.store.list_grants(room["id"])["grants"]
+        self.assertEqual(listed[0]["state"], "revoked")
+        self.assertFalse(listed[0]["active"])
+
+    def test_scoped_reservation_states_and_quota(self):
+        made = self.store.create_room(OWNER, "quota", "", [PEER])
+        room_id = made["room"]["id"]
+        harness = {"room_id": room_id, "grant_id": "g1",
+                   "member_ref": "%5", "host": "localhost",
+                   "workspace": "/work", "harness": "codex"}
+        first = self.store.reserve_session_creation(
+            "grant:g1", "k1", "fp1", name="room-codex-abc",
+            grant_id="g1", room_id=room_id, harness=harness)
+        self.assertEqual(first["state"], "reserved")
+        self.assertEqual(self.store.harness_creations(room_id, grant_id="g1"), 1)
+        # Same key under another scope is independent.
+        second = self.store.reserve_session_creation(
+            "grant:g2", "k1", "fp1", name="room-codex-def",
+            grant_id="g2", room_id=room_id,
+            harness={**harness, "grant_id": "g2"})
+        self.assertEqual(second["name"], "room-codex-def")
+        self.assertEqual(self.store.harness_creations(
+            room_id, grant_id="g2"), 1)
+        # Excluding own reservation for replay revalidation.
+        self.assertEqual(self.store.harness_creations(
+            room_id, grant_id="g1",
+            exclude_scope_key="grant:g1\x1fk1"), 0)
+        # Definite failure releases quota; retry may reserve again.
+        self.store.settle_session_creation("grant:g1", "k1", "failed")
+        self.assertEqual(self.store.harness_creations(
+            room_id, grant_id="g1"), 0)
+        retry = self.store.reserve_session_creation(
+            "grant:g1", "k1", "fp1", name="room-codex-abc",
+            grant_id="g1", room_id=room_id, harness=harness)
+        self.assertEqual(retry["state"], "reserved")
+        self.assertEqual(self.store.harness_creations(
+            room_id, grant_id="g1"), 1)
+        # Uncertain keeps quota; created settles with result.
+        self.store.settle_session_creation("grant:g1", "k1", "uncertain")
+        self.assertEqual(self.store.harness_creations(
+            room_id, grant_id="g1"), 1)
+        self.store.settle_session_creation(
+            "grant:g1", "k1", "created",
+            result={"session": {"session": "room-codex-abc"},
+                    "host": "localhost", "panes": [{"id": "%9"}]},
+            pane_ref="%9")
+        row = self.store.session_creation("grant:g1", "k1")
+        self.assertEqual(row["state"], "created")
+        self.assertEqual(row["result"]["panes"][0]["id"], "%9")
+
+
+class Room413AppTests(unittest.TestCase):
+    """#413 release blockers against the real FastAPI routes."""
+
+    setUp = RoomAppTests.setUp
+    wait_sent = RoomAppTests.wait_sent
+    mcp = RoomAppTests.mcp
+    grant_mcp = RoomAppTests.grant_mcp
+    make_room = RoomAppTests.make_room
+    issue = RoomAppTests.issue
+
+    def make_api_token_client(self):
+        env = mock.patch.dict(os.environ,
+                              {"TMUX_WEB_API_TOKEN": "relay-token-value"})
+        env.start()
+        self.addCleanup(env.stop)
+        app = create_app(
+            self.tmux, password="unit-test-admin-password",
+            session_secret="unit-test-session-secret",
+            share_db=":memory:", queue_db=":memory:",
+            needs_you_inbox_db=":memory:", calls_db=":memory:",
+            rooms_db=":memory:", home_db=":memory:",
+            remote_store=FakeRemoteStore(),
+            remote_runner_factory=FakeSSHRunner)
+        client = TestClient(app)
+        client.__enter__()
+        self.addCleanup(client.__exit__, None, None, None)
+        return app, client
+
+    def test_generic_token_and_transport_cookie_are_not_owner(self):
+        app, client = self.make_api_token_client()
+        auth = {"Authorization": "Bearer relay-token-value"}
+        # Owner cookie path (password login) works and reports owner.
+        login = client.post("/login",
+                            data={"password": "unit-test-admin-password"},
+                            follow_redirects=False)
+        self.assertEqual(login.status_code, 303)
+        made = client.post("/api/rooms", json={"name": "owned",
+                                               "members": ["%5"]})
+        self.assertEqual(made.status_code, 200, made.text)
+        room_id = made.json()["room"]["id"]
+        session = client.post("/api/session", headers=auth)
+        self.assertTrue(session.json()["owner"])
+        # Generic relay token: every human room route is 403.
+        token_client = TestClient(app)
+        token_client.__enter__()
+        self.addCleanup(token_client.__exit__, None, None, None)
+        grant_id = "grant_x"
+        routes = [
+            ("GET", "/api/rooms", None),
+            ("POST", "/api/rooms", {"name": "nope", "members": []}),
+            ("GET", f"/api/rooms/{room_id}", None),
+            ("PATCH", f"/api/rooms/{room_id}", {"name": "nope"}),
+            ("DELETE", f"/api/rooms/{room_id}", None),
+            ("POST", f"/api/rooms/{room_id}/members", {"target": "%6"}),
+            ("POST", f"/api/rooms/{room_id}/members/role",
+             {"target": "%5", "role": "coordinator"}),
+            ("POST", f"/api/rooms/{room_id}/messages", {"text": "hi"}),
+            ("GET", f"/api/rooms/{room_id}/messages", None),
+            ("POST", f"/api/rooms/{room_id}/pause", {"paused": True}),
+            ("GET", f"/api/rooms/{room_id}/deliveries", None),
+            ("GET", f"/api/rooms/{room_id}/grants", None),
+            ("POST", f"/api/rooms/{room_id}/grants",
+             {"member_ref": "%5", "ops": ["read"]}),
+            ("DELETE", f"/api/rooms/{room_id}/grants/{grant_id}", None),
+            ("POST", f"/api/rooms/{room_id}/create-harness",
+             {"agent": "codex"}),
+        ]
+        for method, path, payload in routes:
+            response = token_client.request(method, path, headers=auth,
+                                            json=payload)
+            self.assertEqual(response.status_code, 403,
+                             f"{method} {path}: {response.text}")
+        # Token exchange mints a transport cookie, never owner: general
+        # API works, room owner routes still 403, owner=false.
+        exchanged = token_client.post("/api/session", headers=auth)
+        self.assertEqual(exchanged.status_code, 200, exchanged.text)
+        self.assertFalse(exchanged.json()["owner"])
+        self.assertEqual(token_client.get("/api/panes").status_code, 200)
+        self.assertEqual(token_client.get("/api/rooms").status_code, 403)
+        self.assertEqual(
+            token_client.post(f"/api/rooms/{room_id}/pause",
+                              json={"paused": True}).status_code, 403)
+        # Anonymous is 401, distinct from authenticated-but-not-owner.
+        anonymous = TestClient(app)
+        self.assertEqual(anonymous.get("/api/rooms").status_code, 401)
+
+    def test_pure_twroom_mcp_create_session_roles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            room_id = self.make_room(members=["%4", "%5"], settings={
+                "harness_limits": {"hosts": ["localhost"],
+                                   "workspaces": [directory],
+                                   "agents": ["codex"],
+                                   "max_creations": 4}})
+            self.client.post(f"/api/rooms/{room_id}/members/role",
+                             json={"target": "%4", "role": "coordinator"})
+            coord = self.issue(room_id, "%4", ops=[
+                "read", "send", "join", "leave", "invite",
+                "create_harness"])
+            # Privileged ops cannot even be issued to a member.
+            refused = self.client.post(
+                f"/api/rooms/{room_id}/grants",
+                json={"member_ref": "%5",
+                      "ops": ["read", "create_harness"]})
+            self.assertEqual(refused.status_code, 422, refused.text)
+            member = self.issue(room_id, "%5", ops=[
+                "read", "send", "join", "leave"])
+            installed = [{"name": "codex", "label": "Codex",
+                          "path": "/bin/codex"}]
+            args = {"name": "coord-mcp", "path": directory,
+                    "agent": "codex", "idempotency_key": "mcp-1"}
+            with mock.patch.object(tmux_web.agent_catalog, "probe_local",
+                                   return_value=installed):
+                # Member without the op cannot create.
+                is_error, denied = self.grant_mcp(
+                    member["token"], "create_session", args)
+                self.assertTrue(is_error, denied)
+                self.assertIn("create_harness", denied["error"])
+                # Joined coordinator with create_harness can, via pure
+                # twroom_ MCP (no shared token anywhere).
+                is_error, made = self.grant_mcp(
+                    coord["token"], "create_session", args)
+                self.assertFalse(is_error, made)
+                self.assertTrue(made["pane"])
+                is_error, again = self.grant_mcp(
+                    coord["token"], "create_session", args)
+                self.assertFalse(is_error, again)
+                self.assertTrue(again["duplicate"])
+                self.assertEqual(again["pane"], made["pane"])
+                self.assertEqual(len(self.tmux.created), 1)
+                # Escalation fields refused; other tools still denied.
+                is_error, denied = self.grant_mcp(
+                    coord["token"], "create_session",
+                    {**args, "name": "evil", "agent_args": "--yolo"})
+                self.assertTrue(is_error, denied)
+                is_error, denied = self.grant_mcp(
+                    coord["token"], "kill_session", {"session": "x"})
+                self.assertTrue(is_error, denied)
+                # Replay after revocation is denied, not cached.
+                self.client.delete(
+                    f"/api/rooms/{room_id}/grants/{coord['grant_id']}")
+                response = self.client.post(
+                    "/mcp",
+                    headers={"Authorization": "Bearer " + coord["token"]},
+                    json={"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                          "params": {"name": "create_session",
+                                     "arguments": args}})
+                self.assertEqual(response.status_code, 401, response.text)
+            # Invited (not joined) coordinator cannot create.
+            other = self.make_room(name="invited-room", members=["%6"],
+                                   settings={"harness_limits": {
+                                       "hosts": ["localhost"],
+                                       "workspaces": [directory],
+                                       "agents": ["codex"],
+                                       "max_creations": 4}})
+            self.client.post(f"/api/rooms/{other}/members/remove",
+                             json={"target": "%6"})
+            self.client.post(f"/api/rooms/{other}/members",
+                             json={"target": "%6", "role": "coordinator"})
+            store = self.app.state.rooms
+            with store._lock, store._db:
+                store._db.execute(
+                    "UPDATE room_members SET state='invited'"
+                    " WHERE room_id=? AND member_ref='%6'", (other,))
+            invited = self.issue(other, "%6", ops=[
+                "read", "send", "join", "leave", "invite",
+                "create_harness"])
+            with mock.patch.object(tmux_web.agent_catalog, "probe_local",
+                                   return_value=installed):
+                is_error, denied = self.grant_mcp(
+                    invited["token"], "create_session",
+                    {"name": "invited-mcp", "path": directory,
+                     "agent": "codex", "idempotency_key": "mcp-2"})
+                self.assertTrue(is_error, denied)
+                self.assertIn("joined", denied["error"])
+
+    def test_agent_create_room_project_refused(self):
+        room_id = self.make_room(members=["%4"])
+        self.client.post(f"/api/rooms/{room_id}/members/role",
+                         json={"target": "%4", "role": "coordinator"})
+        coord = self.issue(room_id, "%4", ops=[
+            "read", "send", "join", "leave", "invite", "create_room"])
+        is_error, denied = self.grant_mcp(coord["token"], "create_room", {
+            "name": "agent-proj", "members": ["%5"],
+            "project_name": "tmuxweb"})
+        self.assertTrue(is_error, denied)
+        self.assertIn("project", denied["error"])
+        projects = self.client.get("/api/pane-projects").json()
+        self.assertNotIn("tmuxweb",
+                         json.dumps(projects.get("projects", projects)))
+        # Without project_name the agent room works, and the human can
+        # issue the creator's grant there (capabilities say so).
+        is_error, made = self.grant_mcp(coord["token"], "create_room", {
+            "name": "agent-room", "members": ["%5"]})
+        self.assertFalse(is_error, made)
+        agent_room = made["room"]["id"]
+        detail = self.client.get(f"/api/rooms/{agent_room}").json()
+        caps = detail["room"]["capabilities"]
+        self.assertTrue(caps["human_owner"])
+        self.assertTrue(caps["can_issue_grants"])
+        creator_grant = self.issue(agent_room, "%4", ops=[
+            "read", "send", "join", "leave", "invite", "create_room",
+            "create_harness"])
+        self.assertIn("create_harness", creator_grant["ops"])
+
+    def wait_delivery(self, room_id, member_ref, states, timeout=12.0):
+        store = self.app.state.rooms
+        deadline = time.time() + timeout
+        rows = []
+        while time.time() < deadline:
+            rows = [d for d in store.deliveries(room_id)
+                    if d["member_ref"] == member_ref]
+            if rows and rows[-1]["state"] in states \
+                    and rows[-1]["attempts"] >= 1:
+                return rows[-1]
+            time.sleep(0.05)
+        self.fail(f"no delivery {states} for {member_ref}: {rows}")
+
+    def test_delivery_never_injects_into_unknown_destination(self):
+        room_id = self.make_room(members=["%5"])
+        store = self.app.state.rooms
+        scenarios = []
+        # Capture failure.
+        original_capture = self.tmux.capture
+        def broken_capture(*args, **kwargs):
+            raise RuntimeError("capture exploded")
+        scenarios.append(("capture", broken_capture, None, "capture"))
+        for label, capture, output, needle in scenarios:
+            self.tmux.capture = capture
+            try:
+                self.client.post(f"/api/rooms/{room_id}/messages", json={
+                    "text": f"blind {label}?", "mentions": ["%5"],
+                    "client_msg_id": f"blind-{label}"})
+                delivery = self.wait_delivery(room_id, "%5", {"pending"})
+                self.assertIn(needle, delivery["error"])
+            finally:
+                self.tmux.capture = original_capture
+            with store._lock, store._db:
+                store._db.execute(
+                    "UPDATE room_deliveries SET state='skipped'"
+                    " WHERE room_id=? AND state='pending'", (room_id,))
+        # Busy, ambiguous and permission-prompt screens all defer.
+        for label, output in (
+                ("busy", "working\nesc to interrupt\n"),
+                ("unknown", "random text\nnothing recognizable\n"),
+                ("prompt", "Would you like to run the following command?\n"
+                           "$ python3 check.py\n"
+                           "› 1. Yes, proceed (y)\n"
+                           "  2. No, and tell Codex what to do differently"
+                           " (esc)\n"
+                           "Press enter to confirm or esc to cancel")):
+            self.tmux.output = output
+            self.client.post(f"/api/rooms/{room_id}/messages", json={
+                "text": f"blind {label}?", "mentions": ["%5"],
+                "client_msg_id": f"blind-{label}"})
+            delivery = self.wait_delivery(room_id, "%5", {"pending"})
+            self.assertTrue(delivery["error"], label)
+            with store._lock, store._db:
+                store._db.execute(
+                    "UPDATE room_deliveries SET state='skipped'"
+                    " WHERE room_id=? AND state='pending'", (room_id,))
+        self.tmux.output = "hello\n› Ask Codex to do anything\n"
+        self.assertFalse(any("blind" in text
+                             for _pane, text, _s in self.tmux.sent),
+                         self.tmux.sent)
+
+    def test_delivery_conversation_identity_and_waiting(self):
+        room_id = self.make_room(members=["%5"])
+        store = self.app.state.rooms
+        # Bind a conversation identity on the member.
+        with store._lock, store._db:
+            row = store._db.execute(
+                "SELECT binding FROM room_members WHERE room_id=?"
+                " AND member_ref='%5'", (room_id,)).fetchone()
+            binding = json.loads(row[0])
+            binding["conversation_id"] = "conv-original"
+            store._db.execute(
+                "UPDATE room_members SET binding=? WHERE room_id=?"
+                " AND member_ref='%5'", (json.dumps(binding), room_id))
+        original_transcript = self.tmux.transcript
+        try:
+            # Same pane, different conversation: explicit failure.
+            self.tmux.transcript = lambda *a, **kw: {
+                "session_id": "conv-other", "provider": "claude",
+                "messages": [], "waiting": False}
+            self.client.post(f"/api/rooms/{room_id}/messages", json={
+                "text": "wrong conversation?", "mentions": ["%5"],
+                "client_msg_id": "conv-1"})
+            delivery = self.wait_delivery(room_id, "%5", {"failed"})
+            self.assertIn("conversation changed", delivery["error"])
+            # Bound conversation unverifiable: defer, never inject.
+            def broken_transcript(*args, **kwargs):
+                raise RuntimeError("transcript gone")
+            self.tmux.transcript = broken_transcript
+            self.client.post(f"/api/rooms/{room_id}/messages", json={
+                "text": "unverifiable?", "mentions": ["%5"],
+                "client_msg_id": "conv-2"})
+            delivery = self.wait_delivery(room_id, "%5", {"pending"})
+            self.assertIn("cannot verify", delivery["error"])
+            with store._lock, store._db:
+                store._db.execute(
+                    "UPDATE room_deliveries SET state='skipped'"
+                    " WHERE room_id=? AND state='pending'", (room_id,))
+            # Transcript waiting on a human decision: defer.
+            self.tmux.transcript = lambda *a, **kw: {
+                "session_id": "conv-original", "provider": "claude",
+                "messages": [], "waiting": True}
+            self.client.post(f"/api/rooms/{room_id}/messages", json={
+                "text": "waiting?", "mentions": ["%5"],
+                "client_msg_id": "conv-3"})
+            delivery = self.wait_delivery(room_id, "%5", {"pending"})
+            self.assertIn("waiting", delivery["error"])
+            with store._lock, store._db:
+                store._db.execute(
+                    "UPDATE room_deliveries SET state='skipped'"
+                    " WHERE room_id=? AND state='pending'", (room_id,))
+            # Session changed under the same pid: explicit failure.
+            self.tmux.transcript = lambda *a, **kw: {
+                "session_id": "conv-original", "provider": "claude",
+                "messages": [], "waiting": False}
+            self.tmux.panes[1]["session"] = "claude-other"
+            self.client.post(f"/api/rooms/{room_id}/messages", json={
+                "text": "session changed?", "mentions": ["%5"],
+                "client_msg_id": "conv-4"})
+            delivery = self.wait_delivery(room_id, "%5", {"failed"})
+            self.assertIn("session changed", delivery["error"])
+        finally:
+            self.tmux.transcript = original_transcript
+            self.tmux.panes[1]["session"] = "claude"
+        self.assertFalse(any(needle in text for _pane, text, _s
+                             in self.tmux.sent
+                             for needle in ("wrong conversation",
+                                            "unverifiable", "waiting?",
+                                            "session changed")),
+                         self.tmux.sent)
+
+    def test_human_create_harness_generated_name_retry_and_reconcile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            room_id = self.make_room(members=[], settings={
+                "harness_limits": {"workspaces": [directory],
+                                   "agents": ["codex"],
+                                   "max_creations": 4}})
+            installed = [{"name": "codex", "label": "Codex",
+                          "path": "/bin/codex"}]
+            with mock.patch.object(tmux_web.agent_catalog, "probe_local",
+                                   return_value=installed):
+                payload = {"agent": "codex", "path": directory,
+                           "idempotency_key": "gen-1"}
+                made = self.client.post(
+                    f"/api/rooms/{room_id}/create-harness", json=payload)
+                self.assertEqual(made.status_code, 200, made.text)
+                again = self.client.post(
+                    f"/api/rooms/{room_id}/create-harness", json=payload)
+                self.assertEqual(again.status_code, 200, again.text)
+                self.assertTrue(again.json()["duplicate"])
+                self.assertEqual(again.json()["pane"]["id"],
+                                 made.json()["pane"]["id"])
+                self.assertEqual(len(self.tmux.created), 1)
+                # Uncertain creation whose session did land reconciles
+                # to the same pane instead of creating a second one.
+                store = self.app.state.rooms
+                store.settle_session_creation(
+                    f"room:{room_id}:human", "gen-1", "uncertain")
+                reconciled = self.client.post(
+                    f"/api/rooms/{room_id}/create-harness", json=payload)
+                self.assertEqual(reconciled.status_code, 200,
+                                 reconciled.text)
+                self.assertTrue(reconciled.json()["duplicate"])
+                self.assertEqual(len(self.tmux.created), 1)
+                # Same key, different intent: 409.
+                conflict = self.client.post(
+                    f"/api/rooms/{room_id}/create-harness",
+                    json={**payload, "name": "different"})
+                self.assertEqual(conflict.status_code, 409, conflict.text)
+                # Workspace outside authorized roots on the execution
+                # host is refused before any creation.
+                outside = self.client.post(
+                    f"/api/rooms/{room_id}/create-harness",
+                    json={"agent": "codex", "path": "/etc",
+                          "idempotency_key": "gen-2"})
+                self.assertEqual(outside.status_code, 403, outside.text)
+                self.assertEqual(len(self.tmux.created), 1)
+
+    def test_stdio_grant_only_surface(self):
+        grant_only = {"TMUXWEB_ROOM_GRANT": "twroom_" + "c" * 64,
+                      "TMUXWEB_TOKEN": "", "TMUX_WEB_API_TOKEN": ""}
+        with mock.patch.dict(os.environ, grant_only):
+            names = {t["name"] for t in mcp_relay.MCPServer(
+                mcp_relay.RelayTools())._tools()}
+            self.assertEqual(names, EIGHT | {"create_session"})
+            with self.assertRaises(ValueError):
+                mcp_relay.RelayTools().dispatch("list_agents", {})
+            with self.assertRaises(ValueError):
+                mcp_relay.RelayTools().dispatch(
+                    "kill_session", {"session": "x"})
+        with mock.patch.dict(os.environ,
+                             {**grant_only, "TMUXWEB_TOKEN": "tok"}):
+            names = {t["name"] for t in mcp_relay.MCPServer(
+                mcp_relay.RelayTools())._tools()}
+            self.assertTrue(EIGHT <= names)
+            self.assertIn("list_agents", names)
+        # relay_client omits Authorization for grant-only requests and
+        # still requires the token otherwise.
+        from scripts import relay_client
+        captured = {}
+        class FakeResponse:
+            def read(self):
+                return b'{"ok": true}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+        def fake_urlopen(request, timeout=None):
+            captured["headers"] = dict(request.header_items())
+            return FakeResponse()
+        with mock.patch.dict(os.environ, grant_only), \
+                mock.patch.object(relay_client.urllib.request, "urlopen",
+                                  fake_urlopen):
+            relay_client.request(
+                "/api/relay/rooms", {"tool": "list_rooms"},
+                headers={"X-Tmuxweb-Room-Grant": "twroom_" + "c" * 64})
+            self.assertNotIn("Authorization", captured["headers"])
+            with self.assertRaises(relay_client.RelayError):
+                relay_client.request("/api/panes")

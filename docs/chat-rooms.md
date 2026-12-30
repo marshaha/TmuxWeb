@@ -10,7 +10,12 @@ storage/REST/MCP/delivery；版本号与 CHANGELOG 留 release PR。
 ## Phase 1 范围与信任模型
 
 - 只做两类参与者：**已认证的人类 owner**（REST）和**活着的 harness pane**
-  （含绑定到具体 pane 的内部 Bot chat）。
+  （含绑定到具体 pane 的内部 Bot chat）。人类 owner 身份 = **密码登录的
+  owner cookie**：通用 API token（relay 凭证）不是 owner，用它换的
+  transport cookie（`POST /api/session` 返回 `owner=false`）只能走通用
+  API/WebSocket，房间人类路由（建房/设置/pause/签发与吊销 grant/
+  create-harness 等）一律 403。iOS 密码登录的 owner 访问保留；iOS
+  API-token 模式不能操作房间，需密码登录。
 - 外部机器人、Muse/DSH 发送者、child-relay 凭证**延期**：它们的房间工具
   不出现在 `tools/list` / OpenAPI 里，调用返回明确的 403 deferred；邀请
   `ext:` / `muse:` / `dsh:` 成员同样 403。没有半通路径。
@@ -19,6 +24,8 @@ storage/REST/MCP/delivery；版本号与 CHANGELOG 留 release PR。
   `twroom_` grant（见下）。
 - 一 session 一 canonical member：`#N` / `%N` / `host~%N` 别名解析到同一
   pane，同一 pane pid / bot_chat 重复邀请只返回已有成员，不重复建行。
+  pid / bot_chat 身份按 **canonical machine** 作用域：不同主机同 pid
+  （或同 bot_chat）是两个成员；同机别名才去重。
 - 邀请制：`invited` → `join_room` → `joined`，不能自邀。每次读/写都查
   membership；角色 `owner` / `coordinator` / `member` / `observer`
   服务端强制：
@@ -49,13 +56,20 @@ MCP Bearer 分流、`tools/list` 作用域。
   显式写入 ops；privileged ops（invite/remove/resolve/create_harness）
   只发给 owner/coordinator。
 - 使用：`/mcp` 以 `Authorization: Bearer twroom_…` 连接时
-  `tools/list` **只露八个房间工具**，身份由 grant 定；`caller` 若传
-  必须与 grant member 一致（别名可），否则拒。每次调用都重验活 pane
-  与 grant binding（pid/session/bot_chat），pane 被复用/替换即拒。
+  `tools/list` 露**八个房间工具 + 既有 `create_session`**（后者仅
+  joined owner/coordinator 且 grant 带 `create_harness` 时可用），
+  身份由 grant 定；`caller` 若传必须与 grant member 一致（别名可），
+  否则拒。每次调用都重验活 pane 与 grant binding（pid/session/
+  bot_chat/machine/conversation），pane 被复用/替换即拒。签发 grant
+  前服务端刷新成员 live binding（含 conversation 身份），agent 建房
+  的 creator 也可由人类签发 grant。
   grant 只能操作它绑定的房间（`create_room` 除外，且新房需 owner
   另行签发 grant 才能在里面操作；`list_rooms` 只返回绑定房间）。
 - stdio relay：把 grant 配进该 pane 的 MCP 客户端环境变量
-  `TMUXWEB_ROOM_GRANT`（与 `TMUXWEB_TOKEN` 并列）。relay 以
+  `TMUXWEB_ROOM_GRANT`。**grant-only stdio 不需要宽权限
+  `TMUXWEB_TOKEN`**：只配 grant 时 `tools/list` 只有八房间工具 +
+  grant 作用域 `create_session`，请求不带 Authorization；同时配
+  token 时是通用 relay 工具 + 房间工具。relay 以
   `X-Tmuxweb-Room-Grant` 头注入，**不进 prompt、不进工具参数、不进
   日志**；没配 grant 时房间工具不出现在 stdio `tools/list` 且调用
   直接报错。改 grant 后必须 **MCP reconnect**（服务端
@@ -68,9 +82,16 @@ MCP Bearer 分流、`tools/list` 作用域。
 ## 八个房间工具
 
 `list_rooms` `create_room` `join_room` `leave_room` `room_invite`
-`room_members` `room_send` `room_read`。没有 `room_create_harness`：
-coordinator 先 `create_session`（见下）拿到 pane，再 `room_invite`
-单独邀请；新 pane 加入前 owner 还需为它签发 grant 并配置环境。
+`room_members` `room_send` `room_read`——房间专用工具恒为八个。没有
+`room_create_harness`：joined owner/coordinator（grant 带
+`create_harness`）先用既有 `create_session`（见下）拿到 pane，再
+`room_invite` 单独邀请；新 pane 加入前 owner 还需为它签发 grant 并
+配置环境。Agent `create_room` 带 `project_name` 明确 403：项目成员
+变更需要 owner 显式授权，agent 建房不改项目成员。房间对象带
+`capabilities`（human_owner/can_pause/can_issue_grants/
+can_revoke_grants/can_set_roles/can_create_harness/can_invite/
+mention_only_enforced/grant_ops/roles），客户端据此渲染 owner
+控件，不再猜 owner_ref。
 
 ## Wake：显式 mention
 
@@ -110,7 +131,7 @@ coordinator 先 `create_session`（见下）拿到 pane，再 `room_invite`
 - Harness 未 ready 时首投 defer：provider 未识别/忙碌退避重试；
   provider=shell/未知且已过 ready 宽限（120s）则 delivery `failed`
   明示，**永不粘进 shell、永不投 rebound pane**（pid/session/
-  bot_chat 投递前重验）。
+  bot_chat/machine/provider 投递前重验）。
 
 ## 投递（outbox）
 
@@ -131,6 +152,18 @@ coordinator 先 `create_session`（见下）拿到 pane，再 `room_invite`
   updated_at}]`（note 为 `[]`），UI 据此显示投递状态；
   `GET /api/rooms/{id}/deliveries` 给全量列表。
 - 状态机：`pending/dispatching/submitted/uncertain/failed/skipped`。
+  `submitted` = 已提交（粘贴并提交成功），与 ack/已确认不同，客户端
+  显示「已提交」。
+- 就绪检查（永不盲投）：capture 失败、屏幕 classify 非 idle
+  （busy/unknown）、pending 权限/表单 prompt、transcript 显示
+  waiting，一律 defer。投递前核对 harness conversation 身份：
+  绑定了 conversation 的成员必须可核对且未变（同 pane 换 session
+  明确 failed，核对不了 defer）；未绑定的在首次核对通过的投递时
+  记录（TOFU）。邀请/添加/签发时尽量先快照 conversation。
+- 消息分页：`GET /messages?latest=1&limit=100` 取有界最新页，
+  `before_seq` 向前翻，`after_seq` 增量追尾（响应带
+  `has_more`/`next_before`/`last_seq`），`seqs=1,2,3` 定点重读
+  （投递状态刷新，与读 cursor 独立）。`room_read` 同参数。
 
 ## 信封
 
@@ -153,7 +186,8 @@ agent 消息（跨 thread 计，note 也计）无人类参与则 pause：
 
 ## 接口清单
 
-REST（人类 owner，`require_auth` 且非分享会话）：
+REST（人类 owner：密码登录 owner cookie，非分享会话；通用 API
+token / transport cookie 403）：
 `GET/POST /api/rooms`（POST 可带 `settings`）、
 `GET/PATCH/DELETE /api/rooms/{id}`（DELETE 归档并吊销 grants）、
 `POST /api/rooms/{id}/members`（手动添加直接 joined，可带 `role`；
@@ -167,9 +201,11 @@ REST（人类 owner，`require_auth` 且非分享会话）：
 `DELETE /api/rooms/{id}/grants/{grant_id}`、
 `POST /api/rooms/{id}/create-harness`。
 
-MCP：`/mcp` twroom_ Bearer 只露八工具；stdio relay 配
-`TMUXWEB_ROOM_GRANT` 后同八工具（经 `POST /api/relay/rooms` +
-grant 头）。共享 token 的 `/mcp` 不列房间工具、调用 403；
+MCP：`/mcp` twroom_ Bearer 露八房间工具 + `create_session`
+（joined owner/coordinator + `create_harness`）；stdio relay
+grant-only 同面（经 `POST /api/relay/rooms` + grant 头，
+`create_session` 经 `POST /api/sessions` + grant 头，均不需
+`TMUXWEB_TOKEN`）。共享 token 的 `/mcp` 不列房间工具、调用 403；
 ext bot / host-relay 面无房间工具（调用 403 deferred）。
 
 数据在 `rooms.db`（`TMUX_WEB_ROOMS_DB` 可改路径），含

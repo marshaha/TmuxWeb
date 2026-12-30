@@ -78,8 +78,9 @@ DEFERRED_DETAIL = ("external bots, Muse/DSH senders and child-relay "
                    "credentials are deferred in chat-room phase 1; only the "
                    "authenticated human owner and live harness panes with a "
                    "twroom_ grant may use rooms")
-_BINDING_KEYS = ("handle", "host", "pane_pid", "session", "provider",
-                 "command", "path", "bot_chat")
+_BINDING_KEYS = ("handle", "host", "machine", "pane_pid", "session",
+                 "provider", "command", "path", "bot_chat",
+                 "conversation_id")
 
 
 def _env_list(name: str, fallback: list[str]) -> list[str]:
@@ -172,11 +173,15 @@ CREATE TABLE IF NOT EXISTS room_harness_creations(
  grant_id TEXT NOT NULL DEFAULT '', member_ref TEXT NOT NULL,
  pane_ref TEXT NOT NULL DEFAULT '', host TEXT NOT NULL DEFAULT '',
  workspace TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT '',
- idempotency_key TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL);
+ idempotency_key TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT '',
+ state TEXT NOT NULL DEFAULT 'created', created_at REAL NOT NULL,
+ updated_at REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS session_idempotency(
- key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL,
+ key TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL,
  grant_id TEXT NOT NULL DEFAULT '', room_id TEXT NOT NULL DEFAULT '',
- created_at REAL NOT NULL);
+ scope TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'created',
+ name TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL,
+ updated_at REAL NOT NULL DEFAULT 0, PRIMARY KEY(scope, key));
 """
 
 
@@ -270,8 +275,18 @@ def checked_settings(values, base=None) -> dict:
 
 
 def check_harness_limits(settings: dict, *, hosts, workspace: str,
-                         agent: str, creations: int) -> None:
-    """Owner-configured bounds for coordinator/human harness creation."""
+                         agent: str, creations: int,
+                         workspace_lexical: bool = False) -> None:
+    """Owner-configured bounds for coordinator/human harness creation.
+
+    ``hosts`` carries the single canonical execution host (the caller
+    resolves aliases first, and canonicalizes the configured list the
+    same way): an alias that merely *names* an authorized host while
+    executing elsewhere must not pass.  ``workspace_lexical`` is for a
+    workspace on a remote execution host, where local realpath would
+    resolve the wrong machine's symlinks; the path is then checked
+    lexically against the authorized roots (which are paths on that
+    host)."""
     limits = settings["harness_limits"]
     candidates = {str(host or "").strip() for host in hosts if str(host or "").strip()}
     if not candidates & set(limits["hosts"]):
@@ -284,11 +299,14 @@ def check_harness_limits(settings: dict, *, hosts, workspace: str,
     if workspace:
         if not os.path.isabs(workspace):
             raise RoomError(422, "harness workspace must be an absolute path")
-        real = os.path.realpath(workspace)
+        if workspace_lexical:
+            real = os.path.normpath(workspace)
+            roots = [os.path.normpath(root) for root in limits["workspaces"]]
+        else:
+            real = os.path.realpath(workspace)
+            roots = [os.path.realpath(root) for root in limits["workspaces"]]
         allowed = any(
-            os.path.commonpath([real, os.path.realpath(root)]) ==
-            os.path.realpath(root)
-            for root in limits["workspaces"])
+            os.path.commonpath([real, root]) == root for root in roots)
         if not allowed:
             raise RoomError(403, "harness workspace is outside the room's "
                                  "authorized workspaces; the owner must add "
@@ -340,6 +358,54 @@ class RoomStore:
             if "wake" not in columns:
                 self._db.execute("ALTER TABLE room_messages ADD COLUMN "
                                  "wake INTEGER NOT NULL DEFAULT 1")
+            # Idempotency reservations (#413): scoped keys with a durable
+            # reserved/uncertain/created/failed state, reserved before the
+            # session exists so a retry reconciles instead of duplicating.
+            for table, additions in (
+                    ("session_idempotency",
+                     {"scope": "TEXT NOT NULL DEFAULT ''",
+                      "state": "TEXT NOT NULL DEFAULT 'created'",
+                      "name": "TEXT NOT NULL DEFAULT ''",
+                      "updated_at": "REAL NOT NULL DEFAULT 0"}),
+                    ("room_harness_creations",
+                     {"scope": "TEXT NOT NULL DEFAULT ''",
+                      "state": "TEXT NOT NULL DEFAULT 'created'",
+                      "updated_at": "REAL NOT NULL DEFAULT 0"})):
+                have = {row[1] for row in
+                        self._db.execute(f"PRAGMA table_info({table})")}
+                for column, kind in additions.items():
+                    if column not in have:
+                        self._db.execute(
+                            f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+            pk = [row[1] for row in self._db.execute(
+                "PRAGMA table_info(session_idempotency)") if row[5]]
+            if pk == ["key"]:
+                self._db.execute(
+                    "CREATE TABLE session_idempotency_scoped("
+                    " key TEXT NOT NULL, fingerprint TEXT NOT NULL,"
+                    " result TEXT NOT NULL,"
+                    " grant_id TEXT NOT NULL DEFAULT '',"
+                    " room_id TEXT NOT NULL DEFAULT '',"
+                    " scope TEXT NOT NULL DEFAULT '',"
+                    " state TEXT NOT NULL DEFAULT 'created',"
+                    " name TEXT NOT NULL DEFAULT '',"
+                    " created_at REAL NOT NULL,"
+                    " updated_at REAL NOT NULL DEFAULT 0,"
+                    " PRIMARY KEY(scope, key))")
+                self._db.execute(
+                    "INSERT OR IGNORE INTO session_idempotency_scoped"
+                    " SELECT key,fingerprint,result,grant_id,room_id,scope,"
+                    " state,name,created_at,updated_at"
+                    " FROM session_idempotency")
+                self._db.execute("DROP TABLE session_idempotency")
+                self._db.execute(
+                    "ALTER TABLE session_idempotency_scoped"
+                    " RENAME TO session_idempotency")
+            self._db.execute(
+                "UPDATE session_idempotency SET scope=CASE"
+                " WHEN grant_id<>'' THEN 'grant:'||grant_id"
+                " WHEN room_id<>'' THEN 'room:'||room_id||':human'"
+                " ELSE 'owner' END WHERE scope=''")
             self._db.execute(
                 "UPDATE room_members SET role='observer' WHERE observer=1"
                 " AND role='member'")
@@ -375,16 +441,40 @@ class RoomStore:
                 raise RoomError(409, "room name is ambiguous; use the room id")
             raise RoomError(404, "no such room")
 
-    def _room_dict(self, row) -> dict:
+    def _room_dict(self, row, actor: dict | None = None) -> dict:
         count = self._db.execute(
             "SELECT COUNT(*) FROM room_members WHERE room_id=?"
             " AND state IN ('joined','invited')", (row["id"],)).fetchone()[0]
+        # Server capabilities: clients gate owner controls on these, not
+        # on guessing from owner_ref (an agent-created room's creator is
+        # a pane, yet the human owner still issues its grant, pauses and
+        # sets coordinator roles through owner-authenticated REST).
+        human = actor is not None and self._is_human(actor)
+        role = None
+        if actor is not None and not human:
+            member = self._member_row(row["id"], actor["member_ref"])
+            if member is not None:
+                role = self._role(row, actor, member)
+        capabilities = {
+            "human_owner": human,
+            "role": "owner" if human else role,
+            "can_pause": human,
+            "can_issue_grants": human,
+            "can_revoke_grants": human,
+            "can_set_roles": human,
+            "can_create_harness": human or role in ("owner", "coordinator"),
+            "can_invite": human or role in ("owner", "coordinator"),
+            "mention_only_enforced": True,
+            "grant_ops": sorted(GRANT_OPS),
+            "roles": [r for r in ROLES if r != "owner"],
+        }
         return {"id": row["id"], "name": row["name"], "topic": row["topic"],
                 "owner_ref": row["owner_ref"], "project_name": row["project_name"],
                 "roster_version": row["roster_version"], "created_at": row["created_at"],
                 "member_count": count, "last_seq": row["last_seq"],
                 "last_message_at": row["last_message_at"],
                 "agent_paused": bool(row["agent_paused"]),
+                "capabilities": capabilities,
                 "settings": checked_settings(json.loads(row["settings"] or "{}"))}
 
     @staticmethod
@@ -516,12 +606,37 @@ class RoomStore:
             "UPDATE rooms SET roster_version=roster_version+1 WHERE id=?", (room_id,))
 
     @staticmethod
-    def _same_session(member: dict, target: dict) -> bool:
+    def _machine_of(member: dict) -> str:
+        """Canonical machine identity for pid/chat scoping.
+
+        The binding's ``machine`` (host id from the pane ref) wins;
+        otherwise the ref's host prefix, then the binding host name.
+        Local aliases collapse to ``localhost`` so a real alias (#N vs
+        %N on this machine) still dedupes, while PID 1102 on two
+        different hosts stays two members (#413)."""
+        binding = member.get("binding") or {}
+        machine = str(binding.get("machine") or "").strip()
+        if not machine:
+            ref = str(member.get("member_ref") or "")
+            if "~" in ref:
+                machine = ref.split("~", 1)[0]
+        if not machine:
+            machine = str(binding.get("host") or "").strip()
+        if machine.lower() in ("", "localhost", "127.0.0.1", "::1", "local"):
+            return "localhost"
+        return machine
+
+    @classmethod
+    def _same_session(cls, member: dict, target: dict) -> bool:
         """One harness session, one canonical member: aliases (#N / %N /
         host~%N) resolve to the same pane, and a Bot chat / pane pid match
-        is the same member even under a different ref spelling."""
+        *on the same canonical machine* is the same member even under a
+        different ref spelling.  PIDs and chat ids are only unique per
+        machine, so they never match across hosts."""
         if member["member_ref"] == target["member_ref"]:
             return True
+        if cls._machine_of(member) != cls._machine_of(target):
+            return False
         left, right = member.get("binding") or {}, target.get("binding") or {}
         for key in ("bot_chat", "pane_pid"):
             if left.get(key) and right.get(key) and left[key] == right[key]:
@@ -590,7 +705,7 @@ class RoomStore:
                                          if m["state"] == "joined"
                                          and m["member_ref"] != actor["member_ref"]],
                              now=now)
-            return {"room": self._room_dict(self._room_row(room_id)),
+            return {"room": self._room_dict(self._room_row(room_id), actor),
                     "members": self._members(room_id)}
 
     def _add_member_row(self, room_id, member, *, role, state, now):
@@ -618,14 +733,17 @@ class RoomStore:
                     "SELECT room_id FROM room_members WHERE member_ref=?"
                     " AND state IN ('joined','invited')", (actor["member_ref"],))}
                 rows = [row for row in rows if row["id"] in mine]
-            return {"rooms": [self._room_dict(row) for row in rows]}
+            actor = _descriptor(actor) if actor is not None else None
+            return {"rooms": [self._room_dict(row, actor) for row in rows]}
 
     def get_room(self, room_id: str, actor: dict | None = None) -> dict:
         with self._lock:
             room = self._room_row(room_id)
             if actor is not None:
                 self._require_member(room, _descriptor(actor))
-            return {"room": self._room_dict(room), "members": self._members(room_id)}
+            return {"room": self._room_dict(
+                        room, _descriptor(actor) if actor else None),
+                    "members": self._members(room_id)}
 
     def patch_room(self, room_id: str, *, name=None, topic=None, settings=None) -> dict:
         """Human-owner REST only (enforced by the route)."""
@@ -650,7 +768,7 @@ class RoomStore:
                 self._db.execute(
                     f"UPDATE rooms SET {', '.join(updates)} WHERE id=?",
                     (*values, room_id))
-            return {"room": self._room_dict(self._room_row(room_id))}
+            return {"room": self._room_dict(self._room_row(room_id), HUMAN)}
 
     def archive_room(self, room_id: str) -> dict:
         now = time.time()
@@ -678,7 +796,7 @@ class RoomStore:
         with self._lock, self._db:
             room = self._room_row(room_id)
             if bool(room["agent_paused"]) == paused:
-                return {"room": self._room_dict(room)}
+                return {"room": self._room_dict(room, actor)}
             self._db.execute(
                 "UPDATE rooms SET agent_paused=?, agent_streak=? WHERE id=?",
                 (1 if paused else 0, room["agent_streak"] if paused else 0,
@@ -687,7 +805,7 @@ class RoomStore:
                          "人类暂停了 agent 之间的投递（消息仍记录，可用 "
                          "room_read 查看）。" if paused else
                          "人类恢复了 agent 之间的投递。", now=now)
-            return {"room": self._room_dict(self._room_row(room_id))}
+            return {"room": self._room_dict(self._room_row(room_id), actor)}
 
     # --------------------------------------------------------------- members
     def assert_can_add(self, room_id: str, actor: dict) -> None:
@@ -806,7 +924,7 @@ class RoomStore:
             if row["kind"] in DEFERRED_KINDS:
                 raise RoomError(403, DEFERRED_DETAIL)
             if row["state"] == "joined":
-                return {"room": self._room_dict(room),
+                return {"room": self._room_dict(room, actor),
                         "member": self._member_dict(row),
                         "members": self._members(room_id)}
             # The pane that joins must be the pane that was invited: a
@@ -826,7 +944,7 @@ class RoomStore:
                                      if m["state"] == "joined"
                                      and m["member_ref"] != actor["member_ref"]],
                          now=now)
-            return {"room": self._room_dict(self._room_row(room_id)),
+            return {"room": self._room_dict(self._room_row(room_id), actor),
                     "member": self._member_dict(
                         self._member_row(room_id, actor["member_ref"])),
                     "members": self._members(room_id)}
@@ -891,7 +1009,8 @@ class RoomStore:
         with self._lock:
             room = self._room_row(room_id)
             self._require_member(room, _descriptor(actor))
-            return {"room": self._room_dict(room), "members": self._members(room_id)}
+            return {"room": self._room_dict(room, _descriptor(actor)),
+                    "members": self._members(room_id)}
 
     def find_member(self, room_id: str, text: str) -> dict | None:
         """Match a member by ref, display name or binding handle -- works
@@ -1044,24 +1163,67 @@ class RoomStore:
             return {"message": message}
 
     def read(self, room_id: str, actor: dict, *, after_seq: int = 0,
-             limit: int = 100) -> dict:
+             limit: int = 100, before_seq: int | None = None,
+             latest: bool = False, seqs=None) -> dict:
+        """Message pages for clients and agents.
+
+        Default is the incremental tail (``seq > after_seq``).
+        ``latest`` (or ``before_seq``) returns the bounded newest page
+        ending at the tail / before a cursor, ascending, so opening a
+        long room never walks from seq 0.  ``seqs`` re-reads specific
+        rows (delivery-state refresh for old unsettled messages)
+        without touching the caller's contiguous read cursor.
+        ``has_more``/``next_before`` page further back."""
         actor = _descriptor(actor)
         after_seq = max(0, int(after_seq or 0))
         limit = max(1, min(int(limit or 100), 500))
         with self._lock, self._db:
             room = self._room_row(room_id)
             self._require_member(room, actor)
+            if seqs:
+                wanted = sorted({int(seq) for seq in seqs
+                                 if int(seq) > 0})[:500]
+                if not wanted:
+                    rows = []
+                else:
+                    marks = ",".join("?" * len(wanted))
+                    rows = self._db.execute(
+                        f"SELECT * FROM room_messages WHERE room_id=?"
+                        f" AND seq IN ({marks}) ORDER BY seq",
+                        (room_id, *wanted)).fetchall()
+                messages = [self._message_dict(row) for row in rows]
+                return {"room": self._room_dict(room, actor),
+                        "messages": messages, "last_seq": room["last_seq"],
+                        "has_more": False, "next_before": None}
+            if latest or before_seq is not None:
+                bound = (room["last_seq"] + 1 if before_seq is None
+                         else max(1, int(before_seq)))
+                rows = self._db.execute(
+                    "SELECT * FROM room_messages WHERE room_id=? AND seq<?"
+                    " ORDER BY seq DESC LIMIT ?",
+                    (room_id, bound, limit + 1)).fetchall()
+                has_more = len(rows) > limit
+                rows = list(reversed(rows[:limit]))
+                messages = [self._message_dict(row) for row in rows]
+                return {"room": self._room_dict(room, actor),
+                        "messages": messages, "last_seq": room["last_seq"],
+                        "has_more": has_more,
+                        "next_before": messages[0]["seq"] if has_more
+                        and messages else None}
             rows = self._db.execute(
                 "SELECT * FROM room_messages WHERE room_id=? AND seq>?"
-                " ORDER BY seq LIMIT ?", (room_id, after_seq, limit)).fetchall()
+                " ORDER BY seq LIMIT ?", (room_id, after_seq, limit + 1)).fetchall()
+            has_more = len(rows) > limit
+            rows = rows[:limit]
             messages = [self._message_dict(row) for row in rows]
             if messages and not self._is_human(actor):
                 self._db.execute(
                     "UPDATE room_members SET last_read_seq=MAX(last_read_seq,?)"
                     " WHERE room_id=? AND member_ref=?",
                     (messages[-1]["seq"], room_id, actor["member_ref"]))
-            return {"room": self._room_dict(room), "messages": messages,
-                    "last_seq": room["last_seq"]}
+            return {"room": self._room_dict(room, actor), "messages": messages,
+                    "last_seq": room["last_seq"], "has_more": has_more,
+                    "next_before": None}
 
     # ---------------------------------------------------------------- grants
     @staticmethod
@@ -1071,15 +1233,38 @@ class RoomStore:
                   "member_ref": row["member_ref"],
                   "ops": json.loads(row["ops"] or "[]"),
                   "binding": {key: binding[key] for key in
-                              ("handle", "host", "session", "bot_chat", "provider")
+                              ("handle", "host", "machine", "session",
+                               "bot_chat", "provider")
                               if binding.get(key)},
                   "created_at": row["created_at"],
                   "revoked_at": row["revoked_at"],
                   "last_used_at": row["last_used_at"],
+                  "state": "active" if row["revoked_at"] is None else "revoked",
                   "active": row["revoked_at"] is None}
         if token is not None:
             result["token"] = token  # returned exactly once, at issuance
         return result
+
+    def refresh_member_binding(self, room_id: str, member_ref: str,
+                               binding: dict) -> None:
+        """Merge a live binding snapshot into the member row before
+        grant issuance, so the grant binds the current pane pid /
+        session / bot_chat / conversation even for an agent-created
+        room's creator (whose join-time binding may be thin)."""
+        clean = {key: str(binding[key])[:512] for key in _BINDING_KEYS
+                 if isinstance(binding, dict)
+                 and binding.get(key) not in (None, "")}
+        if not clean:
+            return
+        with self._lock, self._db:
+            row = self._member_row(room_id, member_ref)
+            if row is None or row["state"] in ("left", "removed"):
+                return
+            merged = {**json.loads(row["binding"] or "{}"), **clean}
+            self._db.execute(
+                "UPDATE room_members SET binding=? WHERE room_id=?"
+                " AND member_ref=?",
+                (json.dumps(merged), room_id, member_ref))
 
     def issue_grant(self, room_id: str, member_ref: str, ops=None) -> dict:
         """Owner issuance (route enforces human auth).  The member must
@@ -1187,18 +1372,29 @@ class RoomStore:
                     "state": member["state"], "actor": actor}
 
     # ------------------------------------------- harness creation accounting
+    # Quota is reserved durably *before* creation (state=reserved) in the
+    # same transaction as the scoped idempotency reservation, so a crash
+    # or an uncertain transport outcome cannot double-create or
+    # double-count on retry.  Definite failures release the reservation;
+    # uncertain ones keep it until reconciliation settles the outcome.
     def harness_creations(self, room_id: str, *, grant_id: str = "",
-                          member_ref: str = "") -> int:
+                          member_ref: str = "",
+                          exclude_scope_key: str = "") -> int:
         with self._lock:
             if grant_id:
-                return self._db.execute(
-                    "SELECT COUNT(*) FROM room_harness_creations"
-                    " WHERE room_id=? AND grant_id=?",
-                    (room_id, grant_id)).fetchone()[0]
-            return self._db.execute(
-                "SELECT COUNT(*) FROM room_harness_creations"
-                " WHERE room_id=? AND grant_id='' AND member_ref=?",
-                (room_id, member_ref)).fetchone()[0]
+                query = ("SELECT COUNT(*) FROM room_harness_creations"
+                         " WHERE room_id=? AND grant_id=?"
+                         " AND state IN ('reserved','created','uncertain')")
+                args = [room_id, grant_id]
+            else:
+                query = ("SELECT COUNT(*) FROM room_harness_creations"
+                         " WHERE room_id=? AND grant_id='' AND member_ref=?"
+                         " AND state IN ('reserved','created','uncertain')")
+                args = [room_id, member_ref]
+            if exclude_scope_key:
+                query += " AND NOT (scope||'\x1f'||idempotency_key=?)"
+                args.append(exclude_scope_key)
+            return self._db.execute(query, args).fetchone()[0]
 
     def record_harness_creation(self, room_id: str, *, grant_id: str = "",
                                 member_ref: str, pane_ref: str, host: str,
@@ -1214,24 +1410,134 @@ class RoomStore:
             return self.harness_creations(room_id, grant_id=grant_id,
                                           member_ref=member_ref)
 
-    def session_creation(self, key: str) -> dict | None:
+    @staticmethod
+    def _creation_dict(row) -> dict:
+        return {"fingerprint": row["fingerprint"],
+                "result": json.loads(row["result"] or "{}"),
+                "grant_id": row["grant_id"], "room_id": row["room_id"],
+                "scope": row["scope"], "state": row["state"],
+                "name": row["name"], "created_at": row["created_at"],
+                "updated_at": row["updated_at"]}
+
+    def session_creation(self, scope: str, key: str) -> dict | None:
+        """Scoped lookup: the same client key under another grant/room/
+        owner is a different intent and never replays across scopes."""
         with self._lock:
             row = self._db.execute(
-                "SELECT * FROM session_idempotency WHERE key=?", (key,)).fetchone()
+                "SELECT * FROM session_idempotency WHERE scope=? AND key=?",
+                (scope, key)).fetchone()
+            return self._creation_dict(row) if row is not None else None
+
+    def reserve_session_creation(self, scope: str, key: str,
+                                 fingerprint: str, *, name: str,
+                                 grant_id: str = "", room_id: str = "",
+                                 harness: dict | None = None) -> dict:
+        """Durably reserve a scoped idempotency key before creating.
+
+        Returns the reservation row (existing or fresh).  ``harness``
+        carries the quota reservation recorded in the same transaction:
+        {room_id, grant_id, member_ref, host, workspace, harness}.
+        A failed reservation may be re-reserved (same fingerprint) for
+        a fresh attempt; every other state is returned as-is for the
+        caller to replay or reconcile."""
+        now = time.time()
+        with self._lock, self._db:
+            row = self._db.execute(
+                "SELECT * FROM session_idempotency WHERE scope=? AND key=?",
+                (scope, key)).fetchone()
+            if row is not None and row["state"] != "failed":
+                return self._creation_dict(row)
             if row is None:
-                return None
-            return {"fingerprint": row["fingerprint"],
-                    "result": json.loads(row["result"]),
-                    "grant_id": row["grant_id"], "room_id": row["room_id"]}
+                self._db.execute(
+                    "INSERT INTO session_idempotency(key,fingerprint,result,"
+                    "grant_id,room_id,scope,state,name,created_at,updated_at)"
+                    " VALUES(?,?,?,?,?,?, 'reserved',?,?,?)",
+                    (key, fingerprint, "{}", grant_id, room_id, scope, name,
+                     now, now))
+            else:
+                self._db.execute(
+                    "UPDATE session_idempotency SET fingerprint=?, result='{}',"
+                    " state='reserved', name=?, grant_id=?, room_id=?,"
+                    " updated_at=? WHERE scope=? AND key=?",
+                    (fingerprint, name, grant_id, room_id, now, scope, key))
+            if harness:
+                existing = self._db.execute(
+                    "SELECT id FROM room_harness_creations"
+                    " WHERE scope=? AND idempotency_key=?"
+                    " AND state IN ('reserved','created','uncertain')",
+                    (scope, key)).fetchone()
+                if existing is None:
+                    self._db.execute(
+                        "INSERT INTO room_harness_creations(room_id,grant_id,"
+                        "member_ref,pane_ref,host,workspace,harness,"
+                        "idempotency_key,scope,state,created_at,updated_at)"
+                        " VALUES(?,?,?,'',?,?,?,?,?,'reserved',?,?)",
+                        (harness["room_id"], harness.get("grant_id", ""),
+                         harness["member_ref"], harness.get("host", ""),
+                         harness.get("workspace", ""),
+                         harness.get("harness", ""), key, scope, now, now))
+            row = self._db.execute(
+                "SELECT * FROM session_idempotency WHERE scope=? AND key=?",
+                (scope, key)).fetchone()
+            return self._creation_dict(row)
+
+    def settle_session_creation(self, scope: str, key: str, state: str, *,
+                                result: dict | None = None,
+                                pane_ref: str = "") -> None:
+        """Move a reservation to created/uncertain/failed.  Failed
+        releases the quota reservation; uncertain keeps it."""
+        now = time.time()
+        with self._lock, self._db:
+            if result is not None:
+                self._db.execute(
+                    "UPDATE session_idempotency SET state=?, result=?,"
+                    " updated_at=? WHERE scope=? AND key=?",
+                    (state, json.dumps(result, default=str), now, scope, key))
+            else:
+                self._db.execute(
+                    "UPDATE session_idempotency SET state=?, updated_at=?"
+                    " WHERE scope=? AND key=?", (state, now, scope, key))
+            self._db.execute(
+                "UPDATE room_harness_creations SET state=?,"
+                " pane_ref=CASE WHEN ?<>'' THEN ? ELSE pane_ref END,"
+                " updated_at=? WHERE scope=? AND idempotency_key=?"
+                " AND state IN ('reserved','uncertain')",
+                (state, pane_ref, pane_ref, now, scope, key))
 
     def record_session_creation(self, key: str, fingerprint: str, result: dict,
-                                *, grant_id: str = "", room_id: str = "") -> None:
+                                *, grant_id: str = "", room_id: str = "",
+                                scope: str = "owner", name: str = "") -> None:
+        """Legacy direct record (kept for callers without a reservation)."""
+        now = time.time()
         with self._lock, self._db:
             self._db.execute(
                 "INSERT OR IGNORE INTO session_idempotency(key,fingerprint,"
-                "result,grant_id,room_id,created_at) VALUES(?,?,?,?,?,?)",
-                (key, fingerprint, json.dumps(result, default=str), grant_id, room_id,
-                 time.time()))
+                "result,grant_id,room_id,scope,state,name,created_at,updated_at)"
+                " VALUES(?,?,?,?,?,?,'created',?,?,?)",
+                (key, fingerprint, json.dumps(result, default=str), grant_id,
+                 room_id, scope, name, now, now))
+
+    def bind_conversation(self, room_id: str, member_ref: str,
+                          conversation_id: str) -> bool:
+        """Record the harness conversation identity on first verified
+        dispatch (trust on first use when join could not capture it).
+        Returns False when a different conversation is already bound."""
+        if not conversation_id:
+            return True
+        with self._lock, self._db:
+            row = self._member_row(room_id, member_ref)
+            if row is None:
+                return False
+            binding = json.loads(row["binding"] or "{}")
+            bound = binding.get("conversation_id") or ""
+            if bound:
+                return bound == conversation_id
+            binding["conversation_id"] = conversation_id
+            self._db.execute(
+                "UPDATE room_members SET binding=? WHERE room_id=?"
+                " AND member_ref=?",
+                (json.dumps(binding), room_id, member_ref))
+            return True
 
     # ------------------------------------------------------------- delivery
     def pending_batches(self, now: float | None = None) -> list[dict]:
