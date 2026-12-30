@@ -107,7 +107,8 @@ struct ExtInstalled: Decodable, Equatable {
 }
 
 /// Install preview returned by POST /plan; apply binds to it.
-struct ExtPlan: Decodable, Equatable {
+struct ExtPlan: Decodable, Equatable, Identifiable {
+    var id: String { planId }
     var planId: String
     var revision: Int
     var expires: Int

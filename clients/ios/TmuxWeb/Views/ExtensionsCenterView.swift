@@ -465,14 +465,13 @@ struct ExtensionsCenterView: View {
         }
     }
 
-    private func importFile(_ result: Result<[URL], Error>,
+    private func importFile(_ result: Result<URL, Error>,
                             index: Bool) {
         guard let revision = data?.revision else { return }
         switch result {
         case .failure(let failure):
             error = failure.localizedDescription
-        case .success(let urls):
-            guard let url = urls.first else { return }
+        case .success(let url):
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
