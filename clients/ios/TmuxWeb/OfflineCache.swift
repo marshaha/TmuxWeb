@@ -230,6 +230,7 @@ enum OfflineCache {
     // MARK: - sidebar aux (projects / recents / favorites / tabs)
 
     static let projectsKey = "paneProjects"
+    static let roomsKey = "rooms"
     static let recentsKey = "recents"
     static let favoritesKey = "favorites"
     static let tabsKey = "workspaceTabs"
@@ -244,6 +245,20 @@ enum OfflineCache {
             return nil
         }
         return try? JSONDecoder().decode(PaneProjects.self, from: data)
+    }
+
+    static func saveRoomsData(_ data: Data) {
+        save(data, key: roomsKey)
+    }
+
+    /// Last room list for first paint of the 聊天室 segment;
+    /// refreshed by loadAux, never trusted for the roster.
+    static func cachedRooms() -> [Room]? {
+        guard let data = load(key: roomsKey, maxAge: sidebarTTL) else {
+            return nil
+        }
+        return (try? JSONDecoder()
+            .decode(RoomListResponse.self, from: data))?.rooms
     }
 
     static func saveRecentsData(_ data: Data) {
@@ -336,8 +351,8 @@ enum OfflineCache {
 
     /// Newest sidebar cache stamp, for the 离线缓存 label.
     static func sidebarSavedAt() -> Date? {
-        [hostsKey, projectsKey, recentsKey, favoritesKey, tabsKey,
-         botCatalogKey].compactMap { savedAt(key: $0) }.max()
+        [hostsKey, projectsKey, roomsKey, recentsKey, favoritesKey,
+         tabsKey, botCatalogKey].compactMap { savedAt(key: $0) }.max()
     }
 
     // MARK: - files

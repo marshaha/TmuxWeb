@@ -2849,10 +2849,11 @@ import {marked} from '/assets/marked.esm.js?v=1';
   $('project-view').onclick=()=>setProjectView(true);
   $('host-view').onclick=()=>setProjectView(false);
   function syncProjectTools(){
-    if ($('sidebar').classList.contains('browsing-recent')) return;
+    if ($('sidebar').classList.contains('browsing-recent') || $('sidebar').classList.contains('browsing-rooms')) return;
     $('project-actions').hidden=!projectView;
-    $('host-view').setAttribute('aria-pressed',String(!projectView && $('bot-panel').hidden));
-    $('project-view').setAttribute('aria-pressed',String(projectView && $('bot-panel').hidden));
+    const browsingOther=!$('bot-panel').hidden || $('room-panel')?.hidden === false;
+    $('host-view').setAttribute('aria-pressed',String(!projectView && !browsingOther));
+    $('project-view').setAttribute('aria-pressed',String(projectView && !browsingOther));
   }
   let projectEdit=null;
   function closeProjectEditor(restoreFocus=true){
