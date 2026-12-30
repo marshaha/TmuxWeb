@@ -137,29 +137,32 @@
 #bot-panel {min-height:0;min-width:0;overflow:auto;flex:1;padding:4px 10px 12px;color:var(--ink)}
 #bot-panel[hidden],#bot-dialog [hidden],#bot-panel nav[hidden] {display:none}
 #bot-panel button,#bot-manager button,#bot-form button {cursor:pointer;font:inherit;color:inherit}
-#bot-manage {display:inline-flex;align-items:center;gap:6px;padding:5px 8px;margin:0 0 6px;border:0;border-radius:7px;background:transparent;color:var(--muted)!important;font-size:12px!important}
+#bot-manage {display:inline-flex;align-items:center;gap:6px;padding:5px 8px;margin:0 0 6px;border:0;border-radius:7px;background:transparent;color:color-mix(in srgb,var(--muted) 80%,var(--ink))!important;font-size:12px!important}
 #bot-manage .ico {width:14px;height:14px}
-.bot-row {display:flex;align-items:center;gap:4px;border-radius:9px}
-#bot-manage:hover,.bot-row:hover,#bot-list a:hover {background:var(--card-hover)}
-.bot-heading {display:flex;align-items:center;gap:9px;flex:1;min-width:0;padding:6px 4px;text-align:start;border:0;background:transparent}
-.bot-avatar {display:grid;place-items:center;flex:none;width:30px;height:30px;font-size:14px;font-weight:650;color:var(--accent);background:var(--card-hover);border:1px solid var(--line);border-radius:9px}
+.bot-row {display:flex;align-items:center;gap:4px;border-radius:8px}
+#bot-manage:hover,.bot-row:hover,.bot-row:focus-within,#bot-list a:hover {background:var(--card-hover)}
+#bot-list a:hover {color:var(--ink)}
+#bot-panel :is(#bot-manage,.bot-heading,.bot-plus,.bot-activity-count,#bot-back,.bot-chat-more):focus-visible,
+#bot-list :is(a,.bot-chat-row button):focus-visible,.bot-phase a:focus-visible {outline:2px solid var(--accent);outline-offset:-2px}
+.bot-heading {display:flex;align-items:center;gap:8px;flex:1;min-width:0;padding:6px 4px;text-align:start;border:0;background:transparent}
+.bot-avatar {display:grid;place-items:center;flex:none;width:30px;height:30px;font-size:14px;font-weight:650;color:color-mix(in srgb,var(--accent) 68%,var(--ink));background:var(--card-hover);border:1px solid var(--line);border-radius:8px}
 .bot-labels {display:grid;gap:1px;min-width:0}
 .bot-labels strong,.bot-labels small,#bot-list a {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.bot-labels strong {font-size:13px;font-weight:600}
-.bot-labels small {font-size:11px;color:var(--muted)}
+.bot-labels strong {font-size:13px;font-weight:600;line-height:1.3}
+.bot-labels small {font-size:11px;line-height:1.3;color:color-mix(in srgb,var(--muted) 80%,var(--ink))}
 .bot-plus {flex:none;width:34px;height:36px;padding:0;border:0;border-radius:8px;background:transparent;font-size:21px!important;line-height:1}
-.bot-plus:hover,.bot-plus:focus-visible {color:var(--accent)!important;background:var(--card)}
+.bot-plus:hover,.bot-plus:focus-visible {color:color-mix(in srgb,var(--accent) 68%,var(--ink))!important;background:var(--card)}
 #bot-list nav {margin:0 4px 4px 18px;padding-inline-start:13px;border-inline-start:1px solid var(--line)}
 #bot-list nav:empty {display:none}
-#bot-list a {display:block;padding:5px 8px;border-radius:6px;font-size:13px;color:var(--muted);text-decoration:none}
-#bot-list a[aria-current=page] {color:var(--accent);background:var(--card-hover)}
-#bot-manager,#bot-dialog {box-sizing:border-box;width:min(30rem,calc(100% - 24px));max-height:85dvh;overflow:auto;padding:18px;background:var(--card,Canvas);color:var(--ink,CanvasText);border:1px solid var(--line,#8888);border-radius:14px}
+#bot-list a {display:block;padding:5px 8px;border-radius:6px;font-size:13px;line-height:1.35;color:color-mix(in srgb,var(--muted) 80%,var(--ink));text-decoration:none}
+#bot-list a[aria-current=page] {color:color-mix(in srgb,var(--accent) 68%,var(--ink));background:var(--card-hover)}
+#bot-manager,#bot-dialog {box-sizing:border-box;width:min(30rem,calc(100% - 24px));max-height:85dvh;overflow:auto;padding:18px;background:var(--card,Canvas);color:var(--ink,CanvasText);border:1px solid var(--line-strong);border-radius:14px}
 :is(#bot-manager,#bot-dialog):modal {overscroll-behavior:contain}
-:is(#bot-manager,#bot-dialog)::backdrop {background:#0006;overflow:hidden;overscroll-behavior:contain}
+:is(#bot-manager,#bot-dialog)::backdrop {background:color-mix(in srgb,var(--ink) 40%,transparent);overflow:hidden;overscroll-behavior:contain}
 #bot-manager header,.bot-manager-tools,.bot-management-row,#bot-form footer,.bot-actions {display:flex;align-items:center;gap:8px}
 #bot-manager header,.bot-management-row {justify-content:space-between}
 #bot-manager h2,#bot-title {margin:0;font-size:1.1rem;overflow-wrap:anywhere}
-#bot-manager button,#bot-manager select,#bot-form :is(input,select,textarea,button) {box-sizing:border-box;min-width:0;max-width:100%;padding:7px 10px;border:1px solid var(--line,#8888);border-radius:8px;background:var(--card,Canvas);color:inherit;font:inherit}
+#bot-manager button,#bot-manager select,#bot-form :is(input,select,textarea,button) {box-sizing:border-box;min-width:0;max-width:100%;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card,Canvas);color:inherit;font:inherit}
 #bot-manager button,#bot-form button {overflow-wrap:anywhere}
 #bot-manager-close {border:0!important;font-size:20px!important}
 .bot-manager-tools {align-items:end;margin:12px 0}
@@ -172,9 +175,9 @@
 #bot-form {display:grid;gap:10px}
 #bot-form textarea {resize:vertical}
 #bot-form footer {justify-content:flex-end;flex-wrap:wrap}
-#bot-status,#bot-error,#bot-manager-status,#bot-delete-note {font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+#bot-status,#bot-error,#bot-manager-status,#bot-delete-note {font-size:13px;color:color-mix(in srgb,var(--muted) 80%,var(--ink));overflow-wrap:anywhere}
 #bot-status:empty,#bot-error:empty,#bot-manager-status:empty {display:none}
-@media (pointer:coarse) {.bot-plus {width:44px;height:44px}}
+@media (pointer:coarse) {.bot-plus {width:44px;height:44px} #bot-manage,.bot-heading {min-height:44px}}
 
 .bot-tool-options:not([hidden]) {display:flex;gap:0 1rem;flex-wrap:wrap}
 #bot-form .bot-tool-options label,#session-dialog .bot-tool-options label {display:inline-flex;align-items:center;gap:.45rem;min-height:44px;cursor:pointer}
@@ -182,7 +185,8 @@
 
 .bot-chat-row {display:flex;align-items:center;min-width:0}
 .bot-chat-row a {flex:1;min-width:0}
-.bot-chat-row button {flex:none;width:32px;min-height:32px;background:transparent;border:0;border-radius:6px}
+.bot-chat-row button {flex:none;width:32px;min-height:32px;background:transparent;border:0;border-radius:6px;color:color-mix(in srgb,var(--muted) 80%,var(--ink))}
+.bot-chat-row button:hover {color:var(--ink);background:var(--card-hover)}
 
 /* The same coastal masthead identifies the workspace across the shared sidebar. */
 @media screen and (forced-colors: none) {
@@ -195,32 +199,33 @@
 #bot-panel [hidden] {display:none}
 #bot-panel .bot-activity-count {
   flex:none;max-width:36%;padding:3px 6px;border:1px solid var(--line);border-radius:6px;
-  background:var(--card);color:var(--muted);font-size:11px;line-height:1.4;
+  background:var(--card);color:color-mix(in srgb,var(--muted) 80%,var(--ink));font-size:11px;line-height:1.4;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums;
 }
-#bot-panel .bot-activity-count[data-phase=needs] {color:var(--ink);border-color:var(--amber,#d89a3c)}
-#bot-panel .bot-activity-count[data-phase=busy] {border-color:var(--green)}
-.bot-heading::after {content:"";flex:none;width:5px;height:5px;border:solid var(--muted);border-width:0 1px 1px 0;transform:rotate(45deg)}
+#bot-panel .bot-activity-count[data-phase=needs] {color:var(--ink);border-color:color-mix(in srgb,var(--amber,#d89a3c) 68%,var(--ink));background:color-mix(in srgb,var(--amber,#d89a3c) 16%,var(--card))}
+#bot-panel .bot-activity-count[data-phase=busy] {color:var(--ink);border-color:color-mix(in srgb,var(--green) 78%,var(--ink));background:color-mix(in srgb,var(--green) 14%,var(--card))}
+.bot-heading::after {content:"";flex:none;width:5px;height:5px;border:solid color-mix(in srgb,var(--muted) 80%,var(--ink));border-width:0 1px 1px 0;transform:rotate(45deg)}
 .bot-heading[aria-expanded=false]::after {transform:rotate(-45deg)}
-#bot-back {padding:6px 3px;color:var(--muted);background:transparent;border:0}
+#bot-back {padding:6px 3px;color:color-mix(in srgb,var(--muted) 80%,var(--ink));background:transparent;border:0;border-radius:6px}
+#bot-back:hover {color:var(--ink);background:var(--card-hover)}
 
 .bot-identity {display:flex;align-items:center;gap:9px;margin:4px 2px 15px}
 .bot-identity > div {min-width:0}
 #bot-activity h2 {margin:0;font-size:16px;overflow-wrap:anywhere}
-.bot-identity small {display:block;font-size:11px;color:var(--muted);overflow-wrap:anywhere}
+.bot-identity small {display:block;font-size:11px;line-height:1.3;color:color-mix(in srgb,var(--muted) 80%,var(--ink));overflow-wrap:anywhere}
 [data-orca] .bot-avatar {color:hsl(var(--bot-hue) 45% 85%);background:hsl(var(--bot-hue) 30% 24%);border-color:hsl(var(--bot-hue) 25% 36%)}
 
 .bot-phase {margin-bottom:14px}
-.bot-phase h3 {display:flex;align-items:center;gap:5px;margin:0 3px 4px;color:var(--muted);font-size:12px}
+.bot-phase h3 {display:flex;align-items:center;gap:5px;margin:0 3px 4px;color:color-mix(in srgb,var(--muted) 80%,var(--ink));font-size:12px;line-height:1.35}
 .bot-phase h3 span {font-weight:400}
 .bot-phase h3::before {content:"";width:7px;height:7px;border:1px solid currentColor;border-radius:50%}
-.bot-phase[data-phase=needs] h3::before {background:var(--amber,#d89a3c)}
-.bot-phase[data-phase=busy] h3::before {background:var(--green)}
+.bot-phase[data-phase=needs] h3::before {background:color-mix(in srgb,var(--amber,#d89a3c) 68%,var(--ink));border-color:color-mix(in srgb,var(--amber,#d89a3c) 68%,var(--ink))}
+.bot-phase[data-phase=busy] h3::before {background:color-mix(in srgb,var(--green) 78%,var(--ink));border-color:color-mix(in srgb,var(--green) 78%,var(--ink))}
 .bot-phase a {display:grid;gap:3px;padding:8px;border-radius:6px;color:var(--ink);text-decoration:none}
 .bot-phase a:hover,.bot-phase a:focus-visible {background:var(--card-hover)}
 .bot-phase a strong,.bot-phase a small {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.bot-phase a strong {font-size:13px;font-weight:500}
-.bot-phase a small {font-size:12px;color:var(--muted)}
+.bot-phase a strong {font-size:13px;font-weight:500;line-height:1.35}
+.bot-phase a small {font-size:12px;line-height:1.35;color:color-mix(in srgb,var(--muted) 80%,var(--ink))}
 @media (pointer:coarse) {
   #bot-panel .bot-activity-count,#bot-back,.bot-phase a {min-height:44px}
   .bot-phase a {align-content:center}
@@ -246,15 +251,15 @@
 .bot-chat-row > a {position:relative}
 .bot-chat-row[data-phase=needs] > a::before,.bot-chat-row[data-phase=busy] > a::before {
   content:"";display:inline-block;width:7px;height:7px;margin-inline-end:5px;vertical-align:1px;
-  border-radius:50%;background:var(--green,currentColor);
+  border-radius:50%;background:color-mix(in srgb,var(--green) 78%,var(--ink));
 }
-.bot-chat-row[data-phase=needs] > a::before {background:var(--amber,#d99a36);border-radius:1px;transform:rotate(45deg)}
+.bot-chat-row[data-phase=needs] > a::before {background:color-mix(in srgb,var(--amber,#d89a3c) 68%,var(--ink));border-radius:1px;transform:rotate(45deg)}
 #bot-panel .bot-chat-row [aria-current=page], #bot-panel .bot-phase [aria-current=page] {
   box-shadow:inset 2px 0 var(--accent);background:var(--card-hover);color:var(--ink);
 }
 #bot-panel .bot-chat-more {
   display:block;max-width:100%;margin:2px 0 2px 3px;padding:5px 7px;background:transparent;
-  border:0;border-radius:6px;color:var(--muted);text-align:start;overflow-wrap:anywhere;font:inherit;font-size:12px;cursor:pointer;
+  border:0;border-radius:6px;color:color-mix(in srgb,var(--muted) 80%,var(--ink));text-align:start;overflow-wrap:anywhere;font:inherit;font-size:12px;cursor:pointer;
 }
 #bot-panel .bot-chat-more:hover {color:var(--ink);background:var(--card-hover)}
 @media (pointer:coarse) {
@@ -316,15 +321,39 @@
 }
 
 #bot-panel .bot-activity-pages {display:flex;align-items:center;justify-content:space-between;gap:4px;margin:4px 0}
-.bot-activity-pages small {color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.bot-activity-pages small {color:color-mix(in srgb,var(--muted) 80%,var(--ink));font-variant-numeric:tabular-nums;white-space:nowrap}
 #bot-panel :is(.bot-first-start,.bot-activity-pages button) {
   max-width:100%;min-width:0;min-height:30px;padding:4px 8px;white-space:normal;overflow-wrap:anywhere;
   color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px;font:inherit;font-size:12px;
 }
 #bot-panel .bot-activity-pages button:disabled {opacity:.45}
-.bot-first-chat {display:grid;justify-items:start;gap:8px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--card)}
+.bot-first-chat {display:grid;justify-items:start;gap:8px;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--card)}
 .bot-first-chat strong {font-size:13px;overflow-wrap:anywhere}
 @media (pointer:coarse) {#bot-panel :is(.bot-first-start,.bot-activity-pages button) {min-height:44px}}
+
+/* Fine pointers get the denser Bot row hierarchy; coarse pointers keep the
+ * roomier base metrics and their 44px targets above. */
+@media (hover:hover) and (pointer:fine){
+  #bot-panel{padding:2px 8px 10px}
+  #bot-manage{padding:4px 7px;margin-bottom:4px}
+  .bot-heading{gap:7px;padding:4px}
+  .bot-avatar{width:28px;height:28px;border-radius:7px}
+  .bot-labels{gap:0}
+  .bot-plus{width:30px;height:32px}
+  #bot-list nav{margin-bottom:2px}
+  #bot-list a{padding:4px 7px}
+  .bot-chat-row button{width:28px;min-height:28px}
+  #bot-panel .bot-activity-count{padding:2px 6px;line-height:1.3}
+  #bot-back{padding:4px 6px}
+  .bot-identity{gap:7px;margin:2px 2px 10px}
+  .bot-phase{margin-bottom:10px}
+  .bot-phase h3{margin-bottom:2px}
+  .bot-phase a{gap:2px;padding:6px 7px}
+  #bot-panel .bot-chat-more{padding:4px 7px}
+  #bot-panel .bot-activity-pages{margin:2px 0}
+  #bot-panel :is(.bot-first-start,.bot-activity-pages button){min-height:28px;padding:3px 7px}
+  .bot-first-chat{gap:6px;padding:10px}
+}
 
 @media screen and (min-height:461px) and (forced-colors:none) {
   [data-orca] .bot-first-chat:has(.bot-first-start)::before {
