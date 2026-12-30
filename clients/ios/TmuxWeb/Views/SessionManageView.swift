@@ -20,6 +20,10 @@ struct NewSessionView: View {
     var onCreated: ((String?) -> Void)?
     /// Handoff target: a plain shell is not a valid target.
     var requireAgent = false
+    /// Created pane id (nil when the server reported no
+    /// pane yet), host id and session name, so a handoff
+    /// target can be adopted exactly once it is listed.
+    var onCreatedDetail: ((String?, String, String?) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @State private var hostId: String
@@ -51,6 +55,7 @@ struct NewSessionView: View {
          initialHostId: String? = nil, initialPath: String = "",
          anchorPane: Pane? = nil, anchorSession: String? = nil,
          requireAgent: Bool = false,
+         onCreatedDetail: ((String?, String, String?) -> Void)? = nil,
          onCreated: ((String?) -> Void)? = nil) {
         self.api = api
         // Chat-host rows (Muse groups, the dsh gateway) are
@@ -64,6 +69,7 @@ struct NewSessionView: View {
         self.anchorPane = anchorPane
         self.anchorSession = anchorSession
         self.requireAgent = requireAgent
+        self.onCreatedDetail = onCreatedDetail
         self.onCreated = onCreated
         let initial = initialHostId.flatMap { wanted in
             tmuxHosts.contains(where: { $0.id == wanted })
@@ -202,7 +208,9 @@ struct NewSessionView: View {
                             .textInputAutocapitalization(.never)
                     }
                 } footer: {
-                    if agent == "hermes" {
+                    if requireAgent && agent.isEmpty {
+                        Text("交接目标必须是 harness 会话，请选择 Agent（纯 shell 不能作为目标）。")
+                    } else if agent == "hermes" {
                         Text("Hermes 终端始终保留；网关发送只改普通消息的发送方式，斜杠命令仍走终端。")
                     } else if isACPAgent && !supportsStructuredChat
                                 && structuredSelected {
@@ -377,6 +385,8 @@ struct NewSessionView: View {
                         interfaceMode: launchOverride,
                         trustWorkspace: launchTrust)
                 }
+                onCreatedDetail?(resp.panes?.first?.id, hostId,
+                                 resp.sessionName)
                 onCreated?(resp.panes?.first?.id)
                 dismiss()
             } catch {

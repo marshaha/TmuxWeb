@@ -29,6 +29,34 @@ class HandoffReorderTest(unittest.TestCase):
         s=(ROOT/"clients/ios/TmuxWeb/Views/HandoffView.swift").read_text()
         self.assertLess(s.index('Picker("交接方式"'),s.index('Text("交接请求")'))
         self.assertLess(s.index('"预览交接"'),s.index('panePicker(title: "目标会话"'))
-        self.assertIn("limit: 8",s); self.assertIn("NewSessionView(api: api, hosts: hosts",s)
+        self.assertIn("limit: 8",s); self.assertIn("NewSessionView(",s)
         self.assertIn("adoptCreatedTarget",s)
+    def test_create_target_gate_contract(self):
+        # Compile blocker: the custom init must accept and
+        # assign requireAgent (default false keeps ordinary
+        # shell creation available; handoff passes true).
+        manage=(ROOT/"clients/ios/TmuxWeb/Views/SessionManageView.swift").read_text()
+        self.assertIn("requireAgent: Bool = false",manage)
+        self.assertLess(manage.index("requireAgent: Bool = false"),
+                        manage.index("onCreated: ((String?) -> Void)? = nil"))
+        self.assertIn("self.requireAgent = requireAgent",manage)
+        self.assertIn("if requireAgent && agent.isEmpty",manage)
+        ios=(ROOT/"clients/ios/TmuxWeb/Views/HandoffView.swift").read_text()
+        self.assertIn("requireAgent: true",ios)
+        self.assertIn("createGateActive",ios)
+        self.assertIn("awaitingCreatedTarget = true",ios)
+        self.assertIn('targetId = ""',ios)  # cleared on create success
+        self.assertIn("generation == createGeneration",ios)
+        self.assertIn("explicitTargetSelection",ios)
+        self.assertIn("suppressAutoSelect: createGateActive",ios)
+        js=(ROOT/"web/assets/chat-handoff.js").read_text()
+        self.assertIn("pendingCreate",js)
+        self.assertIn("else if(id==='target'&&pendingCreate)select.value='';",js)
+        self.assertIn("review.disabled = !!pendingCreate",js)
+        self.assertIn("info?.cancelled",js)
+        console=(ROOT/"web/assets/console-app.js").read_text()
+        self.assertIn("cb(null,{cancelled:true})",console)
+        self.assertIn("findCreated",console)  # delayed exact session+host
+        self.assertIn("sourceInfo:",console)  # source host/path default
+        self.assertNotIn("openSessionDialog(hostId,first?.path",console)
 if __name__=="__main__": unittest.main()
