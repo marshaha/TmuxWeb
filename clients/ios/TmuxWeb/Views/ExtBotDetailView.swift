@@ -17,6 +17,8 @@ struct ExtBotDetailView: View {
     var onBusyChanged: (Bool) -> Void = { _ in }
 
     @State private var alias = ""
+    @State private var editingName = false
+    @FocusState private var nameFocused: Bool
     @State private var email = ""
     @State private var requests: [ExtBotRequestRow] = []
     @State private var requestsLoaded = false
@@ -69,11 +71,10 @@ struct ExtBotDetailView: View {
                 Section { Text(notice).font(.callout).foregroundStyle(.green) }
             }
             Section("信息") {
-                LabeledContent("接入 ID", value: bot.name)
-                TextField("显示名称（留空恢复 ID）", text: $alias)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                Button("重命名") { Task { await renameBot() } }
-                    .disabled(busy || alias.trimmingCharacters(in: .whitespacesAndNewlines) == (bot.displayName ?? ""))
+                nameRow
+                if bot.label != bot.name {
+                    LabeledContent("接入 ID", value: bot.name)
+                }
                 if let n = bot.number {
                     LabeledContent("编号", value: "#\(n)")
                 }
@@ -408,14 +409,56 @@ struct ExtBotDetailView: View {
         }
     }
 
+    private var nextAlias: String {
+        let text = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text == bot.name ? "" : text
+    }
+
+    private var canRename: Bool {
+        !busy && nextAlias != (bot.displayName ?? "")
+    }
+
+    private var nameRow: some View {
+        HStack(spacing: 4) {
+            if editingName {
+                TextField(bot.name, text: $alias)
+                    .accessibilityLabel("显示名称，留空恢复接入 ID")
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .focused($nameFocused).submitLabel(.done)
+                    .onAppear { nameFocused = true }
+                    .onSubmit { if canRename { Task { await renameBot() } } }
+                Button { Task { await renameBot() } } label: {
+                    Image(systemName: "checkmark").frame(width: 44, height: 44)
+                }.accessibilityLabel("保存名称").disabled(!canRename)
+                Button { editingName = false } label: {
+                    Image(systemName: "xmark").frame(width: 44, height: 44)
+                }.accessibilityLabel("取消编辑").tint(.secondary)
+            } else {
+                Text("名称")
+                Spacer(minLength: 8)
+                Text(bot.label).foregroundStyle(.secondary)
+                Button {
+                    alias = bot.label
+                    editingName = true
+                } label: {
+                    Image(systemName: "pencil").frame(width: 44, height: 44)
+                }.accessibilityLabel("编辑显示名称")
+            }
+        }
+        .buttonStyle(.borderless)
+        .disabled(busy)
+    }
+
     private func renameBot() async {
+        guard canRename else { return }
         busy = true
         defer { busy = false }
         do {
-            let result = try await api.renameExtBot(name: bot.name, displayName: alias)
+            let result = try await api.renameExtBot(name: bot.name, displayName: nextAlias)
             bot.displayName = result.displayName
             alias = result.displayName ?? ""
-            notice = "已更新显示名称，接入地址和密钥不变"
+            editingName = false
+            notice = "名称已更新"
             error = nil
             onChanged()
         } catch { self.error = error.localizedDescription }

@@ -310,11 +310,22 @@
   .ts-picked button span{color:var(--muted)}
   .ts-route span{flex:1 1 120px;min-width:0}
   .ts-plugin[data-bot-main] .ts-btn{flex:none;white-space:nowrap;max-width:100%}
-  .ts-bot-alias{display:flex;align-items:center;gap:8px;flex:1 1 100%;min-width:0;flex-wrap:wrap}
-  .ts-bot-alias label{flex:1 1 148px;min-width:0;display:grid;gap:4px;font-size:12px;color:var(--muted)}
-  .ts-bot-alias input{box-sizing:border-box;width:100%;min-height:36px}
-  .ts-bot-alias .ts-btn{align-self:end;min-height:36px}
-  #ts-bot-detail .ts-plugin-name{overflow-wrap:anywhere}
+  .ts-bot-title,.ts-bot-alias{display:flex;align-items:center;gap:3px;min-width:0}
+  .ts-bot-title .ts-plugin-name{min-width:0;overflow-wrap:anywhere}
+  .ts-bot-title .ts-plugin-ver{margin:0;flex:none}
+  .ts-bot-title .ts-bot-id{min-width:0;overflow-wrap:anywhere;color:var(--muted);font-size:12px}
+  .ts-bot-action{display:inline-grid;place-items:center;flex:none;box-sizing:border-box;cursor:pointer;
+    width:32px;height:32px;padding:0;border:none;border-radius:9px;background:transparent;color:var(--muted)}
+  .ts-bot-action svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;
+    stroke-linecap:round;stroke-linejoin:round}
+  .ts-bot-action:enabled:is(:hover,:focus-visible){background:var(--surface2);color:var(--accent)}
+  .ts-bot-action:disabled{opacity:.42;cursor:default}
+  #ts-bot-rename{color:var(--accent)}
+  #ts-bot-alias{box-sizing:border-box;min-width:0;width:100%;height:32px;font-size:14px}
+  @media (pointer:coarse),(max-width:600px){
+    .ts-bot-action{width:44px;height:44px}
+    #ts-bot-alias{height:40px;font-size:16px}
+  }
   .ts-bot-mail:focus{border-color:var(--accent,#c96442)}
   .ts-bot-mail.bad{border-color:var(--bad,#b3261e)}
   .ts-plugin-name{font-weight:650;font-size:13px}
@@ -1862,21 +1873,30 @@
     botRoutes(panel,false);
   }
 
+  function botAction(id,label,path) {
+    return `<button class="ts-bot-action" type="button" id="ts-bot-${id}" aria-label="${label}" title="${label}">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="${path}"/></svg></button>`;
+  }
+
   function renderBotDetail(bot) {
     $('ts-bot-detail').innerHTML = `
       <div data-bot="${esc(bot.name)}">
         <div class="ts-plugin" data-bot-main>
         <div class="ts-plugin-main">
-          <span class="ts-plugin-name">${esc(botLabel(bot))}</span><span class="ts-plugin-ver">#${esc(bot.number ?? '')}</span>
+          <div class="ts-bot-title" id="ts-bot-title">
+            <span class="ts-plugin-name">${esc(botLabel(bot))}</span>
+            ${botAction('edit','编辑显示名称','M15 5l4 4M4 16 16.5 3.5a2.83 2.83 0 0 1 4 4L8 20l-5 1z')}
+            <span class="ts-plugin-ver">#${esc(bot.number ?? '')}</span>
+            <span class="ts-bot-id"${bot.display_name?'':' hidden'}>· ${esc(bot.name)}</span>
+          </div>
+          <div class="ts-bot-alias" id="ts-bot-editor" hidden>
+            <input class="ts-bot-mail" id="ts-bot-alias" type="text" autocomplete="off" maxlength="48"
+              aria-label="显示名称，留空恢复接入 ID" placeholder="${esc(bot.name)}" enterkeyhint="done">
+            ${botAction('rename','保存名称','M5 12l4 4L19 6')}
+            ${botAction('cancel-edit','取消编辑','M6 6l12 12M18 6 6 18')}
+          </div>
           <p class="ts-hint">${bot.waiting ? `${bot.waiting} 条请求等它处理` : '信箱是空的'} · ${bot.seen ? '最近来取：' + new Date(bot.seen * 1000).toLocaleString() : '还没来取过'}${bot.webhook_url ? ' · Webhook：' + esc(bot.webhook_url) : ''}</p>
           <p class="ts-hint">${bot.notify_email ? '邮件通知：' + esc(bot.notify_email) + (bot.notify_error ? ' · <span class="bad">' + esc(bot.notify_error) + '</span>' : bot.notified ? ' · 上次发出：' + new Date(bot.notified * 1000).toLocaleString() : '') : '未设邮件通知'}</p>
-        </div>
-        <div class="ts-bot-alias">
-          <label for="ts-bot-alias">显示名称 · ID ${esc(bot.name)}
-            <input class="ts-bot-mail" id="ts-bot-alias" type="text" autocomplete="off" maxlength="48"
-              value="${esc(bot.display_name||'')}" placeholder="${esc(bot.name)}">
-          </label>
-          <button class="ts-btn" type="button" id="ts-bot-rename" disabled>重命名</button>
         </div>
         <button class="ts-row ts-link" type="button" id="ts-open-bot-activity">
           <span class="ts-bot-item"><strong>交互记录与任务</strong><small>往来消息、执行进度与领取状态</small></span>
@@ -1979,13 +1999,34 @@
     return valid;
   }
 
+  function editBotName(editing) {
+    const bot=bots.get(activeBot), input=$('ts-bot-alias');
+    if(!bot||!input)return;
+    $('ts-bot-title').hidden=editing;
+    $('ts-bot-editor').hidden=!editing;
+    input.value=botLabel(bot);
+    $('ts-bot-rename').disabled=true;
+    if(editing){
+      input.focus();
+      input.select();
+    }else if(!input.closest('[data-bot-main]').hidden){
+      $('ts-bot-edit').focus({preventScroll:true});
+    }
+  }
+
+  function botAlias(input,bot){
+    const name=input.value.trim();
+    return name===bot.name?'':name;
+  }
+
   async function renameExternalBot() {
     const input=$('ts-bot-alias'), button=$('ts-bot-rename'), bot=bots.get(activeBot);
-    if(!bot||!input||button.disabled)return;
-    input.disabled=button.disabled=true;
+    if(!bot||!input||button.disabled||$('ts-bot-editor').hidden)return;
+    const cancel=$('ts-bot-cancel-edit');
+    input.disabled=button.disabled=cancel.disabled=true;
     try {
       const saved=await api('/api/ext-bots/'+encodeURIComponent(bot.name)+'/display-name',
-        {method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({display_name:input.value.trim()})});
+        {method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({display_name:botAlias(input,bot)})});
       if(bots.get(bot.name)!==bot)return;
       bot.display_name=saved.display_name;
       const row=$('ts-bot-item-'+bot.name);
@@ -1996,15 +2037,16 @@
         filterBots();
       }
       if(!input.isConnected||activeBot!==bot.name)return;
-      input.value=saved.display_name;
-      $('ts-bot-detail').querySelector('.ts-plugin-name').textContent=botLabel(bot);
+      $('ts-bot-title').querySelector('.ts-plugin-name').textContent=botLabel(bot);
+      $('ts-bot-title').querySelector('.ts-bot-id').hidden=!bot.display_name;
       if(!input.closest('[hidden]'))$('ts-page-title').textContent=botLabel(bot)+' · #'+bot.number;
-      note($('ts-bot-state'), '已更新显示名称，接入地址和密钥不变','ok');
+      editBotName(false);
+      note($('ts-bot-state'), '名称已更新','ok');
     } catch(error) {
       if(input.isConnected)note($('ts-bot-state'),error.message,'bad');
     } finally {
-      input.disabled=false;
-      button.disabled=input.value.trim()===(bot.display_name||'');
+      input.disabled=cancel.disabled=false;
+      button.disabled=botAlias(input,bot)===(bot.display_name||'');
     }
   }
 
@@ -2679,7 +2721,10 @@
     $('ts-bot-add').addEventListener('click', addBot);
     $('ts-mail-save').addEventListener('click', saveMail);
     $('ts-bots').addEventListener('input', event => {
-      if(event.target.id==='ts-bot-alias')$('ts-bot-rename').disabled=event.target.value.trim()===(bots.get(activeBot)?.display_name||'');
+      if(event.target.id==='ts-bot-alias'){
+        const bot=bots.get(activeBot);
+        $('ts-bot-rename').disabled=!bot||botAlias(event.target,bot)===(bot.display_name||'');
+      }
       if (event.target.matches('[data-bot-email]')) checkBotEmail(event.target);
       if (event.target.matches('[data-route-number]')) filterRoutes(event.target.closest('.ts-relay'));
       if (event.target.matches('[data-target]')) {
@@ -2689,6 +2734,13 @@
       }
     });
     $('ts-bots').addEventListener('keydown', event => {
+      if(event.key==='Escape'&&event.target.closest('#ts-bot-editor')){
+        if(event.isComposing||event.keyCode===229)return;
+        event.preventDefault();
+        event.stopPropagation();
+        if(!$('ts-bot-alias').disabled)editBotName(false);
+        return;
+      }
       if(event.key==='Enter'&&event.target.id==='ts-bot-alias'){
         if(event.isComposing||event.keyCode===229)return;
         event.preventDefault();
@@ -2711,6 +2763,8 @@
       if (event.key === 'Enter' && event.target.matches('[data-bot-email]')) { event.preventDefault(); setBotEmail(event.target); }
     });
     $('ts-bots').addEventListener('click', event => {
+      if(event.target.closest('#ts-bot-edit'))return editBotName(true);
+      if(event.target.closest('#ts-bot-cancel-edit'))return editBotName(false);
       if(event.target.closest('#ts-bot-rename'))return renameExternalBot();
       const activity = event.target.closest('#ts-open-bot-activity');
       if (activity) {
