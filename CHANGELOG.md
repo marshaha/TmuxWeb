@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.223.3
+
+- Web 聊天的「引用」按钮改用带双引号的圆角对话气泡，与 iOS 风格一致，图标随主题变色。
+
 ## 0.223.2
 
 - 修 iOS Muse 账号 headless 开关报 404：0.222.0 扩展中心新增的请求构造与通用 extRequest 同名，单参调用（Muse 账号/设置、主机 agents、models、skills 等 GET）被重载劫持、路径误拼 /api/extensions/v1/ 前缀。扩展中心构造改名 extCenterRequest，契约测试钉住 extRequest 只能有一个定义。

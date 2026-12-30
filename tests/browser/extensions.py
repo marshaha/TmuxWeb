@@ -199,6 +199,13 @@ def main():
                 page.wait_for_function("!document.querySelector('#ts-dialog').open")
                 page.locator("#input").fill("draft")
                 expect(cite).to_be_visible()
+                expect(cite).to_have_accessible_name("引用")
+                assert cite.evaluate("""b=>{
+                    const icon=getComputedStyle(b,'::before');
+                    return icon.maskImage!=='none' && icon.backgroundColor===getComputedStyle(b).color
+                        && b.childElementCount===0 && b.scrollWidth<=b.clientWidth+1
+                        && b.scrollHeight<=b.clientHeight+1;
+                }"""), width
                 assert cite.evaluate("b=>b.nextElementSibling.matches('[data-msg-copy]')")
                 page.evaluate("""()=>{
                     window.copied=[];
