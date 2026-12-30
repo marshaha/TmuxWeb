@@ -1,6 +1,7 @@
 // Standalone regression tests for the pure focus/cover/
 // scene/canvas/log logic. Run with:
 //   swiftc clients/ios/TmuxWeb/FocusLogic.swift \
+//          clients/ios/TmuxWeb/Keychain.swift \
 //          clients/ios/TmuxWeb/AccountProfiles.swift \
 //          clients/ios/TmuxWeb/DebugLogic.swift \
 //          clients/ios/TmuxWeb/InterfaceDefaults.swift \
