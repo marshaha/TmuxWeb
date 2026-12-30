@@ -15,7 +15,7 @@ def main():
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         for width in (390,768,834,900,1024,1180,1440):
-            page = browser.new_page(viewport={"width":width,"height":844},service_workers="block")
+            page = browser.new_page(viewport={"width":width,"height":844},has_touch=width == 390,service_workers="block")
             writes = []
             removed = set()
             bot_id = "a"*24
@@ -74,6 +74,9 @@ def main():
                     needs_input:true,prompt:{title:'请选择发布目标'}}])""")
                 count = remote.locator(".bot-activity-count")
                 expect(count).to_have_text("1 待答")
+                if width == 390:
+                    for control in (count, remote.locator(".bot-plus"), remote.locator(".bot-heading")):
+                        assert control.bounding_box()["height"] >= 44
                 count.click()
                 group = page.locator("#bot-activity")
                 expect(group.locator('[data-phase="needs"] a')).to_contain_text("请选择发布目标")

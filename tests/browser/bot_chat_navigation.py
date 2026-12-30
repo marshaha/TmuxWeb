@@ -58,7 +58,10 @@ def main():
                     if width<=760 and not page.locator("#sidebar").evaluate("el=>el.classList.contains('open')"):
                         if field.evaluate("el=>el===document.activeElement"):
                             page.locator("#transcript-messages .assistant-body").first.tap()
-                        page.locator("#menu").tap()
+                        # Editing hides the full toolbar until navigation returns.
+                        opener = "#chat-corner-menu" if page.locator(".app.mobile-chat-compact").count() else "#menu"
+                        page.locator(opener).tap()
+                        expect(page.locator("#sidebar.open")).to_be_visible()
                 show_sidebar()
                 page.locator("#bot-view").click()
                 nav=page.locator("#bot-list .bot-group nav")

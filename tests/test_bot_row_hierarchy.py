@@ -80,7 +80,7 @@ class SemanticColourTests(unittest.TestCase):
         self.assertNotIn("#0006", BOT)
         self.assertNotIn("#8888", BOT)
         self.assertIn(
-            "::backdrop {background:color-mix(in srgb,var(--ink) 40%,transparent)",
+            "::backdrop {background:rgb(0 0 0 / .36)",
             BOT)
         self.assertIn("border:1px solid var(--line-strong);border-radius:14px", BOT)
 

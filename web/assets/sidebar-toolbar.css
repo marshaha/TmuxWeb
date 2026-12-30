@@ -158,7 +158,7 @@
 #bot-list a[aria-current=page] {color:color-mix(in srgb,var(--accent) 68%,var(--ink));background:var(--card-hover)}
 #bot-manager,#bot-dialog {box-sizing:border-box;width:min(30rem,calc(100% - 24px));max-height:85dvh;overflow:auto;padding:18px;background:var(--card,Canvas);color:var(--ink,CanvasText);border:1px solid var(--line-strong);border-radius:14px}
 :is(#bot-manager,#bot-dialog):modal {overscroll-behavior:contain}
-:is(#bot-manager,#bot-dialog)::backdrop {background:color-mix(in srgb,var(--ink) 40%,transparent);overflow:hidden;overscroll-behavior:contain}
+:is(#bot-manager,#bot-dialog)::backdrop {background:rgb(0 0 0 / .36);overflow:hidden;overscroll-behavior:contain}
 #bot-manager header,.bot-manager-tools,.bot-management-row,#bot-form footer,.bot-actions {display:flex;align-items:center;gap:8px}
 #bot-manager header,.bot-management-row {justify-content:space-between}
 #bot-manager h2,#bot-title {margin:0;font-size:1.1rem;overflow-wrap:anywhere}
