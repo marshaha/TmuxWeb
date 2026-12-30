@@ -226,6 +226,8 @@ struct ChatMessageFooter: View {
     /// state （翻译 / 翻译中… / 显示译文 / 收起译文）.
     var translateTitle: String? = nil
     var onTranslate: (() -> Void)? = nil
+    @ObservedObject private var extActions =
+        ExtensionActionsStore.shared
     @State private var copied = false
     @State private var copyResetTask: Task<Void, Never>?
 
@@ -250,6 +252,13 @@ struct ChatMessageFooter: View {
                                  systemImage: "character.bubble",
                                  accessibility: "翻译回复",
                                  action: onTranslate)
+                }
+                if extActions.quoteEnabled, let onQuote,
+                   !text.isEmpty {
+                    actionButton(title: "引用",
+                                 systemImage: "quote.bubble",
+                                 accessibility: "引用到草稿",
+                                 action: onQuote)
                 }
                 if !text.isEmpty {
                     actionButton(

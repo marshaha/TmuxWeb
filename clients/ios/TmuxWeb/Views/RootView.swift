@@ -590,6 +590,7 @@ struct MainTabView: View {
             }
         }
         .task {
+            await ExtensionActionsStore.shared.refresh(api: client)
             PushManager.shared.clearBadge()
             await restoreLastPane()
             if let link = model.pendingDeepLink { consume(link) }

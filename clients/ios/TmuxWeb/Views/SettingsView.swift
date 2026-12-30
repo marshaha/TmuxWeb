@@ -342,6 +342,10 @@ struct SettingsView: View {
                 title: "外观与侧栏", systemImage: "paintpalette.fill",
                 color: SettingsTilePalette.appearance, emphasized: true)
             themePicker
+            if AppTheme(rawValue: themeRaw) == nil {
+                Text("当前使用扩展中心主题 \(UserDefaults.standard.string(forKey: "extThemeLabel") ?? themeRaw)，在插件 → 扩展中心管理。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Text("与 Web 控制台共用同一偏好，切换会同步到服务器（/api/prefs）。")
                 .font(.caption).foregroundStyle(.secondary)
             SettingsTileLabel(
@@ -847,7 +851,8 @@ struct SettingsView: View {
             prefsLoaded = true
             // Server theme wins on load (another device may have set it).
             if let serverTheme = fetched["theme"],
-               AppTheme(rawValue: serverTheme) != nil {
+               AppTheme(rawValue: serverTheme) != nil
+                || ExtensionThemeStore.accent(for: serverTheme) != nil {
                 themeRaw = serverTheme
             }
             if let serverLayout = fetched["layout"],
