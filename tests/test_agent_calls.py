@@ -38,6 +38,89 @@ class AgentCallStoreTests(unittest.TestCase):
         self.assertNotIn("calls",reader.sender_history("%1","chat-a",stamp+1,False,page["revision"]))
         self.assertEqual(reader.sender_history("%1","chat-a",stamp+1,True)["calls"],[])
 
+    def test_sender_history_revision_bumps_on_middle_row_and_window_changes(self):
+        ids=[]
+        for i in range(3):
+            call=self.store.start("%1","%2",f"q{i}","message",return_session="chat-a")
+            self.store.progress(call.id,"submitted"); ids.append(call.id)
+        page=self.store.sender_history("%1","chat-a",0,False)
+        self.assertNotIn("calls",self.store.sender_history("%1","chat-a",0,False,page["revision"]))
+        # A middle row changing only progress must still bump the revision:
+        # count and boundary rows are unchanged.
+        self.store.progress(ids[1],"working")
+        page=self.store.sender_history("%1","chat-a",0,False,page["revision"])
+        self.assertEqual(page["calls"][1]["progress"],"working")
+        # Direct-SQL writers bump too, and a row leaving a full 500-row
+        # window lets the next oldest row in with a fresh revision.
+        stamp=time.time()-10000
+        with self.store._connection:
+            self.store._connection.executemany(
+                "INSERT INTO calls (id,parent,child,question,status,source,created,progress,"
+                "return_state,return_session) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                [(f"L{i:011d}","%9","%2","q","ok","message",stamp+i,"submitted","received","chat-a")
+                 for i in range(501)])
+        page=self.store.sender_history("%9","chat-a",0,False)
+        self.assertEqual(len(page["calls"]),500)
+        self.assertEqual(page["calls"][0]["id"],"L00000000001")
+        with self.store._connection:
+            self.store._connection.execute(
+                "UPDATE calls SET return_session='chat-b' WHERE id='L00000000250'")
+        page=self.store.sender_history("%9","chat-a",0,False,page["revision"])
+        self.assertEqual(page["calls"][0]["id"],"L00000000000")
+        self.assertNotIn("L00000000250",[c["id"] for c in page["calls"]])
+
+    def test_sender_history_migrates_a_legacy_database(self):
+        import sqlite3
+        path=str(Path(self.tmp.name)/"legacy.db")
+        db=sqlite3.connect(path)
+        db.execute("""CREATE TABLE calls (id TEXT PRIMARY KEY,parent TEXT,child TEXT,question TEXT,
+            reply TEXT,status TEXT,source TEXT,created REAL,finished REAL,error TEXT,progress TEXT,
+            deadline REAL,received_at REAL,receipt_session TEXT,receipt_message TEXT,wire_hash TEXT,
+            task_stage TEXT,task_result TEXT,return_state TEXT,return_session TEXT,
+            reply_message TEXT,reply_digest TEXT,receipt_changed REAL DEFAULT 0)""")
+        db.execute("INSERT INTO calls (id,parent,child,question,status,source,created,progress,"
+                   "return_state,return_session,wire_hash) VALUES "
+                   "('legacy000001','%1','%2','q','ok','message',?,'submitted','received','chat-a','')",
+                   (time.time()-60,))
+        db.commit(); db.close()
+        store=agent_calls.AgentCallStore(path); self.addCleanup(store.close)
+        page=store.sender_history("%1","chat-a",0,False)
+        self.assertEqual([c["id"] for c in page["calls"]],["legacy000001"])
+        self.assertNotIn("calls",store.sender_history("%1","chat-a",0,False,page["revision"]))
+        store.progress("legacy000001","working")
+        page=store.sender_history("%1","chat-a",0,False,page["revision"])
+        self.assertEqual(page["calls"][0]["progress"],"working")
+
+    def test_outbound_previews_are_truncated_but_flags_survive(self):
+        call=self.store.start("%1","%2","😀"*400,"message",delegate=True,return_session="chat-a")
+        self.store.progress(call.id,"submitted")
+        self.store.finish(call.id,reply="答"*5000,status="ok")
+        with self.store._connection:
+            self.store._connection.execute(
+                "UPDATE calls SET task_result=? WHERE id=?",("果"*5000,call.id))
+        row,=self.store.outbound("%1")
+        self.assertEqual(row["question"],"😀"*280)
+        self.assertEqual(row["reply_preview"],"答"*280)
+        self.assertEqual(row["task_result"],"果"*280)
+        self.assertTrue(row["return_result"])
+        review=self.store.file_review("%2","%1","read","/tmp/"+"长"*400)
+        rows={r["id"]:r for r in self.store.outbound("%1")}
+        self.assertEqual(rows[review["id"]]["question"],"/tmp/"+"长"*400)
+
+    def test_verified_receipt_cache_still_rejects_a_reused_ordinal(self):
+        text="[TMUXWEB_RELAY ask] "+"长"*500
+        call=self.store.start("%3","%2",text,"relay",wire_hash=agent_calls.wire_hash(text))
+        self.store.progress(call.id,"submitted")
+        message={"id":"m","role":"user","text":text,"timestamp":call.created+1}
+        data={"session_id":"s","messages":[message]}
+        self.assertEqual(self.store.match_receipts("%2",data)["m"]["id"],call.id)
+        # Second poll hits the verified cache; same id, timestamp and length
+        # with different text must not.
+        self.assertEqual(self.store.match_receipts("%2",data)["m"]["id"],call.id)
+        reused=dict(message,text="[TMUXWEB_RELAY ask] "+"短"*500)
+        self.assertEqual(self.store.match_receipts("%2",{"session_id":"s","messages":[reused]}),{})
+        self.assertEqual(self.store.match_receipts("%2",data)["m"]["id"],call.id)
+
     def test_a_finished_call_keeps_the_answer_and_the_duration(self):
         call = self.store.start("%1", "%2", "几点了？")
         self.assertEqual(call.status, "running")
