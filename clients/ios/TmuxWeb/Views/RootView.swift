@@ -144,9 +144,10 @@ extension Notification.Name {
     static let resignComposer = Notification.Name("resignComposer")
     /// Workspace tab ids changed (sidebar chips row or the
     /// workspace tab strip below the pane title row);
-    /// userInfo["tabs"], plus "visit"/"remove" when the
-    /// strip asks the sidebar (the one sync owner) to
-    /// PATCH that user activation/removal.
+    /// userInfo["tabs"] mirrors the shared list only.
+    /// Sync intents go straight to the one shared
+    /// WorkspaceTabsLogic.SyncOwner, never through
+    /// observers -- separate observers are not idempotent.
     static let workspaceTabsChanged =
         Notification.Name("workspaceTabsChanged")
     /// Host inventory changed out of band (plugin toggled,
@@ -154,6 +155,140 @@ extension Notification.Name {
     /// the sidebar reloads /api/hosts at once instead of
     /// waiting out the 20s poll.
     static let hostsChanged = Notification.Name("hostsChanged")
+}
+
+/// Wiring for the one shared workspace-tab sync owner
+/// (#413): one SyncOwner per server profile, shared by the
+/// shell strip, sidebar chips and list page. Views create
+/// an intent once (stable key) and enqueue it here; the
+/// owner serializes requests, retains failures for retry
+/// with the same keys, and applies server order -- empty
+/// membership included -- by persisting and mirroring the
+/// list. Applying never touches the active conversation.
+enum WorkspaceTabsSync {
+    private static let lock = NSLock()
+    private static var owners:
+        [String: WorkspaceTabsLogic.SyncOwner] = [:]
+
+    private struct Response: Decodable {
+        var tabs: [String]?
+        var recent: [String]?
+    }
+
+    static func owner(for client: APIClient)
+        -> WorkspaceTabsLogic.SyncOwner {
+        let scope = client.config.profileId + "|"
+            + client.config.baseURL.absoluteString
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = owners[scope] { return existing }
+        let defaults = UserDefaults.standard
+        let cached = OfflineCache.cachedTabs()
+            ?? defaults.stringArray(forKey: "workspaceTabs")
+            ?? []
+        let owner = WorkspaceTabsLogic.SyncOwner(
+            tabs: cached,
+            seeded: defaults.bool(
+                forKey: "workspaceTabsSeeded"),
+            pending: restoredPending(),
+            transport: { seed, changes in
+                let body: [String: Any] = [
+                    "seed": seed,
+                    "changes": changes.map { intent in
+                        var change: [String: Any] =
+                            ["key": intent.key]
+                        switch intent.change {
+                        case .visit(let paneId):
+                            change["visit"] = paneId
+                        case .remove(let paneIds):
+                            change["remove"] = paneIds
+                        }
+                        return change
+                    },
+                ]
+                let response: Response = try await client.twSend(
+                    try client.twRequest(
+                        "/api/workspace/tabs", method: "PATCH",
+                        jsonBody: body))
+                guard let tabs = response.tabs else {
+                    throw APIError.http(0, "invalid tabs")
+                }
+                return WorkspaceTabsLogic.ServerState(
+                    tabs: tabs, recent: response.recent ?? [])
+            },
+            loader: {
+                let data = try await client.extSendData(
+                    try client.extRequest("/api/workspace/tabs"))
+                let response = try JSONDecoder().decode(
+                    Response.self, from: data)
+                guard let tabs = response.tabs else {
+                    throw APIError.http(0, "invalid tabs")
+                }
+                return WorkspaceTabsLogic.ServerState(
+                    tabs: tabs, recent: response.recent ?? [])
+            },
+            onApply: { tabs in
+                DispatchQueue.main.async {
+                    UserDefaults.standard.set(
+                        tabs, forKey: "workspaceTabs")
+                    OfflineCache.saveTabs(tabs)
+                    NotificationCenter.default.post(
+                        name: .workspaceTabsChanged, object: nil,
+                        userInfo: ["tabs": tabs])
+                }
+            },
+            onSeeded: {
+                UserDefaults.standard.set(
+                    true, forKey: "workspaceTabsSeeded")
+            },
+            onQueueChanged: { queue in
+                persistPending(queue)
+            })
+        owners[scope] = owner
+        return owner
+    }
+
+    /// Unconfirmed intents persist with their keys so a
+    /// failed or interrupted sync retries the same intent
+    /// after relaunch instead of minting a new one.
+    private static func restoredPending()
+        -> [WorkspaceTabsLogic.Intent] {
+        guard let data = UserDefaults.standard.data(
+                forKey: "workspaceTabsPending"),
+              let raw = try? JSONSerialization.jsonObject(
+                with: data) as? [[String: Any]]
+        else { return [] }
+        return raw.compactMap { entry in
+            guard let key = entry["key"] as? String,
+                  !key.isEmpty else { return nil }
+            if let visit = entry["visit"] as? String {
+                return WorkspaceTabsLogic.Intent(
+                    key: key, change: .visit(visit))
+            }
+            if let remove = entry["remove"] as? [String] {
+                return WorkspaceTabsLogic.Intent(
+                    key: key, change: .remove(remove))
+            }
+            return nil
+        }
+    }
+
+    private static func persistPending(
+        _ queue: [WorkspaceTabsLogic.Intent]) {
+        let raw: [[String: Any]] = queue.map { intent in
+            var entry: [String: Any] = ["key": intent.key]
+            switch intent.change {
+            case .visit(let paneId): entry["visit"] = paneId
+            case .remove(let paneIds): entry["remove"] = paneIds
+            }
+            return entry
+        }
+        if let data = try? JSONSerialization.data(
+            withJSONObject: raw) {
+            UserDefaults.standard.set(
+                data, forKey: "workspaceTabsPending")
+        }
+    }
 }
 
 struct RootView: View {
@@ -760,12 +895,9 @@ struct MainTabView: View {
     }
 
     /// Strip tap = user activation: the tab moves to the
-    /// rightmost (newest) end locally at once, and the
-    /// sidebar -- the one sync owner -- PATCHes the visit
-    /// and applies the server order from the response.
-    /// The intent rides the mirror notification; the
-    /// sidebar's own posts carry no visit/remove key, so
-    /// this cannot loop.
+    /// rightmost (newest) end locally at once, and one
+    /// intent (stable key) goes to the shared serialized
+    /// sync owner. The notification only mirrors the list.
     private func activateWorkspaceTab(_ paneId: String) {
         let next = WorkspaceTabsLogic.visit(tabIds, paneId)
         if next != tabIds {
@@ -774,14 +906,16 @@ struct MainTabView: View {
         }
         NotificationCenter.default.post(
             name: .workspaceTabsChanged, object: nil,
-            userInfo: ["tabs": tabIds, "visit": paneId])
+            userInfo: ["tabs": tabIds])
+        WorkspaceTabsSync.owner(for: client).enqueue(
+            .visit(paneId))
         open(paneId)
     }
 
-    /// Strip x: drop the tab locally at once; the sidebar
-    /// syncs the remove (same intent route as activation).
-    /// The pane on screen stays -- removing its tab never
-    /// switches the active conversation or its mode.
+    /// Strip x: drop the tab locally at once; the shared
+    /// sync owner sends the remove intent. The pane on
+    /// screen stays -- removing its tab never switches
+    /// the active conversation or its mode.
     private func removeWorkspaceTab(_ paneId: String) {
         let next = WorkspaceTabsLogic.removing(tabIds, [paneId])
         if next != tabIds {
@@ -790,7 +924,9 @@ struct MainTabView: View {
         }
         NotificationCenter.default.post(
             name: .workspaceTabsChanged, object: nil,
-            userInfo: ["tabs": tabIds, "remove": [paneId]])
+            userInfo: ["tabs": tabIds])
+        WorkspaceTabsSync.owner(for: client).enqueue(
+            .remove([paneId]))
     }
 
     private func persistTabIds() {
@@ -987,7 +1123,7 @@ struct MainTabView: View {
         // deep-link opens join the strip rightmost, like
         // sidebar and strip taps. Those two already
         // visited before select() runs -- the guard keeps
-        // this from PATCHing the same visit twice. Cold
+        // this from enqueueing the same visit twice. Cold
         // restore assigns currentPane directly and never
         // visits.
         if tabIds.last != pane.id {
@@ -995,7 +1131,9 @@ struct MainTabView: View {
             persistTabIds()
             NotificationCenter.default.post(
                 name: .workspaceTabsChanged, object: nil,
-                userInfo: ["tabs": tabIds, "visit": pane.id])
+                userInfo: ["tabs": tabIds])
+            WorkspaceTabsSync.owner(for: client).enqueue(
+                .visit(pane.id))
         }
         // Landscape split view: picking a conversation
         // keeps the sidebar beside Chat (Web PC); only
@@ -1245,20 +1383,10 @@ struct PaneListView: View {
     @State private var expanded: Set<String> = PaneListView.loadExpanded()
     @State private var tabs: [String] = OfflineCache.cachedTabs()
         ?? UserDefaults.standard.stringArray(forKey: "workspaceTabs") ?? []
-    /// Local tab changes not yet confirmed by a sync
-    /// response; replayed over the server order when one
-    /// lands so an in-flight PATCH never overwrites a
-    /// visit/remove the user made after it was sent.
-    @State private var pendingTabChanges:
-        [WorkspaceTabsLogic.PendingChange] = []
-    /// Bumped on every local tab change; a sync/load
-    /// response captured under an older generation is
-    /// stale and must not overwrite newer local state.
-    @State private var tabsSyncGeneration = 0
-    /// Server tab order is fetched once per sidebar
-    /// instance (first loadAux), never polled: later
-    /// order updates ride sync responses.
-    @State private var tabsLoadedFromServer = false
+    /// Sync state (queue, seed, load-once) lives in the
+    /// one shared WorkspaceTabsLogic.SyncOwner, not per
+    /// view instance: drawer and list page are separate
+    /// instances and must not PATCH independently.
     @State private var lastSeenCompletion: [String: Int] =
         (UserDefaults.standard.dictionary(forKey: "lastSeenCompletion") as? [String: Int]) ?? [:]
     @State private var sheetPane: Pane?
@@ -1962,8 +2090,11 @@ struct PaneListView: View {
         .navigationTitle("TmuxWeb")
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(for: Pane.self) { pane in
+            // No visit from onAppear: openPane already
+            // recorded the user activation that pushed
+            // here; appearance alone never bumps recency.
             PaneDetailView(client: client, pane: pane)
-                .onAppear { markSeen(pane.id); recordTab(pane.id) }
+                .onAppear { markSeen(pane.id) }
         }
         .navigationDestination(item: $openedDSH) { session in
             DSHChatView(api: client, session: session)
@@ -2426,24 +2557,15 @@ struct PaneListView: View {
             }
             .onReceive(NotificationCenter.default.publisher(
                 for: .workspaceTabsChanged)) { note in
-                // Workspace strip edits mirror here so a
-                // removed tab does not resurrect in chips,
-                // in the same order the strip shows. A
-                // visit/remove key is the strip asking this
-                // sidebar -- the one sync owner -- to PATCH
-                // that change; our own posts carry neither
-                // key, so this cannot loop.
+                // Mirror only: strip/sync-owner edits land
+                // here so a removed tab does not resurrect
+                // in chips, in the same order the strip
+                // shows. Observers never PATCH -- separate
+                // observers are not idempotent; intents go
+                // straight to the shared sync owner.
                 if let ids = note.userInfo?["tabs"] as? [String],
                    ids != tabs {
                     tabs = ids
-                }
-                if let visit = note.userInfo?["visit"]
-                    as? String {
-                    syncTabs(visit: visit)
-                }
-                if let remove = note.userInfo?["remove"]
-                    as? [String], !remove.isEmpty {
-                    syncTabs(remove: remove)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(
@@ -2650,7 +2772,8 @@ struct PaneListView: View {
         tabs = WorkspaceTabsLogic.removing(tabs, removed)
         persistTabs()
         postTabsChanged()
-        syncTabs(remove: removed)
+        WorkspaceTabsSync.owner(for: client).enqueue(
+            .remove(removed))
     }
 
     // MARK: - sections
@@ -4796,89 +4919,25 @@ struct PaneListView: View {
     }
 
     /// User activation (sidebar row/chip tap): the tab
-    /// moves to the rightmost (newest) end. User
+    /// moves to the rightmost (newest) end and one intent
+    /// goes to the shared serialized sync owner. User
     /// activation is the only recency update -- load,
-    /// sync responses, restore and redraws never visit.
+    /// sync responses, restore, redraws and onAppear
+    /// never visit.
     private func recordTab(_ paneId: String) {
         tabs = WorkspaceTabsLogic.visit(tabs, paneId)
         persistTabs()
         postTabsChanged()
-        syncTabs(visit: paneId)
+        WorkspaceTabsSync.owner(for: client).enqueue(
+            .visit(paneId))
     }
 
     private func removeTab(_ paneId: String) {
         tabs = WorkspaceTabsLogic.removing(tabs, [paneId])
         persistTabs()
         postTabsChanged()
-        syncTabs(remove: [paneId])
-    }
-
-    /// Server tab payload: membership plus recency,
-    /// oldest -> newest. Shared by the PATCH response and
-    /// the one-time load GET.
-    private struct TabsSyncResponse: Decodable {
-        var tabs: [String]?
-        var recent: [String]?
-    }
-
-    /// Apply a server order without touching the active
-    /// pane or its Chat/terminal mode: only the shared
-    /// list reorders, pending local visits/removes replay
-    /// over it, and the strip/chips mirror the result.
-    private func applyServerTabs(_ response: TabsSyncResponse) {
-        guard let members = response.tabs, !members.isEmpty
-        else { return }
-        let ordered = WorkspaceTabsLogic.ordered(
-            members: members, recent: response.recent ?? [])
-        let next = WorkspaceTabsLogic.replaying(
-            ordered, pending: pendingTabChanges)
-        pendingTabChanges = []
-        if next != tabs {
-            tabs = next
-            persistTabs()
-            postTabsChanged()
-        }
-    }
-
-    /// Server sync is best-effort: PATCH /api/workspace/tabs
-    /// with a 32-hex idempotency key per change; local
-    /// state stands alone when the call fails (the pending
-    /// change then replays over the next response, and
-    /// every PATCH seed carries the full local list). The
-    /// response's {tabs, recent} order is applied unless a
-    /// newer local change has superseded this request.
-    private func syncTabs(visit: String? = nil,
-                          remove: [String]? = nil) {
-        if let visit {
-            pendingTabChanges.append(.visit(visit))
-        }
-        if let remove, !remove.isEmpty {
-            pendingTabChanges.append(.remove(remove))
-        }
-        tabsSyncGeneration += 1
-        let generation = tabsSyncGeneration
-        let seed = tabs
-        Task {
-            let key = UUID().uuidString
-                .replacingOccurrences(of: "-", with: "")
-                .lowercased()
-            var change: [String: Any] = ["key": key]
-            if let visit { change["visit"] = visit }
-            if let remove { change["remove"] = remove }
-            guard let response: TabsSyncResponse = try? await
-                client.twSend(try client.twRequest(
-                    "/api/workspace/tabs", method: "PATCH",
-                    jsonBody: ["seed": seed,
-                               "changes": [change]]))
-            else { return }
-            // A newer local change (its own PATCH is in
-            // flight) owns the next apply; this response
-            // predates it and must not overwrite it.
-            guard generation == tabsSyncGeneration else {
-                return
-            }
-            applyServerTabs(response)
-        }
+        WorkspaceTabsSync.owner(for: client).enqueue(
+            .remove([paneId]))
     }
 
     private func jumpToNumber() {
@@ -5114,25 +5173,14 @@ struct PaneListView: View {
             OfflineCache.saveFavoritesData(data)
             favoriteIds = Set(favs.favorites ?? [])
         }
-        // Workspace tabs: one GET on first load applies
-        // the server order (members + recent, pending
-        // local changes replayed over it). loadAux itself
-        // repeats on the poll, so gate the fetch -- tab
-        // order is never polled; later updates ride sync
-        // responses. A local change made while the GET is
-        // in flight supersedes it (generation guard): its
-        // PATCH response applies the newer order instead.
-        if !tabsLoadedFromServer {
-            tabsLoadedFromServer = true
-            let generation = tabsSyncGeneration
-            if let data = try? await client.extSendData(
-                try client.extRequest("/api/workspace/tabs")),
-               let remote = try? JSONDecoder().decode(
-                   TabsSyncResponse.self, from: data),
-               generation == tabsSyncGeneration {
-                applyServerTabs(remote)
-            }
-        }
+        // Workspace tabs: the shared sync owner loads the
+        // server order once (never polled; later updates
+        // ride sync responses) and retries retained
+        // failures. loadAux repeats on the poll and from
+        // duplicate view instances -- the owner dedupes.
+        let tabSync = WorkspaceTabsSync.owner(for: client)
+        tabSync.loadIfNeeded()
+        tabSync.retryNow()
     }
 
     private func load(refresh: Bool = false) async {

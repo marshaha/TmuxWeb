@@ -6,9 +6,12 @@ below the pane toolbar/title row in both orientations
 (the chevron handle below the old landscape-only strip is
 gone). Strip and sidebar chips share one oldest->newest
 order (recent rightmost, cap 10); only user activation
-updates recency; sync/load apply the server {tabs, recent}
-order with pending local changes replayed and a generation
-guard against stale responses; no new polling. DSH chats
+updates recency (never onAppear); one shared serialized
+sync owner sends stable-key intents in order, retains
+failures for retry, acknowledges only the submitted
+batch, replays later intents, accepts empty membership,
+and distinguishes first-run seed from an authoritative
+clear; no new polling. DSH chats
 render no toggle/strip: their sessions are not pane tabs.
 
 SwiftUI cannot run on the Linux regression host, so this
@@ -156,7 +159,19 @@ class WorkspaceTabsTest(unittest.TestCase):
                 "tabs: missing members prepend",
                 "tabs: visit past cap evicts oldest",
                 "tabs: ordered caps at 10",
-                "tabs: pending visit/remove replay"):
+                "tabs: pending visit/remove replay",
+                "tabs sync: delayed request serializes later intent",
+                "tabs sync: ack only submitted, later intent replays",
+                "tabs sync: A then B delayed still ends C,A,B",
+                "tabs sync: duplicate observers send intent once",
+                "tabs sync: failed change retained, not acknowledged",
+                "tabs sync: retry reuses the stable key",
+                "tabs sync: empty membership accepted",
+                "tabs sync: authoritative clear sends no seed",
+                "tabs sync: first-run seed materializes",
+                "tabs sync: seed does not resurrect a clear",
+                "tabs sync: delayed load serializes patch",
+                "tabs sync: restored pending keeps its key"):
             self.assertIn(marker, self.cases)
 
     def test_only_user_activation_updates_recency(self):
@@ -168,11 +183,14 @@ class WorkspaceTabsTest(unittest.TestCase):
                            "private func removeWorkspaceTab")
         self.assertIn("WorkspaceTabsLogic.visit(tabIds, paneId)",
                       activate)
-        self.assertIn('"visit": paneId', activate)
+        self.assertIn(".enqueue(", activate)
+        self.assertIn(".visit(paneId))", activate)
+        self.assertNotIn('"visit":', activate)
         remove = between(self.root,
                          "private func removeWorkspaceTab",
                          "private func persistTabIds")
-        self.assertIn('"remove": [paneId]', remove)
+        self.assertIn(".remove([paneId]))", remove)
+        self.assertNotIn('"remove":', remove)
         select = between(self.root,
                          "private func select(_ pane: Pane",
                          "private func selectChat")
@@ -184,40 +202,57 @@ class WorkspaceTabsTest(unittest.TestCase):
                           "private func consume")
         self.assertNotIn("recordTab", restore)
         self.assertNotIn("WorkspaceTabsLogic.visit", restore)
+        # Appearance alone never records a visit (#413).
+        self.assertNotIn("recordTab(pane.id) }", self.root)
+        self.assertIn(".onAppear { markSeen(pane.id) }",
+                      self.root)
 
-    def test_sync_response_pending_and_generation(self):
-        sync = between(self.root,
-                       "private struct TabsSyncResponse",
-                       "private func jumpToNumber")
-        self.assertIn("var tabs: [String]?", sync)
-        self.assertIn("var recent: [String]?", sync)
-        self.assertIn("WorkspaceTabsLogic.ordered(", sync)
-        self.assertIn("members: members, "
-                      "recent: response.recent ?? []", sync)
-        self.assertIn("WorkspaceTabsLogic.replaying(", sync)
-        self.assertIn("pending: pendingTabChanges", sync)
-        self.assertIn("pendingTabChanges.append(.visit(visit))",
-                      sync)
-        self.assertIn("pendingTabChanges.append(.remove(remove))",
-                      sync)
-        self.assertIn("guard generation == tabsSyncGeneration",
-                      sync)
-        self.assertIn('method: "PATCH"', sync)
-        # Sidebar is the one sync owner for strip intents.
-        self.assertIn("syncTabs(visit: visit)", self.root)
-        self.assertIn("syncTabs(remove: remove)", self.root)
+    def test_shared_serialized_sync_owner(self):
+        # One owner per profile, shared by every view
+        # instance; observers only mirror the list.
+        self.assertIn("enum WorkspaceTabsSync", self.root)
+        self.assertIn("WorkspaceTabsLogic.SyncOwner(",
+                      self.root)
+        self.assertIn("final class SyncOwner", self.logic)
+        self.assertNotIn("syncTabs(", self.root)
+        self.assertNotIn("pendingTabChanges", self.root)
+        self.assertNotIn("tabsSyncGeneration", self.root)
+        self.assertNotIn("applyServerTabs", self.root)
+        self.assertNotIn('note.userInfo?["visit"]', self.root)
+        self.assertNotIn('note.userInfo?["remove"]', self.root)
+        # Stable key per intent, deduped in the owner;
+        # serialized single-flight batches in intent order.
+        self.assertIn("struct Intent", self.logic)
+        self.assertIn("seenKeys.contains(intent.key)",
+                      self.logic)
+        self.assertIn("queue.removeFirst(", self.logic)
+        self.assertIn("pending: queue.map", self.logic)
+        self.assertIn("operationFailed()", self.logic)
+        self.assertIn("awaitingRetry", self.logic)
+        # Empty membership is valid; seed only until the
+        # first successful response.
+        self.assertNotIn("!members.isEmpty", self.root)
+        self.assertNotIn("!response.tabs.isEmpty", self.logic)
+        self.assertIn("seedFlushWanted", self.logic)
+        self.assertIn('"workspaceTabsSeeded"', self.root)
+        self.assertIn('"workspaceTabsPending"', self.root)
+        # Applying server order never touches the active
+        # conversation: the wiring only persists/mirrors.
+        wiring = between(self.root, "enum WorkspaceTabsSync",
+                         "struct RootView")
+        self.assertIn("onApply:", wiring)
+        self.assertNotIn("currentPane", wiring)
+        self.assertIn('method: "PATCH"', wiring)
+        self.assertIn('"/api/workspace/tabs"', wiring)
 
     def test_load_once_no_new_polling(self):
         load_aux = between(self.root, "private func loadAux()",
                            "private func load(refresh:")
-        self.assertIn("if !tabsLoadedFromServer", load_aux)
-        self.assertIn("tabsLoadedFromServer = true", load_aux)
-        self.assertIn("generation == tabsSyncGeneration",
-                      load_aux)
-        self.assertIn("applyServerTabs(remote)", load_aux)
-        self.assertEqual(load_aux.count('"/api/workspace/tabs"'), 1)
-        # PATCH (sync) + one-time GET (load): nothing else
-        # in the shell/sidebar touches the tabs endpoint.
+        self.assertIn("tabSync.loadIfNeeded()", load_aux)
+        self.assertIn("tabSync.retryNow()", load_aux)
+        self.assertNotIn('"/api/workspace/tabs"', load_aux)
+        # PATCH + one-time GET live in the owner wiring;
+        # nothing else touches the tabs endpoint.
         self.assertEqual(self.root.count('"/api/workspace/tabs"'), 2)
 
 

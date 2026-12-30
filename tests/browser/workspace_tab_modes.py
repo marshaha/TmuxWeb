@@ -179,22 +179,38 @@ def main():
                     page.locator('#menu').click()
                 target = page.locator('#workspace-tabs [data-open="node~%4"]')
                 target.evaluate("el => {window.savedTabButton=el}")
-                # Single click: activation moves the tab to the right tail
-                # (recent-use order), so a second click at the same point
-                # would land on the tab that slid into its place.
+                tab_ids = lambda: page.locator('#workspace-tabs [data-open]').evaluate_all(
+                    "els=>els.map(el=>el.dataset.open)")
+                membership = tab_ids()
+                assert len(membership) == 10, membership
+                # Fixed-position double-click: the first click activates
+                # immediately, and the pointer target must stay stable
+                # across the gesture even though activation moves the
+                # tab to the right tail (recent-use order) -- the second
+                # click must not land on the tab (or dismiss button)
+                # that would slide into its place.
                 if width == 390:
+                    # Double-click the visible end of a partially clipped tab, without re-locating.
                     point = target.evaluate("""el => {
                         const list=el.closest('#workspace-tabs');
                         list.scrollLeft=el.parentElement.offsetLeft+el.offsetWidth-40;
                         const box=el.getBoundingClientRect();
                         return [box.right-15,box.top+box.height/2];
                     }""")
-                    page.mouse.click(*point)
+                    page.mouse.dblclick(*point)
                 else:
-                    target.locator('span').click()
+                    target.locator('span').dblclick()
                 heading = page.locator('#selected-title')
                 expect(heading).to_have_text('同名收藏')
                 expect(heading).to_have_attribute('data-pane','node~%4')
+                mode(page,"node~%4","chat")
+                assert sorted(tab_ids()) == sorted(membership), tab_ids()
+                # Once the gesture settles the selected tab is revealed
+                # at the right tail.
+                page.wait_for_function(
+                    """() => {const els=[...document.querySelectorAll('#workspace-tabs [data-open]')];
+                              return els.length===10 && els[els.length-1].dataset.open==='node~%4'}""",
+                    timeout=3000)
                 # Hit the actual title below the strip (including on touch layouts).
                 if width == 390:
                     heading.tap()
@@ -231,6 +247,32 @@ def main():
                 expect(page.locator('#file-dialog')).to_be_hidden()
                 mode(page,"node~%4","chat")
                 expect(heading).to_have_text('只改远端')
+                # Double-clicking a dismiss button closes only that
+                # tab: the second click at the same fixed point must
+                # not dismiss (or activate) whatever slides under it.
+                dismiss = page.locator('#workspace-tabs [data-dismiss="%12"]')
+                point = dismiss.evaluate("""el => {
+                    el.scrollIntoView({block:'nearest',inline:'center'});
+                    const box=el.getBoundingClientRect();
+                    return [box.left+box.width/2,box.top+box.height/2];
+                }""")
+                page.mouse.dblclick(*point)
+                expect(page.locator('#workspace-tabs [data-open]')).to_have_count(9)
+                assert '%12' not in tab_ids() and '%11' in tab_ids(), tab_ids()
+                mode(page,"node~%4","chat")
+                # Intentional fast clicks at different points still
+                # activate each tab they land on.
+                page.locator('#workspace-tabs [data-open="%5"]').click()
+                page.locator('#workspace-tabs [data-open="%6"]').click()
+                mode(page,"%6","chat")
+                assert len(tab_ids()) == 9, tab_ids()
+                # Keyboard activation is immediate and unstabilized.
+                page.locator('#workspace-tabs [data-open="%7"]').press("Enter")
+                mode(page,"%7","chat")
+                page.wait_for_function(
+                    """() => {const els=[...document.querySelectorAll('#workspace-tabs [data-open]')];
+                              return els[els.length-1].dataset.open==='%7'}""",
+                    timeout=3000)
                 assert page.evaluate("document.documentElement.scrollWidth<=innerWidth+1")
                 context.close()
                 print(f"{width}px pass",flush=True)

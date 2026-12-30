@@ -1840,6 +1840,29 @@ import {marked} from '/assets/marked.esm.js?v=1';
   const workspace=window.TmuxWorkspaceTabs.store(api,()=>state.selected,()=>renderWorkspaceTabs(false));
   const openTabs=workspace.tabs;
   const workspaceTabNodes=new Map();
+  // Pointer-gesture stabilization (#413): activation is immediate
+  // (selection, aria-current, store order), but the strip's visual
+  // order freezes from pointerdown until the gesture settles, so
+  // the second click of a double-click lands on the same button
+  // instead of the tab -- or dismiss button -- that recent-use
+  // reordering would slide under the pointer. A dismissed tab
+  // leaves a same-width placeholder for the same reason. When
+  // the gesture settles (or the pointer presses elsewhere, or
+  // keyboard activation takes over) the strip reorders and
+  // reveals the selected tab. Fast clicks at other points still
+  // hit the tab they land on; long-press menus open on the
+  // frozen tab under the finger.
+  let tabGestureHold=false,tabGesturePointer=false,tabGestureTimer=0;
+  function flushTabGesture(){
+    clearTimeout(tabGestureTimer);tabGestureTimer=0;
+    if(!tabGestureHold)return;
+    tabGestureHold=false;
+    renderWorkspaceTabs(true,true);
+  }
+  function settleTabGesture(){
+    clearTimeout(tabGestureTimer);
+    tabGestureTimer=setTimeout(flushTabGesture,450);
+  }
   function trackWorkspaceTab(reveal=true){
     if(state.selected)workspace.visit(state.selected,state.mode);
     renderWorkspaceTabs(reveal);
@@ -1853,7 +1876,7 @@ import {marked} from '/assets/marked.esm.js?v=1';
     renderWorkspaceTabs(!tabsHidden);
     window.dispatchEvent(new Event('resize'));   // the terminal refits to its new height
   });
-  function renderWorkspaceTabs(reveal=true){
+  function renderWorkspaceTabs(reveal=true,forceReveal=false){
     const strip=$('workspace-strip'),list=$('workspace-tabs');
     const noTabs=window.TmuxShare?.kind==='pane' || (!state.selected && !openTabs.size);   // one shared pane has nothing to switch between
     strip.hidden=noTabs || tabsHidden;
@@ -1865,7 +1888,16 @@ import {marked} from '/assets/marked.esm.js?v=1';
     // and directory updates. Local and federated panes can share a number and title.
     for(const [id,tab] of workspaceTabNodes){
       if(!openTabs.has(id)){
-        tab.remove();
+        // Mid-gesture removal keeps the neighbours still: an
+        // inert placeholder holds the dismissed tab's width
+        // until the gesture settles and the strip reorders.
+        if(tabGestureHold && tab.isConnected && tab.offsetWidth){
+          const placeholder=document.createElement('div');
+          placeholder.className='workspace-tab-placeholder';
+          placeholder.setAttribute('aria-hidden','true');
+          placeholder.style.width=tab.offsetWidth+'px';
+          tab.replaceWith(placeholder);
+        }else tab.remove();
         workspaceTabNodes.delete(id);
       }
     }
@@ -1898,21 +1930,28 @@ import {marked} from '/assets/marked.esm.js?v=1';
       }else if(button.hasAttribute('aria-current'))button.removeAttribute('aria-current');
     }
     // Activation moves a tab rightmost; moving its node must not drop the
-    // keyboard focus that activated it.
-    const focused=list.contains(document.activeElement)?document.activeElement:null;
-    let position=list.firstElementChild;
-    for(const id of openTabs.keys()){
-      const tab=workspaceTabNodes.get(id);
-      if(tab!==position)list.insertBefore(tab,position);
-      position=tab.nextElementSibling;
-    }
-    if(focused && focused.isConnected && document.activeElement!==focused)
-      focused.focus({preventScroll:true});
-    if(list.dataset.active!==state.selected){
-      list.dataset.active=state.selected||'';
-      const active=reveal && list.querySelector('[aria-current]')?.parentElement;
-      if(active && active.offsetLeft<list.scrollLeft)list.scrollLeft=active.offsetLeft;
-      else if(active && active.offsetLeft+active.offsetWidth>list.scrollLeft+list.clientWidth)list.scrollLeft=active.offsetLeft+active.offsetWidth-list.clientWidth;
+    // keyboard focus that activated it. Mid pointer gesture the
+    // visual order (and scroll position) stays frozen instead --
+    // see tabGestureHold -- and the settle flush reorders and
+    // reveals the selected tab.
+    if(!tabGestureHold){
+      for(const placeholder of list.querySelectorAll('.workspace-tab-placeholder'))
+        placeholder.remove();
+      const focused=list.contains(document.activeElement)?document.activeElement:null;
+      let position=list.firstElementChild;
+      for(const id of openTabs.keys()){
+        const tab=workspaceTabNodes.get(id);
+        if(tab!==position)list.insertBefore(tab,position);
+        position=tab.nextElementSibling;
+      }
+      if(focused && focused.isConnected && document.activeElement!==focused)
+        focused.focus({preventScroll:true});
+      if(forceReveal || list.dataset.active!==state.selected){
+        list.dataset.active=state.selected||'';
+        const active=reveal && list.querySelector('[aria-current]')?.parentElement;
+        if(active && active.offsetLeft<list.scrollLeft)list.scrollLeft=active.offsetLeft;
+        else if(active && active.offsetLeft+active.offsetWidth>list.scrollLeft+list.clientWidth)list.scrollLeft=active.offsetLeft+active.offsetWidth-list.clientWidth;
+      }
     }
     $('workspace-show-files').disabled=!state.selected||(harnessPane(state.selected)&&!museFilesOn());
   }
@@ -1938,10 +1977,34 @@ import {marked} from '/assets/marked.esm.js?v=1';
     }
     renderWorkspaceTabs();
   }
+  // Gesture hold wiring (see tabGestureHold): freeze on strip
+  // pointerdown, settle 450ms after release -- long enough for
+  // the second click of a double-click -- and flush at once
+  // when the pointer presses anywhere else.
+  $('workspace-tabs').addEventListener('pointerdown',event=>{
+    if(!event.isPrimary || event.button!==0)return;
+    if(!event.target.closest('.workspace-tab'))return;
+    tabGestureHold=true;tabGesturePointer=true;
+    clearTimeout(tabGestureTimer);tabGestureTimer=0;
+  });
+  for(const type of ['pointerup','pointercancel'])
+    document.addEventListener(type,()=>{
+      if(!tabGesturePointer)return;
+      tabGesturePointer=false;
+      settleTabGesture();
+    });
+  document.addEventListener('pointerdown',event=>{
+    if(tabGestureHold && !$('workspace-tabs').contains(event.target))
+      flushTabGesture();
+  },true);
+  window.addEventListener('blur',flushTabGesture);
   window.TmuxWorkspaceTabs.bindMenu($('workspace-tabs'),$('workspace-tab-menu'),closeWorkspaceTabs);
   $('workspace-tabs').addEventListener('click',event=>{
     const button=event.target.closest('button');
     if(!button)return;
+    // Keyboard/programmatic activation has no pointer target to
+    // stabilize: reorder and reveal immediately.
+    if(!event.detail)flushTabGesture();
     if(button.dataset.open && button.dataset.open!==state.selected)selectPane(button.dataset.open,{fromTab:event.detail?'pointer':'keyboard'});
     if(button.dataset.dismiss){
       closeWorkspaceTabs([button.dataset.dismiss]);

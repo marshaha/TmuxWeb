@@ -486,6 +486,8 @@ color:var(--muted);font-size:11px;cursor:pointer;line-height:1}
 }
 #workspace-tabs::-webkit-scrollbar {display:none;}
 .workspace-tab {-webkit-touch-callout:none;user-select:none}
+/* Holds a dismissed tab's width until the pointer gesture settles. */
+.workspace-tab-placeholder {flex:none;visibility:hidden;border-inline-end:1px solid transparent}
 #workspace-tab-menu {position:fixed;inset:auto;z-index:35;margin:0;padding:4px;box-sizing:border-box;
   max-width:calc(100vw - 8px);border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);
   box-shadow:0 4px 18px #0003}

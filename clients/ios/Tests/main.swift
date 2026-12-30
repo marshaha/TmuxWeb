@@ -667,6 +667,359 @@ check(WorkspaceTabsLogic.removing(["A", "B", "C"],
       "tabs: removing ignores unknown ids")
 
 
+// Workspace tab sync owner (#413): one shared serialized
+// owner, one stable key per intent, failed batches retained
+// for retry, only the submitted batch acknowledged, later
+// intents replayed, valid empty membership accepted, and
+// first-run seed distinguished from an authoritative
+// clear. The fake server mirrors HomeStore.workspace_tabs:
+// seed applies only when no state row exists, each key
+// applies once, visit moves to the recent tail.
+final class FakeTabServer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var row: (tabs: [String], recent: [String],
+                      seen: [String])?
+    init(tabs: [String]? = nil, recent: [String] = []) {
+        if let tabs { row = (tabs, recent, []) }
+    }
+    func state() -> WorkspaceTabsLogic.ServerState {
+        lock.lock(); defer { lock.unlock() }
+        return WorkspaceTabsLogic.ServerState(
+            tabs: row?.tabs ?? [], recent: row?.recent ?? [])
+    }
+    func apply(seed: [String],
+               changes: [WorkspaceTabsLogic.Intent])
+        -> WorkspaceTabsLogic.ServerState {
+        lock.lock(); defer { lock.unlock() }
+        if row == nil {
+            let seeded = Array(seed.suffix(10))
+            row = (seeded, seeded, [])
+        }
+        var tabs = row!.tabs, recent = row!.recent
+        var seen = row!.seen
+        for change in changes where !seen.contains(change.key) {
+            seen.append(change.key)
+            switch change.change {
+            case .visit(let pane):
+                if !tabs.contains(pane) { tabs.append(pane) }
+                recent.removeAll { $0 == pane }
+                recent.append(pane)
+                if tabs.count > 10 {
+                    tabs.removeAll { $0 == recent.removeFirst() }
+                }
+            case .remove(let panes):
+                tabs.removeAll { panes.contains($0) }
+                recent.removeAll { panes.contains($0) }
+            }
+        }
+        row = (tabs, recent, seen)
+        return WorkspaceTabsLogic.ServerState(
+            tabs: tabs, recent: recent)
+    }
+}
+
+final class TabSyncRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recordedApplies: [[String]] = []
+    private var recordedCalls:
+        [(seed: [String], keys: [String])] = []
+    private var recordedSeeded = 0
+    let firstCallStarted = DispatchSemaphore(value: 0)
+    let firstCallGate = DispatchSemaphore(value: 0)
+    let sleepEntered = DispatchSemaphore(value: 0)
+    let sleepGate = DispatchSemaphore(value: 0)
+    var parkFirstCall = false
+    var failuresBeforeSuccess = 0
+    var parkSleep = false
+    var applies: [[String]] {
+        lock.lock(); defer { lock.unlock() }
+        return recordedApplies
+    }
+    var calls: [(seed: [String], keys: [String])] {
+        lock.lock(); defer { lock.unlock() }
+        return recordedCalls
+    }
+    var seededCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return recordedSeeded
+    }
+    func recordApply(_ tabs: [String]) {
+        lock.lock(); recordedApplies.append(tabs); lock.unlock()
+    }
+    func recordSeeded() {
+        lock.lock(); recordedSeeded += 1; lock.unlock()
+    }
+    func transport(server: FakeTabServer)
+        -> WorkspaceTabsLogic.SyncOwner.Transport {
+        { seed, changes in
+            self.lock.lock()
+            self.recordedCalls.append(
+                (seed, changes.map { $0.key }))
+            let callIndex = self.recordedCalls.count
+            let shouldFail =
+                callIndex <= self.failuresBeforeSuccess
+            self.lock.unlock()
+            if callIndex == 1 && self.parkFirstCall {
+                self.firstCallStarted.signal()
+                _ = self.firstCallGate.wait(
+                    timeout: .now() + 10)
+            }
+            if shouldFail {
+                throw NSError(domain: "tabs-test", code: 1)
+            }
+            return server.apply(seed: seed, changes: changes)
+        }
+    }
+    func sleeper() -> WorkspaceTabsLogic.SyncOwner.Sleeper {
+        { _ in
+            if self.parkSleep {
+                self.sleepEntered.signal()
+                _ = self.sleepGate.wait(timeout: .now() + 10)
+            }
+        }
+    }
+}
+
+func waitForTabs(_ name: String,
+                 _ condition: () -> Bool) {
+    for _ in 0..<1000 {
+        if condition() { return }
+        Thread.sleep(forTimeInterval: 0.005)
+    }
+    check(false, "tabs sync: timeout waiting for \(name)")
+}
+
+let keyA = String(repeating: "a", count: 32)
+let keyB = String(repeating: "b", count: 32)
+
+// Delayed first request: A then B must reach the server
+// A then B (C,A,B), never B then A (C,B,A); the first
+// response acknowledges only A and replays B over it.
+do {
+    let server = FakeTabServer(tabs: ["A", "B", "C"],
+                               recent: ["A", "B", "C"])
+    let recorder = TabSyncRecorder()
+    recorder.parkFirstCall = true
+    let owner = WorkspaceTabsLogic.SyncOwner(
+        tabs: ["A", "B", "C"], seeded: true,
+        transport: recorder.transport(server: server),
+        loader: { server.state() },
+        sleep: recorder.sleeper(),
+        onApply: { recorder.recordApply($0) })
+    owner.enqueue(WorkspaceTabsLogic.Intent(
+        key: keyA, change: .visit("A")))
+    _ = recorder.firstCallStarted.wait(timeout: .now() + 10)
+    owner.enqueue(WorkspaceTabsLogic.Intent(
+        key: keyB, change: .visit("B")))
+    check(recorder.calls.count == 1,
+          "tabs sync: delayed request serializes later intent")
+    recorder.firstCallGate.signal()
+    waitForTabs("delayed A then B") {
+        recorder.applies.count == 2
+    }
+    check(recorder.calls.map { $0.keys } == [[keyA], [keyB]],
+          "tabs sync: batches sent in intent order")
+    check(recorder.applies.first == ["C", "A", "B"],
+          "tabs sync: ack only submitted, later intent replays")
+    check(owner.tabs == ["C", "A", "B"]
+          && server.state().recent == ["C", "A", "B"],
+          "tabs sync: A then B delayed still ends C,A,B")
+    check(owner.pendingCount == 0,
+          "tabs sync: queue drained after acks")
+}
+
+// Duplicate observers forwarding the same intent apply
+// and send it once, even interleaved with the next intent.
+do {
+    let server = FakeTabServer(tabs: ["A", "B", "C"],
+                               recent: ["A", "B", "C"])
+    let recorder = TabSyncRecorder()
+    recorder.parkFirstCall = true
+    let owner = WorkspaceTabsLogic.SyncOwner(
+        tabs: ["A", "B", "C"], seeded: true,
+        transport: recorder.transport(server: server),
+        loader: { server.state() },
+        sleep: recorder.sleeper(),
+        onApply: { recorder.recordApply($0) })
+    let intentA = WorkspaceTabsLogic.Intent(
+        key: keyA, change: .visit("A"))
+    owner.enqueue(intentA)
+    _ = recorder.firstCallStarted.wait(timeout: .now() + 10)
+    owner.enqueue(intentA)
+    owner.enqueue(WorkspaceTabsLogic.Intent(
+        key: keyB, change: .visit("B")))
+    owner.enqueue(intentA)
+    recorder.firstCallGate.signal()
+    waitForTabs("duplicate observers") {
+        recorder.applies.count == 2
+    }
+    check(recorder.calls.flatMap { $0.keys } == [keyA, keyB],
+          "tabs sync: duplicate observers send intent once")
+    check(owner.tabs == ["C", "A", "B"],
+          "tabs sync: duplicate observers keep C,A,B")
+}
+
+// Failed request retains the batch and retries with the
+// same key; nothing is acknowledged before success.
+do {
+    let server = FakeTabServer(tabs: ["A", "B", "C"],
+                               recent: ["A", "B", "C"])
+    let recorder = TabSyncRecorder()
+    recorder.failuresBeforeSuccess = 1
+    recorder.parkSleep = true
+    let owner = WorkspaceTabsLogic.SyncOwner(
+        tabs: ["A", "B", "C"], seeded: true,
+        transport: recorder.transport(server: server),
+        loader: { server.state() },
+        sleep: recorder.sleeper(),
+        onApply: { recorder.recordApply($0) })
+    owner.enqueue(WorkspaceTabsLogic.Intent(
+        key: keyA, change: .visit("A")))
+    _ = recorder.sleepEntered.wait(timeout: .now() + 10)
+    check(owner.pendingCount == 1 && recorder.applies.isEmpty,
+          "tabs sync: failed change retained, not acknowledged")
+    recorder.sleepGate.signal()
+    waitForTabs("failed retry") { recorder.applies.count == 1 }
+    check(recorder.calls.map { $0.keys } == [[keyA], [keyA]],
+          "tabs sync: retry reuses the stable key")
+    check(owner.tabs == ["B", "C", "A"]
+          && owner.pendingCount == 0,
+          "tabs sync: retry applies retained visit")
+}
+
+// Clearing on another device: valid empty membership is
+// accepted (strip empties) with no seed resurrection; the
+// owner never touches the active conversation.
+do {
+    let server = FakeTabServer(tabs: [], recent: [])
+    let recorder = TabSyncRecorder()
+    var activeConversation = "A"
+    let owner = WorkspaceTabsLogic.SyncOwner(
+        tabs: ["A", "B"], seeded: true,
+        transport: recorder.transport(server: server),
+        loader: { server.state() },
+        sleep: recorder.sleeper(),
+        onApply: { recorder.recordApply($0) })
+    owner.loadIfNeeded()
+    waitForTabs("clearing on another device") {
+        recorder.applies.count == 1
+    }
+    check(recorder.applies == [[]] && owner.tabs.isEmpty,
+          "tabs sync: empty membership accepted")
+    check(recorder.calls.isEmpty,
+          "tabs sync: authoritative clear sends no seed")
+    check(activeConversation == "A",
+          "tabs sync: active conversation stays open")
+    activeConversation = "B"
+    _ = activeConversation
+}
+
+// First-run seed materializes when the server has no row.
+do {
+    let server = FakeTabServer()
+    let recorder = TabSyncRecorder()
+    let owner = WorkspaceTabsLogic.SyncOwner(
+        tabs: ["A", "B"], seeded: false,
+        transport: recorder.transport(server: server),
+        loader: { server.state() },
+        sleep: recorder.sleeper(),
+        onApply: { recorder.recordApply($0) },
+        onSeeded: { recorder.recordSeeded() })
+    owner.loadIfNeeded()
+    waitForTabs("first-run seed") {
+        recorder.applies.count == 1
+    }
+    check(recorder.calls.count == 1
+          && recorder.calls[0].seed == ["A", "B"]
+          && recorder.calls[0].keys.isEmpty,
+          "tabs sync: first-run seed flushes once")
+    check(owner.tabs == ["A", "B"] && owner.isSeeded
+          && recorder.seededCount == 1
+          && server.state().tabs == ["A", "B"],
+          "tabs sync: first-run seed materializes")
+}
+
+// The same seed against an authoritative clear (row
+// exists, empty) is ignored server-side and the clear
+// applies -- seed never resurrects.
+do {
+    let server = FakeTabServer(tabs: [], recent: [])
+    let recorder = TabSyncRecorder()
+    let owner = WorkspaceTabsLogic.SyncOwner(
+        tabs: ["A", "B"], seeded: false,
+        transport: recorder.transport(server: server),
+        loader: { server.state() },
+        sleep: recorder.sleeper(),
+        onApply: { recorder.recordApply($0) },
+        onSeeded: { recorder.recordSeeded() })
+    owner.loadIfNeeded()
+    waitForTabs("seed vs authoritative clear") {
+        recorder.applies.count == 1
+    }
+    check(recorder.applies == [[]] && owner.tabs.isEmpty
+          && owner.isSeeded
+          && server.state().tabs.isEmpty,
+          "tabs sync: seed does not resurrect a clear")
+}
+
+// A delayed load serializes PATCHes behind it, so its
+// response cannot overwrite a newer acknowledged order.
+do {
+    let server = FakeTabServer(tabs: ["A", "B", "C"],
+                               recent: ["A", "B", "C"])
+    let recorder = TabSyncRecorder()
+    let loadStarted = DispatchSemaphore(value: 0)
+    let loadGate = DispatchSemaphore(value: 0)
+    let owner = WorkspaceTabsLogic.SyncOwner(
+        tabs: ["A", "B", "C"], seeded: true,
+        transport: recorder.transport(server: server),
+        loader: {
+            loadStarted.signal()
+            _ = loadGate.wait(timeout: .now() + 10)
+            return server.state()
+        },
+        sleep: recorder.sleeper(),
+        onApply: { recorder.recordApply($0) })
+    owner.loadIfNeeded()
+    _ = loadStarted.wait(timeout: .now() + 10)
+    owner.enqueue(WorkspaceTabsLogic.Intent(
+        key: keyA, change: .visit("A")))
+    check(recorder.calls.isEmpty,
+          "tabs sync: delayed load serializes patch")
+    loadGate.signal()
+    waitForTabs("delayed load then patch") {
+        recorder.applies.count == 2
+    }
+    check(owner.tabs == ["B", "C", "A"]
+          && recorder.calls.map { $0.keys } == [[keyA]],
+          "tabs sync: load replay then patch ack")
+}
+
+// Restored unconfirmed intents keep their keys and send
+// before any new load.
+do {
+    let server = FakeTabServer(tabs: ["A", "B", "C"],
+                               recent: ["A", "B", "C"])
+    let recorder = TabSyncRecorder()
+    let owner = WorkspaceTabsLogic.SyncOwner(
+        tabs: ["B", "C", "A"], seeded: true,
+        pending: [WorkspaceTabsLogic.Intent(
+            key: keyA, change: .visit("A"))],
+        transport: recorder.transport(server: server),
+        loader: { server.state() },
+        sleep: recorder.sleeper(),
+        onApply: { recorder.recordApply($0) })
+    owner.loadIfNeeded()
+    waitForTabs("restored pending") {
+        recorder.applies.count == 1
+    }
+    check(recorder.calls.map { $0.keys } == [[keyA]]
+          && owner.tabs == ["B", "C", "A"]
+          && owner.pendingCount == 0,
+          "tabs sync: restored pending keeps its key")
+}
+
+
 if failures > 0 {
     print("\(failures) FAILURES")
     exit(1)

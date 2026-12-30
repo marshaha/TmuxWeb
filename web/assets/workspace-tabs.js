@@ -133,7 +133,9 @@ window.TmuxWorkspaceTabs = (() => {
       close();
       const button=opener(tab);
       if(!button)return;
-      const ids=[...list.children].map(row=>opener(row).dataset.open);
+      // Placeholder rows hold a dismissed tab's width during a
+      // pointer gesture; they are not tabs and carry no opener.
+      const ids=[...list.children].map(row=>opener(row)?.dataset.open).filter(Boolean);
       const index=ids.indexOf(button.dataset.open);
       choices={left:ids.slice(0,index),right:ids.slice(index+1),others:ids.filter(id=>id!==button.dataset.open)};
       target=tab;
@@ -176,7 +178,7 @@ window.TmuxWorkspaceTabs = (() => {
       if(!target || !action || action.disabled)return;
       const id=opener(target).dataset.open, ids=choices[action.dataset.side];
       close(true);
-      if([...list.children].some(t=>opener(t).dataset.open===id))
+      if([...list.children].some(t=>opener(t)?.dataset.open===id))
         onCloseTabs(ids,id);
     });
     menu.addEventListener('keydown',e=>{
