@@ -62,7 +62,7 @@ python3 -m tmuxweb.extension_market --db /srv/market/market.db export /srv/marke
 | POST /index、POST /sync | 分别接收签名目录对象、空对象 |
 | GET /audit、GET /events?after=0 | 最近操作、按 revision 增量读取最多 100 条变更。事件不返回正文或令牌 |
 
-宿主注册表默认存于 `extensions.db`，可设置 `TMUX_WEB_EXTENSION_DB`。SQLite 使用 WAL，写操作串行，版本变更与成功审计同事务提交。主题通过已有偏好存储同步。当前控制台是单宿主账户，审核人记录为 owner。iOS 可读取目录，原生设置页尚未集成安装流程。
+宿主注册表默认存于 `extensions.db`，可设置 `TMUX_WEB_EXTENSION_DB`。SQLite 使用 WAL，写操作串行，版本变更与成功审计同事务提交。主题通过已有偏好存储同步。当前控制台是单宿主账户，审核人记录为 owner。iOS 原生设置页（设置 → 插件 → 扩展中心）已集成同一安装流程。
 
 ## 内置适配与验证
 

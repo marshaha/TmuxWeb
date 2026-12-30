@@ -175,14 +175,48 @@ extension Color {
 /// Applies the stored theme's tint + color scheme. Re-reads the
 /// stored value on each render; SettingsView bumps `themeRevision`
 /// in UserDefaults via @AppStorage to trigger re-render there.
+/// An extension-center theme applied on this device: the
+/// shared prefs theme holds the package id (Web renders the
+/// full palette), iOS keeps only accent + base scheme, the
+/// same mapping as the built-in themes. Stored at apply time
+/// from the catalog colors; an unknown id (applied on Web,
+/// never applied here) falls back to warm until the user
+/// applies it from the extension center.
+enum ExtensionThemeStore {
+    static func save(id: String, label: String,
+                     accentHex: String?, base: String?) {
+        let d = UserDefaults.standard
+        d.set(id, forKey: "extThemeId")
+        d.set(label, forKey: "extThemeLabel")
+        d.set(accentHex, forKey: "extThemeAccent")
+        d.set(base, forKey: "extThemeBase")
+    }
+
+    static func accent(for id: String) -> Color? {
+        let d = UserDefaults.standard
+        guard d.string(forKey: "extThemeId") == id else { return nil }
+        return Color(extHex: d.string(forKey: "extThemeAccent"))
+    }
+
+    static func scheme(for id: String) -> ColorScheme? {
+        let d = UserDefaults.standard
+        guard d.string(forKey: "extThemeId") == id else { return nil }
+        return d.string(forKey: "extThemeBase") == "dark"
+            ? .dark : .light
+    }
+}
+
 struct AppThemeModifier: ViewModifier {
     @AppStorage("appTheme") private var themeRaw = AppTheme.warm.rawValue
 
     func body(content: Content) -> some View {
-        let theme = AppTheme(rawValue: themeRaw) ?? .warm
+        let theme = AppTheme(rawValue: themeRaw)
         content
-            .tint(theme.accentColor)
-            .preferredColorScheme(theme.colorScheme)
+            .tint(theme?.accentColor
+                  ?? ExtensionThemeStore.accent(for: themeRaw)
+                  ?? AppTheme.warm.accentColor)
+            .preferredColorScheme(theme?.colorScheme
+                  ?? ExtensionThemeStore.scheme(for: themeRaw))
             // Native translucent bars everywhere, like system apps.
             .toolbarBackground(Color.twSystemBackground.opacity(0.96),
                                for: .navigationBar, .tabBar)

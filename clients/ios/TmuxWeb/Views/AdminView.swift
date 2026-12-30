@@ -1037,6 +1037,19 @@ private struct PluginsAdminView: View {
     var body: some View {
         List {
             if let error { AdminErrorRow(message: error) }
+            // Web: 扩展中心 button above the plugin list, with
+            // the enabled count under it.
+            Section {
+                NavigationLink {
+                    ExtensionsCenterView(api: api)
+                } label: {
+                    Text("扩展中心")
+                }
+            } footer: {
+                if !plugins.isEmpty {
+                    Text("\(plugins.filter { $0.enabled == true }.count) / \(plugins.count) 已启用")
+                }
+            }
             ForEach(plugins) { plugin in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
