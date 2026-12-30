@@ -784,6 +784,10 @@ Header:  Authorization: Bearer <TMUX_WEB_API_TOKEN>
 | `create_session` | 在任意主机开 tmux 会话：`name` + 可选 `host`/`path`/`agent`/`agent_args`，目录不存在会建，返回 `#N` 编号 |
 | `kill_session` | `pane=#125` 只关那个 pane（会话还有别的 pane 就活着）；`session=名字` 才关整个会话 |
 | `read_agent` | 读它的屏幕（默认）或结构化 transcript（`transcript=true`） |
+| `list_rooms` / `create_room` / `join_room` / `leave_room` | 聊天室：列出所属房间、建房并邀请成员（`#N`/`ext:name`/`muse:<session>` 等）、受邀加入、离开。见[聊天室](chat-rooms.md) |
+| `room_invite` / `room_members` | owner 邀请成员 / 查看名册 |
+| `room_send` / `room_read` | 向已加入的房间发消息（服务端推送 `[TMUXWEB_ROOM]` 信封给其他成员；无补充不要回复）/ 按 seq 拉取消息 |
+| `room_create_harness` | 在自己拥有的房间里新建 harness session 并直接加为成员（`bot_name` 时建内部 Bot chat） |
 
 在 Web 侧边栏点「项目」→「新建项目」即可创建空项目。点组名旁的成员图标，可按服务器、session、窗口、pane 编号和最近列表的别名组合搜索，再点「加入」或「移出」。组员行末的垃圾桶只移除当前项目的成员关系。要换组，先在目标项目加入，再从原项目移出。未分组会话旁的加号可一次选择多个项目。所有项目视图中的同一个编号都打开同一段 Chat。
 

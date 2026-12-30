@@ -79,6 +79,7 @@
 | `claim_request` | `{"id":"请求编号","lease":1800}`。只有一个领取者成功，冲突时跳过。 |
 | `reply` | `{"id":"请求编号","claim_token":"领取凭证","text":"答复"}`。通知只需领取。 |
 | `list_agents` | `{}`。仅返回获授权的目标编号、工具及 harness。 |
+| `list_rooms` / `join_room` / `leave_room` / `room_members` / `room_send` / `room_read` | 聊天室（成员身份 `ext:<名字>`，邀请制）：列出所属房间、受邀加入、离开、看名册、发言、按 seq 拉取。房间消息以 `needs_reply=false` 通知进信箱。`create_room` 不能带成员，`room_invite` / `room_create_harness` 对外部机器人拒绝。见[聊天室](chat-rooms.md)。 |
 
 常驻客户端可以带 Bearer 请求头连接 `wss://主机/bot/<名字>/api/ws`。连接建立、收到新请求、任务完成和定时检查时会收到 `{"event":"mailbox","pending":true}` 或 `pending:false`。连接只发提示，不传凭证、任务内容或终端画面。收到提示或重连后调用 `receive`，再按编号领取。也可直接循环调用 `GET /bot/<名字>/api/requests?wait=45`。机器人没有常驻进程或定时器时，可保留邮件唤醒。
 

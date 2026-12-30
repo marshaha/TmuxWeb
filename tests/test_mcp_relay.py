@@ -494,7 +494,10 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(set(tools), {"handoff_context", "handoff_read", "handoff_search", "list_shared_chats", "read_shared_chat", "send_shared_chat", "request_file_review", "relay_tasks", "list_projects", "create_project", "join_project", "leave_project", "remove_project_member", "list_agents", "ask_agent", "task_create", "task_status", "task_heartbeat", "task_finish", "send_agent", "run_command",
                                        "create_session", "kill_session", "send_file", "read_agent",
                                        "publish_home_card", "list_home", "remove_home_card",
-                                       "list_remote_hosts", "add_remote_host", "remove_remote_host"})
+                                       "list_remote_hosts", "add_remote_host", "remove_remote_host",
+                                       "list_rooms", "create_room", "join_room", "leave_room",
+                                       "room_invite", "room_members", "room_send", "room_read",
+                                       "room_create_harness"})
         self.assertEqual(tools["ask_agent"]["inputSchema"]["required"], ["target", "question"])
 
     def test_notifications_are_ignored_and_unknown_methods_rejected(self):

@@ -151,6 +151,78 @@ def project_target(name, arguments):
     return value.strip()
 
 
+ROOM_TOOLS = {
+    "list_rooms": "List chat rooms you belong to (joined or invited), with roster version and last seq.",
+    "create_room": ("Create a chat room you own and invite members (targets like #12, %12, host~%3, "
+                    "ext:name, muse:<session>, dsh:<session>). Invitees get a [TMUXWEB_ROOM] envelope "
+                    "and must join_room before they can send."),
+    "join_room": "Join a room you were invited to. Joining is invite-only; there is no self-invite.",
+    "leave_room": "Leave a room (the owner archives instead). Pending deliveries to you are dropped.",
+    "room_invite": "Invite one target into a room you own. Only the owner can invite or remove members.",
+    "room_members": "Read a room's roster: member_ref, kind, display name, role and state for every member.",
+    "room_send": ("Send a message to a joined room. The server pushes a [TMUXWEB_ROOM] envelope to the "
+                  "other joined members; replies come back the same way. Only reply when you have "
+                  "something to add -- silence ends the chain. Reuse client_msg_id on retry."),
+    "room_read": "Read room messages after a seq (pull fallback when an envelope was missed).",
+    "room_create_harness": ("Start a new harness session (agent, optional name/path/host, or bot_name for an "
+                            "internal Bot chat) and add it to a room you own as a joined member."),
+}
+
+
+def room_schemas(caller, required=False):
+    room = {"type": "string", "minLength": 1, "maxLength": 120,
+            "description": "Room id (room_...) or exact room name"}
+    target = {"type": "string", "minLength": 1, "maxLength": 160,
+              "description": "Member target: #12, %12, host~%3, ext:name, muse:<session> or dsh:<session>"}
+    fields = {
+        "list_rooms": {},
+        "create_room": {
+            "name": {"type": "string", "minLength": 1, "maxLength": 120},
+            "topic": {"type": "string", "maxLength": 500},
+            "members": {"type": "array", "items": target, "maxItems": 31},
+            "project_name": {"type": "string", "maxLength": 120},
+        },
+        "join_room": {"room": room},
+        "leave_room": {"room": room},
+        "room_invite": {"room": room, "target": target},
+        "room_members": {"room": room},
+        "room_send": {
+            "room": room,
+            "text": {"type": "string", "minLength": 1, "maxLength": 20000},
+            "mentions": {"type": "array", "items": target, "maxItems": 32},
+            "reply_to": {"type": "integer", "minimum": 1},
+            "client_msg_id": {"type": "string", "maxLength": 128},
+        },
+        "room_read": {
+            "room": room,
+            "after_seq": {"type": "integer", "minimum": 0},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+        },
+        "room_create_harness": {
+            "room": room,
+            "agent": {"type": "string", "minLength": 1, "maxLength": 32},
+            "name": {"type": "string", "maxLength": 64},
+            "path": {"type": "string", "maxLength": 4096},
+            "host": {"type": "string", "maxLength": 64},
+            "bot_name": {"type": "string", "maxLength": 64},
+        },
+    }
+    need = {
+        "list_rooms": [], "create_room": ["name"], "join_room": ["room"],
+        "leave_room": ["room"], "room_invite": ["room", "target"],
+        "room_members": ["room"], "room_send": ["room", "text"],
+        "room_read": ["room"], "room_create_harness": ["room", "agent"],
+    }
+    result = []
+    for name, description in ROOM_TOOLS.items():
+        properties = dict(fields[name], caller=caller)
+        required_fields = list(need[name]) + (["caller"] if required else [])
+        result.append({"name": name, "description": description, "inputSchema": {
+            "type": "object", "properties": properties,
+            "required": required_fields, "additionalProperties": False}})
+    return result
+
+
 HANDOFF_TOOLS = {
     "handoff_context": "Read the goal, excerpt and last tool statuses from your delivered handoff.",
     "handoff_search": "Find literal text in your frozen handoff. Use the result index as handoff_read offset.",
@@ -654,6 +726,11 @@ class RelayTools:
         return value
 
     def dispatch(self, name: str, arguments: dict) -> Any:
+        if name in ROOM_TOOLS:
+            args = {k: v for k, v in (arguments or {}).items() if k != "caller"}
+            return request("/api/relay/rooms", {
+                "tool": name, "caller": self.message_caller(arguments or {}),
+                "arguments": args})
         if name == "task_create":
             return request("/api/relay/tasks", dict(arguments, caller=self.message_caller(arguments),
                                                     require_caller=True, source="mcp"))
@@ -745,6 +822,7 @@ def tool_schemas(*, require_project_caller=False, require_relay_caller=False, sh
         projects.append({"name": name, "description": description, "inputSchema": {
             "type": "object", "properties": properties, "required": required, "additionalProperties": False}})
     if shared:
+        projects.extend(room_schemas(caller, require_relay_caller))
         projects.extend(handoff_schemas(caller, require_relay_caller))
         for name, description in SHARE_TOOLS.items():
             fields = {} if name == "list_shared_chats" else {"id": {"type": "string", "pattern": "^[a-f0-9]{24}$"}}

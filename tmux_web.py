@@ -83,6 +83,7 @@ from tmuxweb.request_id import (HEADER as REQUEST_ID_HEADER, RequestIdMiddleware
                                 request_id_context, request_id_for_scope)
 from tmuxweb import interface_modes
 from tmuxweb import bot_activity, bot_mailbox, bot_relay
+from tmuxweb import rooms as room_mod
 import agent_prompts
 import terminal_selection
 from tmuxweb import host_history, needs_you_inbox
@@ -2207,6 +2208,38 @@ class PaneNameRequest(BaseModel):
     name: str = ""
 
 
+class RoomCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    topic: str = Field(default="", max_length=500)
+    members: list[str] = Field(default_factory=list, max_length=31)
+    project_name: str = Field(default="", max_length=120)
+
+
+class RoomPatchRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=120)
+    topic: str | None = Field(default=None, max_length=500)
+    settings: dict | None = None
+
+
+class RoomMemberRequest(BaseModel):
+    target: str = Field(min_length=1, max_length=160)
+
+
+class RoomMessageRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=20000)
+    mentions: list[str] = Field(default_factory=list, max_length=32)
+    reply_to: int | None = Field(default=None, ge=1)
+    client_msg_id: str | None = Field(default=None, max_length=128)
+
+
+class RoomHarnessRequest(BaseModel):
+    agent: str = Field(min_length=1, max_length=32)
+    name: str = Field(default="", max_length=64)
+    path: str = Field(default="", max_length=4096)
+    host: str = Field(default="", max_length=64)
+    bot_name: str = Field(default="", max_length=64)
+
+
 class SessionCreateRequest(BaseModel):
     bot_id: str = Field(default="", max_length=24)
     bot_name: str = Field(default="", max_length=64)
@@ -2848,6 +2881,7 @@ def create_app(
     plugins: str | None = None,
     plugin_state: str | None = None,
     extension_db: str | None = None,
+    rooms_db: str | None = None,
     resend_manager: BackgroundResend | None = None,
 ) -> FastAPI:
     install_request_id_logging()
@@ -6853,6 +6887,13 @@ def create_app(
             if not await asyncio.to_thread(home.delete_card, card_id):
                 raise McpToolError("no such card")
             return {"id": card_id, "removed": True}
+        if name in mcp_relay.ROOM_TOOLS:
+            try:
+                actor = await room_caller_descriptor(arguments.get("caller"))
+                args = {k: v for k, v in arguments.items() if k != "caller"}
+                return await room_tool(actor, name, args)
+            except HTTPException as exc:
+                raise mcp_http_error(exc) from exc
         if name in mcp_relay.PROJECT_TOOLS:
             try:
                 if name == "list_projects":
@@ -13505,11 +13546,418 @@ def create_app(
                 await asyncio.wait_for(news.wait(), left)
             bot_caller(request, name)
 
+    # ---- chat rooms: server-held roster/log/outbox (tmuxweb/rooms.py) ----
+    # Same rule as the password file: an app built with an explicit password
+    # (the tests) must not adopt the deployment's rooms.db.
+    room_store = room_mod.RoomStore(
+        rooms_db or os.environ.get("TMUX_WEB_ROOMS_DB")
+        or (":memory:" if password is not None else str(BASE_DIR / "rooms.db")))
+    app.state.rooms = room_store
+
+    def require_room_auth(request: Request) -> None:
+        require_auth(request)
+        if request.scope.get("tmuxweb.share"):
+            raise HTTPException(403, "分享会话不能访问聊天室")
+
+    def room_public(value):
+        if isinstance(value, dict):
+            return {key: room_public(item) for key, item in value.items()
+                    if key not in ("binding", "roster_seen")}
+        if isinstance(value, list):
+            return [room_public(item) for item in value]
+        return value
+
+    async def room_op(func, *args, **kwargs):
+        def run():
+            return func(*args, **kwargs)
+        try:
+            return await asyncio.to_thread(run)
+        except room_mod.RoomError as exc:
+            raise HTTPException(exc.status, exc.detail) from exc
+
+    def room_descriptor_sync(target: str) -> dict:
+        """Resolve a member target (#N/%N/host~%N/child#N/ext:name/muse:sid/
+        dsh:sid) to a roster descriptor with a binding snapshot."""
+        text = str(target or "").strip()
+        if not text:
+            raise HTTPException(422, "member target is required")
+        if text == room_mod.HUMAN["member_ref"]:
+            return dict(room_mod.HUMAN)
+        transport, actual, pane, host = relay_target(text)
+        ref = pane["id"]
+        number = home.ensure_numbers([ref]).get(ref)
+        handle = f"#{number}" if number else ref
+        outside = bot_mailbox.name_of(ref)
+        if outside:
+            title = pane.get("title") or outside
+            return {"member_ref": ref, "kind": "ext",
+                    "display_name": f"{handle} {title}",
+                    "binding": {"handle": handle, "host": host}}
+        if chat_ref(ref):
+            kind = ref.split(":", 1)[0]
+            return {"member_ref": ref, "kind": kind,
+                    "display_name": f"{handle} {kind}",
+                    "binding": {"handle": handle, "host": host,
+                                "title": pane.get("title") or ""}}
+        provider = pane_provider(pane) or pane.get("command") or "pane"
+        return {"member_ref": ref, "kind": "pane",
+                "display_name": f"{handle} {provider}",
+                "binding": {"handle": handle, "host": host,
+                            "pane_pid": str(pane.get("pane_pid") or ""),
+                            "session": pane.get("session") or "",
+                            "provider": provider,
+                            "command": pane.get("command") or "",
+                            "path": pane.get("path") or ""}}
+
+    async def room_descriptor(target: str) -> dict:
+        return await asyncio.to_thread(room_descriptor_sync, target)
+
+    async def room_caller_descriptor(caller) -> dict:
+        # Self-reported caller, same trust model as send_agent: the server
+        # token is the credential, the handle only names the roster member.
+        try:
+            checked = mcp_relay.checked_caller(caller)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        actor = await room_descriptor(checked)
+        if actor["kind"] in ("ext", "human"):
+            raise HTTPException(
+                403, "external bots use the bot relay surface for room tools")
+        return actor
+
+    def room_bot_descriptor(name: str) -> dict:
+        bot = mailbox.get(name)
+        if not bot:
+            raise HTTPException(401, "机器人凭证无效")
+        ref = bot_mailbox.ref(name)
+        number = home.ensure_numbers([ref]).get(ref)
+        handle = f"#{number}" if number else ref
+        return {"member_ref": ref, "kind": "ext",
+                "display_name": f"{handle} {bot['display_name'] or name}",
+                "binding": {"handle": handle, "host": "external"}}
+
+    async def room_join_project(project: str, descriptors) -> None:
+        """A room's project_name is a real pane project: pane members join it
+        (best-effort; the room itself is already created)."""
+        if not project:
+            return
+        try:
+            await asyncio.to_thread(home.create_project, project)
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("room project %s could not be created", project,
+                           exc_info=True)
+            return
+        for descriptor in descriptors:
+            if descriptor.get("kind") != "pane":
+                continue
+            try:
+                await edit_memberships(descriptor["member_ref"], [project], [])
+            except Exception:  # noqa: BLE001
+                LOGGER.warning("room member %s could not join project %s",
+                               descriptor["member_ref"], project, exc_info=True)
+
+    async def room_create_harness(actor: dict, room_id: str, args: dict) -> dict:
+        await room_op(room_store.assert_can_add, room_id, actor)
+        agent = str(args.get("agent") or "").strip()
+        if not agent:
+            raise HTTPException(422, "agent is required")
+        bot_name = str(args.get("bot_name") or "").strip()
+        name = str(args.get("name") or "").strip() or (
+            f"{bot_name}-chat-{secrets.token_hex(3)}" if bot_name
+            else f"room-{agent}-{secrets.token_hex(3)}")
+        host = resolve_mcp_host(str(args.get("host") or "localhost"))
+        try:
+            payload = SessionCreateRequest(
+                host=host, name=name, path=str(args.get("path") or ""),
+                agent=agent, bot_name=bot_name)
+        except ValidationError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        result = await create_session_impl(payload)
+        panes = result.get("panes") or []
+        if not panes:
+            raise HTTPException(503, "harness session created but no pane was reported")
+        pane = panes[0]
+        try:
+            descriptor = await room_descriptor(pane["id"])
+        except HTTPException:
+            handle = pane.get("handle") or (
+                f"#{pane['number']}" if pane.get("number") else pane["id"])
+            descriptor = {"member_ref": pane["id"], "kind": "pane",
+                          "display_name": f"{handle} {agent}",
+                          "binding": {"handle": handle, "host": host,
+                                      "pane_pid": str(pane.get("pane_pid") or ""),
+                                      "session": pane.get("session") or "",
+                                      "provider": agent}}
+        try:
+            added = await room_op(room_store.add_member, room_id, actor,
+                                  descriptor, state="joined")
+        except HTTPException as exc:
+            raise HTTPException(
+                exc.status,
+                f"harness pane {pane['id']} was created but could not join "
+                f"the room: {exc.detail}") from exc
+        detail = await room_op(room_store.get_room, room_id, room_mod.HUMAN)
+        await room_join_project(detail["room"]["project_name"], [descriptor])
+        return {"member": room_public(added["member"]),
+                "pane": {"id": pane["id"], "number": pane.get("number"),
+                         "handle": pane.get("handle") or descriptor["binding"].get("handle")}}
+
+    async def room_tool(actor: dict, name: str, args: dict) -> dict:
+        args = args or {}
+        if name == "list_rooms":
+            return room_public(await room_op(room_store.list_rooms, actor))
+        if name == "create_room":
+            members = [await room_descriptor(target)
+                       for target in args.get("members") or ()]
+            project = (project_name(args.get("project_name"))
+                       if str(args.get("project_name") or "").strip() else "")
+            result = await room_op(
+                room_store.create_room, actor, str(args.get("name") or ""),
+                str(args.get("topic") or ""), members, project)
+            await room_join_project(project, [actor, *members])
+            room_dispatcher.notify()
+            return room_public(result)
+        room_id = await room_op(room_store.resolve_room, args.get("room"))
+        if name == "join_room":
+            result = await room_op(room_store.join_room, room_id, actor)
+        elif name == "leave_room":
+            result = await room_op(room_store.leave_room, room_id, actor)
+        elif name == "room_members":
+            return room_public(await room_op(room_store.members, room_id, actor))
+        elif name == "room_read":
+            return room_public(await room_op(
+                room_store.read, room_id, actor,
+                after_seq=args.get("after_seq") or 0,
+                limit=args.get("limit") or 100))
+        elif name == "room_invite":
+            target = await room_descriptor(str(args.get("target") or ""))
+            result = await room_op(room_store.add_member, room_id, actor, target,
+                                   state="invited")
+        elif name == "room_send":
+            mentions = []
+            for value in args.get("mentions") or ():
+                member = await room_op(room_store.find_member, room_id, str(value))
+                if member is not None:
+                    mentions.append(member["member_ref"])
+                    continue
+                try:
+                    mentions.append(
+                        (await room_descriptor(str(value)))["member_ref"])
+                except HTTPException as exc:
+                    raise HTTPException(
+                        422, f"unknown mention target: {value}") from exc
+            result = await room_op(
+                room_store.send, room_id, actor, str(args.get("text") or ""),
+                mentions=mentions, reply_to=args.get("reply_to"),
+                client_msg_id=str(args.get("client_msg_id") or ""))
+        elif name == "room_create_harness":
+            result = await room_create_harness(actor, room_id, args)
+            room_dispatcher.notify()
+            return result
+        else:
+            raise HTTPException(404, f"unknown room tool: {name}")
+        room_dispatcher.notify()
+        return room_public(result)
+
+    async def room_bot_tool(bot_name: str, name: str, args: dict) -> dict:
+        actor = await asyncio.to_thread(room_bot_descriptor, bot_name)
+        return await room_tool(actor, name, args)
+
+    async def room_deliver(room, member, messages, text):
+        ref, kind = member["member_ref"], member["kind"]
+        sender = messages[-1]["sender_ref"] if messages else ""
+        if kind == "ext":
+            name = bot_mailbox.name_of(ref)
+            if not name or not await asyncio.to_thread(mailbox.get, name):
+                raise room_mod.DeliveryFailed("external bot no longer exists")
+            caller = sender if re.fullmatch(r"(?:[a-f0-9]+~)?%[0-9]+", sender) else ""
+            try:
+                await mailbox_post(name, text, caller=caller, needs_reply=False)
+            except HTTPException as exc:
+                raise room_mod.DeliveryFailed(str(exc.detail)) from exc
+            except KeyError as exc:
+                raise room_mod.DeliveryFailed("external bot no longer exists") from exc
+            return
+        chat_loop()
+        try:
+            transport, actual, pane, host = await asyncio.to_thread(relay_target, ref)
+        except HTTPException as exc:
+            if exc.status_code in (409, 503):
+                raise room_mod.DeliveryDefer(5.0, str(exc.detail)) from exc
+            raise room_mod.DeliveryFailed(str(exc.detail)) from exc
+        if kind in ("muse", "dsh") or chat_ref(ref):
+            if pane.get("active"):
+                raise room_mod.DeliveryDefer(5.0, "chat is running")
+        else:
+            # Revalidate the binding snapshot before pasting: %N is reused,
+            # so the pane pid (not the number) is the identity.
+            binding = member.get("binding") or {}
+            bound_pid = str(binding.get("pane_pid") or "")
+            live_pid = str(pane.get("pane_pid") or "")
+            if bound_pid and live_pid and bound_pid != live_pid:
+                raise room_mod.DeliveryFailed(
+                    "pane was replaced since joining (pid changed)")
+            if bound_pid and not live_pid:
+                raise room_mod.DeliveryDefer(5.0, "pane pid unavailable")
+            if not bound_pid and binding.get("session") \
+                    and pane.get("session") != binding["session"]:
+                raise room_mod.DeliveryFailed("pane session changed since joining")
+            bound_provider = str(binding.get("provider") or "")
+            if bound_provider not in ("", "pane", "zsh", "bash", "sh", "fish") \
+                    and pane.get("command") in ("zsh", "bash", "sh", "fish"):
+                raise room_mod.DeliveryFailed("agent exited; pane is back at a shell")
+            try:
+                screen = await asyncio.to_thread(transport.capture, actual, 60)
+            except Exception:  # noqa: BLE001 - busy check is best-effort
+                screen = ""
+            if relay.classify(screen) == "busy":
+                raise room_mod.DeliveryDefer(5.0, "pane is busy")
+        try:
+            sent = await asyncio.to_thread(transport.send, actual, text, True,
+                                           pane=pane)
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                raise room_mod.DeliveryDefer(5.0, str(exc.detail)) from exc
+            raise room_mod.DeliveryUncertain(str(exc.detail)) from exc
+        except Exception as exc:  # noqa: BLE001 - the paste may have landed
+            raise room_mod.DeliveryUncertain(
+                f"{type(exc).__name__}: {exc}") from exc
+        if sent is False:
+            raise room_mod.DeliveryUncertain("pasted but not submitted")
+
+    def room_audit(batch, state, text):
+        room, member = batch["room"], batch["member"]
+        sender = batch["messages"][-1]["sender_ref"] if batch["messages"] else ""
+        source = f"room:{room['id']}"
+        relay_log.appendleft({"at": time.time(), "target": member["member_ref"],
+                              "source": source, "status": state,
+                              "question": text[:400], "elapsed": 0})
+        call = calls_store.start(sender, member["member_ref"], text[:20000], source)
+        calls_store.finish(call.id, status="ok" if state == "submitted" else "error",
+                           error="" if state == "submitted" else state)
+
+    room_dispatcher = room_mod.RoomDispatcher(
+        room_store, room_deliver, relay_locks, audit=room_audit,
+        poll=float(os.environ.get("TMUX_WEB_ROOM_POLL") or 1))
+    app.state.room_dispatcher = room_dispatcher
+
+    @app.get("/api/rooms")
+    async def list_rooms_route(request: Request):
+        require_room_auth(request)
+        return room_public(await room_op(room_store.list_rooms, room_mod.HUMAN))
+
+    @app.post("/api/rooms")
+    async def create_room_route(request: Request, payload: RoomCreateRequest):
+        require_room_auth(request)
+        members = [await room_descriptor(target) for target in payload.members]
+        project = project_name(payload.project_name) if payload.project_name.strip() else ""
+        result = await room_op(
+            room_store.create_room, dict(room_mod.HUMAN), payload.name,
+            payload.topic, members, project, member_state="joined")
+        await room_join_project(project, members)
+        room_dispatcher.notify()
+        return room_public(result)
+
+    @app.get("/api/rooms/{room_id}")
+    async def get_room_route(request: Request, room_id: str):
+        require_room_auth(request)
+        return room_public(await room_op(room_store.get_room, room_id,
+                                         room_mod.HUMAN))
+
+    @app.patch("/api/rooms/{room_id}")
+    async def patch_room_route(request: Request, room_id: str,
+                               payload: RoomPatchRequest):
+        require_room_auth(request)
+        result = await room_op(room_store.patch_room, room_id, name=payload.name,
+                               topic=payload.topic, settings=payload.settings)
+        return room_public(result)
+
+    @app.delete("/api/rooms/{room_id}")
+    async def delete_room_route(request: Request, room_id: str):
+        require_room_auth(request)
+        return await room_op(room_store.archive_room, room_id)
+
+    @app.post("/api/rooms/{room_id}/members")
+    async def add_room_member_route(request: Request, room_id: str,
+                                    payload: RoomMemberRequest):
+        require_room_auth(request)
+        target = await room_descriptor(payload.target)
+        result = await room_op(room_store.add_member, room_id,
+                               dict(room_mod.HUMAN), target, state="joined")
+        room_dispatcher.notify()
+        return room_public(result)
+
+    @app.post("/api/rooms/{room_id}/members/remove")
+    async def remove_room_member_route(request: Request, room_id: str,
+                                       payload: RoomMemberRequest):
+        require_room_auth(request)
+        member = await room_op(room_store.find_member, room_id, payload.target)
+        if member is None:
+            member = await room_descriptor(payload.target)
+        result = await room_op(room_store.remove_member, room_id,
+                               dict(room_mod.HUMAN), member["member_ref"])
+        room_dispatcher.notify()
+        return result
+
+    @app.post("/api/rooms/{room_id}/messages")
+    async def send_room_message_route(request: Request, room_id: str,
+                                      payload: RoomMessageRequest):
+        require_room_auth(request)
+        mentions = []
+        for value in payload.mentions:
+            member = await room_op(room_store.find_member, room_id, value)
+            if member is not None:
+                mentions.append(member["member_ref"])
+                continue
+            try:
+                mentions.append((await room_descriptor(value))["member_ref"])
+            except HTTPException as exc:
+                raise HTTPException(422, f"unknown mention target: {value}") from exc
+        result = await room_op(
+            room_store.send, room_id, dict(room_mod.HUMAN), payload.text,
+            mentions=mentions, reply_to=payload.reply_to,
+            client_msg_id=payload.client_msg_id or "")
+        room_dispatcher.notify()
+        return room_public(result)
+
+    @app.get("/api/rooms/{room_id}/messages")
+    async def read_room_messages_route(request: Request, room_id: str,
+                                       after_seq: int = 0, limit: int = 100):
+        require_room_auth(request)
+        return room_public(await room_op(
+            room_store.read, room_id, dict(room_mod.HUMAN),
+            after_seq=after_seq, limit=limit))
+
+    @app.post("/api/rooms/{room_id}/create-harness")
+    async def create_room_harness_route(request: Request, room_id: str,
+                                        payload: RoomHarnessRequest):
+        require_room_auth(request)
+        result = await room_create_harness(
+            dict(room_mod.HUMAN), room_id, payload.model_dump())
+        room_dispatcher.notify()
+        return result
+
+    @app.post("/api/relay/rooms")
+    async def relay_room_tool_route(request: Request):
+        """Stdio relay entry: same room tools, caller named explicitly."""
+        require_room_auth(request)
+        try:
+            payload = await request.json()
+        except ValueError as exc:
+            raise HTTPException(422, "invalid JSON") from exc
+        if not isinstance(payload, dict) or payload.get("tool") not in mcp_relay.ROOM_TOOLS:
+            raise HTTPException(422, "unknown room tool")
+        actor = await room_caller_descriptor(payload.get("caller"))
+        arguments = payload.get("arguments")
+        return await room_tool(actor, payload["tool"],
+                               arguments if isinstance(arguments, dict) else {})
+
     external_tool = bot_relay.install(
         app, store=external_routes, mailbox=mailbox, news=mailbox_news, require_auth=require_auth,
         caller=bot_caller, reply=mailbox_reply, resolve=resolve_pane_ref, federated=fed_node, identify=pane_provider,
         capture=capture_prompt, transcript=read_pane_transcript, locks=relay_locks, local=tmux,
-        limit=min(upload_limit, int(os.environ.get("TMUXWEB_SEND_FILE_MAX") or 64 * 1024 * 1024)), log=relay_log)
+        limit=min(upload_limit, int(os.environ.get("TMUXWEB_SEND_FILE_MAX") or 64 * 1024 * 1024)), log=relay_log,
+        rooms=room_bot_tool)
 
     @app.get("/bot/{name}/api/requests")
     async def external_bot_pending(request: Request, name: str, after: str = "0", limit: int = 20, wait: int = 0):
@@ -14505,6 +14953,7 @@ def create_app(
         app.state.relay_scheduler = asyncio.create_task(jobs.worker())
         app.state.task_return_worker = asyncio.create_task(task_return_worker())
         app.state.mailbox_reminders = asyncio.create_task(mailbox_outbox_loop())
+        app.state.room_worker = asyncio.create_task(room_dispatcher.loop())
 
     async def stop_queue_worker():
         if sleep_wakes:
@@ -14535,6 +14984,10 @@ def create_app(
         if receipt_task is not None:
             receipt_task.cancel()
             await asyncio.gather(receipt_task, return_exceptions=True)
+        room_task = getattr(app.state, "room_worker", None)
+        if room_task is not None:
+            room_task.cancel()
+            await asyncio.gather(room_task, return_exceptions=True)
         task = getattr(app.state, "queue_worker", None)
         if task is None:
             return
