@@ -36,6 +36,8 @@ html[data-share] .app:is(.mobile-chat-compact,.mobile-composing) #share-bar{disp
 html[data-share] .sidebar-toolbar a.icon-btn,
 html[data-share] #files-toggle,
 html[data-share] #recent-view,
+html[data-share] #room-view,
+html[data-share] #room-panel,
 html[data-share] #inbox-button,
 html[data-share] #settings-open,
 html[data-share] #project-view,
