@@ -716,7 +716,7 @@ class AccountSidebarTest(TestCase):
                               ["messages"] if m.get("error")]
                      or None, description="gate error settle")
             messages = self.history_texts(client, sid)["messages"]
-            self.assertIn("headless", messages[-1]["error"])
+            self.assertIn("Noise 直连未开启", messages[-1]["error"])
             self.assertEqual(self.worker_log("send"), [])
 
             # Per-account switch off blocks even with the global on.
