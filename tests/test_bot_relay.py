@@ -112,7 +112,7 @@ class BotRelayTests(unittest.TestCase):
         desc, = self.mcp("task_status", scope)["files"]
         self.assertEqual(self.call("get_file", **scope).json(), {"files":[desc]})
         notice, = self.mcp("receive", {"chat_id":"side:A"})["requests"]
-        self.assertEqual(json.loads(notice["text"]), dict(event="file_ready",file=desc,**scope))
+        self.assertEqual(json.loads(notice["text"]), dict(event="file_ready", file_id=desc["file_id"], file=desc, **scope))
         self.assertEqual(self.mcp("receive", {"chat_id":"side:B"})["requests"], [])
         url = file["download_path"]
         for auth in ({}, self.register("other")):
@@ -250,9 +250,11 @@ class BotRelayTests(unittest.TestCase):
         self.assertEqual(self.call("receive").json()["requests"], [])
         notices=self.call("receive",chat_id="side:A").json()["requests"]
         self.assertEqual(len(notices),1)
-        self.assertNotIn("built",notices[0]["text"])
+        self.assertEqual(json.loads(notices[0]["text"])["reply"],data["reply"])
         self.assertFalse(notices[0]["needs_reply"])
         self.grant()
+        self.assertEqual(self.call("receive",chat_id="side:A").json()["requests"], [])
+        self.assertEqual(self.call("claim_request",chat_id="side:A",id=notices[0]["id"]).status_code,404)
         self.assertEqual(self.call("task_status",chat_id="side:A", request_id="build-1234").status_code,409)
         self.assertEqual(self.call("send_agent",**self.task).status_code,403)
 
@@ -316,7 +318,9 @@ class BotRelayTests(unittest.TestCase):
         self.assertEqual((detail["error"],detail["exit_code"]),("raw log\n",2))
         self.assertNotIn(key,json.dumps(detail))
         self.assertNotIn("binding",detail)
-        self.assertNotIn("raw log",notice["text"])
+        event = json.loads(notice["text"])
+        self.assertEqual((event["error"],event["exit_code"]), ("raw log\n",2))
+        self.assertNotIn(key, notice["text"])
         self.assertEqual(notice["chat_id"], "side:A")
         self.assertEqual(json.loads(notice["text"])["chat_id"], "side:A")
         self.assertEqual(self.call("receive", chat_id="side:B").json()["requests"], [])
@@ -504,6 +508,41 @@ class BotRelayTests(unittest.TestCase):
         self.assertEqual(self.mcp("task_status", key)["files"][0]["size"], 2)
         self.assertEqual(self.mcp("receive", {})["requests"], [])
         self.assertEqual(self.mcp("receive", {"chat_id":"side:B"})["requests"], [])
+
+    def test_full_review_and_published_artifact_survive_claim_and_retry(self):
+        self.grant("ask_agent")
+        scope = dict(chat_id="side:A", request_id="review-212")
+        self.mcp("task_create", dict(**scope, target=self.handle, question="review"))
+        deadline = time.monotonic() + 10
+        while not self.tm.sent and time.monotonic() < deadline:
+            time.sleep(.1)
+        receipt = re.search(r"receipt=([0-9a-f]+)", self.tm.sent[0][1])[1]
+        args = dict(target="ext:demo", caller=self.handle, chat_id=scope["chat_id"],
+                    in_reply_to=scope["request_id"], name="review.txt", notify=False)
+        file = self.owner.put("/api/relay/bot-files", params=args, content=b"test").json()
+        body = "Review\n" + "详细反馈\n" * 4000 + "end"
+        payload = dict(receipt=receipt, status="succeeded", exit_code=0, reply=body,
+                       artifact="review.txt", sha256=file["sha256"])
+        url = "/api/relay/tasks/review-212/finish"
+        self.owner.post(url, json=payload).raise_for_status()
+        notice, = self.mcp("receive", dict(chat_id="side:A",wait=6))["requests"]
+        claimed = self.mcp("claim_request",dict(id=notice["id"],chat_id="side:A"))
+        self.assertEqual(claimed["text"],notice["text"])
+        self.assertNotIn(receipt, notice["text"])
+        event = json.loads(notice["text"])
+        status = self.call("task_status",**scope).json()
+        for data in (event, status, self.mcp("task_status",scope)):
+            self.assertEqual(data["reply"],body)
+            self.assertEqual((data["artifact"],data["sha256"]),("review.txt",file["sha256"]))
+            self.assertEqual(data["file_id"],file["file_id"])
+            self.assertEqual(data["files"][0]["file_id"],file["file_id"])
+        self.assertEqual(len(self.activity()["items"]),1)
+        self.assertEqual(self.mcp("get_file",dict(**scope,file_id=event["file_id"],offset=0))["content"],"dGVzdA==")
+        jobs = self.owner.app.state.relay_jobs
+        jobs.external.notify(jobs.store.lookup(scope["request_id"],"demo"))
+        self.assertEqual(self.mcp("receive", {"chat_id":"side:A"})["requests"],[])
+        self.assertEqual(self.mcp("receive", {"chat_id":"side:B"})["requests"],[])
+        self.assertEqual(len(self.tm.sent),1)
 
     def test_same_bot_reverse_reports_and_no_cross_claim(self):
         self.grant("send_agent")

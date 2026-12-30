@@ -91,7 +91,9 @@
 ```
 
 - 用 `send_agent` 提交上面的参数。普通通知省略 `return_result`，提交结果为 `submitted`。需要回传的任务进入 `waiting`。如需短暂等待，改用 `ask_agent`，传 `question` 代替 `text`，不传 `return_result`，`timeout` 为 1–240 秒。
-- 用 `task_status` 传 `{"chat_id":"side:A","request_id":"build-20261222-01"}` 获取结果。使用 `send_agent` 时只有原会话助手以任务专用标记开头的 JSON 答复才能产生 `ready` 和 `reply`。会话改变为 `target_changed`，答复超限为 `invalid_reply`。信箱完成通知携带会话、任务编号和状态，无须答复。队列任务的终态见[任务协议](relay-tasks.md)。
+- 用 `task_status` 传 `{"chat_id":"side:A","request_id":"build-20261222-01"}` 获取结果。使用 `send_agent` 时只有原会话助手以任务专用标记开头的 JSON 答复才能产生 `ready` 和 `reply`。会话改变为 `target_changed`，答复超限为 `invalid_reply`。队列任务的终态见[任务协议](relay-tasks.md)。
+- 从 0.223.4 起，领取成功后解析信箱条目的 `text` JSON。事件 `task_status` 的 `status` 是任务状态，外层条目的状态只代表领取情况。按原 `chat_id` 和 `request_id` 转发完整 `reply` 或 `error`，无需回信。队列任务还提供 `exit_code`，有产物时提供 `artifact` 和 `sha256`。旧通知缺正文时用原两项标识调用 `task_status`，不要重新建单。
+- 已发布的文件列在 `files[]`。仅有一个文件匹配产物摘要（无摘要时仅有一个文件）时也可直接读 `file_id`。完成后才发布的文件由 `file_ready` 或再次查询取得。把 `file_id` 和原两项标识交给 `get_file`。单独填写 `artifact` 不会发布文件。
 - 提交结果不明时状态为 `uncertain` 或 `dispatching`，请检查原任务。等待超时不取消任务。每次新操作使用唯一的 8–80 位字母、数字、下划线或短横线组成的编号。原样重试同一编号不会重新投递。每个机器人最多同时跟踪 16 条，记录保留 7 天。
 - `send_file` 接收 `target`、单个文件名 `name` 和标准 Base64 的 `content`，只写目标目录的 `upload_files`，不覆盖同名文件，不发送消息。它不提供主机文件下载。交付 IPA 时可在任务结果中返回受控下载链接与摘要。
 

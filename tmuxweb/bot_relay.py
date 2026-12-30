@@ -37,6 +37,9 @@ END;
 CREATE TRIGGER IF NOT EXISTS ext_route_cleanup AFTER DELETE ON ext_routes BEGIN
  UPDATE ext_tasks SET state='revoked',result='' WHERE grant_id=OLD.grant_id;
 END;
+CREATE TRIGGER IF NOT EXISTS ext_notice_cleanup AFTER DELETE ON ext_routes BEGIN
+ DELETE FROM ext_requests WHERE notice_grant!='' AND notice_grant=OLD.grant_id;
+END;
 CREATE UNIQUE INDEX IF NOT EXISTS ext_token_index ON ext_bots(token_hash);
 """
 
@@ -120,7 +123,7 @@ TOOLS = {
                          "request needing an answer, claim it and use reply."),
     "ask_agent": (Ask, "Queue and wait briefly. Use task_status while still_running."),
     "task_create": (Create, "Queue without waiting. Requires an ask_agent grant."),
-    "task_status": (Status, "Read queue_position, blocking_reason and result with the original chat_id and request_id. Omit chat_id only for pre-upgrade tasks."),
+    "task_status": (Status, "Read queue_position, blocking_reason, full reply or error, exit_code, artifact, sha256 and published files[].file_id with the original chat_id and request_id. Omit chat_id only for pre-upgrade tasks."),
     "get_file": (bot_files.Read, "Use original chat_id and request_id to list published files. "
                  "Use download_path on this same server with your Bearer header. Verify size and SHA-256. "
                  "MCP-only fallback: pass file_id and byte offset (start at 0), decode base64 content, "
@@ -159,6 +162,7 @@ class Store:
         self.db, self.lock = mailbox.db, mailbox.lock
         with self.lock:
             self.db.executescript(SCHEMA)
+            self.db.execute("CREATE INDEX IF NOT EXISTS ext_notice_grant ON ext_requests(notice_grant) WHERE notice_grant!=''")
             columns = {col[1] for col in self.db.execute("PRAGMA table_info(ext_tasks)")}
             if "message" not in columns:
                 self.db.execute("ALTER TABLE ext_tasks ADD COLUMN message TEXT NOT NULL DEFAULT ''")
@@ -281,12 +285,21 @@ class Store:
                                     (now+min(90, 5+(now-r["created"])/10), r["marker"]))
             return [dict(r) for r in rows if now-r["created"] < bot_mailbox.KEEP]
 
-    def notice(self, ident, bot, rid, chat_id, state, grant_id):
+    def notice(self, ident, bot, rid, chat_id, state, grant_id, *, result=None, task=None):
         # Caller holds the mailbox transaction. Never infer the destination from reply text.
         event = dict(event="task_status", request_id=rid, chat_id=chat_id, status=state)
-        inserted = self.db.execute("""INSERT OR IGNORE INTO ext_requests(id,bot,request_id,chat_id,text,needs_reply,created)
-            SELECT ?,bot,?,?,?,0,? FROM ext_routes WHERE bot=? AND grant_id=?""",
-            (ident, rid, chat_id, json.dumps(event), time.time(), bot, grant_id))
+        if result:
+            for key in ("reply", "error", "exit_code", "artifact", "sha256"):
+                if key in result:
+                    event[key] = result[key]
+        if task and chat_id:
+            scope = bot_files.Scope(chat_id=chat_id, request_id=rid)
+            rows = self.files.rows(bot, grant_id, task)
+            bot_files.attach(event, [bot_files.metadata(bot, scope, r) for r in rows])
+        inserted = self.db.execute("""INSERT OR IGNORE INTO ext_requests
+            (id,bot,request_id,chat_id,text,needs_reply,created,notice_grant)
+            SELECT ?,bot,?,?,?,0,?,grant_id FROM ext_routes WHERE bot=? AND grant_id=?""",
+            (ident, rid, chat_id, json.dumps(event, ensure_ascii=False), time.time(), bot, grant_id))
         if inserted.rowcount and self.mailbox.link_offer:
             self.mailbox.link_offer(ident, bot, chat_id)
 
@@ -299,8 +312,9 @@ class Store:
             if not self.db.execute("""UPDATE ext_tasks SET state=?,result=? WHERE marker=?
                     AND state IN ('dispatching','waiting','uncertain')""", (state,result,row["marker"])).rowcount:
                 return False
-            # A completion notice contains no answer. Revocation also revokes access to a ready answer.
-            self.notice(secrets.token_hex(8), row["bot"], row["request_id"], row["chat_id"], state, row["grant_id"])
+            self.notice(secrets.token_hex(8), row["bot"], row["request_id"], row["chat_id"], state,
+                        row["grant_id"], result={"reply": result} if state == "ready" else None,
+                        task=row["marker"])
         return True
 
 
@@ -537,7 +551,8 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
             ident = hashlib.sha256(row["receipt"].encode()).hexdigest()[:16]
             with store.lock, store.db:
                 store.notice(ident, row["owner"], row["request_id"], binding.get("chat_id", ""),
-                             row["status"], binding["grant_id"])
+                             row["status"], binding["grant_id"], result=json.loads(row["result"]),
+                             task=row["call"])
             signal = news.pop(row["owner"], None)
             if signal:
                 signal.set()
@@ -549,8 +564,7 @@ def install(app, *, store, mailbox, news, require_auth, caller, reply, resolve, 
         if args.chat_id:
             files = await asyncio.to_thread(read_file, bot, bot_files.Read(
                 chat_id=args.chat_id, request_id=args.request_id), job)
-            if files["files"]:
-                result.update(files)
+            bot_files.attach(result, files["files"])
         return result
 
     async def dispatch(bot, tool, values):

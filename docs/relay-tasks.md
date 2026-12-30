@@ -53,5 +53,5 @@ python3 relay_client.py finish "$rid" cancelled --exit-code 130 --error '执行�
 
 - queued 且 delivery=pending 表示等待投递。submitted 表示已发出，等待执行方接单。心跳超过 300 秒或投递后一直未接单会标 stale，不会自动失败或重新派发。
 - 同目标按入队顺序处理。若投递瞬间断线，dispatching 或 uncertain 表示需要核对原窗格。为避免重复执行，系统不会自动重发。原执行方仍可凭 receipt 回写。
-- 终态为 succeeded、failed 或 cancelled。结束后自动进入原发起会话的回传流程，return_state 可查。外部机器人从 receive 收到编号通知后再调用 task_status。
+- 终态为 succeeded、failed 或 cancelled。结束后自动进入原发起会话的回传流程，return_state 可查。外部机器人领取信箱通知后直接读取完整 reply 或 error，旧通知缺正文时按原 chat_id 和 request_id 调用 task_status。文件回传见[外部机器人协议](bot-http.md)。
 - 新进程或新对话不会接收旧会话的回传。无有效回写时任务保持未结束，不从普通终端文字推断编译成功或失败。

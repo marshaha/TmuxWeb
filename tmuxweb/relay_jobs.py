@@ -224,8 +224,7 @@ class Store:
             return row[0] if row else None
 
     def notified(self, row):
-        # Atomic claim: only the caller that flips 0->1 may notify,
-        # so a restart/retry between notify and mark cannot duplicate.
+        # Acknowledge only after the mailbox commits its deterministic notice ID.
         with self.lock, self.db:
             return self.db.execute(
                 "UPDATE relay_jobs SET notified=1 WHERE call=? AND notified=0",
@@ -347,8 +346,8 @@ class Jobs:
                 rows = await asyncio.to_thread(self.store.schedule)
                 await asyncio.gather(*(self.process(row) for row in rows))
                 for row in self.store.notices():
-                    if self.store.notified(row):
-                        self.external.notify(row)
+                    self.external.notify(row)
+                    self.store.notified(row)
             except Exception:
                 LOG.exception("Relay scheduler failed")
             await asyncio.sleep(1)

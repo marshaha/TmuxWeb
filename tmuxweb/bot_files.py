@@ -63,6 +63,16 @@ def metadata(bot, scope, row):
                 urlencode(dict(chat_id=scope.chat_id,request_id=scope.request_id)))
 
 
+def attach(result, files):
+    """Only published blobs are claimable. Never interpret a result path as a file."""
+    if files:
+        result["files"] = files
+        digest = result.get("sha256")
+        matches = [f for f in files if not digest or f["sha256"] == digest]
+        if len(matches) == 1:
+            result["file_id"] = matches[0]["file_id"]
+
+
 class Files:
     def __init__(self, store):
         self.store = store
@@ -107,10 +117,12 @@ class Files:
                              (record["file_id"],grant,task,record["name"],record["size"],record["sha256"],
                               expires,record["notice"]))
             if notify:
-                event = dict(event="file_ready", **scope.model_dump(), file=metadata(bot,scope,record))
-                store.db.execute("""INSERT INTO ext_requests(id,bot,caller,sender,text,needs_reply,created,chat_id,request_id)
-                    VALUES(?,?,?,?,?,0,?,?,?)""", (record["notice"],bot,caller,sender,
-                    json.dumps(event,ensure_ascii=False),time.time(),scope.chat_id,scope.request_id))
+                event = dict(event="file_ready", **scope.model_dump(), file_id=record["file_id"],
+                             file=metadata(bot,scope,record))
+                store.db.execute("""INSERT INTO ext_requests
+                    (id,bot,caller,sender,text,needs_reply,created,chat_id,request_id,notice_grant)
+                    VALUES(?,?,?,?,?,0,?,?,?,?)""", (record["notice"],bot,caller,sender,
+                    json.dumps(event,ensure_ascii=False),time.time(),scope.chat_id,scope.request_id,grant))
                 if store.mailbox.link_offer:
                     store.mailbox.link_offer(record["notice"], bot, scope.chat_id)
             return record
@@ -119,9 +131,13 @@ class Files:
         grant, task, _ = binding
         with self.store.lock:
             self.store.check(bot)
-            return self.store.db.execute("""SELECT f.* FROM ext_files f JOIN ext_routes r ON r.grant_id=f.grant_id
-                WHERE r.bot=? AND f.grant_id=? AND f.task=? AND f.expires>? AND (?='' OR f.file_id=?)
-                ORDER BY f.rowid""",(bot["name"],grant,task,time.time(),ident,ident)).fetchall()
+            return self.rows(bot["name"], grant, task, ident)
+
+    def rows(self, name, grant, task, ident=""):
+        # Called under the mailbox lock, including when a completion is enqueued.
+        return self.store.db.execute("""SELECT f.* FROM ext_files f JOIN ext_routes r ON r.grant_id=f.grant_id
+            WHERE r.bot=? AND f.grant_id=? AND f.task=? AND f.expires>? AND (?='' OR f.file_id=?)
+            ORDER BY f.rowid""",(name,grant,task,time.time(),ident,ident)).fetchall()
 
 
 def install(app, store, news, caller, require_auth, resolve, limit):

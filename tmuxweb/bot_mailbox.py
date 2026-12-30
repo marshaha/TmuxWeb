@@ -53,7 +53,7 @@ ADDED = {"ext_bots": {"display_name": "TEXT NOT NULL DEFAULT ''", "notify_email"
                       "paused_email": "TEXT NOT NULL DEFAULT ''"},
          "ext_requests": {"link_sid": "TEXT NOT NULL DEFAULT ''", "chat_id": "TEXT NOT NULL DEFAULT ''", "request_id": "TEXT NOT NULL DEFAULT ''",
                           "claimed": "REAL NOT NULL DEFAULT 0", "claim_until": "REAL NOT NULL DEFAULT 0",
-                          "claim_token": "TEXT NOT NULL DEFAULT ''",
+                          "claim_token": "TEXT NOT NULL DEFAULT ''", "notice_grant": "TEXT NOT NULL DEFAULT ''",
                           "handoff": "TEXT NOT NULL DEFAULT ''", "notification_id": "TEXT NOT NULL DEFAULT ''",
                           "notify_due": "REAL NOT NULL DEFAULT 0", "notify_tries": "INTEGER NOT NULL DEFAULT 0",
                           "notified": "REAL NOT NULL DEFAULT 0", "notify_error": "TEXT NOT NULL DEFAULT ''"}}

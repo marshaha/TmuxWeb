@@ -31,7 +31,11 @@ def _mail(row):
 def _notice(row):
     # Only internally generated status notices. A progress message may share the
     # same request_id, and may itself have been claimed before the job finished.
-    if row["caller"] or row["sender"] or row["needs_reply"] or not row["text"].startswith("{"):
+    if row["caller"] or row["sender"] or row["needs_reply"]:
+        return None
+    if row["notice_grant"]:
+        return row["request_id"], row["chat_id"]
+    if not row["text"].startswith("{"):
         return None
     try:
         event = json.loads(row["text"])
@@ -55,7 +59,7 @@ def _records(mailbox, store, name, query):
             raise HTTPException(404, "没有这个外部机器人")
         since = max(bot[0], time.time() - bot_mailbox.KEEP)
         args = dict(bot=name, since=since, born=bot[0], q=query.search.strip().lower(), item=detail)
-        mail = mailbox.db.execute("""SELECT id,caller,sender,request_id,chat_id,needs_reply,created,
+        mail = mailbox.db.execute("""SELECT id,caller,sender,request_id,chat_id,needs_reply,created,notice_grant,
             delivered,answered,claimed,claim_until,handoff,notified,
             CASE WHEN :item='mail:'||id THEN text ELSE substr(text,1,512) END AS text,
             CASE WHEN :item='mail:'||id THEN reply ELSE '' END AS reply,
