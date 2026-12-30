@@ -221,6 +221,31 @@
   .ts-ext-preview{display:grid;gap:8px;border-radius:14px;padding:16px;margin-block:12px}
   .ts-ext-preview>div{justify-self:end;padding:9px 12px;border-radius:12px}
   .ts-ext[aria-busy=true] .ts-btn{opacity:.6}
+  /* Featured entry into the extension center: full-width, accent-tinted, still a plain button. */
+  .ts-ext-featured{display:flex;align-items:center;gap:12px;width:100%;box-sizing:border-box;text-align:start;
+    padding:14px;margin-bottom:12px;border-radius:15px;
+    border-color:color-mix(in srgb,var(--accent) 45%,var(--line));
+    background:linear-gradient(135deg,var(--ts-tint),var(--card) 72%)}
+  .ts-ext-featured:enabled:hover{border-color:var(--accent);
+    background:linear-gradient(135deg,color-mix(in srgb,var(--accent) 22%,var(--card)),var(--card) 72%)}
+  .ts-ext-featured-icon{width:44px;height:44px;flex:none;display:grid;place-items:center;border-radius:13px;
+    background:var(--accent);color:var(--on-accent,#fff);font-size:17px;font-weight:650}
+  .ts-ext-featured-main{flex:1;min-width:0;display:grid;gap:2px}
+  .ts-ext-featured-main strong{font-size:15px}
+  .ts-ext-featured-sub{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+  .ts-ext-featured .ts-go{color:var(--muted);width:9px;height:9px}
+  /* Category chips under the tabs; pressed state reuses the tab rule above. */
+  .ts-ext-cats{display:flex;flex-wrap:wrap;gap:5px;flex:1 1 100%}
+  .ts-ext-cats .ts-btn{flex:0 1 auto;min-height:34px;padding-inline:12px;border-radius:999px}
+  .ts-ext-group{margin:6px 2px 0;font:600 13px/1.4 system-ui;color:var(--muted)}
+  .ts-ext-group:first-child{margin-top:0}
+  /* Palette strip: validated color tokens as plain inline backgrounds, no theme CSS loaded. */
+  .ts-ext-palette{display:flex;height:10px;margin-top:10px;border:1px solid var(--line);
+    border-radius:6px;overflow:hidden}
+  .ts-ext-palette>span{flex:1;min-width:0}
+  .ts-ext-featured .ts-ext-palette{width:min(168px,100%);height:12px;margin-top:8px;gap:4px;
+    border:0;overflow:visible}
+  .ts-ext-featured .ts-ext-palette>span{border:1px solid var(--line);border-radius:4px}
   #ts-themes .ts-theme{min-width:0;white-space:normal;overflow-wrap:anywhere}
   #ts-themes .ts-theme span:last-child{min-width:0}
   /* plugin manager */
@@ -577,7 +602,15 @@
         <p class="ts-hint" id="ts-tunnel-tailnet"></p>
       </section>
       <section class="ts-panel" id="ts-plugin-panel" aria-labelledby="ts-plugin-toggle" hidden>
-        <button type="button" class="ts-btn" id="ts-extensions">扩展中心 ›</button>
+        <button type="button" class="ts-btn ts-ext-featured" id="ts-extensions">
+          <span class="ts-ext-featured-icon" aria-hidden="true">Aa</span>
+          <span class="ts-ext-featured-main">
+            <strong>扩展中心</strong>
+            <span class="ts-ext-featured-sub">主题 · 动作 · 分类浏览</span>
+            <span class="ts-ext-palette" aria-hidden="true"><span style="background:linear-gradient(90deg,#101B1A 50%,#84E3C2 50%)"></span><span style="background:linear-gradient(90deg,#FFFFFF 50%,#09549C 50%)"></span><span style="background:linear-gradient(90deg,#0D1420 50%,#8FC1FF 50%)"></span><span style="background:linear-gradient(90deg,#FFF7F9 50%,#A4134F 50%)"></span></span>
+          </span>
+          <span class="ts-go" aria-hidden="true"></span>
+        </button>
         <div class="ts-summary" id="ts-plugins-count"></div>
         <div class="ts-plugins" id="ts-plugins"><p class="ts-hint">读取中…</p></div>
       </section>
@@ -1423,7 +1456,10 @@
   // Extensions share the existing Settings navigation and never supply DOM or styles.
   function extensionsView(root) {
     const path='/api/extensions/v1/';
-    let data, selected='发现', pending=false, alive=true;
+    let data, selected='发现', category='全部', pending=false, alive=true;
+    // Categories are derived, never stored: kind splits actions from themes, theme.base splits dark/light.
+    const categories=['全部','深色主题','浅色主题','动作'];
+    const categoryOf=m=>m.kind==='actions'||!m.theme?'动作':m.theme.base==='dark'?'深色主题':'浅色主题';
     root.className='ts-ext';
     root.addEventListener('settings-close',()=>{alive=false;});
     const add=(to,tag,cls,text)=>{
@@ -1477,8 +1513,15 @@
       }
       const title=add(head,'div','ts-plugin-main');
       add(title,'strong','',m.name);
-      add(title,'div','ts-hint',[source[row.source],m.version,row.current?(row.enabled?'已启用':'已停用'):''].filter(Boolean).join(' · '));
+      add(title,'div','ts-hint',[source[row.source],categoryOf(m),m.version,row.current?(row.enabled?'已启用':'已停用'):''].filter(Boolean).join(' · '));
       add(section,'p','ts-hint',m.description);
+      if(!detail&&m.theme&&row.colors){
+        // Palette strip from the already-validated tokens; detail keeps the larger preview below.
+        const palette=add(section,'div','ts-ext-palette');
+        palette.setAttribute('aria-hidden','true');
+        for(const token of ['page','sidebar','bubble','accent'])
+          add(palette,'span','').style.backgroundColor=row.colors[token];
+      }
       if(detail){
         if(row.colors){
           const preview=add(section,'div','ts-ext-preview'), c=row.colors;
@@ -1578,16 +1621,33 @@
         });
         return;
       }
+      const chips=add(toolbar,'div','ts-ext-cats');
+      chips.setAttribute('role','group');
+      chips.setAttribute('aria-label','扩展分类');
+      for(const name of categories){
+        const chip=button(chips,name,()=>{
+          category=name;
+          for(const other of chips.children)other.setAttribute('aria-pressed',String(other.textContent===name));
+          show();
+        });
+        chip.setAttribute('aria-pressed',String(category===name));
+      }
       const search=add(toolbar,'input','ts-ext-search');
       search.type='search';search.placeholder='搜索名称、说明或 ID';search.setAttribute('aria-label','搜索扩展');
       function show(){
         body.replaceChildren();
         const terms=search.value.toLowerCase().split(/\s+/);
-        for(const row of data.packages){
-          const m=row.manifest, text=[m.name,m.id,m.description,m.theme?'主题':'动作'].join(' ').toLowerCase();
-          if(!terms.every(v=>text.includes(v)))continue;
-          if(selected==='更新'&&!row.update || selected==='已安装'&&!row.current)continue;
-          const controls=summary(row);
+        const visible=data.packages.filter(row=>{
+          const m=row.manifest, cat=categoryOf(m);
+          const alias=cat==='动作'?'actions':cat==='深色主题'?'dark 主题':'light 主题';
+          const text=[m.name,m.id,m.description,cat,alias].join(' ').toLowerCase();
+          if(!terms.every(v=>text.includes(v)))return false;
+          if(category!=='全部'&&cat!==category)return false;
+          if(selected==='更新'&&!row.update || selected==='已安装'&&!row.current)return false;
+          return true;
+        });
+        function card(row){
+          const m=row.manifest, controls=summary(row);
           if(!row.current || row.update)button(controls,row.update?'更新至 '+row.latest:'预览安装',
             ()=>plan({id:m.id,version:row.latest}),true);
           if(row.current){
@@ -1597,7 +1657,15 @@
             button(controls,'卸载',()=>confirmChange(row,'uninstall'));
           }
         }
-        if(!body.children.length)add(body,'p','ts-hint',search.value?'没有匹配的扩展':selected==='更新'?'已是最新版本':'暂无已安装扩展');
+        if(selected==='发现'&&category==='全部'){
+          for(const name of categories.slice(1)){
+            const group=visible.filter(row=>categoryOf(row.manifest)===name);
+            if(!group.length)continue;
+            add(body,'h3','ts-ext-group',name+'（'+group.length+'）');
+            group.forEach(card);
+          }
+        }else visible.forEach(card);
+        if(!body.children.length)add(body,'p','ts-hint',search.value||category!=='全部'?'没有匹配的扩展':selected==='更新'?'已是最新版本':'暂无已安装扩展');
       }
       search.oninput=show;
       show();
