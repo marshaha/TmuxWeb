@@ -9,7 +9,7 @@ iOS `clients/ios/TmuxWeb/Views/RootView.swift`。
 
 | 项 | Web | iOS | 状态 |
 |---|---|---|---|
-| 视图切换 | 主机 / 项目 / Bot 三段 | 同三段 segmented，持久化 | ✅ |
+| 视图切换 | 主机 / 项目 / Bot / 聊天室 / 最近 / 待办（Host\|Project\|Bot\|聊天室\|Recent\|Inbox） | 主机 / 项目 / Bot / 聊天室 / 最近五段 segmented（GroupMode case 重排、rawValue 中文标签持久化不变），底部栏无障碍标签同步 | 🔧 |
 | 列表密度 | 行高 32px、行距 1px、紧凑树 | `.plain` + minRowHeight 30 + 紧凑 insets（原 insetGrouped 大卡片） | 🔧 |
 | 树层级 | host → session → window → pane，单 pane window 摊平 | 同 | ✅ |
 | 缩进 | session 10px、window 13px、pane 内缩 | leading 10 / 13 / 21 | 🔧 |
@@ -54,7 +54,21 @@ iOS `clients/ios/TmuxWeb/Views/RootView.swift`。
 | 零 chat 的 bot | catalog 渲染，可见 | catalog 补行可见 | 🔧 |
 | Bot 管理入口 | panel 内管理（新建/文档/工具/分享/删除） | Bot 段头「管理」进 BotsView | 🔧 |
 | 新建 chat | name=chat、agent=catalog、chat_id 失败重试复用 | 同；chat_id 单槽 pending（成功/换 bot 清除，无窗格响应也算失败保留），失败横幅带「重试」 | 🔧 |
-| 主机/项目模式 bot 可见性 | 树含 bot session，Bot 独立 panel | Bot 只在 Bot 段（用户定的三段形态） | ⚠️ 形态差异，保留 |
+| 主机/项目模式 bot 可见性 | 树含 bot session，Bot 独立 panel | Bot 只在 Bot 段（用户定的分段形态） | ⚠️ 形态差异，保留 |
+
+## 聊天室
+
+| 项 | Web | iOS | 状态 |
+|---|---|---|---|
+| 分段位置 | Bot 与最近之间（Host\|Project\|Bot\|聊天室\|Recent\|Inbox） | GroupMode 顺序 主机/项目/Bot/聊天室/最近（rawValue 不变），listSections 显式 .room 分支（不落项目段）；reveal 展开 `rooms`/`room:<id>` 不依赖段序 | 🔧 |
+| 房间列表 | 房间行 + 新建 | collapseHeader「聊天室」段 + 新建按钮；行 = 头像首字 + 名 + 成员数/topic/已暂停 meta + 相对时间，选中 accent 底；展开 key `room:<id>` 显示 topic/项目/成员/消息 seq + 进入按钮；行数预算 cappedCount + 展开更多；搜索按名/topic/项目多词 AND | 🔧 |
+| 打开房间 | 群聊面 | 拼接画布原地换入（currentRoom，与 pane/chat 互斥），不弹 sheet，左滑回侧栏与 pane 一致；冷启动 lastSurfaceKind=room 恢复；列表页 push | 🔧 |
+| 消息流 | 群消息 + sender 名 + system 样式 | 实色气泡（自己 accent 右、他人 secondary 左 + sender 名/头像、system 居中胶囊）、Markdown 正文、回复引用行、长按回复/@/复制；Equatable 行 + 行数上限 300 | 🔧 |
+| 发送/轮询 | composer + 增量拉取；默认 explicit mentions（无 @ 静默 note、@all owner） | composer 焦点状态机复用（ChatComposerModel 隔离草稿、FocusCoverState、侧栏开合 resign/restore）；状态标签明示「@成员唤醒，无 @ 为静默记录」/将唤醒名单，@ 候选 chips 含 @all；client_msg_id 发送、失败同 id 重试；after_seq 增量轮询仅房间打开且前台时（3s，roster 15s），投递未 settle 时从最旧未 settle 行前重读，无变化不写状态 | 🔧 |
+| 暂停/投递/Grant | agent_paused 横幅+恢复、deliveries 聚合+owner retry/skip、grant 签发/列表/吊销 | 群聊面顶部暂停横幅 + owner 恢复按钮（POST pause），设置里也可暂停/恢复；消息行投递聚合（已投递 x/y·等待/不确定/失败），uncertain/failed 行 owner 重试/跳过（resolve，member_ref 编码）；成员行签发 grant，token 一次显示可复制、关闭清除，文案 TMUXWEB_ROOM_GRANT 重连 MCP 不粘聊天，列表/吊销容错明示 | 🔧 |
+| 成员管理 | 列表/手动添加/移除/新建 harness；Phase1 仅 live harness panes（含 Bot chats） | 成员 sheet：列表（kind/role/state 点）+ 移出（echo member_ref）；添加成员搜索筛选只列 live panes/Bot Chat（target=pane id，无 ext bot、无 muse/dsh chat、无 `bot:<host>/<id>`）；新建 harness 复用新建会话 agent 目录（host+agent picker）走 create-harness REST | 🔧 |
+| 房间设置 | 改名/mention_only/暂停/归档 | 改名/topic/仅@唤醒 Toggle（默认开，PATCH settings 全量回传保留未知键）+ 暂停/恢复唤醒；归档二次确认走 DELETE，归档后回侧栏；分享面无聊天室入口 | 🔧 |
+| 数据新鲜度 | — | OfflineCache rooms 槽首绘；loadAux 仅聊天室段显示时拉 + 切入时拉，赋值前 Equatable 比较 | 🔧 |
 
 ## 最近 / 收藏
 
@@ -114,7 +128,7 @@ iOS `clients/ios/TmuxWeb/Views/RootView.swift`。
 
 | 项 | Web | iOS | 状态 |
 |---|---|---|---|
-| 同一侧边栏滑入 | 移动端同一 DOM | 抽屉即 PaneListView embedded 模式（同一棵树：搜索/三段/最近/收藏/tabs），inline 标题+关闭，点 pane 回调原地切换并关抽屉；Bot 管理/DSH/…菜单在抽屉内 push | 🔧 |
+| 同一侧边栏滑入 | 移动端同一 DOM | 抽屉即 PaneListView embedded 模式（同一棵树：搜索/五段/最近/收藏/tabs），inline 标题+关闭，点 pane 回调原地切换并关抽屉；Bot 管理/DSH/…菜单在抽屉内 push | 🔧 |
 | 抽屉数据新鲜度 | 实时 | 打开即刷新 + 20s hosts/9s 状态轮询（与列表页同节奏），关闭取消；与列表页同开时两份轮询并行 | 🔧 |
 
 ## 仍差汇总（下一轮候选）
