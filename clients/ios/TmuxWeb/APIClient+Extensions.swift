@@ -169,7 +169,11 @@ private struct ExtAudit: Decodable { var items: [ExtAuditItem] }
 
 extension APIClient {
 
-    func extRequest(_ op: String, method: String = "GET",
+    // NOT extRequest: that name is the generic path builder in
+    // APIClient+Files.swift; a same-named overload here hijacked
+    // single-argument calls (muse accounts, hosts agents, ...)
+    // and prefixed them with /api/extensions/v1/ -> 404 (0.222.1).
+    func extCenterRequest(_ op: String, method: String = "GET",
                             rawBody: Data? = nil,
                             revision: Int? = nil) throws -> URLRequest {
         var req = try twRequest("/api/extensions/v1/\(op)",
@@ -196,13 +200,13 @@ extension APIClient {
     }
 
     func extensionsInstalled() async throws -> ExtInstalled {
-        try await twSend(try extRequest("installed"))
+        try await twSend(try extCenterRequest("installed"))
     }
 
     /// Preview installing a catalog version (Web 预览安装/更新至).
     func extensionPlan(id: String, version: String,
                        revision: Int) async throws -> ExtPlan {
-        try await twSend(try extRequest(
+        try await twSend(try extCenterRequest(
             "plan", method: "POST",
             rawBody: try extJSON(["id": id, "version": version]),
             revision: revision))
@@ -214,12 +218,12 @@ extension APIClient {
         var body = Data("{\"manifest\":".utf8)
         body.append(manifestRaw)
         body.append(Data("}".utf8))
-        return try await twSend(try extRequest(
+        return try await twSend(try extCenterRequest(
             "plan", method: "POST", rawBody: body, revision: revision))
     }
 
     func extensionApply(plan: ExtPlan) async throws -> ExtChange {
-        try await twSend(try extRequest(
+        try await twSend(try extCenterRequest(
             "apply", method: "POST",
             rawBody: try extJSON(["planId": plan.planId]),
             revision: plan.revision))
@@ -230,7 +234,7 @@ extension APIClient {
                          revision: Int) async throws -> ExtChange {
         let segment = id.addingPercentEncoding(
             withAllowedCharacters: .alphanumerics) ?? id
-        return try await twSend(try extRequest(
+        return try await twSend(try extCenterRequest(
             "\(segment)/\(op)", method: "POST",
             rawBody: try extJSON([:]), revision: revision))
     }
@@ -238,20 +242,20 @@ extension APIClient {
     /// Import a signed catalog index file (开发者 → 导入签名目录).
     func extensionImportIndex(raw: Data,
                               revision: Int) async throws -> ExtChange {
-        try await twSend(try extRequest(
+        try await twSend(try extCenterRequest(
             "index", method: "POST", rawBody: raw,
             revision: revision))
     }
 
     /// Sync the admin-configured online catalog (更新 tab).
     func extensionSync(revision: Int) async throws -> ExtChange {
-        try await twSend(try extRequest(
+        try await twSend(try extCenterRequest(
             "sync", method: "POST", rawBody: try extJSON([:]),
             revision: revision))
     }
 
     func extensionsAudit() async throws -> [ExtAuditItem] {
-        let resp: ExtAudit = try await twSend(try extRequest("audit"))
+        let resp: ExtAudit = try await twSend(try extCenterRequest("audit"))
         return resp.items
     }
 }
@@ -273,7 +277,7 @@ final class ExtensionActionsStore: ObservableObject {
 
     func refresh(api: APIClient) async {
         if let catalog: ExtCatalog = try? await api.twSend(
-            try api.extRequest("catalog")) {
+            try api.extCenterRequest("catalog")) {
             let on = (catalog.actions ?? []).contains {
                 $0.command == "composer.quote"
             }

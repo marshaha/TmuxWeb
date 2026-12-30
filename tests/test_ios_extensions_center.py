@@ -31,15 +31,32 @@ class ExtensionsCenterContractTest(unittest.TestCase):
         for marker in ('"/api/extensions/v1/\\(op)"',
                        '"Idempotency-Key"',
                        '"If-Match"',
-                       'extRequest("installed")',
-                       'extRequest(\n            "plan"',
+                       'extCenterRequest("installed")',
+                       'extCenterRequest(\n            "plan"',
                        '"apply"',
                        '"\\(segment)/\\(op)"',
                        '"index"',
                        '"sync"',
-                       'extRequest("audit")',
+                       'extCenterRequest("audit")',
                        "composer.quote"):
             self.assertIn(marker, api)
+
+    def test_no_extrequest_overload_hijack(self):
+        # Regression (0.222.1): extCenterRequest was named
+        # extRequest, same as the generic path builder in
+        # APIClient+Files.swift. Single-argument calls such as
+        # extRequest("/api/muse/accounts") resolved to the
+        # extension-center overload and were prefixed with
+        # /api/extensions/v1/ -> 404 (Muse headless toggle
+        # reload, hosts agents, models, skills, ...).
+        defs = []
+        for swift in IOS.rglob("*.swift"):
+            if "func extRequest(" in swift.read_text():
+                defs.append(swift.name)
+        self.assertEqual(defs, ["APIClient+Files.swift"])
+        api = (IOS / "APIClient+Extensions.swift").read_text()
+        self.assertIn("func extCenterRequest(", api)
+        self.assertNotIn("func extRequest(", api)
 
     def test_view_and_entry(self):
         admin = (IOS / "Views/AdminView.swift").read_text()
