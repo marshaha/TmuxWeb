@@ -74,7 +74,7 @@ def main():
                     expect(sidebar.locator('[data-section="project/无关项目"]')).to_have_count(0)
                     expect(sidebar.locator("#pane-search")).to_be_hidden()
                     expect(sidebar.locator('.project-tools [aria-pressed=true]')).to_have_count(1)
-                    assert sidebar.locator(".project-tools > *").evaluate_all("""els=>els.length===5 &&
+                    assert sidebar.locator(".project-tools > *").evaluate_all("""els=>els.length===6 &&
                         els.every(e=>e.scrollWidth<=e.clientWidth+1 && e.scrollHeight<=e.clientHeight+1 &&
                         Math.abs(e.getBoundingClientRect().top-els[0].getBoundingClientRect().top)<1)""")
                     assert sidebar.locator(".recent-row button").evaluate_all("els=>els.every(e=>e.scrollWidth<=e.clientWidth+1)")

@@ -154,8 +154,9 @@
     if (projectView !== on) expandNewProjects = false;
     projectView = on;
     try { localStorage.setItem('tw-project-view', on ? '1' : '0'); } catch {}
-    $('host-view').setAttribute('aria-pressed', String(!on && $('bot-panel').hidden));
-    $('project-view').setAttribute('aria-pressed', String(on && $('bot-panel').hidden));
+    const browsingOther = !$('bot-panel').hidden || $('room-panel')?.hidden === false;
+    $('host-view').setAttribute('aria-pressed', String(!on && !browsingOther));
+    $('project-view').setAttribute('aria-pressed', String(on && !browsingOther));
     $('project-management').hidden = !on;
     if (on && !projects) loadProjects();
     renderTree();

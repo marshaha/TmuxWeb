@@ -324,6 +324,8 @@ SIDEBAR_ASSETS["js"] += b";\n" + (WEB_DIR / "assets" / "search-query.js").read_b
     b'"__HAN_GROUPS__"', json.dumps(" ".join(search_query.HAN_GROUPS), ensure_ascii=False).encode()
 )
 SIDEBAR_ASSETS["js"] += b";\n" + (WEB_DIR / "assets" / "sidebar-bots.js").read_bytes()
+SIDEBAR_ASSETS["js"] += b";\n" + (WEB_DIR / "assets" / "sidebar-rooms.js").read_bytes()
+SIDEBAR_ASSETS["css"] += b"\n" + (WEB_DIR / "assets" / "sidebar-rooms.css").read_bytes()
 SIDEBAR_ASSETS["js"] += b";\n" + (WEB_DIR / "assets" / "workspace-jump.js").read_bytes()
 WORKSPACE_JUMP_HTML = (WEB_DIR / "workspace-jump.html").read_text(encoding="utf-8")
 SIDEBAR_HASHES = {kind: hashlib.sha1(content).hexdigest()[:12] for kind, content in SIDEBAR_ASSETS.items()}

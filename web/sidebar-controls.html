@@ -14,6 +14,7 @@
       <button type="button" id="host-view" title="主机视图" aria-pressed="true"><svg class="ico" aria-hidden="true"><use href="#i-server"/></svg><span>主机</span></button>
       <button type="button" id="project-view" title="项目视图" aria-pressed="false"><svg class="ico" aria-hidden="true"><use href="#i-folder"/></svg><span>项目</span></button>
       <button type="button" id="bot-view" title="Bot 视图" aria-pressed="false"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="6" width="18" height="14" rx="4"/><path d="M12 2v4M8 11v3m8-3v3"/></svg><span>Bot</span></button>
+      <button type="button" id="room-view" title="聊天室" aria-controls="room-panel" aria-pressed="false"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.5 0-3-.4-4.2-1.1L3 20l1.1-5.3A8.5 8.5 0 1 1 21 11.5z"/><path d="M8.5 10.5h.01M12.5 10.5h.01M16.5 10.5h.01"/></svg><span>聊天室</span></button>
       <button type="button" id="recent-view" title="最近访问和已固定的会话" aria-controls="recent-block" aria-pressed="false"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></svg><span>最近</span></button>
       <!--INBOX-->
     </div>
@@ -28,6 +29,20 @@
     <div id="bot-activity-rows"></div>
   </div>
   <div id="bot-list"></div><p id="bot-status" role="status"></p>
+</section>
+
+<section id="room-panel" aria-label="聊天室" hidden>
+  <div class="room-panel-head">
+    <button type="button" id="room-new">＋ 新建聊天室</button>
+    <button type="button" id="room-refresh" title="刷新聊天室列表" aria-label="刷新聊天室列表">刷新</button>
+  </div>
+  <form id="room-create" hidden>
+    <label>名称<input id="room-create-name" maxlength="80" autocomplete="off" required placeholder="例如：方案讨论"></label>
+    <label>主题（可选）<input id="room-create-topic" maxlength="200" autocomplete="off" placeholder="这个房间聊什么"></label>
+    <p id="room-create-status" role="status"></p>
+    <div class="room-form-actions"><button type="button" id="room-create-cancel">取消</button><button type="submit" id="room-create-submit">创建并打开</button></div>
+  </form>
+  <div id="room-list"></div><p id="room-status" role="status"></p>
 </section>
 <dialog id="bot-manager" aria-labelledby="bot-manager-title">
   <header><h2 id="bot-manager-title">Bot 管理</h2><button type="button" id="bot-manager-close" aria-label="关闭 Bot 管理">×</button></header>
