@@ -44,6 +44,7 @@ window.TmuxHandoff = {setup({api,selected,targets,searchPanes,openTarget,closeMe
       signature=next;
       select.replaceChildren(...options.map(([value,text])=>new Option(text,value)));
       if(previous&&matches.has(previous))select.value=previous;
+      else if(options[0][0])select.value=options[0][0]; // listbox has no implicit first selection
       if(previous!==select.value)changed();
     }
     function filter(){
