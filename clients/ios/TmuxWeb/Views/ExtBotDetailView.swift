@@ -20,6 +20,7 @@ struct ExtBotDetailView: View {
     @State private var editingName = false
     @FocusState private var nameFocused: Bool
     @State private var email = ""
+    @State private var useEmail = false
     @State private var requests: [ExtBotRequestRow] = []
     @State private var requestsLoaded = false
     @State private var busy = false
@@ -38,7 +39,8 @@ struct ExtBotDetailView: View {
         self.api = api
         _bot = State(initialValue: bot)
         _alias = State(initialValue: bot.displayName ?? "")
-        _email = State(initialValue: bot.notifyEmail ?? "")
+        _useEmail = State(initialValue: bot.notifyEmail?.isEmpty == false)
+        _email = State(initialValue: bot.notifyEmail?.isEmpty == false ? (bot.notifyEmail ?? "") : (bot.pausedEmail ?? ""))
         self.onChanged = onChanged
         self.onDeleted = onDeleted
         self.onBusyChanged = onBusyChanged
@@ -126,41 +128,51 @@ struct ExtBotDetailView: View {
                      + "编号、信箱、Relay 权限和 Webhook 签名密钥不变。")
             }
             Section {
-                TextField("通知邮箱（留空则不发邮件）", text: $email)
-                    .keyboardType(.emailAddress)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                if !emailValid {
-                    Text("邮箱格式不对").font(.caption).foregroundStyle(.red)
-                }
-                if let notifyError = bot.notifyError, !notifyError.isEmpty {
-                    Text(notifyError).font(.caption).foregroundStyle(.red)
-                } else if let notified = stamp(bot.notified) {
-                    Text("上次发出：\(notified)")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Button("保存通知邮箱") { Task { await saveEmail() } }
-                    .disabled(busy || !emailChanged || !emailValid)
-                if !(bot.notifyEmail ?? "").isEmpty {
-                    Button("测试通知") { Task { await testNotice() } }
-                        .disabled(busy)
-                    if (bot.notified ?? 0) > 0 {
-                        Button("重发上次通知") {
-                            Task { await renotify(id: "") }
+                Toggle("邮件通知", isOn: Binding(get: { useEmail }, set: { enabled in
+                    if !enabled && bot.notifyEmail?.isEmpty == false {
+                        Task { await saveEmail(pause: true) }
+                    } else {
+                        useEmail = enabled
+                    }
+                })).disabled(busy)
+                if useEmail {
+                    TextField("通知邮箱", text: $email)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if !emailValid {
+                        Text("邮箱格式不对").font(.caption).foregroundStyle(.red)
+                    }
+                    if let notifyError = bot.notifyError, !notifyError.isEmpty {
+                        Text(notifyError).font(.caption).foregroundStyle(.red)
+                    } else if let notified = stamp(bot.notified) {
+                        Text("上次发出：\(notified)")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button("保存通知邮箱") { Task { await saveEmail() } }
+                        .disabled(busy || !emailChanged || !emailValid)
+                    if !(bot.notifyEmail ?? "").isEmpty {
+                        Button("测试通知") { Task { await testNotice() } }
+                            .disabled(busy)
+                        if (bot.notified ?? 0) > 0 {
+                            Button("重发上次通知") {
+                                Task { await renotify(id: "") }
+                            }
+                            .disabled(busy)
                         }
-                        .disabled(busy)
+                    }
+                    NavigationLink {
+                        ExtBotMailConfigView(api: api)
+                    } label: {
+                        Label("发信邮箱配置", systemImage: "envelope")
                     }
                 }
-                NavigationLink {
-                    ExtBotMailConfigView(api: api)
-                } label: {
-                    Label("发信邮箱配置", systemImage: "envelope")
-                }
-            } header: {
-                Text("邮件通知")
             } footer: {
-                Text("重发上次通知把最近一条请求的通知邮件原样再发一次，"
-                     + "用来检查机器人不会重复处理。")
+                if useEmail {
+                    Text(bot.notifyEmail?.isEmpty == false
+                         ? "关闭后保留地址，清空并保存可移除。"
+                         : "保存后启用，仅发送请求编号。")
+                }
             }
             Section {
                 if requests.isEmpty {
@@ -330,8 +342,11 @@ struct ExtBotDetailView: View {
             return false
         }
         if alias == (bot.displayName ?? "") { alias = fresh.displayName ?? "" }
+        if !useEmail || !emailChanged {
+            useEmail = fresh.notifyEmail?.isEmpty == false
+            email = useEmail ? (fresh.notifyEmail ?? "") : (fresh.pausedEmail ?? "")
+        }
         bot = fresh
-        if !emailChanged { email = fresh.notifyEmail ?? "" }
         return true
     }
 
@@ -464,15 +479,17 @@ struct ExtBotDetailView: View {
         } catch { self.error = error.localizedDescription }
     }
 
-    private func saveEmail() async {
+    private func saveEmail(pause: Bool = false) async {
         busy = true
         defer { busy = false }
         do {
             let saved = try await api.setExtBotNotifyEmail(
                 name: bot.name,
-                email: email.trimmingCharacters(in: .whitespaces))
+                email: pause ? "" : email.trimmingCharacters(in: .whitespaces), pause: pause)
+            bot.pausedEmail = pause ? bot.notifyEmail : nil
             bot.notifyEmail = saved
-            email = saved
+            useEmail = !saved.isEmpty
+            email = pause ? (bot.pausedEmail ?? "") : saved
             notice = saved.isEmpty ? "已关闭邮件通知" : "已设置通知邮箱"
             error = nil
             onChanged()

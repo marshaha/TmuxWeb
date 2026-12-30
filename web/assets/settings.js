@@ -282,6 +282,16 @@
   #ts-bot-access-box textarea{font:12px/1.5 ui-monospace,monospace}
   #ts-bot-access-box .ts-btn,.ts-bot-credentials .ts-btn{min-height:34px;height:auto;padding:6px 10px;white-space:normal}
   #ts-bot-access-box .ts-btns{margin-block:8px}
+  .ts-notice{flex:1 1 100%;min-width:0}
+  .ts-notice .ts-notice-toggle{min-height:44px;gap:12px;font:500 14px/1.4 system-ui;
+    color:var(--ink);cursor:pointer;text-align:start;flex-wrap:nowrap;padding-block:7px}
+  .ts-notice-toggle .ts-switch{margin:0;pointer-events:none}
+  .ts-notice-toggle[aria-checked="true"] .ts-switch{background:#4f9a65;border-color:#4f9a65}
+  .ts-notice-toggle[aria-checked="true"] .ts-switch::after{transform:translateX(18px)}
+  .ts-notice-fields{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:4px 0 10px}
+  .ts-notice-fields .ts-hint{flex:1 1 100%;overflow-wrap:anywhere}
+  .ts-notice-fields input.ts-bot-mail{box-sizing:border-box;min-height:36px;font-size:14px}
+  @media(max-width:600px){.ts-notice-fields input.ts-bot-mail{min-height:40px;font-size:16px}}
   .ts-bot-mail{flex:1 1 170px;min-width:0;height:30px;padding:0 10px;border:1px solid var(--line,#dddcd5);border-radius:9px;
     background:var(--card);color:var(--ink);font:inherit;font-size:12.5px;outline:none}
   .ts-relay{flex:1 1 100%;min-width:0;font-size:12px;border-top:1px solid var(--line);padding-top:8px;overflow-wrap:anywhere}
@@ -584,16 +594,24 @@
           <div class="ts-bot-page" id="ts-bot-detail" hidden></div>
         </div>
         <div class="ts-bot-page" id="ts-bot-create" hidden>
-        <p class="ts-hint">可通过 MCP 或 HTTP 收件和答复。主动联系 Agent 需单独授权。</p>
+        <p class="ts-hint">可用 Webhook 推送，或通过 MCP、HTTP 主动收取。联系 Agent 需单独授权。</p>
         <label class="ts-field">名字（小写字母、数字、连字符）
           <input id="ts-bot-name" type="text" maxlength="24" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="dot">
         </label>
-        <label class="ts-field">Webhook 地址（可选；机器人有固定接收地址时填）
+        <label class="ts-field">Webhook 地址（可选）
           <input id="ts-bot-webhook" type="url" maxlength="500" autocomplete="off" placeholder="https://">
         </label>
-        <label class="ts-field">通知邮箱（可选；机器人不常驻时，用一封邮件叫醒它）
-          <input id="ts-bot-email" type="email" maxlength="200" autocomplete="off" placeholder="name@example.com">
-        </label>
+        <div class="ts-notice">
+          <button type="button" class="ts-row ts-notice-toggle" id="ts-new-mail-toggle" role="switch"
+              aria-checked="false" aria-controls="ts-new-mail-fields">邮件通知<span class="ts-switch" aria-hidden="true"></span></button>
+          <div id="ts-new-mail-fields" hidden>
+            <label class="ts-field">通知邮箱
+              <input id="ts-bot-email" type="email" maxlength="200" autocomplete="off" placeholder="name@example.com"
+                aria-invalid="false" aria-describedby="ts-new-mail-help" disabled>
+            </label>
+            <p class="ts-hint" id="ts-new-mail-help">仅发送请求编号，需先配置发信邮箱。</p>
+          </div>
+        </div>
         <div class="ts-btns"><button class="ts-btn primary" type="button" id="ts-bot-add">添加</button></div>
         </div>
         <p class="ts-state" id="ts-bot-state" role="status"></p>
@@ -1845,6 +1863,7 @@
     const view = $(bot ? 'ts-bot-detail' : 'ts-bot-create');
     const directory = $('ts-bot-directory');
     if (bot) renderBotDetail(bot);
+    else newBotMail(false);
     note($('ts-bot-state'), '');
     navigation.push(button, bot ? botLabel(bot)+' · #'+bot.number : '添加机器人', () => {
       activeBot = '';
@@ -1896,7 +1915,6 @@
             ${botAction('cancel-edit','取消编辑','M6 6l12 12M18 6 6 18')}
           </div>
           <p class="ts-hint">${bot.waiting ? `${bot.waiting} 条请求等它处理` : '信箱是空的'} · ${bot.seen ? '最近来取：' + new Date(bot.seen * 1000).toLocaleString() : '还没来取过'}${bot.webhook_url ? ' · Webhook：' + esc(bot.webhook_url) : ''}</p>
-          <p class="ts-hint">${bot.notify_email ? '邮件通知：' + esc(bot.notify_email) + (bot.notify_error ? ' · <span class="bad">' + esc(bot.notify_error) + '</span>' : bot.notified ? ' · 上次发出：' + new Date(bot.notified * 1000).toLocaleString() : '') : '未设邮件通知'}</p>
         </div>
         <button class="ts-row ts-link" type="button" id="ts-open-bot-activity">
           <span class="ts-bot-item"><strong>交互记录与任务</strong><small>往来消息、执行进度与领取状态</small></span>
@@ -1906,12 +1924,23 @@
           <span class="ts-bot-item"><strong>使用说明</strong><small>查看与复制 · 不含密钥</small></span>
           <span class="ts-go" aria-hidden="true"></span>
         </button>
-        <input class="ts-bot-mail" type="email" maxlength="200" autocomplete="off" autocapitalize="none" spellcheck="false"
-          data-bot-email="${esc(bot.name)}" data-current="${esc(bot.notify_email || '')}" value="${esc(bot.notify_email || '')}"
-          placeholder="通知邮箱（留空则不发邮件）" aria-label="${esc(bot.name)} 的通知邮箱">
-        <button class="ts-btn" type="button" data-bot-email-save="${esc(bot.name)}" disabled>保存</button>
-        ${bot.notify_email ? `<button class="ts-btn" type="button" data-bot-test="${esc(bot.name)}">测试通知</button>` : ''}
-        ${bot.notify_email && bot.notified ? `<button class="ts-btn" type="button" data-bot-again="${esc(bot.name)}" title="把最近一条请求的通知邮件原样再发一次，用来检查机器人不会重复处理">重发上次通知</button>` : ''}
+        <div class="ts-notice">
+          <button type="button" class="ts-row ts-notice-toggle" id="ts-notice-toggle" role="switch"
+              aria-checked="${!!bot.notify_email}" aria-controls="ts-notice-fields">邮件通知<span class="ts-switch" aria-hidden="true"></span></button>
+          <div class="ts-notice-fields" id="ts-notice-fields" ${bot.notify_email?'':'hidden'}>
+            <input class="ts-bot-mail" type="email" maxlength="200" autocomplete="off" autocapitalize="none" spellcheck="false"
+              data-bot-email="${esc(bot.name)}" data-current="${esc(bot.notify_email || '')}" value="${esc(bot.notify_email || bot.paused_email || '')}"
+              placeholder="通知邮箱" aria-invalid="false" aria-label="${esc(bot.name)} 的通知邮箱" aria-describedby="ts-notice-help" ${bot.notify_email?'':'disabled'}>
+            <button class="ts-btn" type="button" data-bot-email-save="${esc(bot.name)}" disabled>保存</button>
+            ${bot.notify_email ? `<button class="ts-btn" type="button" data-bot-test="${esc(bot.name)}">测试通知</button>` : ''}
+            ${bot.notify_email && bot.notified ? `<button class="ts-btn" type="button" data-bot-again="${esc(bot.name)}">重发上次通知</button>` : ''}
+            <p class="ts-hint" id="ts-notice-help">${bot.notify_email
+              ? '关闭后保留地址，清空并保存可移除。'
+              : '保存后启用，仅发送请求编号。请先配置发信邮箱。'}</p>
+            ${bot.notify_email && bot.notify_error ? `<p class="ts-hint bad">${esc(bot.notify_error)}</p>`
+              : bot.notify_email && bot.notified ? `<p class="ts-hint">上次发出 · ${esc(new Date(bot.notified * 1000).toLocaleString())}</p>` : ''}
+          </div>
+        </div>
         <button class="ts-btn danger" type="button" data-bot-remove="${esc(bot.name)}">移除机器人</button>
         <div class="ts-bot-credentials">
           <p class="ts-hint">Bearer 密钥仅生成时可见。重置后需更新客户端。</p>
@@ -2050,18 +2079,50 @@
     }
   }
 
-  async function setBotEmail(input) {
+  function newBotMail(enabled) {
+    const input=$('ts-bot-email');
+    $('ts-new-mail-toggle').setAttribute('aria-checked',String(enabled));
+    $('ts-new-mail-fields').hidden=input.disabled=!enabled;
+    input.setAttribute('aria-invalid','false');
+    if(enabled)input.focus();
+    else input.value='';
+  }
+
+  function toggleBotMail(button) {
+    const input=button.closest('.ts-notice').querySelector('[data-bot-email]');
+    if(input.dataset.current)return setBotEmail(input,true);
+    const enabled=button.getAttribute('aria-checked')!=='true';
+    button.setAttribute('aria-checked',String(enabled));
+    $('ts-notice-fields').hidden=input.disabled=!enabled;
+    if(enabled){
+      checkBotEmail(input);
+      input.focus();
+    }
+  }
+
+  async function setBotEmail(input,pause=false) {
     const name = input.dataset.botEmail;
-    const address = input.value.trim();
-    if (!checkBotEmail(input)) { note($('ts-bot-state'), '邮箱格式不对', 'bad'); return; }
-    if (address === input.dataset.current) return;
+    const address = pause?'':input.value.trim();
+    if (input.disabled || address === input.dataset.current) return;
+    if (!pause && !checkBotEmail(input)) { note($('ts-bot-state'), '邮箱格式不对', 'bad'); return; }
+    const toggle=$('ts-notice-toggle');
+    const save=input.closest('.ts-notice').querySelector('[data-bot-email-save]');
+    input.disabled=toggle.disabled=save.disabled=true;
     try {
       await api('/api/ext-bots/' + encodeURIComponent(name), {method: 'PATCH', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({notify_email: address})});
-      note($('ts-bot-state'), address ? '已设置通知邮箱' : '已关闭邮件通知', 'ok');
-      await loadBots();
+        body: JSON.stringify({notify_email:address,...(pause?{pause:true}:{})})});
+      if(input.isConnected && activeBot===name){
+        note($('ts-bot-state'), address ? '已开启邮件通知' : '已关闭邮件通知', 'ok');
+        await loadBots();
+        if(activeBot===name)$('ts-notice-toggle')?.focus({preventScroll:true});
+      }else if(!activeBot && dialog.open)await loadBots();
     } catch (error) {
-      note($('ts-bot-state'), '设置失败：' + error.message, 'bad');
+      if(input.isConnected)note($('ts-bot-state'), '设置失败：' + error.message, 'bad');
+    } finally {
+      if(input.isConnected){
+        toggle.disabled=input.disabled=false;
+        checkBotEmail(input);
+      }
     }
   }
 
@@ -2150,7 +2211,7 @@
       base.replace(/^http/, 'ws') + '/ws?chat_id=side%3AA',
       'OpenAPI  ' + base + '/openapi.json',
       '',
-      '邮件仅用于提醒。收到请求编号后从信箱读取内容。启用 Webhook 时，使用单独保存的签名密钥校验 X-TmuxWeb-Signature（sha256=HMAC-SHA256(密钥, 原始请求体)）。',
+      '支持主动收取或 Webhook 推送。邮件通知可选，仅用于提醒。启用 Webhook 时，使用单独保存的签名密钥校验 X-TmuxWeb-Signature（sha256=HMAC-SHA256(密钥, 原始请求体)）。',
     ].join('\n');
     $('ts-bot-guide').hidden = false;
     field.scrollTop = 0;
@@ -2235,6 +2296,13 @@
   async function addBot() {
     if (issuingKey) return;
     const generation = botGeneration;
+    const input=$('ts-bot-email'), address=input.disabled?'':input.value.trim();
+    if(!input.disabled&&!MAIL_SHAPE.test(address)){
+      input.setAttribute('aria-invalid','true');
+      note($('ts-bot-state'),'请填写有效的通知邮箱，或关闭邮件通知。','bad');
+      input.focus();
+      return;
+    }
     issuingKey = true;
     const name = $('ts-bot-name').value.trim().toLowerCase();
     const button = $('ts-bot-add');
@@ -2242,7 +2310,7 @@
     try {
       const made = await api('/api/ext-bots', {method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({name, webhook_url: $('ts-bot-webhook').value.trim(),
-          notify_email: $('ts-bot-email').value.trim()})});
+          notify_email: address})});
       if (generation !== botGeneration || !dialog.open) return;
       $('ts-bot-name').value = $('ts-bot-webhook').value = $('ts-bot-email').value = '';
       note($('ts-bot-state'), `已添加。这里的 agent 可以向 #${made.number} 提问。`, 'ok');
@@ -2718,6 +2786,16 @@
       const item = event.target.closest('[data-open-bot]');
       if (item) openBot(item);
     };
+    $('ts-new-mail-toggle').onclick = () => {
+      newBotMail($('ts-bot-email').disabled);
+      note($('ts-bot-state'),'');
+    };
+    $('ts-bot-email').oninput=event=>{
+      if(MAIL_SHAPE.test(event.target.value.trim())){
+        event.target.setAttribute('aria-invalid','false');
+        note($('ts-bot-state'),'');
+      }
+    };
     $('ts-bot-add').addEventListener('click', addBot);
     $('ts-mail-save').addEventListener('click', saveMail);
     $('ts-bots').addEventListener('input', event => {
@@ -2763,6 +2841,8 @@
       if (event.key === 'Enter' && event.target.matches('[data-bot-email]')) { event.preventDefault(); setBotEmail(event.target); }
     });
     $('ts-bots').addEventListener('click', event => {
+      const noticeSwitch=event.target.closest('#ts-notice-toggle');
+      if(noticeSwitch)return toggleBotMail(noticeSwitch);
       if(event.target.closest('#ts-bot-edit'))return editBotName(true);
       if(event.target.closest('#ts-bot-cancel-edit'))return editBotName(false);
       if(event.target.closest('#ts-bot-rename'))return renameExternalBot();

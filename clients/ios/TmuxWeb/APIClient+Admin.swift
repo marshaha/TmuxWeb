@@ -498,6 +498,7 @@ struct ExtBotRow: Decodable, Identifiable {
     var created: Double?
     var seen: Double?
     var notifyEmail: String?
+    var pausedEmail: String?
     var notifyError: String?
     var notified: Double?
     var waiting: Int?
@@ -518,6 +519,7 @@ struct ExtBotRow: Decodable, Identifiable {
         case revision
         case webhookUrl = "webhook_url"
         case notifyEmail = "notify_email"
+        case pausedEmail = "paused_email"
         case notifyError = "notify_error"
         case webhookSecret = "webhook_secret"
     }
@@ -530,6 +532,7 @@ struct ExtBotRow: Decodable, Identifiable {
         created = c.flexibleDouble(forKey: .created)
         seen = c.flexibleDouble(forKey: .seen)
         notifyEmail = c.flexibleString(forKey: .notifyEmail)
+        pausedEmail = c.flexibleString(forKey: .pausedEmail)
         notifyError = c.flexibleString(forKey: .notifyError)
         notified = c.flexibleDouble(forKey: .notified)
         waiting = c.flexibleInt(forKey: .waiting)
@@ -883,10 +886,10 @@ extension APIClient {
     /// fixed at creation (web parity).
     @discardableResult
     func setExtBotNotifyEmail(name: String,
-                              email: String) async throws -> String {
+                              email: String, pause: Bool = false) async throws -> String {
         let r: ExtBotNotifyResponse = try await twSend(twRequest(
             "/api/ext-bots/\(adminEncode(name))", method: "PATCH",
-            jsonBody: ["notify_email": email]))
+            jsonBody: ["notify_email": email, "pause": pause]))
         return r.notifyEmail ?? email
     }
 

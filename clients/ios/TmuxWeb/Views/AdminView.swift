@@ -1233,8 +1233,6 @@ private struct ExtBotsAdminView: View {
                                 Text("上次发出：\(Date(timeIntervalSince1970: notified).formatted())")
                                     .font(.caption2).foregroundStyle(.secondary)
                             }
-                        } else {
-                            Text("未设邮件通知").font(.caption).foregroundStyle(.secondary)
                         }
                         if let seen = bot.seen, seen > 0 {
                             Text("最近活跃 \(Date(timeIntervalSince1970: seen).formatted())")
@@ -1256,14 +1254,16 @@ private struct ExtBotsAdminView: View {
                         Button(role: .destructive) {
                             deletingBot = bot
                         } label: { Label("删除", systemImage: "trash") }
-                        Button {
-                            Task {
-                                do {
-                                    try await api.notifyTestExtBot(name: bot.name)
-                                    notice = "已向 \(bot.name) 发送测试通知邮件。"
-                                } catch { notice = "测试失败：\(error.localizedDescription)" }
-                            }
-                        } label: { Label("测试通知", systemImage: "envelope") }
+                        if bot.notifyEmail?.isEmpty == false {
+                            Button {
+                                Task {
+                                    do {
+                                        try await api.notifyTestExtBot(name: bot.name)
+                                        notice = "已向 \(bot.name) 发送测试通知邮件。"
+                                    } catch { notice = "测试失败：\(error.localizedDescription)" }
+                                }
+                            } label: { Label("测试通知", systemImage: "envelope") }
+                        }
                         if bot.notifyEmail?.isEmpty == false,
                            (bot.notified ?? 0) > 0 {
                             Button {
@@ -1385,6 +1385,7 @@ struct ExtBotFormView: View {
     @State private var name = ""
     @State private var webhookUrl = ""
     @State private var notifyEmail = ""
+    @State private var useEmail = false
     @State private var status: String?
     @State private var busy = false
 
@@ -1399,17 +1400,21 @@ struct ExtBotFormView: View {
                         .keyboardType(.URL)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    TextField("通知邮箱（可空）", text: $notifyEmail)
-                        .keyboardType(.emailAddress)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
+                    Toggle("邮件通知", isOn: $useEmail)
+                    if useEmail {
+                        TextField("通知邮箱", text: $notifyEmail)
+                            .keyboardType(.emailAddress)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        Text("仅发送请求编号，需先配置发信邮箱。").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 .disabled(busy)
                 if let status {
                     Section { Text(status).font(.footnote).foregroundStyle(.red) }
                 }
                 Section {
-                    Text("名字用小写字母开头，只含小写字母、数字和连字符，2–24 个字符；创建后名称与 Webhook 不可改，通知邮箱可改。Bearer 密钥只在创建时显示一次，遗失可在机器人详情里重置。")
+                    Text("接入 ID 由 2–24 个小写字母、数字或连字符组成，首位必须是字母。创建后可编辑显示名称，接入 ID 和 Webhook 固定。Bearer 密钥只在创建时显示一次，遗失可在机器人详情里重置。")
                         .font(.caption).foregroundStyle(.secondary)
                     Button(busy ? "创建中…" : "创建") { save() }
                         .disabled(busy || !nameValid || !emailValid)
@@ -1438,7 +1443,7 @@ struct ExtBotFormView: View {
     }
     private var emailValid: Bool {
         let v = notifyEmail.trimmingCharacters(in: .whitespaces)
-        return v.isEmpty || v.range(
+        return !useEmail || v.range(
             of: #"^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$"#,
             options: .regularExpression) != nil
     }
@@ -1451,7 +1456,7 @@ struct ExtBotFormView: View {
                 let made = try await api.createExtBot(
                     name: name.trimmingCharacters(in: .whitespaces).lowercased(),
                     webhookUrl: webhookUrl.trimmingCharacters(in: .whitespaces),
-                    notifyEmail: notifyEmail.trimmingCharacters(in: .whitespaces))
+                    notifyEmail: useEmail ? notifyEmail.trimmingCharacters(in: .whitespaces) : "")
                 onDone(made)
             } catch { status = error.localizedDescription }
             busy = false

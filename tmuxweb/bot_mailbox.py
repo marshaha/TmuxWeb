@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS ext_requests (
 CREATE INDEX IF NOT EXISTS ext_requests_bot ON ext_requests (bot, created);
 CREATE TABLE IF NOT EXISTS ext_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
-ADDED = {"ext_bots": {"display_name": "TEXT NOT NULL DEFAULT ''", "notify_email": "TEXT NOT NULL DEFAULT ''"},
+ADDED = {"ext_bots": {"display_name": "TEXT NOT NULL DEFAULT ''", "notify_email": "TEXT NOT NULL DEFAULT ''",
+                      "paused_email": "TEXT NOT NULL DEFAULT ''"},
          "ext_requests": {"chat_id": "TEXT NOT NULL DEFAULT ''", "request_id": "TEXT NOT NULL DEFAULT ''",
                           "claimed": "REAL NOT NULL DEFAULT 0", "claim_until": "REAL NOT NULL DEFAULT 0",
                           "claim_token": "TEXT NOT NULL DEFAULT ''",
@@ -272,13 +273,22 @@ class Mailbox:
                 raise KeyError(name)
         return {"name": name, "display_name": label}
 
-    def set_notify(self, name, notify_email):
+    def set_notify(self, name, notify_email, *, pause=False):
         notify_email = checked_email(notify_email)
-        with self.lock:
-            done = self.db.execute("UPDATE ext_bots SET notify_email=? WHERE name=?", (notify_email, name)).rowcount
-            self.db.commit()
-        if not done:
-            raise KeyError(name)
+        if pause and notify_email:
+            raise ValueError("暂停通知时无需提供地址")
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            current = self.db.execute("SELECT notify_email FROM ext_bots WHERE name=?", (name,)).fetchone()
+            if not current:
+                raise KeyError(name)
+            # Keep notify_email empty while paused, including for older clients.
+            self.db.execute("""UPDATE ext_bots SET paused_email=CASE
+                WHEN ? THEN coalesce(nullif(notify_email,''),paused_email) ELSE '' END,
+                notify_email=? WHERE name=?""", (pause, notify_email, name))
+            # Do not send a previous recipient's backlog after an address change or restart.
+            if not notify_email or current[0] != notify_email:
+                self.db.execute("UPDATE ext_requests SET notify_due=0 WHERE bot=? AND notify_due>0", (name,))
         return notify_email
 
     def remove(self, name):
@@ -296,7 +306,7 @@ class Mailbox:
     def listing(self):
         with self.lock:
             rows = self.db.execute("""
-                SELECT b.name, b.display_name, b.token_hash, b.webhook_url, b.created, b.seen, b.notify_email,
+                SELECT b.name, b.display_name, b.token_hash, b.webhook_url, b.created, b.seen, b.notify_email, b.paused_email,
                        (SELECT COUNT(*) FROM ext_requests r WHERE r.bot=b.name AND r.answered=0
                             AND (r.needs_reply=1 OR (r.delivered=0 AND r.claimed=0))) AS waiting,
                        COALESCE((SELECT r.notify_error FROM ext_requests r WHERE r.bot=b.name
@@ -446,6 +456,13 @@ class Mailbox:
                                    (time.time(),)).fetchall()
         return [dict(row) for row in rows]
 
+    def still_due(self, row):
+        # A batch can wait behind slow SMTP deliveries while the owner switches mail off.
+        with self.lock:
+            return self.db.execute("""SELECT 1 FROM ext_requests r JOIN ext_bots b ON r.bot=b.name
+                WHERE r.id=? AND r.notify_due>0 AND r.notify_due<=? AND b.notify_email=?""",
+                (row["id"], time.time(), row["notify_email"])).fetchone() is not None
+
     def noticed(self, ident, error=""):
         """Record what the mail server said: accepted, or refused and when to try again."""
         now = time.time()
@@ -456,7 +473,7 @@ class Mailbox:
                 row = self.db.execute("SELECT notify_tries FROM ext_requests WHERE id=?", (ident,)).fetchone()
                 tries = (row[0] if row else 0) + 1
                 again = now + RETRY[tries - 1] if tries <= len(RETRY) else 0
-                self.db.execute("UPDATE ext_requests SET notify_tries=?, notify_due=?, notify_error=? WHERE id=?",
+                self.db.execute("UPDATE ext_requests SET notify_tries=?, notify_due=?, notify_error=? WHERE id=? AND notify_due>0",
                                 (tries, again, error[:300], ident))
             self.db.commit()
 

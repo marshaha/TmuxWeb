@@ -1830,8 +1830,9 @@ class ExternalBotRename(BaseModel, extra="forbid"):
     display_name: str = Field(max_length=48)
 
 
-class ExternalBotNotify(BaseModel):
-    notify_email: str = Field(default="", max_length=200)
+class ExternalBotNotify(BaseModel, extra="forbid"):
+    notify_email: str = Field(max_length=200)
+    pause: bool = False
 
 
 class ExternalBotClaim(BaseModel):
@@ -13286,6 +13287,8 @@ def create_app(
             return
         async with mailbox_flushing:
             for row in await asyncio.to_thread(mailbox.due):
+                if not await asyncio.to_thread(mailbox.still_due, row):
+                    continue
                 error = await mailbox_send(row)
                 await asyncio.to_thread(mailbox.noticed, row["id"], error)
                 if error:
@@ -13380,7 +13383,7 @@ def create_app(
     async def update_external_bot(request: Request, name: str, payload: ExternalBotNotify):
         require_auth(request)
         try:
-            saved = await asyncio.to_thread(mailbox.set_notify, name, payload.notify_email)
+            saved = await asyncio.to_thread(mailbox.set_notify, name, payload.notify_email, pause=payload.pause)
         except KeyError as exc:
             raise HTTPException(404, "没有这个外部机器人") from exc
         except ValueError as exc:

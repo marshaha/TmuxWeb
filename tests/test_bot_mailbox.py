@@ -141,6 +141,50 @@ class BotMailboxTests(unittest.TestCase):
         self.assertEqual((seen["payload"]["text"], seen["payload"]["bot"], seen["payload"]["needs_reply"]), ("在吗", "hook", True))
         self.assertEqual(seen["signature"], "sha256=" + hmac.new(made["webhook_secret"].encode(), seen["body"], hashlib.sha256).hexdigest())
 
+    def test_pause_email_keeps_webhook_and_credentials(self):
+        self.mail()
+        made = self.register(webhook_url="https://bot.example/in", notify_email="owner@gmail.com")
+        path = "/api/ext-bots/dot"
+        pause = {"notify_email":"", "pause":True}
+        self.assertEqual(self.bot.patch(path, json=pause).status_code,401)
+        for _ in range(2):
+            self.owner.patch(path, json=pause).raise_for_status()
+        bot = self.owner.get("/api/ext-bots").json()["bots"][0]
+        self.assertEqual((bot["notify_email"],bot["paused_email"]), ("","owner@gmail.com"))
+        with patch.object(bot_mailbox, "post_webhook", return_value="ok") as hook, \
+                patch.object(bot_mailbox, "send_mail") as mail:
+            answer = self.owner.post("/api/relay/ask", json={"target":"ext:dot","question":"test","timeout":10})
+            self.assertEqual(answer.json()["reply"], "ok")
+            self.assertEqual(hook.call_args.args[1], made["webhook_secret"])
+            self.assertEqual(self.owner.post(path+"/notify-test").status_code,409)
+            self.assertEqual(self.owner.post(path+"/renotify").status_code,409)
+            mail.assert_not_called()
+        auth = {"Authorization":"Bearer "+made["token"]}
+        self.bot.get("/bot/dot/api/requests", headers=auth).raise_for_status()
+        self.owner.patch(path, json={"notify_email":"owner@gmail.com"}).raise_for_status()
+        bot = self.owner.get("/api/ext-bots").json()["bots"][0]
+        self.assertEqual((bot["notify_email"],bot["paused_email"]), ("owner@gmail.com",""))
+
+    def test_pause_drops_old_retries_but_keeps_inbox(self):
+        db = sqlite3.connect(":memory:", check_same_thread=False)
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        box = bot_mailbox.Mailbox(db, threading.Lock())
+        box.create("dot", notify_email="owner@gmail.com")
+        old = box.add("dot","a")
+        row = box.due()[0]
+        box.set_notify("dot","owner@gmail.com")
+        self.assertTrue(box.still_due(row))
+        box.set_notify("dot","",pause=True)
+        self.assertFalse(box.still_due(row))
+        box.noticed(old,"late SMTP failure")
+        second = box.add("dot","b")
+        box.set_notify("dot","new@example.com")
+        new = box.add("dot","c")
+        with patch.object(bot_mailbox.time, "time", return_value=time.time()+86400):
+            self.assertEqual([r["id"] for r in box.due()],[new])
+        self.assertEqual([r["id"] for r in box.pending("dot")[0]], [old,second,new])
+
     def test_webhooks_only_go_to_public_https_addresses(self):
         for bad in ("http://bot.example/in", "https://user:pw@bot.example/in", "ftp://bot.example", "https:///x"):
             with self.assertRaises(ValueError, msg=bad):
