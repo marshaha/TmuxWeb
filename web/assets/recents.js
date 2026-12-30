@@ -584,12 +584,12 @@
       state.visible = true;
       $('sidebar').classList.add('browsing-recent');
       $('recent-view').setAttribute('aria-pressed','true');
-      for (const id of ['host-view','project-view','bot-view']) $(id).setAttribute('aria-pressed','false');
+      for (const id of ['host-view','project-view','bot-view','room-view']) $(id)?.setAttribute('aria-pressed','false');
       try { sessionStorage.setItem(VIEW_KEY,'1'); } catch {}
       render();
       state.hooks.loadProjects?.();
     };
-    for (const id of ['host-view','project-view','bot-view']) $(id).addEventListener('click', () => {
+    for (const id of ['host-view','project-view','bot-view','room-view']) $(id)?.addEventListener('click', () => {
       if (!state.visible) return;
       state.visible = false;
       $('sidebar').classList.remove('browsing-recent');
@@ -667,7 +667,7 @@
     bind();
     let restore = false;
     try { restore = sessionStorage.getItem(VIEW_KEY) === '1'; } catch {}
-    if (restore && $('bot-panel').hidden) $('recent-view').click();
+    if (restore && $('bot-panel').hidden && $('room-panel')?.hidden !== false) $('recent-view').click();
     load();
     state.mounted = true;
     return window.TmuxRecents;

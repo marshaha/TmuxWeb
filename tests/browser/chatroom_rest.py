@@ -1,0 +1,218 @@
+"""Chat-room Web UI against the real FastAPI rooms REST API.
+
+Companion to chatroom_web.py (mocked contract): here every browser
+request is fulfilled by the real app (owner-cookie login, real
+RoomStore, real dispatcher into FakeTmux panes), so the #413 flows
+are proven end to end — bounded latest page over a >500 history,
+submitted as 已提交， per-room drafts, exact mention tokens
+(@%40 cannot wake %4), coordinator role appointment, explicit
+grant ops issue/revoke, pause/resume. Seven widths for the core
+flow; the deep owner-controls pass runs at 1440.
+"""
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from fastapi.testclient import TestClient
+from playwright.sync_api import expect, sync_playwright
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tmux_web import create_app
+from tmuxweb import rooms as room_mod
+from tests.test_tmux_web import FakeRemoteStore, FakeSSHRunner, FakeTmux
+
+
+def main():
+    tmux = FakeTmux()
+    tmux.panes[0].update(pane_pid="111")
+    tmux.panes.append({
+        "id": "%5", "target": "claude:0.0", "session": "claude",
+        "window": "0", "window_name": "editor", "index": "0",
+        "command": "claude", "title": "Claude", "path": "/work/repo",
+        "active": True, "pane_pid": "222"})
+    tmux.panes.append({
+        "id": "%40", "target": "kimi:0.0", "session": "kimi",
+        "window": "0", "window_name": "editor", "index": "0",
+        "command": "kimi", "title": "Kimi", "path": "/work/repo",
+        "active": True, "pane_pid": "444"})
+    app = create_app(
+        tmux, password="unit-test-admin-password",
+        session_secret="unit-test-session-secret",
+        share_db=":memory:", queue_db=":memory:",
+        needs_you_inbox_db=":memory:", calls_db=":memory:",
+        rooms_db=":memory:", home_db=":memory:",
+        remote_store=FakeRemoteStore(),
+        remote_runner_factory=FakeSSHRunner)
+    with TestClient(app) as client:
+        login = client.post(
+            "/login", data={"password": "unit-test-admin-password"},
+            follow_redirects=False)
+        assert login.status_code == 303, login.status_code
+        made = client.post("/api/rooms", json={
+            "name": "REST 房间", "members": ["%4", "%5", "%40"]})
+        assert made.status_code == 200, made.text
+        room_id = made.json()["room"]["id"]
+        other = client.post("/api/rooms", json={
+            "name": "另一间", "members": ["%5"]})
+        assert other.status_code == 200, other.text
+        other_id = other.json()["room"]["id"]
+        # >500 history: silent notes, then a mention that the real
+        # dispatcher submits to the fake pane.
+        store = app.state.rooms
+        for index in range(620):
+            store.send(room_id, room_mod.HUMAN, f"note {index}",
+                       client_msg_id=f"seed-{index}")
+        sent = client.post(f"/api/rooms/{room_id}/messages", json={
+            "text": "请看一下", "mentions": ["%5"],
+            "client_msg_id": "seed-mention"})
+        assert sent.status_code == 200, sent.text
+        mention_seq = sent.json()["message"]["seq"]
+        deadline = time.time() + 20
+        rows = []
+        while time.time() < deadline:
+            rows = client.get(
+                f"/api/rooms/{room_id}/deliveries").json()["deliveries"]
+            if any(d["seq"] == mention_seq
+                   and d["state"] == "submitted" for d in rows):
+                break
+            time.sleep(0.1)
+        assert any(d["seq"] == mention_seq
+                   and d["state"] == "submitted" for d in rows), rows
+        assert any("请看一下" in text for _pane, text, _s in tmux.sent)
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            for width in (1440, 1180, 1024, 900, 834, 768, 390):
+                page = browser.new_page(
+                    viewport={"width": width, "height": 844},
+                    has_touch=width == 390, reduced_motion="reduce",
+                    service_workers="block")
+                page.set_default_timeout(9000)
+                errors, queries = [], []
+                page.on("pageerror", lambda e: errors.append(str(e)))
+
+                def route(r):
+                    url = urlsplit(r.request.url)
+                    if "/messages" in url.path and r.request.method == "GET":
+                        queries.append(url.query)
+                    resp = client.request(
+                        r.request.method,
+                        url.path + ("?" + url.query if url.query else ""),
+                        content=r.request.post_data_buffer,
+                        headers={k: v for k, v in
+                                 r.request.headers.items()
+                                 if k.lower() in ("content-type",)})
+                    return r.fulfill(
+                        body=resp.content, status=resp.status_code,
+                        content_type=resp.headers.get(
+                            "content-type", "application/json"))
+
+                page.route("**/*", route)
+                page.route_web_socket("**/*", lambda _: None)
+                page.goto("http://tmuxweb.test/")
+                sidebar = page.locator("#sidebar")
+                if width <= 760:
+                    opener = page.locator("#menu")
+                    if opener.is_visible():
+                        opener.click()
+                if sidebar.locator("#room-panel").is_hidden():
+                    sidebar.locator("#room-view").click()
+                expect(sidebar.locator("#room-panel")).to_be_visible()
+                sidebar.locator(
+                    f'.room-row[data-room="{room_id}"]').click()
+                expect(page.locator("#room-overlay")).to_be_visible()
+                # Bounded latest page reaches the tail of 620+ rows.
+                expect(page.locator(".room-message").last).to_contain_text(
+                    "已提交")
+                expect(page.locator("#room-messages")).to_contain_text(
+                    "请看一下")
+                assert queries and "latest=1" in queries[0], queries
+                assert not any("after_seq=0" in q for q in queries), queries
+                rendered = page.locator(".room-message").count()
+                assert rendered <= 500, rendered
+                nodes = page.evaluate(
+                    "document.querySelectorAll('#room-messages *').length")
+                assert nodes <= 12000, nodes
+                # Per-room draft isolation against real rooms.
+                page.locator("#room-input").fill("REST 草稿")
+                page.locator("#room-chat-close").click()
+                sidebar.locator(
+                    f'.room-row[data-room="{other_id}"]').click()
+                expect(page.locator("#room-input")).to_have_value("")
+                page.locator("#room-chat-close").click()
+                sidebar.locator(
+                    f'.room-row[data-room="{room_id}"]').click()
+                expect(page.locator("#room-input")).to_have_value("REST 草稿")
+                page.locator("#room-input").fill("")
+                # Exact mention: @%40 wakes %40 only.
+                page.locator("#room-input").fill("@%40 精确提及")
+                expect(page.locator("#room-composer-hint")
+                       ).not_to_contain_text("codex")
+                page.locator("#room-input").press("Enter")
+                expect(page.locator(".room-message").last).to_contain_text(
+                    "精确提及")
+                deadline = time.time() + 15
+                while time.time() < deadline:
+                    if any(pane == "%40" and "精确提及" in text
+                           for pane, text, _s in tmux.sent):
+                        break
+                    time.sleep(0.1)
+                assert any(pane == "%40" and "精确提及" in text
+                           for pane, text, _s in tmux.sent), tmux.sent
+                assert not any(pane == "%4" and "精确提及" in text
+                               for pane, text, _s in tmux.sent), tmux.sent
+
+                if width == 1440:
+                    # Owner controls on the real API: role, explicit
+                    # grant ops, revoke, pause/resume.
+                    page.locator("#room-members-toggle").click()
+                    page.locator(
+                        '.room-member[data-ref="%5"] .room-member-role'
+                    ).select_option("coordinator")
+                    expect(page.locator(
+                        '.room-member[data-ref="%5"]')).to_contain_text(
+                        "coordinator")
+                    page.locator(
+                        '.room-member[data-ref="%5"] .room-member-grant'
+                    ).click()
+                    expect(page.locator("#room-grant-ops")).to_be_visible()
+                    page.locator(
+                        '#room-grant-ops-list input[data-op="create_room"]'
+                    ).check()
+                    page.locator(
+                        '#room-grant-ops-list '
+                        'input[data-op="create_harness"]').check()
+                    page.locator("#room-grant-issue").click()
+                    expect(page.locator("#room-grant-token")).to_be_visible()
+                    token = page.locator(
+                        "#room-grant-token-value").inner_text()
+                    assert token.startswith("twroom_"), token[:16]
+                    expect(page.locator(".room-grant")).to_contain_text(
+                        "create_harness")
+                    page.locator("#room-grant-close").click()
+                    grants = client.get(
+                        f"/api/rooms/{room_id}/grants").json()["grants"]
+                    assert grants and {"create_room", "create_harness"} \
+                        <= set(grants[-1]["ops"]), grants
+                    page.locator(
+                        ".room-grant .room-member-remove").click()
+                    expect(page.locator(".room-grant")).to_contain_text(
+                        "revoked")
+                    page.locator("#room-settings-toggle").click()
+                    expect(page.locator(
+                        "#room-settings-mention-only")).to_have_count(0)
+                    page.locator("#room-pause-toggle").click()
+                    expect(page.locator("#room-paused-banner")
+                           ).to_be_visible()
+                    page.locator("#room-pause-toggle").click()
+                    expect(page.locator("#room-paused-banner")
+                           ).to_be_hidden()
+                assert not errors, errors
+                page.close()
+                print(f"{width}px pass", flush=True)
+            browser.close()
+
+
+if __name__ == "__main__":
+    main()

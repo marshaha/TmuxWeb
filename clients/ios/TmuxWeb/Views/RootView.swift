@@ -514,6 +514,11 @@ struct MainTabView: View {
     /// Mutually exclusive with currentPane; the only
     /// difference from a hermes pane is no terminal surface.
     @State private var currentChat: DSHSession?
+    /// Chatroom group surface on the same spliced canvas:
+    /// sidebar 聊天室 tap swaps it in place, edge slide back
+    /// to the sidebar exactly like pane/structured Chat.
+    /// Mutually exclusive with currentPane/currentChat.
+    @State private var currentRoom: Room?
     @State private var sidebarOpen = false
     @AppStorage("sidebarSegmentVisible") private var segmentVisible = false
     /// Landscape sidebar width (pt), Settings slider with
@@ -543,9 +548,11 @@ struct MainTabView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var sizeClass
     @AppStorage("lastPaneId") private var lastPaneId = ""
-    /// Which surface cold start restores: "pane" | "chat".
+    /// Which surface cold start restores:
+    /// "pane" | "chat" | "room".
     @AppStorage("lastSurfaceKind") private var lastSurfaceKind = "pane"
     @AppStorage("lastOpenedChatId") private var lastOpenedChatId = ""
+    @AppStorage("lastOpenedRoomId") private var lastOpenedRoomId = ""
     /// Workspace tab strip (Web-style horizontal tabs below
     /// the pane title row, both orientations); ids mirror
     /// the sidebar chips row in the same order, kept in
@@ -921,6 +928,12 @@ struct MainTabView: View {
                 DebugState.update("surface", "chat")
             }
         }
+        .onChange(of: currentRoom?.id) { _, id in
+            DebugState.update("room_id", id)
+            if id != nil {
+                DebugState.update("surface", "room")
+            }
+        }
         .task {
             await ExtensionActionsStore.shared.refresh(api: client)
             PushManager.shared.clearBadge()
@@ -940,9 +953,11 @@ struct MainTabView: View {
         VStack(spacing: 0) {
             SessionSwitcherView(client: client, current: currentPane,
                                 currentChat: currentChat,
+                                currentRoom: currentRoom,
                                 panes: [], sidebarVisible: sidebarOpen,
                                 onClose: { setSidebar(false) },
-                                onSelectChat: { selectChat($0) }) { pane in
+                                onSelectChat: { selectChat($0) },
+                                onSelectRoom: { selectRoom($0) }) { pane in
                 select(pane)
             }
             Divider()
@@ -960,7 +975,7 @@ struct MainTabView: View {
             bottomItem(.home, icon: "house", badge: 0)
             // Search page entry retired (sidebar search field
             // covers it): this button toggles the
-            // 主机|项目|Bot segment row above the bottom bar.
+            // 主机|项目|Bot|聊天室|最近 segment row above it.
             Button {
                 withAnimation(.spring(response: 0.32,
                                       dampingFraction: 0.85)) {
@@ -985,7 +1000,7 @@ struct MainTabView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("主机项目 Bot 分组")
+            .accessibilityLabel("主机项目 Bot 聊天室最近分组")
             .accessibilityAddTraits(segmentVisible ? [.isSelected] : [])
             bottomItem(.grid, icon: "square.grid.2x2", badge: 0)
             bottomItem(.needs, icon: "bell", badge: needsBadge)
@@ -1068,6 +1083,20 @@ struct MainTabView: View {
                 DSHChatView(api: client, session: chat,
                             canvasEmbedded: true)
                     .id(chat.id)
+            } else if let room = currentRoom {
+                // Chatroom group surface, same canvas
+                // slot and slide-back as Chat above —
+                // never a sheet. Archiving the room
+                // clears the surface and reopens the
+                // sidebar on the 聊天室 segment.
+                RoomChatView(api: client, room: room,
+                             canvasEmbedded: true,
+                             onRoomGone: {
+                                 currentRoom = nil
+                                 lastSurfaceKind = "pane"
+                                 setSidebar(true)
+                             })
+                    .id(room.id)
             } else {
                 // No conversation yet: the sidebar is showing;
                 // behind it a quiet placeholder (Muse empty).
@@ -1286,6 +1315,7 @@ struct MainTabView: View {
     private func select(_ pane: Pane, close: Bool = true) {
         currentPane = pane
         currentChat = nil
+        currentRoom = nil
         lastPaneId = pane.id
         lastSurfaceKind = "pane"
         // User activation updates recency (Web
@@ -1318,6 +1348,7 @@ struct MainTabView: View {
     private func selectChat(_ session: DSHSession) {
         currentChat = session
         currentPane = nil
+        currentRoom = nil
         lastOpenedChatId = session.id
         lastSurfaceKind = "chat"
         let landscape = UIApplication.shared.connectedScenes
@@ -1328,15 +1359,48 @@ struct MainTabView: View {
         if !landscape { setSidebar(false) }
     }
 
-    /// Cold start: straight to the last conversation (pane
-    /// or structured chat, whichever was open last); with
-    /// none (or it vanished) show the sidebar.
+    /// Chatroom twin of selectChat(): same canvas swap and
+    /// slide-back, landscape keeps the sidebar beside it.
+    private func selectRoom(_ room: Room) {
+        currentRoom = room
+        currentPane = nil
+        currentChat = nil
+        lastOpenedRoomId = room.id
+        lastSurfaceKind = "room"
+        let landscape = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?.windows.first
+            .map { $0.bounds.width > $0.bounds.height }
+            ?? false
+        if !landscape { setSidebar(false) }
+    }
+
+    /// Cold start: straight to the last conversation (pane,
+    /// structured chat, or chatroom, whichever was open
+    /// last); with none (or it vanished) show the sidebar.
     private func restoreLastPane() async {
         guard !restored else { return }
         restored = true
         guard lastPaneId.isEmpty == false
             || (lastSurfaceKind == "chat"
-                && !lastOpenedChatId.isEmpty) else {
+                && !lastOpenedChatId.isEmpty)
+            || (lastSurfaceKind == "room"
+                && !lastOpenedRoomId.isEmpty) else {
+            sidebarOpen = true
+            return
+        }
+        if lastSurfaceKind == "room", !lastOpenedRoomId.isEmpty {
+            // Cached list paints the restore even before the
+            // network answers; a vanished room (archived on
+            // another client) falls through to the sidebar.
+            let rooms = (try? await client.rooms())
+                ?? OfflineCache.cachedRooms() ?? []
+            if let room = rooms.first(
+                where: { $0.id == lastOpenedRoomId }) {
+                currentRoom = room
+                sidebarOpen = false
+                return
+            }
             sidebarOpen = true
             return
         }
@@ -1457,7 +1521,7 @@ struct ServerSetupView: View {
 /// overlap in the 2026-12-20 screenshot), and tapping a pane
 /// calls onSelectEmbedded (swap in place and close the drawer)
 /// instead of pushing / presenting. Search,
-/// 主机/项目/Bot segments, recents/favorites, workspace tabs and
+/// 主机/项目/Bot/聊天室/最近 segments, recents/favorites, workspace tabs and
 /// the 20s poll are the same code in both forms; the drawer only
 /// instantiates this view while presented, so its .task polls
 /// start on open (immediate load) and cancel on close.
@@ -1472,6 +1536,9 @@ struct PaneListView: View {
     /// its row carries the selection wash and reveal-on-open
     /// expands/locates it exactly like the current pane.
     var embeddedCurrentChat: DSHSession? = nil
+    /// Drawer only: chatroom currently on the canvas; its
+    /// row carries the selection wash like the current pane.
+    var embeddedCurrentRoom: Room? = nil
     /// Drawer visibility from the shell canvas: opening the
     /// sidebar from Chat reveals the current pane (web
     /// inheritance — expand its session/window and locate it).
@@ -1483,6 +1550,10 @@ struct PaneListView: View {
     /// swaps it onto the spliced canvas and slides back —
     /// same as a pane, never a sheet/cover popup.
     var onSelectChatEmbedded: ((DSHSession) -> Void)? = nil
+    /// Drawer only: chatroom tap handler. The shell swaps
+    /// the group surface onto the spliced canvas and slides
+    /// back — same as a pane, never a sheet/cover popup.
+    var onSelectRoomEmbedded: ((Room) -> Void)? = nil
     /// Drawer only: the 关闭 toolbar button.
     var onCloseEmbedded: (() -> Void)? = nil
 
@@ -1532,7 +1603,7 @@ struct PaneListView: View {
     @State private var newSessionSeed: NewSessionSeed?
     @State private var gridPane: Pane?
     /// Shared between the list page and the drawer instance:
-    /// switching 主机/项目/Bot happens in the drawer (Muse
+    /// switching 主机/项目/Bot/聊天室/最近 happens in the drawer (Muse
     /// logic), the main list just renders the chosen grouping.
     @AppStorage("sidebarGroupMode") private var groupModeRaw = GroupMode.host.rawValue
     @AppStorage("sidebarSegmentVisible") private var segmentVisible = false
@@ -1644,6 +1715,19 @@ struct PaneListView: View {
     /// presented from the new-chat dialog when no account exists
     /// yet (state read only by the dialog/sheet, never rows).
     @State private var showMuseHeadlessLogin = false
+    /// Chatroom segment rows. Cached list paints first;
+    /// refreshed only while the 聊天室 segment is showing
+    /// (loadAux gate + segment-entry task), never on the
+    /// hosts poll cadence for other segments.
+    @State private var rooms: [Room] =
+        OfflineCache.cachedRooms() ?? []
+    @State private var showNewRoom = false
+    @State private var newRoomName = ""
+    @State private var newRoomTopic = ""
+    @State private var creatingRoom = false
+    /// Standalone list page: room push target (the drawer
+    /// swaps on the canvas instead).
+    @State private var openedRoom: Room?
     @State private var importedChats: [ImportedChat] = []
     @State private var showImportShare = false
     @State private var removingImport: ImportedChat?
@@ -1680,7 +1764,7 @@ struct PaneListView: View {
         var message: String
     }
 
-    enum GroupMode: String, CaseIterable { case host = "主机", project = "项目", recent = "最近", bot = "Bot" }
+    enum GroupMode: String, CaseIterable { case host = "主机", project = "项目", bot = "Bot", room = "聊天室", recent = "最近" }
     struct BotActivityTarget: Identifiable {
         var host: Host
         var group: BotGroup
@@ -1821,17 +1905,17 @@ struct PaneListView: View {
 
     /// Compact two-row header (list page + drawer share it):
     /// row 1 = search field + expand/collapse-all, row 2 =
-    /// 主机|项目|Bot segmented + workspace tabs scrolling in
+    /// 主机|项目|Bot|聊天室|最近 segmented + workspace tabs scrolling in
     /// the remaining width. Replaces the old stack of large
     /// title + searchable + segmented + tab strip (five layers
     /// ate half the screen, leaving two list rows visible).
     private var headerBar: some View {
         VStack(spacing: 8) {
             searchField
-            // Muse logic: 主机/项目/Bot switching lives in the
+            // Muse logic: 主机/项目/Bot/聊天室/最近 switching lives in the
             // left drawer only; the main list page has no segment
             // tab row, just search (+ workspace tabs when open).
-            // 主机|项目|Bot segment lives in the drawer bottom
+            // 主机|项目|Bot|聊天室|最近 segment lives in the drawer bottom
             // controls (lower half), not up here.
             if !tabs.isEmpty {
                 tabStrip
@@ -1955,13 +2039,18 @@ struct PaneListView: View {
         // projects, or the bot panel), 最近 below the tree.
         // No favorites section — web favorites are the per-row
         // star and the home board.
-        if groupMode == .bot {
+        if groupMode == .room {
+            // Explicit branch: 聊天室 sits right of Bot and
+            // must never fall through into the project tree.
+            roomSection
+        } else if groupMode == .bot {
             botSection
         } else if groupMode == .host {
             hostSections
             importedSection
         } else if groupMode == .recent {
-            // 最近 is its own tab (left of Bot); pinned-first
+            // 最近 is its own tab (right of 聊天室, matching
+            // Web Host|Project|Bot|聊天室|Recent); pinned-first
             // logic inside recentsSection is unchanged.
             recentsSection
         } else {
@@ -1982,6 +2071,9 @@ struct PaneListView: View {
             if sidebarVisible { revealCurrent(proxy: proxy) }
         }
         .onChange(of: embeddedCurrentChat?.id) { _, _ in
+            if sidebarVisible { revealCurrent(proxy: proxy) }
+        }
+        .onChange(of: embeddedCurrentRoom?.id) { _, _ in
             if sidebarVisible { revealCurrent(proxy: proxy) }
         }
         }
@@ -2052,7 +2144,7 @@ struct PaneListView: View {
     }
 
     /// Drawer header: title + counts only. # jump, … menu and
-    /// the 主机|项目|Bot segment live in the bottom controls
+    /// the 主机|项目|Bot|聊天室|最近 segment live in the bottom controls
     /// (lower half); new session is the host-header +.
     private var drawerHeader: some View {
         HStack(spacing: 6) {
@@ -2135,7 +2227,7 @@ struct PaneListView: View {
         .background(Color.twSystemBackground)
     }
 
-    /// Bottom controls: 主机|项目|Bot segment with a sliding
+    /// Bottom controls: 主机|项目|Bot|聊天室|最近 segment with a sliding
     /// indicator; swipe left/right on this bottom area switches
     /// mode (drag follows the indicator, release snaps), tap
     /// also works. Expand/collapse-all on its right. # jump
@@ -2287,6 +2379,14 @@ struct PaneListView: View {
         .navigationDestination(item: $openedDSH) { session in
             DSHChatView(api: client, session: session)
                 .onAppear { lastOpenedChatId = session.id }
+        }
+        .navigationDestination(item: $openedRoom) { room in
+            RoomChatView(api: client, room: room,
+                         onRoomGone: {
+                             openedRoom = nil
+                             Task { await loadRooms() }
+                         })
+                .id(room.id)
         }
         .toolbar { listToolbar }
     }
@@ -2730,10 +2830,17 @@ struct PaneListView: View {
             .task { await loadAux() }
             .task(id: groupMode) {
                 if groupMode == .bot { await loadBotCatalog() }
+                // Rooms fetch on segment entry only; other
+                // segments never pay for the room list.
+                if groupMode == .room { await loadRooms() }
             }
             .sheet(item: $botActivity) { target in
                 botActivityContent(target)
                 .presentationDetents([.large])
+            }
+            .sheet(isPresented: $showNewRoom) {
+                newRoomSheet
+                    .presentationDetents([.medium])
             }
             .task(id: search) { await sidebarContentSearch() }
             .onChange(of: search) { _, _ in
@@ -2829,6 +2936,10 @@ struct PaneListView: View {
                 // push via navigationDestination, no cover.
                 showSidebar = false
                 openedDSH = session
+            },
+            onSelectRoom: { room in
+                showSidebar = false
+                openedRoom = room
             }) { pane in
             showSidebar = false
             openPane(pane)
@@ -3224,6 +3335,229 @@ struct PaneListView: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // MARK: - chatroom segment
+
+    /// Rooms matching the sidebar search (name / topic /
+    /// project, multi-term AND like the pane tree).
+    private var filteredRooms: [Room] {
+        let terms = PaneContentSearch.terms(from: search)
+        guard !terms.isEmpty else { return rooms }
+        return rooms.filter { room in
+            let haystack = [room.displayName, room.topic ?? "",
+                            room.projectName ?? ""]
+                .joined(separator: " ").lowercased()
+            return terms.allSatisfy { haystack.contains($0) }
+        }
+    }
+
+    @ViewBuilder
+    private var roomSection: some View {
+        let list = filteredRooms
+        Section {
+            if list.isEmpty {
+                Text(search.isEmpty
+                     ? "暂无聊天室，点右上角新建"
+                     : "没有匹配的聊天室")
+                    .foregroundStyle(.secondary)
+            } else if isExpanded("rooms", default: true) {
+                let shown = cappedCount(key: "rooms",
+                                        total: list.count)
+                ForEach(Array(list.prefix(shown))) { room in
+                    roomRow(room)
+                }
+                moreRowsButton(key: "rooms", total: list.count,
+                               shown: shown)
+            }
+        } header: {
+            HStack {
+                collapseHeader(key: "rooms", title: "聊天室",
+                               count: list.count, panes: [],
+                               defaultExpanded: true)
+                Button {
+                    newRoomName = ""
+                    newRoomTopic = ""
+                    showNewRoom = true
+                } label: {
+                    Label("新建", systemImage: "plus")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("新建聊天室")
+            }
+        }
+    }
+
+    /// One room row: tap opens the group surface on the
+    /// canvas; the chevron expands detail (topic / project /
+    /// roster / last activity) under expand key room:<id>,
+    /// bot-row style.
+    @ViewBuilder
+    private func roomRow(_ room: Room) -> some View {
+        let key = "room:\(room.id)"
+        let isCurrentRoom = isEmbedded
+            && room.id == embeddedCurrentRoom?.id
+        HStack(spacing: 10) {
+            RoomAvatar(name: room.displayName, seed: room.id,
+                       size: 36)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(room.displayName)
+                    .font(.system(size: 15, weight: .medium))
+                    .lineLimit(1)
+                Text(roomMeta(room))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            if let label = RoomLogic.relativeLabel(
+                room.lastMessageAt,
+                now: Date().timeIntervalSince1970) {
+                Text(label).font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            Button {
+                toggle(key, default: false)
+            } label: {
+                Image(systemName: isExpanded(key, default: false)
+                      ? "chevron.down" : "chevron.right")
+                    .font(.caption2).foregroundStyle(.tertiary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isExpanded(key, default: false)
+                                ? "折叠 \(room.displayName) 详情"
+                                : "展开 \(room.displayName) 详情")
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { openRoom(room) }
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel("打开聊天室 \(room.displayName)")
+        .listRowInsets(EdgeInsets(top: 7, leading: 16,
+                                  bottom: 7, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
+        .listRowBackground(isCurrentRoom
+                           ? Color.accentColor.opacity(0.12)
+                           : Color.clear)
+        .id("room-row-" + room.id)
+        if isExpanded(key, default: false) {
+            roomDetailRow(room)
+        }
+    }
+
+    private func roomMeta(_ room: Room) -> String {
+        var parts: [String] = []
+        if let count = room.memberCount {
+            parts.append("\(count) 位成员")
+        }
+        if let topic = room.topic, !topic.isEmpty {
+            parts.append(topic)
+        }
+        if room.agentPaused { parts.append("已暂停") }
+        else if !room.mentionOnly { parts.append("每条唤醒全体") }
+        return parts.isEmpty ? "聊天室"
+            : parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private func roomDetailRow(_ room: Room) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let topic = room.topic, !topic.isEmpty {
+                Label(topic, systemImage: "text.quote")
+            }
+            if let project = room.projectName, !project.isEmpty {
+                Label("项目 \(project)", systemImage: "folder")
+            }
+            Label("\(room.memberCount ?? 0) 位成员 · "
+                  + "消息至 #\(room.lastSeq ?? 0)",
+                  systemImage: "person.2")
+            Button {
+                openRoom(room)
+            } label: {
+                Label("进入聊天室",
+                      systemImage: "bubble.left.and.bubble.right")
+                    .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.accentColor)
+        }
+        .font(.caption).foregroundStyle(.secondary)
+        .listRowInsets(EdgeInsets(top: 5, leading: 62,
+                                  bottom: 5, trailing: 16))
+        .listRowSeparatorTint(Color.twSeparator.opacity(0.45))
+    }
+
+    /// Open a chatroom: embedded (sidebar canvas) swaps in
+    /// place via the shell; the standalone list page pushes.
+    /// Every entry — row tap, detail button, new room —
+    /// goes through here so no path can resurrect a popup.
+    private func openRoom(_ room: Room) {
+        if let onSelectRoomEmbedded {
+            onSelectRoomEmbedded(room)
+        } else {
+            openedRoom = room
+        }
+    }
+
+    private var newRoomSheet: some View {
+        NavigationStack {
+            Form {
+                Section("聊天室") {
+                    TextField("名称", text: $newRoomName)
+                        .autocorrectionDisabled()
+                    TextField("主题（可选）", text: $newRoomTopic)
+                        .autocorrectionDisabled()
+                }
+                Section {
+                    Text("创建后在房间内添加成员：手动选窗格 / Bot Chat，或新建 harness 直接加入。默认仅 @ 唤醒，无 @ 为静默记录。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("新建聊天室")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showNewRoom = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(creatingRoom ? "创建中…" : "创建") {
+                        createRoom()
+                    }
+                    .disabled(creatingRoom
+                              || newRoomName.trimmingCharacters(
+                                  in: .whitespaces).isEmpty)
+                }
+            }
+        }
+    }
+
+    private func createRoom() {
+        let name = newRoomName.trimmingCharacters(
+            in: .whitespaces)
+        guard !name.isEmpty, !creatingRoom else { return }
+        creatingRoom = true
+        Task {
+            defer { creatingRoom = false }
+            do {
+                let detail = try await client.createRoom(
+                    name: name,
+                    topic: newRoomTopic.trimmingCharacters(
+                        in: .whitespaces))
+                showNewRoom = false
+                error = nil
+                await loadRooms()
+                if let room = detail.room {
+                    if !rooms.contains(where: { $0.id == room.id }) {
+                        rooms.insert(room, at: 0)
+                    }
+                    openRoom(room)
+                }
+            } catch {
+                self.error = error.localizedDescription
             }
         }
     }
@@ -4732,6 +5066,28 @@ struct PaneListView: View {
     /// instead of landing wherever the tree was left.
     private func revealCurrent(proxy: ScrollViewProxy) {
         guard isEmbedded else { return }
+        if embeddedCurrent == nil, embeddedCurrentChat == nil,
+           let room = embeddedCurrentRoom {
+            // Chatroom: expand the rooms section + the room
+            // row and locate it, same inheritance as a pane.
+            for key in ["rooms", "room:\(room.id)"] {
+                expanded.remove(key + "=0")
+                expanded.insert(key + "=1")
+                treeLimits[key] = 10000
+            }
+            UserDefaults.standard.set(Array(expanded),
+                                      forKey: "sidebarExpanded")
+            for delay in [0.4, 0.9] {
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + delay) {
+                    withAnimation(.easeInOut(duration: 0.3)) {
+                        proxy.scrollTo("room-row-" + room.id,
+                                       anchor: .center)
+                    }
+                }
+            }
+            return
+        }
         if embeddedCurrent == nil, let chat = embeddedCurrentChat {
             // Structured chat: expand its host and locate
             // the row, same inheritance as a pane.
@@ -5243,7 +5599,9 @@ struct PaneListView: View {
 
     private func setAllExpanded(_ value: Bool) {
         var keys: [String] = ["favorites", "recents", "bots",
-                              "project:__none", "imported-chats"]
+                              "rooms", "project:__none",
+                              "imported-chats"]
+        for room in rooms { keys.append("room:\(room.id)") }
         for host in hosts {
             keys.append("host:\(host.id)")
             if host.isWorkBuddyAccountHost {
@@ -5337,8 +5695,20 @@ struct PaneListView: View {
         }
     }
 
+    /// Room list refresh: assignment only on an actual
+    /// change (Room is Equatable), so an idle 20s sweep
+    /// never re-renders the sidebar.
+    private func loadRooms() async {
+        if let fresh = try? await client.rooms(), fresh != rooms {
+            rooms = fresh
+        }
+    }
+
     private func loadAux() async {
         await loadBotCatalog()
+        // Rooms ride loadAux only while their segment is
+        // showing; entry fetch is the .task(id: groupMode).
+        if groupMode == .room { await loadRooms() }
         if let p = try? await client.paneProjects() { projects = p }
         if let imported = try? await client.importedChats() {
             importedChats = imported.chats ?? []
@@ -6174,7 +6544,7 @@ struct PaneDetailView: View {
 /// Session sidebar — the web session tab in mobile form,
 /// presented as a left drawer (see sessionDrawer). This is the
 /// same tree (PaneListView embedded mode), not a
-/// separate flat list: search, 主机/项目/Bot segments,
+/// separate flat list: search, 主机/项目/Bot/聊天室/最近 segments,
 /// recents/favorites and workspace tabs all come from there,
 /// the current pane highlights with a checkmark, and tapping a
 /// pane calls onSelect so the owner swaps in place and closes
@@ -6186,6 +6556,7 @@ struct SessionSwitcherView: View {
     let client: APIClient
     let current: Pane?
     var currentChat: DSHSession? = nil
+    var currentRoom: Room? = nil
     /// Kept for call-site compatibility; the embedded tree loads
     /// its own hosts (OfflineCache paints first, poll refreshes),
     /// so the caller's pane snapshot is no longer rendered.
@@ -6193,14 +6564,17 @@ struct SessionSwitcherView: View {
     var sidebarVisible = false
     var onClose: (() -> Void)?
     var onSelectChat: ((DSHSession) -> Void)? = nil
+    var onSelectRoom: ((Room) -> Void)? = nil
     let onSelect: (Pane) -> Void
 
     var body: some View {
         PaneListView(client: client, embeddedCurrent: current,
                      embeddedCurrentChat: currentChat,
+                     embeddedCurrentRoom: currentRoom,
                      sidebarVisible: sidebarVisible,
                      onSelectEmbedded: onSelect,
                      onSelectChatEmbedded: onSelectChat,
+                     onSelectRoomEmbedded: onSelectRoom,
                      onCloseEmbedded: onClose)
     }
 }
