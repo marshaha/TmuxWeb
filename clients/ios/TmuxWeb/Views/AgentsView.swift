@@ -489,14 +489,14 @@ struct AgentsView: View {
             }
             guard mayWrite() else { return }
             loaded.insert(target)
-            error = nil
+            self.error = nil
             refreshFailed = false
         } catch {
             guard mayWrite() else { return }
             if loaded.contains(target) {
                 refreshFailed = true
             } else {
-                error = "暂时无法读取，稍后重试"
+                self.error = "暂时无法读取，稍后重试"
             }
         }
     }
@@ -785,7 +785,7 @@ struct RelayCallDetailView: View {
                     let full = try await api.agentCall(id: call.id)
                     guard !Task.isCancelled else { return }
                     if detail != full { detail = full }
-                    error = nil
+                    self.error = nil
                     if full.status != "running" { return }
                 } catch {
                     guard !Task.isCancelled else { return }
