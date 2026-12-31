@@ -282,6 +282,21 @@ class ManagedAccessAndAlignTest(unittest.TestCase):
         self.assertNotIn('"/grants",\n            method: "POST"',
                          read(ROOM_API))
 
+    def test_roster_retires_departed_members(self):
+        logic = read(ROOM_LOGIC)
+        for marker in ("isDeparted", "func roster(",
+                       '"left", "removed"'):
+            self.assertIn(marker, logic, marker)
+        view = read(ROOM_VIEW)
+        for marker in ("RoomLogic.roster(detail.members)",
+                       "detailRevision", "reloadRevision",
+                       "RoomLogic.roster(members)",
+                       "displayMode: .always"):
+            self.assertIn(marker, view, marker)
+        bots = read(IOS / "Views/BotsView.swift")
+        self.assertIn("loadGeneration", bots)
+        self.assertIn("catalog.bots.removeAll", bots)
+
     def test_bot_avatar_and_room_translation(self):
         bots_api = read(IOS / "APIClient+Bots.swift")
         self.assertIn("func setBotAvatar(", bots_api)

@@ -1734,6 +1734,30 @@ check(alignManaged.id == "g-managed" && alignManaged.managed
                                memberRef: "%10") == "已授权",
       "room align: managed grant decode ignores token key")
 
+// 0.231.5 roster: departed members retire from roster and
+// mentions, history keeps its sender, re-add is allowed.
+let rosterJoined = RoomMember(memberRef: "%1", kind: "pane",
+                              displayName: "甲", state: "joined")
+let rosterInvited = RoomMember(memberRef: "%2", kind: "pane",
+                               displayName: "乙", state: "invited")
+let rosterLeft = RoomMember(memberRef: "%3", kind: "pane",
+                            displayName: "丙", state: "left")
+let rosterRemoved = RoomMember(memberRef: "%4", kind: "pane",
+                               displayName: "丁", state: "REMOVED")
+let rosterAll = [rosterJoined, rosterInvited, rosterLeft,
+                 rosterRemoved]
+check(RoomLogic.roster(rosterAll).map(\.memberRef) == ["%1", "%2"]
+      && rosterLeft.isDeparted && rosterRemoved.isDeparted
+      && !rosterJoined.isDeparted && !rosterInvited.isDeparted,
+      "room roster: left/removed retire, joined/invited stay")
+check(RoomLogic.mentions(in: "@丙 @丁 @甲 看一下",
+                         members: rosterAll) == ["%1"],
+      "room roster: departed members cannot be mentioned")
+check(RoomLogic.roster([rosterLeft]).isEmpty
+      && RoomLogic.mentions(in: "@all", members: [rosterLeft])
+        == ["all"],
+      "room roster: empty live roster still allows @all token")
+
 
 
 // Relay timeline (#225 review): receipt validity, merge

@@ -392,6 +392,14 @@ struct RoomMember: Decodable, Identifiable, Equatable, Hashable {
         observer == true || role?.lowercased() == "observer"
     }
     var isInvited: Bool { state?.lowercased() == "invited" }
+    /// Departed members (0.231.5): the server roster only
+    /// carries joined/invited now, and history stays. A
+    /// left/removed row from an older payload must vanish
+    /// from the roster and mention list alike, and the pane
+    /// becomes addable again.
+    var isDeparted: Bool {
+        ["left", "removed"].contains(state?.lowercased() ?? "")
+    }
     var isOwnerOrCoordinator: Bool {
         ["owner", "coordinator"].contains(role?.lowercased() ?? "")
     }
@@ -962,9 +970,17 @@ enum RoomLogic {
         return duplicated ? member.memberRef : name
     }
 
+    /// The live roster: departed (left/removed) members are
+    /// retired from every surface; historical messages keep
+    /// their sender. Re-adding the same pane is allowed.
+    static func roster(_ members: [RoomMember]) -> [RoomMember] {
+        members.filter { !$0.isDeparted }
+    }
+
     static func mentions(in text: String,
                          members: [RoomMember]) -> [String] {
         guard text.contains("@") else { return [] }
+        let members = roster(members)
         var candidates: [(token: String, ref: String)] =
             [(token: "all", ref: "all")]
         for member in members {

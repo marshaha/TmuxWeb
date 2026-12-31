@@ -83,6 +83,7 @@ struct RoomChatView: View {
 
     @State private var room: Room
     @State private var members: [RoomMember] = []
+    @State private var detailRevision = 0
     @State private var messages: [RoomMessage] = []
     /// Contiguous read cursor: only advances across seqs
     /// actually present, independently of POST responses
@@ -538,10 +539,16 @@ struct RoomChatView: View {
     }
 
     private func refreshDetail() async {
-        guard let detail = try? await api.roomDetail(id: room.id)
-        else { return }
+        // Revision guard (Web 0.231.5 loadDetail): a slow
+        // detail reply must not resurrect a departed member
+        // over a newer roster.
+        detailRevision += 1
+        let revision = detailRevision
+        guard let detail = try? await api.roomDetail(id: room.id),
+              revision == detailRevision else { return }
         if let fresh = detail.room, fresh != room { room = fresh }
-        if detail.members != members { members = detail.members }
+        let roster = RoomLogic.roster(detail.members)
+        if roster != members { members = roster }
     }
 
     // MARK: - translation
@@ -1887,6 +1894,7 @@ struct RoomMembersView: View {
     @State private var accessReady = false
     @State private var accessBusyRef: String?
     @State private var accessGeneration = 0
+    @State private var reloadRevision = 0
     /// Member whose access ops are being chosen in the
     /// advanced sheet, with the exact active grant ids the
     /// replace must name.
@@ -1906,7 +1914,7 @@ struct RoomMembersView: View {
         self.focusRef = focusRef
         self.onOpenMemberChat = onOpenMemberChat
         self.onRosterChange = onRosterChange
-        _members = State(initialValue: members)
+        _members = State(initialValue: RoomLogic.roster(members))
     }
 
     private var scopeKey: String {
@@ -2395,14 +2403,18 @@ struct RoomMembersView: View {
     }
 
     private func adopt(_ fresh: [RoomMember]) {
-        if fresh != members { members = fresh }
-        onRosterChange(fresh)
+        let roster = RoomLogic.roster(fresh)
+        if roster != members { members = roster }
+        onRosterChange(roster)
     }
 
     private func reload() async {
         let scope = scopeKey
+        reloadRevision += 1
+        let revision = reloadRevision
         guard let detail = try? await api.roomDetail(id: room.id),
-              scope == scopeKey else { return }
+              scope == scopeKey,
+              revision == reloadRevision else { return }
         adopt(detail.members)
     }
 
@@ -2490,6 +2502,8 @@ struct RoomAddMemberView: View {
                 }
             }
             .searchable(text: $search,
+                        placement: .navigationBarDrawer(
+                            displayMode: .always),
                         prompt: "搜索窗格 / Bot Chat")
             .navigationTitle("添加成员")
             .navigationBarTitleDisplayMode(.inline)
@@ -2532,7 +2546,9 @@ struct RoomAddMemberView: View {
     /// Already-member heuristic: the server's member_ref
     /// equals our add target, or embeds the pane id.
     private func isMember(_ target: String) -> Bool {
-        members.contains {
+        // Departed members retired from the roster, so their
+        // pane is a candidate again (0.231.5 re-add).
+        RoomLogic.roster(members).contains {
             $0.memberRef == target
                 || $0.memberRef.hasSuffix(":" + target)
                 || $0.memberRef.hasSuffix("/" + target)
@@ -2608,7 +2624,7 @@ struct RoomAddMemberView: View {
                 error = nil
                 if let detail = try? await api.roomDetail(
                     id: room.id) {
-                    onRosterChange(detail.members)
+                    onRosterChange(RoomLogic.roster(detail.members))
                 }
             } catch {
                 self.error = error.localizedDescription
@@ -2755,7 +2771,7 @@ struct RoomCreateHarnessView: View {
                     idempotencyKey: key)
                 if let detail = try? await api.roomDetail(
                     id: room.id) {
-                    onRosterChange(detail.members)
+                    onRosterChange(RoomLogic.roster(detail.members))
                 }
                 dismiss()
             } catch {

@@ -14,6 +14,7 @@ struct BotsView: View {
         hosts.isEmpty ? loadedHosts : hosts
     }
     @State private var loading = false
+    @State private var loadGeneration = 0
     @State private var error: String?
     @State private var creatingOnHost: Host?
     @State private var selectedBot: BotSelection?
@@ -201,6 +202,18 @@ struct BotsView: View {
                                   onOpenPane(paneId)
                               },
                               onDeleted: {
+                                  // Retire locally first so the
+                                  // row (and any room roster
+                                  // bound to it) cannot linger
+                                  // behind a slow reload; the
+                                  // reload then confirms.
+                                  if var catalog = catalogs[selection.host.id] {
+                                      catalog.bots.removeAll {
+                                          $0.id == selection.bot.id
+                                      }
+                                      catalogs[selection.host.id] = catalog
+                                  }
+                                  loadGeneration += 1
                                   selectedBot = nil
                                   Task { await load() }
                               },
@@ -269,14 +282,21 @@ struct BotsView: View {
     }
 
     private func load() async {
+        // Generation guard (Web 0.231.5 bot-deleted): a GET
+        // begun before a deletion must not repopulate the
+        // catalog with the deleted Bot.
+        loadGeneration += 1
+        let generation = loadGeneration
         loading = true
-        defer { loading = false }
+        defer { if generation == loadGeneration { loading = false } }
         // External bots load independently: a failure here
         // must not blank the per-host bot list (and the
         // settings entry, hosts: [], must not go white).
-        if let response = try? await api.extBots() {
+        if let response = try? await api.extBots(),
+           generation == loadGeneration {
             extBots = response.bots ?? []
         }
+        guard generation == loadGeneration else { return }
         extBotsLoaded = true
         // Settings passes hosts: [] — fetch them here instead
         // of rendering an empty (white) list.
@@ -291,7 +311,9 @@ struct BotsView: View {
         var failures: [String] = []
         for host in effectiveHosts {
             do {
-                catalogs[host.id] = try await api.hostAgents(host: host.id)
+                let catalog = try await api.hostAgents(host: host.id)
+                guard generation == loadGeneration else { return }
+                catalogs[host.id] = catalog
             } catch {
                 failures.append("\(host.displayName)：\(error.localizedDescription)")
             }
