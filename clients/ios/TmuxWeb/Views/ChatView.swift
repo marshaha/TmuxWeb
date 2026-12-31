@@ -265,6 +265,9 @@ struct ChatView: View {
     /// Local optimistic bubbles merged with this pane's
     /// direct-translate bubbles in submission order (web's
     /// single pendingMessages map). Both lists are tiny.
+    private var directBubbleCount: Int {
+        directStore.bubblesByPane[pane.id]?.count ?? 0
+    }
     private var displayedOptimistic: [OptimisticMessage] {
         let direct = directStore.bubbles(paneId: pane.id)
         if direct.isEmpty { return optimistic }
@@ -390,9 +393,45 @@ struct ChatView: View {
 
     // Relay sender ledger woven into the timeline.
     @State private var relayCalls: [RelayCall] = []
+    /// Status-only outbound snapshot (Web outboundSnapshot),
+    /// merged into the timeline by RelayTimeline.merge.
+    @State private var outboundCalls: [RelayCall] = []
+    @State private var unplacedExpanded = false
     @State private var relayRevision = ""
     @State private var transcriptSessionId: String?
     @State private var relayLedgerKey = ""
+    /// Account+pane+native-session scope for relay state.
+    /// A scope change invalidates calls and the disclosure
+    /// and bumps the generation so delayed sweep/ledger
+    /// responses from the old scope are discarded.
+    @State private var relayGate = RelayScopeGate()
+    private var relayScope: String {
+        "\(client.config.profileId)|\(client.config.baseURL.absoluteString)"
+            + "|\(pane.id)|\(transcriptSessionId ?? "")"
+    }
+    /// Combined visible rows (timeline + ledger + unplaced
+    /// + pending) stay within RelayTimeline.visibleLimit.
+    /// Computed outside `body`: the generic merge inside the
+    /// view builder pushed ChatView past the compiler's
+    /// type-check budget.
+    private var relayMerged: (items: [ChatTimelineItem],
+                              unplaced: [RelayCall],
+                              pending: [OptimisticMessage]) {
+        let pending = Array(displayedOptimistic.suffix(
+            RelayTimeline.visibleLimit))
+        let merged = RelayTimeline.merge(
+            messages: displayedMessages, history: relayCalls,
+            outbound: outboundCalls, pendingCount: pending.count)
+        return (merged.items, merged.unplaced, pending)
+    }
+    private func syncRelayScope() {
+        guard relayGate.enter(relayScope) else { return }
+        if !relayCalls.isEmpty { relayCalls = [] }
+        if !outboundCalls.isEmpty { outboundCalls = [] }
+        if unplacedExpanded { unplacedExpanded = false }
+        relayRevision = ""
+        relayLedgerKey = ""
+    }
 
     /// Frames of horizontal chip/key rows, so double-tap
     /// scroll zones never fire from those interactive rows.
@@ -732,9 +771,96 @@ struct ChatView: View {
         }
     }
 
-    var body: some View {
-        PerfProbe.body("chat")
-        return ScrollViewReader { proxy in
+    /// Transcript rows (messages + relay ledger + unplaced
+    /// receipts + pending bubbles). Split out of `body`:
+    /// the whole-body expression exceeded the compiler's
+    /// type-check budget once the relay merge joined it.
+    @ViewBuilder
+    private var timelineRows: some View {
+        let hitIds = searchHitIds
+        let pieces = searchPieces
+        let currentHit = currentSearchHitId
+        let relayMerged = self.relayMerged
+        ForEach(relayMerged.items) { item in
+            switch item {
+            case .message(let message):
+                MessageRow(client: client, pane: pane, message: message,
+                           highlighted: hitIds.contains(message.id),
+                           highlightPieces: hitIds.contains(message.id)
+                               ? pieces : [],
+                           highlightStrong: message.id == currentHit,
+                           onEdit: { draft = $0 },
+                           onQuote: { insertQuote($0) },
+                           translation: replyTranslations[message.id],
+                           translationSource: replyTranslationSources[message.id],
+                           translationHidden: replyTranslationHidden.contains(message.id),
+                           translationBusy: translatingReplies.contains(message.id),
+                           translationView: translateEffective.view,
+                           sentOriginal: originalsByMessage[message.id],
+                           sentView: translateEffective.sentView,
+                           showTranslateButton: translateStore.isEnabled && isTranslatablePane && !translateEffective.incomingDisabled,
+                           onTranslate: { toggleReplyTranslation(message) },
+                           onWidgetTap: { widgetTap(text: $0) },
+                           onWidgetSuccess: {
+                               widgetTapSucceeded(token: $0)
+                           },
+                           onWidgetFailure: {
+                               widgetTapFailed(token: $0,
+                                               message: $1)
+                           })
+                    // Typing mutates `draft` on this
+                    // view, re-running body per
+                    // keystroke; equatable rows skip
+                    // re-rendering unchanged messages
+                    // (Markdown + UITextView blocks).
+                    .equatable()
+                    .id(message.id)
+                    .onAppear {
+                        visibleBox.ids.insert(message.id)
+                    }
+                    .onDisappear {
+                        visibleBox.ids.remove(message.id)
+                    }
+            case .relay(let call):
+                RelayLedgerCard(client: client, pane: pane, call: call)
+                    .id(item.id)
+            }
+        }
+        if !relayMerged.unplaced.isEmpty {
+            let waiting = relayMerged.unplaced
+                .filter(RelayTimeline.awaiting).count
+            DisclosureGroup(
+                isExpanded: $unplacedExpanded) {
+                ForEach(relayMerged.unplaced) { call in
+                    RelayLedgerCard(client: client,
+                                    pane: pane, call: call)
+                        .id("unplaced:\(call.id)")
+                }
+            } label: {
+                Text("其他协作记录 · \(relayMerged.unplaced.count)"
+                     + (waiting > 0 ? " · \(waiting) 待处理" : ""))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+        }
+        ForEach(relayMerged.pending) { bubble in
+            OptimisticRow(
+                bubble: bubble,
+                onResend: { resendBubble(bubble) },
+                onRemove: bubble.direct == nil ? nil : {
+                    directStore.remove(
+                        paneId: pane.id, id: bubble.id)
+                })
+            .id(bubble.id.uuidString)
+        }
+    }
+
+    /// Scroll content split from `body` modifier chain:
+    /// one expression for both exceeded the compiler
+    /// type-check budget (also on main).
+    private var chatScroll: some View {
+        ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 if showSearch { searchBar(proxy: proxy) }
                 GeometryReader { geo in
@@ -770,64 +896,7 @@ struct ChatView: View {
                             .disabled(loadingEarlier)
                             .frame(maxWidth: .infinity)
                         }
-                        let hitIds = searchHitIds
-                        let pieces = searchPieces
-                        let currentHit = currentSearchHitId
-                        ForEach(RelayTimeline.build(messages: displayedMessages, calls: relayCalls)) { item in
-                            switch item {
-                            case .message(let message):
-                                MessageRow(client: client, pane: pane, message: message,
-                                           highlighted: hitIds.contains(message.id),
-                                           highlightPieces: hitIds.contains(message.id)
-                                               ? pieces : [],
-                                           highlightStrong: message.id == currentHit,
-                                           onEdit: { draft = $0 },
-                                           onQuote: { insertQuote($0) },
-                                           translation: replyTranslations[message.id],
-                                           translationSource: replyTranslationSources[message.id],
-                                           translationHidden: replyTranslationHidden.contains(message.id),
-                                           translationBusy: translatingReplies.contains(message.id),
-                                           translationView: translateEffective.view,
-                                           sentOriginal: originalsByMessage[message.id],
-                                           sentView: translateEffective.sentView,
-                                           showTranslateButton: translateStore.isEnabled && isTranslatablePane && !translateEffective.incomingDisabled,
-                                           onTranslate: { toggleReplyTranslation(message) },
-                                           onWidgetTap: { widgetTap(text: $0) },
-                                           onWidgetSuccess: {
-                                               widgetTapSucceeded(token: $0)
-                                           },
-                                           onWidgetFailure: {
-                                               widgetTapFailed(token: $0,
-                                                               message: $1)
-                                           })
-                                    // Typing mutates `draft` on this
-                                    // view, re-running body per
-                                    // keystroke; equatable rows skip
-                                    // re-rendering unchanged messages
-                                    // (Markdown + UITextView blocks).
-                                    .equatable()
-                                    .id(message.id)
-                                    .onAppear {
-                                        visibleBox.ids.insert(message.id)
-                                    }
-                                    .onDisappear {
-                                        visibleBox.ids.remove(message.id)
-                                    }
-                            case .relay(let call):
-                                RelayLedgerCard(client: client, pane: pane, call: call)
-                                    .id(item.id)
-                            }
-                        }
-                        ForEach(displayedOptimistic) { bubble in
-                            OptimisticRow(
-                                bubble: bubble,
-                                onResend: { resendBubble(bubble) },
-                                onRemove: bubble.direct == nil ? nil : {
-                                    directStore.remove(
-                                        paneId: pane.id, id: bubble.id)
-                                })
-                            .id(bubble.id.uuidString)
-                        }
+                        timelineRows
                         ForEach(openQuestions) { question in
                             HStack(alignment: .top, spacing: 6) {
                                 Image(systemName: "questionmark.circle")
@@ -1052,7 +1121,7 @@ struct ChatView: View {
                     unseenCount = 0
                     if !scrollBox.scrollToBottom(animated: true) { proxy.scrollTo("chat-bottom", anchor: .bottom) }
                 }
-                .onChange(of: directStore.bubblesByPane[pane.id]?.count ?? 0) {
+                .onChange(of: directBubbleCount) {
                     pinnedToBottom = true
                     atBottom = true
                     unseenCount = 0
@@ -1184,6 +1253,11 @@ struct ChatView: View {
                 composer
             }
         }
+    }
+
+    var body: some View {
+        PerfProbe.body("chat")
+        return chatScroll
         .background(Color.twSystemBackground)
         // Keep the trailing bar to two items: this view's toolbar
         // merges with PaneDetailView's … menu, and three loose icons
@@ -3105,8 +3179,24 @@ struct ChatView: View {
     /// (once per distinct question).
     private func pollAnswerState() async {
         while !Task.isCancelled {
-            if let rows = try? await client.paneStatuses(),
-               let mine = rows.first(where: { $0.id == pane.id }) {
+            syncRelayScope()
+            let scope = relayGate.scope
+            let generation = relayGate.generation
+            if let sweep = try? await client.paneStatusSweep(sender: pane.id),
+               !Task.isCancelled,
+               relayGate.accepts(generation: generation, scope: scope),
+               relayScope == scope {
+                // Sender updates apply even when the sweep
+                // omits this pane's own row; only the
+                // activity/answer state needs `mine`.
+                var outbound = (sweep.outbound ?? [])
+                    .filter { $0.parent == pane.id }
+                for index in outbound.indices {
+                    outbound[index].duration = nil
+                }
+                if outbound != outboundCalls { outboundCalls = outbound }
+                if let mine = (sweep.panes ?? [])
+                    .first(where: { $0.id == pane.id }) {
                 if mine.activity != paneStatus?.activity
                     || mine.wantsAnswer != paneStatus?.wantsAnswer {
                     paneStatus = mine
@@ -3122,6 +3212,7 @@ struct ChatView: View {
                     // and a stale inline card must not linger.
                     if presentedKey != nil, showAnswer { showAnswer = false }
                     presentedKey = nil
+                }
                 }
             }
             try? await Task.sleep(for: .seconds(9))
@@ -3176,17 +3267,35 @@ struct ChatView: View {
     /// revision so the server resends the full call list.
     private func pollRelayLedger() async {
         while !Task.isCancelled {
+            syncRelayScope()
             if let session = transcriptSessionId, !session.isEmpty {
-                let first = messages.first { $0.timestamp != nil }
-                    .flatMap { RelayTimeline.epoch($0.timestamp) } ?? 0
+                let first = messages.lazy
+                    .compactMap { RelayTimeline.epoch($0.timestamp) }
+                    .first ?? 0
                 let key = "\(pane.id)|\(session)|\(first)|\(hasMore)"
                 if key != relayLedgerKey {
                     relayLedgerKey = key
                     relayRevision = ""
                 }
+                let scope = relayGate.scope
+                let generation = relayGate.generation
+                let requestedHasMore = hasMore
                 if let result = try? await client.relayHistory(
                     pane: pane, session: session, first: first,
-                    hasMore: hasMore, revision: relayRevision) {
+                    hasMore: requestedHasMore, revision: relayRevision),
+                   !Task.isCancelled,
+                   relayGate.accepts(generation: generation,
+                                     scope: scope),
+                   relayScope == scope,
+                   transcriptSessionId == session,
+                   hasMore == requestedHasMore,
+                   relayLedgerKey == key,
+                   (messages.lazy
+                       .compactMap { RelayTimeline.epoch($0.timestamp) }
+                       .first ?? 0) == first {
+                    // Late results for a previous account /
+                    // pane / native session (or a moved
+                    // history window) are discarded above.
                     if let revision = result.revision { relayRevision = revision }
                     if let calls = result.calls, calls != relayCalls {
                         relayCalls = calls
